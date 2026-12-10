@@ -4,10 +4,13 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/code/code_syntax_highlighter.dart';
+import 'package:tunn_app/core/presentation/code/diff_highlight.dart';
 import 'package:tunn_app/core/presentation/markdown/tunn_markdown.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
@@ -778,6 +781,8 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                   else if (isCodeBody)
                     _CodeView(
                       text: text ?? '',
+                      fileName: widget.name,
+                      filePath: widget.path,
                       truncated: _truncated,
                       scrollController: _scrollController,
                       palette: palette,
@@ -1207,8 +1212,11 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   bool _sendingComments = false;
   late final TextEditingController _commentController;
   List<ParsedDiffLine> _parsedLines = const <ParsedDiffLine>[];
-  int _maxLineNum = 1;
+  int _maxOldNum = 1;
+  int _maxNewNum = 1;
   double _maxBaseContentWidth = 0.0;
+  List<DiffHighlightedLine>? _highlightedLines;
+  int _highlightGeneration = 0;
 
   String get _displayPath {
     final override = widget.displayPath;
@@ -1219,12 +1227,17 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     final parsed = widget.text != null
         ? parseUnifiedDiffLines(widget.text!)
         : const <ParsedDiffLine>[];
-    var maxLine = 1;
+    var maxOld = 1;
+    var maxNew = 1;
     var maxWidth = 0.0;
     for (final line in parsed) {
-      final n = line.primaryLineNumber;
-      if (n != null && n > maxLine) {
-        maxLine = n;
+      final oldN = line.oldLineNumber;
+      if (oldN != null && oldN > maxOld) {
+        maxOld = oldN;
+      }
+      final newN = line.newLineNumber;
+      if (newN != null && newN > maxNew) {
+        maxNew = newN;
       }
       final w = _estimateLineWidth(line.rawLine, 8.2);
       if (w > maxWidth) {
@@ -1232,8 +1245,47 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       }
     }
     _parsedLines = parsed;
-    _maxLineNum = maxLine;
+    _maxOldNum = maxOld;
+    _maxNewNum = maxNew;
     _maxBaseContentWidth = maxWidth;
+  }
+
+  DiffHighlightLineKind _toHighlightKind(DiffLineKind kind) => switch (kind) {
+    DiffLineKind.header => DiffHighlightLineKind.header,
+    DiffLineKind.hunk => DiffHighlightLineKind.hunk,
+    DiffLineKind.added => DiffHighlightLineKind.added,
+    DiffLineKind.removed => DiffHighlightLineKind.removed,
+    DiffLineKind.context => DiffHighlightLineKind.context,
+  };
+
+  void _rebuildDiffHighlights() {
+    final generation = ++_highlightGeneration;
+    if (_parsedLines.isEmpty) {
+      _highlightedLines = const <DiffHighlightedLine>[];
+      return;
+    }
+    final inputs = <DiffHighlightInputLine>[
+      for (final line in _parsedLines)
+        DiffHighlightInputLine(
+          kind: _toHighlightKind(line.kind),
+          rawLine: line.rawLine,
+        ),
+    ];
+    final language =
+        resolveCodeLanguage(widget.name) ?? resolveCodeLanguage(widget.path);
+    if (inputs.length <= kSyncHighlightLineLimit) {
+      _highlightedLines = highlightDiffLines(inputs, language);
+      return;
+    }
+    _highlightedLines = null;
+    unawaited(
+      highlightDiffLinesAsync(inputs, language).then((result) {
+        if (!mounted || generation != _highlightGeneration) {
+          return;
+        }
+        setState(() => _highlightedLines = result);
+      }),
+    );
   }
 
   @override
@@ -1247,13 +1299,18 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       text: widget.initialInlineDraft?.initialText ?? '',
     );
     _recomputeParsedDiff();
+    _rebuildDiffHighlights();
   }
 
   @override
   void didUpdateWidget(TerminalDiffView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text) {
+    final textChanged = oldWidget.text != widget.text;
+    final identityChanged =
+        oldWidget.name != widget.name || oldWidget.path != widget.path;
+    if (textChanged) {
       _recomputeParsedDiff();
+      _rebuildDiffHighlights();
       if (widget.text != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || !_scrollController.hasClients) {
@@ -1268,6 +1325,8 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
           }
         });
       }
+    } else if (identityChanged) {
+      _rebuildDiffHighlights();
     }
   }
 
@@ -1711,18 +1770,38 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   Widget _diffBody(Color foreground) {
     final palette = widget.palette;
     final brightness = widget.brightness;
+    final dark = brightness == Brightness.dark;
     final muted = palette.mutedForegroundFor(brightness);
     final accent = palette.accentFor(brightness);
+    final success = palette.success;
+    final danger = palette.dangerFor(brightness);
+    final syntaxTheme = CodeSyntaxTheme.fromPalette(palette, brightness);
     final lines = _parsedLines;
+    final highlighted = _highlightedLines;
     final countsByIndex = _commentCountsByDiffIndex();
     final textScale = MediaQuery.textScalerOf(context).scale(12) / 12;
     final hasComments = countsByIndex.isNotEmpty;
-    final gutterWidth = math.max(
-      hasComments ? 52.0 : 38.0,
-      _maxLineNum.toString().length * 9.0 * textScale +
-          (hasComments ? 36.0 : 18.0),
+    final oldColWidth = math.max(
+      22.0,
+      _maxOldNum.toString().length * 7.5 * textScale + 4.0,
     );
+    final newColWidth = math.max(
+      22.0,
+      _maxNewNum.toString().length * 7.5 * textScale + 4.0,
+    );
+    final badgeColWidth = hasComments ? 26.0 : 0.0;
+    final signColWidth = math.max(14.0, 14.0 * textScale);
+    final gutterWidth =
+        badgeColWidth + oldColWidth + 6.0 + newColWidth + 6.0 + signColWidth;
     final maxContentWidth = _maxBaseContentWidth * textScale;
+    final gutterNumStyle = _monoStyle(
+      muted.withValues(alpha: 0.72),
+      11,
+      tabularFigures: true,
+    );
+    final codeBaseStyle = _monoStyle(foreground, 12);
+    final addedIntralineBg = success.withValues(alpha: dark ? 0.34 : 0.28);
+    final removedIntralineBg = danger.withValues(alpha: dark ? 0.34 : 0.28);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1749,7 +1828,82 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
                         baseColor ?? Colors.transparent,
                       )
                     : baseColor;
-                final lineNumberText = line.primaryLineNumber?.toString() ?? '';
+                final oldNumText = line.oldLineNumber?.toString() ?? '';
+                final newNumText = line.newLineNumber?.toString() ?? '';
+
+                final String signChar;
+                final Color signColor;
+                switch (line.kind) {
+                  case DiffLineKind.added:
+                    signChar = '+';
+                    signColor = success;
+                  case DiffLineKind.removed:
+                    signChar = '-';
+                    signColor = danger;
+                  case DiffLineKind.context ||
+                      DiffLineKind.hunk ||
+                      DiffLineKind.header:
+                    signChar = ' ';
+                    signColor = muted;
+                }
+
+                final Widget contentWidget;
+                if (line.kind == DiffLineKind.hunk) {
+                  final parts = splitDiffHunkHeader(line.rawLine);
+                  contentWidget = Text.rich(
+                    TextSpan(
+                      children: <InlineSpan>[
+                        TextSpan(
+                          text: parts.range,
+                          style: _monoStyle(accent.withValues(alpha: 0.90), 12),
+                        ),
+                        if (parts.context.isNotEmpty)
+                          TextSpan(
+                            text: parts.context,
+                            style: _monoStyle(
+                              foreground,
+                              12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                      ],
+                    ),
+                    softWrap: false,
+                  );
+                } else if (line.kind == DiffLineKind.header) {
+                  contentWidget = Text(
+                    line.rawLine.isEmpty ? ' ' : line.rawLine,
+                    softWrap: false,
+                    style: _monoStyle(muted.withValues(alpha: 0.78), 12),
+                  );
+                } else if (highlighted != null && index < highlighted.length) {
+                  final hl = highlighted[index];
+                  final intralineBg = switch (line.kind) {
+                    DiffLineKind.added => addedIntralineBg,
+                    DiffLineKind.removed => removedIntralineBg,
+                    _ => null,
+                  };
+                  contentWidget = Text.rich(
+                    buildHighlightedDiffLineSpan(
+                      segments: hl.segments,
+                      intralineRanges: hl.intralineRanges,
+                      theme: syntaxTheme,
+                      baseStyle: codeBaseStyle,
+                      intralineBackground: intralineBg,
+                    ),
+                    softWrap: false,
+                  );
+                } else {
+                  final stripped = stripDiffLinePrefix(
+                    line.rawLine,
+                    _toHighlightKind(line.kind),
+                  );
+                  contentWidget = Text(
+                    stripped.isEmpty ? ' ' : stripped,
+                    softWrap: false,
+                    style: codeBaseStyle,
+                  );
+                }
 
                 final row = Container(
                   decoration: BoxDecoration(
@@ -1767,43 +1921,59 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (hasComments)
+                        SizedBox(
+                          width: badgeColWidth,
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: commentCount > 0
+                                ? Padding(
+                                    padding: const EdgeInsets.only(right: 4),
+                                    child: _InlineLineCommentBadge(
+                                      key:
+                                          TerminalDiffView.diffLineCommentIndicatorKeyFor(
+                                            line.rawIndex,
+                                          ),
+                                      count: commentCount,
+                                      accent: accent,
+                                      onAccent: palette.onAccentFor(brightness),
+                                    ),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                        ),
                       SizedBox(
-                        width: gutterWidth,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            if (commentCount > 0)
-                              Padding(
-                                padding: const EdgeInsets.only(right: 4),
-                                child: _InlineLineCommentBadge(
-                                  key:
-                                      TerminalDiffView.diffLineCommentIndicatorKeyFor(
-                                        line.rawIndex,
-                                      ),
-                                  count: commentCount,
-                                  accent: accent,
-                                  onAccent: palette.onAccentFor(brightness),
-                                ),
-                              ),
-                            Text(
-                              lineNumberText,
-                              textAlign: TextAlign.right,
-                              style: _monoStyle(
-                                muted.withValues(alpha: 0.72),
-                                11,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
+                        width: oldColWidth,
                         child: Text(
-                          line.rawLine.isEmpty ? ' ' : line.rawLine,
-                          softWrap: false,
-                          style: _monoStyle(foreground, 12),
+                          oldNumText,
+                          textAlign: TextAlign.right,
+                          style: gutterNumStyle,
                         ),
                       ),
+                      const SizedBox(width: 6),
+                      SizedBox(
+                        width: newColWidth,
+                        child: Text(
+                          newNumText,
+                          textAlign: TextAlign.right,
+                          style: gutterNumStyle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      SizedBox(
+                        width: signColWidth,
+                        child: Text(
+                          signChar,
+                          textAlign: TextAlign.center,
+                          style: _monoStyle(
+                            signColor,
+                            12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(child: contentWidget),
                     ],
                   ),
                 );
@@ -1826,12 +1996,17 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   }
 
   Color? _diffLineColor(DiffLineKind kind) {
+    final dark = widget.brightness == Brightness.dark;
     return switch (kind) {
-      DiffLineKind.added => widget.palette.success.withValues(alpha: 0.14),
-      DiffLineKind.removed =>
-        widget.palette.dangerFor(widget.brightness).withValues(alpha: 0.14),
-      DiffLineKind.hunk =>
-        widget.palette.accentFor(widget.brightness).withValues(alpha: 0.12),
+      DiffLineKind.added => widget.palette.success.withValues(
+        alpha: dark ? 0.14 : 0.12,
+      ),
+      DiffLineKind.removed => widget.palette
+          .dangerFor(widget.brightness)
+          .withValues(alpha: dark ? 0.14 : 0.12),
+      DiffLineKind.hunk => widget.palette
+          .accentFor(widget.brightness)
+          .withValues(alpha: dark ? 0.12 : 0.10),
       DiffLineKind.header || DiffLineKind.context => null,
     };
   }
@@ -1879,19 +2054,31 @@ class _InlineLineCommentBadge extends StatelessWidget {
   }
 }
 
-TextStyle _monoStyle(Color color, double size) => TextStyle(
+TextStyle _monoStyle(
+  Color color,
+  double size, {
+  bool tabularFigures = false,
+  FontWeight? fontWeight,
+}) => TextStyle(
   color: color,
-  fontFamily: 'monospace',
+  fontFamily: kMonospaceFontFamily,
+  fontFamilyFallback: kMonospaceFontFallback,
   fontSize: size,
+  fontWeight: fontWeight,
+  fontFeatures: tabularFigures
+      ? const <FontFeature>[FontFeature.tabularFigures()]
+      : null,
   height: 1.35,
 );
 
-/// Virtualized code/plain-text view with tappable line-number gutter, inline
-/// comment indicators, and SelectionArea text selection that excludes line
-/// numbers.
+/// Virtualized code/plain-text view with syntax highlighting, tappable
+/// line-number gutter, inline comment indicators, and SelectionArea text
+/// selection that excludes line numbers.
 class _CodeView extends StatefulWidget {
   const _CodeView({
     required this.text,
+    required this.fileName,
+    required this.filePath,
     required this.truncated,
     required this.scrollController,
     required this.palette,
@@ -1903,6 +2090,8 @@ class _CodeView extends StatefulWidget {
   });
 
   final String text;
+  final String fileName;
+  final String filePath;
   final bool truncated;
   final ScrollController scrollController;
   final AppPalette palette;
@@ -1917,21 +2106,30 @@ class _CodeView extends StatefulWidget {
 }
 
 class _CodeViewState extends State<_CodeView> {
-  late List<String> _lines;
+  List<String> _lines = const <String>[''];
   double _maxBaseLineWidth = 0.0;
+  List<List<CodeHighlightSegment>>? _highlightedLines;
+  int _highlightGeneration = 0;
 
-  void _recomputeLines() {
-    final source = widget.text;
-    final List<String> lines;
-    if (source.isEmpty) {
-      lines = const <String>[''];
-    } else {
-      final split = source.split('\n');
-      if (source.endsWith('\n') && split.length > 1) {
-        split.removeLast();
-      }
-      lines = split;
+  @override
+  void initState() {
+    super.initState();
+    _rebuildHighlights();
+  }
+
+  @override
+  void didUpdateWidget(_CodeView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text ||
+        oldWidget.fileName != widget.fileName ||
+        oldWidget.filePath != widget.filePath) {
+      _rebuildHighlights();
     }
+  }
+
+  void _rebuildHighlights() {
+    final generation = ++_highlightGeneration;
+    final lines = splitCodeLines(widget.text);
     var maxWidth = 0.0;
     for (final line in lines) {
       final w = _estimateLineWidth(line, 8.2);
@@ -1941,20 +2139,26 @@ class _CodeViewState extends State<_CodeView> {
     }
     _lines = lines;
     _maxBaseLineWidth = maxWidth;
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _recomputeLines();
-  }
-
-  @override
-  void didUpdateWidget(_CodeView oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text) {
-      _recomputeLines();
+    final language =
+        resolveCodeLanguage(widget.fileName) ??
+        resolveCodeLanguage(widget.filePath);
+    if (language == null) {
+      _highlightedLines = null;
+      return;
     }
+    if (_lines.length <= kSyncHighlightLineLimit) {
+      _highlightedLines = highlightCodeLines(widget.text, language);
+      return;
+    }
+    _highlightedLines = null;
+    unawaited(
+      highlightCodeLinesAsync(widget.text, language).then((result) {
+        if (!mounted || generation != _highlightGeneration) {
+          return;
+        }
+        setState(() => _highlightedLines = result);
+      }),
+    );
   }
 
   @override
@@ -1965,7 +2169,9 @@ class _CodeViewState extends State<_CodeView> {
     final muted = palette.mutedForegroundFor(brightness);
     final accent = palette.accentFor(brightness);
     final onAccent = palette.onAccentFor(brightness);
+    final syntaxTheme = CodeSyntaxTheme.fromPalette(palette, brightness);
     final lines = _lines;
+    final highlighted = _highlightedLines;
     final digits = lines.length.toString().length;
     final textScale = MediaQuery.textScalerOf(context).scale(12) / 12;
     final hasComments = widget.commentCountsByLine.isNotEmpty;
@@ -1974,6 +2180,7 @@ class _CodeViewState extends State<_CodeView> {
       digits * 9.0 * textScale + (hasComments ? 44.0 : 24.0),
     );
     final maxLineWidth = _maxBaseLineWidth * textScale;
+    final codeBaseStyle = _monoStyle(foreground, 12);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -2066,6 +2273,7 @@ class _CodeViewState extends State<_CodeView> {
                                       style: _monoStyle(
                                         commentCount > 0 ? accent : muted,
                                         12,
+                                        tabularFigures: true,
                                       ),
                                     ),
                                   ],
@@ -2075,11 +2283,20 @@ class _CodeViewState extends State<_CodeView> {
                           ),
                         ),
                         Expanded(
-                          child: Text(
-                            lineText.isEmpty ? ' ' : lineText,
-                            softWrap: false,
-                            style: _monoStyle(foreground, 12),
-                          ),
+                          child: highlighted != null && index < highlighted.length
+                              ? Text.rich(
+                                  buildHighlightedCodeSpan(
+                                    segments: highlighted[index],
+                                    theme: syntaxTheme,
+                                    baseStyle: codeBaseStyle,
+                                  ),
+                                  softWrap: false,
+                                )
+                              : Text(
+                                  lineText.isEmpty ? ' ' : lineText,
+                                  softWrap: false,
+                                  style: codeBaseStyle,
+                                ),
                         ),
                       ],
                     ),

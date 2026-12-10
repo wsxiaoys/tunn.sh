@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/netcheck_result.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
@@ -512,7 +513,11 @@ class _LabeledValue extends StatelessWidget {
               value,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: base?.copyWith(fontFamily: 'monospace', color: valueColor),
+              style: base?.copyWith(
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
+                color: valueColor,
+              ),
             ),
           ),
           ?trailing,
@@ -621,7 +626,10 @@ class _NodePingCard extends StatelessWidget {
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: summaryColor ?? scheme.onSurfaceVariant,
                             fontFamily: ping.phase == _PingPhase.done
-                                ? 'monospace'
+                                ? kMonospaceFontFamily
+                                : null,
+                            fontFamilyFallback: ping.phase == _PingPhase.done
+                                ? kMonospaceFontFallback
                                 : null,
                           ),
                         ),
@@ -754,7 +762,10 @@ class _RouteRow extends StatelessWidget {
     final muted = theme.textTheme.bodySmall?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
     );
-    final mono = theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace');
+    final mono = theme.textTheme.bodySmall?.copyWith(
+      fontFamily: kMonospaceFontFamily,
+      fontFamilyFallback: kMonospaceFontFallback,
+    );
     final result = this.result;
     final status = result?.status ?? 'missing';
     final statusColor = switch (status) {
@@ -861,7 +872,8 @@ class _RelayHostKeyCard extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.bodySmall?.copyWith(
-                      fontFamily: 'monospace',
+                      fontFamily: kMonospaceFontFamily,
+                      fontFamilyFallback: kMonospaceFontFallback,
                     ),
                   ),
                 ],

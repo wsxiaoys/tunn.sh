@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
@@ -143,7 +144,8 @@ class _TerminalFileSheetState extends State<TerminalFileSheet> {
             Text(
               pathLabel,
               style: theme.textTheme.bodyMedium?.copyWith(
-                fontFamily: 'monospace',
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
               ),
               maxLines: 3,
               overflow: TextOverflow.ellipsis,

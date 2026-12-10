@@ -214,6 +214,7 @@ class _TerminalAppearanceControls extends StatelessWidget {
             r'  ~/tunn  ❯ git status',
             style: TextStyle(
               fontFamily: controller.terminalFont.fontFamily,
+              fontFamilyFallback: controller.terminalFont.fontFamilyFallback,
               fontSize: controller.terminalFontSize,
               color: colorScheme.onSurface,
               letterSpacing: 0,

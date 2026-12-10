@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
@@ -125,7 +126,8 @@ class TerminalFilesChangesView extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: muted,
-                fontFamily: 'monospace',
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
                 fontSize: 11,
               ),
             ),
@@ -252,7 +254,8 @@ class TerminalGitMarkBadge extends StatelessWidget {
           color: color,
           fontSize: 12,
           fontWeight: FontWeight.w800,
-          fontFamily: 'monospace',
+          fontFamily: kMonospaceFontFamily,
+          fontFamilyFallback: kMonospaceFontFallback,
         ),
       ),
     );

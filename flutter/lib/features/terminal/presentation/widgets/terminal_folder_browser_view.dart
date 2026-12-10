@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
@@ -363,7 +364,8 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: muted,
-                    fontFamily: 'monospace',
+                    fontFamily: kMonospaceFontFamily,
+                    fontFamilyFallback: kMonospaceFontFallback,
                     fontSize: 12,
                   ),
                 ),
@@ -404,7 +406,8 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                         style: TextStyle(
                           color: foreground,
                           fontSize: 13,
-                          fontFamily: 'monospace',
+                          fontFamily: kMonospaceFontFamily,
+                          fontFamilyFallback: kMonospaceFontFallback,
                         ),
                         decoration: InputDecoration(
                           hintText: 'New folder name',
@@ -576,7 +579,8 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
               '..',
               style: TextStyle(
                 color: foreground,
-                fontFamily: 'monospace',
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
                 fontSize: 13,
               ),
             ),
