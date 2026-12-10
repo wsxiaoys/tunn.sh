@@ -193,7 +193,7 @@ void main() {
         updatedField.controller!.text,
         matches(
           RegExp(
-            r'^/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/clip\.png $',
+            r'^~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/clip\.png $',
           ),
         ),
       );
