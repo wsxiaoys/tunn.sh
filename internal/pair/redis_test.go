@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,6 +67,30 @@ func waitPending(t *testing.T, l *Link) Claim {
 			t.Fatal("no pending claim")
 		}
 	}
+}
+
+// firstReadHook closes firstRead once, after the first completed GET command
+// observed while armed.
+type firstReadHook struct {
+	armed     atomic.Bool
+	firstRead chan struct{}
+	once      sync.Once
+}
+
+func (h *firstReadHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *firstReadHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if h.armed.Load() && cmd.Name() == "get" {
+			h.once.Do(func() { close(h.firstRead) })
+		}
+		return err
+	}
+}
+
+func (h *firstReadHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
 }
 
 func recvClaim(t *testing.T, got <-chan claimed) claimed {
@@ -261,18 +287,46 @@ func TestRedisApprovalWakesClaimer(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
 	changed := make(chan struct{})
-	watch := func() <-chan struct{} { return changed }
-	edge := func() *Registry {
+	hook := &firstReadHook{firstRead: make(chan struct{})}
+	// s.watch() is taken before the read (redis.go), so changed is already
+	// captured as the loop's wake. Arming the hook here means the next
+	// completed GET on b is the loop's first read (the CAS GET ran before
+	// arming). Once firstRead closes, the loop either is already parked on wake
+	// or will reach the select with wake already captured — so closing changed
+	// after Approve is never missed, and the first read cannot itself resolve
+	// the claim because Approve has not run yet.
+	var (
+		watched   = make(chan struct{})
+		watchOnce sync.Once
+	)
+	watch := func() <-chan struct{} {
+		watchOnce.Do(func() {
+			hook.armed.Store(true)
+			close(watched)
+		})
+		return changed
+	}
+	edge := func(h redis.Hook) *Registry {
 		c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		if h != nil {
+			c.AddHook(h)
+		}
 		t.Cleanup(func() { c.Close() })
 		r := NewRedis(c, watch)
 		r.links.(*redisLinks).poll = time.Hour
 		return r
 	}
-	a, b := edge(), edge()
+	a, b := edge(nil), edge(hook)
 	l := a.Create("room-1", KindDevice)
 	got := claimAsync(context.Background(), b, l.Secret, Claim{Kind: KindDevice, Key: "k"})
 	waitPending(t, l)
+	// Park the claimer on the change feed before approving. Without this gate a
+	// loaded runner can resume the claim goroutine only after Approve has
+	// written the result, so its FIRST read resolves the claim and the "must not
+	// resolve before the room change" window below fails even though the change
+	// feed is doing its job.
+	<-watched
+	<-hook.firstRead
 	if err := l.Approve(func(Claim) (string, error) { return "chrome-macos", nil }); err != nil {
 		t.Fatal(err)
 	}

@@ -300,6 +300,7 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
 		UpgradeCooldown: 20 * time.Millisecond,
+		UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
 		OnRoute:         func(rt Route) { routes <- rt },
 	}, tr)
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
@@ -373,6 +374,7 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
 		UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
 		UpgradeCooldown: 20 * time.Millisecond,
+		UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
 		OnRoute:         func(rt Route) { routes <- rt },
 	}, tr)
 
