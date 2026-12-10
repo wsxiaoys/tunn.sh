@@ -70,6 +70,12 @@ func writeStatus(w io.Writer, st node.DaemonStatus) {
 		fmt.Fprintf(w, "tunn node: reconnecting (pid %d%s)\n", st.PID, retrySuffix(st.RetryIn))
 		if st.LastError != "" {
 			fmt.Fprintf(w, "  error:   %s\n", st.LastError)
+			if err := node.CheckIdentity(node.Config{
+				Server: st.Relay,
+				SSH:    strings.Fields(os.Getenv("TUNN_SSH")),
+			}); err != nil {
+				fmt.Fprintf(w, "  hint:    %s\n", err)
+			}
 		}
 		if st.Relay != "" || st.Transport != "" {
 			fmt.Fprintf(w, "  relay:   %s\n", relayLine(st))

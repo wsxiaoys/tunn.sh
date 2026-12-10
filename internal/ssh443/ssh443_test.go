@@ -2,7 +2,10 @@ package ssh443
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
 
 // shrinkHandshakeTimeout lowers the package handshakeTimeout for one test, so a
@@ -189,4 +195,123 @@ func TestExpandHome(t *testing.T) {
 	if got, want := expandHome("/abs/key"), "/abs/key"; got != want {
 		t.Errorf("expandHome(/abs/key) = %q, want %q", got, want)
 	}
+}
+
+func startTestAgent(t *testing.T, keys ...any) string {
+	t.Helper()
+	kr := agent.NewKeyring()
+	for _, k := range keys {
+		if err := kr.Add(agent.AddedKey{PrivateKey: k}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sock := filepath.Join(t.TempDir(), "agent.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = agent.ServeAgent(kr, c)
+			}(c)
+		}
+	}()
+	return sock
+}
+
+func writeTestKey(t *testing.T, priv ed25519.PrivateKey, passphrase []byte) string {
+	t.Helper()
+	var (
+		block *pem.Block
+		err   error
+	)
+	if len(passphrase) > 0 {
+		block, err = ssh.MarshalPrivateKeyWithPassphrase(priv, "", passphrase)
+	} else {
+		block, err = ssh.MarshalPrivateKey(priv, "")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCheckIdentity(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encPath := writeTestKey(t, priv, []byte("secret"))
+	plainPath := writeTestKey(t, priv, nil)
+
+	t.Run("encrypted without agent", func(t *testing.T) {
+		t.Setenv("SSH_AUTH_SOCK", "")
+		err := CheckIdentity(encPath)
+		var perr *PassphraseProtectedError
+		if !errors.As(err, &perr) {
+			t.Fatalf("CheckIdentity(encrypted) = %v, want *PassphraseProtectedError", err)
+		}
+		if perr.Path != encPath {
+			t.Errorf("Path = %q, want %q", perr.Path, encPath)
+		}
+		if !strings.Contains(err.Error(), "passphrase-protected; tunn cannot unlock it unattended") {
+			t.Errorf("error = %q, missing actionable phrase", err.Error())
+		}
+		// Explicit-identity SignersFromEnv routes through the same typed error.
+		if _, serr := SignersFromEnv(encPath); !errors.As(serr, &perr) {
+			t.Fatalf("SignersFromEnv(encrypted) = %v, want *PassphraseProtectedError", serr)
+		}
+	})
+
+	t.Run("unencrypted", func(t *testing.T) {
+		t.Setenv("SSH_AUTH_SOCK", "")
+		if err := CheckIdentity(plainPath); err != nil {
+			t.Fatalf("CheckIdentity(unencrypted) = %v, want nil", err)
+		}
+	})
+
+	t.Run("encrypted with matching key in agent", func(t *testing.T) {
+		sock := startTestAgent(t, priv)
+		t.Setenv("SSH_AUTH_SOCK", sock)
+		if err := CheckIdentity(encPath); err != nil {
+			t.Fatalf("CheckIdentity(encrypted + agent) = %v, want nil", err)
+		}
+		signers, err := SignersFromEnv(encPath)
+		if err != nil || len(signers) != 1 {
+			t.Fatalf("SignersFromEnv(encrypted + agent) = (%d signers, %v), want (1, nil)", len(signers), err)
+		}
+	})
+
+	t.Run("encrypted with different key in agent", func(t *testing.T) {
+		sock := startTestAgent(t, otherPriv)
+		t.Setenv("SSH_AUTH_SOCK", sock)
+		err := CheckIdentity(encPath)
+		var perr *PassphraseProtectedError
+		if !errors.As(err, &perr) {
+			t.Fatalf("CheckIdentity(encrypted + wrong agent key) = %v, want *PassphraseProtectedError", err)
+		}
+	})
+
+	t.Run("missing path returns nil", func(t *testing.T) {
+		t.Setenv("SSH_AUTH_SOCK", "")
+		if err := CheckIdentity(filepath.Join(t.TempDir(), "does-not-exist")); err != nil {
+			t.Fatalf("CheckIdentity(missing) = %v, want nil", err)
+		}
+	})
 }

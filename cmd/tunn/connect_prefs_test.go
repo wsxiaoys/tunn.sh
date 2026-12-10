@@ -3,14 +3,20 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/skill"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sshconfig"
 )
 
@@ -89,5 +95,52 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	gotPrefs, err := prefs.Load(dataDir)
 	if err != nil || gotPrefs != (prefs.Prefs{}) {
 		t.Fatalf("saved prefs = %+v, err=%v", gotPrefs, err)
+	}
+}
+
+func TestConnectRefusesEncryptedIdentity(t *testing.T) {
+	statusEnv(t)
+	t.Setenv("SSH_AUTH_SOCK", "")
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "", []byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TUNN_SSH", "ssh -i "+keyPath)
+
+	origShell, origSetup, origDaemon := chooseShell, chooseSetup, installDaemon
+	t.Cleanup(func() {
+		chooseShell, chooseSetup, installDaemon = origShell, origSetup, origDaemon
+	})
+	daemonCalls := 0
+	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+		daemonCalls++
+		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
+	}
+	chooseShell = func(string) (string, bool, error) {
+		return "", true, nil
+	}
+	chooseSetup = func(prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+		return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}, true, false, nil
+	}
+
+	var out, errb strings.Builder
+	if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != exitErr {
+		t.Fatalf("connect exit = %d, want %d (stderr %q)", code, exitErr, errb.String())
+	}
+	if daemonCalls != 0 {
+		t.Errorf("installDaemon called %d times, want 0", daemonCalls)
+	}
+	want := (&ssh443.PassphraseProtectedError{Path: keyPath}).Error()
+	if !strings.Contains(errb.String(), want) {
+		t.Errorf("stderr = %q, want %q", errb.String(), want)
 	}
 }

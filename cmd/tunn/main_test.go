@@ -4,7 +4,10 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/node"
+	"tunn.sh/internal/ssh443"
 )
 
 // usage() must advertise both new verbs.
@@ -199,6 +205,73 @@ func TestWriteStatusReconnecting(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("status output missing %q:\n%s", want, got)
 		}
+	}
+}
+
+// Reconnecting status adds a hint line when the resolved identity key is
+// encrypted and unavailable in ssh-agent, and leaves output unchanged for an
+// unencrypted key.
+func TestWriteStatusReconnectingIdentityHint(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "", []byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainBlock, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	encKey := filepath.Join(dir, "id_enc")
+	plainKey := filepath.Join(dir, "id_plain")
+	if err := os.WriteFile(encKey, pem.EncodeToMemory(encBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plainKey, pem.EncodeToMemory(plainBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		keyPath  string
+		wantHint bool
+	}{
+		{name: "encrypted key prints hint", keyPath: encKey, wantHint: true},
+		{name: "unencrypted key omits hint", keyPath: plainKey, wantHint: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SSH_AUTH_SOCK", "")
+			t.Setenv("TUNN_SSH", "ssh -i "+tc.keyPath)
+
+			var b strings.Builder
+			writeStatus(&b, node.DaemonStatus{
+				Running:   true,
+				PID:       48210,
+				State:     "reconnecting",
+				Relay:     "tunn.sh",
+				Transport: ":22",
+				LastError: "ssh: exit status 255",
+				RetryIn:   "8s",
+				Mode:      "detached",
+				LogPath:   "/opt/data/.local/state/tunn.sh/daemon.log",
+				Binary:    "/opt/data/.cache/tunn.sh/tunn",
+			})
+			got := b.String()
+			wantLine := "  hint:    " + (&ssh443.PassphraseProtectedError{Path: tc.keyPath}).Error()
+			if tc.wantHint {
+				if !strings.Contains(got, wantLine) {
+					t.Errorf("status output missing hint line %q:\n%s", wantLine, got)
+				}
+			} else {
+				if strings.Contains(got, "hint:") {
+					t.Errorf("status output unexpectedly contained hint:\n%s", got)
+				}
+			}
+		})
 	}
 }
 

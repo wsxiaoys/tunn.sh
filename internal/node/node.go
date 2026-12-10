@@ -31,6 +31,7 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/selfupdate"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/stun"
 )
 
@@ -246,6 +247,9 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer lock.release()
+	if err := CheckIdentity(cfg); err != nil {
+		return &FatalError{Msg: err.Error()}
+	}
 	// Live runtime state: once we hold the lock we own $state/daemon.json and
 	// remove it on a clean exit, so a stopped daemon leaves no stale file for
 	// Status to misread (it reads the file only while the flock is held).
@@ -525,6 +529,16 @@ func sshArgs(cfg Config, fallback bool) []string {
 		[]string{"-s", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"},
 		[]string{proto.Subsystem},
 	)
+}
+
+// CheckIdentity verifies that the SSH identity key stock ssh would use for
+// cfg.Server is usable unattended (unencrypted or loaded in ssh-agent).
+func CheckIdentity(cfg Config) error {
+	host, port := splitServer(cfg.Server)
+	if host == "" {
+		return nil
+	}
+	return ssh443.CheckIdentity(ssh443.ResolveIdentity(cfg.SSH, host, port))
 }
 
 // RelayHost is the relay's ssh host (no port) from a "host[:port]" server
