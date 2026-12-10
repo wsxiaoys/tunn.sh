@@ -375,7 +375,9 @@ object TunnNotificationHelper {
 
     /**
      * Extracts a `tunn://inbox` deep link from a Live Status notification tap
-     * ([EXTRA_OPEN_INBOX]) or a `tunn://inbox` URI launch intent.
+     * ([EXTRA_OPEN_INBOX]) or a `tunn://inbox` URI launch intent, or an
+     * `https://tunn.sh/app` pairing App Link URI (verbatim, preserving the
+     * `#fragment`).
      */
     fun extractDeepLink(intent: Intent?): String? {
         if (intent == null) return null
@@ -388,6 +390,13 @@ object TunnNotificationHelper {
             uri.host.equals("inbox", ignoreCase = true)
         ) {
             return "tunn://inbox"
+        }
+        if (uri != null &&
+            uri.scheme.equals("https", ignoreCase = true) &&
+            uri.host.equals("tunn.sh", ignoreCase = true) &&
+            (uri.path == "/app" || uri.path == "/app/")
+        ) {
+            return uri.toString()
         }
         return null
     }
