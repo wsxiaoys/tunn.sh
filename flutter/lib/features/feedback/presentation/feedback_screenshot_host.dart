@@ -302,6 +302,7 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
     final fg = palette.foregroundFor(b);
     final muted = palette.mutedForegroundFor(b);
     final accent = palette.accentFor(b);
+    final onAccent = palette.onAccentFor(b);
     final label = screenshotCount <= 1
         ? 'Send feedback?'
         : 'Send $screenshotCount screenshots?';
@@ -315,47 +316,49 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
         side: BorderSide(color: border),
       ),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
+        padding: const EdgeInsets.fromLTRB(18, 10, 12, 10),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.feedback_outlined, size: 18, color: accent),
-            const SizedBox(width: 8),
+            Icon(Icons.feedback_outlined, size: 22, color: accent),
+            const SizedBox(width: 10),
             Flexible(
               child: Text(
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
+                style: theme.textTheme.bodyMedium?.copyWith(
                   color: fg,
-                  fontWeight: FontWeight.w500,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ),
-            const SizedBox(width: 8),
-            OutlinedButton(
+            const SizedBox(width: 16),
+            FilledButton(
               key: const ValueKey('feedback-pill-share'),
               onPressed: onShare,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: fg,
-                side: BorderSide(color: border),
-                padding: const EdgeInsets.symmetric(horizontal: 12),
+              style: FilledButton.styleFrom(
+                backgroundColor: accent,
+                foregroundColor: onAccent,
+                textStyle: theme.textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 18),
                 minimumSize: const Size(0, 44),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                shape: const StadiumBorder(),
               ),
               child: const Text('Share'),
             ),
-            const SizedBox(width: 2),
+            const SizedBox(width: 8),
             Semantics(
               label: 'Dismiss',
               button: true,
               child: IconButton(
                 key: const ValueKey('feedback-pill-dismiss'),
                 onPressed: onDismiss,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.all(6),
-                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                icon: Icon(Icons.close_rounded, size: 18, color: muted),
+                padding: const EdgeInsets.all(8),
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+                icon: Icon(Icons.close_rounded, size: 20, color: muted),
               ),
             ),
           ],
