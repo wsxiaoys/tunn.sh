@@ -95,10 +95,6 @@ class TerminalPage extends StatefulWidget {
     super.key,
   });
 
-  static const Key devPreviewOffstageKey = Key(
-    'terminal_page_dev_preview_offstage',
-  );
-
   final TerminalWorkspaceController workspace;
   final ThemeController themeController;
   final SftpRepository sftpRepository;
@@ -181,11 +177,14 @@ class _TerminalPageState extends State<TerminalPage>
   String _lastComposeText = '';
   late Listenable _paneListenable;
   String? _devPreviewNodeId;
-  TerminalDevPreviewSession? _devPreviewSession;
+  ValueNotifier<TerminalDevPreviewSession>? _devPreviewSessionNotifier;
   TerminalDevPreviewWebViewBridge? _devPreviewBridge;
-  bool _devPreviewMinimized = false;
+  bool _devPreviewRouteOpen = false;
+  bool _minimizingDevPreview = false;
   bool _sendingDevPreviewComments = false;
-  Key _devPreviewOverlayKey = UniqueKey();
+
+  TerminalDevPreviewSession? get _devPreviewSession =>
+      _devPreviewSessionNotifier?.value;
 
   List<BlockedAgentTarget> get _currentBlockedTargets =>
       widget.blockedTargets?.value ?? const <BlockedAgentTarget>[];
@@ -295,6 +294,8 @@ class _TerminalPageState extends State<TerminalPage>
   @override
   void dispose() {
     _disposeDevPreviewBridge();
+    _devPreviewSessionNotifier?.dispose();
+    _devPreviewSessionNotifier = null;
     _recentScreenshotTimer?.cancel();
     unawaited(_screenshotSub?.cancel());
     WidgetsBinding.instance.removeObserver(this);
@@ -550,7 +551,7 @@ class _TerminalPageState extends State<TerminalPage>
   void _openDevPreview(String resolvedUrl) {
     final activeSession = widget.workspace.activeSession;
     final factory = widget.devPreviewBridgeFactory;
-    if (activeSession == null || factory == null) {
+    if (activeSession == null || factory == null || _devPreviewRouteOpen) {
       return;
     }
     final parsed = TerminalDevPreviewSession.fromUrl(
@@ -570,11 +571,15 @@ class _TerminalPageState extends State<TerminalPage>
     }
     if (_devPreviewNodeId == nodeId &&
         _devPreviewBridge != null &&
+        _devPreviewSessionNotifier != null &&
         _devPreviewSession?.url == parsed.url) {
-      setState(() {
-        _devPreviewSession = parsed;
-        _devPreviewMinimized = false;
-      });
+      _devPreviewSessionNotifier!.value = _devPreviewSession!.copyWith(
+        nodeName: parsed.nodeName,
+        port: parsed.port,
+        path: parsed.path,
+        scheme: parsed.scheme,
+      );
+      unawaited(_pushDevPreviewRoute());
       return;
     }
     _disposeDevPreviewBridge();
@@ -583,13 +588,48 @@ class _TerminalPageState extends State<TerminalPage>
       onUrlChanged: (nextUrl) =>
           _handleDevPreviewUrlChanged(nodeId, fallbackName, nextUrl),
     );
-    setState(() {
-      _devPreviewNodeId = nodeId;
-      _devPreviewSession = parsed;
-      _devPreviewBridge = bridge;
-      _devPreviewMinimized = false;
-      _devPreviewOverlayKey = UniqueKey();
-    });
+    _devPreviewNodeId = nodeId;
+    _devPreviewSessionNotifier = ValueNotifier<TerminalDevPreviewSession>(
+      parsed,
+    );
+    _devPreviewBridge = bridge;
+    unawaited(_pushDevPreviewRoute());
+  }
+
+  Future<void> _pushDevPreviewRoute() async {
+    final notifier = _devPreviewSessionNotifier;
+    if (notifier == null || _devPreviewRouteOpen || !mounted) {
+      return;
+    }
+    _devPreviewRouteOpen = true;
+    final minimized = await showTerminalDevPreview(
+      context: context,
+      sessionListenable: notifier,
+      palette: widget.themeController.palette,
+      brightness: Theme.of(context).brightness,
+      bridge: _devPreviewBridge,
+      onFloat: () => unawaited(_minimizeDevPreview()),
+      onOpenInBrowser: widget.onOpenBrowserUrl == null
+          ? null
+          : () {
+              final url = _devPreviewSession?.url;
+              if (url != null) {
+                widget.onOpenBrowserUrl!(url);
+              }
+            },
+      onCaptureScreenshot: _captureDevPreviewScreenshot,
+      onSendComments: _sendDevPreviewComments,
+      onCommentsChanged: _handleDevPreviewCommentsChanged,
+    );
+    _devPreviewRouteOpen = false;
+    if (!mounted) {
+      return;
+    }
+    if (minimized) {
+      _focusTerminalIfDirect();
+    } else {
+      _closeDevPreview();
+    }
   }
 
   void _handleDevPreviewUrlChanged(
@@ -597,9 +637,8 @@ class _TerminalPageState extends State<TerminalPage>
     String fallbackNodeName,
     String nextUrl,
   ) {
-    if (!mounted ||
-        _devPreviewNodeId != nodeId ||
-        _devPreviewSession == null) {
+    final notifier = _devPreviewSessionNotifier;
+    if (!mounted || _devPreviewNodeId != nodeId || notifier == null) {
       return;
     }
     final updated = TerminalDevPreviewSession.fromUrl(
@@ -609,51 +648,71 @@ class _TerminalPageState extends State<TerminalPage>
     if (updated == null) {
       return;
     }
-    setState(() {
-      _devPreviewSession = _devPreviewSession!.copyWith(
-        nodeName: updated.nodeName,
-        port: updated.port,
-        path: updated.path,
-        scheme: updated.scheme,
-      );
-    });
+    notifier.value = notifier.value.copyWith(
+      nodeName: updated.nodeName,
+      port: updated.port,
+      path: updated.path,
+      scheme: updated.scheme,
+    );
+  }
+
+  void _handleDevPreviewCommentsChanged(
+    List<TerminalDevPreviewComment> comments,
+  ) {
+    final notifier = _devPreviewSessionNotifier;
+    if (notifier == null) {
+      return;
+    }
+    notifier.value = notifier.value.copyWith(
+      comments: List<TerminalDevPreviewComment>.unmodifiable(comments),
+    );
   }
 
   Future<void> _minimizeDevPreview() async {
+    if (_minimizingDevPreview) {
+      return;
+    }
     final session = _devPreviewSession;
     final nodeId = _devPreviewNodeId;
     if (session == null || nodeId == null) {
       return;
     }
-    Uint8List? snapshot;
+    _minimizingDevPreview = true;
     try {
-      snapshot = await _devPreviewBridge?.takeSnapshot();
-    } catch (_) {
-      snapshot = null;
+      Uint8List? snapshot;
+      try {
+        snapshot = await _devPreviewBridge?.takeSnapshot();
+      } catch (_) {
+        snapshot = null;
+      }
+      if (!mounted ||
+          _devPreviewSession == null ||
+          _devPreviewNodeId != nodeId) {
+        return;
+      }
+      final latest = _devPreviewSession!;
+      widget.workspace.floatingWindows.floatItem(
+        TerminalFloatingItem(
+          id: TerminalFloatingItem.idForDevPreview(latest.hostLabel),
+          nodeId: nodeId,
+          path: latest.url,
+          title: ':${latest.port} · ${latest.nodeName}',
+          subtitle: latest.url,
+          floatedAt: DateTime.now(),
+          kind: TerminalFloatingItemKind.devPreview,
+          previewUrl: latest.url,
+          hmrConnected: latest.hmrConnected,
+          cachedImageBytes: snapshot,
+        ),
+      );
+      if (_devPreviewRouteOpen && mounted) {
+        Navigator.of(context).pop(true);
+      } else {
+        _focusTerminalIfDirect();
+      }
+    } finally {
+      _minimizingDevPreview = false;
     }
-    if (!mounted ||
-        _devPreviewSession == null ||
-        _devPreviewNodeId != nodeId) {
-      return;
-    }
-    setState(() {
-      _devPreviewMinimized = true;
-    });
-    widget.workspace.floatingWindows.floatItem(
-      TerminalFloatingItem(
-        id: TerminalFloatingItem.idForDevPreview(session.hostLabel),
-        nodeId: nodeId,
-        path: session.url,
-        title: ':${session.port} · ${session.nodeName}',
-        subtitle: session.url,
-        floatedAt: DateTime.now(),
-        kind: TerminalFloatingItemKind.devPreview,
-        previewUrl: session.url,
-        hmrConnected: session.hmrConnected,
-        cachedImageBytes: snapshot,
-      ),
-    );
-    _focusTerminalIfDirect();
   }
 
   void _closeDevPreview({bool removeFloatingItem = true}) {
@@ -666,18 +725,11 @@ class _TerminalPageState extends State<TerminalPage>
       }
     }
     _disposeDevPreviewBridge();
-    if (!mounted) {
-      _devPreviewNodeId = null;
-      _devPreviewSession = null;
-      _devPreviewMinimized = false;
-      return;
+    _devPreviewNodeId = null;
+    _devPreviewSessionNotifier = null;
+    if (mounted) {
+      _focusTerminalIfDirect();
     }
-    setState(() {
-      _devPreviewNodeId = null;
-      _devPreviewSession = null;
-      _devPreviewMinimized = false;
-    });
-    _focusTerminalIfDirect();
   }
 
   Future<TerminalDevPreviewComment?> _captureDevPreviewScreenshot() async {
@@ -785,6 +837,7 @@ class _TerminalPageState extends State<TerminalPage>
       final prompt = session
           .copyWith(comments: comments)
           .formatAgentCommentsPrompt(uploadedScreenshotPaths: uploadedPaths);
+      _handleDevPreviewCommentsChanged(const <TerminalDevPreviewComment>[]);
       await _minimizeDevPreview();
       if (!mounted) {
         return false;
@@ -975,7 +1028,7 @@ class _TerminalPageState extends State<TerminalPage>
       return override();
     }
     if (_devPreviewSession != null &&
-        !_devPreviewMinimized &&
+        _devPreviewRouteOpen &&
         _devPreviewBridge != null &&
         _devPreviewNodeId == widget.workspace.activeSession?.host.id) {
       try {
@@ -1358,10 +1411,10 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
     if (taken.isDevPreview) {
-      if (_devPreviewSession != null && _devPreviewNodeId == session.host.id) {
-        setState(() {
-          _devPreviewMinimized = false;
-        });
+      if (_devPreviewSessionNotifier != null &&
+          _devPreviewBridge != null &&
+          _devPreviewNodeId == session.host.id) {
+        unawaited(_pushDevPreviewRoute());
       } else if (taken.previewUrl != null && taken.previewUrl!.isNotEmpty) {
         _openDevPreview(taken.previewUrl!);
       }
@@ -1384,7 +1437,8 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
     if (mounted &&
-        _devPreviewMinimized &&
+        _devPreviewSession != null &&
+        !_devPreviewRouteOpen &&
         _devPreviewNodeId == session.host.id &&
         !widget.workspace.floatingWindows
             .itemsForNode(session.host.id)
@@ -1476,12 +1530,9 @@ class _TerminalPageState extends State<TerminalPage>
                   !activeSession.isSwitchingTab &&
                   blockedTargets.isNotEmpty &&
                   widget.onSelectBlockedTarget != null;
-              return Stack(
-                fit: StackFit.expand,
-                children: [
-                  SafeArea(
-                    child: Column(
-                      children: [
+              return SafeArea(
+                child: Column(
+                  children: [
                         TerminalHeader(
                           session: activeSession,
                           palette: palette,
@@ -1642,35 +1693,7 @@ class _TerminalPageState extends State<TerminalPage>
                         ),
                       ],
                     ),
-                  ),
-                  if (_devPreviewSession != null)
-                    Offstage(
-                      key: TerminalPage.devPreviewOffstageKey,
-                      offstage:
-                          _devPreviewMinimized ||
-                          _devPreviewNodeId != activeSession.host.id,
-                      child: TerminalDevPreviewOverlay(
-                        key: _devPreviewOverlayKey,
-                        session: _devPreviewSession!,
-                        palette: palette,
-                        brightness: brightness,
-                        bridge: _devPreviewBridge,
-                        onFloat: () => unawaited(_minimizeDevPreview()),
-                        onOpenInBrowser: widget.onOpenBrowserUrl == null
-                            ? null
-                            : () {
-                                final url = _devPreviewSession?.url;
-                                if (url != null) {
-                                  widget.onOpenBrowserUrl!(url);
-                                }
-                              },
-                        onClose: _closeDevPreview,
-                        onCaptureScreenshot: _captureDevPreviewScreenshot,
-                        onSendComments: _sendDevPreviewComments,
-                      ),
-                    ),
-                ],
-              );
+                  );
             },
           ),
           ),
