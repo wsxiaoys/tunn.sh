@@ -44,24 +44,25 @@ Future<bool> showTerminalDevPreview({
   onSendComments,
   Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot,
   ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
+  ValueChanged<MaterialPageRoute<bool>>? onRouteCreated,
 }) async {
-  final minimized = await Navigator.of(context).push<bool>(
-    MaterialPageRoute<bool>(
-      builder: (_) => TerminalDevPreviewPage(
-        sessionListenable: sessionListenable,
-        palette: palette,
-        brightness: brightness,
-        bridge: bridge,
-        previewBody: previewBody,
-        onReload: onReload,
-        onFloat: onFloat,
-        onOpenInBrowser: onOpenInBrowser,
-        onSendComments: onSendComments,
-        onCaptureScreenshot: onCaptureScreenshot,
-        onCommentsChanged: onCommentsChanged,
-      ),
+  final route = MaterialPageRoute<bool>(
+    builder: (_) => TerminalDevPreviewPage(
+      sessionListenable: sessionListenable,
+      palette: palette,
+      brightness: brightness,
+      bridge: bridge,
+      previewBody: previewBody,
+      onReload: onReload,
+      onFloat: onFloat,
+      onOpenInBrowser: onOpenInBrowser,
+      onSendComments: onSendComments,
+      onCaptureScreenshot: onCaptureScreenshot,
+      onCommentsChanged: onCommentsChanged,
     ),
   );
+  onRouteCreated?.call(route);
+  final minimized = await Navigator.of(context).push<bool>(route);
   return minimized ?? false;
 }
 
@@ -271,13 +272,26 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   bool _pollingPickedElement = false;
   bool _sendingComments = false;
 
+  static int _nextCommentSeqFor(List<TerminalDevPreviewComment> comments) {
+    var maxSeq = comments.length;
+    for (final comment in comments) {
+      if (comment.id.startsWith('comment-')) {
+        final parsed = int.tryParse(comment.id.substring('comment-'.length));
+        if (parsed != null && parsed > maxSeq) {
+          maxSeq = parsed;
+        }
+      }
+    }
+    return maxSeq + 1;
+  }
+
   @override
   void initState() {
     super.initState();
     _comments = List<TerminalDevPreviewComment>.of(
       widget.initialComments ?? widget.session.comments,
     );
-    _nextCommentSeq = _comments.length + 1;
+    _nextCommentSeq = _nextCommentSeqFor(_comments);
     _activeDraft = widget.initialInlineDraft;
     _elementPickerActive = widget.initialElementPickerActive;
     _commentsTrayOpen = widget.initialCommentsTrayOpen && _comments.isNotEmpty;
@@ -882,8 +896,8 @@ class _DevPreviewTopBar extends StatelessWidget {
                   color: muted,
                   onPressed: onReload,
                 ),
-                // Plugs into #756 `TerminalFloatingDock` and keeps the WebView
-                // bridge alive so HMR never drops.
+                // Plugs into #756 `TerminalFloatingDock` and preserves the
+                // WebView bridge and session state across float/restore.
                 _TopBarIconButton(
                   buttonKey: TerminalDevPreviewOverlay.floatButtonKey,
                   icon: Icons.picture_in_picture_alt_rounded,
