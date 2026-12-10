@@ -1632,7 +1632,7 @@ void main() {
 
   group('TerminalPage Dev Preview end-to-end wiring', () {
     testWidgets(
-      'loopback URL opens Dev Preview, floats into #756 dock with snapshot + Offstage, restores, and sends SFTP screenshot prompt',
+      'loopback URL opens Dev Preview route, floats into #756 dock with snapshot, restores, and sends SFTP screenshot prompt',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -1959,6 +1959,68 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
 
         expect(bridgeA.takeSnapshotCount, 0);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'remounting Dev Preview after delete preserves unique comment IDs',
+      (tester) async {
+        const session = TerminalDevPreviewSession(
+          nodeName: 'workstation-a',
+          port: 5173,
+          path: '/',
+        );
+        var persisted = <TerminalDevPreviewComment>[
+          const TerminalDevPreviewComment(
+            id: 'comment-2',
+            selectedText: 'Active Tunnels',
+            selector: '.metric-card:first-child',
+            comment: 'Keep this one',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalDevPreviewOverlay(
+              session: session,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              initialComments: persisted,
+              onCommentsChanged: (next) => persisted = next,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Add a new comment after remounting (as happens after delete -> float -> restore).
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.commentButtonKey));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(TerminalDevPreviewOverlay.inlineCommentInputKey),
+          'Second surviving comment',
+        );
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.inlineCommentSubmitKey),
+        );
+        await tester.pumpAndSettle();
+
+        expect(persisted.map((c) => c.id).toList(), <String>[
+          'comment-2',
+          'comment-3',
+        ]);
+
+        // Open the comments tray and remove comment-2; comment-3 must remain.
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.commentsTrayTriggerKey),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.commentRemoveKeyFor('comment-2')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(persisted.map((c) => c.id).toList(), <String>['comment-3']);
         expect(tester.takeException(), isNull);
       },
     );
