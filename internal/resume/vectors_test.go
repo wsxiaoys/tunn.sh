@@ -16,10 +16,10 @@ var update = flag.Bool("update", false, "rewrite testdata/resume/vectors.json")
 
 const vectorsPath = "../../testdata/resume/vectors.json"
 
-// vectors is the wire contract both ends must agree on byte for byte: the Go
-// engine here and the TypeScript tunnres! client in web/app. web/app's vitest
-// suite reads the same file, so a change to either side that breaks the other
-// fails one of the two tests.
+// vectors records the tunnres! wire contract the resume engine must keep byte
+// for byte: the handshake and every frame encoding exchanged between a node and
+// a caller. A change to the engine that alters any of these must be reflected
+// here (`-update`), or this test fails.
 type vectors struct {
 	Magic      string           `json:"magic"`
 	Version    int              `json:"version"`
@@ -149,7 +149,7 @@ func TestVectors(t *testing.T) {
 		t.Fatalf("%v (run go test ./internal/resume -update)", err)
 	}
 	if !bytes.Equal(got, want) {
-		t.Fatalf("vectors changed; if intended, run go test ./internal/resume -update and update web/app")
+		t.Fatalf("vectors changed; if intended, run go test ./internal/resume -update")
 	}
 }
 
