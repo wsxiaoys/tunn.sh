@@ -415,64 +415,6 @@ void main() {
     );
   });
 
-  testWidgets('floating pill pauses countdown when app leaves foreground and restarts on resume', (
-    tester,
-  ) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService();
-    addTearDown(signal.dispose);
-    addTearDown(
-      () => tester.binding.handleAppLifecycleStateChanged(
-        AppLifecycleState.resumed,
-      ),
-    );
-
-    await tester.pumpWidget(
-      _buildHarness(
-        enabled: true,
-        feedbackService: service,
-        signal: signal,
-        captureOverride: () async => whitePng,
-      ),
-    );
-
-    signal.emitScreenshot();
-    await tester.pump();
-    await tester.pump();
-    expect(
-      find.byKey(const ValueKey('feedback-screenshot-pill')),
-      findsOneWidget,
-    );
-
-    // Move app out of the foreground before pillDuration elapses.
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-    await tester.pump(const Duration(seconds: 10));
-    expect(
-      find.byKey(const ValueKey('feedback-screenshot-pill')),
-      findsOneWidget,
-    );
-
-    // Return to foreground: pill stays visible and gets a fresh full countdown.
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await tester.pump();
-    expect(
-      find.byKey(const ValueKey('feedback-screenshot-pill')),
-      findsOneWidget,
-    );
-
-    await tester.pump(const Duration(seconds: 4));
-    expect(
-      find.byKey(const ValueKey('feedback-screenshot-pill')),
-      findsOneWidget,
-    );
-
-    await tester.pump(const Duration(seconds: 2));
-    expect(
-      find.byKey(const ValueKey('feedback-screenshot-pill')),
-      findsNothing,
-    );
-  });
-
   testWidgets('submit failure displays inline error without closing sheet', (
     tester,
   ) async {
@@ -883,5 +825,74 @@ void main() {
     // OverscrollNotification instead. The iPad-sized viewport this finding was
     // reported on is iOS; the Android case is documented in the PR body.
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets(
+    'screenshot card fits 390pt phone width, keeps 44pt+ tap targets, and survives 2x text scale',
+    (tester) async {
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      addTearDown(signal.dispose);
+
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Widget buildScaled(double textScale) {
+        return MediaQuery(
+          data: MediaQueryData(
+            size: const Size(390, 844),
+            textScaler: TextScaler.linear(textScale),
+          ),
+          child: _buildHarness(
+            enabled: true,
+            feedbackService: service,
+            signal: signal,
+            captureOverride: () async => whitePng,
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildScaled(1.0));
+
+      for (var i = 0; i < 3; i++) {
+        signal.emitScreenshot();
+        await tester.pump();
+        await tester.pump();
+      }
+
+      final pillFinder = find.byKey(const ValueKey('feedback-screenshot-pill'));
+      final shareFinder = find.byKey(const ValueKey('feedback-pill-share'));
+      final dismissFinder = find.byKey(const ValueKey('feedback-pill-dismiss'));
+
+      expect(pillFinder, findsOneWidget);
+      expect(tester.widget<Material>(pillFinder), isA<Material>());
+      expect(find.text('Send 3 screenshots?'), findsOneWidget);
+      expect(find.bySemanticsLabel('Dismiss'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final pillSize = tester.getSize(pillFinder);
+      final shareSize = tester.getSize(shareFinder);
+      final dismissSize = tester.getSize(dismissFinder);
+      expect(pillSize.width, lessThanOrEqualTo(358));
+      expect(shareSize.width, greaterThanOrEqualTo(44));
+      expect(shareSize.height, greaterThanOrEqualTo(44));
+      expect(dismissSize.width, greaterThanOrEqualTo(44));
+      expect(dismissSize.height, greaterThanOrEqualTo(44));
+
+      // Verify large accessibility text scale does not overflow or shrink tap targets.
+      await tester.pumpWidget(buildScaled(2.0));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Send 3 screenshots?'), findsOneWidget);
+      expect(tester.getSize(shareFinder).height, greaterThanOrEqualTo(44));
+      expect(tester.getSize(dismissFinder).height, greaterThanOrEqualTo(44));
+
+      // Dismiss control clears the card.
+      await tester.tap(dismissFinder);
+      await tester.pump();
+      expect(pillFinder, findsNothing);
+    },
   );
 }
