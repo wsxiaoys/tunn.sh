@@ -113,16 +113,19 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     return feedbackJsonResponse({ error: "invalid multipart form data" }, 400);
   }
 
+  let message = "";
   const rawMessage = form.get("message");
-  if (typeof rawMessage !== "string") {
-    return feedbackJsonResponse({ error: "message is required" }, 400);
-  }
-  const message = rawMessage.trim();
-  if (message.length < 1 || message.length > MAX_MESSAGE_LENGTH) {
-    return feedbackJsonResponse(
-      { error: `message must be between 1 and ${MAX_MESSAGE_LENGTH} characters` },
-      400,
-    );
+  if (rawMessage !== null) {
+    if (typeof rawMessage !== "string") {
+      return feedbackJsonResponse({ error: "message must be a string" }, 400);
+    }
+    message = rawMessage.trim();
+    if (message.length > MAX_MESSAGE_LENGTH) {
+      return feedbackJsonResponse(
+        { error: `message must be at most ${MAX_MESSAGE_LENGTH} characters` },
+        400,
+      );
+    }
   }
 
   let contact: string | undefined;
@@ -194,6 +197,13 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     }
   }
 
+  if (message.length === 0 && screenshots.length === 0) {
+    return feedbackJsonResponse(
+      { error: "message or screenshot is required" },
+      400,
+    );
+  }
+
   const fields: DiscordEmbedField[] = [];
   let remainingBudget = MAX_DISCORD_EMBED_TOTAL - EMBED_TITLE.length - message.length;
   const pushField = (name: string, rawValue: string, maxLen: number, inline: boolean) => {
@@ -230,10 +240,12 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
 
   const embed: Record<string, unknown> = {
     title: EMBED_TITLE,
-    description: message,
     color: 0x161616,
     timestamp: new Date().toISOString(),
   };
+  if (message.length > 0) {
+    embed.description = message;
+  }
   if (fields.length > 0) {
     embed.fields = fields;
   }

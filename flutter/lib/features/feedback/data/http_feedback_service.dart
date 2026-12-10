@@ -23,8 +23,10 @@ class HttpFeedbackService implements FeedbackService {
   @override
   Future<void> submit(FeedbackSubmission submission) async {
     final trimmedMessage = submission.message.trim();
-    if (trimmedMessage.isEmpty) {
-      throw const FeedbackException('Please enter a feedback message.');
+    if (trimmedMessage.isEmpty && submission.screenshots.isEmpty) {
+      throw const FeedbackException(
+        'Please enter feedback or attach a screenshot.',
+      );
     }
 
     final boundary = _generateBoundary();

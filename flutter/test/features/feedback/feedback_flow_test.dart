@@ -483,4 +483,37 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('allows submitting screenshot-only feedback without text', (
+    tester,
+  ) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService();
+    addTearDown(signal.dispose);
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: true,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('feedback-submit-button')),
+    );
+    await tester.tap(find.byKey(const ValueKey('feedback-submit-button')));
+    await tester.pumpAndSettle();
+
+    expect(service.submissions, hasLength(1));
+    expect(service.submissions.single.message, isEmpty);
+    expect(service.submissions.single.screenshots, hasLength(1));
+  });
 }

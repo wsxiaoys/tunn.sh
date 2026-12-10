@@ -104,7 +104,8 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
   }
 
   bool get _canSubmit =>
-      !_submitting && _messageController.text.trim().isNotEmpty;
+      !_submitting &&
+      (_messageController.text.trim().isNotEmpty || _screenshots.isNotEmpty);
 
   Future<void> _openRedactionEditor(int index) async {
     if (index < 0 || index >= _screenshots.length) return;

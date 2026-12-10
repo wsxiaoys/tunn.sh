@@ -286,4 +286,24 @@ describe("POST /app/feedback", () => {
     );
     assert.equal(respTotal.status, 413);
   });
+
+  it("allows screenshot-only submission without message text", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "shot.png", {
+      type: "image/png",
+    });
+    const resp = await worker.fetch(
+      makeFeedbackRequest({ message: "   ", screenshot: png }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, 200);
+    const payloadJson = JSON.parse(capturedForm.get("payload_json"));
+    assert.equal(payloadJson.embeds[0].description, undefined);
+    assert.deepEqual(payloadJson.embeds[0].image, { url: "attachment://screenshot.png" });
+  });
 });
