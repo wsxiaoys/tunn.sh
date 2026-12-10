@@ -415,6 +415,64 @@ void main() {
     );
   });
 
+  testWidgets('floating pill pauses countdown when app leaves foreground and restarts on resume', (
+    tester,
+  ) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService();
+    addTearDown(signal.dispose);
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: true,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsOneWidget,
+    );
+
+    // Move app out of the foreground before pillDuration elapses.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 10));
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsOneWidget,
+    );
+
+    // Return to foreground: pill stays visible and gets a fresh full countdown.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsOneWidget,
+    );
+
+    await tester.pump(const Duration(seconds: 4));
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsOneWidget,
+    );
+
+    await tester.pump(const Duration(seconds: 2));
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsNothing,
+    );
+  });
+
   testWidgets('submit failure displays inline error without closing sheet', (
     tester,
   ) async {
@@ -886,7 +944,9 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
       expect(find.text('Send 3 screenshots?'), findsOneWidget);
+      expect(tester.getSize(shareFinder).width, greaterThanOrEqualTo(44));
       expect(tester.getSize(shareFinder).height, greaterThanOrEqualTo(44));
+      expect(tester.getSize(dismissFinder).width, greaterThanOrEqualTo(44));
       expect(tester.getSize(dismissFinder).height, greaterThanOrEqualTo(44));
 
       // Dismiss control clears the card.
