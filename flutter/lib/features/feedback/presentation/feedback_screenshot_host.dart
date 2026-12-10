@@ -63,7 +63,8 @@ class FeedbackScreenshotHost extends StatefulWidget {
   State<FeedbackScreenshotHost> createState() => FeedbackScreenshotHostState();
 }
 
-class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
+class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost>
+    with WidgetsBindingObserver {
   final GlobalKey _boundaryKey = GlobalKey();
   StreamSubscription<void>? _screenshotSub;
   Timer? _pillTimer;
@@ -74,6 +75,7 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _syncSubscription();
   }
 
@@ -91,9 +93,23 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pillTimer?.cancel();
     unawaited(_screenshotSub?.cancel());
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _pillTimer?.cancel();
+      _pillTimer = null;
+      return;
+    }
+    if (_pendingScreenshots.isNotEmpty && widget.enabled && !_sheetOpen) {
+      _pillTimer?.cancel();
+      _pillTimer = Timer(widget.pillDuration, _dismissPill);
+    }
   }
 
   void _syncSubscription() {
@@ -286,7 +302,6 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
     final fg = palette.foregroundFor(b);
     final muted = palette.mutedForegroundFor(b);
     final accent = palette.accentFor(b);
-    final onAccent = palette.onAccentFor(b);
     final label = screenshotCount <= 1
         ? 'Send feedback?'
         : 'Send $screenshotCount screenshots?';
@@ -294,8 +309,7 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
     return Material(
       key: const ValueKey('feedback-screenshot-pill'),
       color: panel,
-      elevation: 6,
-      shadowColor: Colors.black.withValues(alpha: 0.35),
+      elevation: 0,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(999),
         side: BorderSide(color: border),
@@ -319,18 +333,14 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 8),
-            FilledButton(
+            OutlinedButton(
               key: const ValueKey('feedback-pill-share'),
               onPressed: onShare,
-              style: FilledButton.styleFrom(
-                backgroundColor: accent,
-                foregroundColor: onAccent,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                minimumSize: Size.zero,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: fg,
+                side: BorderSide(color: border),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                minimumSize: const Size(0, 44),
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
               child: const Text('Share'),
