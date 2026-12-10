@@ -61,6 +61,9 @@ class TerminalPane extends StatefulWidget {
     this.onOpenFloatingSwitcher,
     this.onDismissFloatingItem,
     this.onDismissFloatingItems,
+    this.hasRecentScreenshot = false,
+    this.onUploadLongPress,
+    this.onComposeImageInserted,
     super.key,
   });
 
@@ -103,6 +106,9 @@ class TerminalPane extends StatefulWidget {
   final VoidCallback? onOpenFloatingSwitcher;
   final ValueChanged<TerminalFloatingItem>? onDismissFloatingItem;
   final VoidCallback? onDismissFloatingItems;
+  final bool hasRecentScreenshot;
+  final VoidCallback? onUploadLongPress;
+  final TerminalComposeImageInsertedCallback? onComposeImageInserted;
 
   @override
   State<TerminalPane> createState() => _TerminalPaneState();
@@ -363,6 +369,7 @@ class _TerminalPaneState extends State<TerminalPane> {
             modifiersArmed: () =>
                 widget.session.keyboard.ctrl || widget.session.keyboard.alt,
             onModifierChord: widget.session.sendModifierChord,
+            onImageInserted: widget.onComposeImageInserted,
           ),
         TerminalKeyboardBar(
           controller: widget.session,
@@ -375,6 +382,8 @@ class _TerminalPaneState extends State<TerminalPane> {
           onOpenTabs: widget.onOpenTabs,
           onDismissKeyboard: widget.onDismissKeyboard,
           onUpload: widget.onUpload,
+          hasRecentScreenshot: widget.hasRecentScreenshot,
+          onUploadLongPress: widget.onUploadLongPress,
         ),
       ],
     );

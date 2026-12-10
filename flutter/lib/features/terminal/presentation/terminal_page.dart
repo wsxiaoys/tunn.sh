@@ -1,7 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
@@ -22,6 +26,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/empty_terminal_s
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
@@ -78,6 +83,9 @@ class TerminalPage extends StatefulWidget {
     this.blockedTargets,
     this.onSelectBlockedTarget,
     this.nextBlockedPillDuration = const Duration(seconds: 7),
+    this.screenshotEvents,
+    this.captureScreenshotOverride,
+    this.recentScreenshotTtl = const Duration(seconds: 30),
     super.key,
   });
 
@@ -102,6 +110,17 @@ class TerminalPage extends StatefulWidget {
   /// Auto-dismiss timeout for the post-unblock "Next blocked" pill.
   final Duration nextBlockedPillDuration;
 
+  /// Optional OS screenshot event stream; when an event arrives while this page
+  /// is mounted, a PNG snapshot is cached for [recentScreenshotTtl] so the
+  /// keyboard bar's upload keycap becomes screenshot-aware.
+  final Stream<void>? screenshotEvents;
+
+  /// Optional PNG capture override for deterministic widget tests.
+  final Future<Uint8List?> Function()? captureScreenshotOverride;
+
+  /// How long a captured screenshot remains armed on the upload keycap.
+  final Duration recentScreenshotTtl;
+
   @override
   State<TerminalPage> createState() => _TerminalPageState();
 }
@@ -112,7 +131,12 @@ class _TerminalPageState extends State<TerminalPage>
   final _composeController = TextEditingController();
   final ScrollController _terminalScrollController = ScrollController();
   final ValueNotifier<int> _scrollToBottomSignal = ValueNotifier<int>(0);
+  final GlobalKey _screenshotBoundaryKey = GlobalKey();
   late final TerminalComposeDraftBinder _draftBinder;
+  StreamSubscription<void>? _screenshotSub;
+  Timer? _recentScreenshotTimer;
+  Uint8List? _recentScreenshotBytes;
+  bool _capturingScreenshot = false;
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
   TerminalSessionController? _lastSnapSession;
@@ -181,6 +205,7 @@ class _TerminalPageState extends State<TerminalPage>
       _isSyncingDraft = false;
       _lastComposeText = _composeController.text;
     }
+    _syncScreenshotSubscription();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final active = widget.workspace.activeSession;
@@ -229,6 +254,9 @@ class _TerminalPageState extends State<TerminalPage>
     if (oldWidget.draftStore != widget.draftStore) {
       _draftBinder.replaceStore(widget.draftStore);
     }
+    if (oldWidget.screenshotEvents != widget.screenshotEvents) {
+      _syncScreenshotSubscription();
+    }
   }
 
   @override
@@ -246,6 +274,8 @@ class _TerminalPageState extends State<TerminalPage>
 
   @override
   void dispose() {
+    _recentScreenshotTimer?.cancel();
+    unawaited(_screenshotSub?.cancel());
     WidgetsBinding.instance.removeObserver(this);
     unawaited(WakelockPlus.disable());
     _nextBlockedPillTimer?.cancel();
@@ -561,6 +591,254 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
+  void _syncScreenshotSubscription() {
+    unawaited(_screenshotSub?.cancel());
+    _screenshotSub = null;
+    final events = widget.screenshotEvents;
+    if (events == null) {
+      return;
+    }
+    _screenshotSub = events.listen(
+      (_) => unawaited(_handleScreenshotEvent()),
+      onError: (Object _) {},
+    );
+  }
+
+  bool get _isTopRoute {
+    final route = ModalRoute.of(context);
+    return route == null || route.isCurrent;
+  }
+
+  Future<void> _handleScreenshotEvent() async {
+    if (!mounted ||
+        _capturingScreenshot ||
+        !_isTopRoute ||
+        widget.workspace.activeSession == null) {
+      return;
+    }
+    _capturingScreenshot = true;
+    try {
+      final pngBytes = await _captureScreenPng();
+      if (!mounted || !_isTopRoute || pngBytes == null || pngBytes.isEmpty) {
+        return;
+      }
+      _recentScreenshotTimer?.cancel();
+      setState(() {
+        _recentScreenshotBytes = pngBytes;
+      });
+      _recentScreenshotTimer = Timer(
+        widget.recentScreenshotTtl,
+        _clearRecentScreenshot,
+      );
+    } finally {
+      _capturingScreenshot = false;
+    }
+  }
+
+  void _clearRecentScreenshot() {
+    _recentScreenshotTimer?.cancel();
+    _recentScreenshotTimer = null;
+    if (_recentScreenshotBytes != null && mounted) {
+      setState(() {
+        _recentScreenshotBytes = null;
+      });
+    } else {
+      _recentScreenshotBytes = null;
+    }
+  }
+
+  Future<Uint8List?> _captureScreenPng() async {
+    final override = widget.captureScreenshotOverride;
+    if (override != null) {
+      return override();
+    }
+    final boundaryContext = _screenshotBoundaryKey.currentContext;
+    if (boundaryContext == null) {
+      return null;
+    }
+    final renderObject = boundaryContext.findRenderObject();
+    if (renderObject is! RenderRepaintBoundary) {
+      return null;
+    }
+    if (!renderObject.hasSize || renderObject.size.isEmpty) {
+      return null;
+    }
+    if (renderObject.debugNeedsPaint) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) {
+        return null;
+      }
+    }
+    const maxBytes = 2 * 1024 * 1024;
+    final devicePixelRatio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
+    final initialRatio = math.min(math.max(devicePixelRatio, 1.0), 2.0);
+    try {
+      Future<Uint8List?> renderAt(double ratio) async {
+        final image = await renderObject.toImage(pixelRatio: ratio);
+        try {
+          final byteData = await image.toByteData(
+            format: ui.ImageByteFormat.png,
+          );
+          return byteData?.buffer.asUint8List();
+        } finally {
+          image.dispose();
+        }
+      }
+
+      final bytes = await renderAt(initialRatio);
+      if (bytes != null && bytes.length > maxBytes && initialRatio > 1.0) {
+        return await renderAt(1.0);
+      }
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _screenshotFileName({String? uri}) {
+    if (uri != null && uri.isNotEmpty) {
+      final parsed = Uri.tryParse(uri);
+      final segment = (parsed != null && parsed.pathSegments.isNotEmpty)
+          ? parsed.pathSegments.last
+          : uri.split('/').last;
+      if (segment.isNotEmpty && segment != '.' && segment != '..') {
+        return _ensurePngExtension(segment);
+      }
+    }
+    final now = DateTime.now();
+    String two(int value) => value.toString().padLeft(2, '0');
+    final stamp =
+        '${now.year}${two(now.month)}${two(now.day)}-'
+        '${two(now.hour)}${two(now.minute)}${two(now.second)}';
+    return 'screenshot-$stamp.png';
+  }
+
+  String _ensurePngExtension(String name) {
+    final lower = name.toLowerCase();
+    if (lower.endsWith('.png')) {
+      return name;
+    }
+    final dot = name.lastIndexOf('.');
+    if (dot > 0) {
+      return '${name.substring(0, dot)}.png';
+    }
+    return '$name.png';
+  }
+
+  Future<Uint8List> _readUploadFileBytes(SftpUploadFile file) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in file.openRead()) {
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+
+  Future<void> _uploadFiles(
+    TerminalSessionController session,
+    List<SftpUploadFile> files, {
+    ValueChanged<String>? onInsert,
+    bool focusTerminalAfter = true,
+  }) async {
+    if (!mounted || files.isEmpty) {
+      return;
+    }
+    final controller = TerminalUploadController(
+      host: session.host,
+      repository: widget.sftpRepository,
+    );
+    controller.prepare(files);
+    unawaited(controller.uploadAll());
+    await showTerminalUploadSheet(
+      context: context,
+      controller: controller,
+      // Insert without submitting so the user can add text around the paths.
+      onInsert: onInsert ?? (paths) => _insertQuotedPaths(session, paths),
+    );
+    controller.dispose();
+    if (focusTerminalAfter) {
+      _focusTerminalIfDirect();
+    }
+  }
+
+  Future<void> _uploadMarkedUpBytes(
+    TerminalSessionController session,
+    Uint8List pngBytes, {
+    required String fileName,
+    ValueChanged<String>? onInsert,
+    bool focusTerminalAfter = true,
+  }) async {
+    final uploadFile = SftpUploadFile(
+      source: () => Stream<List<int>>.value(pngBytes),
+      name: fileName,
+      size: pngBytes.length,
+    );
+    await _uploadFiles(
+      session,
+      <SftpUploadFile>[uploadFile],
+      onInsert: onInsert,
+      focusTerminalAfter: focusTerminalAfter,
+    );
+  }
+
+  Future<void> _handleUploadTap(TerminalSessionController session) async {
+    final recent = _recentScreenshotBytes;
+    if (recent == null) {
+      await _openUploadFlow(session);
+      return;
+    }
+    _clearRecentScreenshot();
+    _tapResolutionGeneration += 1;
+    final result = await showTerminalImageMarkupPage(
+      context: context,
+      imageBytes: recent,
+      palette: widget.themeController.palette,
+      confirmLabel: 'Upload',
+      showPickOther: true,
+    );
+    if (!mounted || result == null) {
+      return;
+    }
+    if (result.pickOtherRequested) {
+      await _openUploadFlow(session);
+      return;
+    }
+    final pngBytes = result.pngBytes;
+    if (pngBytes != null) {
+      await _uploadMarkedUpBytes(
+        session,
+        pngBytes,
+        fileName: _screenshotFileName(),
+      );
+    }
+  }
+
+  Future<void> _handleComposeImageInserted(
+    TerminalSessionController session,
+    Uint8List bytes,
+    String mimeType,
+    String? uri,
+  ) async {
+    if (!mounted || bytes.isEmpty) {
+      return;
+    }
+    _tapResolutionGeneration += 1;
+    final result = await showTerminalImageMarkupPage(
+      context: context,
+      imageBytes: bytes,
+      palette: widget.themeController.palette,
+      confirmLabel: 'Upload',
+    );
+    final pngBytes = result?.pngBytes;
+    if (!mounted || pngBytes == null) {
+      return;
+    }
+    await _uploadMarkedUpBytes(
+      session,
+      pngBytes,
+      fileName: _screenshotFileName(uri: uri),
+    );
+  }
+
   Future<void> _openUploadFlow(
     TerminalSessionController session, {
     ValueChanged<String>? onInsert,
@@ -579,21 +857,47 @@ class _TerminalPageState extends State<TerminalPage>
     if (files == null || files.isEmpty || !mounted) {
       return;
     }
-    final controller = TerminalUploadController(
-      host: session.host,
-      repository: widget.sftpRepository,
-    );
-    controller.prepare(files);
-    await showTerminalUploadSheet(
-      context: context,
-      controller: controller,
-      // Insert without submitting so the user can add text around the paths.
-      onInsert: onInsert ?? (paths) => _insertQuotedPaths(session, paths),
-    );
-    controller.dispose();
-    if (focusTerminalAfter) {
-      _focusTerminalIfDirect();
+    // Single image: open markup directly so the user can annotate or tap
+    // Upload in one step without an intermediate pending/confirming sheet.
+    if (files.length == 1 && isUploadImageFileName(files.first.name)) {
+      final picked = files.first;
+      Uint8List? bytes;
+      try {
+        bytes = await _readUploadFileBytes(picked);
+      } catch (_) {
+        bytes = null;
+      }
+      if (!mounted) {
+        return;
+      }
+      if (bytes != null && bytes.isNotEmpty) {
+        final result = await showTerminalImageMarkupPage(
+          context: context,
+          imageBytes: bytes,
+          palette: widget.themeController.palette,
+          confirmLabel: 'Upload',
+        );
+        final pngBytes = result?.pngBytes;
+        if (!mounted || pngBytes == null) {
+          return;
+        }
+        await _uploadMarkedUpBytes(
+          session,
+          pngBytes,
+          fileName: _ensurePngExtension(picked.name),
+          onInsert: onInsert,
+          focusTerminalAfter: focusTerminalAfter,
+        );
+        return;
+      }
     }
+    // Multiple files or non-image: upload immediately (no confirming step).
+    await _uploadFiles(
+      session,
+      files,
+      onInsert: onInsert,
+      focusTerminalAfter: focusTerminalAfter,
+    );
   }
 
   Future<void> _openRecoverySheet(
@@ -776,12 +1080,14 @@ class _TerminalPageState extends State<TerminalPage>
             }
           });
         }
-        return Scaffold(
-          body: ListenableBuilder(
-            listenable: Listenable.merge([
-              _paneListenable,
-              widget.workspace.floatingWindows,
-            ]),
+        return RepaintBoundary(
+          key: _screenshotBoundaryKey,
+          child: Scaffold(
+            body: ListenableBuilder(
+              listenable: Listenable.merge([
+                _paneListenable,
+                widget.workspace.floatingWindows,
+              ]),
             builder: (context, _) {
               final activeSession = widget.workspace.activeSession;
               final brightness = Theme.of(context).brightness;
@@ -890,6 +1196,9 @@ class _TerminalPageState extends State<TerminalPage>
                             unawaited(_openTabSelector(activeSession)),
                         onDismissKeyboard: _dismissKeyboard,
                         onUpload: () =>
+                            unawaited(_handleUploadTap(activeSession)),
+                        hasRecentScreenshot: _recentScreenshotBytes != null,
+                        onUploadLongPress: () =>
                             unawaited(_openUploadFlow(activeSession)),
                         blockedTargets: blockedTargets,
                         showNextBlockedPill: showNextBlockedPill,
@@ -924,12 +1233,22 @@ class _TerminalPageState extends State<TerminalPage>
                             .workspace
                             .floatingWindows
                             .clearNode(activeSession.host.id),
+                        onComposeImageInserted: (bytes, mimeType, uri) =>
+                            unawaited(
+                              _handleComposeImageInserted(
+                                activeSession,
+                                bytes,
+                                mimeType,
+                                uri,
+                              ),
+                            ),
                       ),
                     ),
                   ],
                 ),
               );
             },
+          ),
           ),
         );
       },

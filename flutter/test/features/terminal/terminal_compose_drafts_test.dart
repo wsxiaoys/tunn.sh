@@ -998,7 +998,7 @@ void main() {
             uploadFilePicker: () async => [
               SftpUploadFile(
                 source: () => Stream.value(Uint8List.fromList([1, 2, 3])),
-                name: 'shot.png',
+                name: 'notes.txt',
                 size: 3,
               ),
             ],
@@ -1020,14 +1020,11 @@ void main() {
       );
       await tester.tap(find.byIcon(Icons.upload_file_rounded));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      await tester.tap(find.text('Upload'));
-      await tester.pump();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
 
       final inserted = composeController(tester).text;
-      expect(inserted, contains('shot.png'));
+      expect(inserted, contains('notes.txt'));
       expect(inserted.endsWith(' '), isTrue);
 
       // Switch to tab-2 and back to tab-1.
