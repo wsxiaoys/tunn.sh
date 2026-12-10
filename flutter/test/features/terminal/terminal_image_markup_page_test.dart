@@ -997,7 +997,7 @@ void main() {
     );
 
     testWidgets(
-      'bottom dock aligns both rows flush to 16px margins with 48px height, 10px gaps, and evenly distributed tools',
+      'bottom dock aligns both borderless rows to 16px margins with even tool spacing',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -1038,16 +1038,17 @@ void main() {
           expect(contextRect.right, closeTo(390.0 - 16.0, 0.5));
           expect(confirmRect.right, closeTo(contextRect.right, 0.5));
 
-          // Unified 48px row height across both pills and the Upload CTA.
-          expect(contextRect.height, closeTo(48.0, 0.5));
-          expect(toolsRect.height, closeTo(48.0, 0.5));
-          expect(confirmRect.height, closeTo(48.0, 0.5));
+          // Unified 44px row height and 38px compact Upload CTA centered in Row 2.
+          expect(contextRect.height, closeTo(44.0, 0.5));
+          expect(toolsRect.height, closeTo(44.0, 0.5));
+          expect(confirmRect.height, closeTo(38.0, 0.5));
+          expect(confirmRect.center.dy, closeTo(toolsRect.center.dy, 0.5));
 
-          // 10px vertical row spacing and 10px horizontal gap before Upload.
-          expect(toolsRect.top - contextRect.bottom, closeTo(10.0, 0.5));
-          expect(confirmRect.left - toolsRect.right, closeTo(10.0, 0.5));
+          // 12px vertical row spacing and 14px horizontal gap before Upload.
+          expect(toolsRect.top - contextRect.bottom, closeTo(12.0, 0.5));
+          expect(confirmRect.left - toolsRect.right, closeTo(14.0, 0.5));
 
-          // All 5 tool buttons evenly fill the expanded tool pill.
+          // All 5 tool buttons are evenly distributed across the tool strip.
           const toolKeys = [
             ValueKey('markup-tool-pen'),
             ValueKey('markup-tool-arrow'),
@@ -1055,21 +1056,40 @@ void main() {
             ValueKey('markup-tool-mosaic'),
             ValueKey('markup-tool-crop'),
           ];
-          final widths = [
-            for (final key in toolKeys) tester.getRect(find.byKey(key)).width,
+          final centers = [
+            for (final key in toolKeys)
+              tester.getRect(find.byKey(key)).center.dx,
           ];
-          for (final w in widths) {
-            expect(w, closeTo(widths.first, 1.0));
+          final firstStep = centers[1] - centers[0];
+          for (var i = 1; i < centers.length - 1; i++) {
+            expect(centers[i + 1] - centers[i], closeTo(firstStep, 1.0));
           }
         }
 
-        // Verify in default pen (color swatch) mode.
+        // Verify in default pen (color swatch) mode, plus leading-icon alignment.
         assertDockAlignment();
+        final firstColorCenter = tester
+            .getCenter(
+              find.byKey(
+                ValueKey(
+                  'markup-color-${imageMarkupPaletteColors.first.toRadixString(16)}',
+                ),
+              ),
+            )
+            .dx;
+        final penCenter = tester
+            .getCenter(find.byKey(const ValueKey('markup-tool-pen')))
+            .dx;
+        expect(penCenter, closeTo(firstColorCenter, 0.5));
 
         // Verify alignment holds in mosaic (3 brush size dots) mode.
         await tester.tap(find.byKey(const ValueKey('markup-tool-mosaic')));
         await tester.pumpAndSettle();
         assertDockAlignment();
+        final firstMosaicCenter = tester
+            .getCenter(find.byKey(const ValueKey('markup-mosaic-size-0')))
+            .dx;
+        expect(penCenter, closeTo(firstMosaicCenter, 0.5));
       },
     );
 
