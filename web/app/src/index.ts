@@ -281,13 +281,13 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
   }
 
   const payload = {
+    // Required for forum channel webhooks; non-forum destinations ignore this field.
+    thread_name: deriveThreadName(message, meta),
     allowed_mentions: { parse: [] },
     embeds: [embed],
   };
 
   const outbound = new FormData();
-  // Required for forum channel webhooks; non-forum destinations ignore this field.
-  outbound.append("thread_name", deriveThreadName(message, meta));
   outbound.append("payload_json", JSON.stringify(payload));
   for (let i = 0; i < screenshots.length; i++) {
     const item = screenshots[i];
