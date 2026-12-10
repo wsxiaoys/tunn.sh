@@ -2,15 +2,18 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_panel_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_browse_view.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_changes_view.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_page.dart';
 
 export 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_browse_view.dart'
     show terminalFilesOpenTabKey;
@@ -31,8 +34,6 @@ Future<void> showTerminalFilesPanel({
   required AppPalette palette,
   required Brightness brightness,
   String? initialDirectory,
-  String? initialFile,
-  TerminalFloatingItem? initialFloatingItem,
   ValueChanged<String>? onOpenLink,
   ValueChanged<String>? onOpenNewTabInDirectory,
   ValueChanged<String>? onInsertPath,
@@ -43,8 +44,6 @@ Future<void> showTerminalFilesPanel({
     palette: palette,
     brightness: brightness,
     initialDirectory: initialDirectory,
-    initialFile: initialFile,
-    initialFloatingItem: initialFloatingItem,
     scrollController: scrollController,
     onOpenLink: onOpenLink,
     onOpenNewTabInDirectory: onOpenNewTabInDirectory,
@@ -86,15 +85,15 @@ Future<void> showTerminalFilesPanel({
       expand: false,
       initialChildSize: 0.85,
       minChildSize: 0.4,
-      maxChildSize: 0.95,
       builder: (context, scrollController) =>
           buildPanel(scrollController: scrollController),
     ),
   );
 }
 
-/// The files panel itself: Browse (folders), Changes (git status + diff) and
-/// Docs (documents under the folder), plus a built-in file viewer.
+/// The files browser panel: Browse (folders), Changes (git status) and Docs
+/// (documents under the folder). Tapping a file, document, or git change pushes
+/// a standalone full-screen viewer route above the panel.
 ///
 /// Every read goes through [TerminalSessionController.filesCache]: a warm cache
 /// paints on the first frame, a fresh entry is reused instead of refetched, and
@@ -107,8 +106,6 @@ class TerminalFilesPanel extends StatefulWidget {
     required this.brightness,
     this.initialTab = TerminalFilesTab.browse,
     this.initialDirectory,
-    this.initialFile,
-    this.initialFloatingItem,
     this.scrollController,
     this.onOpenLink,
     this.onOpenNewTabInDirectory,
@@ -125,13 +122,6 @@ class TerminalFilesPanel extends StatefulWidget {
   /// Optional directory to open the Browse tab in, overriding [session.cwd].
   final String? initialDirectory;
 
-  /// Optional file to open immediately in [TerminalFileViewer].
-  final String? initialFile;
-
-  /// Optional floated item to restore immediately with cached content, scroll
-  /// position, and background refresh.
-  final TerminalFloatingItem? initialFloatingItem;
-
   /// The sheet's own controller, so dragging the list resizes a phone sheet;
   /// null (the wide drawer) uses an internal one.
   final ScrollController? scrollController;
@@ -147,8 +137,8 @@ class TerminalFilesPanel extends StatefulWidget {
   /// When null, falls back to sending `'$quoted '` directly to [session].
   final ValueChanged<String>? onInsertPath;
 
-  /// Minimizes the active file viewer into an edge-docked floating window and
-  /// closes the panel.
+  /// Minimizes a standalone file or diff viewer opened from this panel into an
+  /// edge-docked floating window.
   final ValueChanged<TerminalFloatingItem>? onFloatItem;
 
   @override
@@ -158,7 +148,6 @@ class TerminalFilesPanel extends StatefulWidget {
 class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   late final TerminalFilesPanelController _ctrl;
   ScrollController? _ownScroll;
-  TerminalFloatingItem? _pendingRestore;
 
   ScrollController get _scroll =>
       widget.scrollController ?? (_ownScroll ??= ScrollController());
@@ -166,13 +155,10 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   @override
   void initState() {
     super.initState();
-    _pendingRestore = widget.initialFloatingItem;
     _ctrl = TerminalFilesPanelController(
       session: widget.session,
       initialTab: widget.initialTab,
       initialDirectory: widget.initialDirectory,
-      initialFile: widget.initialFile,
-      initialFloatingItem: widget.initialFloatingItem,
     );
   }
 
@@ -183,47 +169,73 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     super.dispose();
   }
 
-  void _insertPath(String path) {
-    final quoted = shellQuote(path);
+  void _deliverInsertPath(String quoted) {
     final onInsertPath = widget.onInsertPath;
     if (onInsertPath != null) {
       onInsertPath(quoted);
     } else {
       widget.session.sendText('$quoted ');
     }
-    Navigator.maybeOf(context)?.maybePop();
+  }
+
+  void _insertPath(String path) {
+    _deliverInsertPath(shellQuote(path));
+    _close();
   }
 
   void _close() => Navigator.maybeOf(context)?.maybePop();
 
-  void _handleCloseViewer() {
-    _pendingRestore = null;
-    _ctrl.closeViewer();
+  Future<void> _openFile(String path) async {
+    final inserted = await showTerminalFileViewer(
+      context: context,
+      session: widget.session,
+      palette: widget.palette,
+      brightness: widget.brightness,
+      path: path,
+      onOpenLink: widget.onOpenLink,
+      onInsertPath: _deliverInsertPath,
+      onFloatItem: widget.onFloatItem,
+    );
+    if (inserted && mounted) {
+      _close();
+    }
   }
 
-  void _floatFile(String viewing, TerminalFileViewerSnapshot snapshot) {
-    final onFloatItem = widget.onFloatItem;
-    if (onFloatItem == null) {
+  Future<void> _openEntry(SftpEntry entry) async {
+    final filePath = await _ctrl.openEntry(entry);
+    if (filePath != null && mounted) {
+      await _openFile(filePath);
+    }
+  }
+
+  Future<void> _openChange(GitChange change, bool staged) async {
+    final root = _ctrl.repo ?? _ctrl.cwd;
+    if (root == null) {
       return;
     }
-    onFloatItem(
-      TerminalFloatingItem(
-        id: TerminalFloatingItem.idFor(viewing),
-        nodeId: widget.session.host.id,
-        path: viewing,
-        title: baseName(viewing),
-        subtitle: tildePath(dirName(viewing), _ctrl.home ?? ''),
-        scrollOffset: snapshot.scrollOffset,
-        showSource: snapshot.showSource,
-        cachedText: snapshot.cachedText,
-        cachedImageBytes: snapshot.cachedImageBytes,
-        cachedTruncated: snapshot.cachedTruncated,
-        cachedSize: snapshot.cachedSize,
-        floatedAt: DateTime.now(),
-      ),
+    final fullPath = joinPath(root, change.path);
+    if (change.x == '?' && change.y == '?') {
+      await _openFile(fullPath);
+      return;
+    }
+    final inserted = await showTerminalDiffViewer(
+      context: context,
+      session: widget.session,
+      palette: widget.palette,
+      brightness: widget.brightness,
+      path: fullPath,
+      repo: root,
+      relativePath: change.path,
+      staged: staged,
+      onInsertPath: _deliverInsertPath,
+      onFloatItem: widget.onFloatItem,
     );
-    _close();
+    if (inserted && mounted) {
+      _close();
+    }
   }
+
+  void _openDoc(TerminalDoc doc) => unawaited(_openFile(doc.path));
 
   Widget _loadingBody() => TerminalFilesLoadingBody(
     waitingOnLink: widget.session.linkReconnecting,
@@ -238,55 +250,6 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       builder: (context, _) {
         final palette = widget.palette;
         final brightness = widget.brightness;
-        final diffPath = _ctrl.diffPath;
-        if (diffPath != null) {
-          return TerminalDiffView(
-            path: diffPath,
-            name: baseName(diffPath),
-            subtitle: tildePath(dirName(diffPath), _ctrl.home ?? ''),
-            text: _ctrl.diffText,
-            palette: palette,
-            brightness: brightness,
-            onBack: _ctrl.closeDiff,
-            onInsert: _insertPath,
-            linkReconnecting: widget.session.linkReconnecting,
-          );
-        }
-        final viewing = _ctrl.viewing;
-        final sftp = _ctrl.sftp;
-        if (viewing != null && _ctrl.fatalError == null) {
-          if (sftp == null) {
-            return Material(
-              color: palette.panelFor(brightness),
-              child: SafeArea(top: false, child: _loadingBody()),
-            );
-          }
-          final restore =
-              _pendingRestore != null && _pendingRestore!.path == viewing
-              ? _pendingRestore
-              : null;
-          return TerminalFileViewer(
-            sftp: sftp,
-            path: viewing,
-            name: baseName(viewing),
-            subtitle: tildePath(dirName(viewing), _ctrl.home ?? ''),
-            palette: palette,
-            brightness: brightness,
-            onBack: _handleCloseViewer,
-            onInsert: _insertPath,
-            onOpenLink: widget.onOpenLink,
-            linkReconnecting: widget.session.linkReconnecting,
-            initialScrollOffset: restore?.scrollOffset ?? 0,
-            initialShowSource: restore?.showSource ?? false,
-            initialText: restore?.cachedText,
-            initialImageBytes: restore?.cachedImageBytes,
-            initialTruncated: restore?.cachedTruncated ?? false,
-            initialSize: restore?.cachedSize ?? 0,
-            onMinimize: widget.onFloatItem != null
-                ? (snapshot) => _floatFile(viewing, snapshot)
-                : null,
-          );
-        }
         return Material(
           color: palette.panelFor(brightness),
           child: SafeArea(
@@ -339,7 +302,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
           brightness: widget.brightness,
           loadingBody: _loadingBody(),
           onNavigate: (path) => unawaited(_ctrl.navigate(path)),
-          onOpenEntry: (entry) => unawaited(_ctrl.openEntry(entry)),
+          onOpenEntry: (entry) => unawaited(_openEntry(entry)),
           onInsertPath: _insertPath,
           onToggleHidden: _ctrl.toggleHidden,
           onOpenNewTabHere:
@@ -361,7 +324,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
           brightness: widget.brightness,
           loadingBody: _loadingBody(),
           onOpenChange: (change, staged) =>
-              unawaited(_ctrl.openChange(change, staged)),
+              unawaited(_openChange(change, staged)),
         );
       case TerminalFilesTab.docs:
         return TerminalFilesDocsView(
@@ -373,7 +336,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
           palette: widget.palette,
           brightness: widget.brightness,
           loadingBody: _loadingBody(),
-          onOpenDoc: _ctrl.openDoc,
+          onOpenDoc: _openDoc,
         );
     }
   }

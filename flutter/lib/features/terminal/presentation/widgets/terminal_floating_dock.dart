@@ -8,11 +8,14 @@ import 'package:tunn_app/features/terminal/presentation/terminal_floating_contro
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 
-/// Returns the icon representing [item]'s kind (Dev Preview, image, markdown
-/// document, or code/text).
+/// Returns the icon representing [item]'s kind (Dev Preview, git diff, image,
+/// markdown document, or code/text).
 IconData terminalFloatingItemIcon(TerminalFloatingItem item) {
   if (item.isDevPreview) {
     return Icons.language_rounded;
+  }
+  if (item.isDiff) {
+    return Icons.difference_rounded;
   }
   return switch (terminalFileKind(item.title)) {
     TerminalFileKind.image => Icons.image_outlined,
@@ -765,6 +768,16 @@ class _FloatingPipCard extends StatelessWidget {
                             ),
                           ),
                         ),
+                      if (item.isDiff)
+                        Positioned(
+                          top: 6,
+                          right: 6,
+                          child: _DiffKindBadge(
+                            staged: item.diffStaged,
+                            palette: palette,
+                            brightness: brightness,
+                          ),
+                        ),
                     ],
                   ),
                 );
@@ -822,6 +835,14 @@ class _PipPreviewBody extends StatelessWidget {
       );
     }
 
+    if (item.isDiff) {
+      return _DiffPipThumbnail(
+        item: item,
+        palette: palette,
+        brightness: brightness,
+      );
+    }
+
     final text = item.cachedText;
     if (text == null || text.trim().isEmpty) {
       return _placeholder(terminalFloatingItemIcon(item));
@@ -861,6 +882,133 @@ class _PipPreviewBody extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+class _DiffKindBadge extends StatelessWidget {
+  const _DiffKindBadge({
+    required this.staged,
+    required this.palette,
+    required this.brightness,
+  });
+
+  final bool staged;
+  final AppPalette palette;
+  final Brightness brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = brightness == Brightness.dark;
+    final tint = staged ? palette.success : palette.accentFor(brightness);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: tint.withValues(alpha: dark ? 0.28 : 0.16),
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: tint.withValues(alpha: 0.55), width: 0.75),
+      ),
+      child: Text(
+        staged ? 'STAGED' : 'DIFF',
+        style: TextStyle(
+          color: tint,
+          fontSize: 6.5,
+          fontWeight: FontWeight.w700,
+          height: 1.0,
+          letterSpacing: 0.3,
+          decoration: TextDecoration.none,
+        ),
+      ),
+    );
+  }
+}
+
+class _DiffPipThumbnail extends StatelessWidget {
+  const _DiffPipThumbnail({
+    required this.item,
+    required this.palette,
+    required this.brightness,
+  });
+
+  final TerminalFloatingItem item;
+  final AppPalette palette;
+  final Brightness brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = item.cachedText;
+    if (text == null || text.trim().isEmpty) {
+      final tint = item.diffStaged
+          ? palette.success
+          : palette.accentFor(brightness);
+      return Center(
+        child: Icon(
+          terminalFloatingItemIcon(item),
+          size: 28,
+          color: tint.withValues(alpha: 0.6),
+        ),
+      );
+    }
+    final muted = palette.mutedForegroundFor(brightness);
+    final danger = palette.dangerFor(brightness);
+    final accent = palette.accentFor(brightness);
+    final lines = text.split('\n').take(9).toList(growable: false);
+    return ClipRect(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(5, 28, 5, 24),
+        child: SingleChildScrollView(
+          physics: const NeverScrollableScrollPhysics(),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final line in lines)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  color: _lineBackground(line, danger, accent),
+                  child: Text(
+                    line.isEmpty ? ' ' : line,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.clip,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 7.0,
+                      height: 1.35,
+                      color: _lineForeground(line, muted, danger, accent),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Color? _lineBackground(String line, Color danger, Color accent) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      return palette.success.withValues(alpha: 0.18);
+    }
+    if (line.startsWith('-') && !line.startsWith('---')) {
+      return danger.withValues(alpha: 0.18);
+    }
+    if (line.startsWith('@@')) {
+      return accent.withValues(alpha: 0.14);
+    }
+    return null;
+  }
+
+  Color _lineForeground(String line, Color muted, Color danger, Color accent) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      return palette.success;
+    }
+    if (line.startsWith('-') && !line.startsWith('---')) {
+      return danger;
+    }
+    if (line.startsWith('@@')) {
+      return accent;
+    }
+    return muted;
   }
 }
 
@@ -1338,12 +1486,15 @@ class _TerminalFloatingSwitcherSheet extends StatelessWidget {
                         Divider(height: 1, thickness: 1, color: hairline),
                     itemBuilder: (context, index) {
                       final item = items[index];
+                      final iconColor = item.isDiff && item.diffStaged
+                          ? palette.success
+                          : accent;
                       return ListTile(
                         dense: true,
                         leading: Icon(
                           terminalFloatingItemIcon(item),
                           size: 20,
-                          color: accent,
+                          color: iconColor,
                         ),
                         title: Text(
                           item.title,

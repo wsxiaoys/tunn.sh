@@ -369,6 +369,18 @@ class TerminalFilesCache {
     return 'Not a git repository';
   }
 
+  /// Runs `git diff` for [relativePath] inside [repo]. When [staged] is true,
+  /// diffs the index against `HEAD`, else the work tree against the index.
+  Future<String> diff(
+    String repo,
+    String relativePath, {
+    bool staged = false,
+  }) async {
+    final change = GitChange(x: ' ', y: 'M', path: relativePath);
+    final result = await _exec(diffCmd(repo, change, staged: staged));
+    return result.stdout.isEmpty ? '(no changes)' : result.stdout;
+  }
+
   /// The docs scan for [cwd]: the cached one when fresh (unless [force]), else a
   /// fetch shared with any in-flight scan for the same folder.
   Future<CachedDocs> loadDocs(String cwd, {bool force = false}) {

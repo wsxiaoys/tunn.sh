@@ -21,6 +21,7 @@ import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
@@ -36,6 +37,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recover
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_page.dart';
 import 'package:vt/vt.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
@@ -846,6 +848,7 @@ class _TerminalPageState extends State<TerminalPage>
           generation == _tapResolutionGeneration &&
           widget.workspace.activeSession == session,
       onOpenFilesPanel: _openFilesPanel,
+      onOpenFileViewer: _openFileViewer,
     );
   }
 
@@ -1317,8 +1320,6 @@ class _TerminalPageState extends State<TerminalPage>
   Future<void> _openFilesPanel(
     TerminalSessionController session, {
     String? initialDirectory,
-    String? initialFile,
-    TerminalFloatingItem? initialFloatingItem,
   }) async {
     _tapResolutionGeneration += 1;
     String? openTabDir;
@@ -1328,8 +1329,6 @@ class _TerminalPageState extends State<TerminalPage>
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
       initialDirectory: initialDirectory,
-      initialFile: initialFile,
-      initialFloatingItem: initialFloatingItem,
       onOpenLink:
           widget.onOpenBrowserUrl == null &&
               widget.devPreviewBridgeFactory == null
@@ -1343,6 +1342,51 @@ class _TerminalPageState extends State<TerminalPage>
       await _openNewTabInDirectory(session, openTabDir!);
       return;
     }
+    _focusTerminalIfDirect();
+  }
+
+  Future<void> _openFileViewer(
+    TerminalSessionController session,
+    String path, {
+    TerminalFloatingItem? initialFloatingItem,
+  }) async {
+    _tapResolutionGeneration += 1;
+    await showTerminalFileViewer(
+      context: context,
+      session: session,
+      palette: widget.themeController.palette,
+      brightness: Theme.of(context).brightness,
+      path: path,
+      initialFloatingItem: initialFloatingItem,
+      onOpenLink:
+          widget.onOpenBrowserUrl == null &&
+              widget.devPreviewBridgeFactory == null
+          ? null
+          : _handleTerminalUrlTap,
+      onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
+      onFloatItem: widget.workspace.floatingWindows.floatItem,
+    );
+    _focusTerminalIfDirect();
+  }
+
+  Future<void> _openDiffViewer(
+    TerminalSessionController session,
+    TerminalFloatingItem item,
+  ) async {
+    _tapResolutionGeneration += 1;
+    final repo = item.diffRepo ?? dirName(item.path);
+    await showTerminalDiffViewer(
+      context: context,
+      session: session,
+      palette: widget.themeController.palette,
+      brightness: Theme.of(context).brightness,
+      path: item.path,
+      repo: repo.isEmpty ? '/' : repo,
+      staged: item.diffStaged,
+      initialFloatingItem: item,
+      onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
+      onFloatItem: widget.workspace.floatingWindows.floatItem,
+    );
     _focusTerminalIfDirect();
   }
 
@@ -1367,7 +1411,11 @@ class _TerminalPageState extends State<TerminalPage>
       }
       return;
     }
-    await _openFilesPanel(session, initialFloatingItem: taken);
+    if (taken.isDiff) {
+      await _openDiffViewer(session, taken);
+      return;
+    }
+    await _openFileViewer(session, taken.path, initialFloatingItem: taken);
   }
 
   Future<void> _openFloatingSwitcher(TerminalSessionController session) async {

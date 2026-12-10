@@ -3,11 +3,12 @@ import 'dart:typed_data';
 /// Which horizontal edge of the terminal viewport the floating bubble docks to.
 enum TerminalFloatingDockEdge { left, right }
 
-/// Distinguishes floated file viewers from minimized Dev Preview sessions.
-enum TerminalFloatingItemKind { file, devPreview }
+/// Distinguishes floated file viewers, git diffs, and minimized Dev Preview
+/// sessions.
+enum TerminalFloatingItemKind { file, diff, devPreview }
 
-/// Ephemeral snapshot of a minimized terminal file viewer or Dev Preview
-/// session docked to the edge of the terminal viewport.
+/// Ephemeral snapshot of a minimized terminal file viewer, git diff viewer, or
+/// Dev Preview session docked to the edge of the terminal viewport.
 ///
 /// Strictly scoped to a single node ([nodeId]) so switching nodes never leaks
 /// floated items across hosts.
@@ -22,6 +23,8 @@ class TerminalFloatingItem {
     this.kind = TerminalFloatingItemKind.file,
     this.previewUrl,
     this.hmrConnected = false,
+    this.diffRepo,
+    this.diffStaged = false,
     this.scrollOffset = 0.0,
     this.showSource = false,
     this.cachedText,
@@ -32,6 +35,10 @@ class TerminalFloatingItem {
 
   /// Deterministic identity for deduplicating floated files.
   static String idFor(String path) => 'file:$path';
+
+  /// Deterministic identity for deduplicating floated git diffs.
+  static String idForDiff(String path, {required bool staged}) =>
+      'diff:${staged ? 'staged' : 'unstaged'}:$path';
 
   /// Deterministic identity for deduplicating floated Dev Preview sessions.
   static String idForDevPreview(String hostLabel) => 'preview:$hostLabel';
@@ -44,6 +51,8 @@ class TerminalFloatingItem {
   final TerminalFloatingItemKind kind;
   final String? previewUrl;
   final bool hmrConnected;
+  final String? diffRepo;
+  final bool diffStaged;
   final double scrollOffset;
   final bool showSource;
   final String? cachedText;
@@ -52,6 +61,8 @@ class TerminalFloatingItem {
   final int cachedSize;
   final DateTime floatedAt;
 
+  bool get isFile => kind == TerminalFloatingItemKind.file;
+  bool get isDiff => kind == TerminalFloatingItemKind.diff;
   bool get isDevPreview => kind == TerminalFloatingItemKind.devPreview;
 
   TerminalFloatingItem copyWith({
@@ -63,6 +74,8 @@ class TerminalFloatingItem {
     TerminalFloatingItemKind? kind,
     String? previewUrl,
     bool? hmrConnected,
+    String? diffRepo,
+    bool? diffStaged,
     double? scrollOffset,
     bool? showSource,
     String? cachedText,
@@ -80,6 +93,8 @@ class TerminalFloatingItem {
       kind: kind ?? this.kind,
       previewUrl: previewUrl ?? this.previewUrl,
       hmrConnected: hmrConnected ?? this.hmrConnected,
+      diffRepo: diffRepo ?? this.diffRepo,
+      diffStaged: diffStaged ?? this.diffStaged,
       scrollOffset: scrollOffset ?? this.scrollOffset,
       showSource: showSource ?? this.showSource,
       cachedText: cachedText ?? this.cachedText,

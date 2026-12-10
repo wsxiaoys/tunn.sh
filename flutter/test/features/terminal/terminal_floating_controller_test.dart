@@ -26,6 +26,42 @@ void main() {
       expect(TerminalFloatingItem.idFor('/repo/a.dart'), 'file:/repo/a.dart');
     });
 
+    test('idForDiff formats deterministic staged/unstaged diff identity', () {
+      expect(
+        TerminalFloatingItem.idForDiff('/repo/a.dart', staged: false),
+        'diff:unstaged:/repo/a.dart',
+      );
+      expect(
+        TerminalFloatingItem.idForDiff('/repo/a.dart', staged: true),
+        'diff:staged:/repo/a.dart',
+      );
+    });
+
+    test('kind getters and diff fields copyWith cleanly', () {
+      final diffItem = TerminalFloatingItem(
+        id: TerminalFloatingItem.idForDiff('/repo/a.dart', staged: false),
+        nodeId: 'node-a',
+        path: '/repo/a.dart',
+        title: 'a.dart',
+        subtitle: 'Diff · ~/repo',
+        kind: TerminalFloatingItemKind.diff,
+        diffRepo: '/repo',
+        cachedText: '+new',
+        floatedAt: DateTime(2026),
+      );
+      expect(diffItem.isDiff, isTrue);
+      expect(diffItem.isFile, isFalse);
+      expect(diffItem.isDevPreview, isFalse);
+      expect(diffItem.diffRepo, '/repo');
+      expect(diffItem.diffStaged, isFalse);
+
+      final staged = diffItem.copyWith(diffStaged: true, scrollOffset: 64);
+      expect(staged.diffRepo, '/repo');
+      expect(staged.diffStaged, isTrue);
+      expect(staged.scrollOffset, 64);
+      expect(staged.isDiff, isTrue);
+    });
+
     test('copyWith overrides requested fields and preserves others', () {
       final base = _item(
         nodeId: 'node-a',

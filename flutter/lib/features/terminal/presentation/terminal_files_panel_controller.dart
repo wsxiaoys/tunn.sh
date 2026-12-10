@@ -3,45 +3,22 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/git_changes.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 
 /// State controller for `TerminalFilesPanel`: manages Browse / Changes / Docs
-/// loading through [TerminalSessionController.filesCache], reconnect healing,
-/// file viewing, and on-demand git diff execution.
+/// loading through [TerminalSessionController.filesCache] and reconnect
+/// healing.
 class TerminalFilesPanelController extends ChangeNotifier {
   TerminalFilesPanelController({
     required this.session,
     required TerminalFilesTab initialTab,
     String? initialDirectory,
-    String? initialFile,
-    TerminalFloatingItem? initialFloatingItem,
   }) : _tab = initialTab {
     _sftp = _cache.peekSftp;
     _home = _cache.peekHome;
-    if (initialFloatingItem != null) {
-      _viewing = initialFloatingItem.path;
-      final parent = dirName(initialFloatingItem.path);
-      _cwd = parent.isEmpty ? '/' : parent;
-      if (baseName(initialFloatingItem.path).startsWith('.')) {
-        _showHidden = true;
-      }
-      _ready = true;
-      _seedFromCache();
-    } else if (initialFile != null) {
-      _viewing = initialFile;
-      final parent = dirName(initialFile);
-      _cwd = initialDirectory ?? (parent.isEmpty ? '/' : parent);
-      if (baseName(initialFile).startsWith('.')) {
-        _showHidden = true;
-      }
-      _ready = true;
-      _seedFromCache();
-    } else if (initialDirectory != null) {
+    if (initialDirectory != null) {
       _cwd = initialDirectory;
       _ready = true;
       _seedFromCache();
@@ -90,11 +67,6 @@ class TerminalFilesPanelController extends ChangeNotifier {
   bool _docsBusy = false;
   bool _docsPartial = false;
 
-  String? _viewing;
-  String? _diffPath;
-  String? _diffText;
-  int _diffGeneration = 0;
-
   TerminalFilesCache get _cache => session.filesCache;
 
   SftpSession? get sftp => _sftp;
@@ -113,9 +85,6 @@ class TerminalFilesPanelController extends ChangeNotifier {
   List<TerminalDoc> get docs => _docs;
   bool get docsBusy => _docsBusy;
   bool get docsPartial => _docsPartial;
-  String? get viewing => _viewing;
-  String? get diffPath => _diffPath;
-  String? get diffText => _diffText;
 
   bool get showsBodySpinner {
     if (_fatalError != null) {
@@ -131,7 +100,8 @@ class TerminalFilesPanelController extends ChangeNotifier {
     };
   }
 
-  String? get _repo {
+  /// Active git repository root when the Changes tab is inside a repo.
+  String? get repo {
     final repo = _git?.repo;
     return (repo != null && repo.isNotEmpty) ? repo : null;
   }
@@ -320,17 +290,19 @@ class TerminalFilesPanelController extends ChangeNotifier {
     await loadBrowse();
   }
 
-  Future<void> openEntry(SftpEntry entry) async {
+  /// Navigates into [entry] if it is a directory (or a symlink resolving to
+  /// one) and returns `null`. Otherwise returns the file path so the panel can
+  /// open it in a standalone viewer route.
+  Future<String?> openEntry(SftpEntry entry) async {
     if (entry.isDirectory) {
       await navigate(entry.path);
-      return;
+      return null;
     }
     if (entry.isSymlink && await _cache.isDirectory(entry.path)) {
       await navigate(entry.path);
-      return;
+      return null;
     }
-    _viewing = entry.path;
-    _emit();
+    return entry.path;
   }
 
   Future<void> _loadChanges({bool force = false}) async {
@@ -352,37 +324,6 @@ class TerminalFilesPanelController extends ChangeNotifier {
     }
     _git = result;
     _changesBusy = false;
-    _emit();
-  }
-
-  Future<void> openChange(GitChange change, bool staged) async {
-    if (change.x == '?' && change.y == '?') {
-      final root = _repo ?? _cwd;
-      if (root != null) {
-        _viewing = joinPath(root, change.path);
-        _emit();
-      }
-      return;
-    }
-    final repo = _repo ?? _cwd;
-    if (repo == null) {
-      return;
-    }
-    final generation = ++_diffGeneration;
-    _diffPath = joinPath(repo, change.path);
-    _diffText = null;
-    _emit();
-    String text;
-    try {
-      final result = await session.exec(diffCmd(repo, change, staged: staged));
-      text = result.stdout.isEmpty ? '(no changes)' : result.stdout;
-    } catch (error) {
-      text = '$error';
-    }
-    if (_disposed || generation != _diffGeneration || _diffPath == null) {
-      return;
-    }
-    _diffText = text;
     _emit();
   }
 
@@ -435,26 +376,6 @@ class TerminalFilesPanelController extends ChangeNotifier {
   void toggleHidden() {
     _showHidden = !_showHidden;
     _emit();
-  }
-
-  void openDoc(TerminalDoc doc) {
-    _viewing = doc.path;
-    _emit();
-  }
-
-  void closeDiff() {
-    _diffGeneration += 1;
-    _diffText = null;
-    _diffPath = null;
-    _emit();
-  }
-
-  void closeViewer() {
-    _viewing = null;
-    _emit();
-    if (_entries == null && !_browseBusy && _fatalError == null) {
-      unawaited(loadBrowse());
-    }
   }
 
   void refresh() {

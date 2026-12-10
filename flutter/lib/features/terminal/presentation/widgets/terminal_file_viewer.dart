@@ -105,7 +105,7 @@ class TerminalFileViewer extends StatefulWidget {
     super.key,
   });
 
-  final SftpSession sftp;
+  final SftpSession? sftp;
   final String path;
 
   /// The file's name, shown as the title.
@@ -177,14 +177,18 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _phase = _ViewerPhase.image;
       _imageBytes = widget.initialImageBytes;
       _size = widget.initialSize;
-      unawaited(_load(silent: true));
+      if (widget.sftp != null) {
+        unawaited(_load(silent: true));
+      }
     } else if (widget.initialText != null) {
       _phase = _ViewerPhase.text;
       _text = widget.initialText;
       _truncated = widget.initialTruncated;
       _size = widget.initialSize;
-      unawaited(_load(silent: true));
-    } else {
+      if (widget.sftp != null) {
+        unawaited(_load(silent: true));
+      }
+    } else if (widget.sftp != null) {
       unawaited(_load(silent: false));
     }
   }
@@ -197,7 +201,13 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       if (_scrollController.hasClients) {
         _scrollController.jumpTo(0);
       }
-      unawaited(_load(silent: false));
+      if (widget.sftp != null) {
+        unawaited(_load(silent: false));
+      }
+    } else if (oldWidget.sftp != widget.sftp && widget.sftp != null) {
+      final hasCached =
+          _phase == _ViewerPhase.text || _phase == _ViewerPhase.image;
+      unawaited(_load(silent: hasCached));
     }
   }
 
@@ -225,6 +235,10 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   int _loadGeneration = 0;
 
   Future<void> _load({required bool silent}) async {
+    final sftp = widget.sftp;
+    if (sftp == null) {
+      return;
+    }
     final path = widget.path;
     final generation = ++_loadGeneration;
     if (!silent) {
@@ -238,7 +252,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       });
     }
     try {
-      final size = await _remoteSize(widget.sftp, path);
+      final size = await _remoteSize(sftp, path);
       if (!mounted || generation != _loadGeneration || widget.path != path) {
         return;
       }
@@ -252,7 +266,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         });
         return;
       }
-      final data = await widget.sftp.read(path);
+      final data = await sftp.read(path);
       if (!mounted || generation != _loadGeneration || widget.path != path) {
         return;
       }
@@ -344,7 +358,6 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     return Material(
       color: palette.panelFor(brightness),
       child: SafeArea(
-        top: false,
         child: Column(
           children: [
             _viewerHeader(context, text != null),
@@ -548,9 +561,22 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   }
 }
 
+/// Snapshot of a [TerminalDiffView]'s reading position and loaded diff text,
+/// captured when minimizing the diff viewer to an edge-docked floating window.
+@immutable
+class TerminalDiffViewerSnapshot {
+  const TerminalDiffViewerSnapshot({
+    required this.scrollOffset,
+    this.cachedText,
+  });
+
+  final double scrollOffset;
+  final String? cachedText;
+}
+
 /// One change's diff: monospace lines tinted green for additions, red for
 /// deletions and muted for hunk headers.
-class TerminalDiffView extends StatelessWidget {
+class TerminalDiffView extends StatefulWidget {
   const TerminalDiffView({
     required this.path,
     required this.name,
@@ -561,6 +587,8 @@ class TerminalDiffView extends StatelessWidget {
     required this.onBack,
     required this.onInsert,
     this.linkReconnecting = false,
+    this.initialScrollOffset = 0,
+    this.onMinimize,
     super.key,
   });
 
@@ -580,14 +608,56 @@ class TerminalDiffView extends StatelessWidget {
   /// reconnecting, surfaced as causal copy while `git diff` is loading.
   final bool linkReconnecting;
 
+  /// Initial vertical scroll offset when restoring a floated diff viewer.
+  final double initialScrollOffset;
+
+  /// Minimizes the diff viewer into a floating window, passing a snapshot of
+  /// its current scroll position and loaded diff text.
+  final ValueChanged<TerminalDiffViewerSnapshot>? onMinimize;
+
+  @override
+  State<TerminalDiffView> createState() => _TerminalDiffViewState();
+}
+
+class _TerminalDiffViewState extends State<TerminalDiffView> {
+  late final ScrollController _scrollController = ScrollController(
+    initialScrollOffset: widget.initialScrollOffset,
+  );
+
+  @override
+  void didUpdateWidget(TerminalDiffView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text && widget.text != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scrollController.hasClients) {
+          return;
+        }
+        final position = _scrollController.position;
+        if (!position.hasContentDimensions) {
+          return;
+        }
+        if (position.pixels > position.maxScrollExtent) {
+          _scrollController.jumpTo(position.maxScrollExtent);
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
+    final palette = widget.palette;
+    final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
-    final text = this.text;
+    final text = widget.text;
     return Material(
       color: palette.panelFor(brightness),
       child: SafeArea(
-        top: false,
         child: Column(
           children: [
             Container(
@@ -604,14 +674,14 @@ class TerminalDiffView extends StatelessWidget {
                     color: foreground,
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.arrow_back_rounded),
-                    onPressed: onBack,
+                    onPressed: widget.onBack,
                   ),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          name,
+                          widget.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -621,7 +691,7 @@ class TerminalDiffView extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          subtitle,
+                          widget.subtitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -632,12 +702,31 @@ class TerminalDiffView extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (widget.onMinimize != null)
+                    IconButton(
+                      key: const ValueKey('terminal-diff-viewer-minimize'),
+                      tooltip: 'Float window',
+                      color: foreground,
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.picture_in_picture_alt_rounded),
+                      onPressed: () {
+                        final offset = _scrollController.hasClients
+                            ? _scrollController.offset
+                            : widget.initialScrollOffset;
+                        widget.onMinimize!(
+                          TerminalDiffViewerSnapshot(
+                            scrollOffset: offset,
+                            cachedText: widget.text,
+                          ),
+                        );
+                      },
+                    ),
                   IconButton(
                     tooltip: 'Insert path',
                     color: foreground,
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.input_rounded),
-                    onPressed: () => onInsert(path),
+                    onPressed: () => widget.onInsert(widget.path),
                   ),
                 ],
               ),
@@ -648,7 +737,7 @@ class TerminalDiffView extends StatelessWidget {
                       key: const ValueKey('terminal-diff-loading'),
                       loading: true,
                       spinnerColor: palette.accentFor(brightness),
-                      title: linkReconnecting
+                      title: widget.linkReconnecting
                           ? 'Waiting for link to reconnect…'
                           : '',
                       titleStyle: TextStyle(
@@ -668,6 +757,7 @@ class TerminalDiffView extends StatelessWidget {
   Widget _diffBody(String text, Color foreground) {
     final lines = text.split('\n');
     return SingleChildScrollView(
+      controller: _scrollController,
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: IntrinsicWidth(
@@ -696,13 +786,17 @@ class TerminalDiffView extends StatelessWidget {
 
   Color? _diffLineColor(String line) {
     if (line.startsWith('+') && !line.startsWith('+++')) {
-      return palette.success.withValues(alpha: 0.14);
+      return widget.palette.success.withValues(alpha: 0.14);
     }
     if (line.startsWith('-') && !line.startsWith('---')) {
-      return palette.dangerFor(brightness).withValues(alpha: 0.14);
+      return widget.palette
+          .dangerFor(widget.brightness)
+          .withValues(alpha: 0.14);
     }
     if (line.startsWith('@@')) {
-      return palette.accentFor(brightness).withValues(alpha: 0.12);
+      return widget.palette
+          .accentFor(widget.brightness)
+          .withValues(alpha: 0.12);
     }
     return null;
   }
