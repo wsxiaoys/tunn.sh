@@ -3,29 +3,59 @@
 package main
 
 import (
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"golang.org/x/sys/unix"
 
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/skill"
+	"tunn.sh/internal/sshconfig"
+)
+
+type previewKind int
+
+const (
+	previewNone previewKind = iota
+	previewSSHConfig
+	previewSkill
+)
+
+const (
+	defaultTermWidth  = 80
+	defaultTermHeight = 24
+)
+
+var (
+	previewBorder  = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("8")).Padding(0, 1)
+	previewDivider = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	previewHeading = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
+	previewKey     = lipgloss.NewStyle().Foreground(lipgloss.Color("141"))
+	previewCode    = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
+	previewBullet  = lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Bold(true)
+	previewChecked = lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Bold(true)
 )
 
 type setupItem struct {
-	label   string
-	path    string
-	desc    string
-	checked bool
+	label       string
+	path        string
+	desc        string
+	checked     bool
+	preview     previewKind
+	previewPath string
 }
 
 // ChooseSetup presents the interactive multi-select checklist asking what
 // tunn.sh should set up on this machine. It reads and draws on /dev/tty so it
 // works even when invoked via `... | sh`. When no controlling terminal is
 // available, it returns (initial, false, false, nil) without prompting.
-func ChooseSetup(initial prefs.Prefs) (chosen prefs.Prefs, interactive bool, cancelled bool, err error) {
+func ChooseSetup(initial prefs.Prefs, ctx setupContext) (chosen prefs.Prefs, interactive bool, cancelled bool, err error) {
 	if !isTTY(os.Stderr) && !isTTY(os.Stdout) {
 		return initial, false, false, nil
 	}
@@ -35,7 +65,7 @@ func ChooseSetup(initial prefs.Prefs) (chosen prefs.Prefs, interactive bool, can
 	}
 	defer tty.Close()
 
-	final, err := tea.NewProgram(newSetupModel(initial, claudeDirExists()),
+	final, err := tea.NewProgram(newSetupModel(initial, claudeDirExists(), ctx),
 		tea.WithInput(tty), tea.WithOutput(tty)).Run()
 	if err != nil {
 		return initial, false, false, err
@@ -66,28 +96,45 @@ func claudeDirExists() bool {
 
 type setupModel struct {
 	items     []setupItem
+	ctx       setupContext
 	cursor    int
 	cancelled bool
+
+	width  int
+	height int
+
+	previewing bool // expanded full-height preview popup
+	vp         viewport.Model
 }
 
-func newSetupModel(initial prefs.Prefs, hasClaude bool) setupModel {
+func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupModel {
 	skillPath := "~/.agents/skills/tunn"
+	skillPreviewPath := "~/.agents/skills/tunn/SKILL.md"
 	if hasClaude {
 		skillPath += " (+ ~/.claude)"
+		skillPreviewPath += " (+ ~/.claude)"
 	}
-	return setupModel{
+	m := setupModel{
+		ctx:    ctx,
+		width:  defaultTermWidth,
+		height: defaultTermHeight,
+		vp:     viewport.New(),
 		items: []setupItem{
 			{
-				label:   "ssh config",
-				path:    "~/.ssh/config",
-				desc:    "ssh <node>.tunn — direct QUIC & session resume",
-				checked: initial.SSHConfig,
+				label:       "ssh config",
+				path:        "~/.ssh/config",
+				desc:        "ssh <node>.tunn — direct QUIC & session resume",
+				checked:     initial.SSHConfig,
+				preview:     previewSSHConfig,
+				previewPath: "~/.ssh/config",
 			},
 			{
-				label:   "agent skill",
-				path:    skillPath,
-				desc:    "makes coding agents aware of your room — run & offload work on any node",
-				checked: initial.Skill,
+				label:       "agent skill",
+				path:        skillPath,
+				desc:        "makes coding agents aware of your room — run & offload work on any node",
+				checked:     initial.Skill,
+				preview:     previewSkill,
+				previewPath: skillPreviewPath,
 			},
 			{
 				label:   "auto update",
@@ -97,6 +144,8 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool) setupModel {
 			},
 		},
 	}
+	m.syncPreviewContent(true)
+	return m
 }
 
 func (m setupModel) prefs() prefs.Prefs {
@@ -110,17 +159,53 @@ func (m setupModel) prefs() prefs.Prefs {
 func (m setupModel) Init() tea.Cmd { return nil }
 
 func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	key, ok := msg.(tea.KeyPressMsg)
-	if !ok {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.syncPreviewContent(false)
 		return m, nil
+	case tea.KeyPressMsg:
+		if m.previewing {
+			return m.updatePreview(msg)
+		}
+		return m.updateChecklist(msg)
 	}
+	return m, nil
+}
+
+func (m setupModel) updateChecklist(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	hasPreview := m.items[m.cursor].preview != previewNone
 	switch key.String() {
 	case "up", "k":
 		m.cursor = (m.cursor - 1 + len(m.items)) % len(m.items)
+		m.syncPreviewContent(true)
 	case "down", "j":
 		m.cursor = (m.cursor + 1) % len(m.items)
+		m.syncPreviewContent(true)
 	case "space", " ":
 		m.items[m.cursor].checked = !m.items[m.cursor].checked
+	case "pgup":
+		if hasPreview {
+			m.vp.PageUp()
+		}
+	case "pgdown":
+		if hasPreview {
+			m.vp.PageDown()
+		}
+	case "ctrl+u":
+		if hasPreview {
+			m.vp.HalfPageUp()
+		}
+	case "ctrl+d":
+		if hasPreview {
+			m.vp.HalfPageDown()
+		}
+	case "p":
+		if hasPreview {
+			m.previewing = true
+			m.syncPreviewContent(false)
+		}
 	case "enter":
 		return m, tea.Quit
 	case "ctrl+c", "esc":
@@ -130,7 +215,95 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m setupModel) updatePreview(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "up", "k":
+		m.vp.ScrollUp(1)
+	case "down", "j":
+		m.vp.ScrollDown(1)
+	case "pgup", "b":
+		m.vp.PageUp()
+	case "pgdown", "f":
+		m.vp.PageDown()
+	case "ctrl+u":
+		m.vp.HalfPageUp()
+	case "ctrl+d":
+		m.vp.HalfPageDown()
+	case "home", "g":
+		m.vp.GotoTop()
+	case "end", "G":
+		m.vp.GotoBottom()
+	case "space", " ":
+		m.items[m.cursor].checked = !m.items[m.cursor].checked
+	case "p", "esc", "q", "left":
+		m.previewing = false
+		m.syncPreviewContent(false)
+	case "ctrl+c":
+		m.cancelled = true
+		return m, tea.Quit
+	}
+	return m, nil
+}
+
+func (m setupModel) previewDimensions() (boxW, innerW, maxVpH int) {
+	termW := m.width
+	if termW <= 0 {
+		termW = defaultTermWidth
+	}
+	termH := m.height
+	if termH <= 0 {
+		termH = defaultTermHeight
+	}
+	boxW = min(max(termW-4, 24), 88)
+	if termW < 28 {
+		boxW = max(termW, 12)
+	}
+	innerW = max(boxW-4, 8)
+	if m.previewing {
+		maxVpH = min(max(termH-8, 3), 32)
+	} else {
+		// Compact inline card below the checklist (~16 lines of checklist + card chrome).
+		maxVpH = min(max(termH-16, 4), 14)
+	}
+	return boxW, innerW, maxVpH
+}
+
+func (m *setupModel) syncPreviewContent(resetScroll bool) {
+	item := m.items[m.cursor]
+	if item.preview == previewNone {
+		return
+	}
+	_, innerW, maxVpH := m.previewDimensions()
+	var styled string
+	switch item.preview {
+	case previewSSHConfig:
+		relay := m.ctx.Relay
+		if relay == "" {
+			relay = "tunn.sh"
+		}
+		styled = styleSSHConfig(sshconfig.DialBlock(relay, m.ctx.Port, ""), innerW)
+	case previewSkill:
+		room := m.ctx.Room
+		if room == "" {
+			room = "<your-room>"
+		}
+		styled = styleMarkdown(skill.Markdown(room), innerW)
+	}
+	styled = strings.TrimRight(styled, "\n")
+	lineCount := strings.Count(styled, "\n") + 1
+	vpH := max(min(maxVpH, lineCount), 1)
+	m.vp.SetWidth(innerW)
+	m.vp.SetHeight(vpH)
+	m.vp.SetContent(styled)
+	if resetScroll {
+		m.vp.GotoTop()
+	}
+}
+
 func (m setupModel) View() tea.View {
+	if m.previewing {
+		return tea.NewView(m.renderPreviewBox(true) + "\n")
+	}
 	var b strings.Builder
 	b.WriteString(pickTitle.Render("Set up on this machine") + "\n\n")
 	width := 0
@@ -150,6 +323,316 @@ func (m setupModel) View() tea.View {
 		b.WriteString(cursor + box + " " + label + pad + "  " + pickDim.Render(item.path) + "\n")
 		b.WriteString("      " + pickDim.Render(item.desc) + "\n\n")
 	}
-	b.WriteString(pickDim.Render("  ↑/↓ move   space toggle   enter continue   ctrl+c cancel") + "\n")
+	hasPreview := m.items[m.cursor].preview != previewNone
+	if hasPreview {
+		b.WriteString(m.renderPreviewBox(false) + "\n")
+	}
+	hint := "  ↑/↓ move   space toggle   enter continue   ctrl+c cancel"
+	if hasPreview {
+		hint = "  ↑/↓ move   space toggle   pgup/pgdn scroll   p expand   enter continue   ctrl+c cancel"
+	}
+	b.WriteString(pickDim.Render(hint) + "\n")
 	return tea.NewView(b.String())
+}
+
+func (m setupModel) renderPreviewBox(expanded bool) string {
+	boxW, innerW, _ := m.previewDimensions()
+	item := m.items[m.cursor]
+
+	box := pickDim.Render("[ ]")
+	if item.checked {
+		box = previewChecked.Render("[✓]")
+	}
+	pct := pickDim.Render(fmt.Sprintf("%d%%", int(math.Round(m.vp.ScrollPercent()*100))))
+	title := box + " " + pickSel.Render(item.label)
+
+	// Fit target path between title and scroll percentage without wrapping.
+	availPath := innerW - lipgloss.Width(title) - lipgloss.Width(pct) - 3
+	headerLeft := title
+	if item.previewPath != "" && availPath >= 4 {
+		headerLeft += "  " + pickDim.Render(truncateText(item.previewPath, availPath))
+	}
+	gap := max(innerW-lipgloss.Width(headerLeft)-lipgloss.Width(pct), 1)
+	header := headerLeft + strings.Repeat(" ", gap) + pct
+
+	divider := previewDivider.Render(strings.Repeat("─", innerW))
+
+	parts := []string{
+		header,
+		divider,
+		m.vp.View(),
+	}
+	if expanded {
+		footerText := "↑/↓ scroll   space toggle   p/esc back"
+		if innerW < lipgloss.Width(footerText) {
+			footerText = truncateText("↑/↓ scroll  space toggle  esc back", innerW)
+		}
+		parts = append(parts, divider, pickDim.Render(footerText))
+	}
+	return previewBorder.Width(boxW).Render(strings.Join(parts, "\n"))
+}
+
+// styleSSHConfig applies lightweight lipgloss styling and line wrapping to a
+// rendered sshconfig managed block.
+func styleSSHConfig(raw string, width int) string {
+	width = max(width, 8)
+	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
+	var out []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case trimmed == "":
+			out = append(out, "")
+		case strings.HasPrefix(trimmed, "#"):
+			for _, w := range wrapText(trimmed, width) {
+				out = append(out, pickDim.Render(w))
+			}
+		case strings.HasPrefix(line, "Host "):
+			for _, w := range wrapText(line, width) {
+				out = append(out, previewHeading.Render(w))
+			}
+		case strings.HasPrefix(line, "  ") || strings.HasPrefix(line, "\t"):
+			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+			kw, val, hasVal := strings.Cut(trimmed, " ")
+			if !hasVal {
+				out = append(out, indent+previewKey.Render(kw))
+				continue
+			}
+			firstAvail := max(width-lipgloss.Width(indent)-lipgloss.Width(kw)-1, 4)
+			contIndent := indent + "  "
+			contAvail := max(width-lipgloss.Width(contIndent), 4)
+			wrapped := wrapWithFirstWidth(strings.TrimSpace(val), firstAvail, contAvail)
+			for i, part := range wrapped {
+				if i == 0 {
+					out = append(out, indent+previewKey.Render(kw)+" "+part)
+				} else {
+					out = append(out, contIndent+part)
+				}
+			}
+		default:
+			out = append(out, wrapText(line, width)...)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// styleMarkdown applies lightweight lipgloss styling and line wrapping to
+// SKILL.md (YAML frontmatter, headings, fenced code blocks, bullets, prose).
+func styleMarkdown(raw string, width int) string {
+	width = max(width, 8)
+	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
+	var out []string
+	inFrontmatter := false
+	inCode := false
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+
+		if i == 0 && trimmed == "---" {
+			inFrontmatter = true
+			out = append(out, pickDim.Render("---"))
+			continue
+		}
+		if inFrontmatter {
+			if trimmed == "---" {
+				inFrontmatter = false
+				out = append(out, pickDim.Render("---"))
+				continue
+			}
+			out = append(out, styleFrontmatterLine(line, width)...)
+			continue
+		}
+
+		if strings.HasPrefix(trimmed, "```") {
+			inCode = !inCode
+			out = append(out, pickDim.Render(truncateText(trimmed, width)))
+			continue
+		}
+		if inCode {
+			if trimmed == "" {
+				out = append(out, "")
+				continue
+			}
+			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+			avail := max(width-lipgloss.Width(indent), 4)
+			st := previewCode
+			if strings.HasPrefix(trimmed, "#") {
+				st = pickDim
+			}
+			for _, w := range wrapText(trimmed, avail) {
+				out = append(out, indent+st.Render(w))
+			}
+			continue
+		}
+
+		switch {
+		case trimmed == "":
+			out = append(out, "")
+		case strings.HasPrefix(trimmed, "#"):
+			for _, w := range wrapText(trimmed, width) {
+				out = append(out, previewHeading.Render(w))
+			}
+		case strings.HasPrefix(trimmed, "- "):
+			rest := strings.TrimPrefix(trimmed, "- ")
+			wrapped := wrapText(rest, max(width-2, 4))
+			for j, w := range wrapped {
+				if j == 0 {
+					out = append(out, previewBullet.Render("- ")+w)
+				} else {
+					out = append(out, "  "+w)
+				}
+			}
+		default:
+			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+			avail := max(width-lipgloss.Width(indent), 4)
+			for _, w := range wrapText(trimmed, avail) {
+				out = append(out, indent+w)
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func styleFrontmatterLine(line string, width int) []string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return []string{""}
+	}
+	indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+	if key, rest, ok := strings.Cut(trimmed, ":"); ok && !strings.ContainsAny(key, " \t") {
+		prefix := indent + previewKey.Render(key+":")
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			return []string{prefix}
+		}
+		firstAvail := max(width-lipgloss.Width(indent)-lipgloss.Width(key)-2, 4)
+		contIndent := indent + "  "
+		contAvail := max(width-lipgloss.Width(contIndent), 4)
+		wrapped := wrapWithFirstWidth(rest, firstAvail, contAvail)
+		var out []string
+		for i, w := range wrapped {
+			if i == 0 {
+				out = append(out, prefix+" "+w)
+			} else {
+				out = append(out, contIndent+w)
+			}
+		}
+		return out
+	}
+	avail := max(width-lipgloss.Width(indent), 4)
+	var out []string
+	for _, w := range wrapText(trimmed, avail) {
+		out = append(out, indent+w)
+	}
+	return out
+}
+
+func wrapText(s string, width int) []string {
+	return wrapWithFirstWidth(s, width, width)
+}
+
+func wrapWithFirstWidth(s string, firstWidth, contWidth int) []string {
+	firstWidth = max(firstWidth, 1)
+	contWidth = max(contWidth, 1)
+	words := strings.Fields(s)
+	if len(words) == 0 {
+		return []string{""}
+	}
+	var lines []string
+	cur := ""
+	limit := firstWidth
+
+	flush := func() {
+		if cur != "" {
+			lines = append(lines, cur)
+			cur = ""
+			limit = contWidth
+		}
+	}
+
+	for _, word := range words {
+		if cur == "" {
+			if lipgloss.Width(word) <= limit {
+				cur = word
+				continue
+			}
+			for _, chunk := range hardBreak(word, limit, contWidth) {
+				if cur != "" {
+					flush()
+				}
+				cur = chunk
+				if lipgloss.Width(cur) >= limit {
+					flush()
+				}
+			}
+			continue
+		}
+		if lipgloss.Width(cur)+1+lipgloss.Width(word) <= limit {
+			cur += " " + word
+			continue
+		}
+		flush()
+		if lipgloss.Width(word) <= limit {
+			cur = word
+			continue
+		}
+		for _, chunk := range hardBreak(word, limit, contWidth) {
+			if cur != "" {
+				flush()
+			}
+			cur = chunk
+			if lipgloss.Width(cur) >= limit {
+				flush()
+			}
+		}
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
+}
+
+func hardBreak(word string, firstWidth, contWidth int) []string {
+	var chunks []string
+	limit := max(firstWidth, 1)
+	var b strings.Builder
+	w := 0
+	for _, r := range word {
+		rw := lipgloss.Width(string(r))
+		if w > 0 && w+rw > limit {
+			chunks = append(chunks, b.String())
+			b.Reset()
+			w = 0
+			limit = max(contWidth, 1)
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	if b.Len() > 0 {
+		chunks = append(chunks, b.String())
+	}
+	return chunks
+}
+
+func truncateText(s string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= maxW {
+		return s
+	}
+	if maxW == 1 {
+		return "…"
+	}
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if w+rw > maxW-1 {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	return b.String() + "…"
 }

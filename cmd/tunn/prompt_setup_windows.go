@@ -11,7 +11,7 @@ import (
 
 // ChooseSetup returns the initial preferences non-interactively on Windows so
 // the caller-only Windows build stays free of the TUI/Charm stack.
-func ChooseSetup(initial prefs.Prefs) (chosen prefs.Prefs, interactive bool, cancelled bool, err error) {
+func ChooseSetup(initial prefs.Prefs, _ setupContext) (chosen prefs.Prefs, interactive bool, cancelled bool, err error) {
 	return initial, false, false, nil
 }
 

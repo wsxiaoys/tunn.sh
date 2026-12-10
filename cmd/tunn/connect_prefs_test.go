@@ -40,7 +40,7 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	}
 
 	// 1. Cancel at setup checklist -> exits non-zero before modifying anything or installing daemon.
-	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, true, nil
 	}
 	var out, errb strings.Builder
@@ -67,7 +67,7 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	if err := skill.Install("# old skill\n"); err != nil {
 		t.Fatal(err)
 	}
-	chooseSetup = func(prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+	chooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
 		return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}, true, false, nil
 	}
 	errb.Reset()
@@ -128,7 +128,7 @@ func TestConnectRefusesEncryptedIdentity(t *testing.T) {
 	chooseShell = func(string) (string, bool, error) {
 		return "", true, nil
 	}
-	chooseSetup = func(prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+	chooseSetup = func(prefs.Prefs, setupContext) (prefs.Prefs, bool, bool, error) {
 		return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}, true, false, nil
 	}
 
