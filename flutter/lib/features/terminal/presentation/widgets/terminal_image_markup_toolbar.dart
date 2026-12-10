@@ -310,6 +310,10 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
   final VoidCallback onRedo;
   final VoidCallback onConfirm;
 
+  static const double _rowHeight = 48;
+  static const double _rowGap = 10;
+  static const double _toolConfirmGap = 10;
+
   @override
   Widget build(BuildContext context) {
     final pillBg = Colors.black.withValues(alpha: 0.68);
@@ -332,56 +336,71 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 460),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 16, 14, 12),
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Contextual floating pill: 6 color dots (or 3 mosaic brush
-                  // sizes) + vertical divider + thumb-reachable Undo/Redo.
+                  // Full-width contextual pill: left-aligned color swatches
+                  // (or mosaic brush sizes) and right-aligned Undo/Redo.
                   Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 4,
-                    ),
+                    key: const ValueKey('markup-context-pill'),
+                    height: _rowHeight,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
                     decoration: BoxDecoration(
                       color: pillBg,
                       borderRadius: BorderRadius.circular(999),
                       border: Border.all(color: pillBorder),
                     ),
                     child: Row(
-                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (activeToolUsesColor)
-                          for (final colorValue in imageMarkupPaletteColors)
-                            _ColorSwatchButton(
-                              colorValue: colorValue,
-                              selected: activeColorValue == colorValue,
-                              onTap: saving
-                                  ? null
-                                  : () => onSelectColor(colorValue),
-                            )
-                        else
-                          for (
-                            var i = 0;
-                            i < imageMarkupMosaicWidthRatios.length;
-                            i++
-                          )
-                            _MosaicSizeButton(
-                              index: i,
-                              selected:
-                                  mosaicWidthRatio ==
-                                  imageMarkupMosaicWidthRatios[i],
-                              accent: accentColor,
-                              onTap: saving
-                                  ? null
-                                  : () => onSelectMosaicWidthRatio(
-                                      imageMarkupMosaicWidthRatios[i],
-                                    ),
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (activeToolUsesColor)
+                                    for (final colorValue
+                                        in imageMarkupPaletteColors)
+                                      _ColorSwatchButton(
+                                        colorValue: colorValue,
+                                        selected:
+                                            activeColorValue == colorValue,
+                                        onTap: saving
+                                            ? null
+                                            : () => onSelectColor(colorValue),
+                                      )
+                                  else
+                                    for (
+                                      var i = 0;
+                                      i < imageMarkupMosaicWidthRatios.length;
+                                      i++
+                                    )
+                                      _MosaicSizeButton(
+                                        index: i,
+                                        selected:
+                                            mosaicWidthRatio ==
+                                            imageMarkupMosaicWidthRatios[i],
+                                        accent: accentColor,
+                                        onTap: saving
+                                            ? null
+                                            : () => onSelectMosaicWidthRatio(
+                                                imageMarkupMosaicWidthRatios[i],
+                                              ),
+                                      ),
+                                ],
+                              ),
                             ),
+                          ),
+                        ),
                         Container(
                           width: 1,
                           height: 18,
-                          margin: const EdgeInsets.symmetric(horizontal: 6),
+                          margin: const EdgeInsets.only(left: 8, right: 4),
                           color: Colors.white.withValues(alpha: 0.16),
                         ),
                         IconButton(
@@ -423,103 +442,126 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 10),
-                  // Primary action row: pure-icon tool pill on the left,
-                  // thumb-reachable Upload / Done CTA on the right.
+                  const SizedBox(height: _rowGap),
+                  // Primary action row: expanded tool pill evenly distributing
+                  // tool icons, paired with a compact gap before Upload / Done.
                   Row(
                     children: [
-                      Container(
-                        padding: const EdgeInsets.all(4),
-                        decoration: BoxDecoration(
-                          color: pillBg,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(color: pillBorder),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _ToolButton(
-                              buttonKey: const ValueKey('markup-tool-pen'),
-                              icon: Icons.edit_rounded,
-                              tooltip: 'Pen',
-                              selected: activeTool == ImageMarkupTool.pen,
-                              accent: accentColor,
-                              onTap: saving
-                                  ? null
-                                  : () => onSelectTool(ImageMarkupTool.pen),
-                            ),
-                            _ToolButton(
-                              buttonKey: const ValueKey('markup-tool-arrow'),
-                              icon: Icons.north_east_rounded,
-                              tooltip: 'Arrow',
-                              selected: activeTool == ImageMarkupTool.arrow,
-                              accent: accentColor,
-                              onTap: saving
-                                  ? null
-                                  : () => onSelectTool(ImageMarkupTool.arrow),
-                            ),
-                            _ToolButton(
-                              buttonKey: const ValueKey(
-                                'markup-tool-rectangle',
+                      Expanded(
+                        child: Container(
+                          key: const ValueKey('markup-tools-pill'),
+                          height: _rowHeight,
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: pillBg,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: pillBorder),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: _ToolButton(
+                                  buttonKey: const ValueKey('markup-tool-pen'),
+                                  icon: Icons.edit_rounded,
+                                  tooltip: 'Pen',
+                                  selected: activeTool == ImageMarkupTool.pen,
+                                  accent: accentColor,
+                                  onTap: saving
+                                      ? null
+                                      : () => onSelectTool(ImageMarkupTool.pen),
+                                ),
                               ),
-                              icon: Icons.crop_square_rounded,
-                              tooltip: 'Rectangle',
-                              selected:
-                                  activeTool == ImageMarkupTool.rectangle,
-                              accent: accentColor,
-                              onTap: saving
-                                  ? null
-                                  : () =>
-                                        onSelectTool(ImageMarkupTool.rectangle),
-                            ),
-                            _ToolButton(
-                              buttonKey: const ValueKey('markup-tool-mosaic'),
-                              icon: Icons.grid_on_rounded,
-                              tooltip: 'Mosaic',
-                              selected: activeTool == ImageMarkupTool.mosaic,
-                              accent: accentColor,
-                              onTap: saving
-                                  ? null
-                                  : () => onSelectTool(ImageMarkupTool.mosaic),
-                            ),
-                            _ToolButton(
-                              buttonKey: const ValueKey('markup-tool-crop'),
-                              icon: Icons.crop_rounded,
-                              tooltip: 'Crop',
-                              selected: false,
-                              showActiveDot: hasCropOrRotation,
-                              accent: accentColor,
-                              onTap: (canConfirm && !saving)
-                                  ? onEnterCrop
-                                  : null,
-                            ),
-                          ],
+                              Expanded(
+                                child: _ToolButton(
+                                  buttonKey: const ValueKey(
+                                    'markup-tool-arrow',
+                                  ),
+                                  icon: Icons.north_east_rounded,
+                                  tooltip: 'Arrow',
+                                  selected: activeTool == ImageMarkupTool.arrow,
+                                  accent: accentColor,
+                                  onTap: saving
+                                      ? null
+                                      : () =>
+                                            onSelectTool(ImageMarkupTool.arrow),
+                                ),
+                              ),
+                              Expanded(
+                                child: _ToolButton(
+                                  buttonKey: const ValueKey(
+                                    'markup-tool-rectangle',
+                                  ),
+                                  icon: Icons.crop_square_rounded,
+                                  tooltip: 'Rectangle',
+                                  selected:
+                                      activeTool == ImageMarkupTool.rectangle,
+                                  accent: accentColor,
+                                  onTap: saving
+                                      ? null
+                                      : () => onSelectTool(
+                                          ImageMarkupTool.rectangle,
+                                        ),
+                                ),
+                              ),
+                              Expanded(
+                                child: _ToolButton(
+                                  buttonKey: const ValueKey(
+                                    'markup-tool-mosaic',
+                                  ),
+                                  icon: Icons.grid_on_rounded,
+                                  tooltip: 'Mosaic',
+                                  selected:
+                                      activeTool == ImageMarkupTool.mosaic,
+                                  accent: accentColor,
+                                  onTap: saving
+                                      ? null
+                                      : () => onSelectTool(
+                                          ImageMarkupTool.mosaic,
+                                        ),
+                                ),
+                              ),
+                              Expanded(
+                                child: _ToolButton(
+                                  buttonKey: const ValueKey('markup-tool-crop'),
+                                  icon: Icons.crop_rounded,
+                                  tooltip: 'Crop',
+                                  selected: false,
+                                  showActiveDot: hasCropOrRotation,
+                                  accent: accentColor,
+                                  onTap: (canConfirm && !saving)
+                                      ? onEnterCrop
+                                      : null,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                      const Spacer(),
-                      FilledButton(
-                        key: const ValueKey('markup-confirm'),
-                        onPressed: (canConfirm && !saving) ? onConfirm : null,
-                        style: FilledButton.styleFrom(
-                          backgroundColor: accentColor,
-                          foregroundColor: onAccentColor,
-                          shape: const StadiumBorder(),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 18,
-                            vertical: 10,
+                      const SizedBox(width: _toolConfirmGap),
+                      SizedBox(
+                        height: _rowHeight,
+                        child: FilledButton(
+                          key: const ValueKey('markup-confirm'),
+                          onPressed: (canConfirm && !saving) ? onConfirm : null,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: accentColor,
+                            foregroundColor: onAccentColor,
+                            shape: const StadiumBorder(),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            padding: const EdgeInsets.symmetric(horizontal: 20),
+                            minimumSize: const Size(0, _rowHeight),
                           ),
-                          minimumSize: const Size(0, 44),
+                          child: saving
+                              ? SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: onAccentColor,
+                                  ),
+                                )
+                              : Text(confirmLabel),
                         ),
-                        child: saving
-                            ? SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: onAccentColor,
-                                ),
-                              )
-                            : Text(confirmLabel),
                       ),
                     ],
                   ),
@@ -699,32 +741,36 @@ class _ToolButton extends StatelessWidget {
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 120),
-          width: 40,
-          height: 36,
+          height: double.infinity,
+          alignment: Alignment.center,
           decoration: BoxDecoration(
             color: selected
                 ? accent.withValues(alpha: 0.22)
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(999),
           ),
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              Icon(icon, size: 20, color: iconColor),
-              if (showActiveDot)
-                Positioned(
-                  top: 6,
-                  right: 7,
-                  child: Container(
-                    width: 5,
-                    height: 5,
-                    decoration: BoxDecoration(
-                      color: accent,
-                      shape: BoxShape.circle,
+          child: SizedBox(
+            width: 36,
+            height: 36,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Icon(icon, size: 20, color: iconColor),
+                if (showActiveDot)
+                  Positioned(
+                    top: 6,
+                    right: 5,
+                    child: Container(
+                      width: 5,
+                      height: 5,
+                      decoration: BoxDecoration(
+                        color: accent,
+                        shape: BoxShape.circle,
+                      ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

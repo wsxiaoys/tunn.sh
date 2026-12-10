@@ -995,5 +995,109 @@ void main() {
         expect(find.byKey(const ValueKey('markup-crop-done')), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'bottom dock aligns both rows flush to 16px margins with 48px height, 10px gaps, and evenly distributed tools',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalImageMarkupPage(
+              imageBytes: quadrantPng,
+              palette: AppPalette.tunn,
+              confirmLabel: 'Upload',
+            ),
+          ),
+        );
+        await _pumpUntilFound(
+          tester,
+          find.byKey(const ValueKey('markup-canvas')),
+        );
+        expect(tester.takeException(), isNull);
+
+        void assertDockAlignment() {
+          final contextRect = tester.getRect(
+            find.byKey(const ValueKey('markup-context-pill')),
+          );
+          final toolsRect = tester.getRect(
+            find.byKey(const ValueKey('markup-tools-pill')),
+          );
+          final confirmRect = tester.getRect(
+            find.byKey(const ValueKey('markup-confirm')),
+          );
+
+          // Shared 16px left & right margins and strict edge alignment.
+          expect(contextRect.left, closeTo(16.0, 0.5));
+          expect(toolsRect.left, closeTo(contextRect.left, 0.5));
+          expect(contextRect.right, closeTo(390.0 - 16.0, 0.5));
+          expect(confirmRect.right, closeTo(contextRect.right, 0.5));
+
+          // Unified 48px row height across both pills and the Upload CTA.
+          expect(contextRect.height, closeTo(48.0, 0.5));
+          expect(toolsRect.height, closeTo(48.0, 0.5));
+          expect(confirmRect.height, closeTo(48.0, 0.5));
+
+          // 10px vertical row spacing and 10px horizontal gap before Upload.
+          expect(toolsRect.top - contextRect.bottom, closeTo(10.0, 0.5));
+          expect(confirmRect.left - toolsRect.right, closeTo(10.0, 0.5));
+
+          // All 5 tool buttons evenly fill the expanded tool pill.
+          const toolKeys = [
+            ValueKey('markup-tool-pen'),
+            ValueKey('markup-tool-arrow'),
+            ValueKey('markup-tool-rectangle'),
+            ValueKey('markup-tool-mosaic'),
+            ValueKey('markup-tool-crop'),
+          ];
+          final widths = [
+            for (final key in toolKeys) tester.getRect(find.byKey(key)).width,
+          ];
+          for (final w in widths) {
+            expect(w, closeTo(widths.first, 1.0));
+          }
+        }
+
+        // Verify in default pen (color swatch) mode.
+        assertDockAlignment();
+
+        // Verify alignment holds in mosaic (3 brush size dots) mode.
+        await tester.tap(find.byKey(const ValueKey('markup-tool-mosaic')));
+        await tester.pumpAndSettle();
+        assertDockAlignment();
+      },
+    );
+
+    testWidgets(
+      'renders bottom dock without overflow on 320px narrow viewport',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalImageMarkupPage(
+              imageBytes: quadrantPng,
+              palette: AppPalette.tunn,
+              confirmLabel: 'Upload',
+            ),
+          ),
+        );
+        await _pumpUntilFound(
+          tester,
+          find.byKey(const ValueKey('markup-canvas')),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }
