@@ -216,41 +216,7 @@ func TestTierForKind(t *testing.T) {
 // streams the same manager serves (the swap's REATTACH lands on the session).
 func loopbackResumeClient(t *testing.T) (*resume.Client, *resume.Manager) {
 	t.Helper()
-	mgr := resume.NewManager(resume.ServerDefaults())
-	t.Cleanup(func() { _ = mgr.Close() })
-	echoAndOwn(mgr, "")
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() { _ = mgr.Serve(c) }()
-		}
-	}()
-
-	cl, err := resume.NewClient(
-		func() (net.Conn, error) { return net.Dial("tcp", ln.Addr().String()) },
-		resume.ClientDefaults(),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = cl.Run(ctx) }()
-	select {
-	case <-cl.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("the resume client never became ready on the loopback relay")
-	}
-	return cl, mgr
+	return loopbackResumeClientDelayed(t, 0)
 }
 
 // TestUpgradeLoopIdlesOnDirect: a session already riding a direct path must not
@@ -497,7 +463,12 @@ func loopbackResumeClientDelayed(t *testing.T, delay time.Duration) (*resume.Cli
 			if err != nil {
 				return
 			}
-			go func(c net.Conn) { _ = mgr.Serve(&slowConn{Conn: c, d: delay}) }(c)
+			go func(c net.Conn) {
+				if delay > 0 {
+					c = &slowConn{Conn: c, d: delay}
+				}
+				_ = mgr.Serve(c)
+			}(c)
 		}
 	}()
 
