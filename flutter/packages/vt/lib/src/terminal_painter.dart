@@ -88,11 +88,16 @@ class TerminalPainter {
   /// The measured size of one narrow terminal cell.
   Size get cellSize => _cellSize;
 
-  Size _measureCharSize() {
+  /// Measures the size of one narrow terminal cell in logical pixels for
+  /// [textStyle] and [textScaler].
+  static Size measureCellSize(
+    TerminalStyle textStyle, {
+    TextScaler textScaler = TextScaler.noScaling,
+  }) {
     const sample = 'mmmmmmmmmm';
-    final style = _textStyle.toTextStyle();
+    final style = textStyle.toTextStyle();
     final builder = ParagraphBuilder(style.getParagraphStyle())
-      ..pushStyle(style.getTextStyle(textScaler: _textScaler))
+      ..pushStyle(style.getTextStyle(textScaler: textScaler))
       ..addText(sample);
 
     final paragraph = builder.build()
@@ -105,6 +110,9 @@ class TerminalPainter {
     paragraph.dispose();
     return result;
   }
+
+  Size _measureCharSize() =>
+      measureCellSize(_textStyle, textScaler: _textScaler);
 
   /// Clears cached font metrics and laid-out paragraphs (e.g. after system
   /// font changes).

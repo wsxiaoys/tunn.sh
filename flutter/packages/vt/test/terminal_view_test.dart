@@ -602,4 +602,44 @@ void main() {
       }
     },
   );
+
+  testWidgets(
+    're-emits onResize when autoResize toggles true -> false -> true at same viewport size',
+    (tester) async {
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      addTearDown(terminal.dispose);
+
+      final resizes = <(int, int, int, int)>[];
+
+      Widget buildView(bool autoResize) {
+        return _wrap(
+          VtTerminalView(
+            terminal,
+            autoResize: autoResize,
+            onResize: (cols, rows, pw, ph) {
+              resizes.add((cols, rows, pw, ph));
+            },
+          ),
+          size: const Size(390, 320),
+        );
+      }
+
+      await tester.pumpWidget(buildView(true));
+      await tester.pump();
+      expect(resizes, hasLength(1));
+      final first = resizes.single;
+
+      // Toggle autoResize OFF: no new resize emitted.
+      await tester.pumpWidget(buildView(false));
+      await tester.pump();
+      expect(resizes, hasLength(1));
+
+      // Toggle autoResize back ON at the exact same viewport size: onResize
+      // must re-emit so the controller can re-sync the remote PTY.
+      await tester.pumpWidget(buildView(true));
+      await tester.pump();
+      expect(resizes, hasLength(2));
+      expect(resizes.last, first);
+    },
+  );
 }

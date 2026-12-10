@@ -368,6 +368,9 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
     widget.workspaceController.setEnterSequence(
       widget.themeController.terminalEnterSequence,
     );
+    widget.workspaceController.setAutoResize(
+      widget.themeController.terminalAutoResize,
+    );
   }
 
   @override

@@ -299,6 +299,38 @@ void main() {
       },
     );
 
+    test(
+      'defaults terminal auto-resize on and persists changes',
+      () async {
+        final storage = MemoryKvStore();
+        final repository = ThemePreferencesRepository(storage);
+
+        final defaults = await repository.load();
+        expect(defaults.terminalAutoResize, isTrue);
+
+        await repository.save(
+          const ThemePreferences(
+            themeMode: ThemeMode.dark,
+            palette: AppPalette.synthwave,
+            terminalAutoResize: false,
+          ),
+        );
+
+        final disabled = await repository.load();
+        expect(disabled.terminalAutoResize, isFalse);
+
+        final controller = ThemeController(repository);
+        await controller.load();
+        expect(controller.terminalAutoResize, isFalse);
+
+        await controller.setTerminalAutoResize(true);
+        expect(controller.terminalAutoResize, isTrue);
+
+        final reenabled = await repository.load();
+        expect(reenabled.terminalAutoResize, isTrue);
+      },
+    );
+
     test('defaults enter sequence to CR and persists changes', () async {
       final storage = MemoryKvStore();
       final repository = ThemePreferencesRepository(storage);

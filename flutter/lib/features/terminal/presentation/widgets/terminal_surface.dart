@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -21,6 +22,7 @@ class TerminalSurface extends StatefulWidget {
     this.scrollController,
     this.scrollToBottomSignal,
     this.readOnly = false,
+    this.autoResize = true,
     this.onTapTerminal,
     this.onTapUrl,
     this.onTapFilePath,
@@ -45,6 +47,10 @@ class TerminalSurface extends StatefulWidget {
   /// scroll never pops the keyboard up.
   final bool readOnly;
 
+  /// When true, the terminal resizes to fit the viewport width. When false,
+  /// the terminal stays at its locked column width and pans horizontally.
+  final bool autoResize;
+
   /// Invoked on a terminal tap; used to dismiss the soft keyboard in Input line
   /// mode.
   final VoidCallback? onTapTerminal;
@@ -65,6 +71,7 @@ class TerminalSurface extends StatefulWidget {
 class _TerminalSurfaceState extends State<TerminalSurface> {
   GlobalKey<VtTerminalViewState> _terminalViewKey =
       GlobalKey<VtTerminalViewState>();
+  final ScrollController _horizontalScrollController = ScrollController();
   final _pinchPointers = <int, Offset>{};
   double? _pinchStartDistance;
   double? _pinchStartFontSize;
@@ -73,6 +80,12 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
+  }
+
+  @override
+  void dispose() {
+    _horizontalScrollController.dispose();
+    super.dispose();
   }
 
   @override
@@ -219,6 +232,89 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     // Keep the terminal's reported colors and 16-color ANSI palette in sync so
     // rendered cells and OSC 10 / OSC 11 queries match what is on screen.
     appTheme.applyTo(widget.session.terminal);
+    final textStyle = TerminalStyle(
+      fontFamily: widget.fontFamily,
+      fontSize: widget.fontSize,
+    );
+    final vtView = VtTerminalView(
+      widget.session.terminal,
+      key: _terminalViewKey,
+      viewport: widget.session.viewport,
+      imageLayer: widget.session.imageLayer,
+      repaint: widget.session.terminalRepaint,
+      resizeHoldController: widget.session.resizeHold,
+      scrollController: widget.scrollController,
+      scrollToBottomSignal: widget.scrollToBottomSignal,
+      autoResize: widget.autoResize,
+      lockMainBufferHeight:
+          !widget.autoResize ||
+          defaultTargetPlatform == TargetPlatform.iOS ||
+          defaultTargetPlatform == TargetPlatform.android,
+      focusNode: widget.focusNode,
+      autofocus:
+          !widget.readOnly &&
+          widget.focusNode != null &&
+          !widget.session.isActiveTabBlocked,
+      readOnly: widget.readOnly,
+      onResize: widget.session.handleViewportResize,
+      onKeyEvent: _handleKeyEvent,
+      onInput: widget.session.sendInputBytes,
+      onTapUp:
+          (widget.onTapTerminal == null &&
+              widget.onTapUrl == null &&
+              widget.onTapFilePath == null &&
+              !widget.terminalMouseInput)
+          ? null
+          : _handleTapUp,
+      theme: appTheme.toVtTheme(),
+      textStyle: textStyle,
+      padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
+      alwaysShowCursor: true,
+    );
+
+    final Widget surfaceChild = widget.autoResize
+        ? vtView
+        : LayoutBuilder(
+            builder: (context, constraints) {
+              final textScaler =
+                  MediaQuery.maybeTextScalerOf(context) ??
+                  TextScaler.noScaling;
+              final cellWidth = TerminalPainter.measureCellSize(
+                textStyle,
+                textScaler: textScaler,
+              ).width;
+              final lockedCols = widget.session.lockedColumns;
+              final contentWidth = math.max(
+                constraints.maxWidth,
+                (lockedCols * cellWidth).ceilToDouble(),
+              );
+              return RawScrollbar(
+                controller: _horizontalScrollController,
+                thumbVisibility: true,
+                thickness: 3,
+                radius: const Radius.circular(2),
+                thumbColor: widget.palette
+                    .mutedForegroundFor(widget.brightness)
+                    .withValues(alpha: 0.45),
+                scrollbarOrientation: ScrollbarOrientation.bottom,
+                notificationPredicate: (notification) =>
+                    notification.metrics.axis == Axis.horizontal,
+                child: SingleChildScrollView(
+                  controller: _horizontalScrollController,
+                  scrollDirection: Axis.horizontal,
+                  physics: const ClampingScrollPhysics(),
+                  child: SizedBox(
+                    width: contentWidth,
+                    height: constraints.hasBoundedHeight
+                        ? constraints.maxHeight
+                        : null,
+                    child: vtView,
+                  ),
+                ),
+              );
+            },
+          );
+
     return ClipRect(
       child: Listener(
         behavior: HitTestBehavior.translucent,
@@ -226,42 +322,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         onPointerMove: _handlePointerMove,
         onPointerUp: _handlePointerEnd,
         onPointerCancel: _handlePointerEnd,
-        child: VtTerminalView(
-          widget.session.terminal,
-          key: _terminalViewKey,
-          viewport: widget.session.viewport,
-          imageLayer: widget.session.imageLayer,
-          repaint: widget.session.terminalRepaint,
-          resizeHoldController: widget.session.resizeHold,
-          scrollController: widget.scrollController,
-          scrollToBottomSignal: widget.scrollToBottomSignal,
-          lockMainBufferHeight:
-              defaultTargetPlatform == TargetPlatform.iOS ||
-              defaultTargetPlatform == TargetPlatform.android,
-          focusNode: widget.focusNode,
-          autofocus:
-              !widget.readOnly &&
-              widget.focusNode != null &&
-              !widget.session.isActiveTabBlocked,
-          readOnly: widget.readOnly,
-          onResize: widget.session.handleViewportResize,
-          onKeyEvent: _handleKeyEvent,
-          onInput: widget.session.sendInputBytes,
-          onTapUp:
-              (widget.onTapTerminal == null &&
-                  widget.onTapUrl == null &&
-                  widget.onTapFilePath == null &&
-                  !widget.terminalMouseInput)
-              ? null
-              : _handleTapUp,
-          theme: appTheme.toVtTheme(),
-          textStyle: TerminalStyle(
-            fontFamily: widget.fontFamily,
-            fontSize: widget.fontSize,
-          ),
-          padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
-          alwaysShowCursor: true,
-        ),
+        child: surfaceChild,
       ),
     );
   }

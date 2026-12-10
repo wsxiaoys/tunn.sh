@@ -42,6 +42,7 @@ class TerminalPane extends StatefulWidget {
     required this.onOpenTabs,
     required this.onDismissKeyboard,
     required this.onUpload,
+    this.autoResize = true,
     super.key,
   });
 
@@ -68,6 +69,7 @@ class TerminalPane extends StatefulWidget {
   final VoidCallback onOpenTabs;
   final VoidCallback onDismissKeyboard;
   final VoidCallback onUpload;
+  final bool autoResize;
 
   @override
   State<TerminalPane> createState() => _TerminalPaneState();
@@ -183,14 +185,14 @@ class _TerminalPaneState extends State<TerminalPane> {
             children: [
               NotificationListener<ScrollNotification>(
                 onNotification: (notification) {
-                  if (notification.depth == 0) {
+                  if (notification.metrics.axis == Axis.vertical) {
                     _updateScrollMetrics(notification.metrics);
                   }
                   return false;
                 },
                 child: NotificationListener<ScrollMetricsNotification>(
                   onNotification: (notification) {
-                    if (notification.depth == 0) {
+                    if (notification.metrics.axis == Axis.vertical) {
                       _updateScrollMetrics(notification.metrics);
                     }
                     return false;
@@ -215,6 +217,7 @@ class _TerminalPaneState extends State<TerminalPane> {
                       scrollController: widget.scrollController,
                       scrollToBottomSignal: widget.scrollToBottomSignal,
                       readOnly: widget.inputLineActive,
+                      autoResize: widget.autoResize,
                       onTapTerminal: widget.onTapTerminal,
                       onTapUrl: widget.onTapUrl,
                       onTapFilePath: widget.onTapFilePath,

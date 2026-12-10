@@ -23,6 +23,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_transpo
 import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 import 'package:vt/vt.dart';
 
+export 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart'
+    show defaultLockedTerminalColumns;
+
 enum TerminalConnectionStatus {
   idle,
   connecting,
@@ -45,10 +48,14 @@ class TerminalSessionController extends ChangeNotifier {
     this.switchRedrawGrace = const Duration(milliseconds: 400),
     this.linkReconnectNoticeDelay = const Duration(milliseconds: 1500),
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
+    bool autoResize = true,
     List<RoomAgent> snapshotAgents = const [],
     this.eventSink,
     this.latencyTracker,
-  }) : terminal = VtTerminal(cols: 80, rows: 24)
+  }) : terminal = VtTerminal(
+         cols: autoResize ? 80 : defaultLockedTerminalColumns,
+         rows: 24,
+       )
          ..scrollbackMaxBytes = null
          ..scrollbackMaxLines = 10000 {
     viewport = VtViewport(terminal: terminal);
@@ -104,6 +111,7 @@ class TerminalSessionController extends ChangeNotifier {
       onFilteredStdout: () => _transport.recordFirstStdoutIfNeeded(),
       onTerminalChanged: notifyTerminalChanged,
       enterSequence: enterSequence,
+      autoResize: autoResize,
       resizeHold: resizeHold,
     );
     _transport = TerminalSessionTransport(
@@ -257,6 +265,10 @@ class TerminalSessionController extends ChangeNotifier {
   bool get isReconnecting => _reconnect.isReconnecting;
 
   TerminalEnterSequence get enterSequence => _io.enterSequence;
+
+  bool get autoResize => _io.autoResize;
+
+  int get lockedColumns => _io.lockedColumns;
 
   /// The active shell's working directory, or null when the node does not
   /// report one (an older node, or no interactive shell).
@@ -462,6 +474,12 @@ class TerminalSessionController extends ChangeNotifier {
 
   set enterSequence(TerminalEnterSequence sequence) {
     if (_io.setEnterSequence(sequence)) {
+      notifyListeners();
+    }
+  }
+
+  set autoResize(bool enabled) {
+    if (_io.setAutoResize(enabled)) {
       notifyListeners();
     }
   }
