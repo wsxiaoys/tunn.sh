@@ -48,10 +48,11 @@ String bestEffortInitialTerminalPath(
 ///
 /// Routing by target: a loopback host (`localhost`, `127.0.0.1`, …) is the
 /// node's own dev server, so it is rewritten to the node's room name and
-/// opened in the in-app Browser through the room. Every other link opens in
-/// the system browser on this device. Either way the user confirms first —
-/// a tap in Input line mode is usually meant to dismiss the keyboard, not to
-/// navigate.
+/// only offers the in-app Browser (the system browser cannot route through
+/// the room's SOCKS5 proxy). Every other link offers both opening in the
+/// system browser on this device and opening in the in-app Browser, alongside
+/// Copy. Either way the user confirms first — a tap in Input line mode is
+/// usually meant to dismiss the keyboard, not to navigate.
 Future<void> handleTerminalUrlTap({
   required BuildContext context,
   required String rawUrl,
@@ -62,41 +63,43 @@ Future<void> handleTerminalUrlTap({
   if (onOpenBrowserUrl == null && onOpenDevPreview == null) {
     return;
   }
-  final inApp = isLoopbackUrl(rawUrl);
-  final resolvedUrl = inApp ? rewriteLoopbackForNode(rawUrl, nodeName) : rawUrl;
+  final inAppOnly = isLoopbackUrl(rawUrl);
+  final resolvedUrl = inAppOnly
+      ? rewriteLoopbackForNode(rawUrl, nodeName)
+      : rawUrl;
   final action = await showModalBottomSheet<TerminalUrlAction>(
     context: context,
     showDragHandle: true,
     builder: (context) => TerminalUrlSheet(
       url: resolvedUrl,
       rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
-      external: !inApp,
-      preferDevPreview: inApp && onOpenDevPreview != null,
+      external: !inAppOnly,
+      preferDevPreview: inAppOnly && onOpenDevPreview != null,
+      canOpenInApp: inAppOnly || onOpenBrowserUrl != null,
     ),
   );
   if (!context.mounted || action == null) {
     return;
   }
-  if (action == TerminalUrlAction.open) {
-    if (inApp) {
-      if (onOpenDevPreview != null) {
+  switch (action) {
+    case TerminalUrlAction.openInApp:
+      if (inAppOnly && onOpenDevPreview != null) {
         onOpenDevPreview(resolvedUrl);
       } else {
         onOpenBrowserUrl?.call(resolvedUrl);
       }
-      return;
-    }
-    final opened = await openExternalUrl(resolvedUrl);
-    if (!opened && context.mounted) {
-      showTunnToast(context, 'Could not open link');
-    }
-    return;
+    case TerminalUrlAction.openExternal:
+      final opened = await openExternalUrl(resolvedUrl);
+      if (!opened && context.mounted) {
+        showTunnToast(context, 'Could not open link');
+      }
+    case TerminalUrlAction.copy:
+      await Clipboard.setData(ClipboardData(text: resolvedUrl));
+      if (!context.mounted) {
+        return;
+      }
+      showTunnToast(context, 'URL copied');
   }
-  await Clipboard.setData(ClipboardData(text: resolvedUrl));
-  if (!context.mounted) {
-    return;
-  }
-  showTunnToast(context, 'URL copied');
 }
 
 /// Handles a tap on an OSC 8 `file://` hyperlink or plain-text POSIX path in

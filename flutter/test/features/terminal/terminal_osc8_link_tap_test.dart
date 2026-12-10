@@ -154,6 +154,9 @@ void main() {
     await tapCell(tester, const VtCellOffset(2, 0));
 
     expect(find.text('http://box.tunn:5173/app?a=1'), findsOneWidget);
+    expect(find.text('Open in Browser'), findsOneWidget);
+    expect(find.text('Copy'), findsOneWidget);
+    expect(find.text('External'), findsNothing);
     await tester.tap(find.text('Open in Browser'));
     await tester.pumpAndSettle();
 
@@ -169,13 +172,32 @@ void main() {
     await tapCell(tester, const VtCellOffset(0, 0));
 
     expect(find.text(pr), findsOneWidget);
-    expect(find.text('Open in Browser'), findsNothing);
-    expect(find.text('Open'), findsOneWidget);
-    await tester.tap(find.text('Open'));
+    expect(find.text('External'), findsOneWidget);
+    expect(find.text('Browser'), findsOneWidget);
+    expect(find.text('Copy'), findsOneWidget);
+    await tester.tap(find.text('External'));
     await tester.pumpAndSettle();
 
     expect(external, [pr]);
     expect(opened, isEmpty);
+  });
+
+  testWidgets('a public OSC 8 target can also open in the in-app Browser', (
+    tester,
+  ) async {
+    await pumpTerminal(tester, '${osc8(pr, '#376')}\r\n');
+
+    await tapCell(tester, const VtCellOffset(0, 0));
+
+    expect(find.text(pr), findsOneWidget);
+    expect(find.text('External'), findsOneWidget);
+    expect(find.text('Browser'), findsOneWidget);
+    expect(find.text('Copy'), findsOneWidget);
+    await tester.tap(find.text('Browser'));
+    await tester.pumpAndSettle();
+
+    expect(opened, [pr]);
+    expect(external, isEmpty);
   });
 
   testWidgets('a refused external open says so', (tester) async {
@@ -186,7 +208,7 @@ void main() {
     );
 
     await tapCell(tester, const VtCellOffset(0, 0));
-    await tester.tap(find.text('Open'));
+    await tester.tap(find.text('External'));
     await tester.pumpAndSettle();
 
     expect(find.text('Could not open link'), findsOneWidget);
