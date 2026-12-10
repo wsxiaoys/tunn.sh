@@ -668,4 +668,162 @@ void main() {
       expect(fieldWidget.controller?.text, 'Draft before explicit dismiss');
     },
   );
+
+  testWidgets(
+    'hide-keyboard button onPressed callback alone dismisses keyboard without pointer event',
+    (tester) async {
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      addTearDown(signal.dispose);
+
+      await tester.pumpWidget(
+        _buildHarness(
+          enabled: true,
+          feedbackService: service,
+          signal: signal,
+          captureOverride: () async => whitePng,
+        ),
+      );
+
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+      await tester.pumpAndSettle();
+
+      final messageField = find.byKey(const ValueKey('feedback-message-field'));
+      await tester.ensureVisible(messageField);
+      await tester.enterText(messageField, 'Draft before direct callback');
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      final dismissKeyboardButton = tester.widget<IconButton>(
+        find.byKey(const ValueKey('feedback-dismiss-keyboard-button')),
+      );
+      expect(dismissKeyboardButton.onPressed, isNotNull);
+
+      // Invoke onPressed directly with no pointer event so onTapOutside on the
+      // focused TextField cannot mask a broken or missing button handler.
+      dismissKeyboardButton.onPressed!();
+      await tester.pump();
+
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(messageField, findsOneWidget);
+      final fieldWidget = tester.widget<TextField>(messageField);
+      expect(fieldWidget.controller?.text, 'Draft before direct callback');
+    },
+  );
+
+  testWidgets(
+    'feedback sheet header renders without RenderFlex overflow at 320px and 2.0x text scale',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      addTearDown(signal.dispose);
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            textScaler: TextScaler.linear(2.0),
+          ),
+          child: _buildHarness(
+            enabled: true,
+            feedbackService: service,
+            signal: signal,
+            captureOverride: () async => whitePng,
+          ),
+        ),
+      );
+
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('feedback-dismiss-keyboard-button')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('feedback-close-button')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'dragging non-scrolling feedback sheet body dismisses keyboard without closing sheet or losing text',
+    (tester) async {
+      tester.view.physicalSize = const Size(1024, 1366);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      addTearDown(signal.dispose);
+
+      await tester.pumpWidget(
+        _buildHarness(
+          enabled: true,
+          feedbackService: service,
+          signal: signal,
+          captureOverride: () async => whitePng,
+        ),
+      );
+
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+      await tester.pumpAndSettle();
+
+      final scrollViewFinder = find.byType(SingleChildScrollView);
+      expect(scrollViewFinder, findsOneWidget);
+      final scrollableFinder = find
+          .descendant(
+            of: scrollViewFinder,
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final scrollPosition = tester
+          .state<ScrollableState>(scrollableFinder)
+          .position;
+      expect(scrollPosition.axis, Axis.vertical);
+      expect(scrollPosition.maxScrollExtent, 0.0);
+
+      final messageField = find.byKey(const ValueKey('feedback-message-field'));
+      await tester.enterText(messageField, 'Non-scrolling draft');
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+      expect(scrollPosition.maxScrollExtent, 0.0);
+
+      // Start drag inside the focused field so PointerDown does not trigger
+      // onTapOutside; AlwaysScrollableScrollPhysics allows the drag to fire
+      // onDrag even when maxScrollExtent == 0.
+      await tester.drag(messageField, const Offset(0, 120));
+      await tester.pumpAndSettle();
+
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(messageField, findsOneWidget);
+      final fieldWidget = tester.widget<TextField>(messageField);
+      expect(fieldWidget.controller?.text, 'Non-scrolling draft');
+    },
+    // iOS only: with AlwaysScrollableScrollPhysics the gesture is accepted on
+    // every platform (`shouldAcceptUserOffset` => true), but
+    // `keyboardDismissBehavior: onDrag` fires on a ScrollUpdateNotification,
+    // which only exists once the scroll position moves. A non-scrolling body
+    // has no room to move, so the notification comes from the platform
+    // physics: iOS BouncingScrollPhysics lets `pixels` move past the boundary,
+    // while Android ClampingScrollPhysics clamps it at 0.0 and reports an
+    // OverscrollNotification instead. The iPad-sized viewport this finding was
+    // reported on is iOS; the Android case is documented in the PR body.
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
 }
