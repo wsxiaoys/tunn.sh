@@ -40,6 +40,31 @@ func waitOnlineNames(t *testing.T, m *Mesh, room string, want ...string) {
 	})
 }
 
+// fencePubSub publishes a sentinel live event from `from` and waits until `to`
+// has received and processed it on tunn:events. Because Redis pub/sub is FIFO
+// and redisBus handles messages synchronously in arrival order, returning from
+// fencePubSub guarantees `to` has already processed every event published
+// before it, without advancing `to`'s Generation.
+func fencePubSub(t *testing.T, from, to *Mesh) {
+	t.Helper()
+	sentinel := fmt.Sprintf("fence-%s-%d", t.Name(), time.Now().UnixNano())
+	done := make(chan struct{}, 1)
+	to.OnRoomChanged(func(roomID string) {
+		if roomID == sentinel {
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		}
+	})
+	from.events.(*redisBus).liveChanged(sentinel, "")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for pubsub fence %s", sentinel)
+	}
+}
+
 // A node registered on edge B is online on edge A with what its hello said —
 // host key, platform, shell, stream kinds — under its room name, next to A's
 // own nodes; a clean disconnect (node.offline) takes it out of A's view.
@@ -161,10 +186,11 @@ func TestPresenceNeedsInterEdgeAddresses(t *testing.T) {
 	connectGPU(t, b, gpu)
 	connectGPU(t, noAddr, mac)
 	waitOnlineNames(t, a, f.room, "gpu")
-	time.Sleep(20 * time.Millisecond)
+	fencePubSub(t, noAddr, a)
 	if got := onlineNames(a, f.room); !slices.Equal(got, []string{"gpu"}) {
 		t.Fatalf("a online = %v, want [gpu] (mac's edge has no address)", got)
 	}
+	fencePubSub(t, b, noAddr)
 	if got := onlineNames(noAddr, f.room); !slices.Equal(got, []string{"mac"}) {
 		t.Fatalf("edge without an address online = %v, want only its own [mac]", got)
 	}
@@ -187,7 +213,12 @@ func TestPresenceNodeMovesHere(t *testing.T) {
 		t.Fatalf("b's tunnel kicked with %q", got)
 	}
 	waitFor(t, "b drops its tunnel", func() bool { return b.node(f.room, gpu) == nil })
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-old.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("b's Serve did not finish unregistering")
+	}
+	fencePubSub(t, b, a)
 	if got := onlineNames(a, f.room); !slices.Equal(got, []string{"gpu"}) {
 		t.Fatalf("a online = %v, want [gpu] once", got)
 	}
