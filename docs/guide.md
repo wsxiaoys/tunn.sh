@@ -14,6 +14,8 @@ tunn.sh app on your phone. A **node** is a machine, container, or sandbox
 you want to reach; it runs the tunn daemon under a local OS user. Your SSH
 key selects your room. There's no separate account or password.
 
+If you don't have an SSH key yet, create one first: `ssh-keygen -t ed25519`.
+
 1. On your computer, run `ssh tunn.sh` from a terminal. If the key isn't in a
    room yet, this creates a room and adds your computer as its first device.
 2. In the room UI, select **[1] nodes**, then press **i** for an invite. Copy the
