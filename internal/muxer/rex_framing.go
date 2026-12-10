@@ -120,8 +120,8 @@ const (
 // and retaining any trailing live VT bytes across message boundaries.
 //
 // Initial screen state is reconstructed separately via rexStream.Replay using
-// rex's com.superlogical.terminal.format (format="vt") RPC; Replay returns
-// rexAttachNotice as a fallback if formatting fails.
+// rex's com.superlogical.terminal.format (format="vt") RPC; rexStream.AttachNotice
+// supplies RexAttachNotice as a once-per-session fallback if formatting fails.
 type rexSnapshotSkipper struct {
 	buf       []byte
 	phase     rexSnapshotPhase

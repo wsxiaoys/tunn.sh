@@ -187,7 +187,6 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 	if os.Getenv("TUNN_REX_LIVE") != "1" {
 		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
 	}
-	const rexAttachNotice = "\x1b[2m[tunn.sh: attached to existing rex block — press Enter for a fresh prompt]\x1b[0m\r\n"
 	sockPath, rexCLI := startDisposableRexServer(t)
 
 	sid, bid1 := rexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", `printf '\033[31mBLOCK_ONE_PRIOR\033[0m\r\nready> '; sleep 15`)
@@ -215,7 +214,7 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 	if !strings.HasPrefix(out1, protoAttachReset) {
 		t.Fatalf("initial output did not start with protoAttachReset: %q", out1)
 	}
-	if strings.Contains(out1, rexAttachNotice) {
+	if strings.Contains(out1, muxer.RexAttachNotice) {
 		t.Fatalf("unexpected fallback notice on initial attach: %q", out1)
 	}
 
@@ -230,7 +229,7 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 	if !strings.Contains(out2, "\x1b[?1049h") {
 		t.Fatalf("switch to alt-screen bid2 missing ?1049h mode replay: %q", out2)
 	}
-	if strings.Contains(out2, rexAttachNotice) {
+	if strings.Contains(out2, muxer.RexAttachNotice) {
 		t.Fatalf("unexpected fallback notice on switch to bid2: %q", out2)
 	}
 
@@ -245,7 +244,7 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 	if !strings.Contains(out3, protoSwitchReset) || !strings.Contains(out3, "BLOCK_ONE_PRIOR") {
 		t.Fatalf("switch back to bid1 missing reset or replay: %q", out3)
 	}
-	if strings.Contains(out3, rexAttachNotice) {
+	if strings.Contains(out3, muxer.RexAttachNotice) {
 		t.Fatalf("unexpected fallback notice on switch back to bid1: %q", out3)
 	}
 

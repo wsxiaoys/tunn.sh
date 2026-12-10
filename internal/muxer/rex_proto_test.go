@@ -508,25 +508,39 @@ func TestRexStreamWriteUTF8NoAliasing(t *testing.T) {
 
 func TestRexStreamReplayFallbackNotice(t *testing.T) {
 	t.Parallel()
-	t.Run("nil_ctrl_returns_fallback_notice", func(t *testing.T) {
+	t.Run("attach_notice_is_single_plain_dim_line", func(t *testing.T) {
+		var stream ProtoStream = &rexStream{}
+		noticer, ok := stream.(ProtoNoticer)
+		if !ok {
+			t.Fatal("*rexStream does not implement ProtoNoticer")
+		}
+		notice := string(noticer.AttachNotice())
+		if notice != RexAttachNotice {
+			t.Errorf("AttachNotice() = %q, want %q", notice, RexAttachNotice)
+		}
+		if !strings.HasPrefix(notice, "\x1b[2m") || !strings.HasSuffix(notice, "\x1b[0m\r\n") {
+			t.Errorf("notice should be dim ESC-wrapped and CRLF-terminated: %q", notice)
+		}
+		if strings.Count(notice, "\n") != 1 {
+			t.Errorf("notice should be a single line: %q", notice)
+		}
+		if strings.Contains(notice, "rex capture") {
+			t.Errorf("notice should not instruct users to run `rex capture`: %q", notice)
+		}
+	})
+
+	t.Run("nil_ctrl_returns_error", func(t *testing.T) {
 		var stream ProtoStream = &rexStream{}
 		replayer, ok := stream.(ProtoReplayer)
 		if !ok {
 			t.Fatal("*rexStream does not implement ProtoReplayer")
 		}
 		got, err := replayer.Replay(context.Background())
-		if err != nil {
-			t.Fatalf("Replay(nil ctrl) err = %v, want nil", err)
+		if err == nil {
+			t.Fatalf("Replay(nil ctrl) err = nil, want non-nil error")
 		}
-		notice := string(got)
-		if notice != rexAttachNotice {
-			t.Errorf("Replay(nil ctrl) = %q, want %q", notice, rexAttachNotice)
-		}
-		if !strings.HasPrefix(notice, "\x1b[2m") || !strings.HasSuffix(notice, "\x1b[0m\r\n") {
-			t.Errorf("notice should be dim ESC-wrapped and CRLF-terminated: %q", notice)
-		}
-		if !strings.Contains(notice, "rex capture") {
-			t.Errorf("notice should mention `rex capture`: %q", notice)
+		if len(got) != 0 {
+			t.Errorf("Replay(nil ctrl) bytes = %q, want empty", string(got))
 		}
 	})
 
@@ -539,17 +553,17 @@ func TestRexStreamReplayFallbackNotice(t *testing.T) {
 		}
 	})
 
-	t.Run("format_rpc_error_degrades_to_notice", func(t *testing.T) {
+	t.Run("format_rpc_error_returns_error", func(t *testing.T) {
 		ctrl := dialFakeRexControl(t, func(string, map[string]any) (any, any) {
 			return nil, map[string]any{"code": "unsupported", "message": "format unavailable"}
 		})
 		rs := &rexStream{ctrl: ctrl, sessionID: "session:1", blockID: "block:1"}
 		got, err := rs.Replay(context.Background())
-		if err != nil {
-			t.Fatalf("Replay(format error) err = %v, want nil", err)
+		if err == nil {
+			t.Fatalf("Replay(format error) err = nil, want non-nil error")
 		}
-		if string(got) != rexAttachNotice {
-			t.Errorf("Replay(format error) = %q, want %q", string(got), rexAttachNotice)
+		if len(got) != 0 {
+			t.Errorf("Replay(format error) bytes = %q, want empty", string(got))
 		}
 	})
 

@@ -529,7 +529,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 		if strings.Contains(got1, "\x1b[3J") {
 			t.Errorf("initial attach must not clear pre-SSH scrollback (CSI 3 J): %q", got1)
 		}
-		if strings.Contains(got1, "[2m[tunn.sh: attached to existing rex block — press Enter for a fresh prompt][0m\r\n") {
+		if strings.Contains(got1, muxer.RexAttachNotice) {
 			t.Errorf("successful replay must not emit fallback attach notice: %q", got1)
 		}
 		if v, _ := resizeBeforeReplay.Load("block:1"); v != true {
@@ -547,7 +547,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 		wantSwitch := protoSwitchReset + "SCREEN[block:2]\x1b[2;1H"
 		waitOutput(t, ch, wantSwitch)
 		got2 := ch.output()
-		if strings.Contains(got2, "[2m[tunn.sh: attached to existing rex block — press Enter for a fresh prompt][0m\r\n") {
+		if strings.Contains(got2, muxer.RexAttachNotice) {
 			t.Errorf("successful switch replay must not emit fallback notice: %q", got2)
 		}
 		if v, _ := resizeBeforeReplay.Load("block:2"); v != true {
@@ -637,7 +637,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 
 		waitOutput(t, ch, protoSwitchReset+"SCREEN[block:3]")
 		got := ch.output()
-		if strings.Contains(got, "[2m[tunn.sh: attached to existing rex block — press Enter for a fresh prompt][0m\r\n") {
+		if strings.Contains(got, muxer.RexAttachNotice) {
 			t.Errorf("aborted block:2 Replay must not emit fallback notice: %q", got)
 		}
 		if strings.Contains(got, "SCREEN[block:2]") {
@@ -1205,6 +1205,75 @@ func TestSessionRunProtoBlurDuringInitialResizePreventsFocus(t *testing.T) {
 	}
 	if blurCount != 1 {
 		t.Fatalf("blurCount = %d (events=%v), want 1", blurCount, events)
+	}
+}
+
+// TestRunProtoRexAttachNoticeEmittedOnce verifies that when rex VT replay fails
+// on initial attach and on subsequent tab retargets, the fallback attach notice
+// is emitted at most once per SSH session rather than stacking on every switch.
+func TestRunProtoRexAttachNoticeEmittedOnce(t *testing.T) {
+	fs := muxertest.NewFakeRexServer(t)
+	t.Cleanup(muxer.Close)
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:demo",
+		Label:     "demo",
+		Blocks: []*muxertest.FakeRexBlock{
+			{BlockID: "block:1", Label: "shell-1"},
+			{BlockID: "block:2", Label: "shell-2"},
+		},
+	})
+	fs.SetRPCHook(func(_ string, method string, _ map[string]any) (bool, any, any) {
+		if method == "com.superlogical.terminal.format" {
+			return true, nil, map[string]any{"code": "unsupported", "message": "format unavailable"}
+		}
+		return false, nil, nil
+	})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
+
+	srv := newInnerServer(hostKey(t), "rex attach -s session:demo")
+	ch := newFakeSSHChannel()
+	sess := &session{
+		srv:          srv,
+		ch:           ch,
+		pty:          &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done:         make(chan struct{}),
+		selectedUnit: "block:1",
+	}
+	t.Cleanup(func() {
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	src := sess.protoSource()
+	if src == nil {
+		t.Fatal("session.protoSource() = nil for rex attach")
+	}
+	go sess.runProto(src)
+
+	waitOutput(t, ch, protoAttachReset+muxer.RexAttachNotice)
+
+	if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:2"}); err != nil {
+		t.Fatalf("tabAction select block:2: %v", err)
+	}
+	eventually(t, 2*time.Second, "first switch reset", func() bool {
+		return strings.Count(ch.output(), protoSwitchReset) >= 1
+	})
+
+	if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:1"}); err != nil {
+		t.Fatalf("tabAction select block:1: %v", err)
+	}
+	eventually(t, 2*time.Second, "second switch reset", func() bool {
+		return strings.Count(ch.output(), protoSwitchReset) >= 2
+	})
+
+	out := ch.output()
+	if got := strings.Count(out, muxer.RexAttachNotice); got != 1 {
+		t.Fatalf("attach notice count = %d, want 1; output = %q", got, out)
+	}
+	if got := strings.Count(out, "[tunn.sh]"); got != 1 {
+		t.Fatalf("[tunn.sh] notice count = %d, want 1; output = %q", got, out)
 	}
 }
 
