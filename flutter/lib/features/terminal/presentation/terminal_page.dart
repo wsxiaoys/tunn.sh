@@ -623,6 +623,7 @@ class _TerminalPageState extends State<TerminalPage>
                         focusNode: _focusNode,
                         scrollController: _terminalScrollController,
                         scrollToBottomSignal: _scrollToBottomSignal,
+                        onScrollToBottom: _snapTerminalToBottom,
                         composeController: _composeController,
                         inputLineActive: inputLineActive,
                         keyboardUp: keyboardUp,
