@@ -917,30 +917,24 @@ func TestDirectHealthTracker(t *testing.T) {
 		}
 		defer st.Close()
 		payload := make([]byte, 1400)
-		for range 30 {
+		pace := time.NewTicker(5 * time.Millisecond)
+		defer pace.Stop()
+		for i := range 30 {
 			if _, err := st.Write(payload); err != nil {
 				t.Fatalf("stream write: %v", err)
 			}
-			time.Sleep(5 * time.Millisecond)
+			if i+1 < 30 {
+				<-pace.C
+			}
 		}
 
-		deadline := time.Now().Add(4 * time.Second)
-		for {
+		eventually(t, 4*time.Second, "ConnectionStats loss to trigger suspect", func() bool {
 			r.healthMu.Lock()
 			r.pollStatsLocked()
-			suspect := r.health.suspect
-			lossSuspect := r.health.lossSuspect
+			ok := r.health.suspect && r.health.lossSuspect
 			r.healthMu.Unlock()
-			if suspect && lossSuspect {
-				break
-			}
-			if time.Now().After(deadline) {
-				stats := qconn.ConnectionStats()
-				t.Fatalf("ConnectionStats loss did not trigger suspect (sent=%d lost=%d suspect=%v lossSuspect=%v)",
-					stats.PacketsSent, stats.PacketsLost, suspect, lossSuspect)
-			}
-			time.Sleep(30 * time.Millisecond)
-		}
+			return ok
+		})
 	})
 }
 
@@ -1003,6 +997,7 @@ func TestUpgradeLoopDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 func TestUpgradeLoopDirectSoftDegradeTransientSpikeIgnored(t *testing.T) {
 	t.Parallel()
 	cl, _ := loopbackResumeClient(t)
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	var relayCalls atomic.Int32
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
@@ -1013,6 +1008,8 @@ func TestUpgradeLoopDirectSoftDegradeTransientSpikeIgnored(t *testing.T) {
 		DegradeCheckInterval: 20 * time.Millisecond,
 		DegradeConfirmDelay:  40 * time.Millisecond,
 	}, tr)
+	r.now = clock.Now
+	r.newTimer = clock.NewTimer
 	r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCalls.Add(1) }
 	r.setPathTier(pathDirect)
@@ -1023,10 +1020,37 @@ func TestUpgradeLoopDirectSoftDegradeTransientSpikeIgnored(t *testing.T) {
 	defer cancel()
 	go r.upgradeLoop(ctx, cl)
 
-	time.Sleep(25 * time.Millisecond)
-	r.observeDirectRTT(450 * time.Millisecond)
-	time.Sleep(250 * time.Millisecond)
+	// Advance past initial UpgradeDelay so upgradeLoop arms degradeWake.
+	clock.WaitForDuration(t, 10*time.Millisecond)
+	clock.Advance(10 * time.Millisecond)
+	clock.WaitForDuration(t, 20*time.Millisecond)
 
+	// Inject a single RTT spike; upgradeLoop enters confirmDirectDegradation
+	// and arms DegradeConfirmDelay (40ms).
+	r.observeDirectRTT(450 * time.Millisecond)
+	clock.WaitForDuration(t, 40*time.Millisecond)
+
+	// Just before DegradeConfirmDelay expires, suspect must still be pending.
+	clock.Advance(39 * time.Millisecond)
+	r.healthMu.Lock()
+	suspectBefore := r.health.suspect
+	r.healthMu.Unlock()
+	if !suspectBefore {
+		t.Fatal("suspect cleared before DegradeConfirmDelay elapsed")
+	}
+
+	// Crossing DegradeConfirmDelay triggers the confirming SampleRTT, which
+	// observes the healthy loopback link, clears suspect, and returns to
+	// steady-state polling without invoking relay downgrade.
+	clock.Advance(1 * time.Millisecond)
+	clock.WaitForDuration(t, 20*time.Millisecond)
+
+	r.healthMu.Lock()
+	suspectAfter := r.health.suspect
+	r.healthMu.Unlock()
+	if suspectAfter {
+		t.Fatal("suspect remained set after clean confirmation SampleRTT")
+	}
 	if n := relayCalls.Load(); n != 0 {
 		t.Fatalf("transient spike invoked startRelayFn %d time(s), want 0", n)
 	}
@@ -1189,6 +1213,7 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 
 	routes := make(chan Route, 8)
 	var probes atomic.Int32
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target:          "x",
@@ -1200,6 +1225,8 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 		UpgradeBackoff:  []time.Duration{50 * time.Millisecond},
 		OnRoute:         func(rt Route) { routes <- rt },
 	}, tr)
+	r.now = clock.Now
+	r.newTimer = clock.NewTimer
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		probes.Add(1)
 		return peer{
@@ -1215,18 +1242,31 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	defer cancel()
 	go r.upgradeLoop(ctx, cl)
 
-	// Even if kicked during the hold-down window (< UpgradeCooldown = 200ms),
-	// no direct recovery probes may run yet.
+	// Wait for upgradeLoop to arm its initial UpgradeDelay, then advance
+	// inside UpgradeCooldown (200ms): hold-down must block probing and re-arm
+	// for the remaining 80ms.
+	clock.WaitForDuration(t, 10*time.Millisecond)
+	clock.Advance(120 * time.Millisecond)
+	clock.WaitForDuration(t, 80*time.Millisecond)
+
+	// Even if kicked 1ms before UpgradeCooldown expires, no direct recovery
+	// probes may run yet; upgradeLoop re-arms for the remaining 1ms.
+	clock.Advance(79 * time.Millisecond)
 	r.kickUpgrade()
-	time.Sleep(120 * time.Millisecond)
+	clock.WaitForDuration(t, 1*time.Millisecond)
 	if n := probes.Load(); n != 0 {
 		t.Fatalf("probed %d time(s) during degrade hold-down, want 0", n)
 	}
 
-	// After hold-down, probes run while direct is still ~250ms and must be rejected.
-	eventually(t, 2*time.Second, "post-hold-down direct probes to run", func() bool {
-		return probes.Load() >= 2
-	})
+	// Crossing UpgradeCooldown allows probes to run while direct is still ~250ms;
+	// both must be rejected and schedule UpgradeBackoff (50ms).
+	clock.Advance(1 * time.Millisecond)
+	clock.WaitForDuration(t, 50*time.Millisecond)
+	clock.Advance(50 * time.Millisecond)
+	clock.WaitForDuration(t, 50*time.Millisecond)
+	if n := probes.Load(); n < 2 {
+		t.Fatalf("probed %d time(s) after hold-down, want >= 2", n)
+	}
 	select {
 	case rt := <-routes:
 		t.Fatalf("prematurely recovered to %+v while direct RTT remained >= 240ms", rt)
@@ -1236,8 +1276,10 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 		t.Fatalf("tier = %v, want relay while direct impaired", got)
 	}
 
-	// Clear impairment; recovery to direct must succeed and clear directDegraded.
+	// Clear impairment and advance past UpgradeBackoff; recovery to direct
+	// must succeed and clear directDegraded.
 	impaired.Store(false)
+	clock.Advance(50 * time.Millisecond)
 	select {
 	case rt := <-routes:
 		if rt.Kind != "direct" {

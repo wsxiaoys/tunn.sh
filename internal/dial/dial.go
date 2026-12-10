@@ -262,12 +262,15 @@ type Config struct {
 	Probe <-chan struct{}
 
 	// Test seams. Nil in production, where Run wires the real implementations.
-	newSocket      func() (net.PacketConn, error)
-	learnPeer      func(ctx context.Context) (peer, error)
-	startRelayFn   func(ctx context.Context, ch chan<- *winner)
-	hasPublicV6    func() bool
-	signal         *signalClient
-	mdnsTransports []mdns.Transport
+	newSocket       func() (net.PacketConn, error)
+	learnPeer       func(ctx context.Context) (peer, error)
+	startRelayFn    func(ctx context.Context, ch chan<- *winner)
+	hasPublicV6     func() bool
+	signal          *signalClient
+	mdnsTransports  []mdns.Transport
+	now             func() time.Time
+	newTimer        func(time.Duration) (<-chan time.Time, func() bool)
+	onActiveMigrate func(ok bool)
 }
 
 // peer is what the caller learned about the node over the relay (or mDNS on the
@@ -355,6 +358,9 @@ type runner struct {
 	// so a test can inject a slow handshake and pin the RTT measurement window
 	// to the preface exchange that follows it.
 	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
+	// now and newTimer are optional clock test seams (default time.Now / time.NewTimer).
+	now      func() time.Time
+	newTimer func(time.Duration) (<-chan time.Time, func() bool)
 
 	// curRun is the active raceRun, replaced whenever a race (or early-winner
 	// adoption) starts. Late goroutines from an earlier race keep their own

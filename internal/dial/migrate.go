@@ -60,7 +60,10 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 // consulted; a nil gate accepts any validated path. It returns the measured
 // probe RTT (0 when the probe failed or the gate rejected it) and whether the
 // migration landed.
-func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Duration) bool) (time.Duration, bool) {
+func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Duration) bool) (probeRTT time.Duration, ok bool) {
+	if r.cfg.onActiveMigrate != nil {
+		defer func() { r.cfg.onActiveMigrate(ok) }()
+	}
 	if r.currentTier() != pathDirect {
 		return 0, false
 	}
@@ -122,13 +125,13 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 		return 0, false
 	}
 
-	pctx, pcancel := context.WithTimeout(ctx, r.activeMigrateTimeout())
+	pctx, pcancel := r.withClockTimeout(ctx, r.activeMigrateTimeout())
 	// Abort the probe immediately if qconn dies mid-probe so raceMu is not
 	// held for the remainder of ActiveMigrateTimeout while redial waits.
 	stopCancel := context.AfterFunc(qconn.Context(), pcancel)
-	start := time.Now()
+	start := r.clockNow()
 	err = path.Probe(pctx)
-	probeRTT := time.Since(start)
+	probeRTT = r.clockNow().Sub(start)
 	stopCancel()
 	pcancel()
 	if err != nil {

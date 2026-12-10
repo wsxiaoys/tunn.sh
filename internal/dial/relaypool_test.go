@@ -1913,6 +1913,13 @@ func TestRelayExecCancelDuringExecKeepsPoolAlive(t *testing.T) {
 			})
 
 			pool := newTestPool(t)
+			gotPartial := make(chan struct{}, 1)
+			pool.onExecStdout = func(int) {
+				select {
+				case gotPartial <- struct{}{}:
+				default:
+				}
+			}
 			cfg := srv.cfg(t, pool)
 			key := relayPoolKey(cfg)
 
@@ -1938,8 +1945,13 @@ func TestRelayExecCancelDuringExecKeepsPoolAlive(t *testing.T) {
 				t.Fatal("timed out waiting for exec request")
 			}
 			if phase == "output" {
-				// Let RelayExec enter io.ReadAll(stdout) after Start returns.
-				time.Sleep(30 * time.Millisecond)
+				// Wait until RelayExec has entered io.ReadAll(stdout) and read
+				// the partial output after Start returns.
+				select {
+				case <-gotPartial:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for RelayExec to read partial stdout")
+				}
 			}
 			cancel()
 
@@ -2041,10 +2053,19 @@ func TestRelayExecSurvivesIdleReap(t *testing.T) {
 		},
 	})
 
+	var reaperSweeps atomic.Int64
+	reaperSwept := make(chan struct{}, 1)
 	pool := &RelayPool{
 		idleTimeout:   20 * time.Millisecond,
 		sweepInterval: 5 * time.Millisecond,
 		now:           clock.Now,
+		onReaperSweep: func() {
+			reaperSweeps.Add(1)
+			select {
+			case reaperSwept <- struct{}{}:
+			default:
+			}
+		},
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 
@@ -2067,11 +2088,19 @@ func TestRelayExecSurvivesIdleReap(t *testing.T) {
 		t.Fatal("timed out waiting for exec to start")
 	}
 
-	// Advance past idleTimeout and run both periodic and explicit sweeps while
-	// RoomInfoWithHostKey is executing.
+	// Advance past idleTimeout and run both explicit and periodic reaper sweeps
+	// while RoomInfoWithHostKey is executing. Waiting for two reaper sweep
+	// completions guarantees at least one full sweep started after Advance.
 	clock.Advance(1 * time.Minute)
 	pool.sweep()
-	time.Sleep(25 * time.Millisecond)
+	targetSweeps := reaperSweeps.Load() + 2
+	for reaperSweeps.Load() < targetSweeps {
+		select {
+		case <-reaperSwept:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reaper sweep")
+		}
+	}
 
 	if rc := pool.cached(key); rc == nil {
 		t.Fatal("pooled connection was reaped while RoomInfoWithHostKey was in flight")
@@ -2189,6 +2218,13 @@ func TestRelayExecCancelOnHalfOpenSocketUnblocksResetAndReturns(t *testing.T) {
 
 	proxy := startHalfOpenProxy(t, srv.addr)
 	pool := newTestPool(t)
+	gotPartial := make(chan struct{}, 1)
+	pool.onExecStdout = func(int) {
+		select {
+		case gotPartial <- struct{}{}:
+		default:
+		}
+	}
 	cfg := srv.cfg(t, pool)
 	cfg.Relay = proxy.addr
 	key := relayPoolKey(cfg)
@@ -2206,8 +2242,13 @@ func TestRelayExecCancelOnHalfOpenSocketUnblocksResetAndReturns(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for exec to start")
 	}
-	// Let the exec reply + partial stdout cross the proxy into io.ReadAll(stdout).
-	time.Sleep(30 * time.Millisecond)
+	// Wait until the exec reply + partial stdout have crossed the proxy into
+	// io.ReadAll(stdout).
+	select {
+	case <-gotPartial:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for partial stdout across proxy")
+	}
 
 	initialRC := pool.cached(key)
 	if initialRC == nil {

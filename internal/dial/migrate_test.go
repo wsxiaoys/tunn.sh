@@ -238,6 +238,8 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 		return resumePeerSeam(key, node.port, true)(ctx)
 	}
 
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	migrateDone := make(chan bool, 1)
 	probeCh := make(chan struct{})
 	pr, pw := io.Pipe()
 	out := &bufWriter{}
@@ -255,6 +257,9 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 			newSocket:            newSocket,
 			learnPeer:            learnPeer,
 			startRelayFn:         func(context.Context, chan<- *winner) {},
+			now:                  clock.Now,
+			newTimer:             clock.NewTimer,
+			onActiveMigrate:      func(ok bool) { migrateDone <- ok },
 		})
 	}()
 
@@ -270,9 +275,25 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 	eventually(t, 2*time.Second, "blackholed migration socket bound", func() bool {
 		return sockNum.Load() >= 2
 	})
-	// Wait past ActiveMigrateTimeout (150ms) so Probe times out and defers
-	// socket #2 retirement; socket #1 must stay healthy without redialing.
-	time.Sleep(250 * time.Millisecond)
+	// Wait for tryActiveMigrateGate to arm ActiveMigrateTimeout (150ms),
+	// verify it has not timed out 1ms before the boundary, then advance past
+	// it so Probe times out and defers socket #2 retirement.
+	clock.WaitForDuration(t, 150*time.Millisecond)
+	clock.Advance(149 * time.Millisecond)
+	select {
+	case ok := <-migrateDone:
+		t.Fatalf("active migrate finished before ActiveMigrateTimeout elapsed (ok=%v)", ok)
+	default:
+	}
+	clock.Advance(1 * time.Millisecond)
+	select {
+	case ok := <-migrateDone:
+		if ok {
+			t.Fatal("active migrate unexpectedly succeeded on blackholed socket")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active migrate probe timeout")
+	}
 
 	// Healthy qconn on socket #1 must STILL be alive (not destroyed by retiring
 	// socket #2) with zero redials.

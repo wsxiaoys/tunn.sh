@@ -628,8 +628,12 @@ type channelPipe struct {
 	closedCh  chan struct{}
 	onClose   func()
 
+	// Optional clock test seams (default time.Now / time.AfterFunc).
+	now       func() time.Time
+	afterFunc func(time.Duration, func()) func() bool
+
 	dlMu       sync.Mutex
-	dlTimer    *time.Timer
+	dlStop     func() bool
 	dlGen      uint64
 	dlExceeded bool
 	closed     bool
@@ -681,11 +685,25 @@ func (p *channelPipe) finishClose() {
 	})
 }
 
+func (p *channelPipe) clockNow() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *channelPipe) clockAfterFunc(d time.Duration, f func()) func() bool {
+	if p.afterFunc != nil {
+		return p.afterFunc(d, f)
+	}
+	return time.AfterFunc(d, f).Stop
+}
+
 func (p *channelPipe) SetDeadline(t time.Time) error {
 	p.dlMu.Lock()
-	if p.dlTimer != nil {
-		p.dlTimer.Stop()
-		p.dlTimer = nil
+	if p.dlStop != nil {
+		p.dlStop()
+		p.dlStop = nil
 	}
 	p.dlGen++
 	gen := p.dlGen
@@ -693,7 +711,7 @@ func (p *channelPipe) SetDeadline(t time.Time) error {
 		p.dlMu.Unlock()
 		return nil
 	}
-	d := time.Until(t)
+	d := t.Sub(p.clockNow())
 	if d <= 0 {
 		p.dlExceeded = true
 		p.closed = true
@@ -701,7 +719,7 @@ func (p *channelPipe) SetDeadline(t time.Time) error {
 		p.finishClose()
 		return nil
 	}
-	p.dlTimer = time.AfterFunc(d, func() {
+	p.dlStop = p.clockAfterFunc(d, func() {
 		p.dlMu.Lock()
 		if p.closed || p.dlGen != gen {
 			p.dlMu.Unlock()
@@ -709,7 +727,7 @@ func (p *channelPipe) SetDeadline(t time.Time) error {
 		}
 		p.dlExceeded = true
 		p.closed = true
-		p.dlTimer = nil
+		p.dlStop = nil
 		p.dlMu.Unlock()
 		p.finishClose()
 	})
@@ -885,9 +903,9 @@ func (p *channelPipe) Close() error {
 	p.dlMu.Lock()
 	p.closed = true
 	p.dlGen++
-	if p.dlTimer != nil {
-		p.dlTimer.Stop()
-		p.dlTimer = nil
+	if p.dlStop != nil {
+		p.dlStop()
+		p.dlStop = nil
 	}
 	p.dlMu.Unlock()
 	p.finishClose()
