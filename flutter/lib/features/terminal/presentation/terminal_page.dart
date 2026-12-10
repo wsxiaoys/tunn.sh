@@ -182,6 +182,7 @@ class _TerminalPageState extends State<TerminalPage>
   ValueNotifier<TerminalDevPreviewSession>? _devPreviewSessionNotifier;
   TerminalDevPreviewWebViewBridge? _devPreviewBridge;
   bool _devPreviewRouteOpen = false;
+  MaterialPageRoute<bool>? _devPreviewRoute;
   bool _minimizingDevPreview = false;
   bool _sendingDevPreviewComments = false;
 
@@ -622,7 +623,9 @@ class _TerminalPageState extends State<TerminalPage>
       onCaptureScreenshot: _captureDevPreviewScreenshot,
       onSendComments: _sendDevPreviewComments,
       onCommentsChanged: _handleDevPreviewCommentsChanged,
+      onRouteCreated: (route) => _devPreviewRoute = route,
     );
+    _devPreviewRoute = null;
     _devPreviewRouteOpen = false;
     if (!mounted) {
       return;
@@ -707,7 +710,11 @@ class _TerminalPageState extends State<TerminalPage>
           cachedImageBytes: snapshot,
         ),
       );
-      if (_devPreviewRouteOpen && mounted) {
+      final route = _devPreviewRoute;
+      if (_devPreviewRouteOpen &&
+          route != null &&
+          route.isCurrent &&
+          mounted) {
         Navigator.of(context).pop(true);
       } else {
         _focusTerminalIfDirect();
