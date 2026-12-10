@@ -1143,8 +1143,13 @@ func TestChannelPipeSetDeadline(t *testing.T) {
 		}
 		defer rw.Close()
 
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		cp := rw.(*channelPipe)
+		cp.now = clock.Now
+		cp.afterFunc = clock.AfterFunc
+
 		tc := newTransportConn(rw)
-		if err := tc.SetDeadline(time.Now().Add(60 * time.Millisecond)); err != nil {
+		if err := tc.SetDeadline(clock.Now().Add(60 * time.Millisecond)); err != nil {
 			t.Fatalf("SetDeadline: %v", err)
 		}
 
@@ -1155,6 +1160,14 @@ func TestChannelPipeSetDeadline(t *testing.T) {
 			done <- err
 		}()
 
+		clock.Advance(59 * time.Millisecond)
+		select {
+		case err := <-done:
+			t.Fatalf("Read unblocked before 60ms deadline elapsed: %v", err)
+		default:
+		}
+
+		clock.Advance(1 * time.Millisecond)
 		select {
 		case err := <-done:
 			if !errors.Is(err, os.ErrDeadlineExceeded) {
@@ -1185,16 +1198,21 @@ func TestChannelPipeSetDeadline(t *testing.T) {
 		}
 		defer rw.Close()
 
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		cp := rw.(*channelPipe)
+		cp.now = clock.Now
+		cp.afterFunc = clock.AfterFunc
+
 		tc := newTransportConn(rw)
-		if err := tc.SetDeadline(time.Now().Add(60 * time.Millisecond)); err != nil {
+		if err := tc.SetDeadline(clock.Now().Add(60 * time.Millisecond)); err != nil {
 			t.Fatalf("SetDeadline(arm): %v", err)
 		}
 		if err := tc.SetDeadline(time.Time{}); err != nil {
 			t.Fatalf("SetDeadline(zero): %v", err)
 		}
 
-		// Wait well past the original 60ms deadline before sending data.
-		time.Sleep(150 * time.Millisecond)
+		// Advance well past the original 60ms deadline before sending data.
+		clock.Advance(150 * time.Millisecond)
 		close(sendData)
 
 		buf := make([]byte, len("hello\n"))

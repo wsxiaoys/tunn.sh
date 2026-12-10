@@ -117,6 +117,51 @@ func (r *runner) kickUpgrade() {
 	}
 }
 
+func (r *runner) clockNow() time.Time {
+	if r != nil {
+		if r.now != nil {
+			return r.now()
+		}
+		if r.cfg.now != nil {
+			return r.cfg.now()
+		}
+	}
+	return time.Now()
+}
+
+func (r *runner) clockTimer(d time.Duration) (<-chan time.Time, func() bool) {
+	if r != nil {
+		if r.newTimer != nil {
+			return r.newTimer(d)
+		}
+		if r.cfg.newTimer != nil {
+			return r.cfg.newTimer(d)
+		}
+	}
+	t := time.NewTimer(d)
+	return t.C, t.Stop
+}
+
+func (r *runner) withClockTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if r == nil || (r.newTimer == nil && r.cfg.newTimer == nil) {
+		return context.WithTimeout(ctx, d)
+	}
+	cctx, cancel := context.WithCancelCause(ctx)
+	timerC, stop := r.clockTimer(d)
+	go func() {
+		select {
+		case <-timerC:
+			cancel(context.DeadlineExceeded)
+		case <-cctx.Done():
+			stop()
+		}
+	}()
+	return cctx, func() {
+		stop()
+		cancel(nil)
+	}
+}
+
 func (r *runner) upgradeDelay() time.Duration {
 	if r.cfg.UpgradeDelay > 0 {
 		return r.cfg.UpgradeDelay
@@ -312,26 +357,26 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 	degradeBackoff := 0
 	pastInitialDelay := false
 	for {
-		timer := time.NewTimer(delay)
+		timerC, stopTimer := r.clockTimer(delay)
 		var wake <-chan struct{}
 		if r.currentTier() == pathDirect && degradeBackoff == 0 && pastInitialDelay {
 			wake = r.degradeWake
 		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			stopTimer()
 			return
 		case <-r.upgradeKick:
-			timer.Stop()
+			stopTimer()
 			// A fall back just re-armed us: re-probe now, not after a stale
 			// backoff or cooldown.
 			delay = 0
 			degradeBackoff = 0
 			pastInitialDelay = true
 		case <-wake:
-			timer.Stop()
+			stopTimer()
 			delay = 0
-		case <-timer.C:
+		case <-timerC:
 			pastInitialDelay = true
 		}
 		tier := r.currentTier()

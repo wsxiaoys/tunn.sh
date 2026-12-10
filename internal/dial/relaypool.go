@@ -61,6 +61,8 @@ type RelayPool struct {
 	watchSetupTimeout time.Duration
 	muxSetupTimeout   time.Duration
 	now               func() time.Time
+	onReaperSweep     func()
+	onExecStdout      func(n int)
 }
 
 func (p *RelayPool) effectiveIdleTimeout() time.Duration {
@@ -398,6 +400,9 @@ func (p *RelayPool) startReaperLocked() {
 			select {
 			case <-t.C:
 				p.sweep()
+				if p.onReaperSweep != nil {
+					p.onReaperSweep()
+				}
 			case <-stop:
 				return
 			}
@@ -673,6 +678,19 @@ func execSessionErr(errb *syncBuffer, err error) error {
 	return err
 }
 
+type notifyReader struct {
+	r      io.Reader
+	onRead func(int)
+}
+
+func (n notifyReader) Read(p []byte) (int, error) {
+	k, err := n.r.Read(p)
+	if k > 0 && n.onRead != nil {
+		n.onRead(k)
+	}
+	return k, err
+}
+
 func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string) ([]byte, string, error) {
 	cfg, key, err := preparePooledCfg(cfg)
 	if err != nil {
@@ -719,8 +737,12 @@ func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string
 			waitErr error
 		}
 		done := make(chan execOutcome, 1)
+		stdoutR := stdout
+		if cfg.Pool.onExecStdout != nil {
+			stdoutR = notifyReader{r: stdout, onRead: cfg.Pool.onExecStdout}
+		}
 		go func() {
-			out, readErr := io.ReadAll(stdout)
+			out, readErr := io.ReadAll(stdoutR)
 			waitErr := sess.Wait()
 			done <- execOutcome{out: out, readErr: readErr, waitErr: waitErr}
 		}()

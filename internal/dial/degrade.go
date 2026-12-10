@@ -160,7 +160,7 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 	if !rttPending && initialRTT > 0 {
 		r.health.baseRTT = initialRTT
 		r.health.lastRTT = initialRTT
-		r.health.lastSampleAt = time.Now()
+		r.health.lastSampleAt = r.clockNow()
 	}
 	r.healthMu.Unlock()
 }
@@ -168,7 +168,7 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 func (r *runner) markDirectDegraded(info directDegradeInfo) {
 	r.healthMu.Lock()
 	r.health.directDegraded = true
-	r.health.degradedAt = time.Now()
+	r.health.degradedAt = r.clockNow()
 	r.health.degradedRTT = info.rtt
 	r.health.degradedLoss = info.lossDegraded
 	r.healthMu.Unlock()
@@ -206,7 +206,7 @@ func (r *runner) directDegradeHoldRemaining(hold time.Duration) time.Duration {
 	if !degraded || at.IsZero() {
 		return 0
 	}
-	if rem := hold - time.Since(at); rem > 0 {
+	if rem := hold - r.clockNow().Sub(at); rem > 0 {
 		return rem
 	}
 	return 0
@@ -338,7 +338,7 @@ func (r *runner) observeDirectRTT(rtt time.Duration) {
 		r.health.baseRTT = rtt
 	}
 	r.health.lastRTT = rtt
-	r.health.lastSampleAt = time.Now()
+	r.health.lastSampleAt = r.clockNow()
 	if isRTTSuspect(rtt, r.health.baseRTT) {
 		r.health.suspect = true
 		if rtt > r.health.suspectRTT {
@@ -354,14 +354,14 @@ func (r *runner) observeDirectRTT(rtt time.Duration) {
 }
 
 func (r *runner) waitConfirmDelay(ctx context.Context, d time.Duration) (ok, kicked bool) {
-	t := time.NewTimer(d)
-	defer t.Stop()
+	timerC, stop := r.clockTimer(d)
+	defer stop()
 	select {
 	case <-ctx.Done():
 		return false, false
 	case <-r.upgradeKick:
 		return false, true
-	case <-t.C:
+	case <-timerC:
 		return true, false
 	}
 }
