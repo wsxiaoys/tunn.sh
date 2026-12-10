@@ -148,7 +148,7 @@ func (f *fakeSession) Write(p []byte) (int, error) { return f.out.Write(p) }
 func (f *fakeSession) Stderr() io.ReadWriter       { return &f.err }
 
 // cmdInstall serves the dial installer by default (downloads tunn and execs
-// `tunn install`, with a ProxyCommand fallback), the ProxyJump block with
+// `tunn install`, with a ProxyJump fallback), the ProxyJump block with
 // --dial=false, and rejects an unknown flag or a stray argument with a usage
 // error on exit 2.
 func TestCmdInstall(t *testing.T) {
@@ -162,8 +162,7 @@ func TestCmdInstall(t *testing.T) {
 	for _, want := range []string{
 		sshconfig.BlockStart,
 		"Host *.tunn",
-		"  ProxyCommand sh -c ",
-		"dial --relay tunn.sh",
+		"  ProxyJump tunn.sh",
 		"install | sh",
 		`exec "$cache/tunn" install --relay 'tunn.sh'`,
 		`link=${HOME:-}/.local/bin/tunn`,
@@ -171,6 +170,9 @@ func TestCmdInstall(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("default install snippet missing %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "ProxyCommand") {
+		t.Errorf("default install fallback must use ProxyJump, not ProxyCommand:\n%s", got)
 	}
 	if strings.Contains(got, "IdentityFile") {
 		t.Errorf("a non-node installer must not pin an identity:\n%s", got)
@@ -186,7 +188,7 @@ func TestCmdInstall(t *testing.T) {
 		if code := s.cmdInstall(dial, args); code != 0 {
 			t.Fatalf("%v cmdInstall = %d, want 0", args, code)
 		}
-		if !strings.Contains(dial.out.String(), "ProxyCommand sh -c ") {
+		if !strings.Contains(dial.out.String(), `exec "$cache/tunn" install --relay 'tunn.sh'`) {
 			t.Errorf("%v did not emit the dial snippet:\n%s", args, dial.out.String())
 		}
 	}
@@ -199,8 +201,8 @@ func TestCmdInstall(t *testing.T) {
 	if !strings.Contains(plain.out.String(), "  ProxyJump tunn.sh") {
 		t.Errorf("--dial=false snippet missing the ProxyJump:\n%s", plain.out.String())
 	}
-	if strings.Contains(plain.out.String(), "ProxyCommand") {
-		t.Errorf("--dial=false must not write a ProxyCommand:\n%s", plain.out.String())
+	if strings.Contains(plain.out.String(), "ProxyCommand") || strings.Contains(plain.out.String(), `exec "$cache/tunn"`) {
+		t.Errorf("--dial=false must not write a ProxyCommand or download tunn:\n%s", plain.out.String())
 	}
 
 	// An unknown flag and a stray positional argument are usage errors too.

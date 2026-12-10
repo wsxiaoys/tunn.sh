@@ -74,8 +74,8 @@ func TestManagedBlockNoIdentity(t *testing.T) {
 	if strings.Contains(block, "IdentityFile") {
 		t.Errorf("empty identity should not pin a key:\n%s", block)
 	}
-	if !strings.Contains(block, "ProxyCommand") || !strings.Contains(block, "dial --relay tunn.sh") {
-		t.Errorf("*.tunn should dial (with a relay fallback):\n%s", block)
+	if !strings.Contains(block, "ProxyCommand ~/.local/bin/tunn dial -- %h %p") {
+		t.Errorf("*.tunn should dial:\n%s", block)
 	}
 	if strings.Contains(block, "Host tunn.sh\n") {
 		t.Errorf("no outer block when there is nothing to pin:\n%s", block)

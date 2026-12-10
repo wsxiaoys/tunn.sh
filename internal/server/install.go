@@ -15,8 +15,7 @@ import (
 // PATH at `$HOME/.local/bin/tunn`, and execs `tunn install --relay <relay>` so
 // the user can explicitly choose which components (SSH config, agent skill,
 // auto-update) to set up. A missing or un-fetchable client is not fatal — the
-// script falls back to writing the dial ssh config block whose guard degrades
-// to `ssh -W`.
+// script falls back to writing the pure ProxyJump ssh config block.
 //
 // With --dial=false it prints the pure `ProxyJump` mode instead: `Host *.tunn`
 // → `ProxyJump tunn.sh`, for a machine that must not (or cannot) run the
@@ -55,8 +54,8 @@ func (s *Server) cmdInstall(sess ssh.Session, args []string) int {
 // installSnippet is the default (dial) Unix installer: fetch the tunn client
 // (best effort), link it onto PATH (clientLink), and exec `tunn install` to
 // run the interactive setup checklist and apply chosen components. If the
-// download fails, it falls back to writing the dial ssh config block so
-// `ssh <name>.tunn` still works via `ssh -W`.
+// download fails, it falls back cleanly to writing the ProxyJump ssh config
+// block so `ssh <name>.tunn` still works without the client binary.
 func installSnippet(pub Public, clients *clientSet) string {
 	fetch, _ := clientInstallScript(pub, clients, false, `"$cache/tunn"`)
 	return `#!/bin/sh
@@ -64,11 +63,11 @@ func installSnippet(pub Public, clients *clientSet) string {
 set -eu
 umask 077
 # Install the tunn client at $cache/tunn, then run ` + "`tunn install`" + ` so you can
-# choose what to set up. Best effort: without it the fallback block uses ssh -W.
+# choose what to set up. Best effort: without it the fallback block uses ProxyJump.
 ` + fetch + `if [ -x "$cache/tunn" ]; then
   TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$cache/tunn" install --relay ` + shq(pub.Jump()) + `
 fi
-` + sshconfig.BlockInstaller(pub.Host, sshconfig.DialBlock(pub.Host, pub.Port, ""))
+` + sshconfig.BlockInstaller(pub.Host, sshconfig.Block(pub.Host, pub.Port, ""))
 }
 
 // installSnippetPS1 is the Windows PowerShell (5.1 and 7+) dial installer:

@@ -126,23 +126,41 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 	}
 }
 
-// DialBlock writes the ProxyCommand mode, whose guard falls back to `ssh -W`
-// when the tunn client is missing, and whose installer is idempotent.
+// DialBlock writes the direct ProxyCommand mode, omitting --relay for the
+// default relay and including it for custom relays, and its installer is
+// idempotent.
 func TestDialBlock(t *testing.T) {
 	t.Parallel()
 	block := DialBlock("tunn.sh", "22", "~/.ssh/id")
 	for _, want := range []string{
 		BlockStart,
 		"Host *.tunn\n",
-		"  ProxyCommand sh -c ",
-		`dial --relay tunn.sh -- "$1" "$2"`,
-		`ssh -W "$1:$2" tunn.sh`,
+		"  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n",
 		"  ServerAliveInterval 0\n",
 		"  IdentityFile ~/.ssh/id\n",
 		BlockEnd,
 	} {
 		if !strings.Contains(block, want) {
 			t.Errorf("dial block missing %q:\n%s", want, block)
+		}
+	}
+	for _, forbid := range []string{"sh -c", "ssh -W", "--relay"} {
+		if strings.Contains(block, forbid) {
+			t.Errorf("default dial block must not contain %q:\n%s", forbid, block)
+		}
+	}
+	if emptyRelay := DialBlock("", "22", ""); !strings.Contains(emptyRelay, "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n") {
+		t.Errorf("empty relay dial block unexpected:\n%s", emptyRelay)
+	}
+	custom := DialBlock("relay.example.com", "2222", "")
+	for _, want := range []string{
+		"Host relay.example.com\n",
+		"  Port 2222\n",
+		"  ProxyCommand ~/.local/bin/tunn dial --relay relay.example.com -- %h %p\n",
+		"  ServerAliveInterval 0\n",
+	} {
+		if !strings.Contains(custom, want) {
+			t.Errorf("custom relay dial block missing %q:\n%s", want, custom)
 		}
 	}
 	if strings.Contains(Block("tunn.sh", "22", ""), "ServerAliveInterval") {
@@ -196,11 +214,11 @@ func TestRefresh(t *testing.T) {
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
-	wantPC := "  ProxyCommand sh -c "
+	wantPC := "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n"
 	if runtime.GOOS == "windows" {
-		wantPC = `tunn.exe" dial --relay tunn.sh -- %h %p`
+		wantPC = `tunn.exe" dial -- %h %p`
 	}
-	for _, want := range []string{user, BlockStart, wantPC, `dial --relay tunn.sh`, "  ProxyJump"} {
+	for _, want := range []string{user, BlockStart, wantPC, "  ProxyJump"} {
 		if want == "  ProxyJump" {
 			if strings.Contains(got, want) {
 				t.Errorf("refresh left the ProxyJump block in place:\n%s", got)
@@ -236,9 +254,9 @@ func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
-	wantPC := "  ProxyCommand sh -c "
+	wantPC := "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n"
 	if runtime.GOOS == "windows" {
-		wantPC = `tunn.exe" dial --relay tunn.sh -- %h %p`
+		wantPC = `tunn.exe" dial -- %h %p`
 	}
 	for _, want := range []string{"  Port 2222\n", "  IdentityFile ~/.ssh/id\n", wantPC} {
 		if !strings.Contains(got, want) {
@@ -282,9 +300,9 @@ func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
-	wantDialArgs := `dial --relay tunn.sh -- "$1" "$2"`
+	wantPC := "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n"
 	if runtime.GOOS == "windows" {
-		wantDialArgs = `dial --relay tunn.sh -- %h %p`
+		wantPC = `tunn.exe" dial -- %h %p`
 	}
 	for _, want := range []string{
 		"Host mybox\n  HostName example.com\n",
@@ -292,14 +310,14 @@ func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
 		"  Port 2222\n",
 		"  IdentityFile ~/.ssh/id_tunn\n",
 		"Host *.tunn\n",
-		wantDialArgs,
+		wantPC,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("upgraded config missing %q:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "Host tunn.sh+*") {
-		t.Errorf("upgraded config still contains legacy Host tunn.sh+*:\n%s", got)
+	if strings.Contains(got, "Host tunn.sh+*") || strings.Contains(got, "sh -c") {
+		t.Errorf("upgraded config still contains legacy block:\n%s", got)
 	}
 }
 
@@ -321,7 +339,7 @@ func TestDialBlockForWindows(t *testing.T) {
 		"  Port 2222\n",
 		"  IdentityFile ~/.ssh/id\n",
 		"Host *.tunn\n",
-		`  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial --relay tunn.sh -- %h %p` + "\n",
+		`  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial -- %h %p` + "\n",
 		"  ServerAliveInterval 0\n",
 		BlockEnd,
 	} {
@@ -329,8 +347,13 @@ func TestDialBlockForWindows(t *testing.T) {
 			t.Errorf("windows DialBlockFor missing %q:\n%s", want, blk)
 		}
 	}
-	if strings.Contains(blk, "sh -c") || strings.Contains(blk, `\`) {
-		t.Errorf("windows DialBlockFor must not contain sh -c or backslashes:\n%s", blk)
+	if strings.Contains(blk, "sh -c") || strings.Contains(blk, `\`) || strings.Contains(blk, "--relay") {
+		t.Errorf("windows DialBlockFor must not contain sh -c, backslashes, or --relay:\n%s", blk)
+	}
+	custom := DialBlockFor("windows", "127.0.0.1", "2222", "", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`)
+	wantCustom := `  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial --relay 127.0.0.1 -- %h %p` + "\n"
+	if !strings.Contains(custom, wantCustom) {
+		t.Errorf("windows custom relay DialBlockFor missing %q:\n%s", wantCustom, custom)
 	}
 	// Unix DialBlockFor matches DialBlock exactly.
 	if got, want := DialBlockFor("linux", "tunn.sh", "22", "", "/unused"), DialBlock("tunn.sh", "22", ""); got != want {
@@ -360,7 +383,7 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 	if strings.Contains(got, "\r\n") {
 		t.Error("config must use LF endings")
 	}
-	wantPC := `  ProxyCommand "C:/Users/dev/.cache/tunn.sh/tunn.exe" dial --relay tunn.sh -- %h %p`
+	wantPC := `  ProxyCommand "C:/Users/dev/.cache/tunn.sh/tunn.exe" dial -- %h %p`
 	if !strings.Contains(got, wantPC) || !strings.Contains(got, "  Port 2222\n") {
 		t.Errorf("installed windows config unexpected:\n%s", got)
 	}

@@ -234,8 +234,7 @@ func TestIdentitySSHConfig(t *testing.T) {
 	for _, want := range []string{
 		">>> tunn.sh connect (managed) >>>",
 		"Host *.tunn",
-		"ProxyCommand",
-		"dial --relay tunn.sh",
+		"ProxyCommand ~/.local/bin/tunn dial -- %h %p",
 		"  IdentityFile " + filepath.Join(m.dir, "mac"),
 	} {
 		if !strings.Contains(cfg, want) {
@@ -309,7 +308,7 @@ Host *
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
-	for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host *.tunn", "ProxyCommand", "dial --relay tunn.sh"} {
+	for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host *.tunn", "ProxyCommand ~/.local/bin/tunn dial -- %h %p"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("installer did not write %q:\n%s", want, got)
 		}
