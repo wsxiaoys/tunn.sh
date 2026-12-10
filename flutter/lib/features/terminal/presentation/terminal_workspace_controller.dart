@@ -32,7 +32,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
   final Set<VoidCallback> _cancelResumeGates = {};
   int _activeIndex = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
-  bool _autoResize = true;
+  bool _autoResize = false;
   bool _disposed = false;
 
   List<TerminalSessionController> get sessions => List.unmodifiable(_sessions);

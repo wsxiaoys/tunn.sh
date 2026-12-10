@@ -16,7 +16,7 @@ class TerminalHeader extends StatelessWidget {
     this.onOpenFiles,
     this.onOpenTabs,
     this.onTapResuming,
-    this.autoResize = true,
+    this.autoResize = false,
     this.onToggleAutoResize,
     this.inputLineActive = false,
     this.onToggleKeyboardCompose,
@@ -41,8 +41,9 @@ class TerminalHeader extends StatelessWidget {
   /// chip while the transport link is detached.
   final VoidCallback? onTapResuming;
 
-  /// Whether the terminal auto-resizes to fit the viewport width. When false,
-  /// the button is tinted with the accent to indicate locked width / pan mode.
+  /// Whether the terminal auto-resizes to fit the mobile viewport width. When
+  /// true, the button is tinted with the accent; when false (the default), the
+  /// terminal keeps a locked wide width with horizontal panning.
   final bool autoResize;
 
   /// Toggles terminal auto-resize (fit width vs. locked wide pan). Null hides
@@ -122,12 +123,10 @@ class TerminalHeader extends StatelessWidget {
                     tooltip: autoResize
                         ? 'Fit width: ON'
                         : 'Fit width: OFF (pan)',
-                    icon: autoResize
-                        ? Icons.fit_screen_rounded
-                        : Icons.swap_horiz_rounded,
+                    icon: Icons.fit_screen_rounded,
                     color: autoResize
-                        ? foreground
-                        : palette.accentFor(brightness),
+                        ? palette.accentFor(brightness)
+                        : foreground,
                     onPressed: onToggleAutoResize,
                   ),
                 if (onToggleKeyboardCompose != null)

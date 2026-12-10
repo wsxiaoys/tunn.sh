@@ -300,34 +300,34 @@ void main() {
     );
 
     test(
-      'defaults terminal auto-resize on and persists changes',
+      'defaults terminal auto-resize off and persists changes',
       () async {
         final storage = MemoryKvStore();
         final repository = ThemePreferencesRepository(storage);
 
         final defaults = await repository.load();
-        expect(defaults.terminalAutoResize, isTrue);
+        expect(defaults.terminalAutoResize, isFalse);
 
         await repository.save(
           const ThemePreferences(
             themeMode: ThemeMode.dark,
             palette: AppPalette.synthwave,
-            terminalAutoResize: false,
+            terminalAutoResize: true,
           ),
         );
 
-        final disabled = await repository.load();
-        expect(disabled.terminalAutoResize, isFalse);
+        final enabled = await repository.load();
+        expect(enabled.terminalAutoResize, isTrue);
 
         final controller = ThemeController(repository);
         await controller.load();
-        expect(controller.terminalAutoResize, isFalse);
-
-        await controller.setTerminalAutoResize(true);
         expect(controller.terminalAutoResize, isTrue);
 
-        final reenabled = await repository.load();
-        expect(reenabled.terminalAutoResize, isTrue);
+        await controller.setTerminalAutoResize(false);
+        expect(controller.terminalAutoResize, isFalse);
+
+        final disabled = await repository.load();
+        expect(disabled.terminalAutoResize, isFalse);
       },
     );
 

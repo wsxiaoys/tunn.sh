@@ -20,7 +20,7 @@ class ThemePreferences {
     this.terminalFontSize = terminalFontSizeDefault,
     this.terminalKeyboardRows = defaultTerminalKeyboardRows,
     this.terminalMouseInput = true,
-    this.terminalAutoResize = true,
+    this.terminalAutoResize = false,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
     this.terminalLastHarness = '',
     this.terminalRecentFolders = const {},
@@ -112,9 +112,7 @@ class ThemePreferencesRepository {
       terminalMouseInput: rawTerminalMouseInput == null
           ? true
           : rawTerminalMouseInput == 'true',
-      terminalAutoResize: rawTerminalAutoResize == null
-          ? true
-          : rawTerminalAutoResize == 'true',
+      terminalAutoResize: rawTerminalAutoResize == 'true',
       terminalEnterSequence: TerminalEnterSequence.values.firstWhere(
         (sequence) => sequence.name == rawTerminalEnterSequence,
         orElse: () => TerminalEnterSequence.cr,
