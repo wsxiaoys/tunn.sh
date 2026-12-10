@@ -1,6 +1,8 @@
 interface Env {
   ASSETS: Fetcher;
   DISCORD_WEBHOOK_URL?: string;
+  TUNN_ASC_TEAM_ID?: string;
+  TUNN_ANDROID_CERT_SHA256?: string;
 }
 
 const APP_CSP =
@@ -331,15 +333,46 @@ export default {
       return withHeaders(resp);
     }
 
-    if (
-      path === "/.well-known/apple-app-site-association" ||
-      path === "/.well-known/assetlinks.json"
-    ) {
-      const resp = await env.ASSETS.fetch(request);
-      if (resp.status === 404) {
+    if (path === "/.well-known/apple-app-site-association") {
+      const teamId = env.TUNN_ASC_TEAM_ID?.trim();
+      if (!teamId) {
         return new Response("not found\n", { status: 404 });
       }
-      return withHeaders(resp, "application/json; charset=utf-8");
+      const body = `{"applinks":{"details":[{"appIDs":[${JSON.stringify(`${teamId}.sh.tunn.ios-app`)}],"components":[{"\\/":"\\/app*"}]}]}}`;
+      return withHeaders(
+        new Response(request.method === "HEAD" ? null : body, {
+          status: 200,
+          headers: { "Cache-Control": "public, max-age=300" },
+        }),
+        "application/json; charset=utf-8",
+      );
+    }
+
+    if (path === "/.well-known/assetlinks.json") {
+      const fingerprints = (env.TUNN_ANDROID_CERT_SHA256 ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (fingerprints.length === 0) {
+        return new Response("not found\n", { status: 404 });
+      }
+      const body = JSON.stringify([
+        {
+          relation: ["delegate_permission/common.handle_all_urls"],
+          target: {
+            namespace: "android_app",
+            package_name: "sh.tunn.app",
+            sha256_cert_fingerprints: fingerprints,
+          },
+        },
+      ]);
+      return withHeaders(
+        new Response(request.method === "HEAD" ? null : body, {
+          status: 200,
+          headers: { "Cache-Control": "public, max-age=300" },
+        }),
+        "application/json; charset=utf-8",
+      );
     }
 
     return new Response("not found\n", { status: 404 });
