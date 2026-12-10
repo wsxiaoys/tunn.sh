@@ -969,4 +969,74 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'blocked permission row with empty msg shows project identity and blocked reason instead of only the kind label',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'p-blk-nomsg',
+              title: 'Claude Code',
+              app: 'claude',
+              cwd: '~/Projects/api-server',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                since: '2026-12-05T11:56:00Z',
+              ),
+              since: '2026-12-05T11:56:00Z',
+            ),
+          ],
+        ),
+      ]);
+      addTearDown(controller.dispose);
+
+      final entries = reconcileInboxWithRoom(
+        const [],
+        controller.room!,
+        now: fixedNow,
+      );
+
+      await tester.pumpWidget(wrap(controller, entries: entries));
+      await tester.pumpAndSettle();
+
+      final row = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-blk-nomsg'),
+      );
+      expect(row, findsOneWidget);
+
+      // Project/session identity is shown as visible primary text rather than
+      // being replaced by the blocked-kind fallback.
+      expect(
+        find.descendant(of: row, matching: find.text('api-server')),
+        findsOneWidget,
+      );
+      // Blocked-kind fallback is rendered on the secondary line.
+      expect(
+        find.descendant(of: row, matching: find.text('Needs permission')),
+        findsOneWidget,
+      );
+      // Node/location tag, compact status pill, and timestamp remain intact.
+      expect(
+        find.descendant(
+          of: row,
+          matching: find.text('workstation-a:~/P/api-server'),
+        ),
+        findsOneWidget,
+      );
+      final pill = tester.widget<TunnStatusPill>(
+        find.descendant(of: row, matching: find.byType(TunnStatusPill)),
+      );
+      expect(pill.label, 'Permission');
+      expect(pill.compact, isTrue);
+      expect(
+        find.descendant(of: row, matching: find.text('4m')),
+        findsOneWidget,
+      );
+    },
+  );
 }

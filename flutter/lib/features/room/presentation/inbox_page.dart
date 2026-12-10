@@ -484,8 +484,7 @@ class _InboxEntryRow extends StatelessWidget {
       cwdLabel: agent.cwdLabel,
       primaryText: display.primaryText,
     );
-    final showSecondaryMsg =
-        display.secondaryMsg != null && !display.secondaryIsBlockedFallback;
+    final showSecondaryMsg = display.secondaryMsg != null;
 
     final relativeTime = formatCompactRelativeTime(
       item.effectiveTimestamp,
