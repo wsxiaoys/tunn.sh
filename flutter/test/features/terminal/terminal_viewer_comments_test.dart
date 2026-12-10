@@ -17,8 +17,10 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
@@ -149,6 +151,41 @@ class _MapTerminalRepository implements SshTerminalRepository {
 
 SftpEntry _fileEntry(String path, String name, {int size = 100}) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.file, size: size);
+
+class _TestDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
+  _TestDevPreviewBridge({required this.initialUrl});
+
+  final String initialUrl;
+
+  @override
+  Widget buildView(BuildContext context) {
+    return ColoredBox(
+      color: const Color(0xFF101418),
+      child: Center(child: Text('Preview: $initialUrl')),
+    );
+  }
+
+  @override
+  Future<void> loadUrl(String url) async {}
+
+  @override
+  Future<void> reload() async {}
+
+  @override
+  Future<Uint8List?> takeSnapshot() async => null;
+
+  @override
+  Future<TerminalDevPreviewSelection?> readTextSelection() async => null;
+
+  @override
+  Future<void> setElementPickerEnabled(bool enabled) async {}
+
+  @override
+  Future<TerminalDevPreviewSelection?> consumePickedElement() async => null;
+
+  @override
+  Future<void> dispose() async {}
+}
 
 const String _sampleDiff = '''diff --git a/lib/app.dart b/lib/app.dart
 index 1234567..89abcdef 100644
@@ -603,13 +640,13 @@ Specific detail sentence here.
         expect(
           sentPrompt,
           contains(
-            '1. [Line 11] "final int timeout = 15;": Use Duration(seconds: 15)',
+            '1. [Line 11] "+ final int timeout = 15;": Use Duration(seconds: 15)',
           ),
         );
         expect(
           sentPrompt,
           contains(
-            '2. [Line 11] "final int timeout = 5;": Keep legacy default for v1',
+            '2. [Line 11] "- final int timeout = 5;": Keep legacy default for v1',
           ),
         );
         expect(
@@ -691,35 +728,38 @@ Specific detail sentence here.
         );
         expect(find.text('1 comment'), findsOneWidget);
 
-        // Select text on line 3 via long-press drag / double tap to open context menu.
+        // Select text on line 3 via long-press directly on the token to open context menu.
         final line3Finder = find.text('  connect(retries);');
-        final center = tester.getCenter(line3Finder);
-        final gesture = await tester.startGesture(center);
-        await tester.pump(const Duration(milliseconds: 600));
-        await gesture.up();
+        final line3Rect = tester.getRect(line3Finder);
+        await tester.longPressAt(
+          Offset(line3Rect.left + 32, line3Rect.center.dy),
+        );
         await tester.pumpAndSettle();
 
-        final commentMenuItem = find.text('Comment');
-        if (commentMenuItem.evaluate().isNotEmpty) {
-          await tester.tap(commentMenuItem);
-          await tester.pumpAndSettle();
-          await tester.enterText(
-            find.byKey(TerminalFileViewer.inlineCommentInputKey),
-            'Log retry attempts',
-          );
-          await tester.tap(
-            find.byKey(TerminalFileViewer.inlineCommentSubmitKey),
-          );
-          await tester.pumpAndSettle();
-        }
+        expect(find.text('Comment'), findsOneWidget);
+        await tester.tap(find.text('Comment'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(TerminalFileViewer.inlineCommentPopoverKey),
+          findsOneWidget,
+        );
+        expect(find.text('~/repo/lib/main.dart:L3'), findsOneWidget);
+        await tester.enterText(
+          find.byKey(TerminalFileViewer.inlineCommentInputKey),
+          'Log retry attempts',
+        );
+        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
+        await tester.pumpAndSettle();
 
-        // Open tray and send.
+        expect(find.text('2 comments'), findsOneWidget);
+
+        // Open tray and send both comments.
         await tester.tap(find.byKey(TerminalFileViewer.commentsTrayTriggerKey));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(TerminalFileViewer.sendCommentsButtonKey));
         await tester.pumpAndSettle();
 
-        expect(sentCount, greaterThanOrEqualTo(1));
+        expect(sentCount, 2);
         expect(
           sentPrompt,
           contains('Inline comments on ~/repo/lib/main.dart:'),
@@ -730,6 +770,8 @@ Specific detail sentence here.
             '1. [Line 2] "final retries = 3;": Make retries configurable',
           ),
         );
+        expect(sentPrompt, contains('2. [Line 3]'));
+        expect(sentPrompt, contains('Log retry attempts'));
       },
     );
 
@@ -778,35 +820,31 @@ Specific detail sentence here.
         expect(selectionArea.onSelectionChanged, isNotNull);
         expect(selectionArea.contextMenuBuilder, isNotNull);
 
-        // Long-press the rendered paragraph to trigger selection toolbar.
+        // Long-press directly on the rendered paragraph under "## Transport" to
+        // open the SelectionArea context menu and tap Comment.
         final mdBox = tester.getRect(find.byType(SelectionArea));
-        final tapPoint = Offset(mdBox.left + 80, mdBox.top + 110);
-        final gesture = await tester.startGesture(tapPoint);
-        await tester.pump(const Duration(milliseconds: 600));
-        await gesture.up();
+        await tester.longPressAt(Offset(mdBox.left + 40, mdBox.bottom - 84));
         await tester.pumpAndSettle();
 
-        final commentAction = find.text('Comment');
-        if (commentAction.evaluate().isNotEmpty) {
-          await tester.tap(commentAction);
-          await tester.pumpAndSettle();
-          expect(
-            find.byKey(TerminalFileViewer.inlineCommentPopoverKey),
-            findsOneWidget,
-          );
-          await tester.enterText(
-            find.byKey(TerminalFileViewer.inlineCommentInputKey),
-            'Mention backoff ceiling',
-          );
-          await tester.tap(
-            find.byKey(TerminalFileViewer.sendCommentsButtonKey),
-          );
-          await tester.pumpAndSettle();
+        expect(find.text('Comment'), findsOneWidget);
+        await tester.tap(find.text('Comment'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(TerminalFileViewer.inlineCommentPopoverKey),
+          findsOneWidget,
+        );
+        expect(find.text('## Transport'), findsOneWidget);
+        await tester.enterText(
+          find.byKey(TerminalFileViewer.inlineCommentInputKey),
+          'Mention backoff ceiling',
+        );
+        await tester.tap(find.byKey(TerminalFileViewer.sendCommentsButtonKey));
+        await tester.pumpAndSettle();
 
-          expect(sentCount, 1);
-          expect(sentPrompt, contains('Inline comments on ~/repo/README.md:'));
-          expect(sentPrompt, contains('Mention backoff ceiling'));
-        }
+        expect(sentCount, 1);
+        expect(sentPrompt, contains('Inline comments on ~/repo/README.md:'));
+        expect(sentPrompt, contains('[## Transport]'));
+        expect(sentPrompt, contains('Mention backoff ceiling'));
       },
     );
   });
@@ -831,6 +869,7 @@ Specific detail sentence here.
       required Map<String, SshTerminalSession> sessions,
       String initialHostId = 'node-a',
       Size size = const Size(390, 844),
+      TerminalDevPreviewBridgeFactory? devPreviewBridgeFactory,
     }) async {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
@@ -855,6 +894,7 @@ Specific detail sentence here.
               workspace: workspace,
               themeController: themeController,
               sftpRepository: NoNetworkSftpRepository(),
+              devPreviewBridgeFactory: devPreviewBridgeFactory,
             ),
           ),
         ),
@@ -1007,6 +1047,21 @@ Specific detail sentence here.
         expect(sentText, contains('Inline comments on ~/repo/main.dart:'));
         expect(sentText, contains('Rename b'));
         expect(sentText, contains('Add return type'));
+
+        // Persisted floated File card must now have 0 comments (no stale badge)
+        // and re-opening it must show 0 comments.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        expect(badgeFinder, findsNothing);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(fileItemId)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(
+          find.byKey(TerminalFileViewer.commentsTrayTriggerKey),
+          findsNothing,
+        );
       },
     );
 
@@ -1109,6 +1164,303 @@ Specific detail sentence here.
         final sentText = aux.sent.map(utf8.decode).join();
         expect(sentText, contains('Inline comments on lib/app.dart (diff):'));
         expect(sentText, contains('Use Duration here'));
+
+        // Persisted floated Diff card must now have 0 comments (no stale badge)
+        // and re-opening it must show 0 comments.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        expect(badgeFinder, findsNothing);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(diffItemId)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalDiffView), findsOneWidget);
+        expect(
+          find.byKey(TerminalDiffView.commentsTrayTriggerKey),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'restored floated File and Diff sync added/edited/deleted comments on Back',
+      (tester) async {
+        const repo = '/home/u/repo';
+        const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
+        final sftp = _FakeSftp(
+          home: '/home/u',
+          tree: {
+            repo: [_fileEntry('$repo/main.dart', 'main.dart')],
+          },
+          files: {
+            '$repo/main.dart': Uint8List.fromList(
+              utf8.encode('void main() {\n  final a = 1;\n  final b = 2;\n}\n'),
+            ),
+          },
+        );
+        final aux = _AuxTerminalSession(
+          sftp: sftp,
+          cwd: repo,
+          execResults: {
+            statusCmd(repo): const ExecOutput(
+              stdout: '$repo\x00 M lib/app.dart\x00',
+              stderr: '',
+              exitCode: 0,
+            ),
+            diffCmd(repo, change, staged: false): const ExecOutput(
+              stdout: _sampleDiff,
+              stderr: '',
+              exitCode: 0,
+            ),
+          },
+        );
+        final parsed = parseUnifiedDiffLines(_sampleDiff);
+        final addedLine = parsed.firstWhere(
+          (l) => l.kind == DiffLineKind.added,
+        );
+        final removedLine = parsed.firstWhere(
+          (l) => l.kind == DiffLineKind.removed,
+        );
+
+        await pumpPage(tester, sessions: {'node-a': aux});
+
+        // Float main.dart with 1 comment.
+        await tester.tap(find.byTooltip('Files'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('main.dart'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalFileViewer.codeLineGutterKeyFor(2)),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(TerminalFileViewer.inlineCommentInputKey),
+          'Initial file comment',
+        );
+        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-file-viewer-minimize')),
+        );
+        await tester.pumpAndSettle();
+
+        // Also float lib/app.dart diff with 1 comment.
+        await tester.tap(find.text('Changes'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('app.dart'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalDiffView.diffLineKeyFor(addedLine.rawIndex)),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(TerminalDiffView.inlineCommentInputKey),
+          'Initial diff comment',
+        );
+        await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
+        );
+        await tester.pumpAndSettle();
+
+        // Close Files panel.
+        await tester.tap(
+          find.descendant(
+            of: find.byType(TerminalFilesPanel),
+            matching: find.byTooltip('Close'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final fileItemId = TerminalFloatingItem.idFor('$repo/main.dart');
+        final diffItemId = TerminalFloatingItem.idForDiff(
+          '$repo/lib/app.dart',
+          staged: false,
+        );
+
+        // Restore floated File, add a 2nd comment + edit 1st, then tap Back.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(fileItemId)),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(TerminalFileViewer.commentsTrayTriggerKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalFileViewer.commentEditKeyFor('comment-1')),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(TerminalFileViewer.inlineCommentInputKey),
+          'Edited file comment',
+        );
+        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(TerminalFileViewer.codeLineGutterKeyFor(3)),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(TerminalFileViewer.inlineCommentInputKey),
+          'Second file comment',
+        );
+        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+
+        // Expand dock -> File badge updated to "2", re-opening shows edited text.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        final fileBadge = find.byKey(
+          TerminalFloatingDock.cardCommentBadgeKeyFor(fileItemId),
+        );
+        expect(
+          find.descendant(of: fileBadge, matching: find.text('2')),
+          findsOneWidget,
+        );
+
+        // Restore floated Diff, add a 2nd comment, delete the 1st, then tap Back.
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(diffItemId)),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalDiffView.diffLineKeyFor(removedLine.rawIndex)),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(TerminalDiffView.inlineCommentInputKey),
+          'Second diff comment',
+        );
+        await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(TerminalDiffView.commentsTrayTriggerKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalDiffView.commentRemoveKeyFor('comment-1')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Collapse comments'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+
+        // Expand dock -> Diff badge shows "1"; restore -> shows "Second diff comment".
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        final diffBadge = find.byKey(
+          TerminalFloatingDock.cardCommentBadgeKeyFor(diffItemId),
+        );
+        expect(
+          find.descendant(of: diffBadge, matching: find.text('1')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(diffItemId)),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(TerminalDiffView.commentsTrayTriggerKey));
+        await tester.pumpAndSettle();
+        expect(find.text('Second diff comment'), findsOneWidget);
+        expect(find.text('Initial diff comment'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'restored floated Dev Preview syncs PiP comment badge on Back and Send to Agent',
+      (tester) async {
+        final sftp = _FakeSftp(home: '/home/u', tree: {}, files: {});
+        final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u');
+
+        final (:workspace, themeController: _) = await pumpPage(
+          tester,
+          sessions: {'node-a': aux},
+          devPreviewBridgeFactory:
+              ({required initialUrl, required onUrlChanged}) =>
+                  _TestDevPreviewBridge(initialUrl: initialUrl),
+        );
+
+        // Float a Dev Preview item directly (simulating a minimized preview) and restore it.
+        const previewHost = 'node-a.tunn:5173';
+        const previewUrl = 'http://$previewHost/dashboard';
+        final previewId = TerminalFloatingItem.idForDevPreview(previewHost);
+        workspace.floatingWindows.floatItem(
+          TerminalFloatingItem(
+            id: previewId,
+            nodeId: 'node-a',
+            path: previewUrl,
+            title: ':5173 · node-a',
+            subtitle: previewUrl,
+            kind: TerminalFloatingItemKind.devPreview,
+            previewUrl: previewUrl,
+            hmrConnected: true,
+            floatedAt: DateTime.now(),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Restore floated Dev Preview, add 1 comment, press Back -> PiP badge shows "1".
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalDevPreviewOverlay), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(TerminalDevPreviewOverlay.inlineCommentInputKey),
+          'Tighten header spacing',
+        );
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.inlineCommentSubmitKey),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        final previewBadge = find.byKey(
+          TerminalFloatingDock.cardCommentBadgeKeyFor(previewId),
+        );
+        expect(previewBadge, findsOneWidget);
+        expect(
+          find.descendant(of: previewBadge, matching: find.text('1')),
+          findsOneWidget,
+        );
+
+        // Restore again, Send 1 to agent -> PiP badge clears to 0!
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.commentsTrayTriggerKey),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.sendCommentsPillKey),
+        );
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        expect(previewBadge, findsNothing);
       },
     );
   });

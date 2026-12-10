@@ -74,7 +74,14 @@ String _compactDraftLabel(String raw, {int maxChars = 64}) {
 double _estimateLineWidth(String line, double charWidth) {
   var units = 0;
   for (var i = 0; i < line.length; i++) {
-    units += line.codeUnitAt(i) > 0x7F ? 2 : 1;
+    final codeUnit = line.codeUnitAt(i);
+    if (codeUnit == 0x09) {
+      units += 4;
+    } else if (codeUnit > 0x7F) {
+      units += 2;
+    } else {
+      units += 1;
+    }
   }
   return units * charWidth;
 }
@@ -129,6 +136,7 @@ class TerminalFileViewer extends StatefulWidget {
     this.initialInlineDraft,
     this.initialCommentsTrayOpen = false,
     this.onSendComments,
+    this.onCommentsChanged,
     this.onMinimize,
     super.key,
   });
@@ -221,6 +229,10 @@ class TerminalFileViewer extends StatefulWidget {
   /// Returns `true` on success so the viewer clears its queue.
   final FutureOr<bool> Function(String prompt, int commentCount)?
   onSendComments;
+
+  /// Invoked whenever the queued inline comments change so a hosting route can
+  /// keep a persisted floating window in sync.
+  final ValueChanged<List<TerminalInlineComment>>? onCommentsChanged;
 
   /// Minimizes the viewer into a floating window, passing a snapshot of its
   /// current scroll position, mode, loaded content, and queued comments.
@@ -488,6 +500,12 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     setState(() => _commentsTrayOpen = false);
   }
 
+  void _notifyCommentsChanged() {
+    widget.onCommentsChanged?.call(
+      List<TerminalInlineComment>.unmodifiable(_comments),
+    );
+  }
+
   void _removeComment(String id) {
     setState(() {
       _comments = _comments.where((item) => item.id != id).toList();
@@ -495,6 +513,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         _commentsTrayOpen = false;
       }
     });
+    _notifyCommentsChanged();
   }
 
   void _editComment(TerminalInlineComment item) {
@@ -520,6 +539,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _comments = <TerminalInlineComment>[];
       _commentsTrayOpen = false;
     });
+    _notifyCommentsChanged();
   }
 
   void _commitDraft({bool sendImmediately = false}) {
@@ -531,9 +551,10 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       return;
     }
     final trimmed = _commentController.text.trim();
+    final mutated = trimmed.isNotEmpty;
     List<TerminalInlineComment>? toSend;
     setState(() {
-      if (trimmed.isNotEmpty) {
+      if (mutated) {
         final editingId = draft.editingCommentId;
         if (editingId != null) {
           _comments = <TerminalInlineComment>[
@@ -565,6 +586,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         toSend = List<TerminalInlineComment>.unmodifiable(_comments);
       }
     });
+    if (mutated) {
+      _notifyCommentsChanged();
+    }
     if (toSend != null) {
       unawaited(_dispatchSendComments(toSend!));
     }
@@ -612,6 +636,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
             _commentController.clear();
           }
         });
+        if (sent) {
+          _notifyCommentsChanged();
+        }
       }
     }
   }
@@ -1085,6 +1112,7 @@ class TerminalDiffView extends StatefulWidget {
     this.initialInlineDraft,
     this.initialCommentsTrayOpen = false,
     this.onSendComments,
+    this.onCommentsChanged,
     this.onMinimize,
     super.key,
   });
@@ -1156,6 +1184,10 @@ class TerminalDiffView extends StatefulWidget {
   final FutureOr<bool> Function(String prompt, int commentCount)?
   onSendComments;
 
+  /// Invoked whenever the queued inline comments change so a hosting route can
+  /// keep a persisted floating window in sync.
+  final ValueChanged<List<TerminalInlineComment>>? onCommentsChanged;
+
   /// Minimizes the diff viewer into a floating window, passing a snapshot of
   /// its current scroll position, loaded diff text, and queued comments.
   final ValueChanged<TerminalDiffViewerSnapshot>? onMinimize;
@@ -1175,10 +1207,33 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   bool _sendingComments = false;
   late final TextEditingController _commentController;
   List<ParsedDiffLine> _parsedLines = const <ParsedDiffLine>[];
+  int _maxLineNum = 1;
+  double _maxBaseContentWidth = 0.0;
 
   String get _displayPath {
     final override = widget.displayPath;
     return override != null && override.isNotEmpty ? override : widget.path;
+  }
+
+  void _recomputeParsedDiff() {
+    final parsed = widget.text != null
+        ? parseUnifiedDiffLines(widget.text!)
+        : const <ParsedDiffLine>[];
+    var maxLine = 1;
+    var maxWidth = 0.0;
+    for (final line in parsed) {
+      final n = line.primaryLineNumber;
+      if (n != null && n > maxLine) {
+        maxLine = n;
+      }
+      final w = _estimateLineWidth(line.rawLine, 8.2);
+      if (w > maxWidth) {
+        maxWidth = w;
+      }
+    }
+    _parsedLines = parsed;
+    _maxLineNum = maxLine;
+    _maxBaseContentWidth = maxWidth;
   }
 
   @override
@@ -1191,18 +1246,14 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     _commentController = TextEditingController(
       text: widget.initialInlineDraft?.initialText ?? '',
     );
-    _parsedLines = widget.text != null
-        ? parseUnifiedDiffLines(widget.text!)
-        : const <ParsedDiffLine>[];
+    _recomputeParsedDiff();
   }
 
   @override
   void didUpdateWidget(TerminalDiffView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.text != widget.text) {
-      _parsedLines = widget.text != null
-          ? parseUnifiedDiffLines(widget.text!)
-          : const <ParsedDiffLine>[];
+      _recomputeParsedDiff();
       if (widget.text != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || !_scrollController.hasClients) {
@@ -1258,6 +1309,12 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     setState(() => _commentsTrayOpen = false);
   }
 
+  void _notifyCommentsChanged() {
+    widget.onCommentsChanged?.call(
+      List<TerminalInlineComment>.unmodifiable(_comments),
+    );
+  }
+
   void _removeComment(String id) {
     setState(() {
       _comments = _comments.where((item) => item.id != id).toList();
@@ -1265,6 +1322,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
         _commentsTrayOpen = false;
       }
     });
+    _notifyCommentsChanged();
   }
 
   void _editComment(TerminalInlineComment item) {
@@ -1290,6 +1348,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       _comments = <TerminalInlineComment>[];
       _commentsTrayOpen = false;
     });
+    _notifyCommentsChanged();
   }
 
   void _commitDraft({bool sendImmediately = false}) {
@@ -1301,9 +1360,10 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       return;
     }
     final trimmed = _commentController.text.trim();
+    final mutated = trimmed.isNotEmpty;
     List<TerminalInlineComment>? toSend;
     setState(() {
-      if (trimmed.isNotEmpty) {
+      if (mutated) {
         final editingId = draft.editingCommentId;
         if (editingId != null) {
           _comments = <TerminalInlineComment>[
@@ -1335,6 +1395,9 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
         toSend = List<TerminalInlineComment>.unmodifiable(_comments);
       }
     });
+    if (mutated) {
+      _notifyCommentsChanged();
+    }
     if (toSend != null) {
       unawaited(_dispatchSendComments(toSend!));
     }
@@ -1384,6 +1447,9 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
             _commentController.clear();
           }
         });
+        if (sent) {
+          _notifyCommentsChanged();
+        }
       }
     }
   }
@@ -1408,10 +1474,15 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
         ? '$_displayPath:L$lineNumber'
         : _displayPath;
     final raw = line.rawLine;
-    final stripped =
+    final body =
         raw.isNotEmpty && (raw[0] == '+' || raw[0] == '-' || raw[0] == ' ')
         ? raw.substring(1).trim()
         : raw.trim();
+    final snippet = switch (line.kind) {
+      DiffLineKind.added => body.isEmpty ? '+' : '+ $body',
+      DiffLineKind.removed => body.isEmpty ? '-' : '- $body',
+      DiffLineKind.context || DiffLineKind.hunk || DiffLineKind.header => body,
+    };
     _openDraft(
       TerminalInlineCommentDraft(
         kind: TerminalInlineCommentKind.line,
@@ -1419,7 +1490,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
         anchor: target,
         lineNumber: lineNumber,
         diffLineIndex: line.rawIndex,
-        snippet: stripped,
+        snippet: snippet,
       ),
     );
   }
@@ -1644,24 +1715,14 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     final accent = palette.accentFor(brightness);
     final lines = _parsedLines;
     final countsByIndex = _commentCountsByDiffIndex();
-
-    var maxLineNum = 1;
-    var maxContentWidth = 0.0;
-    for (final line in lines) {
-      final n = line.primaryLineNumber;
-      if (n != null && n > maxLineNum) {
-        maxLineNum = n;
-      }
-      final w = _estimateLineWidth(line.rawLine, 8.2);
-      if (w > maxContentWidth) {
-        maxContentWidth = w;
-      }
-    }
+    final textScale = MediaQuery.textScalerOf(context).scale(12) / 12;
     final hasComments = countsByIndex.isNotEmpty;
     final gutterWidth = math.max(
       hasComments ? 52.0 : 38.0,
-      maxLineNum.toString().length * 9.0 + (hasComments ? 36.0 : 18.0),
+      _maxLineNum.toString().length * 9.0 * textScale +
+          (hasComments ? 36.0 : 18.0),
     );
+    final maxContentWidth = _maxBaseContentWidth * textScale;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1828,7 +1889,7 @@ TextStyle _monoStyle(Color color, double size) => TextStyle(
 /// Virtualized code/plain-text view with tappable line-number gutter, inline
 /// comment indicators, and SelectionArea text selection that excludes line
 /// numbers.
-class _CodeView extends StatelessWidget {
+class _CodeView extends StatefulWidget {
   const _CodeView({
     required this.text,
     required this.truncated,
@@ -1851,37 +1912,68 @@ class _CodeView extends StatelessWidget {
   final ValueChanged<String> onSelectionChanged;
   final SelectableRegionContextMenuBuilder contextMenuBuilder;
 
-  List<String> _splitLines(String source) {
+  @override
+  State<_CodeView> createState() => _CodeViewState();
+}
+
+class _CodeViewState extends State<_CodeView> {
+  late List<String> _lines;
+  double _maxBaseLineWidth = 0.0;
+
+  void _recomputeLines() {
+    final source = widget.text;
+    final List<String> lines;
     if (source.isEmpty) {
-      return const <String>[''];
+      lines = const <String>[''];
+    } else {
+      final split = source.split('\n');
+      if (source.endsWith('\n') && split.length > 1) {
+        split.removeLast();
+      }
+      lines = split;
     }
-    final lines = source.split('\n');
-    if (source.endsWith('\n') && lines.length > 1) {
-      lines.removeLast();
+    var maxWidth = 0.0;
+    for (final line in lines) {
+      final w = _estimateLineWidth(line, 8.2);
+      if (w > maxWidth) {
+        maxWidth = w;
+      }
     }
-    return lines;
+    _lines = lines;
+    _maxBaseLineWidth = maxWidth;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _recomputeLines();
+  }
+
+  @override
+  void didUpdateWidget(_CodeView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _recomputeLines();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final palette = widget.palette;
+    final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
     final accent = palette.accentFor(brightness);
     final onAccent = palette.onAccentFor(brightness);
-    final lines = _splitLines(text);
+    final lines = _lines;
     final digits = lines.length.toString().length;
-    final hasComments = commentCountsByLine.isNotEmpty;
+    final textScale = MediaQuery.textScalerOf(context).scale(12) / 12;
+    final hasComments = widget.commentCountsByLine.isNotEmpty;
     final gutterWidth = math.max(
       hasComments ? 58.0 : 42.0,
-      digits * 9.0 + (hasComments ? 44.0 : 24.0),
+      digits * 9.0 * textScale + (hasComments ? 44.0 : 24.0),
     );
-    var maxLineWidth = 0.0;
-    for (final line in lines) {
-      final w = _estimateLineWidth(line, 8.2);
-      if (w > maxLineWidth) {
-        maxLineWidth = w;
-      }
-    }
+    final maxLineWidth = _maxBaseLineWidth * textScale;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1896,13 +1988,13 @@ class _CodeView extends StatelessWidget {
             height: constraints.maxHeight,
             child: SelectionArea(
               onSelectionChanged: (content) {
-                onSelectionChanged(content?.plainText ?? '');
+                widget.onSelectionChanged(content?.plainText ?? '');
               },
-              contextMenuBuilder: contextMenuBuilder,
+              contextMenuBuilder: widget.contextMenuBuilder,
               child: ListView.builder(
-                controller: scrollController,
+                controller: widget.scrollController,
                 padding: const EdgeInsets.only(top: 10, bottom: 72),
-                itemCount: lines.length + (truncated ? 1 : 0),
+                itemCount: lines.length + (widget.truncated ? 1 : 0),
                 itemBuilder: (context, index) {
                   if (index >= lines.length) {
                     return SelectionContainer.disabled(
@@ -1917,7 +2009,8 @@ class _CodeView extends StatelessWidget {
                   }
                   final lineNumber = index + 1;
                   final lineText = lines[index];
-                  final commentCount = commentCountsByLine[lineNumber] ?? 0;
+                  final commentCount =
+                      widget.commentCountsByLine[lineNumber] ?? 0;
 
                   return Container(
                     decoration: BoxDecoration(
@@ -1943,7 +2036,8 @@ class _CodeView extends StatelessWidget {
                               lineNumber,
                             ),
                             behavior: HitTestBehavior.opaque,
-                            onTap: () => onTapLineNumber(lineNumber, lineText),
+                            onTap: () =>
+                                widget.onTapLineNumber(lineNumber, lineText),
                             child: SizedBox(
                               width: gutterWidth,
                               child: Padding(
