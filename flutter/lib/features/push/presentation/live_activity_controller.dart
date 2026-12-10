@@ -22,6 +22,16 @@ bool isInboxDeepLink(String rawUrl) {
       uri.host.toLowerCase() == 'inbox';
 }
 
+/// Returns true when [rawUrl] is a tunn.sh pairing link
+/// (`https://tunn.sh/app#t=…`), the URL the room TUI's QR code encodes.
+bool isPairingDeepLink(String rawUrl) {
+  final uri = Uri.tryParse(rawUrl.trim());
+  if (uri == null) return false;
+  return uri.scheme.toLowerCase() == 'https' &&
+      uri.host.toLowerCase() == 'tunn.sh' &&
+      (uri.path == '/app' || uri.path == '/app/');
+}
+
 /// Coordinates opt-in Live Activity (iOS ActivityKit) and Live Status
 /// notification (Android FCM) state, token sync with the relay, foreground
 /// count mirroring, unpair cleanup, and `tunn://inbox` deep-link dispatch.

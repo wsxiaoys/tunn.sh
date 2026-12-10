@@ -113,6 +113,12 @@ import UserNotifications
     _ = pushBridge.handleDeepLink(url)
   }
 
+  func handleUserActivity(_ userActivity: NSUserActivity) {
+    guard userActivity.activityType == NSUserActivityTypeBrowsingWeb,
+          let url = userActivity.webpageURL else { return }
+    _ = pushBridge.handleDeepLink(url)
+  }
+
   override func application(
     _ application: UIApplication,
     didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data

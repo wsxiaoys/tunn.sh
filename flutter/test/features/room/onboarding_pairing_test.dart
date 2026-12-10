@@ -5,14 +5,52 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/push/domain/push_service.dart';
+import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
+import '../push/push_controller_test.dart';
+
+class _NoopPushRelayClient implements PushRelayClient {
+  @override
+  Future<void> registerToken({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    String platform = 'ios',
+    required String env,
+    required String token,
+  }) async {}
+
+  @override
+  Future<void> unregister({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) async {}
+
+  @override
+  Future<void> registerLiveActivity({
+    required RoomIdentity identity,
+    required RelayConfig relay,
+    required bool enabled,
+    String? platform,
+    String? env,
+    String? startToken,
+    String? updateToken,
+    bool clearUpdateToken = false,
+  }) async {}
+}
 
 const _link = 'https://tunn.sh/app#t=secret123';
 
@@ -47,7 +85,7 @@ class _ScriptedSocket implements PairingSocket {
 class _Harness {
   _Harness._(this.controller, this.repository, this.client, this.sockets);
 
-  static Future<_Harness> create() async {
+  static Future<_Harness> create({bool initialize = true}) async {
     final repository = InMemoryRoomRepository();
     final client = FakeRoomClient(
       info: const RoomInfo(
@@ -68,7 +106,9 @@ class _Harness {
         },
       ),
     );
-    await controller.init();
+    if (initialize) {
+      await controller.init();
+    }
     return _Harness._(controller, repository, client, sockets);
   }
 
@@ -347,6 +387,137 @@ void main() {
       expect(find.text('Pairing link expired or already used'), findsOneWidget);
       expect(find.textContaining('not a tunn.sh pairing link'), findsNothing);
     });
+
+    testWidgets('a tapped pairing link reaches pairWithLink and pairs', (
+      tester,
+    ) async {
+      final h = await _Harness.create();
+      final pushService = FakePushService();
+      addTearDown(pushService.dispose);
+      final liveActivityController = LiveActivityController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: h.controller,
+        kvStore: MemoryKvStore(),
+      );
+      addTearDown(liveActivityController.dispose);
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final lockController = AppLockController(AlwaysAuthenticates());
+      await lockController.unlock();
+
+      Future<void> settle() async {
+        for (var i = 0; i < 15; i++) {
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppShell(
+            roomController: h.controller,
+            terminalRepository: NoNetworkTerminalRepository(),
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: lockController,
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            liveActivityController: liveActivityController,
+          ),
+        ),
+      );
+      await settle();
+
+      pushService.deepLinkController.add(_link);
+      await settle();
+
+      final socket = h.sockets.single;
+      socket.challenge();
+      await settle();
+      expect(socket.sent.single['token'], 'secret123');
+
+      socket.push({
+        'type': 'welcome',
+        'room': 'ab12',
+        'name': 'iphone',
+        'jump': 'tunn.sh',
+      });
+      await settle();
+
+      expect(h.controller.status, RoomStatus.ready);
+      expect(h.controller.pairingError, isNull);
+    });
+
+    testWidgets(
+      'a cold-launch pairing link waits for identity init and pairs',
+      (tester) async {
+        final h = await _Harness.create(initialize: false);
+        expect(h.controller.identity, isNull);
+        final pushService = FakePushService(initialDeepLink: _link);
+        addTearDown(pushService.dispose);
+        final liveActivityController = LiveActivityController(
+          pushService: pushService,
+          relayClient: _NoopPushRelayClient(),
+          roomController: h.controller,
+          kvStore: MemoryKvStore(),
+        );
+        addTearDown(liveActivityController.dispose);
+        final workspace = TerminalWorkspaceController(
+          NoNetworkTerminalRepository(),
+        );
+        addTearDown(workspace.dispose);
+        final lockController = AppLockController(AlwaysAuthenticates());
+        await lockController.unlock();
+
+        Future<void> settle() async {
+          for (var i = 0; i < 15; i++) {
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+        }
+
+        // Mirror main(): load initial deep link before AppShell mounts so
+        // attachDeepLinkHandler flushes it while roomController.identity is
+        // still null (before the post-frame roomController.init() finishes).
+        await liveActivityController.load();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AppShell(
+              roomController: h.controller,
+              terminalRepository: NoNetworkTerminalRepository(),
+              workspaceController: workspace,
+              themeController: ThemeController(InMemoryThemePreferences()),
+              lockController: lockController,
+              sftpRepository: NoNetworkSftpRepository(),
+              browserStorage: BrowserStorageRepository(MemoryKvStore()),
+              liveActivityController: liveActivityController,
+            ),
+          ),
+        );
+        await settle();
+
+        final socket = h.sockets.single;
+        socket.challenge();
+        await settle();
+        expect(socket.sent.single['token'], 'secret123');
+
+        socket.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
+        await settle();
+
+        socket.push({
+          'type': 'welcome',
+          'room': 'ab12',
+          'name': 'iphone',
+          'jump': 'tunn.sh',
+        });
+        await settle();
+
+        expect(h.controller.status, RoomStatus.ready);
+        expect(h.controller.pairingError, isNull);
+      },
+    );
   });
 
   test('parseJumpAddress reads host[:port]', () {

@@ -858,6 +858,14 @@ void main() {
       expect(isInboxDeepLink('https://tunn.sh'), isFalse);
     });
 
+    test('isPairingDeepLink accepts only the tunn.sh /app pairing link', () {
+      expect(isPairingDeepLink('https://tunn.sh/app#t=abc'), isTrue);
+      expect(isPairingDeepLink('https://tunn.sh/app/#t=abc'), isTrue);
+      expect(isPairingDeepLink('https://tunn.sh/other#t=abc'), isFalse);
+      expect(isPairingDeepLink('https://evil.example/app#t=abc'), isFalse);
+      expect(isPairingDeepLink('tunn://inbox'), isFalse);
+    });
+
     test('concurrent load() calls share one in-flight future and do not clobber setEnabled', () async {
       final gatedPush = _GatedPushService(
         status: const PushStatus(
