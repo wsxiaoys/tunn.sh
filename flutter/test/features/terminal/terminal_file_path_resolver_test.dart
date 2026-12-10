@@ -401,5 +401,36 @@ void main() {
       expect(fallback?.entry.path, '/home/dev/repo/docs/guide.md');
       expect(sftp.statCalls, ['/home/dev/repo/flutter/docs/guide.md']);
     });
+
+    test('round-trips an extracted tilde-relative upload token to the absolute file', () async {
+      const uploadDir = '/home/dev/.cache/tunn.sh/uploads/2026-12-10';
+      const uploadAbsPath = '$uploadDir/IMG_6340.png';
+      const inserted = '~/.cache/tunn.sh/uploads/2026-12-10/IMG_6340.png';
+      final target = extractPlainTextFilePathAt('see $inserted now', 14);
+      expect(
+        target,
+        const TerminalFilePathTarget(rawPath: inserted, fromOsc8: false),
+      );
+
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          uploadDir: [_file(uploadAbsPath, 'IMG_6340.png')],
+        },
+      );
+      final cache = TerminalFilesCache(
+        openSftp: () async => sftp,
+        exec: (_) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+      );
+
+      final resolved = await resolveTerminalFilePath(
+        target: target!,
+        filesCache: cache,
+      );
+
+      expect(resolved, isNotNull);
+      expect(resolved!.entry.path, uploadAbsPath);
+      expect(resolved.displayPath, inserted);
+    });
   });
 }

@@ -18,6 +18,7 @@ import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
@@ -29,6 +30,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:vt/vt.dart';
@@ -511,15 +513,52 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
-  Future<void> _handleTerminalFilePathTap(
+  void _invalidateTapResolution() {
+    _tapResolutionGeneration += 1;
+  }
+
+  Future<PlainTextFilePathClaim> _claimPlainTextFilePathTap(
     TerminalSessionController session,
     TerminalFilePathTarget target,
-  ) {
+  ) async {
+    if (!session.isConnected) {
+      return PlainTextFilePathClaim.superseded;
+    }
+    final generation = ++_tapResolutionGeneration;
+    final ResolvedTerminalFile? resolved;
+    try {
+      resolved = await resolveTerminalFilePath(
+        target: target,
+        filesCache: session.filesCache,
+        cwd: session.cwd,
+      );
+    } catch (_) {
+      return PlainTextFilePathClaim.superseded;
+    }
+    if (!mounted ||
+        generation != _tapResolutionGeneration ||
+        widget.workspace.activeSession != session ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return PlainTextFilePathClaim.superseded;
+    }
+    if (resolved == null) {
+      return PlainTextFilePathClaim.notAFile;
+    }
+    unawaited(_handleTerminalFilePathTap(session, target, resolved: resolved));
+    return PlainTextFilePathClaim.claimed;
+  }
+
+  Future<void> _handleTerminalFilePathTap(
+    TerminalSessionController session,
+    TerminalFilePathTarget target, {
+    ResolvedTerminalFile? resolved,
+  }) {
     final generation = ++_tapResolutionGeneration;
     return handleTerminalFilePathTap(
       context: context,
       session: session,
       target: target,
+      resolvedHint: resolved,
       isStillCurrent: () =>
           generation == _tapResolutionGeneration &&
           widget.workspace.activeSession == session,
@@ -1188,6 +1227,9 @@ class _TerminalPageState extends State<TerminalPage>
                         onTapFilePath: (target) => unawaited(
                           _handleTerminalFilePathTap(activeSession, target),
                         ),
+                        onClaimPlainTextFilePath: (target) =>
+                            _claimPlainTextFilePathTap(activeSession, target),
+                        onInvalidateTapResolution: _invalidateTapResolution,
                         onComposeSend: (line) =>
                             _handleComposeSend(activeSession, line),
                         onComposeInsert: (text) =>

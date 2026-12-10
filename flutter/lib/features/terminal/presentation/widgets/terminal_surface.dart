@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -8,6 +9,21 @@ import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.d
 import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:vt/vt.dart';
+
+/// Outcome of attempting to claim a plain-text remote path tap before
+/// forwarding the tap as a synthetic mouse click.
+enum PlainTextFilePathClaim {
+  /// The token resolved to a real remote file and the app took over the tap.
+  claimed,
+
+  /// The token genuinely did not resolve to a real remote file; safe to
+  /// forward as a synthetic mouse click.
+  notAFile,
+
+  /// The tap was superseded, disconnected, or resolution failed; consume
+  /// without forwarding a delayed click.
+  superseded,
+}
 
 class TerminalSurface extends StatefulWidget {
   const TerminalSurface({
@@ -26,6 +42,8 @@ class TerminalSurface extends StatefulWidget {
     this.onTapTerminal,
     this.onTapUrl,
     this.onTapFilePath,
+    this.onClaimPlainTextFilePath,
+    this.onInvalidateTapResolution,
     super.key,
   });
 
@@ -63,6 +81,20 @@ class TerminalSurface extends StatefulWidget {
   /// (from an OSC 8 `file://` link or plain text). Null disables file-path
   /// detection.
   final ValueChanged<TerminalFilePathTarget>? onTapFilePath;
+
+  /// Resolves a plain-text path target; returns [PlainTextFilePathClaim.claimed]
+  /// when it names a real remote file and the app has taken over the tap,
+  /// [PlainTextFilePathClaim.notAFile] when it genuinely did not resolve to a
+  /// file (safe to forward as a mouse click), or
+  /// [PlainTextFilePathClaim.superseded] when the tap is stale or failed
+  /// (consume with no mouse forward).
+  final Future<PlainTextFilePathClaim> Function(TerminalFilePathTarget target)?
+  onClaimPlainTextFilePath;
+
+  /// Invoked synchronously at the start of any terminal tap so the page can
+  /// supersede an in-flight plain-text path claim without running full
+  /// [onTapTerminal] focus/keyboard side effects.
+  final VoidCallback? onInvalidateTapResolution;
 
   @override
   State<TerminalSurface> createState() => _TerminalSurfaceState();
@@ -189,13 +221,18 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     };
   }
 
-  bool _tryForwardMouseTap(VtCellOffset cellOffset) {
+  bool get _mouseForwardingActive {
     final terminal = widget.session.terminal;
-    if (!widget.terminalMouseInput ||
-        terminal.isDisposed ||
-        !terminal.isMouseTracking) {
+    return widget.terminalMouseInput &&
+        !terminal.isDisposed &&
+        terminal.isMouseTracking;
+  }
+
+  bool _tryForwardMouseTap(VtCellOffset cellOffset) {
+    if (!_mouseForwardingActive) {
       return false;
     }
+    final terminal = widget.session.terminal;
     final col = cellOffset.x + 1;
     final row = cellOffset.y + 1;
     if (terminal.isModeEnabled(TerminalMode.mouseFormatSgr)) {
@@ -215,14 +252,44 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     return false;
   }
 
+  Future<void> _claimOrForwardPlainTextFilePath(
+    Future<PlainTextFilePathClaim> Function(TerminalFilePathTarget target)
+    claim,
+    TerminalFilePathTarget target,
+    VtCellOffset cellOffset,
+  ) async {
+    final result = await claim(target);
+    if (result != PlainTextFilePathClaim.notAFile || !mounted) {
+      return;
+    }
+    _tryForwardMouseTap(cellOffset);
+  }
+
   void _handleTapUp(TapUpDetails details, VtCellOffset cellOffset) {
+    widget.onInvalidateTapResolution?.call();
     TerminalTapTarget? target;
-    if (widget.onTapUrl != null || widget.onTapFilePath != null) {
+    if (widget.onTapUrl != null ||
+        widget.onTapFilePath != null ||
+        widget.onClaimPlainTextFilePath != null) {
       target = extractTerminalTapTargetAt(
         widget.session.terminal,
         cellOffset,
         frame: widget.session.viewport.update(),
       );
+    }
+
+    final claimPlainText = widget.onClaimPlainTextFilePath;
+    if (target is TerminalFilePathTarget &&
+        !target.fromOsc8 &&
+        !_isReservedTapTarget(target) &&
+        _mouseForwardingActive &&
+        isRemotePathShapedToken(target.rawPath) &&
+        claimPlainText != null) {
+      widget.onTapTerminal?.call();
+      unawaited(
+        _claimOrForwardPlainTextFilePath(claimPlainText, target, cellOffset),
+      );
+      return;
     }
 
     if (!_isReservedTapTarget(target) && _tryForwardMouseTap(cellOffset)) {
@@ -284,6 +351,8 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
           (widget.onTapTerminal == null &&
               widget.onTapUrl == null &&
               widget.onTapFilePath == null &&
+              widget.onClaimPlainTextFilePath == null &&
+              widget.onInvalidateTapResolution == null &&
               !widget.terminalMouseInput)
           ? null
           : _handleTapUp,

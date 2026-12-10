@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
@@ -53,6 +54,7 @@ class TerminalUploadController extends ChangeNotifier {
   TerminalUploadPhase _phase = TerminalUploadPhase.confirming;
   List<TerminalUploadItem> _items = const [];
   String? _destination;
+  String? _home;
   String? _error;
   SftpSession? _session;
   bool _cancelRequested = false;
@@ -71,8 +73,15 @@ class TerminalUploadController extends ChangeNotifier {
 
   /// The uploaded paths, individually shell-quoted and space-separated,
   /// ready to insert into a terminal command line.
-  String get quotedPathsForInsertion =>
-      uploadedPaths.map(posixShellQuote).join(' ');
+  String get quotedPathsForInsertion {
+    final home = _home;
+    return uploadedPaths
+        .map((path) {
+          final display = home != null ? tildePath(path, home) : path;
+          return posixShellQuotePath(display);
+        })
+        .join(' ');
+  }
 
   void prepare(List<SftpUploadFile> files) {
     _items = [for (final file in files) TerminalUploadItem(file)];
@@ -124,6 +133,7 @@ class TerminalUploadController extends ChangeNotifier {
         return;
       }
       final home = await session.resolve('.');
+      _home = home;
       final directory = resolveUploadDirectory(
         home: home,
         now: _now(),
