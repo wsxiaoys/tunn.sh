@@ -158,7 +158,13 @@ describe("POST /app/feedback", () => {
     assert.equal(capturedUrl, "https://discord.example/api/webhooks/123/secret-token");
     assert.ok(capturedForm instanceof FormData);
 
+    const threadName = capturedForm.get("thread_name");
+    assert.equal(typeof threadName, "string");
+    assert.ok(threadName.trim().length > 0);
+    assert.equal(threadName, "Terminal froze on @everyone reconnect");
+
     const payloadJson = JSON.parse(capturedForm.get("payload_json"));
+    assert.equal(payloadJson.thread_name, undefined);
     assert.deepEqual(payloadJson.allowed_mentions, { parse: [] });
     assert.equal(payloadJson.embeds.length, 1);
 
@@ -217,6 +223,13 @@ describe("POST /app/feedback", () => {
 
     const resp = await worker.fetch(req, makeEnv());
     assert.equal(resp.status, 200);
+    const threadName = capturedForm.get("thread_name");
+    assert.equal(typeof threadName, "string");
+    assert.ok(
+      threadName.length > 0 && threadName.length <= 100,
+      `expected 1..100 chars, got ${threadName.length}`,
+    );
+    assert.ok(threadName.endsWith("…"));
     const payloadJson = JSON.parse(capturedForm.get("payload_json"));
     const embed = payloadJson.embeds[0];
     const totalChars =
@@ -302,8 +315,52 @@ describe("POST /app/feedback", () => {
       makeEnv(),
     );
     assert.equal(resp.status, 200);
+    const threadName = capturedForm.get("thread_name");
+    assert.equal(typeof threadName, "string");
+    assert.ok(threadName.trim().length > 0);
+    assert.ok(threadName.length <= 100);
+    assert.equal(threadName, "tunn.sh mobile feedback");
     const payloadJson = JSON.parse(capturedForm.get("payload_json"));
+    assert.equal(payloadJson.thread_name, undefined);
     assert.equal(payloadJson.embeds[0].description, undefined);
     assert.deepEqual(payloadJson.embeds[0].image, { url: "attachment://screenshot.png" });
+  });
+
+  it("derives single-line thread_name without control chars and builds metadata fallback", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const multilineResp = await worker.fetch(
+      makeFeedbackRequest({
+        message: "\n\r\n   First\t\tline\x00\x07   with   spaces  \nSecond line\nThird line",
+      }),
+      makeEnv(),
+    );
+    assert.equal(multilineResp.status, 200);
+    const multilineName = capturedForm.get("thread_name");
+    assert.equal(multilineName, "First line with spaces");
+    assert.ok(!/[\r\n\x00-\x1f\x7f-\x9f]/.test(multilineName));
+
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "shot.png", {
+      type: "image/png",
+    });
+    const fallbackResp = await worker.fetch(
+      makeFeedbackRequest({
+        meta: JSON.stringify({ platform: "ios", appVersion: "1.5.0" }),
+        screenshot: png,
+      }),
+      makeEnv(),
+    );
+    assert.equal(fallbackResp.status, 200);
+    const fallbackName = capturedForm.get("thread_name");
+    assert.equal(typeof fallbackName, "string");
+    assert.ok(fallbackName.trim().length > 0);
+    assert.ok(fallbackName.length <= 100);
+    assert.equal(fallbackName, "tunn.sh mobile feedback (ios 1.5.0)");
+    const fallbackPayload = JSON.parse(capturedForm.get("payload_json"));
+    assert.equal(fallbackPayload.thread_name, undefined);
   });
 });

@@ -15,6 +15,7 @@ const MAX_TOTAL_SCREENSHOT_BYTES = 6 * 1024 * 1024; // 6 MiB combined
 const MAX_DISCORD_FIELD_LENGTH = 1024;
 const MAX_SHORT_FIELD_LENGTH = 128;
 const MAX_DISCORD_EMBED_TOTAL = 6000;
+const MAX_DISCORD_THREAD_NAME_LENGTH = 100;
 const EMBED_TITLE = "tunn.sh mobile feedback";
 
 const ALLOWED_IMAGE_EXT: Record<string, string> = {
@@ -66,6 +67,30 @@ function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function sanitizeThreadNamePart(raw: string): string {
+  return raw
+    .replace(/\s+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function deriveThreadName(message: string, meta: FeedbackMeta): string {
+  for (const line of message.split(/\r\n|\r|\n/)) {
+    const cleaned = sanitizeThreadNamePart(line);
+    if (cleaned.length > 0) {
+      return truncateField(cleaned, MAX_DISCORD_THREAD_NAME_LENGTH);
+    }
+  }
+
+  const metaParts = [meta.platform, meta.appVersion]
+    .map((part) => (part ? sanitizeThreadNamePart(part) : ""))
+    .filter(Boolean);
+  const fallback =
+    metaParts.length > 0 ? `${EMBED_TITLE} (${metaParts.join(" ")})` : EMBED_TITLE;
+  return truncateField(fallback, MAX_DISCORD_THREAD_NAME_LENGTH);
 }
 
 function parseMeta(raw: string): FeedbackMeta {
@@ -259,6 +284,8 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
   };
 
   const outbound = new FormData();
+  // Required for forum channel webhooks; non-forum destinations ignore this field.
+  outbound.append("thread_name", deriveThreadName(message, meta));
   outbound.append("payload_json", JSON.stringify(payload));
   for (let i = 0; i < screenshots.length; i++) {
     const item = screenshots[i];
