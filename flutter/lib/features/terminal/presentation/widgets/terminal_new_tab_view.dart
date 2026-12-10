@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
@@ -360,7 +361,12 @@ class TerminalNewTabView extends StatelessWidget {
                             style: TextStyle(
                               color: hasDirText ? foreground : muted,
                               fontSize: 13,
-                              fontFamily: hasDirText ? 'monospace' : null,
+                              fontFamily: hasDirText
+                                  ? kMonospaceFontFamily
+                                  : null,
+                              fontFamilyFallback: hasDirText
+                                  ? kMonospaceFontFallback
+                                  : null,
                             ),
                           ),
                         ),
@@ -450,14 +456,16 @@ class TerminalNewTabView extends StatelessWidget {
               style: TextStyle(
                 color: foreground,
                 fontSize: 13,
-                fontFamily: 'monospace',
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
               ),
               decoration: InputDecoration(
                 hintText: home != null ? '~/Projects/app' : '/path/to/folder',
                 hintStyle: TextStyle(
                   color: muted.withValues(alpha: 0.7),
                   fontSize: 13,
-                  fontFamily: 'monospace',
+                  fontFamily: kMonospaceFontFamily,
+                  fontFamilyFallback: kMonospaceFontFallback,
                 ),
                 isDense: true,
                 contentPadding: const EdgeInsets.symmetric(

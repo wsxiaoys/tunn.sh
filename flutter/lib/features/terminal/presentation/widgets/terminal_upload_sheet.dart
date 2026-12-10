@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 
 const Set<String> _editableImageExtensions = <String>{
@@ -168,7 +169,8 @@ class _TerminalUploadSheetState extends State<TerminalUploadSheet> {
                   Text(
                     controller.destination!,
                     style: theme.textTheme.bodySmall?.copyWith(
-                      fontFamily: 'monospace',
+                      fontFamily: kMonospaceFontFamily,
+                      fontFamilyFallback: kMonospaceFontFallback,
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -352,7 +354,8 @@ class _UploadItemTile extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall?.copyWith(
-                  fontFamily: isQueued ? null : 'monospace',
+                  fontFamily: isQueued ? null : kMonospaceFontFamily,
+                  fontFamilyFallback: isQueued ? null : kMonospaceFontFallback,
                   color: isQueued ? theme.colorScheme.onSurfaceVariant : null,
                 ),
               ),

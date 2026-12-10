@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 
@@ -533,7 +534,8 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                                 diagnostics: widget.diagnostics,
                               ),
                               style: theme.textTheme.bodySmall?.copyWith(
-                                fontFamily: 'monospace',
+                                fontFamily: kMonospaceFontFamily,
+                                fontFamilyFallback: kMonospaceFontFallback,
                                 color: fg,
                               ),
                             ),

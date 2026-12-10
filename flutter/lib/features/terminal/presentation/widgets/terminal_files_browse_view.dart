@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
@@ -71,7 +72,8 @@ class TerminalFilesBrowseView extends StatelessWidget {
                 '..',
                 style: TextStyle(
                   color: cwd == '/' ? muted : foreground,
-                  fontFamily: 'monospace',
+                  fontFamily: kMonospaceFontFamily,
+                  fontFamilyFallback: kMonospaceFontFallback,
                   fontSize: 13,
                 ),
               ),
@@ -85,7 +87,8 @@ class TerminalFilesBrowseView extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: muted,
-                fontFamily: 'monospace',
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
                 fontSize: 12,
               ),
             ),

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
@@ -885,7 +886,10 @@ class _PipPreviewBody extends StatelessWidget {
                   softWrap: false,
                   overflow: TextOverflow.clip,
                   style: TextStyle(
-                    fontFamily: isMarkdown ? null : 'monospace',
+                    fontFamily: isMarkdown ? null : kMonospaceFontFamily,
+                    fontFamilyFallback: isMarkdown
+                        ? null
+                        : kMonospaceFontFallback,
                     fontSize: 7.5,
                     height: 1.35,
                     fontWeight: isMarkdown && line.trimLeft().startsWith('#')
@@ -990,7 +994,8 @@ class _DiffPipThumbnail extends StatelessWidget {
                     softWrap: false,
                     overflow: TextOverflow.clip,
                     style: TextStyle(
-                      fontFamily: 'monospace',
+                      fontFamily: kMonospaceFontFamily,
+                      fontFamilyFallback: kMonospaceFontFallback,
                       fontSize: 7.0,
                       height: 1.35,
                       color: _lineForeground(line, muted, danger, accent),

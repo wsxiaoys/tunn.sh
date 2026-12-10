@@ -7,6 +7,7 @@ import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/presentation/pairing_scanner_page.dart';
 import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -434,7 +435,8 @@ class _Code extends StatelessWidget {
       child: Text(
         text,
         style: TextStyle(
-          fontFamily: 'monospace',
+          fontFamily: kMonospaceFontFamily,
+          fontFamilyFallback: kMonospaceFontFallback,
           fontSize: 13.5,
           color: colorScheme.primary,
         ),
@@ -605,7 +607,8 @@ class _PairingStatus extends StatelessWidget {
             child: SelectableText(
               fp,
               style: TextStyle(
-                fontFamily: 'monospace',
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
                 fontSize: 12.5,
                 height: 1.4,
                 color: colorScheme.onSurface,

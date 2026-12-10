@@ -1,3 +1,11 @@
+const String kMonospaceFontFamily = 'AtkynsonMonoNerdFontMono';
+
+const List<String> kMonospaceFontFallback = <String>[
+  'Menlo',
+  'Courier New',
+  'monospace',
+];
+
 enum TerminalFontOption { systemMonospace, atkynsonNerdFont }
 
 enum TerminalEnterSequence { cr, lf, crlf }
@@ -26,8 +34,10 @@ extension TerminalFontOptionDetails on TerminalFontOption {
 
   String get fontFamily => switch (this) {
     TerminalFontOption.systemMonospace => 'monospace',
-    TerminalFontOption.atkynsonNerdFont => 'AtkynsonMonoNerdFontMono',
+    TerminalFontOption.atkynsonNerdFont => kMonospaceFontFamily,
   };
+
+  List<String> get fontFamilyFallback => kMonospaceFontFallback;
 }
 
 extension TerminalEnterSequenceDetails on TerminalEnterSequence {
