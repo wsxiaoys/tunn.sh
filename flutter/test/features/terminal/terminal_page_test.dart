@@ -772,6 +772,25 @@ void main() {
       tester.testTextInput.enterText('  c');
       await tester.pump();
       expect(session.sent.map(String.fromCharCodes), ['ls', '\x03']);
+
+      // Latch Alt on the keyboard bar, then press soft-keyboard Backspace -> Alt+Backspace (\x1b\x7f).
+      await tester.tap(find.text('Alt'));
+      await tester.pump();
+      tester.testTextInput.enterText(' ');
+      await tester.pump();
+      expect(session.sent.map(String.fromCharCodes), ['ls', '\x03', '\x1b\x7f']);
+
+      // Latch Alt again, then send soft-keyboard Enter (newline) -> Alt+Enter (\x1b\r).
+      await tester.tap(find.text('Alt'));
+      await tester.pump();
+      tester.testTextInput.enterText('  \n');
+      await tester.pump();
+      expect(session.sent.map(String.fromCharCodes), [
+        'ls',
+        '\x03',
+        '\x1b\x7f',
+        '\x1b\r',
+      ]);
     },
   );
 

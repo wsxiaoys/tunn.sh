@@ -68,24 +68,33 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     enableIMEPersonalizedLearning: false,
   );
 
+  bool _isComposing(TextEditingValue value) =>
+      value.composing.isValid && !value.composing.isCollapsed;
+
   @override
   void initState() {
     super.initState();
     widget.focusNode.addListener(_onFocusChange);
+    if (widget.focusNode.hasFocus && _shouldCreateInputConnection) {
+      _openInputConnection();
+    }
   }
 
   @override
   void didUpdateWidget(covariant VtTextInput oldWidget) {
     super.didUpdateWidget(oldWidget);
 
-    if (widget.focusNode != oldWidget.focusNode) {
+    final focusNodeChanged = widget.focusNode != oldWidget.focusNode;
+    if (focusNodeChanged) {
       oldWidget.focusNode.removeListener(_onFocusChange);
       widget.focusNode.addListener(_onFocusChange);
     }
 
-    if (!_shouldCreateInputConnection) {
+    if (!_shouldCreateInputConnection ||
+        (focusNodeChanged && !widget.focusNode.hasFocus)) {
       _closeInputConnectionIfNeeded();
-    } else if (oldWidget.readOnly && widget.focusNode.hasFocus) {
+    } else if ((oldWidget.readOnly || focusNodeChanged) &&
+        widget.focusNode.hasFocus) {
       _openInputConnection();
     } else if (hasInputConnection) {
       final configChanged =
@@ -145,8 +154,8 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     } else {
       _currentEditingState = _initEditingState;
       _connection = TextInput.attach(this, _inputConfiguration);
-      _connection!.show();
       _connection!.setEditingState(_initEditingState);
+      _connection!.show();
     }
   }
 
@@ -158,7 +167,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
   }
 
   KeyEventResult _onKeyEvent(FocusNode focusNode, KeyEvent event) {
-    if (_currentEditingState.composing.isCollapsed) {
+    if (!_isComposing(_currentEditingState)) {
       return widget.onKeyEvent(focusNode, event);
     }
     return KeyEventResult.skipRemainingHandlers;
@@ -184,24 +193,32 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
   void updateEditingValue(TextEditingValue value) {
     _currentEditingState = value;
 
-    if (!value.composing.isCollapsed) {
+    if (_isComposing(value)) {
       widget.onComposing?.call(value.composing.textInside(value.text));
       return;
     }
 
     widget.onComposing?.call(null);
 
-    if (value.text.length < _initEditingState.text.length) {
-      widget.onDelete();
-    } else if (value.text.length > _initEditingState.text.length) {
-      final delta = value.text.substring(_initEditingState.text.length);
+    final sentinel = _initEditingState.text;
+    if (sentinel.isNotEmpty && value.text.startsWith(sentinel)) {
+      final delta = value.text.substring(sentinel.length);
       if (delta.isNotEmpty) {
         widget.onInsert(delta);
       }
+    } else if (sentinel.isNotEmpty && sentinel.startsWith(value.text)) {
+      widget.onDelete();
+    } else if (sentinel.isNotEmpty && value.text.endsWith(sentinel)) {
+      final delta = value.text.substring(0, value.text.length - sentinel.length);
+      if (delta.isNotEmpty) {
+        widget.onInsert(delta);
+      }
+    } else if (value.text.isNotEmpty) {
+      widget.onInsert(value.text);
     }
 
-    if (_currentEditingState.composing.isCollapsed &&
-        _currentEditingState.text != _initEditingState.text) {
+    if (!_isComposing(_currentEditingState) &&
+        _currentEditingState != _initEditingState) {
       _currentEditingState = _initEditingState;
       _connection?.setEditingState(_initEditingState);
     }

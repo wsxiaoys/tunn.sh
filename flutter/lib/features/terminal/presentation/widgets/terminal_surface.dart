@@ -163,9 +163,15 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     if (widget.readOnly || !widget.session.keyboard.hasModifiers) {
       return false;
     }
-    _terminalViewKey.currentState?.releaseResizeHold();
-    _terminalViewKey.currentState?.scrollToBottom();
     widget.session.sendModifierChord(text);
+    return true;
+  }
+
+  bool _handleSoftKey(VtKey key) {
+    if (widget.readOnly || !widget.session.keyboard.hasModifiers) {
+      return false;
+    }
+    widget.session.sendKey(key);
     return true;
   }
 
@@ -272,6 +278,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       onResize: widget.session.handleViewportResize,
       onKeyEvent: _handleKeyEvent,
       onTextInput: _handleTextInput,
+      onSoftKey: _handleSoftKey,
       onInput: widget.session.sendInputBytes,
       onTapUp:
           (widget.onTapTerminal == null &&
