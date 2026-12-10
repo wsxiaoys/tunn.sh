@@ -99,3 +99,32 @@ String posixShellQuote(String value) {
   }
   return "'${value.replaceAll("'", "'\\''")}'";
 }
+
+/// Quotes a remote path for insertion into a shell command line, keeping a
+/// leading `~/` unquoted so the shell still expands it: `~/a b/c.png` becomes
+/// `~/'a b'/c.png`. Paths that are not home-relative fall back to
+/// [posixShellQuote].
+String posixShellQuotePath(String path) {
+  if (!path.startsWith('~/')) {
+    return posixShellQuote(path);
+  }
+  final rest = path.substring(2);
+  if (rest.isEmpty) {
+    return path;
+  }
+  final quotedSegments = rest
+      .split('/')
+      .map(_posixShellQuotePathSegment)
+      .join('/');
+  return '~/$quotedSegments';
+}
+
+String _posixShellQuotePathSegment(String segment) {
+  if (segment.isEmpty) {
+    return '';
+  }
+  if (RegExp(_posixSafePattern).hasMatch(segment)) {
+    return segment;
+  }
+  return "'${segment.replaceAll("'", "'\\''")}'";
+}

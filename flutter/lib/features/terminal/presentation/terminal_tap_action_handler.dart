@@ -112,6 +112,7 @@ Future<void> handleTerminalFilePathTap({
     String? initialFile,
   })
   onOpenFilesPanel,
+  ResolvedTerminalFile? resolvedHint,
 }) async {
   if (!session.isConnected) {
     if (target.fromOsc8 &&
@@ -171,14 +172,18 @@ Future<void> handleTerminalFilePathTap({
     }
   } else {
     final ResolvedTerminalFile? resolved;
-    try {
-      resolved = await resolveTerminalFilePath(
-        target: target,
-        filesCache: session.filesCache,
-        cwd: session.cwd,
-      );
-    } catch (_) {
-      return;
+    if (resolvedHint != null) {
+      resolved = resolvedHint;
+    } else {
+      try {
+        resolved = await resolveTerminalFilePath(
+          target: target,
+          filesCache: session.filesCache,
+          cwd: session.cwd,
+        );
+      } catch (_) {
+        return;
+      }
     }
     if (!context.mounted ||
         !isStillCurrent() ||
@@ -189,7 +194,7 @@ Future<void> handleTerminalFilePathTap({
     result = await showModalBottomSheet<TerminalFileSheetResult>(
       context: context,
       showDragHandle: true,
-      builder: (context) => TerminalFileSheet(resolved: resolved!),
+      builder: (context) => TerminalFileSheet(resolved: resolved),
     );
   }
 

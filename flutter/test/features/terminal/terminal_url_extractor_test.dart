@@ -1531,5 +1531,24 @@ void main() {
       );
       expect(extractTerminalTapTargetAt(flags, const VtCellOffset(5, 1)), isNull);
     });
+
+    test('extractPlainTextFilePathAt recognises an inserted upload path', () {
+      const token = '~/.cache/tunn.sh/uploads/2026-12-10/IMG_6340.png';
+      expect(
+        extractPlainTextFilePathAt('check $token please', 16),
+        const TerminalFilePathTarget(rawPath: token, fromOsc8: false),
+      );
+    });
+
+    test('isRemotePathShapedToken distinguishes remote paths from TUI tokens', () {
+      expect(isRemotePathShapedToken('/help'), isFalse);
+      expect(isRemotePathShapedToken('y/n'), isFalse);
+      expect(isRemotePathShapedToken('foo/bar'), isFalse);
+      expect(isRemotePathShapedToken('file.txt'), isFalse);
+      expect(isRemotePathShapedToken('~/'), isFalse);
+      expect(isRemotePathShapedToken('//foo/bar'), isFalse);
+      expect(isRemotePathShapedToken('/tmp/a.txt'), isTrue);
+      expect(isRemotePathShapedToken('~/.cache/x/a.png'), isTrue);
+    });
   });
 }

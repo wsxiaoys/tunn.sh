@@ -14,6 +14,7 @@ import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
@@ -481,15 +482,48 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
-  Future<void> _handleTerminalFilePathTap(
+  Future<bool> _claimPlainTextFilePathTap(
     TerminalSessionController session,
     TerminalFilePathTarget target,
-  ) {
+  ) async {
+    if (!session.isConnected) {
+      return false;
+    }
+    final generation = ++_tapResolutionGeneration;
+    final ResolvedTerminalFile? resolved;
+    try {
+      resolved = await resolveTerminalFilePath(
+        target: target,
+        filesCache: session.filesCache,
+        cwd: session.cwd,
+      );
+    } catch (_) {
+      return false;
+    }
+    if (resolved == null) {
+      return false;
+    }
+    if (!mounted ||
+        generation != _tapResolutionGeneration ||
+        widget.workspace.activeSession != session ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return false;
+    }
+    unawaited(_handleTerminalFilePathTap(session, target, resolved: resolved));
+    return true;
+  }
+
+  Future<void> _handleTerminalFilePathTap(
+    TerminalSessionController session,
+    TerminalFilePathTarget target, {
+    ResolvedTerminalFile? resolved,
+  }) {
     final generation = ++_tapResolutionGeneration;
     return handleTerminalFilePathTap(
       context: context,
       session: session,
       target: target,
+      resolvedHint: resolved,
       isStillCurrent: () =>
           generation == _tapResolutionGeneration &&
           widget.workspace.activeSession == session,
@@ -882,6 +916,8 @@ class _TerminalPageState extends State<TerminalPage>
                         onTapFilePath: (target) => unawaited(
                           _handleTerminalFilePathTap(activeSession, target),
                         ),
+                        onClaimPlainTextFilePath: (target) =>
+                            _claimPlainTextFilePathTap(activeSession, target),
                         onComposeSend: (line) =>
                             _handleComposeSend(activeSession, line),
                         onComposeInsert: (text) =>

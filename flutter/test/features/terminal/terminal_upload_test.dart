@@ -150,7 +150,7 @@ void main() {
         expect(controller.uploadedPaths, [path]);
         expect(
           controller.quotedPathsForInsertion,
-          "'/home/u/.cache/tunn.sh/uploads/2026-07-04/photo one.jpg'",
+          "~/.cache/tunn.sh/uploads/2026-07-04/'photo one.jpg'",
         );
         expect(session.closeCount, 1);
       },
@@ -176,6 +176,24 @@ void main() {
       ]);
     });
 
+    test('inserts a plain default batch unquoted and home-relative', () async {
+      final controller = buildController();
+      controller.prepare([
+        _file('IMG_6340.png', [1, 2, 3]),
+      ]);
+
+      await controller.uploadAll();
+
+      expect(controller.phase, TerminalUploadPhase.success);
+      expect(controller.uploadedPaths, [
+        '/home/u/.cache/tunn.sh/uploads/2026-07-04/IMG_6340.png',
+      ]);
+      expect(
+        controller.quotedPathsForInsertion,
+        '~/.cache/tunn.sh/uploads/2026-07-04/IMG_6340.png',
+      );
+    });
+
     test('uploads to a custom per-host directory', () async {
       final controller = buildController(
         host: buildHost('h1').copyWith(uploadDirectory: '~/drop zone'),
@@ -187,7 +205,21 @@ void main() {
       await controller.uploadAll();
 
       expect(controller.uploadedPaths, ['/home/u/drop zone/a.txt']);
-      expect(controller.quotedPathsForInsertion, "'/home/u/drop zone/a.txt'");
+      expect(controller.quotedPathsForInsertion, "~/'drop zone'/a.txt");
+    });
+
+    test('keeps custom upload directories outside home absolute', () async {
+      final controller = buildController(
+        host: buildHost('h1').copyWith(uploadDirectory: '/srv/drop zone'),
+      );
+      controller.prepare([
+        _file('a.txt', [7]),
+      ]);
+
+      await controller.uploadAll();
+
+      expect(controller.uploadedPaths, ['/srv/drop zone/a.txt']);
+      expect(controller.quotedPathsForInsertion, "'/srv/drop zone/a.txt'");
     });
 
     test(
@@ -548,8 +580,8 @@ void main() {
         expect(terminalSession.sent, isEmpty);
         final field = tester.widget<TextField>(find.byType(TextField));
         final text = field.controller!.text;
-        expect(text, startsWith("'/home/u/.cache/tunn.sh/uploads/"));
-        expect(text, endsWith("/my shot.png' "));
+        expect(text, startsWith('~/.cache/tunn.sh/uploads/'));
+        expect(text, endsWith("/'my shot.png' "));
 
         // Flush the terminal resize debounce timer.
         await tester.pump(const Duration(milliseconds: 300));
@@ -605,7 +637,7 @@ void main() {
           afterFirst,
           matches(
             RegExp(
-              r"^check this '/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/my shot\.png' $",
+              r"^check this ~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/'my shot\.png' $",
             ),
           ),
         );
@@ -623,7 +655,7 @@ void main() {
           afterSecond,
           matches(
             RegExp(
-              r"^check this '/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/my shot\.png' /home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/second\.png $",
+              r"^check this ~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/'my shot\.png' ~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/second\.png $",
             ),
           ),
         );
@@ -682,7 +714,7 @@ void main() {
           sent,
           matches(
             RegExp(
-              r"^'/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/my shot\.png' $",
+              r"^~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/'my shot\.png' $",
             ),
           ),
         );
@@ -793,7 +825,7 @@ void main() {
           field.controller!.text,
           matches(
             RegExp(
-              r'^look /home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/first\.png $',
+              r'^look ~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/first\.png $',
             ),
           ),
         );

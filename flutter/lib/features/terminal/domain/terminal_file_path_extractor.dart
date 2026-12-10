@@ -167,6 +167,24 @@ TerminalFilePathTarget? extractPlainTextFilePathAt(
   return null;
 }
 
+/// True when a plain-text token is shaped like a remote *file path* rather than
+/// an interactive TUI token (`/help`, `y/n`, `foo/bar`): an absolute path with at
+/// least two non-empty segments (`/tmp/a.txt`), or a home-relative path with at
+/// least one segment after `~/` (`~/.cache/tunn.sh/uploads/2026-12-10/a.png`).
+bool isRemotePathShapedToken(String rawPath) {
+  if (rawPath.startsWith('~/')) {
+    return rawPath
+        .substring(2)
+        .split('/')
+        .any((segment) => segment.isNotEmpty);
+  }
+  if (rawPath.startsWith('/') && !rawPath.startsWith('//')) {
+    final segments = rawPath.split('/').where((segment) => segment.isNotEmpty);
+    return segments.length >= 2;
+  }
+  return false;
+}
+
 /// Strips prose punctuation that commonly trails a URL or file path in terminal
 /// output while preserving balanced `()` / `[]` pairs that belong to the token.
 String trimTrailingTargetPunctuation(String token) {

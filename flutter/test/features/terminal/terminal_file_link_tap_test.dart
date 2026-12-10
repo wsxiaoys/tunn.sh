@@ -516,6 +516,61 @@ void main() {
     },
   );
 
+  testWidgets(
+    'with mouse reporting enabled, tapping a plain-text uploaded image path opens the file sheet and image viewer',
+    (tester) async {
+      const uploadDir = '/home/dev/.cache/tunn.sh/uploads/2026-12-10';
+      const uploadAbsPath = '$uploadDir/IMG_6340.png';
+      const uploadTildePath = '~/.cache/tunn.sh/uploads/2026-12-10/IMG_6340.png';
+      // Valid 1x1 transparent PNG so Image.memory decodes cleanly in the viewer.
+      final pngBytes = Uint8List.fromList(
+        base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+        ),
+      );
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          uploadDir: [
+            _file(uploadAbsPath, 'IMG_6340.png', size: pngBytes.length),
+          ],
+        },
+        files: {uploadAbsPath: pngBytes},
+      );
+      final result = await pumpPage(
+        tester,
+        sftp: sftp,
+        output: '$enableMouseReporting$uploadTildePath\r\n',
+      );
+
+      await tapCell(tester, const VtCellOffset(10, 0));
+
+      final mouseReports = result.wire.sent
+          .map(utf8.decode)
+          .where((data) => data.contains('\x1b[<'))
+          .toList();
+      final escapedReports =
+          mouseReports.map((data) => data.replaceAll('\x1b', r'\x1b')).toList();
+      expect(
+        find.text('IMG_6340.png'),
+        findsOneWidget,
+        reason:
+            'Expected file sheet to open; forwarded mouse reports: $escapedReports',
+      );
+      expect(mouseReports, isEmpty);
+      expect(find.text('Open'), findsOneWidget);
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalFilesPanel), findsOneWidget);
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.text('Could not decode the image'), findsNothing);
+    },
+  );
+
   testWidgets('file confirmation sheet fits Copy, Folder, and Open on one line at 360dp', (
     tester,
   ) async {

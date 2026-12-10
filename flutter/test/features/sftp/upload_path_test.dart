@@ -128,4 +128,39 @@ void main() {
       expect(posixShellQuote(''), "''");
     });
   });
+
+  group('posixShellQuotePath', () {
+    test('passes through a safe home-relative path bare', () {
+      expect(
+        posixShellQuotePath('~/.cache/tunn.sh/uploads/2026-12-10/IMG_6340.png'),
+        '~/.cache/tunn.sh/uploads/2026-12-10/IMG_6340.png',
+      );
+    });
+
+    test('quotes only unsafe segments while keeping leading ~/ unquoted', () {
+      expect(
+        posixShellQuotePath('~/a b/c.png'),
+        "~/'a b'/c.png",
+      );
+      expect(
+        posixShellQuotePath('~/.cache/tunn.sh/uploads/2026-12-10/my shot.png'),
+        "~/.cache/tunn.sh/uploads/2026-12-10/'my shot.png'",
+      );
+      expect(
+        posixShellQuotePath("~/it's/\$HOME/file.png"),
+        r"~/'it'\''s'/'$HOME'/file.png",
+      );
+    });
+
+    test('falls back to posixShellQuote for non-home paths', () {
+      expect(
+        posixShellQuotePath('/srv/drop zone/a.txt'),
+        "'/srv/drop zone/a.txt'",
+      );
+      expect(
+        posixShellQuotePath('/home/user/file.txt'),
+        '/home/user/file.txt',
+      );
+    });
+  });
 }
