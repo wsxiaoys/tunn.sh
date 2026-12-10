@@ -42,6 +42,21 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
   public let compactText: String
   public let minimalText: String
 
+  /// Short semantic title for the Expanded Dynamic Island center region so
+  /// counts shown in the bottom metric row are not duplicated.
+  public var expandedTitle: String {
+    switch urgency {
+    case .error:
+      return "Attention required"
+    case .blocked:
+      return "Input needed"
+    case .working:
+      return "Agents running"
+    case .done:
+      return "All done"
+    }
+  }
+
   public static func from(_ counts: TunnLiveActivityCounts) -> TunnLiveActivityDisplay {
     from(
       working: counts.working,
