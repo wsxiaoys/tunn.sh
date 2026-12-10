@@ -43,6 +43,7 @@ class TerminalSurface extends StatefulWidget {
     this.onTapUrl,
     this.onTapFilePath,
     this.onClaimPlainTextFilePath,
+    this.onInvalidateTapResolution,
     super.key,
   });
 
@@ -89,6 +90,11 @@ class TerminalSurface extends StatefulWidget {
   /// (consume with no mouse forward).
   final Future<PlainTextFilePathClaim> Function(TerminalFilePathTarget target)?
   onClaimPlainTextFilePath;
+
+  /// Invoked synchronously at the start of any terminal tap so the page can
+  /// supersede an in-flight plain-text path claim without running full
+  /// [onTapTerminal] focus/keyboard side effects.
+  final VoidCallback? onInvalidateTapResolution;
 
   @override
   State<TerminalSurface> createState() => _TerminalSurfaceState();
@@ -260,6 +266,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   }
 
   void _handleTapUp(TapUpDetails details, VtCellOffset cellOffset) {
+    widget.onInvalidateTapResolution?.call();
     TerminalTapTarget? target;
     if (widget.onTapUrl != null ||
         widget.onTapFilePath != null ||
@@ -345,6 +352,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               widget.onTapUrl == null &&
               widget.onTapFilePath == null &&
               widget.onClaimPlainTextFilePath == null &&
+              widget.onInvalidateTapResolution == null &&
               !widget.terminalMouseInput)
           ? null
           : _handleTapUp,

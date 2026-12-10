@@ -483,6 +483,10 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
+  void _invalidateTapResolution() {
+    _tapResolutionGeneration += 1;
+  }
+
   Future<PlainTextFilePathClaim> _claimPlainTextFilePathTap(
     TerminalSessionController session,
     TerminalFilePathTarget target,
@@ -919,6 +923,7 @@ class _TerminalPageState extends State<TerminalPage>
                         ),
                         onClaimPlainTextFilePath: (target) =>
                             _claimPlainTextFilePathTap(activeSession, target),
+                        onInvalidateTapResolution: _invalidateTapResolution,
                         onComposeSend: (line) =>
                             _handleComposeSend(activeSession, line),
                         onComposeInsert: (text) =>

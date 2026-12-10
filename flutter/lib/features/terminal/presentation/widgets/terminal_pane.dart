@@ -42,6 +42,7 @@ class TerminalPane extends StatefulWidget {
     required this.onTapUrl,
     required this.onTapFilePath,
     this.onClaimPlainTextFilePath,
+    this.onInvalidateTapResolution,
     required this.onComposeSend,
     required this.onComposeInsert,
     required this.onOpenTabs,
@@ -85,6 +86,7 @@ class TerminalPane extends StatefulWidget {
   final ValueChanged<TerminalFilePathTarget> onTapFilePath;
   final Future<PlainTextFilePathClaim> Function(TerminalFilePathTarget target)?
   onClaimPlainTextFilePath;
+  final VoidCallback? onInvalidateTapResolution;
   final ValueChanged<String> onComposeSend;
   final ValueChanged<String> onComposeInsert;
   final VoidCallback onOpenTabs;
@@ -258,6 +260,8 @@ class _TerminalPaneState extends State<TerminalPane> {
                       onTapUrl: widget.onTapUrl,
                       onTapFilePath: widget.onTapFilePath,
                       onClaimPlainTextFilePath: widget.onClaimPlainTextFilePath,
+                      onInvalidateTapResolution:
+                          widget.onInvalidateTapResolution,
                     ),
                   ),
                 ),

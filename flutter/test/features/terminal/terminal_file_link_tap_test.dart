@@ -652,6 +652,96 @@ void main() {
   );
 
   testWidgets(
+    'with mouse reporting enabled, later blank-cell tap supersedes pending plain-text stat returning null without phantom click',
+    (tester) async {
+      final statCompleter = Completer<SftpEntry?>();
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          '/home/dev': [_dir('/home/dev/project', 'project')],
+          '/home/dev/project': [
+            _file('/home/dev/project/README.md', 'README.md'),
+          ],
+          '/tmp': [_file('/tmp/slow.txt', 'slow.txt')],
+        },
+        onStat: (_) => statCompleter.future,
+      );
+      final result = await pumpPage(
+        tester,
+        sftp: sftp,
+        output: '$enableMouseReporting/tmp/slow.txt\r\n',
+      );
+
+      List<String> mouseReports() => result.wire.sent
+          .map(utf8.decode)
+          .where((data) => data.contains('\x1b[<'))
+          .toList();
+
+      // Tap cell A (path-shaped plain-text token); stat stays pending.
+      await tapCell(tester, const VtCellOffset(4, 0), settle: false);
+      expect(mouseReports(), isEmpty);
+
+      // Tap later blank cell B on the same row; its mouse click forwards.
+      await tapCell(tester, const VtCellOffset(20, 0));
+      final afterB = mouseReports().length;
+      expect(afterB, greaterThan(0));
+
+      // Complete cell A's held stat with null; no phantom click or sheet.
+      statCompleter.complete(null);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(mouseReports().length, afterB);
+      expect(find.text('slow.txt'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'with mouse reporting enabled, later blank-cell tap supersedes pending plain-text stat returning a file without stale sheet',
+    (tester) async {
+      final statCompleter = Completer<SftpEntry?>();
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          '/home/dev': [_dir('/home/dev/project', 'project')],
+          '/home/dev/project': [
+            _file('/home/dev/project/README.md', 'README.md'),
+          ],
+          '/tmp': [_file('/tmp/slow.txt', 'slow.txt')],
+        },
+        onStat: (_) => statCompleter.future,
+      );
+      final result = await pumpPage(
+        tester,
+        sftp: sftp,
+        output: '$enableMouseReporting/tmp/slow.txt\r\n',
+      );
+
+      List<String> mouseReports() => result.wire.sent
+          .map(utf8.decode)
+          .where((data) => data.contains('\x1b[<'))
+          .toList();
+
+      // Tap cell A (path-shaped plain-text token); stat stays pending.
+      await tapCell(tester, const VtCellOffset(4, 0), settle: false);
+      expect(mouseReports(), isEmpty);
+
+      // Tap later blank cell B on the same row; its mouse click forwards.
+      await tapCell(tester, const VtCellOffset(20, 0));
+      final afterB = mouseReports().length;
+      expect(afterB, greaterThan(0));
+
+      // Complete cell A's held stat with a real file; no stale sheet or extra click.
+      statCompleter.complete(_file('/tmp/slow.txt', 'slow.txt'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.text('slow.txt'), findsNothing);
+      expect(mouseReports().length, afterB);
+    },
+  );
+
+  testWidgets(
     'TerminalSurface invokes onTapTerminal once and forwards one mouse click for a non-file plain-text path',
     (tester) async {
       final wireSession = TrackableTerminalSession();
