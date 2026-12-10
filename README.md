@@ -10,6 +10,7 @@ identity.
 
 ```sh
 # on your computer: creates a room on first run; invite a node in the TUI
+# no SSH key yet? create one: ssh-keygen -t ed25519
 ssh tunn.sh
 
 # on the node: single static binary, outbound-only
