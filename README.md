@@ -1,5 +1,9 @@
 # tunn.sh
 
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
+[![iOS](https://img.shields.io/badge/iOS%20%28TestFlight%29-161616?style=flat-square&logo=apple&logoColor=white)](https://tunn.sh/app)
+[![Android](https://img.shields.io/badge/Android%20%28APK%29-161616?style=flat-square&logo=android&logoColor=3DDC84)](https://tunn.sh/app)
+
 Peer-to-peer SSH to any machine, container, or sandbox. No root, no
 `/dev/net/tun`, no firewall changes. No account, no signup — your SSH key is the
 identity.
@@ -55,7 +59,7 @@ see [the tunn.sh guide](docs/guide.md).
   VPN or root.
 - **Native app (iOS / macOS / Android)** — end-to-end encrypted terminal, SFTP Files /
   Git Changes / Docs drawer, an in-app browser for a node's loopback services,
-  and QR pairing from the TUI.
+  and QR pairing from the TUI ([tunn.sh/app](https://tunn.sh/app)).
 - **Multiplexer auto-reattach** — choose `herdr` or `zellij` during
   node setup to create or reattach to a persistent session on interactive login.
 - **Built-in coding agent skill** — included in `install` and `connect` (or
