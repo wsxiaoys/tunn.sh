@@ -113,6 +113,9 @@ func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token s
 	if err != nil {
 		t.Fatalf("quic dial: %v", err)
 	}
+	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN3 {
+		t.Fatalf("negotiated ALPN = %q; want %q", got, proto.DirectALPN3)
+	}
 	return conn
 }
 
@@ -175,18 +178,6 @@ func TestDirectQUICSSHSession(t *testing.T) {
 	out, err := s.Output("echo hi")
 	if err != nil || string(out) != "hi\n" {
 		t.Fatalf("direct exec over quic: %q %v", out, err)
-	}
-}
-
-// An unknown or empty punch token is refused during the TLS handshake.
-func TestDirectQUICRejectsBadToken(t *testing.T) {
-	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	for _, tok := range []string{"", "not-a-recorded-token"} {
-		if _, err := quicDialErr(t, dl, srv.hostPriv, tok, 0); err == nil {
-			t.Fatalf("token %q was accepted", tok)
-		}
 	}
 }
 

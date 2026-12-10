@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -827,27 +828,30 @@ func TestDeferredUpgradeFiresWhenSessionFallsQuiet(t *testing.T) {
 
 func TestDeferredUpgradeStaysArmedWhileSessionActive(t *testing.T) {
 	t.Parallel()
-	p := newUpgradeProbe(t)
-	var log bytes.Buffer
-	srv := p.server(t, &log)
-	srv.quietWindow = 5 * time.Second
-	srv.quietCheck = 10 * time.Millisecond
-	sc := trackBusy(srv)
+	synctest.Test(t, func(t *testing.T) {
+		p := newUpgradeProbe(t)
+		var log bytes.Buffer
+		srv := p.server(t, &log)
+		srv.quietWindow = 5 * time.Second
+		srv.quietCheck = 10 * time.Millisecond
+		sc := trackBusy(srv)
 
-	srv.upgradeOnWelcome(p.config(t), "bbbb")
-	for _, refresh := range []bool{false, true} {
-		if refresh {
-			touchBusy(srv, sc) // a keystroke: refresh the clock
+		srv.upgradeOnWelcome(p.config(t), "bbbb")
+		for _, refresh := range []bool{false, true} {
+			if refresh {
+				touchBusy(srv, sc) // a keystroke: refresh the clock
+			}
+			time.Sleep(80 * time.Millisecond) // many ticks; window not yet lapsed
+			synctest.Wait()
+			if n := p.execCount(); n != 0 {
+				t.Fatalf("exec ran %d times (refresh=%v) while the session was active within the window; want 0", n, refresh)
+			}
 		}
-		time.Sleep(80 * time.Millisecond) // many ticks; window not yet lapsed
-		if n := p.execCount(); n != 0 {
-			t.Fatalf("exec ran %d times (refresh=%v) while the session was active within the window; want 0", n, refresh)
+		if got := pending(srv); got != "bbbb" {
+			t.Errorf("pendingBuild = %q, want it still armed", got)
 		}
-	}
-	if got := pending(srv); got != "bbbb" {
-		t.Errorf("pendingBuild = %q, want it still armed", got)
-	}
-	disarm(t, srv)
+		disarm(t, srv)
+	})
 }
 
 func TestDeferredUpgradeFiresWithOnlyDetachedResumeSession(t *testing.T) {

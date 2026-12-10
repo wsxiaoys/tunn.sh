@@ -156,6 +156,9 @@ func TestInstallDaemonFirstInstallSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InstallDaemon: %v", err)
 	}
+	if res.Fallback {
+		t.Fatalf("a reachable systemd must not fall back: %+v", res)
+	}
 	if res.Path != h.systemdPath() {
 		t.Fatalf("path = %q, want %q", res.Path, h.systemdPath())
 	}
@@ -463,25 +466,6 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 	}
 	if res.Command != "/cache/tunn daemon --relay tunn.sh" {
 		t.Fatalf("persist command = %q", res.Command)
-	}
-}
-
-// On a host WITH systemd the normal unit path is unchanged: no fallback.
-func TestInstallDaemonSystemdWhenReachable(t *testing.T) {
-	h := newDaemonHarness(t, "linux")
-	h.systemd = true
-	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
-	if err != nil {
-		t.Fatalf("InstallDaemon: %v", err)
-	}
-	if res.Fallback {
-		t.Fatalf("a reachable systemd must not fall back: %+v", res)
-	}
-	if _, err := os.Stat(h.systemdPath()); err != nil {
-		t.Fatalf("unit not written: %v", err)
-	}
-	if len(h.detached) != 0 {
-		t.Fatalf("systemd path must not spawn a detached node, got %v", h.detached)
 	}
 }
 

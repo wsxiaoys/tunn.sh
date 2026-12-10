@@ -63,98 +63,46 @@ func TestMuxersDropScreen(t *testing.T) {
 	}
 }
 
-// TestAttachUnitEnsurerRegistry pins which registered providers implement
-// attachUnitEnsurer: hc, tuios, and rex can attach with zero units and must
-// implement it; zellij (`attach -c`) and herdr already create on attach and
-// must NOT implement it.
-func TestAttachUnitEnsurerRegistry(t *testing.T) {
+// TestMuxerInterfaceRegistry pins which registered providers implement each
+// optional muxer interface:
+//   - attachUnitEnsurer: hc, tuios, and rex can attach with zero units; zellij
+//     (`attach -c`) and herdr already create on attach.
+//   - ProtoSource: rex and hc open in-process framed streams; herdr/zellij/tuios
+//     exec their interactive TUI clients on a PTY.
+//   - UnitFallbacker: rex and hc attach one unit at a time and switch to a
+//     surviving unit when the attached one closes; herdr/zellij/tuios manage
+//     focus inside their TUI.
+func TestMuxerInterfaceRegistry(t *testing.T) {
 	t.Parallel()
-	want := map[string]bool{
-		"hc":     true,
-		"tuios":  true,
-		"rex":    true,
-		"zellij": false,
-		"herdr":  false,
+	type caps struct {
+		ensurer  bool
+		proto    bool
+		fallback bool
+	}
+	want := map[string]caps{
+		"hc":     {ensurer: true, proto: true, fallback: true},
+		"rex":    {ensurer: true, proto: true, fallback: true},
+		"tuios":  {ensurer: true, proto: false, fallback: false},
+		"zellij": {ensurer: false, proto: false, fallback: false},
+		"herdr":  {ensurer: false, proto: false, fallback: false},
 	}
 	seen := make(map[string]bool, len(muxers))
 	for _, mp := range muxers {
 		name := mp.Name()
 		seen[name] = true
-		_, ok := mp.Muxer.(attachUnitEnsurer)
 		expected, known := want[name]
 		if !known {
-			t.Errorf("unexpected registered provider %q; update TestAttachUnitEnsurerRegistry", name)
+			t.Errorf("unexpected registered provider %q; update TestMuxerInterfaceRegistry", name)
 			continue
 		}
-		if ok != expected {
-			t.Errorf("provider %q implements attachUnitEnsurer = %v, want %v", name, ok, expected)
+		if _, ok := mp.Muxer.(attachUnitEnsurer); ok != expected.ensurer {
+			t.Errorf("provider %q implements attachUnitEnsurer = %v, want %v", name, ok, expected.ensurer)
 		}
-	}
-	for name := range want {
-		if !seen[name] {
-			t.Errorf("expected provider %q missing from muxers registry", name)
+		if _, ok := mp.Muxer.(ProtoSource); ok != expected.proto {
+			t.Errorf("provider %q implements ProtoSource = %v, want %v", name, ok, expected.proto)
 		}
-	}
-}
-
-// TestProtoSourceRegistry pins which registered providers implement
-// ProtoSource: rex and hc open in-process framed streams; herdr/zellij/tuios
-// exec their interactive TUI clients on a PTY.
-func TestProtoSourceRegistry(t *testing.T) {
-	t.Parallel()
-	want := map[string]bool{
-		"hc":     true,
-		"rex":    true,
-		"herdr":  false,
-		"zellij": false,
-		"tuios":  false,
-	}
-	seen := make(map[string]bool, len(muxers))
-	for _, mp := range muxers {
-		name := mp.Name()
-		seen[name] = true
-		_, ok := mp.Muxer.(ProtoSource)
-		expected, known := want[name]
-		if !known {
-			t.Errorf("unexpected registered provider %q; update TestProtoSourceRegistry", name)
-			continue
-		}
-		if ok != expected {
-			t.Errorf("provider %q implements ProtoSource = %v, want %v", name, ok, expected)
-		}
-	}
-	for name := range want {
-		if !seen[name] {
-			t.Errorf("expected provider %q missing from muxers registry", name)
-		}
-	}
-}
-
-// TestUnitFallbackerRegistry pins which registered providers implement
-// UnitFallbacker: rex and hc attach one unit at a time and must switch to a
-// surviving unit when the attached one closes; herdr/zellij/tuios manage focus
-// inside their TUI.
-func TestUnitFallbackerRegistry(t *testing.T) {
-	t.Parallel()
-	want := map[string]bool{
-		"hc":     true,
-		"herdr":  false,
-		"zellij": false,
-		"tuios":  false,
-		"rex":    true,
-	}
-	seen := make(map[string]bool, len(muxers))
-	for _, mp := range muxers {
-		name := mp.Name()
-		seen[name] = true
-		_, ok := mp.Muxer.(UnitFallbacker)
-		expected, known := want[name]
-		if !known {
-			t.Errorf("unexpected registered provider %q; update TestUnitFallbackerRegistry", name)
-			continue
-		}
-		if ok != expected {
-			t.Errorf("provider %q implements UnitFallbacker = %v, want %v", name, ok, expected)
+		if _, ok := mp.Muxer.(UnitFallbacker); ok != expected.fallback {
+			t.Errorf("provider %q implements UnitFallbacker = %v, want %v", name, ok, expected.fallback)
 		}
 	}
 	for name := range want {

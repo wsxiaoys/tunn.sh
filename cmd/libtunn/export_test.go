@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -435,6 +436,13 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 	// Pause inside the next postString (from OnRoute) while a concurrent
 	// OnLink(true) arrives. Because statusMu serializes format+post, OnLink(true)
 	// must wait and post AFTER OnRoute, so the final delivered link is "up".
+	linkEntering := make(chan struct{})
+	origHook := dialBeforeOnLinkLock
+	t.Cleanup(func() { dialBeforeOnLinkLock = origHook })
+	dialBeforeOnLinkLock = func() {
+		close(linkEntering)
+	}
+
 	mu.Lock()
 	pauseNextPost = true
 	mu.Unlock()
@@ -458,8 +466,17 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 		sess.cfg.OnLink(true)
 	}()
 
-	// Give OnLink(true) time to contend on statusMu before releasing OnRoute.
-	time.Sleep(25 * time.Millisecond)
+	select {
+	case <-linkEntering:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnLink(true) to reach statusMu")
+	}
+	dialBeforeOnLinkLock = nil
+	// Yield so OnLink(true) either blocks on statusMu (correct) or runs past
+	// into postString (broken serialization) before releasing OnRoute.
+	for range 100 {
+		runtime.Gosched()
+	}
 	close(releaseRoute)
 	wg.Wait()
 
@@ -816,20 +833,12 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	}
 }
 
-// TestRoomInfoHostKeyPinning verifies that roomInfo reports the relay's
-// observed host key on TOFU and matching-pin calls, and rejects a mismatched
-// pin.
-func TestRoomInfoHostKeyPinning(t *testing.T) {
-	t.Cleanup(func() { dial.DefaultRelayPool().Reset() })
-
-	hostKeyPEM, wantHostKey := testKeyPEM(t)
-	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, wrongHostKey := testKeyPEM(t)
-	callerKeyPEM, _ := testKeyPEM(t)
-
+// startTestSSHExecServer starts a local SSH server on 127.0.0.1:0 that accepts
+// any client auth and delegates "exec" requests on session channels to onExec.
+// Returning true from onExec closes the session channel; false continues reading
+// requests on it.
+func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, onExec func(cmd string, ch ssh.Channel, req *ssh.Request) bool) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -871,23 +880,45 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 							}
 							var p struct{ Command string }
 							_ = ssh.Unmarshal(r.Payload, &p)
-							if p.Command != "info --json" {
-								_ = r.Reply(false, nil)
-								continue
+							if onExec(p.Command, ch, r) {
+								return
 							}
-							_ = r.Reply(true, nil)
-							_, _ = ch.Write([]byte(`{"room":"r1","self":"me","nodes":[]}` + "\n"))
-							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-							return
 						}
 					}()
 				}
 			}(c)
 		}
 	}()
+	return ln.Addr().String()
+}
+
+// TestRoomInfoHostKeyPinning verifies that roomInfo reports the relay's
+// observed host key on TOFU and matching-pin calls, and rejects a mismatched
+// pin.
+func TestRoomInfoHostKeyPinning(t *testing.T) {
+	t.Cleanup(func() { dial.DefaultRelayPool().Reset() })
+
+	hostKeyPEM, wantHostKey := testKeyPEM(t)
+	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wrongHostKey := testKeyPEM(t)
+	callerKeyPEM, _ := testKeyPEM(t)
+
+	addr := startTestSSHExecServer(t, hostSigner, func(cmd string, ch ssh.Channel, r *ssh.Request) bool {
+		if cmd != "info --json" {
+			_ = r.Reply(false, nil)
+			return false
+		}
+		_ = r.Reply(true, nil)
+		_, _ = ch.Write([]byte(`{"room":"r1","self":"me","nodes":[]}` + "\n"))
+		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+		return true
+	})
 
 	// 1. TOFU (empty hostKeyLine): succeeds and includes relay_host_key.
-	tofu := decodeReply(t, roomInfo(ln.Addr().String(), "tunn", callerKeyPEM, ""))
+	tofu := decodeReply(t, roomInfo(addr, "tunn", callerKeyPEM, ""))
 	if tofu["error"] != nil {
 		t.Fatalf("TOFU roomInfo error: %v", tofu)
 	}
@@ -899,7 +930,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 	}
 
 	// 2. Matching pin: succeeds and includes relay_host_key.
-	pinned := decodeReply(t, roomInfo(ln.Addr().String(), "tunn", callerKeyPEM, wantHostKey))
+	pinned := decodeReply(t, roomInfo(addr, "tunn", callerKeyPEM, wantHostKey))
 	if pinned["error"] != nil {
 		t.Fatalf("pinned roomInfo error: %v", pinned)
 	}
@@ -908,7 +939,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 	}
 
 	// 3. Mismatched pin: fails host-key verification.
-	bad := decodeReply(t, roomInfo(ln.Addr().String(), "tunn", callerKeyPEM, wrongHostKey))
+	bad := decodeReply(t, roomInfo(addr, "tunn", callerKeyPEM, wrongHostKey))
 	if bad["error"] == nil {
 		t.Fatalf("mismatched pin roomInfo = %v, want error", bad)
 	}
@@ -935,69 +966,24 @@ func TestRelayExec(t *testing.T) {
 		t.Fatalf("bad key relayExec = %v, want ok:false with error", got)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					if nc.ChannelType() != "session" {
-						_ = nc.Reject(ssh.UnknownChannelType, "")
-						continue
-					}
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							var p struct{ Command string }
-							_ = ssh.Unmarshal(r.Payload, &p)
-							_ = r.Reply(true, nil)
-							if strings.HasPrefix(p.Command, "push register ") {
-								_, _ = ch.Write([]byte("registered\n"))
-								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-								return
-							}
-							if p.Command == "push unregister" {
-								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-								return
-							}
-							_, _ = ch.Stderr().Write([]byte("unknown command\n"))
-							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
-							return
-						}
-					}()
-				}
-			}(c)
+	addr := startTestSSHExecServer(t, hostSigner, func(cmd string, ch ssh.Channel, r *ssh.Request) bool {
+		_ = r.Reply(true, nil)
+		if strings.HasPrefix(cmd, "push register ") {
+			_, _ = ch.Write([]byte("registered\n"))
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+			return true
 		}
-	}()
+		if cmd == "push unregister" {
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+			return true
+		}
+		_, _ = ch.Stderr().Write([]byte("unknown command\n"))
+		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+		return true
+	})
 
 	reg := decodeReply(t, relayExec(
-		ln.Addr().String(), "tunn.sh", callerKeyPEM, wantHostKey,
+		addr, "tunn.sh", callerKeyPEM, wantHostKey,
 		"push register --platform ios --env sandbox --token deadbeef",
 	))
 	if reg["ok"] != true || reg["stdout"] != "registered\n" {
@@ -1005,7 +991,7 @@ func TestRelayExec(t *testing.T) {
 	}
 
 	unreg := decodeReply(t, relayExec(
-		ln.Addr().String(), "tunn.sh", callerKeyPEM, wantHostKey,
+		addr, "tunn.sh", callerKeyPEM, wantHostKey,
 		"push unregister",
 	))
 	if unreg["ok"] != true || unreg["stdout"] != "" {
@@ -1013,7 +999,7 @@ func TestRelayExec(t *testing.T) {
 	}
 
 	fail := decodeReply(t, relayExec(
-		ln.Addr().String(), "tunn.sh", callerKeyPEM, wantHostKey,
+		addr, "tunn.sh", callerKeyPEM, wantHostKey,
 		"bogus",
 	))
 	if fail["ok"] != false || fail["error"] != "unknown command" {

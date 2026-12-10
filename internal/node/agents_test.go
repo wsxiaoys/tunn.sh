@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/curve25519"
@@ -186,323 +187,221 @@ func TestAgentObserverSnapshotAndSince(t *testing.T) {
 
 func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	var mu sync.Mutex
-	current := []Tab{}
-	hostPub, hostPriv, _, _ := testEd25519Pair(t)
-	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
-	const roomID = "test-room-1"
+		var mu sync.Mutex
+		current := []Tab{}
+		hostPub, hostPriv, _, _ := testEd25519Pair(t)
+		recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+		const roomID = "test-room-1"
 
-	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.setRoom(roomID, "test-node")
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
-	obs.interval = 20 * time.Millisecond
-	obs.debounce = 40 * time.Millisecond
-	obs.sample = func(context.Context) ([]Tab, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		cp := make([]Tab, len(current))
-		copy(cp, current)
-		return cp, nil
-	}
-	startObserver(t, ctx, cancel, obs)
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.setRoom(roomID, "test-node")
+		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.interval = 20 * time.Millisecond
+		obs.debounce = 40 * time.Millisecond
+		obs.sample = func(context.Context) ([]Tab, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			cp := make([]Tab, len(current))
+			copy(cp, current)
+			return cp, nil
+		}
+		startObserver(t, ctx, cancel, obs)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	clientCtrl := proto.NewConn(c1)
-	serverCtrl := proto.NewConn(c2)
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		clientCtrl := proto.NewConn(c1)
+		serverCtrl := proto.NewConn(c2)
 
-	received := make(chan proto.Msg, 8)
-	go func() {
-		for {
-			m, err := serverCtrl.Recv()
-			if err != nil {
-				return
+		received := make(chan proto.Msg, 8)
+		go func() {
+			for {
+				m, err := serverCtrl.Recv()
+				if err != nil {
+					return
+				}
+				received <- m
 			}
-			received <- m
-		}
-	}()
+		}()
 
-	// Connecting sends initial empty snapshot immediately.
-	obs.setControl(clientCtrl)
-	select {
-	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 1 {
-			t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
+		// Connecting sends initial empty snapshot immediately.
+		obs.setControl(clientCtrl)
+		select {
+		case m := <-received:
+			if m.Type != proto.TypeAgents || m.Seq != 1 {
+				t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
+			}
+			agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+			if len(agents) != 0 {
+				t.Fatalf("initial agents = %+v, want empty", agents)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for initial TypeAgents")
 		}
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 0 {
-			t.Fatalf("initial agents = %+v, want empty", agents)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for initial TypeAgents")
-	}
 
-	// No change -> no message sent.
-	select {
-	case m := <-received:
-		t.Fatalf("unexpected duplicate msg: %+v", m)
-	case <-time.After(80 * time.Millisecond):
-	}
-
-	// Agent appears -> debounced snapshot with seq=2.
-	mu.Lock()
-	current = []Tab{{ID: "p1", Title: "work", Status: &AgentStatus{State: "working"}}}
-	mu.Unlock()
-
-	select {
-	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 2 {
-			t.Fatalf("change msg = %+v", m)
+		// No change -> no message sent.
+		select {
+		case m := <-received:
+			t.Fatalf("unexpected duplicate msg: %+v", m)
+		case <-time.After(80 * time.Millisecond):
 		}
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
-			t.Fatalf("change agents = %+v", agents)
+
+		// Agent appears -> debounced snapshot with seq=2.
+		mu.Lock()
+		current = []Tab{{ID: "p1", Title: "work", Status: &AgentStatus{State: "working"}}}
+		mu.Unlock()
+
+		select {
+		case m := <-received:
+			if m.Type != proto.TypeAgents || m.Seq != 2 {
+				t.Fatalf("change msg = %+v", m)
+			}
+			agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+			if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
+				t.Fatalf("change agents = %+v", agents)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for changed TypeAgents")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for changed TypeAgents")
-	}
+	})
 }
 
-func TestAgentObserverSkipsTransientPollFailure(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	var (
-		mu      sync.Mutex
-		now     = time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
-		failing atomic.Bool
-		title   = "build"
-	)
-
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if name != "herdr" || len(args) < 2 {
-			return nil, errors.New("unexpected command")
-		}
-		if failing.Load() {
-			return nil, errors.New("herdr socket busy")
-		}
-		switch args[0] + " " + args[1] {
-		case "tab list":
-			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"dev","focused":true}]}}`), nil
-		case "pane list":
-			mu.Lock()
-			lbl := title
-			mu.Unlock()
-			return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true,"agent":"claude","label":"` + lbl + `","status":{"state":"working"}}]}}`), nil
-		}
-		return nil, errors.New("unexpected herdr subcommand")
-	})
-
-	hostPub, hostPriv, _, _ := testEd25519Pair(t)
-	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
-	const roomID = "test-room-2"
-
-	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.setRoom(roomID, "test-node")
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
-	obs.interval = 20 * time.Millisecond
-	obs.debounce = 30 * time.Millisecond
-	obs.now = func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
+// TestAgentObserverSkipsPollFailure verifies that the observer skips publishing
+// and preserves each tab's `since` both when all herdr commands fail transiently
+// and when `herdr tab list` succeeds while `herdr pane list` fails (which would
+// otherwise leak a tab-only empty snapshot).
+func TestAgentObserverSkipsPollFailure(t *testing.T) {
+	cases := []struct {
+		name    string
+		roomID  string
+		failAll bool
+	}{
+		{name: "all_commands_fail", roomID: "test-room-2", failAll: true},
+		{name: "pane_list_only_fails", roomID: "test-room-3", failAll: false},
 	}
-	withTabStatusClock(t, obs.now)
-	startObserver(t, ctx, cancel, obs)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	clientCtrl := proto.NewConn(c1)
-	serverCtrl := proto.NewConn(c2)
+				var (
+					mu      sync.Mutex
+					now     = time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+					failing atomic.Bool
+					title   = "build"
+				)
 
-	received := make(chan proto.Msg, 8)
-	go func() {
-		for {
-			m, err := serverCtrl.Recv()
-			if err != nil {
-				return
-			}
-			received <- m
-		}
-	}()
+				withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+					if name != "herdr" || len(args) < 2 {
+						return nil, errors.New("unexpected command")
+					}
+					if tc.failAll && failing.Load() {
+						return nil, errors.New("herdr socket busy")
+					}
+					switch args[0] + " " + args[1] {
+					case "tab list":
+						return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"dev","focused":true}]}}`), nil
+					case "pane list":
+						if !tc.failAll && failing.Load() {
+							return nil, errors.New("herdr pane list: socket busy")
+						}
+						mu.Lock()
+						lbl := title
+						mu.Unlock()
+						return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true,"agent":"claude","label":"` + lbl + `","status":{"state":"working"}}]}}`), nil
+					}
+					return nil, errors.New("unexpected herdr subcommand")
+				})
 
-	// Initial connect publishes p1 with Since = 12:00:00Z.
-	obs.setControl(clientCtrl)
-	select {
-	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 1 {
-			t.Fatalf("initial msg = %+v", m)
-		}
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 1 || agents[0].Tab != "w1:p1" || agents[0].Since != "2026-12-04T12:00:00Z" {
-			t.Fatalf("initial agents = %+v", agents)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for initial TypeAgents")
-	}
+				hostPub, hostPriv, _, _ := testEd25519Pair(t)
+				recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
 
-	// Simulate transient muxer poll failure while clock advances.
-	mu.Lock()
-	now = now.Add(10 * time.Second)
-	mu.Unlock()
-	failing.Store(true)
+				obs := newAgentObserver("herdr", hostPriv, io.Discard)
+				obs.setRoom(tc.roomID, "test-node")
+				obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+				obs.interval = 20 * time.Millisecond
+				obs.debounce = 30 * time.Millisecond
+				obs.now = func() time.Time {
+					mu.Lock()
+					defer mu.Unlock()
+					return now
+				}
+				withTabStatusClock(t, obs.now)
+				startObserver(t, ctx, cancel, obs)
 
-	// Must NOT publish an empty snapshot during the transient failure.
-	select {
-	case m := <-received:
-		t.Fatalf("unexpected msg during transient muxer failure: %+v", m)
-	case <-time.After(120 * time.Millisecond):
-	}
+				c1, c2 := net.Pipe()
+				defer c1.Close()
+				defer c2.Close()
+				clientCtrl := proto.NewConn(c1)
+				serverCtrl := proto.NewConn(c2)
 
-	// Muxer recovers with the same state and a title edit so a publish occurs:
-	// seq must be 2 (no empty publish happened) and Since must still be 12:00:00Z.
-	mu.Lock()
-	now = now.Add(10 * time.Second)
-	title = "build-v2"
-	mu.Unlock()
-	failing.Store(false)
+				received := make(chan proto.Msg, 8)
+				go func() {
+					for {
+						m, err := serverCtrl.Recv()
+						if err != nil {
+							return
+						}
+						received <- m
+					}
+				}()
 
-	select {
-	case m := <-received:
-		if m.Seq != 2 {
-			t.Fatalf("recovered msg Seq = %d, want 2", m.Seq)
-		}
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 1 || agents[0].Title != "build-v2" {
-			t.Fatalf("recovered msg Agents = %+v", agents)
-		}
-		if agents[0].Since != "2026-12-04T12:00:00Z" {
-			t.Fatalf("Since was reset across transient poll failure: got %q, want 2026-12-04T12:00:00Z", agents[0].Since)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for recovered TypeAgents")
-	}
-}
+				// Initial connect publishes p1 with Since = 12:00:00Z.
+				obs.setControl(clientCtrl)
+				select {
+				case m := <-received:
+					if m.Type != proto.TypeAgents || m.Seq != 1 {
+						t.Fatalf("initial msg = %+v", m)
+					}
+					agents := openTestBlob(t, m.Blob, hostPub, tc.roomID, recipPriv, recipFP)
+					if len(agents) != 1 || agents[0].Tab != "w1:p1" || agents[0].Since != "2026-12-04T12:00:00Z" {
+						t.Fatalf("initial agents = %+v", agents)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for initial TypeAgents")
+				}
 
-// TestAgentObserverSkipsSnapshotWhenPaneListFails pins the herdr path where
-// `herdr tab list` succeeds but `herdr pane list` fails: the observer must skip
-// the poll rather than publish a tab-only snapshot (empty harness/status),
-// which would blank the agents and reset every tab's `since`.
-func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+				// Simulate poll failure while clock advances; must NOT publish an empty snapshot.
+				mu.Lock()
+				now = now.Add(10 * time.Second)
+				mu.Unlock()
+				failing.Store(true)
 
-	var (
-		mu        sync.Mutex
-		now       = time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
-		failPanes atomic.Bool
-		title     = "build"
-	)
+				select {
+				case m := <-received:
+					t.Fatalf("unexpected msg during poll failure (%s): %+v", tc.name, m)
+				case <-time.After(120 * time.Millisecond):
+				}
 
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if name != "herdr" || len(args) < 2 {
-			return nil, errors.New("unexpected command")
-		}
-		switch args[0] + " " + args[1] {
-		case "tab list":
-			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"dev","focused":true}]}}`), nil
-		case "pane list":
-			if failPanes.Load() {
-				return nil, errors.New("herdr pane list: socket busy")
-			}
-			mu.Lock()
-			lbl := title
-			mu.Unlock()
-			return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true,"agent":"claude","label":"` + lbl + `","status":{"state":"working"}}]}}`), nil
-		}
-		return nil, errors.New("unexpected herdr subcommand")
-	})
+				// Recovery with a title edit must publish seq=2 and keep the original Since.
+				mu.Lock()
+				now = now.Add(10 * time.Second)
+				title = "build-v2"
+				mu.Unlock()
+				failing.Store(false)
 
-	hostPub, hostPriv, _, _ := testEd25519Pair(t)
-	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
-	const roomID = "test-room-3"
-
-	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.setRoom(roomID, "test-node")
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
-	obs.interval = 20 * time.Millisecond
-	obs.debounce = 30 * time.Millisecond
-	obs.now = func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	withTabStatusClock(t, obs.now)
-	startObserver(t, ctx, cancel, obs)
-
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	clientCtrl := proto.NewConn(c1)
-	serverCtrl := proto.NewConn(c2)
-
-	received := make(chan proto.Msg, 8)
-	go func() {
-		for {
-			m, err := serverCtrl.Recv()
-			if err != nil {
-				return
-			}
-			received <- m
-		}
-	}()
-
-	// Initial connect publishes the pane as w1:p1 with Since = 12:00:00Z.
-	obs.setControl(clientCtrl)
-	select {
-	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 1 {
-			t.Fatalf("initial msg = %+v", m)
-		}
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 1 || agents[0].Tab != "w1:p1" || agents[0].Since != "2026-12-04T12:00:00Z" {
-			t.Fatalf("initial agents = %+v", agents)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for initial TypeAgents")
-	}
-
-	// `herdr tab list` keeps succeeding while `herdr pane list` fails: the
-	// tab-only fallback must not be published as an empty agent snapshot.
-	mu.Lock()
-	now = now.Add(10 * time.Second)
-	mu.Unlock()
-	failPanes.Store(true)
-
-	select {
-	case m := <-received:
-		t.Fatalf("unexpected snapshot while pane list failed: %+v", m)
-	case <-time.After(120 * time.Millisecond):
-	}
-
-	// Recovery with a title edit must publish seq=2 and keep the ORIGINAL
-	// Since: an empty publish during the failure would have bumped seq to 2
-	// and reset Since to the recovery instant.
-	mu.Lock()
-	now = now.Add(10 * time.Second)
-	title = "build-v2"
-	mu.Unlock()
-	failPanes.Store(false)
-
-	select {
-	case m := <-received:
-		if m.Seq != 2 {
-			t.Fatalf("recovered msg Seq = %d, want 2 (a pane-list failure leaked a snapshot)", m.Seq)
-		}
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 1 || agents[0].Title != "build-v2" {
-			t.Fatalf("recovered msg Agents = %+v", agents)
-		}
-		if agents[0].Since != "2026-12-04T12:00:00Z" {
-			t.Fatalf("Since was reset across a pane-list failure: got %q, want 2026-12-04T12:00:00Z", agents[0].Since)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for recovered TypeAgents")
+				select {
+				case m := <-received:
+					if m.Seq != 2 {
+						t.Fatalf("recovered msg Seq = %d, want 2", m.Seq)
+					}
+					agents := openTestBlob(t, m.Blob, hostPub, tc.roomID, recipPriv, recipFP)
+					if len(agents) != 1 || agents[0].Title != "build-v2" {
+						t.Fatalf("recovered msg Agents = %+v", agents)
+					}
+					if agents[0].Since != "2026-12-04T12:00:00Z" {
+						t.Fatalf("Since was reset across poll failure (%s): got %q, want 2026-12-04T12:00:00Z", tc.name, agents[0].Since)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for recovered TypeAgents")
+				}
+			})
+		})
 	}
 }
 
@@ -1040,79 +939,81 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 
 func TestAgentObserverProgressDeduplication(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	var progress atomic.Uint32
-	progress.Store(40)
+		var progress atomic.Uint32
+		progress.Store(40)
 
-	hostPub, hostPriv, _, _ := testEd25519Pair(t)
-	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
-	const roomID = "prog-room-1"
+		hostPub, hostPriv, _, _ := testEd25519Pair(t)
+		recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+		const roomID = "prog-room-1"
 
-	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.setRoom(roomID, "test-node")
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
-	obs.interval = 20 * time.Millisecond
-	obs.debounce = 30 * time.Millisecond
-	obs.sample = func(context.Context) ([]Tab, error) {
-		// Allocate a fresh *uint8 pointer on every poll to ensure value comparison.
-		v := uint8(progress.Load())
-		return []Tab{{
-			ID:     "p1",
-			Title:  "build",
-			App:    "claude",
-			Status: &AgentStatus{State: "working", Msg: "Compiling", Progress: &v},
-		}}, nil
-	}
-	startObserver(t, ctx, cancel, obs)
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.setRoom(roomID, "test-node")
+		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.interval = 20 * time.Millisecond
+		obs.debounce = 30 * time.Millisecond
+		obs.sample = func(context.Context) ([]Tab, error) {
+			// Allocate a fresh *uint8 pointer on every poll to ensure value comparison.
+			v := uint8(progress.Load())
+			return []Tab{{
+				ID:     "p1",
+				Title:  "build",
+				App:    "claude",
+				Status: &AgentStatus{State: "working", Msg: "Compiling", Progress: &v},
+			}}, nil
+		}
+		startObserver(t, ctx, cancel, obs)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	clientCtrl := proto.NewConn(c1)
-	serverCtrl := proto.NewConn(c2)
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		clientCtrl := proto.NewConn(c1)
+		serverCtrl := proto.NewConn(c2)
 
-	received := make(chan proto.Msg, 8)
-	go func() {
-		for {
-			m, err := serverCtrl.Recv()
-			if err != nil {
-				return
+		received := make(chan proto.Msg, 8)
+		go func() {
+			for {
+				m, err := serverCtrl.Recv()
+				if err != nil {
+					return
+				}
+				received <- m
 			}
-			received <- m
-		}
-	}()
+		}()
 
-	obs.setControl(clientCtrl)
-	select {
-	case m := <-received:
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 40 {
-			t.Fatalf("initial agents = %+v, want progress=40", agents)
+		obs.setControl(clientCtrl)
+		select {
+		case m := <-received:
+			agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+			if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 40 {
+				t.Fatalf("initial agents = %+v, want progress=40", agents)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for initial TypeAgents")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for initial TypeAgents")
-	}
 
-	// Same progress value with fresh pointers must NOT trigger a duplicate publish.
-	select {
-	case m := <-received:
-		t.Fatalf("unexpected duplicate publish for unchanged Progress value: %+v", m)
-	case <-time.After(90 * time.Millisecond):
-	}
-
-	// Changing progress value MUST trigger a debounced publish.
-	progress.Store(85)
-	select {
-	case m := <-received:
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 85 {
-			t.Fatalf("updated agents = %+v, want progress=85", agents)
+		// Same progress value with fresh pointers must NOT trigger a duplicate publish.
+		select {
+		case m := <-received:
+			t.Fatalf("unexpected duplicate publish for unchanged Progress value: %+v", m)
+		case <-time.After(90 * time.Millisecond):
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for updated Progress publish")
-	}
+
+		// Changing progress value MUST trigger a debounced publish.
+		progress.Store(85)
+		select {
+		case m := <-received:
+			agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+			if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 85 {
+				t.Fatalf("updated agents = %+v, want progress=85", agents)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for updated Progress publish")
+		}
+	})
 }
 
 func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
@@ -1198,99 +1099,101 @@ func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
 
 func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	_, hostPriv, _, _ := testEd25519Pair(t)
-	recipPub, _, recipFP, _ := testEd25519Pair(t)
+		_, hostPriv, _, _ := testEd25519Pair(t)
+		recipPub, _, recipFP, _ := testEd25519Pair(t)
 
-	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.interval = time.Hour // drive publishes via connect/toggle nudges
-	obs.debounce = 20 * time.Millisecond
-	obs.sample = func(context.Context) ([]Tab, error) {
-		return []Tab{
-			{ID: "p1", Title: "work-1", Status: &AgentStatus{State: "working"}},
-			{ID: "p2", Title: "work-2", Status: &AgentStatus{State: "working"}},
-			{ID: "p3", Title: "blk-1", Status: &AgentStatus{State: "blocked", Kind: "permission"}},
-			{ID: "p4", Title: "err-1", Status: &AgentStatus{State: "error"}},
-			{ID: "p5", Title: "done-1", Status: &AgentStatus{State: "done"}},
-			{ID: "p6", Title: "idle-1", Status: &AgentStatus{State: "idle"}},
-		}, nil
-	}
-	startObserver(t, ctx, cancel, obs)
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.interval = time.Hour // drive publishes via connect/toggle nudges
+		obs.debounce = 20 * time.Millisecond
+		obs.sample = func(context.Context) ([]Tab, error) {
+			return []Tab{
+				{ID: "p1", Title: "work-1", Status: &AgentStatus{State: "working"}},
+				{ID: "p2", Title: "work-2", Status: &AgentStatus{State: "working"}},
+				{ID: "p3", Title: "blk-1", Status: &AgentStatus{State: "blocked", Kind: "permission"}},
+				{ID: "p4", Title: "err-1", Status: &AgentStatus{State: "error"}},
+				{ID: "p5", Title: "done-1", Status: &AgentStatus{State: "done"}},
+				{ID: "p6", Title: "idle-1", Status: &AgentStatus{State: "idle"}},
+			}, nil
+		}
+		startObserver(t, ctx, cancel, obs)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	clientCtrl := proto.NewConn(c1)
-	serverCtrl := proto.NewConn(c2)
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		clientCtrl := proto.NewConn(c1)
+		serverCtrl := proto.NewConn(c2)
 
-	received := make(chan proto.Msg, 8)
-	go func() {
-		for {
-			m, err := serverCtrl.Recv()
-			if err != nil {
-				return
+		received := make(chan proto.Msg, 8)
+		go func() {
+			for {
+				m, err := serverCtrl.Recv()
+				if err != nil {
+					return
+				}
+				if m.Type == proto.TypeAgents {
+					received <- m
+				}
 			}
-			if m.Type == proto.TypeAgents {
-				received <- m
+		}()
+
+		obs.setRoom("hazy-gecko-59", "gpu")
+		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		obs.setControl(clientCtrl)
+
+		// Default off: Counts must be nil.
+		select {
+		case m := <-received:
+			if m.Seq != 1 {
+				t.Fatalf("first seq = %d, want 1", m.Seq)
 			}
+			if m.Counts != nil {
+				t.Fatalf("default liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for initial TypeAgents")
 		}
-	}()
 
-	obs.setRoom("hazy-gecko-59", "gpu")
-	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
-	obs.setControl(clientCtrl)
+		// Toggle false -> true: immediately nudges and publishes accurate Counts.
+		obs.setLiveCounts(true)
+		select {
+		case m := <-received:
+			if m.Seq != 2 {
+				t.Fatalf("second seq = %d, want 2", m.Seq)
+			}
+			want := proto.AgentCounts{Working: 2, Blocked: 1, Error: 1, Done: 1}
+			if m.Counts == nil || !m.Counts.Equal(want) {
+				t.Fatalf("liveCounts on sent Counts = %+v, want %+v", m.Counts, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for TypeAgents after setLiveCounts(true)")
+		}
 
-	// Default off: Counts must be nil.
-	select {
-	case m := <-received:
-		if m.Seq != 1 {
-			t.Fatalf("first seq = %d, want 1", m.Seq)
+		// Setting true again when already true must not spuriously republish.
+		obs.setLiveCounts(true)
+		select {
+		case extra := <-received:
+			t.Fatalf("unexpected republish on no-op setLiveCounts(true): %+v", extra)
+		case <-time.After(80 * time.Millisecond):
 		}
-		if m.Counts != nil {
-			t.Fatalf("default liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for initial TypeAgents")
-	}
 
-	// Toggle false -> true: immediately nudges and publishes accurate Counts.
-	obs.setLiveCounts(true)
-	select {
-	case m := <-received:
-		if m.Seq != 2 {
-			t.Fatalf("second seq = %d, want 2", m.Seq)
+		// Toggle true -> false: immediately nudges and publishes Counts == nil.
+		obs.setLiveCounts(false)
+		select {
+		case m := <-received:
+			if m.Seq != 3 {
+				t.Fatalf("third seq = %d, want 3", m.Seq)
+			}
+			if m.Counts != nil {
+				t.Fatalf("liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for TypeAgents after setLiveCounts(false)")
 		}
-		want := proto.AgentCounts{Working: 2, Blocked: 1, Error: 1, Done: 1}
-		if m.Counts == nil || !m.Counts.Equal(want) {
-			t.Fatalf("liveCounts on sent Counts = %+v, want %+v", m.Counts, want)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for TypeAgents after setLiveCounts(true)")
-	}
-
-	// Setting true again when already true must not spuriously republish.
-	obs.setLiveCounts(true)
-	select {
-	case extra := <-received:
-		t.Fatalf("unexpected republish on no-op setLiveCounts(true): %+v", extra)
-	case <-time.After(80 * time.Millisecond):
-	}
-
-	// Toggle true -> false: immediately nudges and publishes Counts == nil.
-	obs.setLiveCounts(false)
-	select {
-	case m := <-received:
-		if m.Seq != 3 {
-			t.Fatalf("third seq = %d, want 3", m.Seq)
-		}
-		if m.Counts != nil {
-			t.Fatalf("liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for TypeAgents after setLiveCounts(false)")
-	}
+	})
 }
 
 // startObserver runs obs.serve(ctx) in a goroutine and waits for it to exit on
