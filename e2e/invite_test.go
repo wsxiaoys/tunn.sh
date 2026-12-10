@@ -119,13 +119,18 @@ func keyFingerprint(t *testing.T, pub string) string {
 	return gossh.FingerprintSHA256(pk)
 }
 
-// join starts `ssh tunnsrv connect --code <code> | sh` as id and returns its
-// log; it does not wait for the node to come up.
+// join starts `ssh tunnsrv connect [--code <code>] --foreground | sh` as id
+// and returns its log; it does not wait for the node to come up. An empty
+// code omits `--code`.
 func (m *mesh) join(id, code string) *syncBuf {
 	m.t.Helper()
 	log := &syncBuf{}
 	m.logs[id] = log
-	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect --code %s --foreground | sh", m.cfg[id], host, code))
+	args := "connect --foreground"
+	if code != "" {
+		args = fmt.Sprintf("connect --code %s --foreground", code)
+	}
+	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s %s | sh", m.cfg[id], host, args))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
@@ -283,6 +288,28 @@ func TestInviteExistingDeviceBecomesNode(t *testing.T) {
 	node := m.roomNode(t, m.pub["admin"])
 	if !node.Node || node.Kind == "" {
 		t.Fatalf("the device key must become a node and stay a device: %+v", node)
+	}
+}
+
+// An ssh device of a room may enroll itself as a node with `connect` and no
+// invite code (and no TUI dialog). A fresh unknown key without a code is
+// still denied.
+func TestInviteExistingDeviceBecomesNodeWithoutCode(t *testing.T) {
+	m := newMesh(t)
+
+	joinLog := m.join("admin", "")
+	waitLog(t, joinLog, "✔", 30*time.Second)
+
+	node := m.roomNode(t, m.pub["admin"])
+	if !node.Node || node.Kind == "" {
+		t.Fatalf("the device key must become a node and stay a device: %+v", node)
+	}
+
+	// A fresh unknown key without a code is still denied and never joins.
+	denied := m.join("stranger", "")
+	waitLog(t, denied, "not authorized as a node", 20*time.Second)
+	if r := m.run("stranger", "ssh", "", host, "info"); r.code == 0 {
+		t.Fatalf("an unknown key without a code must not be in the room: %+v", r)
 	}
 }
 

@@ -32,9 +32,11 @@ empty passphrase, or load the key into an `ssh-agent` the node can reach.
 4. Back on your computer, run `ssh tunn.sh info` to find the node name and see
    whether it's online.
 
-If you already have the node's public key, use **[1] nodes → a** to authorize
-it, then run `ssh tunn.sh connect | sh` on the node. Paste only the public key,
-never the private key.
+To make the computer that created the room a node too, no invite is needed:
+just run `ssh tunn.sh connect | sh` on that same computer. A different machine
+still joins with an invite code above, or—if you already have its public key—by
+authorizing it in **[1] nodes → a** and then running `ssh tunn.sh connect | sh`
+on that node. Paste only the public key, never the private key.
 
 `connect` runs a bootstrap script from the relay. It downloads the tunn client,
 sets up the managed SSH config, and installs a user service where available.
@@ -245,7 +247,9 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
 ## 8. Manage access
 
 - **Devices** manage the room and can reach every node. Use **[2] devices → a**
-  to add a public key or pair the app. The app is a device only, not a node.
+  to add a public key or pair the app. An SSH device key can also be a node—it
+  manages the room and serves as a node (the TUI shows it as `ssh, node`), and
+  revoking one side leaves the other. The app is a device only, not a node.
 - **Nodes** that aren't also devices can't manage the room. They can reach
   every other node in the room. During `connect`, nodes also receive the
   managed `~/.ssh/config`, so nodes can reach each other directly via
