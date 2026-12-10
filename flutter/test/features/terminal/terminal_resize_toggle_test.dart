@@ -1,0 +1,316 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
+import 'package:vt/vt.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
+
+import '../../support/test_doubles.dart';
+
+class _NoopWakelock extends WakelockPlusPlatformInterface {
+  @override
+  Future<void> toggle({required bool enable}) async {}
+
+  @override
+  Future<bool> get enabled async => false;
+}
+
+class _ResizeTrackableSession extends TrackableTerminalSession {
+  final List<(int, int, int, int)> resizes = [];
+
+  @override
+  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {
+    resizes.add((columns, rows, pixelWidth, pixelHeight));
+  }
+}
+
+class _RecordingTerminalRepository implements SshTerminalRepository {
+  _RecordingTerminalRepository(this.session);
+
+  final _ResizeTrackableSession session;
+  final List<({int columns, int rows})> connectSizes = [];
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+    String? initialTabId,
+  }) async {
+    connectSizes.add((columns: columns, rows: rows));
+    return session;
+  }
+}
+
+void main() {
+  late WakelockPlusPlatformInterface prevWakelock;
+
+  setUp(() {
+    prevWakelock = WakelockPlusPlatformInterface.instance;
+    WakelockPlusPlatformInterface.instance = _NoopWakelock();
+  });
+
+  tearDown(() {
+    WakelockPlusPlatformInterface.instance = prevWakelock;
+  });
+
+  group('TerminalSessionController autoResize lock', () {
+    test(
+      'connects with 120-col pty-req and sends no narrow window-change when autoResize is false',
+      () async {
+        final wire = _ResizeTrackableSession();
+        final repo = _RecordingTerminalRepository(wire);
+        final controller = TerminalSessionController(
+          host: buildHost('wide-node'),
+          repository: repo,
+          autoResize: false,
+        );
+        addTearDown(controller.dispose);
+
+        expect(controller.autoResize, isFalse);
+        expect(controller.lockedColumns, defaultLockedTerminalColumns);
+        expect(controller.terminal.cols, defaultLockedTerminalColumns);
+
+        await controller.connect();
+
+        expect(repo.connectSizes, hasLength(1));
+        expect(repo.connectSizes.single.columns, defaultLockedTerminalColumns);
+        expect(wire.resizes, isEmpty);
+      },
+    );
+
+    test(
+      'suppresses remote window-change across viewport resize, flush, forceResize, and app resume while autoResize is false',
+      () async {
+        final wire = _ResizeTrackableSession();
+        final repo = _RecordingTerminalRepository(wire);
+        final controller = TerminalSessionController(
+          host: buildHost('wide-node'),
+          repository: repo,
+          autoResize: false,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        expect(wire.resizes, isEmpty);
+
+        controller.handleViewportResize(44, 28, 780, 1200);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(wire.resizes, isEmpty);
+        expect(controller.terminal.cols, defaultLockedTerminalColumns);
+
+        controller.forceResize();
+        expect(wire.resizes, isEmpty);
+
+        await controller.handleAppResumed();
+        expect(wire.resizes, isEmpty);
+      },
+    );
+
+    test(
+      'toggling autoResize from false -> true immediately fits and syncs remote PTY to phone viewport',
+      () async {
+        final wire = _ResizeTrackableSession();
+        final repo = _RecordingTerminalRepository(wire);
+        final controller = TerminalSessionController(
+          host: buildHost('wide-node'),
+          repository: repo,
+          autoResize: false,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        // Record phone viewport while locked.
+        controller.handleViewportResize(45, 30, 780, 1200);
+        expect(wire.resizes, isEmpty);
+        expect(controller.terminal.cols, defaultLockedTerminalColumns);
+
+        // Toggle back ON: must resize locally and dispatch immediately (no 250ms wait).
+        controller.autoResize = true;
+        expect(controller.terminal.cols, 45);
+        expect(controller.terminal.rows, 30);
+        expect(wire.resizes, hasLength(1));
+        expect(wire.resizes.single, (45, 30, 780, 1200));
+      },
+    );
+  });
+
+  group('TerminalPage header resize toggle & horizontal pan', () {
+    Future<({
+      ThemeController themeController,
+      TerminalWorkspaceController workspace,
+      TerminalSessionController session,
+      _ResizeTrackableSession wire,
+      _RecordingTerminalRepository repo,
+      ScrollController verticalScrollController,
+    })> pumpPhoneTerminal(
+      WidgetTester tester, {
+      bool initialAutoResize = true,
+    }) async {
+      final themeController = ThemeController(
+        InMemoryThemePreferences(
+          ThemePreferences(
+            themeMode: ThemeMode.dark,
+            palette: ThemeController(InMemoryThemePreferences()).palette,
+            terminalAutoResize: initialAutoResize,
+          ),
+        ),
+      );
+      await themeController.load();
+      final wire = _ResizeTrackableSession();
+      final repo = _RecordingTerminalRepository(wire);
+      final workspace = TerminalWorkspaceController(repo);
+      workspace.setAutoResize(initialAutoResize);
+      addTearDown(workspace.dispose);
+      final session = workspace.open(buildHost('phone-node'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.iOS),
+          home: SizedBox(
+            width: 390,
+            height: 600,
+            child: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final verticalScrollController = tester
+          .widget<VtTerminalView>(find.byType(VtTerminalView))
+          .scrollController!;
+      return (
+        themeController: themeController,
+        workspace: workspace,
+        session: session,
+        wire: wire,
+        repo: repo,
+        verticalScrollController: verticalScrollController,
+      );
+    }
+
+    testWidgets(
+      'header toggle switches autoResize, enables horizontal pan, preserves scroll-to-bottom and input, and re-fits on toggle back ON',
+      (tester) async {
+        final env = await pumpPhoneTerminal(tester);
+        final toggleFinder = find.byKey(
+          const Key('terminal_header_resize_toggle'),
+        );
+
+        // Initially ON: no horizontal SingleChildScrollView around VtTerminalView.
+        expect(toggleFinder, findsOneWidget);
+        expect(env.themeController.terminalAutoResize, isTrue);
+        expect(find.byTooltip('Fit width: ON'), findsOneWidget);
+        expect(
+          find.ancestor(
+            of: find.byType(VtTerminalView),
+            matching: find.byType(SingleChildScrollView),
+          ),
+          findsNothing,
+        );
+
+        final phoneCols = env.session.terminal.cols;
+        expect(phoneCols, lessThan(defaultLockedTerminalColumns));
+        env.wire.resizes.clear();
+
+        // Tap header toggle -> OFF.
+        await tester.tap(toggleFinder);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(env.themeController.terminalAutoResize, isFalse);
+        expect(env.session.autoResize, isFalse);
+        expect(env.session.terminal.cols, defaultLockedTerminalColumns);
+        expect(find.byTooltip('Fit width: OFF (pan)'), findsOneWidget);
+        expect(env.wire.resizes, isEmpty);
+
+        // VtTerminalView is now wrapped in a horizontal SingleChildScrollView
+        // wider than the 390px phone viewport.
+        final horizontalScrollFinder = find.ancestor(
+          of: find.byType(VtTerminalView),
+          matching: find.byType(SingleChildScrollView),
+        );
+        expect(horizontalScrollFinder, findsOneWidget);
+        final horizontalScrollView = tester.widget<SingleChildScrollView>(
+          horizontalScrollFinder,
+        );
+        expect(horizontalScrollView.scrollDirection, Axis.horizontal);
+        final horizontalController = horizontalScrollView.controller!;
+        expect(horizontalController.position.maxScrollExtent, greaterThan(0));
+        expect(
+          tester.getSize(find.byType(VtTerminalView)).width,
+          greaterThan(390),
+        );
+
+        // Horizontal drag pans smoothly.
+        await tester.drag(horizontalScrollFinder, const Offset(-120, 0));
+        await tester.pump();
+        expect(horizontalController.offset, greaterThan(0));
+
+        // Vertical scroll-to-bottom button still responds when wrapped in the
+        // horizontal SingleChildScrollView.
+        final buf = StringBuffer();
+        for (var i = 0; i < 160; i++) {
+          buf.write('wide line $i\r\n');
+        }
+        env.session.writeTerminal(buf.toString());
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(
+          env.verticalScrollController.position.maxScrollExtent,
+          greaterThan(200),
+        );
+        env.verticalScrollController.jumpTo(0);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          tester
+              .widget<TerminalScrollToBottomButton>(
+                find.byType(TerminalScrollToBottomButton),
+              )
+              .visible,
+          isTrue,
+        );
+
+        // Input remains enabled while autoResize is OFF.
+        await tester.enterText(find.byType(TextField), 'echo wide');
+        await tester.pump();
+        await tester.tap(find.byTooltip('Insert without Enter'));
+        await tester.pump();
+        expect(env.wire.sent.map(String.fromCharCodes), ['echo wide']);
+
+        // Toggle back ON: removes horizontal SingleChildScrollView and resizes
+        // the remote PTY immediately to fit the phone viewport.
+        await tester.tap(toggleFinder);
+        await tester.pump();
+
+        expect(env.themeController.terminalAutoResize, isTrue);
+        expect(env.session.autoResize, isTrue);
+        expect(find.byTooltip('Fit width: ON'), findsOneWidget);
+        expect(
+          find.ancestor(
+            of: find.byType(VtTerminalView),
+            matching: find.byType(SingleChildScrollView),
+          ),
+          findsNothing,
+        );
+        expect(env.session.terminal.cols, phoneCols);
+        expect(env.wire.resizes, isNotEmpty);
+        expect(env.wire.resizes.last.$1, phoneCols);
+      },
+    );
+  });
+}

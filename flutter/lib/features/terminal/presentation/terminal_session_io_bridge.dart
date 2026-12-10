@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
@@ -8,6 +9,10 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_string_sequence_filter.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:vt/vt.dart';
+
+/// Default wide column count used when terminal auto-resize is disabled so
+/// remote multiplexers / TUIs are not squished to a narrow phone width.
+const int defaultLockedTerminalColumns = 120;
 
 /// Bridges a [VtTerminal] and [TerminalKeyboardController] with an active
 /// [SshTerminalSession]: keyboard/text input, enter-sequence normalization,
@@ -27,8 +32,12 @@ class TerminalSessionIoBridge {
     this._onFilteredStdout,
     this._onTerminalChanged,
     this._enterSequence = TerminalEnterSequence.cr,
+    this._autoResize = true,
     this.resizeHold,
-  });
+  }) : _lockedColumns = math.max(
+         terminal.isDisposed ? defaultLockedTerminalColumns : terminal.cols,
+         defaultLockedTerminalColumns,
+       );
 
   final String hostName;
   final VtTerminal terminal;
@@ -50,12 +59,19 @@ class TerminalSessionIoBridge {
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
 
   TerminalEnterSequence _enterSequence;
+  bool _autoResize;
+  int _lockedColumns;
   int? _lastIosEnterOutputMs;
   // Latches the one-shot "input had nowhere to go" notice, so a keystroke
   // typed with no live session is reported once instead of spamming the buffer.
   bool _warnedNoLiveSession = false;
   int _pixelWidth = 0;
   int _pixelHeight = 0;
+  int _lastViewportColumns = 0;
+  int _lastViewportRows = 0;
+  int _lastViewportPixelWidth = 0;
+  int _lastViewportPixelHeight = 0;
+  bool _flushNextResizeImmediately = false;
   Timer? _resizeTimer;
   int _pendingColumns = 0;
   int _pendingRows = 0;
@@ -69,11 +85,83 @@ class TerminalSessionIoBridge {
 
   TerminalEnterSequence get enterSequence => _enterSequence;
 
+  bool get autoResize => _autoResize;
+
+  int get lockedColumns => _lockedColumns;
+
+  /// Columns to request in the initial SSH `pty-req`. When [autoResize] is
+  /// disabled, ensures the local VT buffer and initial PTY request are at least
+  /// [_lockedColumns] wide so a narrow mobile viewport never shrinks a desktop
+  /// multiplexer on attach.
+  int get connectColumns {
+    if (_autoResize) {
+      return terminal.cols;
+    }
+    final cols = math.max(
+      _lockedColumns,
+      math.max(
+        terminal.isDisposed ? defaultLockedTerminalColumns : terminal.cols,
+        defaultLockedTerminalColumns,
+      ),
+    );
+    _lockedColumns = cols;
+    if (!terminal.isDisposed && terminal.cols < cols) {
+      terminal.resize(cols, terminal.rows);
+      _onTerminalChanged?.call();
+    }
+    return cols;
+  }
+
+  /// Rows to request in the initial SSH `pty-req`.
+  int get connectRows => terminal.rows;
+
   bool setEnterSequence(TerminalEnterSequence sequence) {
     if (_enterSequence == sequence) {
       return false;
     }
     _enterSequence = sequence;
+    return true;
+  }
+
+  bool setAutoResize(bool enabled) {
+    if (_autoResize == enabled) {
+      return false;
+    }
+    _autoResize = enabled;
+    if (!enabled) {
+      _flushNextResizeImmediately = false;
+      cancelPendingResize();
+      resizeHold?.releaseResizeHold();
+      _lockedColumns = math.max(
+        terminal.isDisposed ? defaultLockedTerminalColumns : terminal.cols,
+        defaultLockedTerminalColumns,
+      );
+      if (!terminal.isDisposed && terminal.cols < _lockedColumns) {
+        terminal.resize(_lockedColumns, terminal.rows);
+        _onTerminalChanged?.call();
+      }
+      return true;
+    }
+
+    _clearLastSentResize();
+    _flushNextResizeImmediately = true;
+    if (_lastViewportColumns > 0 && _lastViewportRows > 0) {
+      _applyEngineViewportResize(
+        _lastViewportColumns,
+        _lastViewportRows,
+        _lastViewportPixelWidth,
+        _lastViewportPixelHeight,
+      );
+      _pixelWidth = _lastViewportPixelWidth;
+      _pixelHeight = _lastViewportPixelHeight;
+      _pendingColumns = _lastViewportColumns;
+      _pendingRows = _lastViewportRows;
+      if (_getSession() != null && _isConnected()) {
+        forceResize();
+      }
+    } else if (_getSession() != null && _isConnected()) {
+      forceResize();
+    }
     return true;
   }
 
@@ -95,6 +183,42 @@ class TerminalSessionIoBridge {
     if (columns <= 0 || rows <= 0) {
       return;
     }
+    _lastViewportColumns = columns;
+    _lastViewportRows = rows;
+    _lastViewportPixelWidth = pixelWidth;
+    _lastViewportPixelHeight = pixelHeight;
+
+    if (!_autoResize) {
+      cancelPendingResize();
+      resizeHold?.releaseResizeHold();
+      return;
+    }
+
+    _applyEngineViewportResize(columns, rows, pixelWidth, pixelHeight);
+
+    _pixelWidth = pixelWidth;
+    _pixelHeight = pixelHeight;
+    _pendingColumns = columns;
+    _pendingRows = rows;
+    _resizeTimer?.cancel();
+    if (_getSession() == null) {
+      resizeHold?.releaseResizeHold();
+      return;
+    }
+    if (_flushNextResizeImmediately) {
+      _flushNextResizeImmediately = false;
+      flushResize();
+    } else {
+      _resizeTimer = Timer(const Duration(milliseconds: 250), flushResize);
+    }
+  }
+
+  void _applyEngineViewportResize(
+    int columns,
+    int rows,
+    int pixelWidth,
+    int pixelHeight,
+  ) {
     final int? cellWidthPx = pixelWidth > 0
         ? (pixelWidth / columns).round().clamp(1, 0xFFFF)
         : null;
@@ -103,8 +227,12 @@ class TerminalSessionIoBridge {
         : null;
 
     if (!terminal.isDisposed) {
-      final expectedWidthPx = cellWidthPx != null ? columns * cellWidthPx : null;
-      final expectedHeightPx = cellHeightPx != null ? rows * cellHeightPx : null;
+      final expectedWidthPx = cellWidthPx != null
+          ? columns * cellWidthPx
+          : null;
+      final expectedHeightPx = cellHeightPx != null
+          ? rows * cellHeightPx
+          : null;
       final needsEngineResize =
           terminal.cols != columns ||
           terminal.rows != rows ||
@@ -120,17 +248,6 @@ class TerminalSessionIoBridge {
         _onTerminalChanged?.call();
       }
     }
-
-    _pixelWidth = pixelWidth;
-    _pixelHeight = pixelHeight;
-    _pendingColumns = columns;
-    _pendingRows = rows;
-    _resizeTimer?.cancel();
-    if (_getSession() == null) {
-      resizeHold?.releaseResizeHold();
-      return;
-    }
-    _resizeTimer = Timer(const Duration(milliseconds: 250), flushResize);
   }
 
   void sendKey(VtKey key, {bool shift = false}) {
@@ -221,6 +338,9 @@ class TerminalSessionIoBridge {
   }
 
   void sendInitialResize(SshTerminalSession session) {
+    if (!_autoResize) {
+      return;
+    }
     final cols = terminal.cols;
     final rows = terminal.rows;
     if (kDebugMode) {
@@ -230,6 +350,11 @@ class TerminalSessionIoBridge {
   }
 
   void forceResize() {
+    if (!_autoResize) {
+      cancelPendingResize();
+      resizeHold?.releaseResizeHold();
+      return;
+    }
     final session = _getSession();
     if (session == null || !_isConnected()) {
       return;
@@ -252,6 +377,11 @@ class TerminalSessionIoBridge {
   }
 
   void flushResize() {
+    if (!_autoResize) {
+      cancelPendingResize();
+      resizeHold?.releaseResizeHold();
+      return;
+    }
     final session = _getSession();
     if (session == null) {
       resizeHold?.releaseResizeHold();

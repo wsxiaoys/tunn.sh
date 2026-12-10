@@ -16,6 +16,8 @@ class TerminalHeader extends StatelessWidget {
     this.onOpenFiles,
     this.onOpenTabs,
     this.onTapResuming,
+    this.autoResize = true,
+    this.onToggleAutoResize,
     this.inputLineActive = false,
     this.onToggleKeyboardCompose,
     super.key,
@@ -38,6 +40,14 @@ class TerminalHeader extends StatelessWidget {
   /// Opens the recovery sheet when the user taps the header's yellow `Resuming`
   /// chip while the transport link is detached.
   final VoidCallback? onTapResuming;
+
+  /// Whether the terminal auto-resizes to fit the viewport width. When false,
+  /// the button is tinted with the accent to indicate locked width / pan mode.
+  final bool autoResize;
+
+  /// Toggles terminal auto-resize (fit width vs. locked wide pan). Null hides
+  /// the button.
+  final VoidCallback? onToggleAutoResize;
 
   /// Whether the Input line (soft-keyboard-free compose field) is active; the
   /// button is tinted with the accent while it is.
@@ -106,6 +116,20 @@ class TerminalHeader extends StatelessWidget {
                     ],
                   ),
                 ),
+                if (onToggleAutoResize != null)
+                  _HeaderButton(
+                    key: const Key('terminal_header_resize_toggle'),
+                    tooltip: autoResize
+                        ? 'Fit width: ON'
+                        : 'Fit width: OFF (pan)',
+                    icon: autoResize
+                        ? Icons.fit_screen_rounded
+                        : Icons.swap_horiz_rounded,
+                    color: autoResize
+                        ? foreground
+                        : palette.accentFor(brightness),
+                    onPressed: onToggleAutoResize,
+                  ),
                 if (onToggleKeyboardCompose != null)
                   _HeaderButton(
                     tooltip: inputLineActive ? 'Hide input line' : 'Input line',
@@ -446,6 +470,7 @@ class _StatChip extends StatelessWidget {
 /// 48px tap target so the header row stays compact (matching `tunn.sh`).
 class _HeaderButton extends StatelessWidget {
   const _HeaderButton({
+    super.key,
     required this.tooltip,
     required this.icon,
     required this.color,

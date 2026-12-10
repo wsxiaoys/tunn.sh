@@ -15,6 +15,7 @@ class ThemeController extends ChangeNotifier {
   double _terminalFontSize = terminalFontSizeDefault;
   List<TerminalKeyboardRow> _terminalKeyboardRows = defaultTerminalKeyboardRows;
   bool _terminalMouseInput = true;
+  bool _terminalAutoResize = true;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
@@ -26,6 +27,7 @@ class ThemeController extends ChangeNotifier {
   List<TerminalKeyboardRow> get terminalKeyboardRows =>
       List.unmodifiable(_terminalKeyboardRows);
   bool get terminalMouseInput => _terminalMouseInput;
+  bool get terminalAutoResize => _terminalAutoResize;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
   String get terminalLastHarness => _terminalLastHarness;
 
@@ -47,6 +49,7 @@ class ThemeController extends ChangeNotifier {
     _terminalFontSize = preferences.terminalFontSize;
     _terminalKeyboardRows = List.of(preferences.terminalKeyboardRows);
     _terminalMouseInput = preferences.terminalMouseInput;
+    _terminalAutoResize = preferences.terminalAutoResize;
     _terminalEnterSequence = preferences.terminalEnterSequence;
     _terminalLastHarness = preferences.terminalLastHarness;
     _terminalRecentFolders = {
@@ -140,6 +143,15 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
+  Future<void> setTerminalAutoResize(bool enabled) async {
+    if (_terminalAutoResize == enabled) {
+      return;
+    }
+    _terminalAutoResize = enabled;
+    notifyListeners();
+    await _save();
+  }
+
   Future<void> setTerminalEnterSequence(TerminalEnterSequence sequence) async {
     if (_terminalEnterSequence == sequence) {
       return;
@@ -206,6 +218,7 @@ class ThemeController extends ChangeNotifier {
         terminalFontSize: _terminalFontSize,
         terminalKeyboardRows: _terminalKeyboardRows,
         terminalMouseInput: _terminalMouseInput,
+        terminalAutoResize: _terminalAutoResize,
         terminalEnterSequence: _terminalEnterSequence,
         terminalLastHarness: _terminalLastHarness,
         terminalRecentFolders: _terminalRecentFolders,

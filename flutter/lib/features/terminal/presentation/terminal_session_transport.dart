@@ -118,8 +118,8 @@ class TerminalSessionTransport {
     try {
       final session = await repository.connect(
         host,
-        columns: terminal.cols,
-        rows: terminal.rows,
+        columns: _io.connectColumns,
+        rows: _io.connectRows,
         initialTabId: requestedInitialTab,
       );
       if (_isDisposed() || generation != _connectionGeneration || _disconnecting) {

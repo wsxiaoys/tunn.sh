@@ -20,6 +20,7 @@ class ThemePreferences {
     this.terminalFontSize = terminalFontSizeDefault,
     this.terminalKeyboardRows = defaultTerminalKeyboardRows,
     this.terminalMouseInput = true,
+    this.terminalAutoResize = true,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
     this.terminalLastHarness = '',
     this.terminalRecentFolders = const {},
@@ -31,6 +32,7 @@ class ThemePreferences {
   final double terminalFontSize;
   final List<TerminalKeyboardRow> terminalKeyboardRows;
   final bool terminalMouseInput;
+  final bool terminalAutoResize;
   final TerminalEnterSequence terminalEnterSequence;
   final String terminalLastHarness;
   final Map<String, List<String>> terminalRecentFolders;
@@ -49,6 +51,7 @@ class ThemePreferencesRepository {
   static const _terminalKeyboardSeenActionsKey =
       'tunn.terminal_keyboard_seen_actions.v1';
   static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
+  static const _terminalAutoResizeKey = 'tunn.terminal_auto_resize.v1';
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
   static const _terminalLastHarnessKey = 'tunn.terminal_last_harness.v1';
   static const _terminalRecentFoldersKey = 'tunn.terminal_recent_folders.v1';
@@ -70,6 +73,7 @@ class ThemePreferencesRepository {
       _terminalKeyboardSeenActionsKey,
     );
     final rawTerminalMouseInput = await _storage.read(_terminalMouseInputKey);
+    final rawTerminalAutoResize = await _storage.read(_terminalAutoResizeKey);
     final rawTerminalEnterSequence = await _storage.read(
       _terminalEnterSequenceKey,
     );
@@ -108,6 +112,9 @@ class ThemePreferencesRepository {
       terminalMouseInput: rawTerminalMouseInput == null
           ? true
           : rawTerminalMouseInput == 'true',
+      terminalAutoResize: rawTerminalAutoResize == null
+          ? true
+          : rawTerminalAutoResize == 'true',
       terminalEnterSequence: TerminalEnterSequence.values.firstWhere(
         (sequence) => sequence.name == rawTerminalEnterSequence,
         orElse: () => TerminalEnterSequence.cr,
@@ -144,6 +151,10 @@ class ThemePreferencesRepository {
     await _storage.write(
       _terminalMouseInputKey,
       preferences.terminalMouseInput.toString(),
+    );
+    await _storage.write(
+      _terminalAutoResizeKey,
+      preferences.terminalAutoResize.toString(),
     );
     await _storage.write(
       _terminalEnterSequenceKey,

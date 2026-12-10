@@ -335,6 +335,18 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
+  void _handleAutoResizeToggle(TerminalSessionController activeSession) {
+    final next = !widget.themeController.terminalAutoResize;
+    widget.workspace.setAutoResize(next);
+    unawaited(widget.themeController.setTerminalAutoResize(next));
+    showTunnToast(
+      context,
+      next
+          ? 'Fit width ON'
+          : 'Width locked (${activeSession.lockedColumns} cols)',
+    );
+  }
+
   /// The header's input-line toggle: shows the Input line when it is hidden,
   /// and hides it when it is shown. Turning it ON dismisses the soft keyboard
   /// so the Input line's own field does not fight it; turning it OFF
@@ -598,6 +610,9 @@ class _TerminalPageState extends State<TerminalPage>
                           TerminalRecoveryMode.linkResuming,
                         ),
                       ),
+                      autoResize: widget.themeController.terminalAutoResize,
+                      onToggleAutoResize: () =>
+                          _handleAutoResizeToggle(activeSession),
                       inputLineActive: inputLineActive,
                       onToggleKeyboardCompose: _handleKeyboardComposeToggle,
                     ),
@@ -618,6 +633,7 @@ class _TerminalPageState extends State<TerminalPage>
                         },
                         terminalMouseInput:
                             widget.themeController.terminalMouseInput,
+                        autoResize: widget.themeController.terminalAutoResize,
                         keyboardRows:
                             widget.themeController.terminalKeyboardRows,
                         focusNode: _focusNode,

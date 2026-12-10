@@ -32,6 +32,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
   final Set<VoidCallback> _cancelResumeGates = {};
   int _activeIndex = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
+  bool _autoResize = true;
   bool _disposed = false;
 
   List<TerminalSessionController> get sessions => List.unmodifiable(_sessions);
@@ -59,6 +60,13 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _enterSequence = sequence;
     for (final session in _sessions) {
       session.enterSequence = sequence;
+    }
+  }
+
+  void setAutoResize(bool enabled) {
+    _autoResize = enabled;
+    for (final session in _sessions) {
+      session.autoResize = enabled;
     }
   }
 
@@ -184,6 +192,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
       repository: _repository,
       connectivity: _connectivity,
       enterSequence: _enterSequence,
+      autoResize: _autoResize,
       snapshotAgents: resolvedAgents,
       eventSink: _eventSink,
       latencyTracker: _latencyTracker,

@@ -1921,6 +1921,9 @@ class _VtViewportRenderBox extends RenderBox {
   set autoResize(bool value) {
     if (_autoResize == value) return;
     _autoResize = value;
+    if (value) {
+      _lastEmittedResize = null;
+    }
     markNeedsLayout();
   }
 
