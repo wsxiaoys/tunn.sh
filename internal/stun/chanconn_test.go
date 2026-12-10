@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -87,25 +88,27 @@ func TestChanConnReadDeadline(t *testing.T) {
 // Closing the closed channel makes a parked ReadFrom return net.ErrClosed.
 func TestChanConnClosed(t *testing.T) {
 	t.Parallel()
-	closed := make(chan struct{})
-	c, _, _ := newTestChanConn(make(chan Datagram), closed)
+	synctest.Test(t, func(t *testing.T) {
+		closed := make(chan struct{})
+		c, _, _ := newTestChanConn(make(chan Datagram), closed)
 
-	done := make(chan error, 1)
-	go func() {
-		_, _, err := c.ReadFrom(make([]byte, 8))
-		done <- err
-	}()
-	// Give the reader a moment to park, then close the shared socket.
-	time.Sleep(20 * time.Millisecond)
-	close(closed)
-	select {
-	case err := <-done:
-		if !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("ReadFrom err = %v, want net.ErrClosed", err)
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := c.ReadFrom(make([]byte, 8))
+			done <- err
+		}()
+		// Wait for the reader goroutine to park in ReadFrom, then close the shared socket.
+		synctest.Wait()
+		close(closed)
+		select {
+		case err := <-done:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("ReadFrom err = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ReadFrom did not unblock on close")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("ReadFrom did not unblock on close")
-	}
+	})
 }
 
 // WriteTo delegates to the transport's write function and LocalAddr to the
