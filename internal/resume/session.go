@@ -86,6 +86,9 @@ type Config struct {
 	// "reattach", "backoff"), and with a zero ReconnectState once reattached.
 	// It must not block.
 	OnReconnect func(ReconnectState)
+	// now, when non-nil, overrides the engine's time source (a test seam for
+	// deterministic elapsed-time decisions). nil means time.Now.
+	now func() time.Time
 }
 
 // ReconnectState describes the client's current reattach progress while a
@@ -223,15 +226,17 @@ type session struct {
 	sid    SID
 	secret []byte
 	cfg    Config
+	now    func() time.Time
 
 	mu       sync.Mutex
 	wake     chan struct{}
 	recvWake chan struct{}
 
 	// write-triggered liveness probe state (client only; writeProbeCh is nil on server).
-	writeProbeCh  chan struct{}
-	awaitingPeer  bool
-	awaitingSince time.Time
+	writeProbeCh   chan struct{}
+	awaitingPeer   bool
+	awaitingSince  time.Time
+	lastWriteProbe time.Time
 
 	// outgoing (local app → peer): bytes the app has written, retained for
 	// replay, in offset range [out.start, sendOffset).
@@ -255,6 +260,7 @@ type session struct {
 	pending []frame
 
 	lastRecv   time.Time
+	recvSeq    uint64
 	lastData   time.Time
 	detachedAt time.Time
 
@@ -313,12 +319,20 @@ func newSession(id SID, secret []byte, cfg Config, r role) *session {
 		sid:          id,
 		secret:       secret,
 		cfg:          cfg,
+		now:          cfg.now,
 		wake:         make(chan struct{}),
 		recvWake:     make(chan struct{}),
 		writeProbeCh: writeProbeCh,
 		done:         make(chan struct{}),
 		rttCh:        make(chan time.Duration, 1),
 	}
+}
+
+func (s *session) clockNow() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // broadcastLocked wakes every waiter. mu must be held.
@@ -339,6 +353,7 @@ func (s *session) broadcastRecvLocked() {
 func (s *session) resetWriteProbeLocked() {
 	s.awaitingPeer = false
 	s.awaitingSince = time.Time{}
+	s.lastWriteProbe = time.Time{}
 	if s.writeProbeCh != nil {
 		select {
 		case <-s.writeProbeCh:
@@ -354,6 +369,7 @@ func (s *session) resetWriteProbeLocked() {
 func (s *session) rotateWriteProbeLocked() {
 	s.awaitingPeer = false
 	s.awaitingSince = time.Time{}
+	s.lastWriteProbe = time.Time{}
 	if s.writeProbeCh != nil {
 		s.writeProbeCh = make(chan struct{}, 1)
 	}
@@ -432,7 +448,7 @@ func (s *session) closeGraceful() {
 func (s *session) detachLocked() (tr net.Conn, closing bool) {
 	closing = s.closeSent
 	s.connected = false
-	s.detachedAt = time.Now()
+	s.detachedAt = s.clockNow()
 	tr = s.tr
 	s.tr = nil
 	s.resetWriteProbeLocked()
@@ -518,7 +534,7 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.detachPendingGen = 0
 	s.sentOffset = replayStart
 	s.trimLocked()
-	now := time.Now()
+	now := s.clockNow()
 	s.lastRecv = now
 	s.lastData = now
 	s.pingSent = nil
@@ -542,7 +558,7 @@ func (s *session) setOpen(tr net.Conn) uint64 {
 	s.tr = tr
 	s.connected = true
 	s.sentOffset = s.sendOffset
-	now := time.Now()
+	now := s.clockNow()
 	s.lastRecv = now
 	s.lastData = now
 	s.pingSent = nil
@@ -621,33 +637,34 @@ func (s *session) lastDataTime() time.Time {
 	return s.lastData
 }
 
-// armProbe reports the current transport generation and whether a probe may be
-// armed on it. It returns false when the session is not connected (already
-// detached or closed), in which case the reconnect loop already owns recovery.
-func (s *session) armProbe() (uint64, bool) {
+// armProbe reports the current transport generation, the frame-receive
+// sequence counter at probe start, and whether a probe may be armed on it. It
+// returns false when the session is not connected (already detached or closed),
+// in which case the reconnect loop already owns recovery.
+func (s *session) armProbe() (uint64, uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || !s.connected {
-		return 0, false
+		return 0, 0, false
 	}
-	return s.gen, true
+	return s.gen, s.recvSeq, true
 }
 
-// receivedSince reports whether any frame has been received since t. A probe
-// whose PING was answered (any frame, not just the PONG) observes true.
-func (s *session) receivedSince(t time.Time) bool {
+// receivedSince reports whether any frame has been received since (t, seq). A
+// probe whose PING was answered (any frame, not just the PONG) observes true.
+func (s *session) receivedSince(t time.Time, seq uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lastRecv.After(t)
+	return s.recvSeq > seq || s.lastRecv.After(t)
 }
 
-// probeStatus checks whether a probe started at since on generation gen is
-// already resolved (any frame received since, or generation no longer active).
-// When unresolved it returns the current recvWake channel to select on.
-func (s *session) probeStatus(gen uint64, since time.Time) (resolved bool, recvWake <-chan struct{}) {
+// probeStatus checks whether a probe started at (since, sinceSeq) on generation
+// gen is already resolved (any frame received since, or generation no longer
+// active). When unresolved it returns the current recvWake channel to select on.
+func (s *session) probeStatus(gen uint64, since time.Time, sinceSeq uint64) (resolved bool, recvWake <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || !s.connected || s.gen != gen || s.lastRecv.After(since) {
+	if s.closed || !s.connected || s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) {
 		return true, nil
 	}
 	return false, s.recvWake
@@ -660,11 +677,11 @@ func (s *session) backpressuredLocked() bool {
 }
 
 // severIfStale atomically checks whether generation gen is still connected,
-// has received no frame since, and is neither frozen nor backpressured, and if
-// so detaches it so Run immediately enters redial.
-func (s *session) severIfStale(gen uint64, since time.Time) {
+// has received no frame since (since, sinceSeq), and is neither frozen nor
+// backpressured, and if so detaches it so Run immediately enters redial.
+func (s *session) severIfStale(gen uint64, since time.Time, sinceSeq uint64) {
 	s.mu.Lock()
-	if s.closed || !s.connected || s.gen != gen || s.lastRecv.After(since) || s.frozen || s.backpressuredLocked() {
+	if s.closed || !s.connected || s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) || s.frozen || s.backpressuredLocked() {
 		s.mu.Unlock()
 		return
 	}
@@ -718,6 +735,49 @@ func (s *session) effectiveWriteProbeTimingLocked() (delay, cooldown time.Durati
 		}
 	}
 	return delay, cooldown
+}
+
+// writeProbeDue reports, on the injected clock, whether the write-triggered
+// liveness probe is due for the current transport generation. A probe is
+// pending once a DATA frame has been sent with no peer frame received since;
+// while the transport is frozen or backpressured the silence is the local
+// reader's fault, not the link's, so the pending window is cleared and nothing
+// probes. When the probe is due it clears the pending window and stamps the
+// last-probe time (so the cooldown restarts) and the caller fires ProbeNow.
+// When it is not due but pending, wait is the remaining time until it is.
+func (s *session) writeProbeDue(gen uint64) (due bool, wait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeProbeDueLocked(gen)
+}
+
+func (s *session) writeProbeDueLocked(gen uint64) (due bool, wait time.Duration) {
+	if !s.connected || s.closed || s.gen != gen {
+		return false, 0
+	}
+	if !s.awaitingPeer {
+		return false, 0
+	}
+	if s.frozen || s.backpressuredLocked() {
+		s.awaitingPeer = false
+		s.awaitingSince = time.Time{}
+		return false, 0
+	}
+	delay, cooldown := s.effectiveWriteProbeTimingLocked()
+	fireAt := s.awaitingSince.Add(delay)
+	if !s.lastWriteProbe.IsZero() {
+		if cd := s.lastWriteProbe.Add(cooldown); cd.After(fireAt) {
+			fireAt = cd
+		}
+	}
+	now := s.clockNow()
+	if !now.Before(fireAt) {
+		s.awaitingPeer = false
+		s.awaitingSince = time.Time{}
+		s.lastWriteProbe = now
+		return true, 0
+	}
+	return false, fireAt.Sub(now)
 }
 
 // isDetached reports whether the session is alive but has no transport.

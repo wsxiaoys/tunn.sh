@@ -47,11 +47,12 @@ type Client struct {
 	// probeMu guards the network-change liveness probe state (see ProbeNow): at
 	// most one probe is in flight per transport generation. Lock order is
 	// strictly probeMu -> s.mu (never s.mu -> probeMu).
-	probeMu    sync.Mutex
-	probing    bool
-	probeGen   uint64
-	probeSeq   uint64
-	probeStart time.Time
+	probeMu      sync.Mutex
+	probing      bool
+	probeGen     uint64
+	probeSeq     uint64
+	probeRecvSeq uint64
+	probeStart   time.Time
 
 	// wakeRetry wakes Run's backoff timer immediately when ProbeNow is called
 	// on an already-detached session (e.g. foreground wake or user tap).
@@ -290,7 +291,7 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, error) {
 	payload := make([]byte, 0, SidLen+SecretLen)
 	payload = append(payload, c.sid[:]...)
 	payload = append(payload, c.secret...)
-	start := time.Now()
+	start := c.s.clockNow()
 	if err := writeFrame(tr, frameOpen, payload); err != nil {
 		return fail(err)
 	}
@@ -298,7 +299,7 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, error) {
 	if err != nil {
 		return fail(err)
 	}
-	rtt := time.Since(start)
+	rtt := c.s.clockNow().Sub(start)
 	if typ == frameInvalid {
 		return fail(invalidFrom(pl))
 	}
@@ -345,7 +346,7 @@ func (c *Client) reattachWithGate(tr net.Conn, accept func(time.Duration) bool, 
 	var ob [8]byte
 	binary.BigEndian.PutUint64(ob[:], recv)
 	payload = append(payload, ob[:]...)
-	start := time.Now()
+	start := c.s.clockNow()
 	if err := writeFrame(tr, frameReattach, payload); err != nil {
 		return fail(0, err)
 	}
@@ -353,7 +354,7 @@ func (c *Client) reattachWithGate(tr net.Conn, accept func(time.Duration) bool, 
 	if err != nil {
 		return fail(0, err)
 	}
-	rtt := time.Since(start)
+	rtt := c.s.clockNow().Sub(start)
 	if typ == frameInvalid {
 		return fail(rtt, invalidFrom(pl))
 	}
@@ -466,7 +467,7 @@ func (c *Client) SampleRTT(ctx context.Context) (time.Duration, bool) {
 // no-op when the session has no live transport, or while a probe for the same
 // transport generation is already in flight.
 func (c *Client) ProbeNow() {
-	gen, ok := c.s.armProbe()
+	gen, recvSeq, ok := c.s.armProbe()
 	if !ok {
 		if !c.s.isClosed() {
 			select {
@@ -476,9 +477,9 @@ func (c *Client) ProbeNow() {
 		}
 		return
 	}
-	start := time.Now()
+	start := c.s.clockNow()
 	c.probeMu.Lock()
-	if c.probing && c.probeGen == gen && !c.s.receivedSince(c.probeStart) {
+	if c.probing && c.probeGen == gen && !c.s.receivedSince(c.probeStart, c.probeRecvSeq) {
 		c.probeMu.Unlock()
 		return
 	}
@@ -486,6 +487,7 @@ func (c *Client) ProbeNow() {
 	seq := c.probeSeq
 	c.probing = true
 	c.probeGen = gen
+	c.probeRecvSeq = recvSeq
 	c.probeStart = start
 	c.probeMu.Unlock()
 
@@ -498,13 +500,14 @@ func (c *Client) ProbeNow() {
 	}
 
 	timeout := c.s.effectiveProbeTimeout()
+	deadline := start.Add(timeout)
 	c.s.queuePing()
 	go func() {
 		defer clearProbing()
 		t := time.NewTimer(timeout)
 		defer t.Stop()
 		for {
-			resolved, recvWake := c.s.probeStatus(gen, start)
+			resolved, recvWake := c.s.probeStatus(gen, start, recvSeq)
 			if resolved {
 				return
 			}
@@ -514,11 +517,15 @@ func (c *Client) ProbeNow() {
 			case <-c.s.done:
 				return
 			case <-t.C:
+				if rem := deadline.Sub(c.s.clockNow()); rem > 0 {
+					t.Reset(rem)
+					continue
+				}
 				clearProbing()
 				// Nothing arrived in the probe window: if the transport is
 				// still connected, un-answered, unfrozen, and not backpressured,
 				// sever it so Run immediately enters redial.
-				c.s.severIfStale(gen, start)
+				c.s.severIfStale(gen, start, recvSeq)
 				return
 			}
 		}
@@ -584,6 +591,34 @@ func invalidFrom(pl []byte) error {
 	return ErrInvalidSession
 }
 
+// heartbeat performs one heartbeat evaluation for transport generation
+// gen: it queues a PING, or — when the peer has been silent past
+// DeadTimeout and the session is not backpressured — severs the
+// transport so Run reconnects. It returns false when the watchdog must
+// stop (the transport was severed, or gen is no longer current).
+func (c *Client) heartbeat(tr net.Conn, gen uint64) bool {
+	connected, g := c.s.connectedAndGen()
+	if !connected || g != gen {
+		return false
+	}
+	if c.s.clockNow().Sub(c.s.lastRecvTime()) > c.cfg.DeadTimeout {
+		if c.s.backpressured() {
+			// We are deliberately not reading (the local consumer is
+			// stalled and the incoming queue is full), so silence is
+			// expected, not a dead link. Probe with a PING instead:
+			// if the transport is genuinely gone the write fails and
+			// detaches the session, and a live transport lets the
+			// local reader catch up.
+			c.s.queuePing()
+			return true
+		}
+		tr.Close()
+		return false
+	}
+	c.s.queuePing()
+	return true
+}
+
 // startWatchdog runs a heartbeat and write-triggered active liveness probe for
 // one transport generation: it pings the peer every PingInterval, severs the
 // transport if nothing has been received for DeadTimeout, and triggers ProbeNow
@@ -603,11 +638,7 @@ func (c *Client) startWatchdog(tr net.Conn, gen uint64) {
 		}
 		defer probeTimer.Stop()
 
-		var (
-			timerArmed     bool
-			armedTarget    time.Time
-			lastWriteProbe time.Time
-		)
+		var timerArmed bool
 		disarmTimer := func() {
 			if !timerArmed {
 				return
@@ -619,12 +650,8 @@ func (c *Client) startWatchdog(tr net.Conn, gen uint64) {
 				}
 			}
 			timerArmed = false
-			armedTarget = time.Time{}
 		}
-		armTimer := func(target time.Time, d time.Duration) {
-			if timerArmed && target.Equal(armedTarget) {
-				return
-			}
+		armTimer := func(d time.Duration) {
 			if !probeTimer.Stop() {
 				select {
 				case <-probeTimer.C:
@@ -633,7 +660,6 @@ func (c *Client) startWatchdog(tr net.Conn, gen uint64) {
 			}
 			probeTimer.Reset(d)
 			timerArmed = true
-			armedTarget = target
 		}
 
 		for {
@@ -643,76 +669,32 @@ func (c *Client) startWatchdog(tr net.Conn, gen uint64) {
 				disarmTimer()
 				return
 			}
-			paused := c.s.frozen || c.s.backpressuredLocked()
-			if c.s.awaitingPeer && paused {
-				c.s.awaitingPeer = false
-				c.s.awaitingSince = time.Time{}
-			}
-			awaiting := c.s.awaitingPeer
-			awaitingSince := c.s.awaitingSince
+			due, wait := c.s.writeProbeDueLocked(gen)
 			recvWake := c.s.recvWake
 			writeProbeCh := c.s.writeProbeCh
-			delay, cooldown := c.s.effectiveWriteProbeTimingLocked()
 			c.s.mu.Unlock()
 
-			if awaiting && !paused {
-				fireAt := awaitingSince.Add(delay)
-				if !lastWriteProbe.IsZero() {
-					if cd := lastWriteProbe.Add(cooldown); cd.After(fireAt) {
-						fireAt = cd
-					}
-				}
-				if rem := time.Until(fireAt); rem <= 0 {
-					c.s.mu.Lock()
-					shouldProbe := c.s.connected && !c.s.closed && c.s.gen == gen &&
-						!c.s.frozen && !c.s.backpressuredLocked() &&
-						c.s.awaitingPeer && c.s.awaitingSince.Equal(awaitingSince)
-					if shouldProbe {
-						c.s.awaitingPeer = false
-						c.s.awaitingSince = time.Time{}
-					}
-					c.s.mu.Unlock()
-					disarmTimer()
-					if shouldProbe {
-						lastWriteProbe = time.Now()
-						c.ProbeNow()
-					}
-					continue
-				} else {
-					armTimer(fireAt, rem)
-				}
+			if due {
+				disarmTimer()
+				c.ProbeNow()
+				continue
+			}
+			if wait > 0 {
+				armTimer(wait)
 			} else {
 				disarmTimer()
 			}
 
 			select {
 			case <-pingTicker.C:
-				connected, g := c.s.connectedAndGen()
-				if !connected || g != gen {
+				if !c.heartbeat(tr, gen) {
 					disarmTimer()
 					return
 				}
-				if time.Since(c.s.lastRecvTime()) > c.cfg.DeadTimeout {
-					if c.s.backpressured() {
-						// We are deliberately not reading (the local consumer is
-						// stalled and the incoming queue is full), so silence is
-						// expected, not a dead link. Probe with a PING instead:
-						// if the transport is genuinely gone the write fails and
-						// detaches the session, and a live transport lets the
-						// local reader catch up.
-						c.s.queuePing()
-						continue
-					}
-					disarmTimer()
-					tr.Close()
-					return
-				}
-				c.s.queuePing()
 			case <-writeProbeCh:
 			case <-recvWake:
 			case <-probeTimer.C:
 				timerArmed = false
-				armedTarget = time.Time{}
 			case <-c.s.done:
 				disarmTimer()
 				return

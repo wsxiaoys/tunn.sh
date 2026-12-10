@@ -45,7 +45,8 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 			s.mu.Unlock()
 			return
 		}
-		s.lastRecv = time.Now()
+		s.lastRecv = s.clockNow()
+		s.recvSeq++
 		s.awaitingPeer = false
 		s.awaitingSince = time.Time{}
 		s.broadcastRecvLocked()
@@ -95,7 +96,7 @@ func (s *session) parkLocked(gen uint64, backpressure bool) bool {
 	}
 	for waiting() {
 		if backpressure {
-			s.lastRecv = time.Now()
+			s.lastRecv = s.clockNow()
 		}
 		wake := s.wake
 		s.mu.Unlock()
@@ -136,7 +137,7 @@ func (s *session) freeze(gen uint64) bool {
 	}
 	s.frozen = true
 	s.detachPendingGen = 0
-	s.lastRecv = time.Now() // keep the watchdog from severing the frozen transport
+	s.lastRecv = s.clockNow() // keep the watchdog from severing the frozen transport
 	s.broadcastLocked()
 	return true
 }
@@ -183,7 +184,7 @@ func (s *session) notePongLocked() (time.Duration, bool) {
 	if len(s.pingSent) == 0 {
 		s.pingSent = nil
 	}
-	d := time.Since(sent)
+	d := s.clockNow().Sub(sent)
 	s.rtt = d
 	s.haveRTT = true
 	select {
@@ -213,7 +214,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 			f := s.pending[0]
 			s.pending = s.pending[1:]
 			if f.typ == framePing {
-				s.pushPingLocked(time.Now())
+				s.pushPingLocked(s.clockNow())
 			}
 			s.mu.Unlock()
 			err := s.sendFrame(tr, gen, f.typ, f.payload)
@@ -238,7 +239,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		copy(chunk, avail[:n])
 		if s.writeProbeCh != nil && !s.awaitingPeer && !s.frozen && !s.backpressuredLocked() {
 			s.awaitingPeer = true
-			s.awaitingSince = time.Now()
+			s.awaitingSince = s.clockNow()
 			select {
 			case s.writeProbeCh <- struct{}{}:
 			default:
