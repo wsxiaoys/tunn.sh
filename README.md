@@ -1,8 +1,8 @@
 # tunn.sh
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
-[![iOS](https://img.shields.io/badge/iOS%20%28TestFlight%29-161616?style=flat-square&logo=apple&logoColor=white)](https://tunn.sh/app)
-[![Android](https://img.shields.io/badge/Android%20%28APK%29-161616?style=flat-square&logo=android&logoColor=3DDC84)](https://tunn.sh/app)
+[![iOS](https://img.shields.io/badge/iOS-TestFlight-3B6E8C?style=flat-square&logo=apple&logoColor=white)](https://tunn.sh/app)
+[![Android](https://img.shields.io/badge/Android-APK-3B7A57?style=flat-square&logo=android&logoColor=3DDC84)](https://tunn.sh/app)
 
 Peer-to-peer SSH to any machine, container, or sandbox. No root, no
 `/dev/net/tun`, no firewall changes. No account, no signup — your SSH key is the
