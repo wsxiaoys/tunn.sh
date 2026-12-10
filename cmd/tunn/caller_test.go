@@ -73,7 +73,10 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	}
 
 	// First run: all enabled.
-	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+	chooseSetup = func(initial prefs.Prefs, ctx setupContext) (prefs.Prefs, bool, bool, error) {
+		if ctx.Relay != "example.com" || ctx.Port != "2222" {
+			t.Errorf("setupContext = %+v, want Relay=example.com Port=2222", ctx)
+		}
 		return initial, true, false, nil
 	}
 	var out, errb strings.Builder
@@ -111,7 +114,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	}
 
 	// Second run: uncheck everything -> removes ssh config & skill, saves all false.
-	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		if initial != prefs.Default() {
 			t.Errorf("re-run initial = %+v, want Default()", initial)
 		}
@@ -142,7 +145,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	}
 
 	// Third run: still all false -> shows "off" instead of "removed".
-	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, false, nil
 	}
 	errb.Reset()
@@ -170,7 +173,7 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
 	})
 
-	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, true, nil
 	}
 	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
@@ -204,7 +207,7 @@ func TestInstallCmdSkillFetchWarningIsNonFatal(t *testing.T) {
 		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
 	})
 
-	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
 	}
 	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {

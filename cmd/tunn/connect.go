@@ -66,7 +66,8 @@ func runConnect(args []string, stderr io.Writer) int {
 	// Step 2: ask what tunn.sh should set up on this machine. Cancelling here
 	// exits before modifying ~/.ssh/config, skill, prefs, or installing the daemon.
 	initial, _ := prefs.Load(cfg.DataDir)
-	chosen, _, cancelled, err := chooseSetup(initial)
+	host, port := splitRelayHostPort(cfg.Server)
+	chosen, _, cancelled, err := chooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitErr

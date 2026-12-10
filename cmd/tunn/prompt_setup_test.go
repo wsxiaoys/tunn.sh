@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/sshconfig"
 )
 
 func setupKeyMsg(s string) tea.KeyPressMsg {
@@ -17,6 +18,20 @@ func setupKeyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
 	case "ctrl+c":
 		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
+	case "ctrl+u":
+		return tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl}
+	case "ctrl+d":
+		return tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}
+	case "left":
+		return tea.KeyPressMsg{Code: tea.KeyLeft}
+	case "pgup":
+		return tea.KeyPressMsg{Code: tea.KeyPgUp}
+	case "pgdown":
+		return tea.KeyPressMsg{Code: tea.KeyPgDown}
+	case "home":
+		return tea.KeyPressMsg{Code: tea.KeyHome}
+	case "end":
+		return tea.KeyPressMsg{Code: tea.KeyEnd}
 	default:
 		return keyMsg(s)
 	}
@@ -36,9 +51,19 @@ func pressSetup(t *testing.T, m setupModel, keys ...string) (setupModel, tea.Cmd
 	return m, cmd
 }
 
+func sendSetupMsg(t *testing.T, m setupModel, msg tea.Msg) (setupModel, tea.Cmd) {
+	t.Helper()
+	next, cmd := m.Update(msg)
+	got, ok := next.(setupModel)
+	if !ok {
+		t.Fatalf("Update returned %T, want setupModel", next)
+	}
+	return got, cmd
+}
+
 func TestSetupModelDefaultsAndToggle(t *testing.T) {
 	t.Parallel()
-	m := newSetupModel(prefs.Default(), true)
+	m := newSetupModel(prefs.Default(), true, setupContext{})
 	if got := m.prefs(); got != prefs.Default() {
 		t.Fatalf("initial prefs = %+v, want Default()", got)
 	}
@@ -56,7 +81,7 @@ func TestSetupModelDefaultsAndToggle(t *testing.T) {
 func TestSetupModelPrepopulatesFromSavedPrefs(t *testing.T) {
 	t.Parallel()
 	saved := prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: false}
-	m := newSetupModel(saved, false)
+	m := newSetupModel(saved, false, setupContext{})
 	if got := m.prefs(); got != saved {
 		t.Fatalf("initial prefs = %+v, want %+v", got, saved)
 	}
@@ -71,7 +96,7 @@ func TestSetupModelPrepopulatesFromSavedPrefs(t *testing.T) {
 func TestSetupModelCancel(t *testing.T) {
 	t.Parallel()
 	for _, key := range []string{"esc", "ctrl+c"} {
-		m, cmd := pressSetup(t, newSetupModel(prefs.Default(), false), key)
+		m, cmd := pressSetup(t, newSetupModel(prefs.Default(), false, setupContext{}), key)
 		if cmd == nil || !m.cancelled {
 			t.Errorf("%s should quit cancelled: cmd=%v cancelled=%v", key, cmd, m.cancelled)
 		}
@@ -80,7 +105,7 @@ func TestSetupModelCancel(t *testing.T) {
 
 func TestSetupModelViewClaudeNote(t *testing.T) {
 	t.Parallel()
-	withClaude := newSetupModel(prefs.Default(), true).View().Content
+	withClaude := newSetupModel(prefs.Default(), true, setupContext{}).View().Content
 	for _, want := range []string{
 		"Set up on this machine",
 		"[✓]",
@@ -90,18 +115,354 @@ func TestSetupModelViewClaudeNote(t *testing.T) {
 		"~/.agents/skills/tunn (+ ~/.claude)",
 		"auto update",
 		"~/.cache/tunn.sh/tunn",
-		"↑/↓ move   space toggle   enter continue   ctrl+c cancel",
+		"↑/↓ move   space toggle   pgup/pgdn scroll   p expand   enter continue   ctrl+c cancel",
 	} {
 		if !strings.Contains(withClaude, want) {
 			t.Errorf("view with claude missing %q:\n%s", want, withClaude)
 		}
 	}
 
-	withoutClaude := newSetupModel(prefs.Prefs{SSHConfig: false, Skill: true, AutoUpdate: true}, false).View().Content
+	withoutClaude := newSetupModel(prefs.Prefs{SSHConfig: false, Skill: true, AutoUpdate: true}, false, setupContext{}).View().Content
 	if strings.Contains(withoutClaude, "+ ~/.claude") {
 		t.Errorf("view without claude should not mention + ~/.claude:\n%s", withoutClaude)
 	}
 	if !strings.Contains(withoutClaude, "[ ]") {
 		t.Errorf("view with unchecked item should render [ ]:\n%s", withoutClaude)
+	}
+}
+
+func TestSetupInlinePreviewDefaultAndCursorSwitching(t *testing.T) {
+	t.Parallel()
+	m := newSetupModel(prefs.Default(), true, setupContext{Relay: "relay.example.com", Port: "2222"})
+
+	// Cursor 0 (ssh config): live inline preview card is shown by default without pressing p.
+	v0 := m.View().Content
+	for _, want := range []string{
+		"Set up on this machine",
+		"╭",
+		sshconfig.BlockStart,
+		"Host relay.example.com",
+		"Host *.tunn",
+		"ProxyCommand",
+		"pgup/pgdn scroll",
+		"p expand",
+	} {
+		if !strings.Contains(v0, want) {
+			t.Errorf("default inline ssh config view missing %q:\n%s", want, v0)
+		}
+	}
+
+	// Move down to cursor 1 (agent skill): inline preview switches to SKILL.md and resets scroll to top.
+	m, _ = pressSetup(t, m, "down")
+	v1 := m.View().Content
+	for _, want := range []string{
+		"Set up on this machine",
+		"╭",
+		"~/.agents/skills/tunn/SKILL.md (+ ~/.claude)",
+		"name:",
+		"description:",
+		"0%",
+		"pgup/pgdn scroll",
+		"p expand",
+	} {
+		if !strings.Contains(v1, want) {
+			t.Errorf("inline agent skill view missing %q:\n%s", want, v1)
+		}
+	}
+	if !strings.Contains(m.vp.GetContent(), "<your-room>") {
+		t.Errorf("inline agent skill viewport content missing <your-room>")
+	}
+
+	// Scroll inline preview, then move to cursor 2 (auto update): preview box disappears and hint omits scroll/expand.
+	m, _ = pressSetup(t, m, "pgdown")
+	if m.vp.YOffset() == 0 {
+		t.Fatal("expected pgdown to scroll inline skill preview")
+	}
+	m, _ = pressSetup(t, m, "down")
+	v2 := m.View().Content
+	if strings.Contains(v2, "╭") {
+		t.Errorf("auto update should not render inline preview box:\n%s", v2)
+	}
+	if strings.Contains(v2, "p expand") || strings.Contains(v2, "pgup/pgdn scroll") {
+		t.Errorf("auto update hint bar should omit scroll/expand:\n%s", v2)
+	}
+	if !strings.Contains(v2, "↑/↓ move   space toggle   enter continue   ctrl+c cancel") {
+		t.Errorf("auto update missing compact hint bar:\n%s", v2)
+	}
+	// Pressing p on auto update is a no-op.
+	m, cmd := pressSetup(t, m, "p")
+	if m.previewing || cmd != nil || m.cancelled {
+		t.Fatalf("p on auto update should be a no-op: previewing=%v cmd=%v cancelled=%v",
+			m.previewing, cmd, m.cancelled)
+	}
+
+	// Move back up to agent skill: scroll offset resets to 0.
+	m, _ = pressSetup(t, m, "up")
+	if m.vp.YOffset() != 0 {
+		t.Fatalf("moving back to agent skill should reset YOffset to 0, got %d", m.vp.YOffset())
+	}
+}
+
+func TestSetupInlinePreviewScrolling(t *testing.T) {
+	t.Parallel()
+	m := newSetupModel(prefs.Default(), false, setupContext{})
+	m, _ = pressSetup(t, m, "down") // agent skill (long markdown)
+
+	if m.vp.YOffset() != 0 {
+		t.Fatalf("initial YOffset = %d, want 0", m.vp.YOffset())
+	}
+
+	// Page down in checklist mode scrolls inline preview.
+	m, _ = pressSetup(t, m, "pgdown")
+	offPg := m.vp.YOffset()
+	if offPg <= 0 {
+		t.Fatalf("YOffset after inline pgdown = %d, want > 0", offPg)
+	}
+
+	// Half-page down with ctrl+d.
+	m, _ = pressSetup(t, m, "ctrl+d")
+	if m.vp.YOffset() <= offPg {
+		t.Fatalf("YOffset after inline ctrl+d = %d, want > %d", m.vp.YOffset(), offPg)
+	}
+
+	// Half-page up with ctrl+u.
+	offCtrlD := m.vp.YOffset()
+	m, _ = pressSetup(t, m, "ctrl+u")
+	if m.vp.YOffset() >= offCtrlD {
+		t.Fatalf("YOffset after inline ctrl+u = %d, want < %d", m.vp.YOffset(), offCtrlD)
+	}
+
+	// Page up back toward top.
+	m, _ = pressSetup(t, m, "pgup", "pgup")
+	if m.vp.YOffset() != 0 {
+		t.Fatalf("YOffset after inline pgup = %d, want 0", m.vp.YOffset())
+	}
+}
+
+func TestSetupPreviewExpandAndCollapseKeys(t *testing.T) {
+	t.Parallel()
+	for _, closeKey := range []string{"p", "esc", "q", "left"} {
+		m := newSetupModel(prefs.Default(), false, setupContext{})
+		m, _ = sendSetupMsg(t, m, tea.WindowSizeMsg{Width: 100, Height: 36})
+		m, _ = pressSetup(t, m, "down") // agent skill
+		inlineH := m.vp.Height()
+
+		m, cmd := pressSetup(t, m, "p")
+		if !m.previewing || cmd != nil || m.cancelled {
+			t.Fatalf("p should expand preview: previewing=%v cmd=%v cancelled=%v", m.previewing, cmd, m.cancelled)
+		}
+		if m.vp.Height() <= inlineH {
+			t.Errorf("expanded viewport height (%d) should be taller than inline height (%d)", m.vp.Height(), inlineH)
+		}
+		if strings.Contains(m.View().Content, "Set up on this machine") {
+			t.Errorf("expanded preview should hide checklist header")
+		}
+
+		m, cmd = pressSetup(t, m, closeKey)
+		if m.previewing || cmd != nil || m.cancelled {
+			t.Errorf("%s should collapse preview without cancelling: previewing=%v cmd=%v cancelled=%v",
+				closeKey, m.previewing, cmd, m.cancelled)
+		}
+		if !strings.Contains(m.View().Content, "Set up on this machine") {
+			t.Errorf("after collapsing preview with %s, expected checklist view", closeKey)
+		}
+		if !strings.Contains(m.View().Content, "╭") {
+			t.Errorf("after collapsing preview with %s, inline preview card should remain visible", closeKey)
+		}
+	}
+}
+
+func TestSetupPreviewCtrlCCancels(t *testing.T) {
+	t.Parallel()
+	m := newSetupModel(prefs.Default(), false, setupContext{})
+	m, _ = pressSetup(t, m, "p")
+	if !m.previewing {
+		t.Fatal("expected previewing to be true")
+	}
+	m, cmd := pressSetup(t, m, "ctrl+c")
+	if cmd == nil || !m.cancelled {
+		t.Fatalf("ctrl+c in expanded preview should quit cancelled: cmd=%v cancelled=%v", cmd, m.cancelled)
+	}
+}
+
+func TestSetupExpandedPreviewScrolling(t *testing.T) {
+	t.Parallel()
+	m := newSetupModel(prefs.Default(), false, setupContext{})
+	m, _ = pressSetup(t, m, "down", "p")
+	if !m.previewing {
+		t.Fatal("expected previewing to be true")
+	}
+	if m.vp.YOffset() != 0 {
+		t.Fatalf("initial YOffset = %d, want 0", m.vp.YOffset())
+	}
+	if !strings.Contains(m.View().Content, "0%") {
+		t.Errorf("expected 0%% at top of skill preview:\n%s", m.View().Content)
+	}
+
+	// Scroll down with down and j.
+	m, _ = pressSetup(t, m, "down", "j")
+	if m.vp.YOffset() <= 0 {
+		t.Fatalf("YOffset after down+j = %d, want > 0", m.vp.YOffset())
+	}
+	offAfterLines := m.vp.YOffset()
+
+	// Page down.
+	m, _ = pressSetup(t, m, "pgdown")
+	if m.vp.YOffset() <= offAfterLines {
+		t.Fatalf("YOffset after pgdown = %d, want > %d", m.vp.YOffset(), offAfterLines)
+	}
+
+	// Jump to bottom with end.
+	m, _ = pressSetup(t, m, "end")
+	if !m.vp.AtBottom() {
+		t.Fatalf("expected viewport AtBottom() after end (YOffset=%d)", m.vp.YOffset())
+	}
+	if !strings.Contains(m.View().Content, "100%") {
+		t.Errorf("expected 100%% at bottom of preview:\n%s", m.View().Content)
+	}
+
+	// Scroll up with up and k.
+	bottomOff := m.vp.YOffset()
+	m, _ = pressSetup(t, m, "up", "k")
+	if m.vp.YOffset() >= bottomOff {
+		t.Fatalf("YOffset after up+k = %d, want < %d", m.vp.YOffset(), bottomOff)
+	}
+
+	// Jump back to top with home.
+	m, _ = pressSetup(t, m, "home")
+	if m.vp.YOffset() != 0 {
+		t.Fatalf("YOffset after home = %d, want 0", m.vp.YOffset())
+	}
+}
+
+func TestSetupSpaceTogglesBadgeInInlineAndExpandedPreview(t *testing.T) {
+	t.Parallel()
+	m := newSetupModel(prefs.Default(), false, setupContext{})
+
+	// Inline mode: toggle ssh config off and verify inline card header updates to [ ].
+	m, _ = pressSetup(t, m, "space")
+	if m.prefs().SSHConfig {
+		t.Fatal("expected SSHConfig=false after space in checklist")
+	}
+	inlineView := m.View().Content
+	// Extract the inline box starting at the rounded border.
+	if idx := strings.Index(inlineView, "╭"); idx >= 0 {
+		box := inlineView[idx:]
+		if !strings.Contains(box, "[ ]") {
+			t.Errorf("inline preview header should show [ ] after toggle:\n%s", box)
+		}
+	} else {
+		t.Fatalf("inline preview box missing:\n%s", inlineView)
+	}
+
+	// Expand and toggle back on inside expanded preview.
+	m, _ = pressSetup(t, m, "p")
+	if !strings.Contains(m.View().Content, "[ ]") {
+		t.Fatalf("expected [ ] in expanded preview header:\n%s", m.View().Content)
+	}
+	m, _ = pressSetup(t, m, "space")
+	if !m.prefs().SSHConfig {
+		t.Fatal("expected SSHConfig=true after space in expanded preview")
+	}
+	if !strings.Contains(m.View().Content, "[✓]") {
+		t.Fatalf("expected [✓] in expanded preview header after toggle:\n%s", m.View().Content)
+	}
+}
+
+func TestSetupPreviewSkillContent(t *testing.T) {
+	t.Parallel()
+	// Default room placeholder (<your-room>) in expanded view.
+	m := newSetupModel(prefs.Default(), true, setupContext{})
+	m, _ = sendSetupMsg(t, m, tea.WindowSizeMsg{Width: 100, Height: 36})
+	m, _ = pressSetup(t, m, "down", "p")
+	view := m.View().Content
+	for _, want := range []string{
+		"agent skill",
+		"~/.agents/skills/tunn/SKILL.md (+ ~/.claude)",
+		"name:",
+		"tunn",
+		"<your-room>",
+		"tunn.sh — another machine is just another cwd",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("default skill preview missing %q:\n%s", want, view)
+		}
+	}
+
+	// Explicit room name.
+	mRoom := newSetupModel(prefs.Default(), false, setupContext{Room: "bright-otter-42"})
+	mRoom, _ = sendSetupMsg(t, mRoom, tea.WindowSizeMsg{Width: 100, Height: 36})
+	mRoom, _ = pressSetup(t, mRoom, "down", "p")
+	viewRoom := mRoom.View().Content
+	if !strings.Contains(viewRoom, "bright-otter-42") {
+		t.Errorf("explicit room skill preview missing room name:\n%s", viewRoom)
+	}
+	if strings.Contains(mRoom.vp.GetContent(), "<your-room>") {
+		t.Errorf("explicit room skill preview should not contain placeholder:\n%s", mRoom.vp.GetContent())
+	}
+	if strings.Contains(viewRoom, "+ ~/.claude") {
+		t.Errorf("skill preview without claude should not mention + ~/.claude:\n%s", viewRoom)
+	}
+}
+
+func TestSetupPreviewSSHConfigContent(t *testing.T) {
+	t.Parallel()
+	m := newSetupModel(prefs.Default(), false, setupContext{Relay: "relay.example.com", Port: "2222"})
+	m, _ = pressSetup(t, m, "p")
+	view := m.View().Content
+	for _, want := range []string{
+		"ssh config",
+		"~/.ssh/config",
+		sshconfig.BlockStart,
+		"Host relay.example.com",
+		"Port",
+		"2222",
+		"Host *.tunn",
+		"ProxyCommand",
+		"ServerAliveInterval",
+		sshconfig.BlockEnd,
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("ssh config preview missing %q:\n%s", want, view)
+		}
+	}
+
+	// Empty relay defaults to tunn.sh.
+	mDef := newSetupModel(prefs.Default(), false, setupContext{})
+	mDef, _ = pressSetup(t, mDef, "p")
+	if !strings.Contains(mDef.View().Content, "tunn.sh") {
+		t.Errorf("default ssh config preview should mention tunn.sh:\n%s", mDef.View().Content)
+	}
+}
+
+func TestSetupPreviewWindowResize(t *testing.T) {
+	t.Parallel()
+	m := newSetupModel(prefs.Default(), false, setupContext{})
+	m, _ = pressSetup(t, m, "down") // agent skill inline
+
+	// Resize in inline mode.
+	m, _ = sendSetupMsg(t, m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	if m.width != 120 || m.height != 40 {
+		t.Fatalf("size = %dx%d, want 120x40", m.width, m.height)
+	}
+	largeW := m.vp.Width()
+	if largeW <= 0 || m.View().Content == "" {
+		t.Fatalf("expected non-empty inline viewport on 120x40: width=%d", largeW)
+	}
+
+	// Expand and resize to small terminal without panicking.
+	m, _ = pressSetup(t, m, "p")
+	m, _ = sendSetupMsg(t, m, tea.WindowSizeMsg{Width: 20, Height: 8})
+	if m.vp.Width() >= largeW {
+		t.Errorf("expected viewport width to shrink on 20x8: got %d, was %d", m.vp.Width(), largeW)
+	}
+	if m.View().Content == "" {
+		t.Error("expected non-empty view on 20x8 terminal")
+	}
+
+	// Zero dimensions should fall back cleanly without panicking.
+	m, _ = sendSetupMsg(t, m, tea.WindowSizeMsg{Width: 0, Height: 0})
+	if m.View().Content == "" {
+		t.Error("expected non-empty view on 0x0 terminal")
 	}
 }

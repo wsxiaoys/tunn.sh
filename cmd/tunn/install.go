@@ -22,6 +22,15 @@ import (
 	"tunn.sh/internal/sshconfig"
 )
 
+// setupContext carries caller context (relay host/port, room name) used by the
+// interactive setup checklist to render live previews of the ssh config block
+// and agent skill before writing them.
+type setupContext struct {
+	Relay string
+	Port  string
+	Room  string
+}
+
 // Test seams for runInstall and runConnect.
 var (
 	chooseSetup = ChooseSetup
@@ -45,9 +54,10 @@ func runInstall(args []string, stderr io.Writer) int {
 		return exitUsage
 	}
 
+	host, port := splitRelayHostPort(*relay)
 	dataDir := env.DataDir()
 	initial, _ := prefs.Load(dataDir)
-	chosen, _, cancelled, err := chooseSetup(initial)
+	chosen, _, cancelled, err := chooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
 		return exitErr
@@ -68,7 +78,6 @@ func runInstall(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
-	host, port := splitRelayHostPort(*relay)
 	cfgPath := filepath.Join(home, ".ssh", "config")
 	binPath := filepath.Join(env.CacheDir(), selfupdate.BinaryName())
 
