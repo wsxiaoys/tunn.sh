@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -1094,105 +1095,107 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			_ = pc.Close()
 		})
 
-		probeEntered := make(chan struct{})
-		probeRelease := make(chan struct{})
-		call1 := &gatedRelayCall{
-			entered: make(chan struct{}),
-			release: make(chan struct{}),
-			exited:  make(chan struct{}),
-			err:     context.Canceled,
-		}
-		call2 := &gatedRelayCall{
-			entered: make(chan struct{}),
-			release: make(chan struct{}),
-			exited:  make(chan struct{}),
-			err:     errors.New("target offline"),
-		}
-		tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
-		r := &runner{
-			cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
-			transport: tr,
-			pc:        pc,
-			tr:        trQUIC,
-			tlsx:      &tls.Config{},
-			dialFn: func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
-				close(probeEntered)
-				<-probeRelease
-				return nil, errors.New("probe failed")
-			},
-		}
-
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		err1Ch := make(chan error, 1)
-		go func() {
-			_, err := r.race(ctx1, peer{})
-			err1Ch <- err
-		}()
-		select {
-		case <-call1.entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("race 1 DialRelay never started")
-		}
-		cancel1()
-		select {
-		case err := <-err1Ch:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("race 1 err = %v, want context.Canceled", err)
+		synctest.Test(t, func(t *testing.T) {
+			probeEntered := make(chan struct{})
+			probeRelease := make(chan struct{})
+			call1 := &gatedRelayCall{
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+				exited:  make(chan struct{}),
+				err:     context.Canceled,
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("race 1 did not exit on cancel")
-		}
+			call2 := &gatedRelayCall{
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+				exited:  make(chan struct{}),
+				err:     errors.New("target offline"),
+			}
+			tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
+			r := &runner{
+				cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+				transport: tr,
+				pc:        pc,
+				tr:        trQUIC,
+				tlsx:      &tls.Config{},
+				dialFn: func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
+					close(probeEntered)
+					<-probeRelease
+					return nil, errors.New("probe failed")
+				},
+			}
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel2()
-		err2Ch := make(chan error, 1)
-		go func() {
-			_, err := r.race(ctx2, peer{cands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}})
-			err2Ch <- err
-		}()
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			err1Ch := make(chan error, 1)
+			go func() {
+				_, err := r.race(ctx1, peer{})
+				err1Ch <- err
+			}()
+			select {
+			case <-call1.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 1 DialRelay never started")
+			}
+			cancel1()
+			select {
+			case err := <-err1Ch:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("race 1 err = %v, want context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 1 did not exit on cancel")
+			}
 
-		select {
-		case <-probeEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("race 2 probe never started")
-		}
-		select {
-		case <-call2.entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("race 2 DialRelay never started")
-		}
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel2()
+			err2Ch := make(chan error, 1)
+			go func() {
+				_, err := r.race(ctx2, peer{cands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}})
+				err2Ch <- err
+			}()
 
-		// Race 2's DialRelay fails first with "target offline" while its probe is
-		// still in flight; wait for its raceRun to record relayErr.
-		close(call2.release)
-		select {
-		case <-call2.exited:
-		case <-time.After(2 * time.Second):
-			t.Fatal("race 2 DialRelay did not exit")
-		}
-		eventually(t, 2*time.Second, "race 2 relayErr recorded", func() bool {
-			run := r.curRun.Load()
-			return run != nil && run.relayFailure() != nil
+			select {
+			case <-probeEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 2 probe never started")
+			}
+			select {
+			case <-call2.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 2 DialRelay never started")
+			}
+
+			// Race 2's DialRelay fails first with "target offline" while its probe is
+			// still in flight; wait for its raceRun to record relayErr.
+			close(call2.release)
+			select {
+			case <-call2.exited:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 2 DialRelay did not exit")
+			}
+			eventually(t, 2*time.Second, "race 2 relayErr recorded", func() bool {
+				run := r.curRun.Load()
+				return run != nil && run.relayFailure() != nil
+			})
+
+			// Now Race 1's delayed DialRelay exits with context.Canceled: it must not
+			// clobber Race 2's "target offline" error.
+			close(call1.release)
+			select {
+			case <-call1.exited:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 1 DialRelay did not exit")
+			}
+			synctest.Wait()
+
+			close(probeRelease)
+			select {
+			case err := <-err2Ch:
+				if err == nil || err.Error() != "target offline" {
+					t.Fatalf("race 2 err = %v, want %q", err, "target offline")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 2 did not finish")
+			}
 		})
-
-		// Now Race 1's delayed DialRelay exits with context.Canceled: it must not
-		// clobber Race 2's "target offline" error.
-		close(call1.release)
-		select {
-		case <-call1.exited:
-		case <-time.After(2 * time.Second):
-			t.Fatal("race 1 DialRelay did not exit")
-		}
-		time.Sleep(20 * time.Millisecond)
-
-		close(probeRelease)
-		select {
-		case err := <-err2Ch:
-			if err == nil || err.Error() != "target offline" {
-				t.Fatalf("race 2 err = %v, want %q", err, "target offline")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("race 2 did not finish")
-		}
 	})
 }
