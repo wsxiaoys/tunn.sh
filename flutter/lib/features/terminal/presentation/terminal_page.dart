@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
@@ -8,6 +9,7 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
+import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
@@ -72,6 +74,9 @@ class TerminalPage extends StatefulWidget {
     this.draftStore,
     this.uploadFilePicker,
     this.onOpenBrowserUrl,
+    this.blockedTargets,
+    this.onSelectBlockedTarget,
+    this.nextBlockedPillDuration = const Duration(seconds: 7),
     super.key,
   });
 
@@ -84,6 +89,17 @@ class TerminalPage extends StatefulWidget {
   /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
   /// tap on a printed URL does nothing.
   final ValueChanged<String>? onOpenBrowserUrl;
+
+  /// Ordered list of other `blocked` agents in the room (excluding the
+  /// currently viewed `(node, tab)`), surfaced as a floating "Next blocked"
+  /// pill above the keyboard/keypad while blocked and right after unblocking.
+  final ValueListenable<List<BlockedAgentTarget>>? blockedTargets;
+
+  /// Jumps directly to a blocked agent target (same-node tab or cross-node).
+  final ValueChanged<BlockedAgentTarget>? onSelectBlockedTarget;
+
+  /// Auto-dismiss timeout for the post-unblock "Next blocked" pill.
+  final Duration nextBlockedPillDuration;
 
   @override
   State<TerminalPage> createState() => _TerminalPageState();
@@ -118,11 +134,30 @@ class _TerminalPageState extends State<TerminalPage>
   // Monotonic counter incremented on every terminal tap and session/tab switch
   // so stale in-flight SFTP stat lookups are discarded.
   int _tapResolutionGeneration = 0;
+  bool _showNextBlockedPill = false;
+  Timer? _nextBlockedPillTimer;
+  String? _dismissedWhileBlockedScopeKey;
+  bool _lastKeyboardUp = false;
+  bool _isSyncingDraft = false;
+  String _lastComposeText = '';
+  late Listenable _paneListenable;
+
+  List<BlockedAgentTarget> get _currentBlockedTargets =>
+      widget.blockedTargets?.value ?? const <BlockedAgentTarget>[];
+
+  Listenable _buildPaneListenable() {
+    final targets = widget.blockedTargets;
+    if (targets == null) {
+      return widget.workspace;
+    }
+    return Listenable.merge([widget.workspace, targets]);
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _paneListenable = _buildPaneListenable();
     _draftBinder = TerminalComposeDraftBinder(
       composeController: _composeController,
       isMounted: () => mounted,
@@ -130,10 +165,21 @@ class _TerminalPageState extends State<TerminalPage>
     );
     unawaited(WakelockPlus.enable());
     _focusNode.addListener(_handleFocusNodeChanged);
+    _composeController.addListener(_handleComposeControllerChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
-    _wasActiveTabBlocked =
-        widget.workspace.activeSession?.isActiveTabBlocked ?? false;
-    _draftBinder.initialize(widget.workspace.activeSession);
+    widget.blockedTargets?.addListener(_handleBlockedTargetsChanged);
+    final initialActive = widget.workspace.activeSession;
+    _wasActiveTabBlocked = initialActive?.isActiveTabBlocked ?? false;
+    _lastScopeKey = initialActive == null
+        ? null
+        : TerminalComposeDraftBinder.scopeKeyOf(initialActive);
+    _isSyncingDraft = true;
+    try {
+      _draftBinder.initialize(initialActive);
+    } finally {
+      _isSyncingDraft = false;
+      _lastComposeText = _composeController.text;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final active = widget.workspace.activeSession;
@@ -142,7 +188,13 @@ class _TerminalPageState extends State<TerminalPage>
       _lastScopeKey = active == null
           ? null
           : TerminalComposeDraftBinder.scopeKeyOf(active);
-      _draftBinder.ensureInitializedFor(active);
+      _isSyncingDraft = true;
+      try {
+        _draftBinder.ensureInitializedFor(active);
+      } finally {
+        _isSyncingDraft = false;
+        _lastComposeText = _composeController.text;
+      }
       if (active != null && _takePendingSnapToBottom(active)) {
         _snapTerminalToBottom();
       }
@@ -162,7 +214,16 @@ class _TerminalPageState extends State<TerminalPage>
     if (oldWidget.workspace != widget.workspace) {
       oldWidget.workspace.removeListener(_handleWorkspaceChanged);
       widget.workspace.addListener(_handleWorkspaceChanged);
+      _paneListenable = _buildPaneListenable();
       _handleWorkspaceChanged();
+    }
+    if (oldWidget.blockedTargets != widget.blockedTargets) {
+      oldWidget.blockedTargets?.removeListener(_handleBlockedTargetsChanged);
+      widget.blockedTargets?.addListener(_handleBlockedTargetsChanged);
+      _paneListenable = _buildPaneListenable();
+      if (_showNextBlockedPill && _currentBlockedTargets.isEmpty) {
+        _dismissNextBlockedPill();
+      }
     }
     if (oldWidget.draftStore != widget.draftStore) {
       _draftBinder.replaceStore(widget.draftStore);
@@ -186,8 +247,12 @@ class _TerminalPageState extends State<TerminalPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     unawaited(WakelockPlus.disable());
+    _nextBlockedPillTimer?.cancel();
+    _nextBlockedPillTimer = null;
     _focusNode.removeListener(_handleFocusNodeChanged);
+    _composeController.removeListener(_handleComposeControllerChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
+    widget.blockedTargets?.removeListener(_handleBlockedTargetsChanged);
     _draftBinder.dispose();
     _focusedSession?.notifyBlur();
     _scrollToBottomSignal.dispose();
@@ -200,7 +265,75 @@ class _TerminalPageState extends State<TerminalPage>
   void _handleFocusNodeChanged() {
     if (_focusNode.hasFocus) {
       widget.workspace.activeSession?.notifyFocus(force: true);
+      if (_showNextBlockedPill) {
+        _dismissNextBlockedPill();
+      }
     }
+  }
+
+  void _handleComposeControllerChanged() {
+    final text = _composeController.text;
+    final changed = text != _lastComposeText;
+    _lastComposeText = text;
+    if (changed && !_isSyncingDraft && _showNextBlockedPill && text.isNotEmpty) {
+      _dismissNextBlockedPill();
+    }
+  }
+
+  void _handleBlockedTargetsChanged() {
+    if (_showNextBlockedPill && _currentBlockedTargets.isEmpty) {
+      _dismissNextBlockedPill();
+    }
+  }
+
+  void _showPostUnblockPill() {
+    _nextBlockedPillTimer?.cancel();
+    _nextBlockedPillTimer = Timer(
+      widget.nextBlockedPillDuration,
+      _dismissNextBlockedPill,
+    );
+    if (!_showNextBlockedPill && mounted) {
+      setState(() => _showNextBlockedPill = true);
+    }
+  }
+
+  void _dismissNextBlockedPill() {
+    _nextBlockedPillTimer?.cancel();
+    _nextBlockedPillTimer = null;
+    if (_showNextBlockedPill && mounted) {
+      setState(() => _showNextBlockedPill = false);
+    } else {
+      _showNextBlockedPill = false;
+    }
+  }
+
+  void _handleDismissNextBlockedPill() {
+    final active = widget.workspace.activeSession;
+    final dismissForBlockedScope =
+        active != null && active.isActiveTabBlocked
+        ? TerminalComposeDraftBinder.scopeKeyOf(active)
+        : null;
+    _nextBlockedPillTimer?.cancel();
+    _nextBlockedPillTimer = null;
+    if (mounted) {
+      setState(() {
+        _showNextBlockedPill = false;
+        if (dismissForBlockedScope != null) {
+          _dismissedWhileBlockedScopeKey = dismissForBlockedScope;
+        }
+      });
+    } else {
+      _showNextBlockedPill = false;
+      if (dismissForBlockedScope != null) {
+        _dismissedWhileBlockedScopeKey = dismissForBlockedScope;
+      }
+    }
+  }
+
+  void _handleSelectBlockedTarget(BlockedAgentTarget target) {
+    _dismissedWhileBlockedScopeKey = null;
+    _dismissNextBlockedPill();
+    widget.onSelectBlockedTarget?.call(target);
   }
 
   bool _takePendingSnapToBottom(TerminalSessionController session) {
@@ -230,6 +363,8 @@ class _TerminalPageState extends State<TerminalPage>
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
     if (active == null) {
+      _dismissedWhileBlockedScopeKey = null;
+      _dismissNextBlockedPill();
       _wasActiveTabBlocked = false;
       _draftBinder.clearActiveScope();
       return;
@@ -256,16 +391,42 @@ class _TerminalPageState extends State<TerminalPage>
         _blockedScopeKey = null;
       });
     }
-    _draftBinder.syncScope(active);
+    _isSyncingDraft = true;
+    try {
+      _draftBinder.syncScope(active);
+    } finally {
+      _isSyncingDraft = false;
+      _lastComposeText = _composeController.text;
+    }
     final scopeChanged = _lastScopeKey != null && scopeKey != _lastScopeKey;
+    final sessionChanged =
+        _focusedSession != null && !identical(active, _focusedSession);
+    final wasBlocked = _wasActiveTabBlocked;
     _lastScopeKey = scopeKey;
     if (scopeChanged || active != _focusedSession) {
       _tapResolutionGeneration += 1;
     }
+    if (scopeChanged || sessionChanged || !blocked) {
+      _dismissedWhileBlockedScopeKey = null;
+    }
+    if (scopeChanged ||
+        sessionChanged ||
+        blocked ||
+        active.isSwitchingTab ||
+        !active.isConnected) {
+      _dismissNextBlockedPill();
+    } else if (wasBlocked &&
+        !blocked &&
+        active.isConnected &&
+        !_lastKeyboardUp &&
+        _currentBlockedTargets.isNotEmpty &&
+        widget.onSelectBlockedTarget != null) {
+      _showPostUnblockPill();
+    }
     final snapRequested = _takePendingSnapToBottom(active);
     final shouldDismissForBlocked =
         blocked &&
-        (!_wasActiveTabBlocked ||
+        (!wasBlocked ||
             scopeChanged ||
             active != _focusedSession ||
             snapRequested);
@@ -574,9 +735,17 @@ class _TerminalPageState extends State<TerminalPage>
         // Read the raw view insets above the Scaffold: the Scaffold strips the
         // bottom inset from its body, so a descendant would always read 0.
         final keyboardUp = MediaQuery.viewInsetsOf(context).bottom > 0;
+        _lastKeyboardUp = keyboardUp;
+        if (keyboardUp && _showNextBlockedPill) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _lastKeyboardUp) {
+              _dismissNextBlockedPill();
+            }
+          });
+        }
         return Scaffold(
           body: ListenableBuilder(
-            listenable: widget.workspace,
+            listenable: _paneListenable,
             builder: (context, _) {
               final activeSession = widget.workspace.activeSession;
               final brightness = Theme.of(context).brightness;
@@ -592,6 +761,20 @@ class _TerminalPageState extends State<TerminalPage>
               }
 
               final inputLineActive = _effectiveInputLineMode(activeSession);
+              final blockedTargets = _currentBlockedTargets;
+              final activeScopeKey = TerminalComposeDraftBinder.scopeKeyOf(
+                activeSession,
+              );
+              final showWhileBlockedPill =
+                  activeSession.isActiveTabBlocked &&
+                  _dismissedWhileBlockedScopeKey != activeScopeKey;
+              final showNextBlockedPill =
+                  (showWhileBlockedPill || _showNextBlockedPill) &&
+                  !keyboardUp &&
+                  activeSession.isConnected &&
+                  !activeSession.isSwitchingTab &&
+                  blockedTargets.isNotEmpty &&
+                  widget.onSelectBlockedTarget != null;
               return SafeArea(
                 child: Column(
                   children: [
@@ -665,6 +848,13 @@ class _TerminalPageState extends State<TerminalPage>
                         onDismissKeyboard: _dismissKeyboard,
                         onUpload: () =>
                             unawaited(_openUploadFlow(activeSession)),
+                        blockedTargets: blockedTargets,
+                        showNextBlockedPill: showNextBlockedPill,
+                        onSelectBlockedTarget:
+                            widget.onSelectBlockedTarget == null
+                            ? null
+                            : _handleSelectBlockedTarget,
+                        onDismissNextBlockedPill: _handleDismissNextBlockedPill,
                       ),
                     ),
                   ],

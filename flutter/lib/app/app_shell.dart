@@ -44,6 +44,7 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -286,6 +287,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late final RoomWatchCoordinator _watchCoordinator;
   late final InboxCoordinator _inboxCoordinator;
   late final ShellNavigationCoordinator _navigationCoordinator;
+  final ValueNotifier<List<BlockedAgentTarget>> _blockedTargets =
+      ValueNotifier<List<BlockedAgentTarget>>(const <BlockedAgentTarget>[]);
 
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
@@ -357,6 +360,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onTerminalTargetPrepared: () {
         _dismissWatchedTargetAlert();
         _inboxCoordinator.maybeAutoReadViewedTab();
+        _syncBlockedTargets();
       },
       onAgentTargetOpened: (nodeName, tab) {
         _inboxCoordinator.markTabRead(nodeName: nodeName, tab: tab);
@@ -378,7 +382,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.roomController.addListener(_onRoomControllerChanged);
     widget.workspaceController.addListener(_onWorkspaceControllerChanged);
     widget.lockController.addListener(_onLockControllerChanged);
+    _inboxCoordinator.addListener(_syncBlockedTargets);
     _inboxCoordinator.sync();
+    _syncBlockedTargets();
     _watchCoordinator.sync();
   }
 
@@ -455,6 +461,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         if (mounted) {
           _syncBrowserNodes();
           _syncTerminalSnapshots();
+          _syncBlockedTargets();
         }
       });
       _socksSyncCoordinator.sync();
@@ -466,6 +473,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _onWorkspaceControllerChanged,
       );
       widget.workspaceController.addListener(_onWorkspaceControllerChanged);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _syncBlockedTargets();
+        }
+      });
     }
     if (oldWidget.lockController != widget.lockController) {
       oldWidget.lockController.removeListener(_onLockControllerChanged);
@@ -528,7 +540,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void dispose() {
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
+    _inboxCoordinator.removeListener(_syncBlockedTargets);
     _inboxCoordinator.dispose();
+    _blockedTargets.dispose();
     _resumeSlot.dispose();
     widget.pushController?.detachTapHandler(
       _navigationCoordinator.handlePushTap,
@@ -598,6 +612,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_navigationCoordinator.isPreparingTerminalSession) return;
     _dismissWatchedTargetAlert();
     _inboxCoordinator.maybeAutoReadViewedTab();
+    _syncBlockedTargets();
   }
 
   void _onRoomControllerChanged() {
@@ -613,6 +628,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _syncTerminalSnapshots();
     _socksSyncCoordinator.sync();
     _inboxCoordinator.sync();
+    _syncBlockedTargets();
     _syncInAppAlerts();
     _inboxCoordinator.maybeAutoReadViewedTab();
     _navigationCoordinator.flushPendingPushTap();
@@ -638,6 +654,47 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       return;
     }
     widget.workspaceController.syncRoomNodes(room.nodes);
+  }
+
+  void _syncBlockedTargets() {
+    final room = widget.roomController.room;
+    final active = widget.workspaceController.activeSession;
+    final currentTabId = active?.switchingTabId ?? active?.effectiveActiveTabId;
+    final liveSessions = <LiveSessionTabsSnapshot>[
+      for (final session in widget.workspaceController.sessions)
+        if (session.isConnected &&
+            !session.isUsingSnapshotTabs &&
+            session.hasMuxer)
+          LiveSessionTabsSnapshot(
+            nodeName: session.host.name,
+            tabs: session.tabs,
+          ),
+    ];
+    final next = resolveBlockedAgentTargets(
+      room: room,
+      inboxProjection: room == null ? null : _inboxCoordinator.project(room),
+      liveSessions: liveSessions,
+      currentNodeName: active?.host.name,
+      currentTabId: currentTabId,
+    );
+    if (!sameBlockedAgentTargets(_blockedTargets.value, next)) {
+      _blockedTargets.value = next;
+    }
+  }
+
+  void _onSelectBlockedTarget(BlockedAgentTarget target) {
+    _navigationCoordinator.navigateToAgentTarget(
+      nodeName: target.nodeName,
+      tab: target.tab,
+      expectBlocked: true,
+      previewSnippet: target.previewSnippet.isNotEmpty
+          ? target.previewSnippet
+          : null,
+      previewTimestamp: target.previewTimestamp.isNotEmpty
+          ? target.previewTimestamp
+          : null,
+      previewAlertState: AgentState.blocked,
+    );
   }
 
   bool get _isRoomPageVisible =>
@@ -1015,6 +1072,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     });
     _dismissWatchedTargetAlert();
     _inboxCoordinator.maybeAutoReadViewedTab();
+    _syncBlockedTargets();
     final route = MaterialPageRoute<void>(
       builder: (_) => TerminalPage(
         workspace: widget.workspaceController,
@@ -1022,6 +1080,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         sftpRepository: widget.sftpRepository,
         draftStore: _composeDraftStore,
         onOpenBrowserUrl: _openTerminalUrl,
+        blockedTargets: _blockedTargets,
+        onSelectBlockedTarget: _onSelectBlockedTarget,
       ),
     );
     _terminalRoute = route;
