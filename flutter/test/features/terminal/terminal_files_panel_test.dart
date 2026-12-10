@@ -189,11 +189,7 @@ void main() {
       addTearDown(session.dispose);
       final inserted = <String>[];
 
-      await _pumpPanel(
-        tester,
-        session: session,
-        onInsertPath: inserted.add,
-      );
+      await _pumpPanel(tester, session: session, onInsertPath: inserted.add);
 
       await tester.tap(find.byTooltip('Insert path'));
       await tester.pump();
@@ -294,9 +290,7 @@ void main() {
 
       await _pumpPanel(tester, session: session);
 
-      final eye = tester.getCenter(
-        find.byIcon(Icons.visibility_off_rounded),
-      );
+      final eye = tester.getCenter(find.byIcon(Icons.visibility_off_rounded));
       final insert = tester.getCenter(find.byIcon(Icons.input_rounded).first);
       expect((eye.dx - insert.dx).abs(), lessThan(0.5));
     });
@@ -563,7 +557,10 @@ void main() {
       // Frame 0 after the tap: the diff view's header is up, with a loader,
       // although `git diff` has not answered yet.
       expect(find.byType(TerminalDiffView), findsOneWidget);
-      expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('terminal-diff-loading')),
+        findsOneWidget,
+      );
       expect(find.byTooltip('Back'), findsOneWidget);
       expect(find.text('a.txt'), findsAtLeastNWidgets(1));
 
@@ -759,9 +756,7 @@ void main() {
         tree: {
           '/f': [_file('/f/a.txt', 'a.txt', size: 8)],
         },
-        files: {
-          '/f/a.txt': Uint8List.fromList(utf8.encode('one\ntwo\n')),
-        },
+        files: {'/f/a.txt': Uint8List.fromList(utf8.encode('one\ntwo\n'))},
       );
 
       await _pumpViewer(tester, sftp: sftp, path: '/f/a.txt', name: 'a.txt');
@@ -790,13 +785,16 @@ void main() {
       final sftp = _FakeSftp(
         home: '/f',
         tree: {
-          '/f': [
-            _file('/f/big.bin', 'big.bin', size: previewMaxBytes + 1),
-          ],
+          '/f': [_file('/f/big.bin', 'big.bin', size: previewMaxBytes + 1)],
         },
       );
 
-      await _pumpViewer(tester, sftp: sftp, path: '/f/big.bin', name: 'big.bin');
+      await _pumpViewer(
+        tester,
+        sftp: sftp,
+        path: '/f/big.bin',
+        name: 'big.bin',
+      );
 
       expect(find.text('File too large to preview'), findsOneWidget);
     });
@@ -931,6 +929,112 @@ void main() {
       expect(find.textContaining('does not expose files'), findsOneWidget);
       expect(find.textContaining('Not connected to a node.'), findsNothing);
     });
+
+    testWidgets(
+      'auto-refreshes when connection completes while initial _init() is still in-flight',
+      (tester) async {
+        final sftp = _FakeSftp(
+          home: '/home/u',
+          tree: {
+            '/home/u': [_file('/home/u/README.md', 'README.md')],
+          },
+        );
+        final firstOpenGate = Completer<SftpSession>();
+        final session = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: '/home/u',
+          connected: false,
+          openSftpGate: firstOpenGate.future,
+        );
+        addTearDown(session.dispose);
+
+        await _pumpPanel(tester, session: session, settle: false);
+        await tester.pump();
+
+        // Session connects while the first openSftp is still pending.
+        session.openSftpGate = null;
+        session.setConnected(true);
+        await tester.pump();
+
+        // Now the stale pre-connect openSftp fails.
+        firstOpenGate.completeError(
+          const AppFailure('Not connected to a node.'),
+        );
+        await tester.pumpAndSettle();
+
+        // The queued pending reinit must have retried and loaded README.md.
+        expect(find.textContaining('Not connected to a node.'), findsNothing);
+        expect(find.text('README.md'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Changes tab auto-refreshes from pre-connect exec failure once connected',
+      (tester) async {
+        const cwd = '/home/u/project';
+        final sftp = _FakeSftp(home: '/home/u', tree: {cwd: []});
+        final session = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: cwd,
+          connected: false,
+          execThrows: true,
+          execResults: {
+            statusCmd(cwd): const ExecOutput(
+              stdout: '$cwd\u0000## main\u0000 M app.dart\u0000',
+              stderr: '',
+              exitCode: 0,
+            ),
+          },
+        );
+        addTearDown(session.dispose);
+
+        await _pumpPanel(
+          tester,
+          session: session,
+          tab: TerminalFilesTab.changes,
+        );
+        expect(find.text('Git is unavailable on this node'), findsOneWidget);
+
+        // Connection establishes and exec starts succeeding.
+        session.execThrows = false;
+        session.setConnected(true);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Git is unavailable on this node'), findsNothing);
+        expect(find.text('main'), findsOneWidget);
+        expect(find.text('app.dart'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'auto-refreshes when linkReconnecting recovers from true to false while connected',
+      (tester) async {
+        final sftp = _FakeSftp(
+          home: '/home/u',
+          tree: {
+            '/home/u': [_file('/home/u/README.md', 'README.md')],
+          },
+        );
+        final session = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: '/home/u',
+          linkReconnectingValue: true,
+          openSftpFailures: 1,
+        );
+        addTearDown(session.dispose);
+
+        await _pumpPanel(tester, session: session);
+        expect(find.textContaining('Not connected to a node.'), findsOneWidget);
+        expect(find.text('README.md'), findsNothing);
+
+        // Transport link recovers while isConnected remained true.
+        session.setLinkReconnecting(false);
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('Not connected to a node.'), findsNothing);
+        expect(find.text('README.md'), findsOneWidget);
+      },
+    );
   });
 
   group('initialDirectory and standalone viewers', () {
@@ -951,11 +1055,7 @@ void main() {
       );
       addTearDown(session.dispose);
 
-      await _pumpPanel(
-        tester,
-        session: session,
-        initialDirectory: '/var/log',
-      );
+      await _pumpPanel(tester, session: session, initialDirectory: '/var/log');
 
       expect(find.text('/var/log'), findsOneWidget);
       expect(find.text('app.log'), findsOneWidget);
@@ -1222,6 +1322,7 @@ class _FakeFilesSession extends TerminalSessionController {
     this.execThrows = false,
     this.pendingExec = const {},
     this.connected = true,
+    this.linkReconnectingValue = false,
     this.openSftpFailures = 0,
     this.openSftpGate,
   }) : super(
@@ -1230,11 +1331,11 @@ class _FakeFilesSession extends TerminalSessionController {
        );
 
   final SftpSession sftp;
-  final Future<SftpSession>? openSftpGate;
+  Future<SftpSession>? openSftpGate;
   final String? cwdValue;
   final String muxerValue;
   final Map<String, ExecOutput> execResults;
-  final bool execThrows;
+  bool execThrows;
 
   /// Commands whose reply the test releases itself (a slow `git diff`).
   final Map<String, Future<ExecOutput>> pendingExec;
@@ -1244,6 +1345,9 @@ class _FakeFilesSession extends TerminalSessionController {
 
   /// Whether the session reports itself connected; flip with [setConnected].
   bool connected;
+
+  /// Whether the session reports transport link reconnecting.
+  bool linkReconnectingValue;
 
   /// How many `openSftp()` calls throw before one succeeds (a transient flap).
   int openSftpFailures;
@@ -1256,8 +1360,19 @@ class _FakeFilesSession extends TerminalSessionController {
     notifyListeners();
   }
 
+  void setLinkReconnecting(bool value) {
+    if (linkReconnectingValue == value) {
+      return;
+    }
+    linkReconnectingValue = value;
+    notifyListeners();
+  }
+
   @override
   bool get isConnected => connected;
+
+  @override
+  bool get linkReconnecting => linkReconnectingValue;
 
   @override
   String get muxer => muxerValue;

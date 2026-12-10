@@ -55,12 +55,12 @@ void main() {
         final comments = mockTerminalDevPreviewComments();
         expect(comments.length, 3);
 
-        expect(comments[0].targetKind, TerminalDevPreviewCommentTargetKind.text);
-        expect(comments[0].selectedText, 'ACTIVE TUNNELS');
         expect(
-          comments[0].selector,
-          '.kpi-card[data-metric="tunnels"] .label',
+          comments[0].targetKind,
+          TerminalDevPreviewCommentTargetKind.text,
         );
+        expect(comments[0].selectedText, 'ACTIVE TUNNELS');
+        expect(comments[0].selector, '.kpi-card[data-metric="tunnels"] .label');
         expect(
           comments[0].comment,
           'Shorten label to "TUNNELS" to match mobile density',
@@ -130,59 +130,72 @@ void main() {
       },
     );
 
-    test('TerminalDevPreviewSession.fromUrl and copyWith parse URLs accurately', () {
-      final roomHttp = TerminalDevPreviewSession.fromUrl(
-        'http://workstation-a.tunn:5173/dashboard?tab=latency',
-        fallbackNodeName: 'fallback',
-      );
-      expect(roomHttp, isNotNull);
-      expect(roomHttp!.nodeName, 'workstation-a');
-      expect(roomHttp.port, 5173);
-      expect(roomHttp.path, '/dashboard?tab=latency');
-      expect(roomHttp.url, 'http://workstation-a.tunn:5173/dashboard?tab=latency');
+    test(
+      'TerminalDevPreviewSession.fromUrl and copyWith parse URLs accurately',
+      () {
+        final roomHttp = TerminalDevPreviewSession.fromUrl(
+          'http://workstation-a.tunn:5173/dashboard?tab=latency',
+          fallbackNodeName: 'fallback',
+        );
+        expect(roomHttp, isNotNull);
+        expect(roomHttp!.nodeName, 'workstation-a');
+        expect(roomHttp.port, 5173);
+        expect(roomHttp.path, '/dashboard?tab=latency');
+        expect(
+          roomHttp.url,
+          'http://workstation-a.tunn:5173/dashboard?tab=latency',
+        );
 
-      final roomHttps = TerminalDevPreviewSession.fromUrl(
-        'https://dev-box.tunn/settings',
-        fallbackNodeName: 'fallback',
-      );
-      expect(roomHttps, isNotNull);
-      expect(roomHttps!.nodeName, 'dev-box');
-      expect(roomHttps.port, 443);
-      expect(roomHttps.path, '/settings');
-      expect(roomHttps.url, 'https://dev-box.tunn:443/settings');
+        final roomHttps = TerminalDevPreviewSession.fromUrl(
+          'https://dev-box.tunn/settings',
+          fallbackNodeName: 'fallback',
+        );
+        expect(roomHttps, isNotNull);
+        expect(roomHttps!.nodeName, 'dev-box');
+        expect(roomHttps.port, 443);
+        expect(roomHttps.path, '/settings');
+        expect(roomHttps.url, 'https://dev-box.tunn:443/settings');
 
-      final defaultHttpPort = TerminalDevPreviewSession.fromUrl(
-        'http://dev-box.tunn',
-        fallbackNodeName: 'fallback',
-      );
-      expect(defaultHttpPort, isNotNull);
-      expect(defaultHttpPort!.port, 80);
-      expect(defaultHttpPort.path, '/');
+        final defaultHttpPort = TerminalDevPreviewSession.fromUrl(
+          'http://dev-box.tunn',
+          fallbackNodeName: 'fallback',
+        );
+        expect(defaultHttpPort, isNotNull);
+        expect(defaultHttpPort!.port, 80);
+        expect(defaultHttpPort.path, '/');
 
-      final loopback = TerminalDevPreviewSession.fromUrl(
-        'http://localhost:3000/login',
-        fallbackNodeName: 'laptop',
-      );
-      expect(loopback, isNotNull);
-      expect(loopback!.nodeName, 'laptop');
-      expect(loopback.port, 3000);
-      expect(loopback.path, '/login');
+        final loopback = TerminalDevPreviewSession.fromUrl(
+          'http://localhost:3000/login',
+          fallbackNodeName: 'laptop',
+        );
+        expect(loopback, isNotNull);
+        expect(loopback!.nodeName, 'laptop');
+        expect(loopback.port, 3000);
+        expect(loopback.path, '/login');
 
-      final copied = loopback.copyWith(port: 8080, path: '/home', hmrConnected: false);
-      expect(copied.nodeName, 'laptop');
-      expect(copied.port, 8080);
-      expect(copied.path, '/home');
-      expect(copied.hmrConnected, isFalse);
+        final copied = loopback.copyWith(
+          port: 8080,
+          path: '/home',
+          hmrConnected: false,
+        );
+        expect(copied.nodeName, 'laptop');
+        expect(copied.port, 8080);
+        expect(copied.path, '/home');
+        expect(copied.hmrConnected, isFalse);
 
-      expect(
-        TerminalDevPreviewSession.fromUrl('', fallbackNodeName: 'laptop'),
-        isNull,
-      );
-      expect(
-        TerminalDevPreviewSession.fromUrl('ftp://box.tunn:21/', fallbackNodeName: 'laptop'),
-        isNull,
-      );
-    });
+        expect(
+          TerminalDevPreviewSession.fromUrl('', fallbackNodeName: 'laptop'),
+          isNull,
+        );
+        expect(
+          TerminalDevPreviewSession.fromUrl(
+            'ftp://box.tunn:21/',
+            fallbackNodeName: 'laptop',
+          ),
+          isNull,
+        );
+      },
+    );
 
     test(
       'TerminalFloatingItem supports devPreview defaults and idForDevPreview',
@@ -556,7 +569,9 @@ void main() {
 
         // Remove the element comment (#2) and verify count updates to 2.
         await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.commentRemoveKeyFor('comment-2')),
+          find.byKey(
+            TerminalDevPreviewOverlay.commentRemoveKeyFor('comment-2'),
+          ),
         );
         await tester.pumpAndSettle();
 
@@ -843,17 +858,18 @@ void main() {
                 FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
               ),
               onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory: ({
-                required String initialUrl,
-                required ValueChanged<String>? onUrlChanged,
-              }) {
-                final bridge = _FakeDevPreviewBridge(
-                  initialUrl: initialUrl,
-                  onUrlChanged: onUrlChanged,
-                );
-                createdBridges.add(bridge);
-                return bridge;
-              },
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) {
+                    final bridge = _FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                    );
+                    createdBridges.add(bridge);
+                    return bridge;
+                  },
             ),
           ),
         );
@@ -950,12 +966,15 @@ void main() {
         );
         expect(
           workspace.floatingWindows.itemsForNode('workstation-a').length,
-          1,
+          2,
         );
         expect(
-          workspace.floatingWindows.itemsForNode('workstation-a').single.id,
-          fileId,
+          workspace.floatingWindows
+              .itemsForNode('workstation-a')
+              .map((item) => item.id),
+          containsAll(<String>[previewId, fileId]),
         );
+        expect(workspace.floatingWindows.tucked, isTrue);
 
         // Float again, expand the edge handle, and dismiss the Dev Preview PiP
         // card -> bridge disposed, file card preserved.
@@ -1009,17 +1028,18 @@ void main() {
                 FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
               ),
               onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory: ({
-                required String initialUrl,
-                required ValueChanged<String>? onUrlChanged,
-              }) {
-                final bridge = _FakeDevPreviewBridge(
-                  initialUrl: initialUrl,
-                  onUrlChanged: onUrlChanged,
-                );
-                createdBridges.add(bridge);
-                return bridge;
-              },
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) {
+                    final bridge = _FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                    );
+                    createdBridges.add(bridge);
+                    return bridge;
+                  },
             ),
           ),
         );
@@ -1085,17 +1105,18 @@ void main() {
                 FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
               ),
               onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory: ({
-                required String initialUrl,
-                required ValueChanged<String>? onUrlChanged,
-              }) {
-                final bridge = _FakeDevPreviewBridge(
-                  initialUrl: initialUrl,
-                  onUrlChanged: onUrlChanged,
-                );
-                createdBridges.add(bridge);
-                return bridge;
-              },
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) {
+                    final bridge = _FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                    );
+                    createdBridges.add(bridge);
+                    return bridge;
+                  },
             ),
           ),
         );
@@ -1137,43 +1158,46 @@ void main() {
   });
 
   group('TerminalDevPreviewBridge helpers & scripts', () {
-    test('parseDevPreviewSelectionJson handles null, empty, and invalid inputs', () {
-      expect(
-        parseDevPreviewSelectionJson(
-          null,
-          defaultKind: TerminalDevPreviewCommentTargetKind.text,
-        ),
-        isNull,
-      );
-      expect(
-        parseDevPreviewSelectionJson(
-          '   ',
-          defaultKind: TerminalDevPreviewCommentTargetKind.text,
-        ),
-        isNull,
-      );
-      expect(
-        parseDevPreviewSelectionJson(
-          'null',
-          defaultKind: TerminalDevPreviewCommentTargetKind.text,
-        ),
-        isNull,
-      );
-      expect(
-        parseDevPreviewSelectionJson(
-          '{not-json',
-          defaultKind: TerminalDevPreviewCommentTargetKind.text,
-        ),
-        isNull,
-      );
-      expect(
-        parseDevPreviewSelectionJson(
-          '{"selectedText": "   ", "selector": "h1"}',
-          defaultKind: TerminalDevPreviewCommentTargetKind.text,
-        ),
-        isNull,
-      );
-    });
+    test(
+      'parseDevPreviewSelectionJson handles null, empty, and invalid inputs',
+      () {
+        expect(
+          parseDevPreviewSelectionJson(
+            null,
+            defaultKind: TerminalDevPreviewCommentTargetKind.text,
+          ),
+          isNull,
+        );
+        expect(
+          parseDevPreviewSelectionJson(
+            '   ',
+            defaultKind: TerminalDevPreviewCommentTargetKind.text,
+          ),
+          isNull,
+        );
+        expect(
+          parseDevPreviewSelectionJson(
+            'null',
+            defaultKind: TerminalDevPreviewCommentTargetKind.text,
+          ),
+          isNull,
+        );
+        expect(
+          parseDevPreviewSelectionJson(
+            '{not-json',
+            defaultKind: TerminalDevPreviewCommentTargetKind.text,
+          ),
+          isNull,
+        );
+        expect(
+          parseDevPreviewSelectionJson(
+            '{"selectedText": "   ", "selector": "h1"}',
+            defaultKind: TerminalDevPreviewCommentTargetKind.text,
+          ),
+          isNull,
+        );
+      },
+    );
 
     test('parseDevPreviewSelectionJson parses text and element payloads', () {
       final textSelection = parseDevPreviewSelectionJson(
@@ -1211,26 +1235,29 @@ void main() {
       );
     });
 
-    test('parseDevPreviewSelectionJson handles double-encoded JSON and defaults', () {
-      final inner = jsonEncode(<String, Object?>{
-        'selectedText': 'Header title',
-        'selector': '',
-      });
-      final doubleEncoded = jsonEncode(inner);
+    test(
+      'parseDevPreviewSelectionJson handles double-encoded JSON and defaults',
+      () {
+        final inner = jsonEncode(<String, Object?>{
+          'selectedText': 'Header title',
+          'selector': '',
+        });
+        final doubleEncoded = jsonEncode(inner);
 
-      final parsed = parseDevPreviewSelectionJson(
-        doubleEncoded,
-        defaultKind: TerminalDevPreviewCommentTargetKind.element,
-      );
-      expect(
-        parsed,
-        const TerminalDevPreviewSelection(
-          selectedText: 'Header title',
-          selector: 'document',
-          targetKind: TerminalDevPreviewCommentTargetKind.element,
-        ),
-      );
-    });
+        final parsed = parseDevPreviewSelectionJson(
+          doubleEncoded,
+          defaultKind: TerminalDevPreviewCommentTargetKind.element,
+        );
+        expect(
+          parsed,
+          const TerminalDevPreviewSelection(
+            selectedText: 'Header title',
+            selector: 'document',
+            targetKind: TerminalDevPreviewCommentTargetKind.element,
+          ),
+        );
+      },
+    );
 
     test('JS script constants are non-empty self-invoking functions', () {
       for (final script in const <String>[
@@ -1266,138 +1293,141 @@ void main() {
       }
     }
 
-    test('delegates navigation, snapshot, selection, picker, and cleans up on dispose', () async {
-      const viewId = 42;
-      addTearDown(() => clearChannels(viewId));
+    test(
+      'delegates navigation, snapshot, selection, picker, and cleans up on dispose',
+      () async {
+        const viewId = 42;
+        addTearDown(() => clearChannels(viewId));
 
-      final calls = <(String, List<Object?>?)>[];
-      final png = Uint8List.fromList(<int>[137, 80, 78, 71]);
+        final calls = <(String, List<Object?>?)>[];
+        final png = Uint8List.fromList(<int>[137, 80, 78, 71]);
 
-      for (final method in const <String>[
-        'loadUrl',
-        'reload',
-        'evaluateJavaScript',
-        'takeSnapshot',
-      ]) {
-        messenger.setMockMessageHandler(hostChannel(viewId, method), (
-          message,
-        ) async {
-          final decoded = message == null
-              ? null
-              : TunnBrowserHostApi.pigeonChannelCodec.decodeMessage(message)
-                    as List<Object?>?;
-          calls.add((method, decoded));
-          if (method == 'takeSnapshot') {
-            return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
-              <Object?>[png],
-            );
-          }
-          if (method == 'evaluateJavaScript') {
-            final script = decoded?.first as String? ?? '';
-            if (script == devPreviewReadSelectionJs) {
+        for (final method in const <String>[
+          'loadUrl',
+          'reload',
+          'evaluateJavaScript',
+          'takeSnapshot',
+        ]) {
+          messenger.setMockMessageHandler(hostChannel(viewId, method), (
+            message,
+          ) async {
+            final decoded = message == null
+                ? null
+                : TunnBrowserHostApi.pigeonChannelCodec.decodeMessage(message)
+                      as List<Object?>?;
+            calls.add((method, decoded));
+            if (method == 'takeSnapshot') {
               return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
-                <Object?>[
-                  jsonEncode(<String, Object?>{
-                    'selectedText': 'Latency',
-                    'selector': 'h2.title',
-                    'targetKind': 'text',
-                  }),
-                ],
+                <Object?>[png],
               );
             }
-            if (script == devPreviewConsumePickedElementJs) {
+            if (method == 'evaluateJavaScript') {
+              final script = decoded?.first as String? ?? '';
+              if (script == devPreviewReadSelectionJs) {
+                return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
+                  <Object?>[
+                    jsonEncode(<String, Object?>{
+                      'selectedText': 'Latency',
+                      'selector': 'h2.title',
+                      'targetKind': 'text',
+                    }),
+                  ],
+                );
+              }
+              if (script == devPreviewConsumePickedElementJs) {
+                return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
+                  <Object?>[
+                    jsonEncode(<String, Object?>{
+                      'selectedText': '<section> Chart',
+                      'selector': 'section.chart',
+                      'targetKind': 'element',
+                    }),
+                  ],
+                );
+              }
               return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
-                <Object?>[
-                  jsonEncode(<String, Object?>{
-                    'selectedText': '<section> Chart',
-                    'selector': 'section.chart',
-                    'targetKind': 'element',
-                  }),
-                ],
+                <Object?>['ok'],
               );
             }
             return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
-              <Object?>['ok'],
+              <Object?>[null],
             );
-          }
-          return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
-            <Object?>[null],
-          );
-        });
-      }
+          });
+        }
 
-      final observedUrls = <String>[];
-      final controller = NativeBrowserController();
-      controller.attach(viewId);
-      addTearDown(controller.dispose);
+        final observedUrls = <String>[];
+        final controller = NativeBrowserController();
+        controller.attach(viewId);
+        addTearDown(controller.dispose);
 
-      final bridge = TerminalDevPreviewNativeBridge(
-        initialUrl: 'http://workstation-a.tunn:5173/dashboard',
-        onUrlChanged: observedUrls.add,
-        controller: controller,
-      );
+        final bridge = TerminalDevPreviewNativeBridge(
+          initialUrl: 'http://workstation-a.tunn:5173/dashboard',
+          onUrlChanged: observedUrls.add,
+          controller: controller,
+        );
 
-      // Push navigation state via FlutterApi channel and verify deduping.
-      Future<void> emitNav(String url) => messenger.handlePlatformMessage(
-        flutterChannel(viewId, 'onNavigationState'),
-        TunnBrowserFlutterApi.pigeonChannelCodec.encodeMessage(<Object?>[
-          BridgeBrowserNavigationState(
-            url: url,
-            title: 'App',
-            canGoBack: false,
-            canGoForward: false,
-            isLoading: false,
-            progress: 1.0,
+        // Push navigation state via FlutterApi channel and verify deduping.
+        Future<void> emitNav(String url) => messenger.handlePlatformMessage(
+          flutterChannel(viewId, 'onNavigationState'),
+          TunnBrowserFlutterApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            BridgeBrowserNavigationState(
+              url: url,
+              title: 'App',
+              canGoBack: false,
+              canGoForward: false,
+              isLoading: false,
+              progress: 1.0,
+            ),
+          ]),
+          (_) {},
+        );
+
+        await emitNav('http://workstation-a.tunn:5173/settings');
+        await emitNav('http://workstation-a.tunn:5173/settings');
+        expect(observedUrls, ['http://workstation-a.tunn:5173/settings']);
+
+        await bridge.loadUrl('http://workstation-a.tunn:5173/logs');
+        await bridge.reload();
+        expect(await bridge.takeSnapshot(), png);
+
+        final textSel = await bridge.readTextSelection();
+        expect(
+          textSel,
+          const TerminalDevPreviewSelection(
+            selectedText: 'Latency',
+            selector: 'h2.title',
+            targetKind: TerminalDevPreviewCommentTargetKind.text,
           ),
-        ]),
-        (_) {},
-      );
+        );
 
-      await emitNav('http://workstation-a.tunn:5173/settings');
-      await emitNav('http://workstation-a.tunn:5173/settings');
-      expect(observedUrls, ['http://workstation-a.tunn:5173/settings']);
+        await bridge.setElementPickerEnabled(true);
+        final picked = await bridge.consumePickedElement();
+        expect(
+          picked,
+          const TerminalDevPreviewSelection(
+            selectedText: '<section> Chart',
+            selector: 'section.chart',
+            targetKind: TerminalDevPreviewCommentTargetKind.element,
+          ),
+        );
+        await bridge.setElementPickerEnabled(false);
 
-      await bridge.loadUrl('http://workstation-a.tunn:5173/logs');
-      await bridge.reload();
-      expect(await bridge.takeSnapshot(), png);
+        expect(calls.map((c) => c.$1), [
+          'loadUrl',
+          'reload',
+          'takeSnapshot',
+          'evaluateJavaScript',
+          'evaluateJavaScript',
+          'evaluateJavaScript',
+          'evaluateJavaScript',
+        ]);
 
-      final textSel = await bridge.readTextSelection();
-      expect(
-        textSel,
-        const TerminalDevPreviewSelection(
-          selectedText: 'Latency',
-          selector: 'h2.title',
-          targetKind: TerminalDevPreviewCommentTargetKind.text,
-        ),
-      );
-
-      await bridge.setElementPickerEnabled(true);
-      final picked = await bridge.consumePickedElement();
-      expect(
-        picked,
-        const TerminalDevPreviewSelection(
-          selectedText: '<section> Chart',
-          selector: 'section.chart',
-          targetKind: TerminalDevPreviewCommentTargetKind.element,
-        ),
-      );
-      await bridge.setElementPickerEnabled(false);
-
-      expect(calls.map((c) => c.$1), [
-        'loadUrl',
-        'reload',
-        'takeSnapshot',
-        'evaluateJavaScript',
-        'evaluateJavaScript',
-        'evaluateJavaScript',
-        'evaluateJavaScript',
-      ]);
-
-      await bridge.dispose();
-      // Subsequent navigation events must not fire onUrlChanged after dispose.
-      await emitNav('http://workstation-a.tunn:5173/after-dispose');
-      expect(observedUrls, ['http://workstation-a.tunn:5173/settings']);
-    });
+        await bridge.dispose();
+        // Subsequent navigation events must not fire onUrlChanged after dispose.
+        await emitNav('http://workstation-a.tunn:5173/after-dispose');
+        expect(observedUrls, ['http://workstation-a.tunn:5173/settings']);
+      },
+    );
 
     testWidgets(
       '_bootstrapProxy failure exits loading spinner into error state and endpointListenable change triggers updateProxy',
@@ -1420,9 +1450,9 @@ void main() {
           if (decoded != null && decoded.isNotEmpty) {
             updatedProxies.add(decoded.first! as BridgeBrowserProxyConfig);
           }
-          return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(
-            <Object?>[null],
-          );
+          return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            null,
+          ]);
         });
 
         final bootstrapCompleter = Completer<TunnSocksEndpoint>();
@@ -1443,7 +1473,9 @@ void main() {
         addTearDown(bridge.dispose);
 
         await tester.pumpWidget(
-          MaterialApp(home: Scaffold(body: Builder(builder: bridge.buildView))),
+          MaterialApp(
+            home: Scaffold(body: Builder(builder: bridge.buildView)),
+          ),
         );
 
         // Initially shows loading spinner while ensureProxy is pending.
@@ -1525,7 +1557,9 @@ void main() {
         expect(reloadCallbackCount, 1);
 
         // Comment reads text selection from bridge.
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.commentButtonKey));
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
+        );
         await tester.pumpAndSettle();
         expect(find.text('"Deploy now"'), findsOneWidget);
         expect(find.text('button#deploy'), findsOneWidget);
@@ -1534,7 +1568,9 @@ void main() {
         await tester.tap(find.text('Cancel'));
         await tester.pumpAndSettle();
         bridge.nextTextSelection = null;
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.commentButtonKey));
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
+        );
         await tester.pumpAndSettle();
         expect(find.text('"/dashboard"'), findsOneWidget);
         expect(
@@ -1658,7 +1694,18 @@ void main() {
         );
         final createdBridges = <_FakeDevPreviewBridge>[];
         final fakePng = Uint8List.fromList(<int>[
-          137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
+          137,
+          80,
+          78,
+          71,
+          13,
+          10,
+          26,
+          10,
+          0,
+          0,
+          0,
+          13,
         ]);
 
         await tester.pumpWidget(
@@ -1668,18 +1715,19 @@ void main() {
               themeController: themeController,
               sftpRepository: FakeSftpRepository(fakeSftp),
               onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory: ({
-                required String initialUrl,
-                required ValueChanged<String>? onUrlChanged,
-              }) {
-                final bridge = _FakeDevPreviewBridge(
-                  initialUrl: initialUrl,
-                  onUrlChanged: onUrlChanged,
-                  snapshotBytes: fakePng,
-                );
-                createdBridges.add(bridge);
-                return bridge;
-              },
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) {
+                    final bridge = _FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                      snapshotBytes: fakePng,
+                    );
+                    createdBridges.add(bridge);
+                    return bridge;
+                  },
             ),
           ),
         );
@@ -1733,13 +1781,16 @@ void main() {
         expect(floated.isDevPreview, isTrue);
         expect(floated.cachedImageBytes, fakePng);
 
-        // Restore by tapping the PiP card.
-        await tester.tap(find.byKey(TerminalFloatingDock.cardKeyFor(previewId)));
+        // Restore by tapping the PiP card (item remains floated in dock).
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
+        );
         await tester.pumpAndSettle();
 
         expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
         expect(createdBridges.length, 1);
-        expect(workspace.floatingWindows.hasItemsForNode('box'), isFalse);
+        expect(workspace.floatingWindows.hasItemsForNode('box'), isTrue);
+        expect(workspace.floatingWindows.tucked, isTrue);
 
         // Send a unified comment queue containing text + screenshot bytes via
         // the mounted overlay's onSendComments callback and verify SFTP upload,
@@ -1783,12 +1834,25 @@ void main() {
         );
 
         // Formatted prompt was delivered to the active terminal session.
-        final sentStrings = terminalSession.sent.map(String.fromCharCodes).toList();
+        final sentStrings = terminalSession.sent
+            .map(String.fromCharCodes)
+            .toList();
         expect(sentStrings, isNotEmpty);
         final prompt = sentStrings.first;
-        expect(prompt, contains('Inline UI comments on http://box.tunn:5173/dashboard:'));
-        expect(prompt, contains('1. [Text] "Hero title" (h1.hero): Tighten line height'));
-        expect(prompt, contains('2. [Screenshot] Annotated screenshot (/dashboard): Annotated viewport screenshot'));
+        expect(
+          prompt,
+          contains('Inline UI comments on http://box.tunn:5173/dashboard:'),
+        );
+        expect(
+          prompt,
+          contains('1. [Text] "Hero title" (h1.hero): Tighten line height'),
+        );
+        expect(
+          prompt,
+          contains(
+            '2. [Screenshot] Annotated screenshot (/dashboard): Annotated viewport screenshot',
+          ),
+        );
         expect(prompt, contains('  Image: $uploadedPath'));
         expect(tester.takeException(), isNull);
       },
@@ -1816,7 +1880,18 @@ void main() {
         );
 
         final fakePng = Uint8List.fromList(<int>[
-          137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
+          137,
+          80,
+          78,
+          71,
+          13,
+          10,
+          26,
+          10,
+          0,
+          0,
+          0,
+          13,
         ]);
 
         await tester.pumpWidget(
@@ -1826,14 +1901,15 @@ void main() {
               themeController: themeController,
               sftpRepository: ThrowingSftpRepository(),
               onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory: ({
-                required String initialUrl,
-                required ValueChanged<String>? onUrlChanged,
-              }) => _FakeDevPreviewBridge(
-                initialUrl: initialUrl,
-                onUrlChanged: onUrlChanged,
-                snapshotBytes: fakePng,
-              ),
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) => _FakeDevPreviewBridge(
+                    initialUrl: initialUrl,
+                    onUrlChanged: onUrlChanged,
+                    snapshotBytes: fakePng,
+                  ),
             ),
           ),
         );
@@ -1903,7 +1979,18 @@ void main() {
 
         final createdBridges = <_FakeDevPreviewBridge>[];
         final fakePng = Uint8List.fromList(<int>[
-          137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
+          137,
+          80,
+          78,
+          71,
+          13,
+          10,
+          26,
+          10,
+          0,
+          0,
+          0,
+          13,
         ]);
 
         await tester.pumpWidget(
@@ -1916,18 +2003,19 @@ void main() {
               ),
               onOpenBrowserUrl: (_) {},
               screenshotEvents: screenshotController.stream,
-              devPreviewBridgeFactory: ({
-                required String initialUrl,
-                required ValueChanged<String>? onUrlChanged,
-              }) {
-                final bridge = _FakeDevPreviewBridge(
-                  initialUrl: initialUrl,
-                  onUrlChanged: onUrlChanged,
-                  snapshotBytes: fakePng,
-                );
-                createdBridges.add(bridge);
-                return bridge;
-              },
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) {
+                    final bridge = _FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                      snapshotBytes: fakePng,
+                    );
+                    createdBridges.add(bridge);
+                    return bridge;
+                  },
             ),
           ),
         );
@@ -1994,7 +2082,9 @@ void main() {
         await tester.pumpAndSettle();
 
         // Add a new comment after remounting (as happens after delete -> float -> restore).
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.commentButtonKey));
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
+        );
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(TerminalDevPreviewOverlay.inlineCommentInputKey),
@@ -2016,11 +2106,199 @@ void main() {
         );
         await tester.pumpAndSettle();
         await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.commentRemoveKeyFor('comment-2')),
+          find.byKey(
+            TerminalDevPreviewOverlay.commentRemoveKeyFor('comment-2'),
+          ),
         );
         await tester.pumpAndSettle();
 
         expect(persisted.map((c) => c.id).toList(), <String>['comment-3']);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'restoring a floated Dev Preview and pressing Back keeps it floated and bridge alive; explicit close disposes it',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        final terminalSession = TrackableTerminalSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(terminalSession),
+        );
+        addTearDown(workspace.dispose);
+        final controller = workspace.open(
+          buildHost('box').copyWith(name: 'box'),
+        );
+
+        final createdBridges = <_FakeDevPreviewBridge>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: NoNetworkSftpRepository(),
+              onOpenBrowserUrl: (_) {},
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) {
+                    final bridge = _FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                    );
+                    createdBridges.add(bridge);
+                    return bridge;
+                  },
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Open Dev Preview via terminal URL tap.
+        controller.writeTerminal(
+          'VITE ready at http://localhost:5173/dashboard\r\n',
+        );
+        await tester.pump();
+        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(20, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(createdBridges, hasLength(1));
+        final bridge = createdBridges.single;
+
+        // Float Dev Preview into dock.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(bridge.disposeCount, 0);
+
+        // Expand dock and restore Dev Preview.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        final previewId = TerminalFloatingItem.idForDevPreview('box.tunn:5173');
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
+
+        // Navigate to a new path while restored, then press Back.
+        bridge.onUrlChanged?.call('http://box.tunn:5173/settings');
+        await tester.pump();
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
+        await tester.pumpAndSettle();
+
+        // Back must NOT remove the floated Dev Preview or dispose its bridge.
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(bridge.disposeCount, 0);
+        expect(workspace.floatingWindows.itemsForNode('box'), hasLength(1));
+        expect(
+          workspace.floatingWindows.itemsForNode('box').single.previewUrl,
+          'http://box.tunn:5173/settings',
+        );
+        expect(workspace.floatingWindows.tucked, isTrue);
+        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+
+        // Explicitly close via card X button -> removes item & disposes bridge.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardCloseKeyFor(previewId)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(workspace.floatingWindows.hasItemsForNode('box'), isFalse);
+        expect(bridge.disposeCount, 1);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'opening a non-floated Dev Preview and pressing Back closes and disposes the bridge',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        final terminalSession = TrackableTerminalSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(terminalSession),
+        );
+        addTearDown(workspace.dispose);
+        final controller = workspace.open(
+          buildHost('box').copyWith(name: 'box'),
+        );
+
+        final createdBridges = <_FakeDevPreviewBridge>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: NoNetworkSftpRepository(),
+              onOpenBrowserUrl: (_) {},
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) {
+                    final bridge = _FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                    );
+                    createdBridges.add(bridge);
+                    return bridge;
+                  },
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Open Dev Preview directly without floating it.
+        controller.writeTerminal(
+          'VITE ready at http://localhost:5173/dashboard\r\n',
+        );
+        await tester.pump();
+        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(20, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(createdBridges, hasLength(1));
+        expect(workspace.floatingWindows.hasItemsForNode('box'), isFalse);
+
+        // Press Back -> non-floated preview closes and disposes bridge.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(createdBridges.single.disposeCount, 1);
+        expect(workspace.floatingWindows.hasItemsForNode('box'), isFalse);
         expect(tester.takeException(), isNull);
       },
     );

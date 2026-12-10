@@ -52,7 +52,11 @@ class CachedDocs {
 /// One document found by a docs scan: its absolute path, file name, and the
 /// folder holding it.
 class TerminalDoc {
-  const TerminalDoc({required this.path, required this.name, required this.dir});
+  const TerminalDoc({
+    required this.path,
+    required this.name,
+    required this.dir,
+  });
 
   final String path;
   final String name;
@@ -132,6 +136,8 @@ class TerminalFilesCache {
   /// folders prompt. The wire form is `os/arch` (`darwin/arm64`): match the OS half.
   bool get _skipTccFolders => nodePlatform.split('/').first == 'darwin';
 
+  int _generation = 0;
+
   SftpSession? _sftp;
   Future<SftpSession>? _sftpOpening;
   String? _home;
@@ -159,18 +165,22 @@ class TerminalFilesCache {
     if (pending != null) {
       return pending;
     }
-    final future = _openSharedSftp();
+    final future = _openSharedSftp(_generation);
     _sftpOpening = future;
     return future;
   }
 
-  Future<SftpSession> _openSharedSftp() async {
+  Future<SftpSession> _openSharedSftp(int generation) async {
     try {
       final sftp = await _openSftp();
-      _sftp = sftp;
+      if (_generation == generation) {
+        _sftp = sftp;
+      }
       return sftp;
     } finally {
-      _sftpOpening = null;
+      if (_generation == generation) {
+        _sftpOpening = null;
+      }
     }
   }
 
@@ -185,20 +195,24 @@ class TerminalFilesCache {
     if (pending != null) {
       return pending;
     }
-    final future = _resolveHome();
+    final future = _resolveHome(_generation);
     _homeResolving = future;
     return future;
   }
 
-  Future<String> _resolveHome() async {
+  Future<String> _resolveHome(int generation) async {
     try {
       final sftp = await sharedSftp();
       final path = await sftp.resolve('.');
       final home = path.isEmpty ? '/' : path;
-      _home = home;
+      if (_generation == generation) {
+        _home = home;
+      }
       return home;
     } finally {
-      _homeResolving = null;
+      if (_generation == generation) {
+        _homeResolving = null;
+      }
     }
   }
 
@@ -279,21 +293,25 @@ class TerminalFilesCache {
     if (existing != null) {
       return existing;
     }
-    final future = _fetchEntries(path);
+    final future = _fetchEntries(path, _generation);
     _entryFetches[path] = future;
     return future;
   }
 
-  Future<CachedEntries> _fetchEntries(String path) async {
+  Future<CachedEntries> _fetchEntries(String path, int generation) async {
     try {
       final sftp = await sharedSftp();
       final raw = await sftp.list(path);
       final sorted = [...raw]..sort(_compareEntries);
       final cached = CachedEntries(entries: sorted, fetchedAt: DateTime.now());
-      _entries[path] = cached;
+      if (_generation == generation) {
+        _entries[path] = cached;
+      }
       return cached;
     } finally {
-      unawaited(_entryFetches.remove(path));
+      if (_generation == generation) {
+        unawaited(_entryFetches.remove(path));
+      }
     }
   }
 
@@ -311,38 +329,50 @@ class TerminalFilesCache {
     if (existing != null) {
       return existing;
     }
-    final future = _fetchGitStatus(cwd);
+    final future = _fetchGitStatus(cwd, _generation);
     _statusFetches[cwd] = future;
     return future;
   }
 
-  Future<CachedGitStatus> _fetchGitStatus(String cwd) async {
+  Future<CachedGitStatus> _fetchGitStatus(String cwd, int generation) async {
     try {
       final result = await _exec(statusCmd(cwd));
       final parsed = parseStatus(result.stdout);
       if (parsed == null || parsed.repo.isEmpty || result.exitCode != 0) {
-        return _cacheStatus(cwd, isRepo: false, message: _repoMessage(result));
+        return _cacheStatus(
+          cwd,
+          generation: generation,
+          isRepo: false,
+          message: _repoMessage(result),
+        );
       }
       return _cacheStatus(
         cwd,
+        generation: generation,
         isRepo: true,
         repo: parsed.repo,
         branch: parseBranch(parsed.status),
         changes: parseChanges(parsed.status),
       );
     } on Object {
-      return _cacheStatus(
-        cwd,
+      return CachedGitStatus(
         isRepo: false,
+        repo: '',
+        branch: null,
+        changes: const [],
         message: 'Git is unavailable on this node',
+        fetchedAt: DateTime.now(),
       );
     } finally {
-      unawaited(_statusFetches.remove(cwd));
+      if (_generation == generation) {
+        unawaited(_statusFetches.remove(cwd));
+      }
     }
   }
 
   CachedGitStatus _cacheStatus(
     String cwd, {
+    required int generation,
     required bool isRepo,
     String repo = '',
     GitBranch? branch,
@@ -357,7 +387,9 @@ class TerminalFilesCache {
       message: message,
       fetchedAt: DateTime.now(),
     );
-    _statuses[cwd] = cached;
+    if (_generation == generation) {
+      _statuses[cwd] = cached;
+    }
     return cached;
   }
 
@@ -392,7 +424,7 @@ class TerminalFilesCache {
     if (existing != null) {
       return existing;
     }
-    final future = _fetchDocs(cwd);
+    final future = _fetchDocs(cwd, _generation);
     _docFetches[cwd] = future;
     return future;
   }
@@ -401,7 +433,7 @@ class TerminalFilesCache {
   /// not ignore, so the panel lists the whole repository wherever its folder
   /// sits inside it. Any other folder falls back to a bounded walk. Either
   /// answer is marked partial when a limit cut it short.
-  Future<CachedDocs> _fetchDocs(String cwd) async {
+  Future<CachedDocs> _fetchDocs(String cwd, int generation) async {
     try {
       final scan = await _gitDocs(cwd) ?? await _walkDocs(cwd);
       final cached = CachedDocs(
@@ -409,10 +441,14 @@ class TerminalFilesCache {
         partial: scan.partial,
         fetchedAt: DateTime.now(),
       );
-      _docs[cwd] = cached;
+      if (_generation == generation) {
+        _docs[cwd] = cached;
+      }
       return cached;
     } finally {
-      unawaited(_docFetches.remove(cwd));
+      if (_generation == generation) {
+        unawaited(_docFetches.remove(cwd));
+      }
     }
   }
 
@@ -562,6 +598,7 @@ class TerminalFilesCache {
   /// Closes the shared session and drops every cached answer. Called on
   /// disconnect / reconnect / dispose.
   Future<void> reset() async {
+    _generation += 1;
     final sftp = _sftp;
     _sftp = null;
     _sftpOpening = null;
@@ -582,8 +619,7 @@ class TerminalFilesCache {
     }
   }
 
-  bool _fresh(DateTime at, Duration ttl) =>
-      DateTime.now().difference(at) < ttl;
+  bool _fresh(DateTime at, Duration ttl) => DateTime.now().difference(at) < ttl;
 
   static int _compareEntries(SftpEntry a, SftpEntry b) {
     if (a.isDirectory != b.isDirectory) {
@@ -598,8 +634,9 @@ class TerminalFilesCache {
     if (dot <= 0) {
       return false;
     }
-    return const {'md', 'markdown'}.contains(
-      name.substring(dot + 1).toLowerCase(),
-    );
+    return const {
+      'md',
+      'markdown',
+    }.contains(name.substring(dot + 1).toLowerCase());
   }
 }
