@@ -306,4 +306,118 @@ void main() {
     expect(find.byType(TerminalScrollToBottomButton), findsNothing);
     expect(isButtonVisible(tester), isFalse);
   });
+
+  testWidgets(
+    'iOS top overscroll with short scrollback does not flash button',
+    (tester) async {
+      final env = await pumpTerminalPage(tester);
+
+      // Write just enough lines to create a small scrollback (< 80px).
+      writeSessionLines(env.session, 28, prefix: 'short');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      final maxExtent = env.scrollController.position.maxScrollExtent;
+      expect(maxExtent, greaterThan(0));
+      expect(maxExtent, lessThan(80));
+
+      // Simulate iOS BouncingScrollPhysics rubber-banding past the top
+      // (pixels < 0) so raw `maxScrollExtent - pixels` exceeds 80px.
+      env.scrollController.jumpTo(-120);
+      await tester.pump();
+      expect(env.scrollController.offset, lessThan(0));
+      expect(maxExtent - env.scrollController.offset, greaterThanOrEqualTo(80));
+      expect(isButtonVisible(tester), isFalse);
+    },
+  );
+
+  testWidgets(
+    'hysteresis band keeps button visible between 16px and 80px until within 16px',
+    (tester) async {
+      final env = await pumpTerminalPage(tester);
+
+      writeSessionLines(env.session, 160, prefix: 'history');
+      await tester.pump();
+
+      final maxExtent = env.scrollController.position.maxScrollExtent;
+      // Scroll above the 80px show threshold.
+      env.scrollController.jumpTo(maxExtent - 150);
+      await tester.pumpAndSettle();
+      expect(isButtonVisible(tester), isTrue);
+
+      // Scroll back down into the (16, 80) hysteresis band: button stays visible.
+      env.scrollController.jumpTo(maxExtent - 40);
+      await tester.pumpAndSettle();
+      expect(isButtonVisible(tester), isTrue);
+
+      // Scroll within 16px of bottom: button hides.
+      env.scrollController.jumpTo(maxExtent - 10);
+      await tester.pumpAndSettle();
+      expect(isButtonVisible(tester), isFalse);
+    },
+  );
+
+  testWidgets(
+    'tapping button preserves compose field focus and does not focus terminal',
+    (tester) async {
+      final env = await pumpTerminalPage(tester);
+
+      writeSessionLines(env.session, 160, prefix: 'history');
+      await tester.pump();
+
+      // Focus the compose TextField.
+      final composeField = find.byType(TextField);
+      expect(composeField, findsOneWidget);
+      await tester.tap(composeField);
+      await tester.pump();
+      final composeFocus = tester.widget<TextField>(composeField).focusNode!;
+      final terminalFocus = tester
+          .widget<VtTerminalView>(find.byType(VtTerminalView))
+          .focusNode!;
+      expect(composeFocus.hasFocus, isTrue);
+      expect(terminalFocus.hasFocus, isFalse);
+
+      // Scroll up far enough to reveal the button.
+      env.scrollController.jumpTo(
+        env.scrollController.position.maxScrollExtent - 220,
+      );
+      await tester.pumpAndSettle();
+      expect(isButtonVisible(tester), isTrue);
+
+      // Tap the button: jumps to bottom while keeping compose focus intact.
+      await tester.tap(find.byKey(TerminalScrollToBottomButton.buttonKey));
+      await tester.pumpAndSettle();
+
+      expect(
+        env.scrollController.offset,
+        closeTo(env.scrollController.position.maxScrollExtent, 0.5),
+      );
+      expect(isButtonVisible(tester), isFalse);
+      expect(composeFocus.hasFocus, isTrue);
+      expect(terminalFocus.hasFocus, isFalse);
+    },
+  );
+
+  testWidgets('switching active session resets button visibility', (
+    tester,
+  ) async {
+    final env = await pumpTerminalPage(tester);
+
+    writeSessionLines(env.session, 160, prefix: 'history');
+    await tester.pump();
+
+    env.scrollController.jumpTo(
+      env.scrollController.position.maxScrollExtent - 220,
+    );
+    await tester.pumpAndSettle();
+    expect(isButtonVisible(tester), isTrue);
+
+    // Open and switch to a second session (at bottom).
+    final second = env.workspace.open(buildHost('second-node'));
+    writeSessionLines(second, 120, prefix: 'second');
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(isButtonVisible(tester), isFalse);
+  });
 }

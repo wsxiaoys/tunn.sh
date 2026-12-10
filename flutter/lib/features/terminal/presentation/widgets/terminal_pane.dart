@@ -124,7 +124,7 @@ class _TerminalPaneState extends State<TerminalPane> {
       return;
     }
     final position = controller.position;
-    if (!position.hasContentDimensions) {
+    if (!position.hasPixels || !position.hasContentDimensions) {
       return;
     }
     _updateScrollMetrics(position);
@@ -135,7 +135,11 @@ class _TerminalPaneState extends State<TerminalPane> {
     if (metrics.maxScrollExtent <= 0) {
       next = false;
     } else {
-      final distanceFromBottom = metrics.maxScrollExtent - metrics.pixels;
+      final clampedPixels = metrics.pixels.clamp(
+        metrics.minScrollExtent,
+        metrics.maxScrollExtent,
+      );
+      final distanceFromBottom = metrics.maxScrollExtent - clampedPixels;
       next = _showScrollToBottom
           ? distanceFromBottom > _hideScrollToBottomThreshold
           : distanceFromBottom >= _showScrollToBottomThreshold;
