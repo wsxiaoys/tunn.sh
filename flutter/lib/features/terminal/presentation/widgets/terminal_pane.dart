@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
@@ -10,12 +11,13 @@ import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.d
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 
 /// The live terminal pane: surface with connection/switching overlays,
 /// optional compose input line, and bottom keyboard bar.
-class TerminalPane extends StatelessWidget {
+class TerminalPane extends StatefulWidget {
   const TerminalPane({
     required this.session,
     required this.palette,
@@ -28,6 +30,7 @@ class TerminalPane extends StatelessWidget {
     required this.focusNode,
     required this.scrollController,
     required this.scrollToBottomSignal,
+    required this.onScrollToBottom,
     required this.composeController,
     required this.inputLineActive,
     required this.keyboardUp,
@@ -53,6 +56,7 @@ class TerminalPane extends StatelessWidget {
   final FocusNode focusNode;
   final ScrollController scrollController;
   final ValueListenable<int> scrollToBottomSignal;
+  final VoidCallback onScrollToBottom;
   final TextEditingController composeController;
   final bool inputLineActive;
   final bool keyboardUp;
@@ -66,36 +70,166 @@ class TerminalPane extends StatelessWidget {
   final VoidCallback onUpload;
 
   @override
+  State<TerminalPane> createState() => _TerminalPaneState();
+}
+
+class _TerminalPaneState extends State<TerminalPane> {
+  static const double _showScrollToBottomThreshold = 80;
+  static const double _hideScrollToBottomThreshold = 16;
+
+  bool _showScrollToBottom = false;
+  bool _pendingVisibilitySync = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.scrollController.addListener(_syncFromScrollController);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncFromScrollController();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant TerminalPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final controllerChanged =
+        oldWidget.scrollController != widget.scrollController;
+    if (controllerChanged) {
+      oldWidget.scrollController.removeListener(_syncFromScrollController);
+      widget.scrollController.addListener(_syncFromScrollController);
+    }
+    final sessionChanged = oldWidget.session != widget.session;
+    if (sessionChanged) {
+      _showScrollToBottom = false;
+    }
+    if (sessionChanged || controllerChanged) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _syncFromScrollController();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.scrollController.removeListener(_syncFromScrollController);
+    super.dispose();
+  }
+
+  void _syncFromScrollController() {
+    if (!mounted) {
+      return;
+    }
+    final controller = widget.scrollController;
+    if (controller.positions.length != 1) {
+      return;
+    }
+    final position = controller.position;
+    if (!position.hasContentDimensions) {
+      return;
+    }
+    _updateScrollMetrics(position);
+  }
+
+  void _updateScrollMetrics(ScrollMetrics metrics) {
+    final bool next;
+    if (metrics.maxScrollExtent <= 0) {
+      next = false;
+    } else {
+      final distanceFromBottom = metrics.maxScrollExtent - metrics.pixels;
+      next = _showScrollToBottom
+          ? distanceFromBottom > _hideScrollToBottomThreshold
+          : distanceFromBottom >= _showScrollToBottomThreshold;
+    }
+    _setShowScrollToBottom(next);
+  }
+
+  void _setShowScrollToBottom(bool next) {
+    if (_showScrollToBottom == next) {
+      return;
+    }
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      _showScrollToBottom = next;
+      if (!_pendingVisibilitySync) {
+        _pendingVisibilitySync = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _pendingVisibilitySync = false;
+          if (!mounted) {
+            return;
+          }
+          setState(() {});
+        });
+      }
+      return;
+    }
+    setState(() {
+      _showScrollToBottom = next;
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final overlayState = resolveTerminalOverlayState(widget.session);
+    final isLive = overlayState is TerminalOverlayLive;
+
     return Column(
       children: [
         Expanded(
           child: Stack(
             children: [
-              Container(
-                color: palette.terminalBackgroundFor(brightness),
-                // One terminal page = one node. Only the active session
-                // is mounted; the VT buffer lives on the session's
-                // Terminal, so re-attaching repaints the scrollback.
-                child: TerminalSurface(
-                  key: ValueKey(session.host.id),
-                  session: session,
-                  palette: palette,
-                  brightness: brightness,
-                  fontFamily: fontFamily,
-                  fontSize: fontSize,
-                  onFontSizeChanged: onFontSizeChanged,
-                  terminalMouseInput: terminalMouseInput,
-                  focusNode: focusNode,
-                  scrollController: scrollController,
-                  scrollToBottomSignal: scrollToBottomSignal,
-                  readOnly: inputLineActive,
-                  onTapTerminal: onTapTerminal,
-                  onTapUrl: onTapUrl,
-                  onTapFilePath: onTapFilePath,
+              NotificationListener<ScrollNotification>(
+                onNotification: (notification) {
+                  if (notification.depth == 0) {
+                    _updateScrollMetrics(notification.metrics);
+                  }
+                  return false;
+                },
+                child: NotificationListener<ScrollMetricsNotification>(
+                  onNotification: (notification) {
+                    if (notification.depth == 0) {
+                      _updateScrollMetrics(notification.metrics);
+                    }
+                    return false;
+                  },
+                  child: Container(
+                    color: widget.palette.terminalBackgroundFor(
+                      widget.brightness,
+                    ),
+                    // One terminal page = one node. Only the active session
+                    // is mounted; the VT buffer lives on the session's
+                    // Terminal, so re-attaching repaints the scrollback.
+                    child: TerminalSurface(
+                      key: ValueKey(widget.session.host.id),
+                      session: widget.session,
+                      palette: widget.palette,
+                      brightness: widget.brightness,
+                      fontFamily: widget.fontFamily,
+                      fontSize: widget.fontSize,
+                      onFontSizeChanged: widget.onFontSizeChanged,
+                      terminalMouseInput: widget.terminalMouseInput,
+                      focusNode: widget.focusNode,
+                      scrollController: widget.scrollController,
+                      scrollToBottomSignal: widget.scrollToBottomSignal,
+                      readOnly: widget.inputLineActive,
+                      onTapTerminal: widget.onTapTerminal,
+                      onTapUrl: widget.onTapUrl,
+                      onTapFilePath: widget.onTapFilePath,
+                    ),
+                  ),
                 ),
               ),
-              switch (resolveTerminalOverlayState(session)) {
+              if (isLive)
+                Positioned(
+                  right: 12,
+                  bottom: 12,
+                  child: TerminalScrollToBottomButton(
+                    visible: _showScrollToBottom,
+                    palette: widget.palette,
+                    brightness: widget.brightness,
+                    onPressed: widget.onScrollToBottom,
+                  ),
+                ),
+              switch (overlayState) {
                 TerminalOverlayLive() => const SizedBox.shrink(),
                 TerminalOverlaySwitching(
                   :final tabTitle,
@@ -106,8 +240,8 @@ class TerminalPane extends StatelessWidget {
                 ) =>
                   Positioned.fill(
                     child: TerminalSwitchingOverlay(
-                      palette: palette,
-                      brightness: brightness,
+                      palette: widget.palette,
+                      brightness: widget.brightness,
                       tabTitle: tabTitle,
                       blocker: blocker,
                       previewSnippet: previewSnippet,
@@ -123,36 +257,37 @@ class TerminalPane extends StatelessWidget {
                     child: TerminalDisconnectedOverlay(
                       isReconnecting: isReconnecting,
                       failed: failed,
-                      palette: palette,
-                      brightness: brightness,
-                      onReconnect: () => unawaited(session.reconnect()),
+                      palette: widget.palette,
+                      brightness: widget.brightness,
+                      onReconnect: () => unawaited(widget.session.reconnect()),
                     ),
                   ),
               },
             ],
           ),
         ),
-        if (inputLineActive)
+        if (widget.inputLineActive)
           TerminalComposeInputBar(
-            palette: palette,
-            brightness: brightness,
-            controller: composeController,
-            onSend: onComposeSend,
-            onInsert: onComposeInsert,
-            modifiersArmed: () => session.keyboard.ctrl || session.keyboard.alt,
-            onModifierChord: session.sendModifierChord,
+            palette: widget.palette,
+            brightness: widget.brightness,
+            controller: widget.composeController,
+            onSend: widget.onComposeSend,
+            onInsert: widget.onComposeInsert,
+            modifiersArmed: () =>
+                widget.session.keyboard.ctrl || widget.session.keyboard.alt,
+            onModifierChord: widget.session.sendModifierChord,
           ),
         TerminalKeyboardBar(
-          controller: session,
-          focusNode: focusNode,
-          palette: palette,
-          brightness: brightness,
-          rows: keyboardRows,
-          inputLineActive: inputLineActive,
-          keyboardUp: keyboardUp,
-          onOpenTabs: onOpenTabs,
-          onDismissKeyboard: onDismissKeyboard,
-          onUpload: onUpload,
+          controller: widget.session,
+          focusNode: widget.focusNode,
+          palette: widget.palette,
+          brightness: widget.brightness,
+          rows: widget.keyboardRows,
+          inputLineActive: widget.inputLineActive,
+          keyboardUp: widget.keyboardUp,
+          onOpenTabs: widget.onOpenTabs,
+          onDismissKeyboard: widget.onDismissKeyboard,
+          onUpload: widget.onUpload,
         ),
       ],
     );
