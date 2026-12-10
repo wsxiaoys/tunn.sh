@@ -92,6 +92,12 @@ abstract class TunnBrowserHostApi {
 
   @async
   void updateProxy(BridgeBrowserProxyConfig proxy);
+
+  @async
+  String? evaluateJavaScript(String script);
+
+  @async
+  Uint8List? takeSnapshot();
 }
 
 @FlutterApi()

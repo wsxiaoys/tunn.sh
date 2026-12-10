@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -12,16 +13,28 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 /// [BrowserWorkspaceController].
 class SocksSyncCoordinator {
   SocksSyncCoordinator({
-    required this._roomController,
-    required this._browserWorkspace,
-    this._socksProxy,
-    this._relayHostKey = '',
-  });
+    required RoomController roomController,
+    required BrowserWorkspaceController browserWorkspace,
+    BrowserSocksProxy? socksProxy,
+    String relayHostKey = '',
+  }) : _roomController = roomController,
+       _browserWorkspace = browserWorkspace,
+       _socksProxy = socksProxy,
+       _relayHostKey = relayHostKey,
+       _endpointNotifier = ValueNotifier<TunnSocksEndpoint?>(
+         socksProxy?.endpoint,
+       );
 
   RoomController _roomController;
   BrowserWorkspaceController _browserWorkspace;
   BrowserSocksProxy? _socksProxy;
   String _relayHostKey;
+  final ValueNotifier<TunnSocksEndpoint?> _endpointNotifier;
+
+  /// Broadcasts the active loopback SOCKS5 endpoint whenever the proxy starts,
+  /// re-binds on foreground resume, or stops.
+  ValueListenable<TunnSocksEndpoint?> get endpointListenable =>
+      _endpointNotifier;
 
   /// The node list last pushed to the running proxy, so an unchanged refresh
   /// does not re-send it.
@@ -34,10 +47,14 @@ class SocksSyncCoordinator {
     BrowserSocksProxy? socksProxy,
     String relayHostKey = '',
   }) {
+    final proxyChanged = _socksProxy != socksProxy;
     _roomController = roomController;
     _browserWorkspace = browserWorkspace;
     _socksProxy = socksProxy;
     _relayHostKey = relayHostKey;
+    if (proxyChanged && !_disposed) {
+      _endpointNotifier.value = socksProxy?.endpoint;
+    }
   }
 
   String get _effectiveRelayHostKey => _relayHostKey.isNotEmpty
@@ -53,6 +70,7 @@ class SocksSyncCoordinator {
       // even when this build has no embedded engine (socksProxy == null).
       _socksProxy?.stop();
       _socksNodesSynced = null;
+      _endpointNotifier.value = null;
       _browserWorkspace.resetProxy();
       unawaited(_browserWorkspace.closeAllTabs());
       return;
@@ -86,6 +104,9 @@ class SocksSyncCoordinator {
     }
     final running = proxy.endpoint;
     if (running != null) {
+      if (!_disposed) {
+        _endpointNotifier.value = running;
+      }
       return running;
     }
     final relay = _roomController.relay;
@@ -99,12 +120,16 @@ class SocksSyncCoordinator {
       nodes: nodes,
     );
     _socksNodesSynced = nodes;
+    if (!_disposed) {
+      _endpointNotifier.value = endpoint;
+    }
     return endpoint;
   }
 
   /// Propagates a rebound loopback proxy endpoint to open browser tabs.
   void handleEndpointChanged(TunnSocksEndpoint endpoint) {
     if (_disposed) return;
+    _endpointNotifier.value = endpoint;
     unawaited(_browserWorkspace.updateProxyEndpoint(endpoint));
   }
 
@@ -117,6 +142,9 @@ class SocksSyncCoordinator {
       proxy.stop();
     }
     _socksNodesSynced = null;
+    if (!_disposed) {
+      _endpointNotifier.value = null;
+    }
     _browserWorkspace.resetProxy();
   }
 
@@ -124,6 +152,7 @@ class SocksSyncCoordinator {
     _disposed = true;
     _socksProxy?.stop();
     _socksNodesSynced = null;
+    _endpointNotifier.dispose();
   }
 
   List<SocksNode> _socksNodes() => [

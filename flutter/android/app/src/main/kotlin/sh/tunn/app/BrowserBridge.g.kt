@@ -454,6 +454,8 @@ interface TunnBrowserHostApi {
   fun setPageZoom(zoom: Double)
   suspend fun clearSiteData()
   suspend fun updateProxy(proxy: BridgeBrowserProxyConfig)
+  suspend fun evaluateJavaScript(script: String): String?
+  suspend fun takeSnapshot(): ByteArray?
 
   companion object {
     /** The codec used by TunnBrowserHostApi. */
@@ -630,6 +632,42 @@ interface TunnBrowserHostApi {
               val wrapped: List<Any?> = try {
                 api.updateProxy(proxyArg)
                 listOf(null)
+              } catch (exception: Throwable) {
+                BrowserBridgePigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.evaluateJavaScript$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val scriptArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.evaluateJavaScript(scriptArg))
+              } catch (exception: Throwable) {
+                BrowserBridgePigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.takeSnapshot$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.takeSnapshot())
               } catch (exception: Throwable) {
                 BrowserBridgePigeonUtils.wrapError(exception)
               }

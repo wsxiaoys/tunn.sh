@@ -106,6 +106,14 @@ private final class WeakBrowserHostApiAdapter: TunnBrowserHostApi {
   func updateProxy(proxy: BridgeBrowserProxyConfig) async throws {
     try await target?.updateProxy(proxy: proxy)
   }
+
+  func evaluateJavaScript(script: String) async throws -> String? {
+    await target?.evaluateJavaScript(script: script)
+  }
+
+  func takeSnapshot() async throws -> FlutterStandardTypedData? {
+    await target?.takeSnapshot()
+  }
 }
 
 /// Owns one `WKWebView` and the Pigeon channels that drive it.
@@ -602,6 +610,50 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       )
     }
     dataStore.proxyConfigurations = [proxyConfig]
+  }
+
+  @MainActor
+  fileprivate func evaluateJavaScript(script: String) async -> String? {
+    await withCheckedContinuation { continuation in
+      webView.evaluateJavaScript(script) { value, error in
+        if error != nil {
+          continuation.resume(returning: nil)
+          return
+        }
+        guard let value = value, !(value is NSNull) else {
+          continuation.resume(returning: nil)
+          return
+        }
+        if let str = value as? String {
+          continuation.resume(returning: str)
+          return
+        }
+        if JSONSerialization.isValidJSONObject(value),
+          let data = try? JSONSerialization.data(withJSONObject: value),
+          let json = String(data: data, encoding: .utf8)
+        {
+          continuation.resume(returning: json)
+          return
+        }
+        continuation.resume(returning: String(describing: value))
+      }
+    }
+  }
+
+  @MainActor
+  fileprivate func takeSnapshot() async -> FlutterStandardTypedData? {
+    guard !webView.bounds.isEmpty else {
+      return nil
+    }
+    return await withCheckedContinuation { continuation in
+      webView.takeSnapshot(with: nil) { image, error in
+        guard error == nil, let data = image?.pngData() else {
+          continuation.resume(returning: nil)
+          return
+        }
+        continuation.resume(returning: FlutterStandardTypedData(bytes: data))
+      }
+    }
   }
 
   /// The self-contained find-in-page helper. It is idempotent: the first call

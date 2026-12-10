@@ -194,6 +194,15 @@ abstract interface class BrowserWebViewDriver {
     required String user,
     required String password,
   });
+
+  /// Evaluates [script] in the page's JavaScript context and returns the
+  /// stringified result, or null when unattached, failed, or the script
+  /// returned null/undefined.
+  Future<String?> evaluateJavaScript(String script);
+
+  /// Captures the visible web view viewport as PNG bytes, or null when
+  /// unattached or capture failed.
+  Future<Uint8List?> takeSnapshot();
 }
 
 /// Drives one native WebView platform view and observes its navigation state.
@@ -396,6 +405,32 @@ class NativeBrowserController implements BrowserWebViewDriver {
         password: password,
       ),
     );
+  }
+
+  /// Evaluates [script] in the attached web view, returning null safely when
+  /// unattached or on a platform channel error.
+  @override
+  Future<String?> evaluateJavaScript(String script) async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return null;
+    try {
+      return await hostApi.evaluateJavaScript(script);
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Captures the attached web view as PNG bytes, returning null safely when
+  /// unattached or on a platform channel error.
+  @override
+  Future<Uint8List?> takeSnapshot() async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return null;
+    try {
+      return await hostApi.takeSnapshot();
+    } on PlatformException {
+      return null;
+    }
   }
 
   /// Releases the channel, the notifiers, and the new-tab event stream.

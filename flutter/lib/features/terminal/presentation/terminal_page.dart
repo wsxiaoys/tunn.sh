@@ -15,15 +15,18 @@ import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/empty_terminal_state.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
@@ -82,6 +85,7 @@ class TerminalPage extends StatefulWidget {
     this.draftStore,
     this.uploadFilePicker,
     this.onOpenBrowserUrl,
+    this.devPreviewBridgeFactory,
     this.blockedTargets,
     this.onSelectBlockedTarget,
     this.nextBlockedPillDuration = const Duration(seconds: 7),
@@ -90,6 +94,10 @@ class TerminalPage extends StatefulWidget {
     this.recentScreenshotTtl = const Duration(seconds: 30),
     super.key,
   });
+
+  static const Key devPreviewOffstageKey = Key(
+    'terminal_page_dev_preview_offstage',
+  );
 
   final TerminalWorkspaceController workspace;
   final ThemeController themeController;
@@ -100,6 +108,10 @@ class TerminalPage extends StatefulWidget {
   /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
   /// tap on a printed URL does nothing.
   final ValueChanged<String>? onOpenBrowserUrl;
+
+  /// Optional factory that creates a live WebView bridge for the in-terminal
+  /// Dev Preview overlay. When null, loopback links open in [onOpenBrowserUrl].
+  final TerminalDevPreviewBridgeFactory? devPreviewBridgeFactory;
 
   /// Ordered list of other `blocked` agents in the room (excluding the
   /// currently viewed `(node, tab)`), surfaced as a floating "Next blocked"
@@ -168,6 +180,12 @@ class _TerminalPageState extends State<TerminalPage>
   bool _isSyncingDraft = false;
   String _lastComposeText = '';
   late Listenable _paneListenable;
+  String? _devPreviewNodeId;
+  TerminalDevPreviewSession? _devPreviewSession;
+  TerminalDevPreviewWebViewBridge? _devPreviewBridge;
+  bool _devPreviewMinimized = false;
+  bool _sendingDevPreviewComments = false;
+  Key _devPreviewOverlayKey = UniqueKey();
 
   List<BlockedAgentTarget> get _currentBlockedTargets =>
       widget.blockedTargets?.value ?? const <BlockedAgentTarget>[];
@@ -276,6 +294,7 @@ class _TerminalPageState extends State<TerminalPage>
 
   @override
   void dispose() {
+    _disposeDevPreviewBridge();
     _recentScreenshotTimer?.cancel();
     unawaited(_screenshotSub?.cancel());
     WidgetsBinding.instance.removeObserver(this);
@@ -510,11 +529,275 @@ class _TerminalPageState extends State<TerminalPage>
       rawUrl: rawUrl,
       nodeName: widget.workspace.activeSession?.host.name ?? '',
       onOpenBrowserUrl: widget.onOpenBrowserUrl,
+      onOpenDevPreview: widget.devPreviewBridgeFactory == null
+          ? null
+          : _openDevPreview,
     );
   }
 
   void _invalidateTapResolution() {
     _tapResolutionGeneration += 1;
+  }
+
+  void _disposeDevPreviewBridge() {
+    final bridge = _devPreviewBridge;
+    _devPreviewBridge = null;
+    if (bridge != null) {
+      unawaited(bridge.dispose());
+    }
+  }
+
+  void _openDevPreview(String resolvedUrl) {
+    final activeSession = widget.workspace.activeSession;
+    final factory = widget.devPreviewBridgeFactory;
+    if (activeSession == null || factory == null) {
+      return;
+    }
+    final parsed = TerminalDevPreviewSession.fromUrl(
+      resolvedUrl,
+      fallbackNodeName: activeSession.host.name,
+    );
+    if (parsed == null) {
+      widget.onOpenBrowserUrl?.call(resolvedUrl);
+      return;
+    }
+    final nodeId = activeSession.host.id;
+    final fallbackName = activeSession.host.name;
+    for (final item in widget.workspace.floatingWindows.itemsForNode(nodeId)) {
+      if (item.isDevPreview) {
+        widget.workspace.floatingWindows.removeItem(nodeId, item.id);
+      }
+    }
+    if (_devPreviewNodeId == nodeId &&
+        _devPreviewBridge != null &&
+        _devPreviewSession?.url == parsed.url) {
+      setState(() {
+        _devPreviewSession = parsed;
+        _devPreviewMinimized = false;
+      });
+      return;
+    }
+    _disposeDevPreviewBridge();
+    final bridge = factory(
+      initialUrl: resolvedUrl,
+      onUrlChanged: (nextUrl) =>
+          _handleDevPreviewUrlChanged(nodeId, fallbackName, nextUrl),
+    );
+    setState(() {
+      _devPreviewNodeId = nodeId;
+      _devPreviewSession = parsed;
+      _devPreviewBridge = bridge;
+      _devPreviewMinimized = false;
+      _devPreviewOverlayKey = UniqueKey();
+    });
+  }
+
+  void _handleDevPreviewUrlChanged(
+    String nodeId,
+    String fallbackNodeName,
+    String nextUrl,
+  ) {
+    if (!mounted ||
+        _devPreviewNodeId != nodeId ||
+        _devPreviewSession == null) {
+      return;
+    }
+    final updated = TerminalDevPreviewSession.fromUrl(
+      nextUrl,
+      fallbackNodeName: fallbackNodeName,
+    );
+    if (updated == null) {
+      return;
+    }
+    setState(() {
+      _devPreviewSession = _devPreviewSession!.copyWith(
+        nodeName: updated.nodeName,
+        port: updated.port,
+        path: updated.path,
+        scheme: updated.scheme,
+      );
+    });
+  }
+
+  Future<void> _minimizeDevPreview() async {
+    final session = _devPreviewSession;
+    final nodeId = _devPreviewNodeId;
+    if (session == null || nodeId == null) {
+      return;
+    }
+    Uint8List? snapshot;
+    try {
+      snapshot = await _devPreviewBridge?.takeSnapshot();
+    } catch (_) {
+      snapshot = null;
+    }
+    if (!mounted ||
+        _devPreviewSession == null ||
+        _devPreviewNodeId != nodeId) {
+      return;
+    }
+    setState(() {
+      _devPreviewMinimized = true;
+    });
+    widget.workspace.floatingWindows.floatItem(
+      TerminalFloatingItem(
+        id: TerminalFloatingItem.idForDevPreview(session.hostLabel),
+        nodeId: nodeId,
+        path: session.url,
+        title: ':${session.port} · ${session.nodeName}',
+        subtitle: session.url,
+        floatedAt: DateTime.now(),
+        kind: TerminalFloatingItemKind.devPreview,
+        previewUrl: session.url,
+        hmrConnected: session.hmrConnected,
+        cachedImageBytes: snapshot,
+      ),
+    );
+    _focusTerminalIfDirect();
+  }
+
+  void _closeDevPreview({bool removeFloatingItem = true}) {
+    final nodeId = _devPreviewNodeId;
+    if (removeFloatingItem && nodeId != null) {
+      for (final item in widget.workspace.floatingWindows.itemsForNode(nodeId)) {
+        if (item.isDevPreview) {
+          widget.workspace.floatingWindows.removeItem(nodeId, item.id);
+        }
+      }
+    }
+    _disposeDevPreviewBridge();
+    if (!mounted) {
+      _devPreviewNodeId = null;
+      _devPreviewSession = null;
+      _devPreviewMinimized = false;
+      return;
+    }
+    setState(() {
+      _devPreviewNodeId = null;
+      _devPreviewSession = null;
+      _devPreviewMinimized = false;
+    });
+    _focusTerminalIfDirect();
+  }
+
+  Future<TerminalDevPreviewComment?> _captureDevPreviewScreenshot() async {
+    final session = _devPreviewSession;
+    if (session == null || !mounted) {
+      return null;
+    }
+    Uint8List? rawBytes;
+    try {
+      rawBytes = await _devPreviewBridge?.takeSnapshot();
+    } catch (_) {
+      rawBytes = null;
+    }
+    rawBytes ??= await (widget.captureScreenshotOverride != null
+        ? widget.captureScreenshotOverride!()
+        : _captureBoundaryPng());
+    if (!mounted) {
+      return null;
+    }
+    if (rawBytes == null || rawBytes.isEmpty) {
+      showTunnToast(context, 'Could not capture preview screenshot');
+      return null;
+    }
+    final result = await showTerminalImageMarkupPage(
+      context: context,
+      imageBytes: rawBytes,
+      palette: widget.themeController.palette,
+      confirmLabel: 'Add to comments',
+    );
+    final pngBytes = result?.pngBytes;
+    if (!mounted || pngBytes == null || pngBytes.isEmpty) {
+      return null;
+    }
+    return TerminalDevPreviewComment(
+      id: 'shot-${DateTime.now().microsecondsSinceEpoch}',
+      targetKind: TerminalDevPreviewCommentTargetKind.screenshot,
+      selectedText: 'Annotated screenshot',
+      selector: session.path,
+      comment: 'Annotated viewport screenshot',
+      screenshotBytes: pngBytes,
+    );
+  }
+
+  Future<bool> _sendDevPreviewComments(
+    List<TerminalDevPreviewComment> comments,
+  ) async {
+    if (_sendingDevPreviewComments) {
+      return false;
+    }
+    final session = _devPreviewSession;
+    final activeSession = widget.workspace.activeSession;
+    if (session == null || activeSession == null || comments.isEmpty) {
+      return false;
+    }
+    _sendingDevPreviewComments = true;
+    try {
+      final screenshotComments = comments
+          .where(
+            (item) =>
+                item.screenshotBytes != null &&
+                item.screenshotBytes!.isNotEmpty,
+          )
+          .toList();
+      final uploadedPaths = <String, String>{};
+      if (screenshotComments.isNotEmpty) {
+        final uploadFiles = <SftpUploadFile>[
+          for (final item in screenshotComments)
+            SftpUploadFile(
+              source: () => Stream<List<int>>.value(item.screenshotBytes!),
+              name: _screenshotFileName(),
+              size: item.screenshotBytes!.length,
+            ),
+        ];
+        final uploader = TerminalUploadController(
+          host: activeSession.host,
+          repository: widget.sftpRepository,
+        );
+        try {
+          uploader.prepare(uploadFiles);
+          await uploader.uploadAll();
+          for (var i = 0; i < screenshotComments.length; i++) {
+            final uploaded = uploader.items[i];
+            final remotePath = uploaded.remotePath;
+            if (uploaded.done && remotePath != null && remotePath.isNotEmpty) {
+              uploadedPaths[screenshotComments[i].id] = remotePath;
+            }
+          }
+          if (uploader.phase == TerminalUploadPhase.failed ||
+              uploadedPaths.length != screenshotComments.length) {
+            if (mounted) {
+              showTunnToast(
+                context,
+                uploader.error ?? 'Failed to upload annotated screenshot',
+              );
+            }
+            return false;
+          }
+        } finally {
+          uploader.dispose();
+        }
+      }
+      if (!mounted) {
+        return false;
+      }
+      final prompt = session
+          .copyWith(comments: comments)
+          .formatAgentCommentsPrompt(uploadedScreenshotPaths: uploadedPaths);
+      await _minimizeDevPreview();
+      if (!mounted) {
+        return false;
+      }
+      _handleComposeSend(activeSession, prompt);
+      showTunnToast(
+        context,
+        'Sent ${comments.length} comment${comments.length == 1 ? '' : 's'} to agent',
+      );
+      return true;
+    } finally {
+      _sendingDevPreviewComments = false;
+    }
   }
 
   Future<PlainTextFilePathClaim> _claimPlainTextFilePathTap(
@@ -691,6 +974,23 @@ class _TerminalPageState extends State<TerminalPage>
     if (override != null) {
       return override();
     }
+    if (_devPreviewSession != null &&
+        !_devPreviewMinimized &&
+        _devPreviewBridge != null &&
+        _devPreviewNodeId == widget.workspace.activeSession?.host.id) {
+      try {
+        final snapshot = await _devPreviewBridge!.takeSnapshot();
+        if (snapshot != null && snapshot.isNotEmpty) {
+          return snapshot;
+        }
+      } catch (_) {
+        // Fall through to RepaintBoundary capture.
+      }
+    }
+    return _captureBoundaryPng();
+  }
+
+  Future<Uint8List?> _captureBoundaryPng() async {
     final boundaryContext = _screenshotBoundaryKey.currentContext;
     if (boundaryContext == null) {
       return null;
@@ -1030,7 +1330,9 @@ class _TerminalPageState extends State<TerminalPage>
       initialDirectory: initialDirectory,
       initialFile: initialFile,
       initialFloatingItem: initialFloatingItem,
-      onOpenLink: widget.onOpenBrowserUrl == null
+      onOpenLink:
+          widget.onOpenBrowserUrl == null &&
+              widget.devPreviewBridgeFactory == null
           ? null
           : _handleTerminalUrlTap,
       onOpenNewTabInDirectory: (dir) => openTabDir = dir,
@@ -1055,6 +1357,16 @@ class _TerminalPageState extends State<TerminalPage>
     if (taken == null || !mounted) {
       return;
     }
+    if (taken.isDevPreview) {
+      if (_devPreviewSession != null && _devPreviewNodeId == session.host.id) {
+        setState(() {
+          _devPreviewMinimized = false;
+        });
+      } else if (taken.previewUrl != null && taken.previewUrl!.isNotEmpty) {
+        _openDevPreview(taken.previewUrl!);
+      }
+      return;
+    }
     await _openFilesPanel(session, initialFloatingItem: taken);
   }
 
@@ -1070,6 +1382,14 @@ class _TerminalPageState extends State<TerminalPage>
     if (selected != null && mounted) {
       await _restoreFloatingItem(session, selected);
       return;
+    }
+    if (mounted &&
+        _devPreviewMinimized &&
+        _devPreviewNodeId == session.host.id &&
+        !widget.workspace.floatingWindows
+            .itemsForNode(session.host.id)
+            .any((item) => item.isDevPreview)) {
+      _closeDevPreview(removeFloatingItem: false);
     }
     _focusTerminalIfDirect();
   }
@@ -1156,138 +1476,202 @@ class _TerminalPageState extends State<TerminalPage>
                   !activeSession.isSwitchingTab &&
                   blockedTargets.isNotEmpty &&
                   widget.onSelectBlockedTarget != null;
-              return SafeArea(
-                child: Column(
-                  children: [
-                    TerminalHeader(
-                      session: activeSession,
-                      palette: palette,
-                      brightness: brightness,
-                      onBack: () => Navigator.of(context).pop(),
-                      onOpenFiles: () =>
-                          unawaited(_openFilesPanel(activeSession)),
-                      onOpenTabs: () =>
-                          unawaited(_openTabSelector(activeSession)),
-                      onTapResuming: () => unawaited(
-                        _openRecoverySheet(
-                          activeSession,
-                          TerminalRecoveryMode.linkResuming,
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  SafeArea(
+                    child: Column(
+                      children: [
+                        TerminalHeader(
+                          session: activeSession,
+                          palette: palette,
+                          brightness: brightness,
+                          onBack: () => Navigator.of(context).pop(),
+                          onOpenFiles: () =>
+                              unawaited(_openFilesPanel(activeSession)),
+                          onOpenTabs: () =>
+                              unawaited(_openTabSelector(activeSession)),
+                          onTapResuming: () => unawaited(
+                            _openRecoverySheet(
+                              activeSession,
+                              TerminalRecoveryMode.linkResuming,
+                            ),
+                          ),
+                          autoResize: widget.themeController.terminalAutoResize,
+                          onToggleAutoResize: () =>
+                              _handleAutoResizeToggle(activeSession),
+                          inputLineActive: inputLineActive,
+                          onToggleKeyboardCompose: _handleKeyboardComposeToggle,
                         ),
-                      ),
-                      autoResize: widget.themeController.terminalAutoResize,
-                      onToggleAutoResize: () =>
-                          _handleAutoResizeToggle(activeSession),
-                      inputLineActive: inputLineActive,
-                      onToggleKeyboardCompose: _handleKeyboardComposeToggle,
+                        Expanded(
+                          child: TerminalPane(
+                            session: activeSession,
+                            palette: palette,
+                            brightness: brightness,
+                            fontFamily:
+                                widget.themeController.terminalFont.fontFamily,
+                            fontSize: widget.themeController.terminalFontSize,
+                            onFontSizeChanged: (fontSize) {
+                              unawaited(
+                                widget.themeController.setTerminalFontSize(
+                                  fontSize,
+                                ),
+                              );
+                            },
+                            terminalMouseInput:
+                                widget.themeController.terminalMouseInput,
+                            autoResize:
+                                widget.themeController.terminalAutoResize,
+                            keyboardRows:
+                                widget.themeController.terminalKeyboardRows,
+                            focusNode: _focusNode,
+                            scrollController: _terminalScrollController,
+                            scrollToBottomSignal: _scrollToBottomSignal,
+                            onScrollToBottom: _snapTerminalToBottom,
+                            composeController: _composeController,
+                            inputLineActive: inputLineActive,
+                            keyboardUp: keyboardUp,
+                            onTapTerminal: () {
+                              _tapResolutionGeneration += 1;
+                              activeSession.notifyFocus(force: true);
+                              if (!widget.workspace.floatingWindows.tucked &&
+                                  widget.workspace.floatingWindows
+                                          .itemsForNode(activeSession.host.id)
+                                          .length >
+                                      1) {
+                                widget.workspace.floatingWindows.setTucked(
+                                  true,
+                                );
+                              }
+                              if (inputLineActive) {
+                                _dismissKeyboard();
+                              }
+                            },
+                            onTapUrl:
+                                widget.onOpenBrowserUrl == null &&
+                                    widget.devPreviewBridgeFactory == null
+                                ? null
+                                : _handleTerminalUrlTap,
+                            onTapFilePath: (target) => unawaited(
+                              _handleTerminalFilePathTap(activeSession, target),
+                            ),
+                            onClaimPlainTextFilePath: (target) =>
+                                _claimPlainTextFilePathTap(
+                                  activeSession,
+                                  target,
+                                ),
+                            onInvalidateTapResolution: _invalidateTapResolution,
+                            onComposeSend: (line) =>
+                                _handleComposeSend(activeSession, line),
+                            onComposeInsert: (text) =>
+                                _handleComposeInsert(activeSession, text),
+                            onOpenTabs: () =>
+                                unawaited(_openTabSelector(activeSession)),
+                            onDismissKeyboard: _dismissKeyboard,
+                            onUpload: () =>
+                                unawaited(_handleUploadTap(activeSession)),
+                            hasRecentScreenshot: _recentScreenshotBytes != null,
+                            onUploadLongPress: () =>
+                                unawaited(_openUploadFlow(activeSession)),
+                            blockedTargets: blockedTargets,
+                            showNextBlockedPill: showNextBlockedPill,
+                            onSelectBlockedTarget:
+                                widget.onSelectBlockedTarget == null
+                                ? null
+                                : _handleSelectBlockedTarget,
+                            onDismissNextBlockedPill:
+                                _handleDismissNextBlockedPill,
+                            floatingItems: widget.workspace.floatingWindows
+                                .itemsForNode(activeSession.host.id),
+                            floatingDockEdge:
+                                widget.workspace.floatingWindows.edge,
+                            floatingVerticalFraction: widget
+                                .workspace
+                                .floatingWindows
+                                .verticalFraction,
+                            floatingTucked:
+                                widget.workspace.floatingWindows.tucked,
+                            onDockPositionChanged: (edge, fraction) => widget
+                                .workspace
+                                .floatingWindows
+                                .setDockPosition(
+                                  edge: edge,
+                                  verticalFraction: fraction,
+                                ),
+                            onFloatingTuckedChanged:
+                                widget.workspace.floatingWindows.setTucked,
+                            onRestoreFloatingItem: (item) => unawaited(
+                              _restoreFloatingItem(activeSession, item),
+                            ),
+                            onOpenFloatingSwitcher: () => unawaited(
+                              _openFloatingSwitcher(activeSession),
+                            ),
+                            onDismissFloatingItem: (item) {
+                              widget.workspace.floatingWindows.removeItem(
+                                activeSession.host.id,
+                                item.id,
+                              );
+                              if (item.isDevPreview &&
+                                  _devPreviewNodeId == activeSession.host.id) {
+                                _closeDevPreview(removeFloatingItem: false);
+                              }
+                            },
+                            onDismissFloatingItems: () {
+                              final nodeId = activeSession.host.id;
+                              final hadDevPreview = widget
+                                  .workspace
+                                  .floatingWindows
+                                  .itemsForNode(nodeId)
+                                  .any((item) => item.isDevPreview);
+                              widget.workspace.floatingWindows.clearNode(
+                                nodeId,
+                              );
+                              if (hadDevPreview &&
+                                  _devPreviewNodeId == nodeId) {
+                                _closeDevPreview(removeFloatingItem: false);
+                              }
+                            },
+                            onComposeImageInserted: (bytes, mimeType, uri) =>
+                                unawaited(
+                                  _handleComposeImageInserted(
+                                    activeSession,
+                                    bytes,
+                                    mimeType,
+                                    uri,
+                                  ),
+                                ),
+                          ),
+                        ),
+                      ],
                     ),
-                    Expanded(
-                      child: TerminalPane(
-                        session: activeSession,
+                  ),
+                  if (_devPreviewSession != null)
+                    Offstage(
+                      key: TerminalPage.devPreviewOffstageKey,
+                      offstage:
+                          _devPreviewMinimized ||
+                          _devPreviewNodeId != activeSession.host.id,
+                      child: TerminalDevPreviewOverlay(
+                        key: _devPreviewOverlayKey,
+                        session: _devPreviewSession!,
                         palette: palette,
                         brightness: brightness,
-                        fontFamily:
-                            widget.themeController.terminalFont.fontFamily,
-                        fontSize: widget.themeController.terminalFontSize,
-                        onFontSizeChanged: (fontSize) {
-                          unawaited(
-                            widget.themeController.setTerminalFontSize(
-                              fontSize,
-                            ),
-                          );
-                        },
-                        terminalMouseInput:
-                            widget.themeController.terminalMouseInput,
-                        autoResize: widget.themeController.terminalAutoResize,
-                        keyboardRows:
-                            widget.themeController.terminalKeyboardRows,
-                        focusNode: _focusNode,
-                        scrollController: _terminalScrollController,
-                        scrollToBottomSignal: _scrollToBottomSignal,
-                        onScrollToBottom: _snapTerminalToBottom,
-                        composeController: _composeController,
-                        inputLineActive: inputLineActive,
-                        keyboardUp: keyboardUp,
-                        onTapTerminal: () {
-                          _tapResolutionGeneration += 1;
-                          activeSession.notifyFocus(force: true);
-                          if (!widget.workspace.floatingWindows.tucked &&
-                              widget.workspace.floatingWindows
-                                      .itemsForNode(activeSession.host.id)
-                                      .length >
-                                  1) {
-                            widget.workspace.floatingWindows.setTucked(true);
-                          }
-                          if (inputLineActive) {
-                            _dismissKeyboard();
-                          }
-                        },
-                        onTapUrl: widget.onOpenBrowserUrl == null
+                        bridge: _devPreviewBridge,
+                        onFloat: () => unawaited(_minimizeDevPreview()),
+                        onOpenInBrowser: widget.onOpenBrowserUrl == null
                             ? null
-                            : _handleTerminalUrlTap,
-                        onTapFilePath: (target) => unawaited(
-                          _handleTerminalFilePathTap(activeSession, target),
-                        ),
-                        onClaimPlainTextFilePath: (target) =>
-                            _claimPlainTextFilePathTap(activeSession, target),
-                        onInvalidateTapResolution: _invalidateTapResolution,
-                        onComposeSend: (line) =>
-                            _handleComposeSend(activeSession, line),
-                        onComposeInsert: (text) =>
-                            _handleComposeInsert(activeSession, text),
-                        onOpenTabs: () =>
-                            unawaited(_openTabSelector(activeSession)),
-                        onDismissKeyboard: _dismissKeyboard,
-                        onUpload: () =>
-                            unawaited(_handleUploadTap(activeSession)),
-                        hasRecentScreenshot: _recentScreenshotBytes != null,
-                        onUploadLongPress: () =>
-                            unawaited(_openUploadFlow(activeSession)),
-                        blockedTargets: blockedTargets,
-                        showNextBlockedPill: showNextBlockedPill,
-                        onSelectBlockedTarget:
-                            widget.onSelectBlockedTarget == null
-                            ? null
-                            : _handleSelectBlockedTarget,
-                        onDismissNextBlockedPill: _handleDismissNextBlockedPill,
-                        floatingItems: widget.workspace.floatingWindows
-                            .itemsForNode(activeSession.host.id),
-                        floatingDockEdge: widget.workspace.floatingWindows.edge,
-                        floatingVerticalFraction:
-                            widget.workspace.floatingWindows.verticalFraction,
-                        floatingTucked: widget.workspace.floatingWindows.tucked,
-                        onDockPositionChanged: (edge, fraction) =>
-                            widget.workspace.floatingWindows.setDockPosition(
-                              edge: edge,
-                              verticalFraction: fraction,
-                            ),
-                        onFloatingTuckedChanged:
-                            widget.workspace.floatingWindows.setTucked,
-                        onRestoreFloatingItem: (item) => unawaited(
-                          _restoreFloatingItem(activeSession, item),
-                        ),
-                        onOpenFloatingSwitcher: () =>
-                            unawaited(_openFloatingSwitcher(activeSession)),
-                        onDismissFloatingItem: (item) => widget
-                            .workspace
-                            .floatingWindows
-                            .removeItem(activeSession.host.id, item.id),
-                        onDismissFloatingItems: () => widget
-                            .workspace
-                            .floatingWindows
-                            .clearNode(activeSession.host.id),
-                        onComposeImageInserted: (bytes, mimeType, uri) =>
-                            unawaited(
-                              _handleComposeImageInserted(
-                                activeSession,
-                                bytes,
-                                mimeType,
-                                uri,
-                              ),
-                            ),
+                            : () {
+                                final url = _devPreviewSession?.url;
+                                if (url != null) {
+                                  widget.onOpenBrowserUrl!(url);
+                                }
+                              },
+                        onClose: _closeDevPreview,
+                        onCaptureScreenshot: _captureDevPreviewScreenshot,
+                        onSendComments: _sendDevPreviewComments,
                       ),
                     ),
-                  ],
-                ),
+                ],
               );
             },
           ),

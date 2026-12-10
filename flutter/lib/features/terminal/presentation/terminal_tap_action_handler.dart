@@ -57,8 +57,9 @@ Future<void> handleTerminalUrlTap({
   required String rawUrl,
   required String nodeName,
   required ValueChanged<String>? onOpenBrowserUrl,
+  ValueChanged<String>? onOpenDevPreview,
 }) async {
-  if (onOpenBrowserUrl == null) {
+  if (onOpenBrowserUrl == null && onOpenDevPreview == null) {
     return;
   }
   final inApp = isLoopbackUrl(rawUrl);
@@ -70,6 +71,7 @@ Future<void> handleTerminalUrlTap({
       url: resolvedUrl,
       rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
       external: !inApp,
+      preferDevPreview: inApp && onOpenDevPreview != null,
     ),
   );
   if (!context.mounted || action == null) {
@@ -77,7 +79,11 @@ Future<void> handleTerminalUrlTap({
   }
   if (action == TerminalUrlAction.open) {
     if (inApp) {
-      onOpenBrowserUrl(resolvedUrl);
+      if (onOpenDevPreview != null) {
+        onOpenDevPreview(resolvedUrl);
+      } else {
+        onOpenBrowserUrl?.call(resolvedUrl);
+      }
       return;
     }
     final opened = await openExternalUrl(resolvedUrl);
