@@ -12,6 +12,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
@@ -19,6 +20,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_upload_controll
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/empty_terminal_state.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
@@ -54,8 +56,7 @@ TextEditingValue insertSpacedToken(TextEditingValue current, String token) {
   final after = current.text.substring(end);
   final needsLeadingSpace =
       before.isNotEmpty && !RegExp(r'\s$').hasMatch(before);
-  final needsTrailingSpace =
-      after.isEmpty || !RegExp(r'^\s').hasMatch(after);
+  final needsTrailingSpace = after.isEmpty || !RegExp(r'^\s').hasMatch(after);
   final insertion =
       '${needsLeadingSpace ? ' ' : ''}$trimmed${needsTrailingSpace ? ' ' : ''}';
   return TextEditingValue(
@@ -613,8 +614,7 @@ class _TerminalPageState extends State<TerminalPage>
   Future<void> _openTabSelector(TerminalSessionController session) async {
     _tapResolutionGeneration += 1;
     final linkDown = session.tunnelRoute?.linkDown ?? false;
-    if (!linkDown &&
-        (session.isCtrlDegraded || session.isUsingSnapshotTabs)) {
+    if (!linkDown && (session.isCtrlDegraded || session.isUsingSnapshotTabs)) {
       await _openRecoverySheet(session, TerminalRecoveryMode.ctrlDegraded);
       return;
     }
@@ -675,6 +675,7 @@ class _TerminalPageState extends State<TerminalPage>
     TerminalSessionController session, {
     String? initialDirectory,
     String? initialFile,
+    TerminalFloatingItem? initialFloatingItem,
   }) async {
     _tapResolutionGeneration += 1;
     String? openTabDir;
@@ -685,14 +686,46 @@ class _TerminalPageState extends State<TerminalPage>
       brightness: Theme.of(context).brightness,
       initialDirectory: initialDirectory,
       initialFile: initialFile,
+      initialFloatingItem: initialFloatingItem,
       onOpenLink: widget.onOpenBrowserUrl == null
           ? null
           : _handleTerminalUrlTap,
       onOpenNewTabInDirectory: (dir) => openTabDir = dir,
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
+      onFloatItem: widget.workspace.floatingWindows.floatItem,
     );
     if (openTabDir != null && mounted) {
       await _openNewTabInDirectory(session, openTabDir!);
+      return;
+    }
+    _focusTerminalIfDirect();
+  }
+
+  Future<void> _restoreFloatingItem(
+    TerminalSessionController session,
+    TerminalFloatingItem item,
+  ) async {
+    final taken = widget.workspace.floatingWindows.takeItem(
+      session.host.id,
+      item.id,
+    );
+    if (taken == null || !mounted) {
+      return;
+    }
+    await _openFilesPanel(session, initialFloatingItem: taken);
+  }
+
+  Future<void> _openFloatingSwitcher(TerminalSessionController session) async {
+    _tapResolutionGeneration += 1;
+    final selected = await showTerminalFloatingSwitcher(
+      context: context,
+      controller: widget.workspace.floatingWindows,
+      nodeId: session.host.id,
+      palette: widget.themeController.palette,
+      brightness: Theme.of(context).brightness,
+    );
+    if (selected != null && mounted) {
+      await _restoreFloatingItem(session, selected);
       return;
     }
     _focusTerminalIfDirect();
@@ -745,7 +778,10 @@ class _TerminalPageState extends State<TerminalPage>
         }
         return Scaffold(
           body: ListenableBuilder(
-            listenable: _paneListenable,
+            listenable: Listenable.merge([
+              _paneListenable,
+              widget.workspace.floatingWindows,
+            ]),
             builder: (context, _) {
               final activeSession = widget.workspace.activeSession;
               final brightness = Theme.of(context).brightness;
@@ -829,6 +865,13 @@ class _TerminalPageState extends State<TerminalPage>
                         onTapTerminal: () {
                           _tapResolutionGeneration += 1;
                           activeSession.notifyFocus(force: true);
+                          if (!widget.workspace.floatingWindows.tucked &&
+                              widget.workspace.floatingWindows
+                                      .itemsForNode(activeSession.host.id)
+                                      .length >
+                                  1) {
+                            widget.workspace.floatingWindows.setTucked(true);
+                          }
                           if (inputLineActive) {
                             _dismissKeyboard();
                           }
@@ -855,6 +898,32 @@ class _TerminalPageState extends State<TerminalPage>
                             ? null
                             : _handleSelectBlockedTarget,
                         onDismissNextBlockedPill: _handleDismissNextBlockedPill,
+                        floatingItems: widget.workspace.floatingWindows
+                            .itemsForNode(activeSession.host.id),
+                        floatingDockEdge: widget.workspace.floatingWindows.edge,
+                        floatingVerticalFraction:
+                            widget.workspace.floatingWindows.verticalFraction,
+                        floatingTucked: widget.workspace.floatingWindows.tucked,
+                        onDockPositionChanged: (edge, fraction) =>
+                            widget.workspace.floatingWindows.setDockPosition(
+                              edge: edge,
+                              verticalFraction: fraction,
+                            ),
+                        onFloatingTuckedChanged:
+                            widget.workspace.floatingWindows.setTucked,
+                        onRestoreFloatingItem: (item) => unawaited(
+                          _restoreFloatingItem(activeSession, item),
+                        ),
+                        onOpenFloatingSwitcher: () =>
+                            unawaited(_openFloatingSwitcher(activeSession)),
+                        onDismissFloatingItem: (item) => widget
+                            .workspace
+                            .floatingWindows
+                            .removeItem(activeSession.host.id, item.id),
+                        onDismissFloatingItems: () => widget
+                            .workspace
+                            .floatingWindows
+                            .clearNode(activeSession.host.id),
                       ),
                     ),
                   ],

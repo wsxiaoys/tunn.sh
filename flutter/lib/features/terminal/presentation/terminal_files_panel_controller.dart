@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -18,10 +19,20 @@ class TerminalFilesPanelController extends ChangeNotifier {
     required TerminalFilesTab initialTab,
     String? initialDirectory,
     String? initialFile,
+    TerminalFloatingItem? initialFloatingItem,
   }) : _tab = initialTab {
     _sftp = _cache.peekSftp;
     _home = _cache.peekHome;
-    if (initialFile != null) {
+    if (initialFloatingItem != null) {
+      _viewing = initialFloatingItem.path;
+      final parent = dirName(initialFloatingItem.path);
+      _cwd = parent.isEmpty ? '/' : parent;
+      if (baseName(initialFloatingItem.path).startsWith('.')) {
+        _showHidden = true;
+      }
+      _ready = true;
+      _seedFromCache();
+    } else if (initialFile != null) {
       _viewing = initialFile;
       final parent = dirName(initialFile);
       _cwd = initialDirectory ?? (parent.isEmpty ? '/' : parent);

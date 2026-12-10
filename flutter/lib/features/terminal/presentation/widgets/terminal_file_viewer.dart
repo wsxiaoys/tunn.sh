@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -59,6 +60,27 @@ bool looksBinary(Uint8List bytes) {
   return false;
 }
 
+/// Snapshot of a [TerminalFileViewer]'s reading position and loaded content,
+/// captured when minimizing the viewer to an edge-docked floating window.
+@immutable
+class TerminalFileViewerSnapshot {
+  const TerminalFileViewerSnapshot({
+    required this.scrollOffset,
+    required this.showSource,
+    this.cachedText,
+    this.cachedImageBytes,
+    this.cachedTruncated = false,
+    this.cachedSize = 0,
+  });
+
+  final double scrollOffset;
+  final bool showSource;
+  final String? cachedText;
+  final Uint8List? cachedImageBytes;
+  final bool cachedTruncated;
+  final int cachedSize;
+}
+
 /// One file from the node: Markdown rendered with a source toggle, images in
 /// a pinch-zoom viewer, code and text with line numbers.
 class TerminalFileViewer extends StatefulWidget {
@@ -73,6 +95,13 @@ class TerminalFileViewer extends StatefulWidget {
     required this.onInsert,
     this.onOpenLink,
     this.linkReconnecting = false,
+    this.initialScrollOffset = 0,
+    this.initialShowSource = false,
+    this.initialText,
+    this.initialImageBytes,
+    this.initialTruncated = false,
+    this.initialSize = 0,
+    this.onMinimize,
     super.key,
   });
 
@@ -97,6 +126,28 @@ class TerminalFileViewer extends StatefulWidget {
   /// reconnecting, surfaced as causal copy while the file is loading.
   final bool linkReconnecting;
 
+  /// Initial vertical scroll offset when restoring a floated viewer.
+  final double initialScrollOffset;
+
+  /// Initial Markdown source-mode toggle when restoring a floated viewer.
+  final bool initialShowSource;
+
+  /// Cached text content for instant restore while refreshing in background.
+  final String? initialText;
+
+  /// Cached image bytes for instant restore while refreshing in background.
+  final Uint8List? initialImageBytes;
+
+  /// Whether [initialText] was truncated at [textMaxBytes].
+  final bool initialTruncated;
+
+  /// Byte size associated with [initialText] or [initialImageBytes].
+  final int initialSize;
+
+  /// Minimizes the viewer into a floating window, passing a snapshot of its
+  /// current scroll position, mode, and loaded content.
+  final ValueChanged<TerminalFileViewerSnapshot>? onMinimize;
+
   @override
   State<TerminalFileViewer> createState() => _TerminalFileViewerState();
 }
@@ -104,6 +155,9 @@ class TerminalFileViewer extends StatefulWidget {
 enum _ViewerPhase { loading, error, large, binary, image, text }
 
 class _TerminalFileViewerState extends State<TerminalFileViewer> {
+  late final ScrollController _scrollController = ScrollController(
+    initialScrollOffset: widget.initialScrollOffset,
+  );
   _ViewerPhase _phase = _ViewerPhase.loading;
   String? _error;
   Uint8List? _imageBytes;
@@ -118,46 +172,96 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _showSource = widget.initialShowSource;
+    if (_kind == TerminalFileKind.image && widget.initialImageBytes != null) {
+      _phase = _ViewerPhase.image;
+      _imageBytes = widget.initialImageBytes;
+      _size = widget.initialSize;
+      unawaited(_load(silent: true));
+    } else if (widget.initialText != null) {
+      _phase = _ViewerPhase.text;
+      _text = widget.initialText;
+      _truncated = widget.initialTruncated;
+      _size = widget.initialSize;
+      unawaited(_load(silent: true));
+    } else {
+      unawaited(_load(silent: false));
+    }
   }
 
   @override
   void didUpdateWidget(TerminalFileViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path) {
-      _showSource = false;
-      _load();
+      _showSource = widget.initialShowSource;
+      if (_scrollController.hasClients) {
+        _scrollController.jumpTo(0);
+      }
+      unawaited(_load(silent: false));
     }
   }
 
-  Future<void> _load() async {
-    setState(() {
-      _phase = _ViewerPhase.loading;
-      _error = null;
-      _imageBytes = null;
-      _text = null;
-      _truncated = false;
-      _size = 0;
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _clampScrollAfterRefresh() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) {
+        return;
+      }
+      final position = _scrollController.position;
+      if (!position.hasContentDimensions) {
+        return;
+      }
+      if (position.pixels > position.maxScrollExtent) {
+        _scrollController.jumpTo(position.maxScrollExtent);
+      }
     });
+  }
+
+  int _loadGeneration = 0;
+
+  Future<void> _load({required bool silent}) async {
+    final path = widget.path;
+    final generation = ++_loadGeneration;
+    if (!silent) {
+      setState(() {
+        _phase = _ViewerPhase.loading;
+        _error = null;
+        _imageBytes = null;
+        _text = null;
+        _truncated = false;
+        _size = 0;
+      });
+    }
     try {
-      final size = await _remoteSize(widget.sftp, widget.path);
-      if (!mounted) {
+      final size = await _remoteSize(widget.sftp, path);
+      if (!mounted || generation != _loadGeneration || widget.path != path) {
         return;
       }
       if (size != null && size > previewMaxBytes) {
         setState(() {
           _phase = _ViewerPhase.large;
+          _text = null;
+          _imageBytes = null;
+          _truncated = false;
           _size = size;
         });
         return;
       }
-      final data = await widget.sftp.read(widget.path);
-      if (!mounted) {
+      final data = await widget.sftp.read(path);
+      if (!mounted || generation != _loadGeneration || widget.path != path) {
         return;
       }
       if (data.length > previewMaxBytes) {
         setState(() {
           _phase = _ViewerPhase.large;
+          _text = null;
+          _imageBytes = null;
+          _truncated = false;
           _size = data.length;
         });
         return;
@@ -166,13 +270,21 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         setState(() {
           _phase = _ViewerPhase.image;
           _imageBytes = data;
+          _text = null;
+          _truncated = false;
           _size = data.length;
         });
+        if (silent) {
+          _clampScrollAfterRefresh();
+        }
         return;
       }
       if (looksBinary(data)) {
         setState(() {
           _phase = _ViewerPhase.binary;
+          _text = null;
+          _imageBytes = null;
+          _truncated = false;
           _size = data.length;
         });
         return;
@@ -185,11 +297,20 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       setState(() {
         _phase = _ViewerPhase.text;
         _text = text;
+        _imageBytes = null;
         _truncated = cut;
         _size = data.length;
       });
+      if (silent) {
+        _clampScrollAfterRefresh();
+      }
     } catch (error) {
-      if (!mounted) {
+      if (!mounted || generation != _loadGeneration || widget.path != path) {
+        return;
+      }
+      if (silent) {
+        // Keep the already-rendered cached content visible on silent refresh
+        // failure.
         return;
       }
       setState(() {
@@ -242,6 +363,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                       ),
                     )
                   : SingleChildScrollView(
+                      controller: _scrollController,
                       child: _viewerBody(context, rendered: rendered),
                     ),
             ),
@@ -303,9 +425,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
               color: foreground,
               visualDensity: VisualDensity.compact,
               icon: Icon(
-                _showSource
-                    ? Icons.menu_book_rounded
-                    : Icons.code_rounded,
+                _showSource ? Icons.menu_book_rounded : Icons.code_rounded,
               ),
               onPressed: () => setState(() => _showSource = !_showSource),
             ),
@@ -314,10 +434,31 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
               tooltip: 'Copy contents',
               color: foreground,
               visualDensity: VisualDensity.compact,
-              icon: Icon(
-                _copied ? Icons.check_rounded : Icons.copy_rounded,
-              ),
+              icon: Icon(_copied ? Icons.check_rounded : Icons.copy_rounded),
               onPressed: () => _copy(_text!),
+            ),
+          if (widget.onMinimize != null)
+            IconButton(
+              key: const ValueKey('terminal-file-viewer-minimize'),
+              tooltip: 'Float window',
+              color: foreground,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.picture_in_picture_alt_rounded),
+              onPressed: () {
+                final offset = _scrollController.hasClients
+                    ? _scrollController.offset
+                    : widget.initialScrollOffset;
+                widget.onMinimize!(
+                  TerminalFileViewerSnapshot(
+                    scrollOffset: offset,
+                    showSource: _showSource,
+                    cachedText: _text,
+                    cachedImageBytes: _imageBytes,
+                    cachedTruncated: _truncated,
+                    cachedSize: _size,
+                  ),
+                );
+              },
             ),
           IconButton(
             tooltip: 'Insert path',
@@ -389,11 +530,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
               )
             else
-              _CodeView(
-                text: text,
-                palette: palette,
-                brightness: brightness,
-              ),
+              _CodeView(text: text, palette: palette, brightness: brightness),
             if (_truncated)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
