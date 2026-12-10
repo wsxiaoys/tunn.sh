@@ -85,7 +85,7 @@ class _ScriptedSocket implements PairingSocket {
 class _Harness {
   _Harness._(this.controller, this.repository, this.client, this.sockets);
 
-  static Future<_Harness> create() async {
+  static Future<_Harness> create({bool initialize = true}) async {
     final repository = InMemoryRoomRepository();
     final client = FakeRoomClient(
       info: const RoomInfo(
@@ -106,7 +106,9 @@ class _Harness {
         },
       ),
     );
-    await controller.init();
+    if (initialize) {
+      await controller.init();
+    }
     return _Harness._(controller, repository, client, sockets);
   }
 
@@ -447,6 +449,75 @@ void main() {
       expect(h.controller.status, RoomStatus.ready);
       expect(h.controller.pairingError, isNull);
     });
+
+    testWidgets(
+      'a cold-launch pairing link waits for identity init and pairs',
+      (tester) async {
+        final h = await _Harness.create(initialize: false);
+        expect(h.controller.identity, isNull);
+        final pushService = FakePushService(initialDeepLink: _link);
+        addTearDown(pushService.dispose);
+        final liveActivityController = LiveActivityController(
+          pushService: pushService,
+          relayClient: _NoopPushRelayClient(),
+          roomController: h.controller,
+          kvStore: MemoryKvStore(),
+        );
+        addTearDown(liveActivityController.dispose);
+        final workspace = TerminalWorkspaceController(
+          NoNetworkTerminalRepository(),
+        );
+        addTearDown(workspace.dispose);
+        final lockController = AppLockController(AlwaysAuthenticates());
+        await lockController.unlock();
+
+        Future<void> settle() async {
+          for (var i = 0; i < 15; i++) {
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+        }
+
+        // Mirror main(): load initial deep link before AppShell mounts so
+        // attachDeepLinkHandler flushes it while roomController.identity is
+        // still null (before the post-frame roomController.init() finishes).
+        await liveActivityController.load();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AppShell(
+              roomController: h.controller,
+              terminalRepository: NoNetworkTerminalRepository(),
+              workspaceController: workspace,
+              themeController: ThemeController(InMemoryThemePreferences()),
+              lockController: lockController,
+              sftpRepository: NoNetworkSftpRepository(),
+              browserStorage: BrowserStorageRepository(MemoryKvStore()),
+              liveActivityController: liveActivityController,
+            ),
+          ),
+        );
+        await settle();
+
+        final socket = h.sockets.single;
+        socket.challenge();
+        await settle();
+        expect(socket.sent.single['token'], 'secret123');
+
+        socket.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
+        await settle();
+
+        socket.push({
+          'type': 'welcome',
+          'room': 'ab12',
+          'name': 'iphone',
+          'jump': 'tunn.sh',
+        });
+        await settle();
+
+        expect(h.controller.status, RoomStatus.ready);
+        expect(h.controller.pairingError, isNull);
+      },
+    );
   });
 
   test('parseJumpAddress reads host[:port]', () {

@@ -289,6 +289,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
+  String? _pendingPairingDeepLink;
   final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
       GlobalKey<FeedbackScreenshotHostState>();
   late final FeedbackService _defaultFeedbackService = HttpFeedbackService();
@@ -533,6 +534,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _navigationCoordinator.handlePushTap,
     );
     widget.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
+    _pendingPairingDeepLink = null;
     _alertOverlayEntry?.remove();
     _alertOverlayEntry?.dispose();
     _alertOverlayEntry = null;
@@ -617,6 +619,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _watchCoordinator.sync(
       allowBypassBackoff: widget.roomController.status == RoomStatus.ready,
     );
+    final pendingPairingUrl = _pendingPairingDeepLink;
+    if (pendingPairingUrl != null && widget.roomController.identity != null) {
+      _pendingPairingDeepLink = null;
+      unawaited(widget.roomController.pairWithLink(pendingPairingUrl));
+    }
   }
 
   void _syncBrowserNodes() {
@@ -1106,7 +1113,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       return;
     }
     if (isPairingDeepLink(url)) {
-      unawaited(widget.roomController.pairWithLink(url));
+      if (widget.roomController.identity == null) {
+        _pendingPairingDeepLink = url;
+      } else {
+        unawaited(widget.roomController.pairWithLink(url));
+      }
     }
   }
 
