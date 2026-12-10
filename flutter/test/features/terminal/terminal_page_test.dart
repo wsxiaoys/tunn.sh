@@ -739,4 +739,55 @@ void main() {
       expect(terminalFocusNode.hasFocus, isTrue);
     },
   );
+
+  testWidgets(
+    'Direct mode opens soft keyboard on tap, sends typed bytes, and routes latched Ctrl chords',
+    (tester) async {
+      final session = await pumpInputLineTerminal(tester);
+
+      // Switch to Direct mode (hide input line).
+      await tester.tap(find.byTooltip('Hide input line'));
+      await tester.pump();
+      expect(find.byType(TextField), findsNothing);
+
+      // Dismiss focus so the keyboard is closed, then tap the terminal surface
+      // to verify tapping opens the soft keyboard.
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      await tester.tap(find.byType(VtTerminalView));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      // Type via the soft keyboard (deleteDetection seeds '  ').
+      tester.testTextInput.enterText('  ls');
+      await tester.pump();
+      expect(session.sent.map(String.fromCharCodes), ['ls']);
+
+      // Latch Ctrl on the keyboard bar, then type 'c' via soft keyboard -> Ctrl+C (0x03).
+      await tester.tap(find.text('Ctrl'));
+      await tester.pump();
+      tester.testTextInput.enterText('  c');
+      await tester.pump();
+      expect(session.sent.map(String.fromCharCodes), ['ls', '\x03']);
+    },
+  );
+
+  testWidgets(
+    'Compose mode does not open TextInput when tapping the terminal surface',
+    (tester) async {
+      await pumpInputLineTerminal(tester);
+
+      expect(find.byType(TextField), findsOneWidget);
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      await tester.tap(find.byType(VtTerminalView));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      expect(tester.testTextInput.isVisible, isFalse);
+    },
+  );
 }

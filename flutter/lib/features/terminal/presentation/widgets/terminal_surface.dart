@@ -159,6 +159,16 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     return KeyEventResult.handled;
   }
 
+  bool _handleTextInput(String text) {
+    if (widget.readOnly || !widget.session.keyboard.hasModifiers) {
+      return false;
+    }
+    _terminalViewKey.currentState?.releaseResizeHold();
+    _terminalViewKey.currentState?.scrollToBottom();
+    widget.session.sendModifierChord(text);
+    return true;
+  }
+
   /// A tap on an unambiguous link (URL or explicit OSC 8 `file://` hyperlink)
   /// is the app's, not the pane's: it must not also reach a mouse-reporting
   /// program as a click, or the program (herdr, a TUI) opens the same link on
@@ -256,8 +266,12 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
           widget.focusNode != null &&
           !widget.session.isActiveTabBlocked,
       readOnly: widget.readOnly,
+      deleteDetection: true,
+      keyboardType: TextInputType.visiblePassword,
+      keyboardAppearance: widget.brightness,
       onResize: widget.session.handleViewportResize,
       onKeyEvent: _handleKeyEvent,
+      onTextInput: _handleTextInput,
       onInput: widget.session.sendInputBytes,
       onTapUp:
           (widget.onTapTerminal == null &&

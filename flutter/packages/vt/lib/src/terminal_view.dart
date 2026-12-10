@@ -1,4 +1,5 @@
 import 'dart:async' show Timer;
+import 'dart:convert' show utf8;
 import 'dart:math' as math;
 import 'dart:ui' show Picture, PictureRecorder;
 
@@ -16,6 +17,7 @@ import 'package:vt/src/resize_hold_controller.dart';
 import 'package:vt/src/terminal_painter.dart';
 import 'package:vt/src/terminal_text_style.dart';
 import 'package:vt/src/terminal_theme.dart';
+import 'package:vt/src/text_input.dart';
 import 'package:vt/src/viewport_model.dart';
 
 /// How text selection spans across multiple rows.
@@ -143,6 +145,10 @@ class VtTerminalView extends StatefulWidget {
     this.focusNode,
     this.autofocus = false,
     this.readOnly = false,
+    this.keyboardType = TextInputType.text,
+    this.keyboardAppearance = Brightness.dark,
+    this.deleteDetection = false,
+    this.hardwareKeyboardOnly = false,
     this.autoResize = true,
     this.lockMainBufferHeight = false,
     this.alwaysShowCursor = false,
@@ -156,6 +162,7 @@ class VtTerminalView extends StatefulWidget {
     this.selectionMode = VtSelectionMode.line,
     this.onResize,
     this.onInput,
+    this.onTextInput,
     this.onKeyEvent,
     this.onTapTerminal,
     this.onTapUrl,
@@ -203,6 +210,22 @@ class VtTerminalView extends StatefulWidget {
   /// When true, key input and paste are suppressed and taps never request
   /// focus.
   final bool readOnly;
+
+  /// Soft keyboard input type requested when this view opens a [TextInput]
+  /// connection.
+  final TextInputType keyboardType;
+
+  /// Brightness of the soft keyboard requested when this view opens a
+  /// [TextInput] connection.
+  final Brightness keyboardAppearance;
+
+  /// When true, seeds the IME editing buffer with sentinel spaces so soft
+  /// keyboard backspace presses on an empty buffer can be detected.
+  final bool deleteDetection;
+
+  /// When true, disables the [TextInputClient] soft-keyboard bridge and uses a
+  /// plain [Focus] node for hardware keyboard events only.
+  final bool hardwareKeyboardOnly;
 
   /// When true, layout size changes resize [terminal] to match the available
   /// cell grid.
@@ -256,6 +279,11 @@ class VtTerminalView extends StatefulWidget {
   /// Called with encoded terminal bytes whenever a key event produces output.
   final ValueChanged<Uint8List>? onInput;
 
+  /// Optional interceptor for soft-keyboard text insertion (for example, to
+  /// turn a typed character into a latched Ctrl/Alt chord). Return `true` to
+  /// consume the text and prevent default UTF-8 emission.
+  final bool Function(String text)? onTextInput;
+
   /// Optional high-priority key event interceptor run before [VtKeyboard].
   final FocusOnKeyEventCallback? onKeyEvent;
 
@@ -295,6 +323,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
   final _scrollableKey = GlobalKey<ScrollableState>();
   final _viewportKey = GlobalKey();
+  final _textInputKey = GlobalKey<VtTextInputState>();
   final _contextMenuController = ContextMenuController();
   final _selectionHandlesController = OverlayPortalController();
   final _selectionRevision = ValueNotifier<int>(0);
@@ -329,6 +358,16 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
   /// Current scrollbar state `(total, offset, length)` reported by the engine.
   ViewportScrollbar get scrollbar => _viewport.scrollbar;
+
+  /// Whether a soft-keyboard [TextInputConnection] is currently attached.
+  bool get hasInputConnection =>
+      _textInputKey.currentState?.hasInputConnection ?? false;
+
+  /// Requests focus and opens/shows the soft keyboard connection.
+  void requestKeyboard() => _textInputKey.currentState?.requestKeyboard();
+
+  /// Closes the active soft keyboard connection if attached.
+  void closeKeyboard() => _textInputKey.currentState?.closeKeyboard();
 
   /// Whether the viewport is currently pinned to follow new output at the
   /// bottom.
@@ -817,7 +856,11 @@ class VtTerminalViewState extends State<VtTerminalView> {
     }
 
     if (!widget.readOnly) {
-      _focusNode.requestFocus();
+      if (!widget.hardwareKeyboardOnly) {
+        _textInputKey.currentState?.requestKeyboard();
+      } else {
+        _focusNode.requestFocus();
+      }
     }
   }
 
@@ -1384,6 +1427,53 @@ class VtTerminalViewState extends State<VtTerminalView> {
     return KeyEventResult.handled;
   }
 
+  void _handleTextInsert(String text) {
+    if (widget.readOnly || text.isEmpty) {
+      return;
+    }
+    releaseResizeHold();
+    scrollToBottom();
+    if (widget.onTextInput?.call(text) ?? false) {
+      return;
+    }
+    if (text == '\n' || text == '\r') {
+      final bytes = _keyboard.encode(const VtKeyEvent(key: VtKey.enter));
+      if (bytes.isNotEmpty) {
+        widget.onInput?.call(bytes);
+      }
+      return;
+    }
+    widget.onInput?.call(Uint8List.fromList(utf8.encode(text)));
+  }
+
+  void _handleTextDelete() {
+    if (widget.readOnly) {
+      return;
+    }
+    releaseResizeHold();
+    scrollToBottom();
+    final bytes = _keyboard.encode(const VtKeyEvent(key: VtKey.backspace));
+    if (bytes.isNotEmpty) {
+      widget.onInput?.call(bytes);
+    }
+  }
+
+  void _handleTextAction(TextInputAction action) {
+    if (widget.readOnly) {
+      return;
+    }
+    if (action == TextInputAction.done ||
+        action == TextInputAction.newline ||
+        action == TextInputAction.send) {
+      releaseResizeHold();
+      scrollToBottom();
+      final bytes = _keyboard.encode(const VtKeyEvent(key: VtKey.enter));
+      if (bytes.isNotEmpty) {
+        widget.onInput?.call(bytes);
+      }
+    }
+  }
+
   bool _handleScrollNotification(ScrollNotification notification) {
     final metrics = notification.metrics;
     final atBottom = metrics.pixels >= metrics.maxScrollExtent - _bottomEpsilon;
@@ -1634,12 +1724,29 @@ class VtTerminalViewState extends State<VtTerminalView> {
       ),
     );
 
-    child = Focus(
-      focusNode: _focusNode,
-      autofocus: widget.autofocus,
-      onKeyEvent: _handleKeyEvent,
-      child: child,
-    );
+    if (!widget.hardwareKeyboardOnly) {
+      child = VtTextInput(
+        key: _textInputKey,
+        focusNode: _focusNode,
+        autofocus: widget.autofocus,
+        readOnly: widget.readOnly,
+        inputType: widget.keyboardType,
+        keyboardAppearance: widget.keyboardAppearance,
+        deleteDetection: widget.deleteDetection,
+        onInsert: _handleTextInsert,
+        onDelete: _handleTextDelete,
+        onAction: _handleTextAction,
+        onKeyEvent: _handleKeyEvent,
+        child: child,
+      );
+    } else {
+      child = Focus(
+        focusNode: _focusNode,
+        autofocus: widget.autofocus,
+        onKeyEvent: _handleKeyEvent,
+        child: child,
+      );
+    }
 
     child = GestureDetector(
       behavior: HitTestBehavior.translucent,
