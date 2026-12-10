@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_panel_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -31,9 +32,11 @@ Future<void> showTerminalFilesPanel({
   required Brightness brightness,
   String? initialDirectory,
   String? initialFile,
+  TerminalFloatingItem? initialFloatingItem,
   ValueChanged<String>? onOpenLink,
   ValueChanged<String>? onOpenNewTabInDirectory,
   ValueChanged<String>? onInsertPath,
+  ValueChanged<TerminalFloatingItem>? onFloatItem,
 }) {
   Widget buildPanel({ScrollController? scrollController}) => TerminalFilesPanel(
     session: session,
@@ -41,10 +44,12 @@ Future<void> showTerminalFilesPanel({
     brightness: brightness,
     initialDirectory: initialDirectory,
     initialFile: initialFile,
+    initialFloatingItem: initialFloatingItem,
     scrollController: scrollController,
     onOpenLink: onOpenLink,
     onOpenNewTabInDirectory: onOpenNewTabInDirectory,
     onInsertPath: onInsertPath,
+    onFloatItem: onFloatItem,
   );
 
   final wide = MediaQuery.sizeOf(context).width >= filesPanelDrawerBreakpoint;
@@ -103,10 +108,12 @@ class TerminalFilesPanel extends StatefulWidget {
     this.initialTab = TerminalFilesTab.browse,
     this.initialDirectory,
     this.initialFile,
+    this.initialFloatingItem,
     this.scrollController,
     this.onOpenLink,
     this.onOpenNewTabInDirectory,
     this.onInsertPath,
+    this.onFloatItem,
     super.key,
   });
 
@@ -120,6 +127,10 @@ class TerminalFilesPanel extends StatefulWidget {
 
   /// Optional file to open immediately in [TerminalFileViewer].
   final String? initialFile;
+
+  /// Optional floated item to restore immediately with cached content, scroll
+  /// position, and background refresh.
+  final TerminalFloatingItem? initialFloatingItem;
 
   /// The sheet's own controller, so dragging the list resizes a phone sheet;
   /// null (the wide drawer) uses an internal one.
@@ -136,6 +147,10 @@ class TerminalFilesPanel extends StatefulWidget {
   /// When null, falls back to sending `'$quoted '` directly to [session].
   final ValueChanged<String>? onInsertPath;
 
+  /// Minimizes the active file viewer into an edge-docked floating window and
+  /// closes the panel.
+  final ValueChanged<TerminalFloatingItem>? onFloatItem;
+
   @override
   State<TerminalFilesPanel> createState() => _TerminalFilesPanelState();
 }
@@ -143,6 +158,7 @@ class TerminalFilesPanel extends StatefulWidget {
 class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   late final TerminalFilesPanelController _ctrl;
   ScrollController? _ownScroll;
+  TerminalFloatingItem? _pendingRestore;
 
   ScrollController get _scroll =>
       widget.scrollController ?? (_ownScroll ??= ScrollController());
@@ -150,11 +166,13 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   @override
   void initState() {
     super.initState();
+    _pendingRestore = widget.initialFloatingItem;
     _ctrl = TerminalFilesPanelController(
       session: widget.session,
       initialTab: widget.initialTab,
       initialDirectory: widget.initialDirectory,
       initialFile: widget.initialFile,
+      initialFloatingItem: widget.initialFloatingItem,
     );
   }
 
@@ -177,6 +195,35 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   }
 
   void _close() => Navigator.maybeOf(context)?.maybePop();
+
+  void _handleCloseViewer() {
+    _pendingRestore = null;
+    _ctrl.closeViewer();
+  }
+
+  void _floatFile(String viewing, TerminalFileViewerSnapshot snapshot) {
+    final onFloatItem = widget.onFloatItem;
+    if (onFloatItem == null) {
+      return;
+    }
+    onFloatItem(
+      TerminalFloatingItem(
+        id: TerminalFloatingItem.idFor(viewing),
+        nodeId: widget.session.host.id,
+        path: viewing,
+        title: baseName(viewing),
+        subtitle: tildePath(dirName(viewing), _ctrl.home ?? ''),
+        scrollOffset: snapshot.scrollOffset,
+        showSource: snapshot.showSource,
+        cachedText: snapshot.cachedText,
+        cachedImageBytes: snapshot.cachedImageBytes,
+        cachedTruncated: snapshot.cachedTruncated,
+        cachedSize: snapshot.cachedSize,
+        floatedAt: DateTime.now(),
+      ),
+    );
+    _close();
+  }
 
   Widget _loadingBody() => TerminalFilesLoadingBody(
     waitingOnLink: widget.session.linkReconnecting,
@@ -214,6 +261,10 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
               child: SafeArea(top: false, child: _loadingBody()),
             );
           }
+          final restore =
+              _pendingRestore != null && _pendingRestore!.path == viewing
+              ? _pendingRestore
+              : null;
           return TerminalFileViewer(
             sftp: sftp,
             path: viewing,
@@ -221,10 +272,19 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
             subtitle: tildePath(dirName(viewing), _ctrl.home ?? ''),
             palette: palette,
             brightness: brightness,
-            onBack: _ctrl.closeViewer,
+            onBack: _handleCloseViewer,
             onInsert: _insertPath,
             onOpenLink: widget.onOpenLink,
             linkReconnecting: widget.session.linkReconnecting,
+            initialScrollOffset: restore?.scrollOffset ?? 0,
+            initialShowSource: restore?.showSource ?? false,
+            initialText: restore?.cachedText,
+            initialImageBytes: restore?.cachedImageBytes,
+            initialTruncated: restore?.cachedTruncated ?? false,
+            initialSize: restore?.cachedSize ?? 0,
+            onMinimize: widget.onFloatItem != null
+                ? (snapshot) => _floatFile(viewing, snapshot)
+                : null,
           );
         }
         return Material(

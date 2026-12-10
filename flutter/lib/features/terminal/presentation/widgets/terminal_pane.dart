@@ -7,11 +7,13 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_blocked_pill.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
@@ -49,6 +51,16 @@ class TerminalPane extends StatefulWidget {
     this.showNextBlockedPill = false,
     this.onSelectBlockedTarget,
     this.onDismissNextBlockedPill,
+    this.floatingItems = const [],
+    this.floatingDockEdge = TerminalFloatingDockEdge.right,
+    this.floatingVerticalFraction = 0.38,
+    this.floatingTucked = false,
+    this.onDockPositionChanged,
+    this.onFloatingTuckedChanged,
+    this.onRestoreFloatingItem,
+    this.onOpenFloatingSwitcher,
+    this.onDismissFloatingItem,
+    this.onDismissFloatingItems,
     super.key,
   });
 
@@ -80,6 +92,17 @@ class TerminalPane extends StatefulWidget {
   final bool showNextBlockedPill;
   final ValueChanged<BlockedAgentTarget>? onSelectBlockedTarget;
   final VoidCallback? onDismissNextBlockedPill;
+  final List<TerminalFloatingItem> floatingItems;
+  final TerminalFloatingDockEdge floatingDockEdge;
+  final double floatingVerticalFraction;
+  final bool floatingTucked;
+  final void Function(TerminalFloatingDockEdge edge, double verticalFraction)?
+  onDockPositionChanged;
+  final ValueChanged<bool>? onFloatingTuckedChanged;
+  final ValueChanged<TerminalFloatingItem>? onRestoreFloatingItem;
+  final VoidCallback? onOpenFloatingSwitcher;
+  final ValueChanged<TerminalFloatingItem>? onDismissFloatingItem;
+  final VoidCallback? onDismissFloatingItems;
 
   @override
   State<TerminalPane> createState() => _TerminalPaneState();
@@ -269,6 +292,28 @@ class _TerminalPaneState extends State<TerminalPane> {
                     palette: widget.palette,
                     brightness: widget.brightness,
                     onPressed: widget.onScrollToBottom,
+                  ),
+                ),
+              if (isLive && widget.floatingItems.isNotEmpty)
+                Positioned.fill(
+                  child: TerminalFloatingDock(
+                    items: widget.floatingItems,
+                    edge: widget.floatingDockEdge,
+                    verticalFraction: widget.floatingVerticalFraction,
+                    tucked: widget.floatingTucked,
+                    avoidBottomRightButton: _showScrollToBottom,
+                    palette: widget.palette,
+                    brightness: widget.brightness,
+                    onDockPositionChanged: (edge, fraction) =>
+                        widget.onDockPositionChanged?.call(edge, fraction),
+                    onTuckedChanged: (tucked) =>
+                        widget.onFloatingTuckedChanged?.call(tucked),
+                    onRestoreItem: (item) =>
+                        widget.onRestoreFloatingItem?.call(item),
+                    onOpenSwitcher: () => widget.onOpenFloatingSwitcher?.call(),
+                    onDismissItem: (item) =>
+                        widget.onDismissFloatingItem?.call(item),
+                    onDismissAll: () => widget.onDismissFloatingItems?.call(),
                   ),
                 ),
               switch (overlayState) {

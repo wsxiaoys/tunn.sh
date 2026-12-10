@@ -9,6 +9,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 class TerminalWorkspaceController extends ChangeNotifier {
@@ -27,6 +28,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
   final ResumeLatencyTracker? _latencyTracker;
 
   final List<TerminalSessionController> _sessions = [];
+  final TerminalFloatingController floatingWindows =
+      TerminalFloatingController();
   final Map<String, List<RoomAgent>> _snapshotAgentsByHostId = {};
   final Map<String, List<RoomAgent>> _snapshotAgentsByName = {};
   final Set<VoidCallback> _cancelResumeGates = {};
@@ -227,6 +230,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     final wasActive = identical(session, activeSession);
     session.notifyBlur();
     _sessions.removeAt(index);
+    floatingWindows.clearNode(session.host.id);
     if (_sessions.isEmpty) {
       _activeIndex = 0;
     } else if (_activeIndex >= _sessions.length) {
@@ -250,6 +254,9 @@ class TerminalWorkspaceController extends ChangeNotifier {
   Future<void> closeAll() async {
     final sessions = List<TerminalSessionController>.from(_sessions);
     _sessions.clear();
+    for (final session in sessions) {
+      floatingWindows.clearNode(session.host.id);
+    }
     _activeIndex = 0;
     notifyListeners();
 
@@ -281,6 +288,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
       session.dispose();
     }
     _sessions.clear();
+    floatingWindows.dispose();
     super.dispose();
   }
 }
