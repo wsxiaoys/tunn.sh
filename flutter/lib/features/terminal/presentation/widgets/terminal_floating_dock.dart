@@ -1308,45 +1308,48 @@ class _DismissZone extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final danger = palette.dangerFor(brightness);
+    final dark = brightness == Brightness.dark;
+    final surface = palette.panelElevatedFor(brightness);
+    final foreground = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
     final bg = active
-        ? danger.withValues(alpha: 0.24)
-        : palette.panelElevatedFor(brightness).withValues(alpha: 0.94);
-    final borderColor = active ? danger : danger.withValues(alpha: 0.45);
-    return AnimatedScale(
-      scale: active ? 1.06 : 1.0,
-      duration: const Duration(milliseconds: 120),
-      curve: Curves.easeOut,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(color: borderColor),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(
-                alpha: brightness == Brightness.dark ? 0.36 : 0.14,
+        ? Color.alphaBlend(
+            foreground.withValues(alpha: dark ? 0.14 : 0.10),
+            surface,
+          )
+        : surface.withValues(alpha: 0.94);
+    final borderColor = active
+        ? foreground.withValues(alpha: dark ? 0.34 : 0.28)
+        : palette.hairlineFor(brightness);
+    final iconColor = active ? foreground : muted;
+
+    return Semantics(
+      label: 'Remove floating windows',
+      child: AnimatedScale(
+        scale: active ? 1.08 : 1.0,
+        duration: const Duration(milliseconds: 120),
+        curve: Curves.easeOut,
+        child: Container(
+          width: 48,
+          height: 48,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: bg,
+            shape: BoxShape.circle,
+            border: Border.all(color: borderColor),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? 0.36 : 0.14),
+                blurRadius: 12,
+                offset: const Offset(0, 3),
               ),
-              blurRadius: 12,
-              offset: const Offset(0, 3),
-            ),
-          ],
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.close_rounded, size: 16, color: danger),
-            const SizedBox(width: 6),
-            Text(
-              'Dismiss',
-              style: TextStyle(
-                color: danger,
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
+            ],
+          ),
+          child: Icon(
+            active ? Icons.delete_rounded : Icons.delete_outline_rounded,
+            size: 22,
+            color: iconColor,
+          ),
         ),
       ),
     );

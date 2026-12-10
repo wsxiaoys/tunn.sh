@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
@@ -738,6 +739,83 @@ void main() {
 
     expect(env.workspace.floatingWindows.hasItemsForNode('node-a'), isFalse);
     expect(find.byKey(TerminalFloatingDock.cardKey), findsNothing);
+  });
+
+  testWidgets('dismiss zone renders a neutral trash-bin icon without red', (
+    tester,
+  ) async {
+    final env = await pumpPage(
+      tester,
+      sessions: {'node-a': TrackableTerminalSession()},
+    );
+
+    env.workspace.floatingWindows.floatItem(
+      TerminalFloatingItem(
+        id: TerminalFloatingItem.idFor('/a.txt'),
+        nodeId: 'node-a',
+        path: '/a.txt',
+        title: 'a.txt',
+        subtitle: '/',
+        floatedAt: DateTime(2026),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+    await tester.pumpAndSettle();
+
+    final cardCenter = tester.getCenter(
+      find.byKey(TerminalFloatingDock.cardKey),
+    );
+    final gesture = await tester.startGesture(cardCenter);
+    await gesture.moveBy(const Offset(-24, 16));
+    await tester.pump();
+    await gesture.moveBy(const Offset(-16, 16));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    final dismissFinder = find.byKey(TerminalFloatingDock.dismissZoneKey);
+    expect(dismissFinder, findsOneWidget);
+    expect(
+      find.descendant(of: dismissFinder, matching: find.text('Dismiss')),
+      findsNothing,
+    );
+    final idleIcon = tester.widget<Icon>(
+      find.descendant(
+        of: dismissFinder,
+        matching: find.byIcon(Icons.delete_outline_rounded),
+      ),
+    );
+    final brightness = Theme.of(tester.element(dismissFinder)).brightness;
+    expect(
+      idleIcon.color,
+      env.themeController.palette.mutedForegroundFor(brightness),
+    );
+    expect(
+      idleIcon.color,
+      isNot(env.themeController.palette.dangerFor(brightness)),
+    );
+
+    // Drag over the dismiss zone -> switches to filled trash icon, still neutral.
+    final dockRect = tester.getRect(find.byType(TerminalFloatingDock));
+    await gesture.moveTo(Offset(dockRect.center.dx, dockRect.bottom - 36));
+    await tester.pump();
+    final activeIcon = tester.widget<Icon>(
+      find.descendant(
+        of: dismissFinder,
+        matching: find.byIcon(Icons.delete_rounded),
+      ),
+    );
+    expect(
+      activeIcon.color,
+      env.themeController.palette.foregroundFor(brightness),
+    );
+    expect(
+      activeIcon.color,
+      isNot(env.themeController.palette.dangerFor(brightness)),
+    );
+
+    await gesture.cancel();
+    await tester.pumpAndSettle();
   });
 
   testWidgets(
