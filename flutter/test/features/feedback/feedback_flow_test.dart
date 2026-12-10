@@ -527,4 +527,145 @@ void main() {
     expect(service.submissions.single.message, isEmpty);
     expect(service.submissions.single.screenshots, hasLength(1));
   });
+
+  testWidgets('tapping outside feedback fields dismisses keyboard', (
+    tester,
+  ) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService();
+    addTearDown(signal.dispose);
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: true,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+    await tester.pumpAndSettle();
+
+    final messageField = find.byKey(const ValueKey('feedback-message-field'));
+    await tester.ensureVisible(messageField);
+    await tester.tap(messageField);
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isTrue);
+
+    final sheetTitle = find.text('Send feedback').first;
+    await tester.ensureVisible(sheetTitle);
+    await tester.tap(sheetTitle);
+    await tester.pump();
+
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(
+      FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<
+          TextField>(),
+      isNull,
+    );
+
+    // Also verify the contact field unfocuses on tap outside.
+    final contactField = find.byKey(const ValueKey('feedback-contact-field'));
+    await tester.ensureVisible(contactField);
+    await tester.tap(contactField);
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isTrue);
+
+    await tester.ensureVisible(sheetTitle);
+    await tester.tap(sheetTitle);
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isFalse);
+  });
+
+  testWidgets(
+    'dragging feedback sheet body dismisses keyboard without closing sheet or losing text',
+    (tester) async {
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      addTearDown(signal.dispose);
+
+      await tester.pumpWidget(
+        _buildHarness(
+          enabled: true,
+          feedbackService: service,
+          signal: signal,
+          captureOverride: () async => whitePng,
+        ),
+      );
+
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+      await tester.pumpAndSettle();
+
+      final messageField = find.byKey(const ValueKey('feedback-message-field'));
+      await tester.ensureVisible(messageField);
+      await tester.enterText(messageField, 'Keep this draft intact');
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      // Start the drag inside the focused field so PointerDown does not fire
+      // onTapOutside; the vertical drag scrolls the SingleChildScrollView and
+      // triggers ScrollViewKeyboardDismissBehavior.onDrag.
+      final scrollViewFinder = find.byType(SingleChildScrollView);
+      expect(scrollViewFinder, findsOneWidget);
+      await tester.dragFrom(
+        tester.getCenter(messageField),
+        const Offset(0, 120),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(messageField, findsOneWidget);
+      final fieldWidget = tester.widget<TextField>(messageField);
+      expect(fieldWidget.controller?.text, 'Keep this draft intact');
+    },
+  );
+
+  testWidgets(
+    'explicit hide-keyboard button dismisses keyboard without closing sheet',
+    (tester) async {
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      addTearDown(signal.dispose);
+
+      await tester.pumpWidget(
+        _buildHarness(
+          enabled: true,
+          feedbackService: service,
+          signal: signal,
+          captureOverride: () async => whitePng,
+        ),
+      );
+
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+      await tester.pumpAndSettle();
+
+      final messageField = find.byKey(const ValueKey('feedback-message-field'));
+      await tester.ensureVisible(messageField);
+      await tester.enterText(messageField, 'Draft before explicit dismiss');
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      final dismissKeyboardButton = find.byKey(
+        const ValueKey('feedback-dismiss-keyboard-button'),
+      );
+      await tester.ensureVisible(dismissKeyboardButton);
+      await tester.tap(dismissKeyboardButton);
+      await tester.pump();
+
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(messageField, findsOneWidget);
+      final fieldWidget = tester.widget<TextField>(messageField);
+      expect(fieldWidget.controller?.text, 'Draft before explicit dismiss');
+    },
+  );
 }

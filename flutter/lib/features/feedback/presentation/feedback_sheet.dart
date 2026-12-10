@@ -268,6 +268,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
         child: SafeArea(
           top: false,
           child: SingleChildScrollView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -294,6 +295,12 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                       ),
                     ),
                     const Spacer(),
+                    IconButton(
+                      key: const ValueKey('feedback-dismiss-keyboard-button'),
+                      tooltip: 'Hide keyboard',
+                      onPressed: () => FocusScope.of(context).unfocus(),
+                      icon: Icon(Icons.keyboard_hide_rounded, color: muted),
+                    ),
                     IconButton(
                       key: const ValueKey('feedback-close-button'),
                       tooltip: 'Close',
@@ -344,6 +351,8 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                   minLines: 3,
                   maxLength: 4000,
                   textInputAction: TextInputAction.newline,
+                  onTapOutside: (PointerDownEvent event) =>
+                      FocusScope.of(context).unfocus(),
                   style: theme.textTheme.bodyMedium?.copyWith(color: fg),
                   decoration: InputDecoration(
                     labelText: 'Feedback',
@@ -372,6 +381,8 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                   enabled: !_submitting,
                   maxLength: 200,
                   textInputAction: TextInputAction.done,
+                  onTapOutside: (PointerDownEvent event) =>
+                      FocusScope.of(context).unfocus(),
                   style: theme.textTheme.bodyMedium?.copyWith(color: fg),
                   decoration: InputDecoration(
                     labelText: 'Contact (optional)',
