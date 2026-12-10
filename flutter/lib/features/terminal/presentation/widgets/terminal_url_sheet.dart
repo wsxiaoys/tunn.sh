@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 /// What the user chose in [TerminalUrlSheet].
-enum TerminalUrlAction { open, copy }
+enum TerminalUrlAction { openInApp, openExternal, copy }
 
 /// Compact confirmation shown when a terminal tap lands on a URL.
 class TerminalUrlSheet extends StatelessWidget {
@@ -10,18 +10,24 @@ class TerminalUrlSheet extends StatelessWidget {
     this.rewrittenFrom,
     this.external = false,
     this.preferDevPreview = false,
+    this.canOpenInApp = true,
     super.key,
   });
 
   final String url;
 
-  /// True when the primary action leaves the app for the system browser;
-  /// false when it opens the in-app Browser or Dev Preview through the room.
+  /// True for non-loopback links, which offer Copy, Browser (in-app), and
+  /// External (system browser, primary) on a single row; false for loopback
+  /// links, which only open in the in-app Browser or Dev Preview through the
+  /// room's SOCKS5 proxy.
   final bool external;
 
   /// True when an in-app loopback URL should open in the in-terminal Dev
   /// Preview overlay instead of the full Browser tab.
   final bool preferDevPreview;
+
+  /// True when the in-app Browser action is available for this link.
+  final bool canOpenInApp;
 
   /// The URL as printed in the terminal, when it differed — a loopback host
   /// rewritten to the node's room name. Null when no rewrite happened.
@@ -30,18 +36,10 @@ class TerminalUrlSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final IconData primaryIcon;
-    final String primaryLabel;
-    if (external) {
-      primaryIcon = Icons.launch;
-      primaryLabel = 'Open';
-    } else if (preferDevPreview) {
-      primaryIcon = Icons.web_asset_rounded;
-      primaryLabel = 'Preview';
-    } else {
-      primaryIcon = Icons.open_in_new;
-      primaryLabel = 'Open in Browser';
-    }
+    final inAppIcon = preferDevPreview
+        ? Icons.web_asset_rounded
+        : Icons.language_rounded;
+    final inAppLabel = preferDevPreview ? 'Preview' : 'Open in Browser';
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
@@ -67,33 +65,83 @@ class TerminalUrlSheet extends StatelessWidget {
               ),
             ],
             const SizedBox(height: 16),
-            Row(
-              children: [
-                // `Copy` is sized to its own content, so the primary
-                // `Open in Browser` / `Preview` action keeps the rest of the
-                // row and stays on one line at a phone width.
-                OutlinedButton.icon(
-                  onPressed: () =>
-                      Navigator.of(context).pop(TerminalUrlAction.copy),
-                  icon: const Icon(Icons.copy_outlined),
-                  label: const Text('Copy'),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.icon(
+            if (external)
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      minimumSize: const Size(0, 40),
+                    ),
                     onPressed: () =>
-                        Navigator.of(context).pop(TerminalUrlAction.open),
-                    icon: Icon(primaryIcon),
-                    label: Text(
-                      primaryLabel,
-                      maxLines: 1,
-                      softWrap: false,
-                      overflow: TextOverflow.ellipsis,
+                        Navigator.of(context).pop(TerminalUrlAction.copy),
+                    icon: const Icon(Icons.copy_outlined, size: 18),
+                    label: const Text('Copy'),
+                  ),
+                  if (canOpenInApp) ...[
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        minimumSize: const Size(0, 40),
+                      ),
+                      onPressed: () => Navigator.of(
+                        context,
+                      ).pop(TerminalUrlAction.openInApp),
+                      icon: const Icon(Icons.language_rounded, size: 18),
+                      label: const Text('Browser'),
+                    ),
+                  ],
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        minimumSize: const Size(0, 40),
+                      ),
+                      onPressed: () => Navigator.of(
+                        context,
+                      ).pop(TerminalUrlAction.openExternal),
+                      icon: const Icon(Icons.launch, size: 18),
+                      label: const Text(
+                        'External',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
                   ),
-                ),
-              ],
-            ),
+                ],
+              )
+            else
+              Row(
+                children: [
+                  // `Copy` is sized to its own content, so the primary
+                  // `Open in Browser` / `Preview` action keeps the rest of the
+                  // row and stays on one line at a phone width.
+                  OutlinedButton.icon(
+                    onPressed: () =>
+                        Navigator.of(context).pop(TerminalUrlAction.copy),
+                    icon: const Icon(Icons.copy_outlined),
+                    label: const Text('Copy'),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => Navigator.of(
+                        context,
+                      ).pop(TerminalUrlAction.openInApp),
+                      icon: Icon(inAppIcon),
+                      label: Text(
+                        inAppLabel,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
           ],
         ),
       ),

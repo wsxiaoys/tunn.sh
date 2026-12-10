@@ -352,9 +352,9 @@ bool _hasNonEmptyHost(String url) {
 }
 
 /// True when [url] is an `http://` / `https://` URL whose host is loopback —
-/// the one kind of tapped link the room can serve, by rewriting it to the
-/// node's `<node>.tunn` name in the in-app Browser. Every other link leaves
-/// the app for the system browser.
+/// rewritten to the node's `<node>.tunn` name and opened only in the in-app
+/// Browser. Non-loopback links offer both the system browser and the in-app
+/// Browser.
 bool isLoopbackUrl(String url) {
   final uri = Uri.tryParse(url);
   return uri != null &&
