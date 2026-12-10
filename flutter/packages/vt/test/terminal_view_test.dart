@@ -850,5 +850,131 @@ void main() {
       expect(viewKey.currentState!.hasInputConnection, isFalse);
       expect(tester.testTextInput.isVisible, isFalse);
     });
+
+    testWidgets(
+      'deleteDetection handles sentinel replacement, prefix insert, composing, and cursor drift',
+      (tester) async {
+        final terminal = VtTerminal(cols: 40, rows: 10);
+        final focusNode = FocusNode();
+        final emitted = <Uint8List>[];
+        addTearDown(() {
+          focusNode.dispose();
+          terminal.dispose();
+        });
+
+        await tester.pumpWidget(
+          _wrap(
+            VtTerminalView(
+              terminal,
+              focusNode: focusNode,
+              autoResize: false,
+              deleteDetection: true,
+              onInput: emitted.add,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await tester.tap(find.byType(VtTerminalView));
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump();
+
+        // Full sentinel replacement with 2-code-unit CJK, 1-char, and >2-char text.
+        tester.testTextInput.enterText('你好');
+        await tester.pump();
+        tester.testTextInput.enterText('a');
+        await tester.pump();
+        tester.testTextInput.enterText('hello');
+        await tester.pump();
+        // Text inserted before sentinel spaces.
+        tester.testTextInput.enterText('z  ');
+        await tester.pump();
+
+        expect(emitted.map(utf8.decode).toList(), ['你好', 'a', 'hello', 'z']);
+
+        // IME composing does not emit until committed.
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: '  ni',
+            selection: TextSelection.collapsed(offset: 4),
+            composing: TextRange(start: 2, end: 4),
+          ),
+        );
+        await tester.pump();
+        expect(emitted.length, 4);
+
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: '  你',
+            selection: TextSelection.collapsed(offset: 3),
+          ),
+        );
+        await tester.pump();
+        expect(emitted.length, 5);
+        expect(utf8.decode(emitted.last), '你');
+
+        // Cursor-only selection drift inside '  ' is reset back to offset 2.
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: '  ',
+            selection: TextSelection.collapsed(offset: 0),
+          ),
+        );
+        await tester.pump();
+        expect(emitted.length, 5);
+        expect(tester.testTextInput.editingState?['text'], '  ');
+        expect(tester.testTextInput.editingState?['selectionBase'], 2);
+        expect(tester.testTextInput.editingState?['selectionExtent'], 2);
+      },
+    );
+
+    testWidgets(
+      'syncs TextInputConnection on focusNode swap and hardwareKeyboardOnly toggle',
+      (tester) async {
+        final terminal = VtTerminal(cols: 40, rows: 10);
+        final focusA = FocusNode();
+        final focusB = FocusNode();
+        final viewKey = GlobalKey<VtTerminalViewState>();
+        addTearDown(() {
+          focusA.dispose();
+          focusB.dispose();
+          terminal.dispose();
+        });
+
+        Widget buildView({
+          required FocusNode focusNode,
+          bool hardwareKeyboardOnly = false,
+        }) => _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            focusNode: focusNode,
+            hardwareKeyboardOnly: hardwareKeyboardOnly,
+            autoResize: false,
+          ),
+        );
+
+        // Start focused in hardwareKeyboardOnly mode, then enable soft keyboard.
+        await tester.pumpWidget(
+          buildView(focusNode: focusA, hardwareKeyboardOnly: true),
+        );
+        await tester.pump();
+        focusA.requestFocus();
+        await tester.pump();
+        expect(focusA.hasFocus, isTrue);
+        expect(tester.testTextInput.isVisible, isFalse);
+
+        await tester.pumpWidget(buildView(focusNode: focusA));
+        await tester.pump();
+        expect(viewKey.currentState!.hasInputConnection, isTrue);
+        expect(tester.testTextInput.isVisible, isTrue);
+
+        // Swap from focused focusA to unfocused focusB -> closes TextInput.
+        await tester.pumpWidget(buildView(focusNode: focusB));
+        await tester.pump();
+        expect(viewKey.currentState!.hasInputConnection, isFalse);
+        expect(tester.testTextInput.isVisible, isFalse);
+      },
+    );
   });
 }

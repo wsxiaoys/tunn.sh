@@ -163,6 +163,7 @@ class VtTerminalView extends StatefulWidget {
     this.onResize,
     this.onInput,
     this.onTextInput,
+    this.onSoftKey,
     this.onKeyEvent,
     this.onTapTerminal,
     this.onTapUrl,
@@ -283,6 +284,11 @@ class VtTerminalView extends StatefulWidget {
   /// turn a typed character into a latched Ctrl/Alt chord). Return `true` to
   /// consume the text and prevent default UTF-8 emission.
   final bool Function(String text)? onTextInput;
+
+  /// Optional interceptor for soft-keyboard special keys ([VtKey.backspace],
+  /// [VtKey.enter]) so callers can apply latched on-screen modifiers. Return
+  /// `true` to consume the key and prevent default encoding.
+  final bool Function(VtKey key)? onSoftKey;
 
   /// Optional high-priority key event interceptor run before [VtKeyboard].
   final FocusOnKeyEventCallback? onKeyEvent;
@@ -1427,20 +1433,29 @@ class VtTerminalViewState extends State<VtTerminalView> {
     return KeyEventResult.handled;
   }
 
+  void _emitSoftKey(VtKey key) {
+    releaseResizeHold();
+    scrollToBottom();
+    if (widget.onSoftKey?.call(key) ?? false) {
+      return;
+    }
+    final bytes = _keyboard.encode(VtKeyEvent(key: key));
+    if (bytes.isNotEmpty) {
+      widget.onInput?.call(bytes);
+    }
+  }
+
   void _handleTextInsert(String text) {
     if (widget.readOnly || text.isEmpty) {
+      return;
+    }
+    if (text == '\n' || text == '\r') {
+      _emitSoftKey(VtKey.enter);
       return;
     }
     releaseResizeHold();
     scrollToBottom();
     if (widget.onTextInput?.call(text) ?? false) {
-      return;
-    }
-    if (text == '\n' || text == '\r') {
-      final bytes = _keyboard.encode(const VtKeyEvent(key: VtKey.enter));
-      if (bytes.isNotEmpty) {
-        widget.onInput?.call(bytes);
-      }
       return;
     }
     widget.onInput?.call(Uint8List.fromList(utf8.encode(text)));
@@ -1450,12 +1465,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
     if (widget.readOnly) {
       return;
     }
-    releaseResizeHold();
-    scrollToBottom();
-    final bytes = _keyboard.encode(const VtKeyEvent(key: VtKey.backspace));
-    if (bytes.isNotEmpty) {
-      widget.onInput?.call(bytes);
-    }
+    _emitSoftKey(VtKey.backspace);
   }
 
   void _handleTextAction(TextInputAction action) {
@@ -1465,12 +1475,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
     if (action == TextInputAction.done ||
         action == TextInputAction.newline ||
         action == TextInputAction.send) {
-      releaseResizeHold();
-      scrollToBottom();
-      final bytes = _keyboard.encode(const VtKeyEvent(key: VtKey.enter));
-      if (bytes.isNotEmpty) {
-        widget.onInput?.call(bytes);
-      }
+      _emitSoftKey(VtKey.enter);
     }
   }
 
