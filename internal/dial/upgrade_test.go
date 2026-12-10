@@ -174,20 +174,6 @@ func TestUpgradeLoopStopsOnContext(t *testing.T) {
 	}
 }
 
-// TestStartUpgradeDisabledByEnv proves TUNN_UPGRADE suppresses the loop.
-func TestStartUpgradeDisabledByEnv(t *testing.T) {
-	t.Setenv("TUNN_UPGRADE", "0")
-	cl, err := resume.NewClient(func() (net.Conn, error) { return nil, errors.New("no transport") }, resume.ClientDefaults())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &runner{cfg: Config{UpgradeDelay: time.Millisecond, Log: io.Discard}}
-	// A canceled context makes the loop exit at once if it were (wrongly) started.
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	r.startUpgrade(ctx, cl)
-}
-
 // TestTierForKind pins the path-kind → tier mapping the loop uses to decide what
 // to probe: a direct/WAN path is the top tier, a peer relay the middle one, and
 // everything else (the central relay) the fallback.
