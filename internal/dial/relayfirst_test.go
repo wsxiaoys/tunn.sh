@@ -130,105 +130,6 @@ func TestRelayFirstLanWinsWithoutRelay(t *testing.T) {
 	defer w.rw.Close()
 }
 
-// TestRelayFirstCarryover is the PRD's "carryover upgrade without second punch"
-// case, driven through Run: the relay wins first while the direct-wan probe is
-// still in flight, and the settled direct winner is swapped in with
-// resume.Client.SwapTransport — one punch cycle only (learnPeer called once), one
-// node session, and byte-for-byte integrity across a mid-stream swap.
-func TestRelayFirstCarryover(t *testing.T) {
-	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
-
-	var learns atomic.Int32
-	routes := make(chan Route, 8)
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart: 50 * time.Millisecond,
-			// No background upgrade within the test: a single learn proves the
-			// carryover swap ran without a second punch cycle.
-			UpgradeDelay:       60 * time.Second,
-			CarryoverTimeout:   5 * time.Second,
-			CarryoverSwapDelay: -1,
-			OnRoute:            func(rt Route) { routes <- rt },
-			learnPeer: func(context.Context) (peer, error) {
-				learns.Add(1)
-				return peer{
-					resume:  true,
-					wan:     true,
-					hostPub: key.Public().(ed25519.PublicKey),
-					cands:   []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
-				}, nil
-			},
-			startRelayFn: func(_ context.Context, ch chan<- *winner) {
-				c, srv := net.Pipe()
-				go func() { _ = mgr.Serve(softClose{srv}) }()
-				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
-			},
-		})
-	}()
-
-	if _, err := pw.Write([]byte("first\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("first\n"), 10*time.Second) {
-		t.Fatalf("no echo on the initial relay path; got %q", out.String())
-	}
-	// The session must have started on the relay so the carryover has a target.
-	select {
-	case rt := <-routes:
-		if rt.Kind != "relay" {
-			t.Fatalf("initial route = %q, want relay", rt.Kind)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no initial route was reported")
-	}
-
-	// Wait for the carryover swap to promote the session to the direct path.
-	deadline := time.After(10 * time.Second)
-	var upgraded bool
-	for !upgraded {
-		select {
-		case rt := <-routes:
-			if rt.Kind == "direct" || rt.Kind == "direct-wan" {
-				upgraded = true
-			}
-		case <-deadline:
-			t.Fatalf("no carryover upgrade to a direct path; got %q", out.String())
-		}
-	}
-
-	// Keep streaming across the swap and assert exact byte integrity.
-	if _, err := pw.Write([]byte("second\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("first\nsecond\n"), 10*time.Second) {
-		t.Fatalf("no echo after the carryover upgrade; got %q", out.String())
-	}
-	if got := out.String(); got != "first\nsecond\n" {
-		t.Fatalf("carryover echo = %q, want %q", got, "first\nsecond\n")
-	}
-	if n := learns.Load(); n != 1 {
-		t.Errorf("learnPeer (punch) ran %d time(s); the carryover must reuse the in-flight attempt, not punch again", n)
-	}
-	if n := mgr.SessionCount(); n != 1 {
-		t.Errorf("node holds %d sessions, want 1 (the swap must reattach, not start a new session)", n)
-	}
-	cancel()
-	<-done
-}
-
 // TestRelayFirstDisabledSequential proves the opt-out: with TUNN_RELAY_FIRST=0
 // the relay is deferred until the WAN window elapses, exactly like the
 // sequential race (contrast TestRelayFirstInstantRelay, where it starts at once).
@@ -444,7 +345,7 @@ func (t *punchCountTransport) Relay(context.Context, proto.RelayReq) (proto.Rela
 // in flight, and the carryover swap promotes it with exactly ONE punch round —
 // no second PunchReq from the background upgrade.
 func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
-	t.Setenv("TUNN_PEER_RELAY", "0")
+	t.Parallel()
 	w := natlab.New(22)
 	key := testHostKey(t)
 	callerEP := w.Add("caller", natlab.Cone)
@@ -503,6 +404,15 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	}
 	if !out.waitFor(len("hi\n"), 10*time.Second) {
 		t.Fatalf("no echo on the initial relay path; got %q", out.String())
+	}
+	// The session must have started on the relay so the carryover has a target.
+	select {
+	case rt := <-routes:
+		if rt.Kind != "relay" {
+			t.Fatalf("initial route = %q, want relay", rt.Kind)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no initial route was reported")
 	}
 	deadline := time.After(10 * time.Second)
 	var upgraded bool
