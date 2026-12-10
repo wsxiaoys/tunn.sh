@@ -1139,7 +1139,8 @@ void main() {
       expect(find.byType(TerminalDiffView), findsNothing);
       expect(find.byType(TerminalFilesPanel), findsOneWidget);
 
-      // Dismiss Files panel -> PiP card shows DIFF badge and diff lines.
+      // Dismiss Files panel -> floating diff starts tucked into edge handle;
+      // tap handle to expand PiP card showing DIFF badge and diff lines.
       await tester.tap(
         find.descendant(
           of: find.byType(TerminalFilesPanel),
@@ -1148,6 +1149,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byType(TerminalFilesPanel), findsNothing);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
       expect(find.byKey(TerminalFloatingDock.cardKey), findsOneWidget);
       expect(
         find.descendant(
