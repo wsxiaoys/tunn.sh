@@ -2581,10 +2581,19 @@ func testNatlabMarginalImpairmentStaysDirect(t *testing.T) {
 	}
 
 	h.ready.Store(true)
+	// Marginal impairment: moderate latency plus jitter, deliberately
+	// lossless. With any loss here (this scenario originally used
+	// LossRate: 0.03) QUIC occasionally retransmits the resume PING/PONG
+	// frame, so the end-to-end round-trip sample is legitimately inflated
+	// past DirectDegradeRTTThreshold (measured at 3% loss: ~50 samples
+	// >=300ms per 1000 iterations, max 604ms) and production intentionally
+	// downgrades a direct link whose sampled RTT crosses that threshold.
+	// "Stays direct-wan" is therefore only an invariant for a lossless
+	// link; loss-driven degradation stays covered by the port-hop and
+	// anti-oscillation subtests below (20% loss).
 	imp := natlab.Impairment{
-		Latency:  55 * time.Millisecond,
-		Jitter:   15 * time.Millisecond,
-		LossRate: 0.03,
+		Latency: 55 * time.Millisecond,
+		Jitter:  15 * time.Millisecond,
 	}
 	h.callerEP.SetImpairment(imp)
 	h.nodeEP.SetImpairment(imp)
