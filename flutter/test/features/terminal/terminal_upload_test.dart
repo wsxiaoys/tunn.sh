@@ -846,9 +846,9 @@ void main() {
           field.controller!.text,
           matches(
             RegExp(
-              r'^/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/shot-1\.png '
-              r'/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/shot-2\.png '
-              r'/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/shot-3\.png $',
+              r'^~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/shot-1\.png '
+              r'~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/shot-2\.png '
+              r'~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/shot-3\.png $',
             ),
           ),
         );
@@ -1184,7 +1184,7 @@ void main() {
         final field = tester.widget<TextField>(find.byType(TextField));
         expect(
           field.controller!.text,
-          contains('/home/u/.cache/tunn.sh/uploads/'),
+          contains('~/.cache/tunn.sh/uploads/'),
         );
 
         await tester.pump(const Duration(milliseconds: 300));
