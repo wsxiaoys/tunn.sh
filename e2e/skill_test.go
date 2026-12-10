@@ -18,39 +18,178 @@ import (
 	"time"
 )
 
-// TestAgentSkill parses the shell commands out of the served skill and runs
-// them against the throwaway room: a renamed or removed command fails CI
-// instead of leaving the skill wrong (M12).
-func TestAgentSkill(t *testing.T) {
+// TestSkillAndInstallers checks the agent skill (M12), the skill and ssh-config
+// installers, and the managed ssh-config block (M8) against one shared mesh.
+func TestSkillAndInstallers(t *testing.T) {
 	m := newMesh(t)
 	m.connect("gpu")
 	m.connect("mac")
 
-	home := filepath.Join(m.dir, "home-mac")
-	skillPath := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
-	b, err := os.ReadFile(skillPath)
-	if err != nil {
-		t.Fatalf("skill not installed at %s: %v", skillPath, err)
-	}
-	skill := string(b)
-	if !strings.Contains(skill, "test-room-01") {
-		t.Errorf("skill does not name the room:\n%s", skill)
-	}
-	if !strings.Contains(skill, "metadata:\n  managed-by: tunn.sh") {
-		t.Errorf("skill has no managed-by marker:\n%s", skill)
-	}
-	// A fresh HOME has no ~/.claude, so connect must not create one.
-	if _, err := os.Stat(filepath.Join(home, ".claude")); err == nil {
-		t.Error("connect created ~/.claude in a fresh home")
-	}
+	// Parses the shell commands out of the served skill and runs them against
+	// the throwaway room: a renamed or removed command fails CI instead of
+	// leaving the skill wrong (M12).
+	t.Run("agent_skill", func(t *testing.T) {
+		home := filepath.Join(m.dir, "home-mac")
+		skillPath := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
+		b, err := os.ReadFile(skillPath)
+		if err != nil {
+			t.Fatalf("skill not installed at %s: %v", skillPath, err)
+		}
+		skill := string(b)
+		if !strings.Contains(skill, "test-room-01") {
+			t.Errorf("skill does not name the room:\n%s", skill)
+		}
+		if !strings.Contains(skill, "metadata:\n  managed-by: tunn.sh") {
+			t.Errorf("skill has no managed-by marker:\n%s", skill)
+		}
+		// A fresh HOME has no ~/.claude, so connect must not create one.
+		if _, err := os.Stat(filepath.Join(home, ".claude")); err == nil {
+			t.Error("connect created ~/.claude in a fresh home")
+		}
 
-	cmds := skillCommands(skill)
-	if len(cmds) < 6 {
-		t.Fatalf("parsed %d skill commands: %v", len(cmds), cmds)
-	}
-	for _, c := range cmds {
-		m.runSkillCommand(t, "mac", home, c)
-	}
+		cmds := skillCommands(skill)
+		if len(cmds) < 6 {
+			t.Fatalf("parsed %d skill commands: %v", len(cmds), cmds)
+		}
+		for _, c := range cmds {
+			m.runSkillCommand(t, "mac", home, c)
+		}
+	})
+
+	// A machine that is not a node (no tunn binary, so `connect` never runs)
+	// installs the room's agent skill from the server: `ssh tunn.sh skill | sh`.
+	// A node fetches the same skill over the control channel, so its installed
+	// copy matches the served one byte for byte (M12).
+	t.Run("skill_installer", func(t *testing.T) {
+		// The admin identity is in the room but is not a node, so only the server
+		// can hand it the skill.
+		r := m.runHome("admin", "sh", "", "-c", "ssh tunn.sh skill | sh")
+		if r.code != 0 || !strings.Contains(r.stderr, "installed the agent skill") {
+			t.Fatalf("skill install: %+v", r)
+		}
+		served, err := os.ReadFile(filepath.Join(m.dir, "home-admin", ".agents", "skills", "tunn", "SKILL.md"))
+		if err != nil {
+			t.Fatalf("served skill not installed: %v", err)
+		}
+		if !strings.Contains(string(served), "test-room-01") {
+			t.Errorf("served skill does not name the room:\n%s", served)
+		}
+		installed, err := os.ReadFile(filepath.Join(m.dir, "home-mac", ".agents", "skills", "tunn", "SKILL.md"))
+		if err != nil {
+			t.Fatalf("node skill not installed: %v", err)
+		}
+		if string(installed) != string(served) {
+			t.Errorf("node's installed skill differs from the served one:\n--- node ---\n%s\n--- served ---\n%s", installed, served)
+		}
+	})
+
+	// A machine that is not a node (no tunn binary, so `connect` never runs)
+	// installs the same block from the server: `ssh tunn.sh install | sh`,
+	// after which the short form works from the block alone.
+	t.Run("ssh_config_installer", func(t *testing.T) {
+		// A fresh identity with its own HOME, no managed block, no tunn binary.
+		home := filepath.Join(m.dir, "home-fresh")
+		if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(home, "bin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := filepath.Join(home, ".ssh", "config")
+		os.WriteFile(cfg, []byte(fmt.Sprintf(`Host tunn.sh
+  HostName 127.0.0.1
+  Port %d
+Host *
+  IdentityFile %s
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  BatchMode yes
+`, m.port, filepath.Join(m.dir, "admin"))), 0o600)
+		real, err := exec.LookPath("ssh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapper := "#!/bin/sh\nexec " + real + " -F '" + cfg + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Install the block with the served snippet, run by the caller's shell.
+		r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh install | sh")
+		if r.code != 0 || !strings.Contains(r.stderr, "installed tunn") {
+			t.Fatalf("install: %+v", r)
+		}
+		b, _ := os.ReadFile(cfg)
+		got := string(b)
+		for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host *.tunn", "ProxyCommand ~/.local/bin/tunn dial -- %h %p"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("installer did not write %q:\n%s", want, got)
+			}
+		}
+		// The managed block is last; it must not pin an identity (Host * does).
+		if block := got[strings.Index(got, "# >>> tunn.sh connect (managed) >>>"):]; strings.Contains(block, "IdentityFile") {
+			t.Errorf("installer pinned an identity in the managed block:\n%s", block)
+		}
+		// The installer also puts the fetched client on PATH: ~/.local/bin/tunn
+		// points at the stable cache path.
+		cache := filepath.Join(home, ".cache", "tunn.sh", "tunn")
+		if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "tunn")); err != nil || target != cache {
+			t.Fatalf("installer did not link tunn on PATH: %q, %v; want -> %s", target, err, cache)
+		}
+		// The short form now works from the block alone, including ssh:// URIs.
+		if r := m.runHome("fresh", "sh", "", "-c", "ssh gpu.tunn 'echo fresh-ok'"); r.code != 0 || !strings.Contains(r.stdout, "fresh-ok") {
+			t.Fatalf("ssh gpu.tunn after install: %+v", r)
+		}
+		if r := m.runHome("fresh", "sh", "", "-c", "ssh ssh://gpu.tunn 'echo uri-ok'"); r.code != 0 || !strings.Contains(r.stdout, "uri-ok") {
+			t.Fatalf("ssh ssh://gpu.tunn after install: %+v", r)
+		}
+	})
+
+	// Checks the managed block `tunn connect` writes: it pins the node's
+	// identity, backs the file up, is idempotent, and makes the short
+	// `ssh <name>.tunn` form work from ~/.ssh/config alone (M8).
+	t.Run("identity_ssh_config", func(t *testing.T) {
+		cfgPath := filepath.Join(m.dir, "home-mac", ".ssh", "config")
+		b, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := string(b)
+		for _, want := range []string{
+			">>> tunn.sh connect (managed) >>>",
+			"Host *.tunn",
+			"ProxyCommand ~/.local/bin/tunn dial -- %h %p",
+			"  IdentityFile " + filepath.Join(m.dir, "mac"),
+		} {
+			if !strings.Contains(cfg, want) {
+				t.Errorf("managed block missing %q:\n%s", want, cfg)
+			}
+		}
+		if _, err := os.Stat(cfgPath + ".tunn.bak"); err != nil {
+			t.Errorf("no backup of the original config: %v", err)
+		}
+		// The short form works with only ~/.ssh/config (no -J, no -F).
+		if r := m.runHome("mac", "sh", "", "-c", "ssh gpu.tunn 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
+			t.Fatalf("ssh gpu.tunn: %+v", r)
+		}
+		// Idempotent, and harmless while the node is up: a reconnect is refused by
+		// the running node's single-instance lock (exit 0, reported on stderr) but
+		// still rewrites the managed block — exactly one, and the node is left
+		// running.
+		res, output := m.refusedConnect("mac")
+		if res.code != connectDeclined {
+			t.Fatalf("reconnect: code %d, want %d:\n%s", res.code, connectDeclined, output)
+		}
+		b2, _ := os.ReadFile(cfgPath)
+		if n := strings.Count(string(b2), ">>> tunn.sh connect (managed) >>>"); n != 1 {
+			t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, b2)
+		}
+		if r := m.runHome("mac", "sh", "", "-c", "ssh gpu.tunn 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
+			t.Fatalf("ssh gpu.tunn after a refused reconnect: %+v", r)
+		}
+	})
 }
 
 // skillCommands extracts the commands from the ```sh blocks of the skill.
@@ -217,148 +356,3 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 	}
 }
 
-// TestIdentitySSHConfig checks the managed block `tunn connect` writes: it
-// pins the node's identity, backs the file up, is idempotent, and makes the
-// short `ssh <name>.tunn` form work from ~/.ssh/config alone (M8).
-func TestIdentitySSHConfig(t *testing.T) {
-	m := newMesh(t)
-	m.connect("gpu")
-	m.connect("mac")
-
-	cfgPath := filepath.Join(m.dir, "home-mac", ".ssh", "config")
-	b, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := string(b)
-	for _, want := range []string{
-		">>> tunn.sh connect (managed) >>>",
-		"Host *.tunn",
-		"ProxyCommand ~/.local/bin/tunn dial -- %h %p",
-		"  IdentityFile " + filepath.Join(m.dir, "mac"),
-	} {
-		if !strings.Contains(cfg, want) {
-			t.Errorf("managed block missing %q:\n%s", want, cfg)
-		}
-	}
-	if _, err := os.Stat(cfgPath + ".tunn.bak"); err != nil {
-		t.Errorf("no backup of the original config: %v", err)
-	}
-	// The short form works with only ~/.ssh/config (no -J, no -F).
-	if r := m.runHome("mac", "sh", "", "-c", "ssh gpu.tunn 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
-		t.Fatalf("ssh gpu.tunn: %+v", r)
-	}
-	// Idempotent, and harmless while the node is up: a reconnect is refused by
-	// the running node's single-instance lock (exit 0, reported on stderr) but
-	// still rewrites the managed block — exactly one, and the node is left
-	// running.
-	res, output := m.refusedConnect("mac")
-	if res.code != connectDeclined {
-		t.Fatalf("reconnect: code %d, want %d:\n%s", res.code, connectDeclined, output)
-	}
-	b2, _ := os.ReadFile(cfgPath)
-	if n := strings.Count(string(b2), ">>> tunn.sh connect (managed) >>>"); n != 1 {
-		t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, b2)
-	}
-	if r := m.runHome("mac", "sh", "", "-c", "ssh gpu.tunn 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
-		t.Fatalf("ssh gpu.tunn after a refused reconnect: %+v", r)
-	}
-}
-
-// A machine that is not a node (no tunn binary, so `connect` never runs)
-// installs the same block from the server: `ssh tunn.sh install | sh`,
-// after which the short form works from the block alone.
-func TestSSHConfigInstaller(t *testing.T) {
-	m := newMesh(t)
-	m.connect("gpu")
-
-	// A fresh identity with its own HOME, no managed block, no tunn binary.
-	home := filepath.Join(m.dir, "home-fresh")
-	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(home, "bin"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	cfg := filepath.Join(home, ".ssh", "config")
-	os.WriteFile(cfg, []byte(fmt.Sprintf(`Host tunn.sh
-  HostName 127.0.0.1
-  Port %d
-Host *
-  IdentityFile %s
-  IdentitiesOnly yes
-  StrictHostKeyChecking no
-  UserKnownHostsFile /dev/null
-  LogLevel ERROR
-  BatchMode yes
-`, m.port, filepath.Join(m.dir, "admin"))), 0o600)
-	real, err := exec.LookPath("ssh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrapper := "#!/bin/sh\nexec " + real + " -F '" + cfg + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(wrapper), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Install the block with the served snippet, run by the caller's shell.
-	r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh install | sh")
-	if r.code != 0 || !strings.Contains(r.stderr, "installed tunn") {
-		t.Fatalf("install: %+v", r)
-	}
-	b, _ := os.ReadFile(cfg)
-	got := string(b)
-	for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host *.tunn", "ProxyCommand ~/.local/bin/tunn dial -- %h %p"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("installer did not write %q:\n%s", want, got)
-		}
-	}
-	// The managed block is last; it must not pin an identity (Host * does).
-	if block := got[strings.Index(got, "# >>> tunn.sh connect (managed) >>>"):]; strings.Contains(block, "IdentityFile") {
-		t.Errorf("installer pinned an identity in the managed block:\n%s", block)
-	}
-	// The installer also puts the fetched client on PATH: ~/.local/bin/tunn
-	// points at the stable cache path.
-	cache := filepath.Join(home, ".cache", "tunn.sh", "tunn")
-	if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "tunn")); err != nil || target != cache {
-		t.Fatalf("installer did not link tunn on PATH: %q, %v; want -> %s", target, err, cache)
-	}
-	// The short form now works from the block alone, including ssh:// URIs.
-	if r := m.runHome("fresh", "sh", "", "-c", "ssh gpu.tunn 'echo fresh-ok'"); r.code != 0 || !strings.Contains(r.stdout, "fresh-ok") {
-		t.Fatalf("ssh gpu.tunn after install: %+v", r)
-	}
-	if r := m.runHome("fresh", "sh", "", "-c", "ssh ssh://gpu.tunn 'echo uri-ok'"); r.code != 0 || !strings.Contains(r.stdout, "uri-ok") {
-		t.Fatalf("ssh ssh://gpu.tunn after install: %+v", r)
-	}
-}
-
-// A machine that is not a node (no tunn binary, so `connect` never runs)
-// installs the room's agent skill from the server: `ssh tunn.sh skill | sh`.
-// A node fetches the same skill over the control channel, so its installed
-// copy matches the served one byte for byte (M12).
-func TestSkillInstaller(t *testing.T) {
-	m := newMesh(t)
-	m.connect("gpu")
-	m.connect("mac")
-
-	// The admin identity is in the room but is not a node, so only the server
-	// can hand it the skill.
-	r := m.runHome("admin", "sh", "", "-c", "ssh tunn.sh skill | sh")
-	if r.code != 0 || !strings.Contains(r.stderr, "installed the agent skill") {
-		t.Fatalf("skill install: %+v", r)
-	}
-	served, err := os.ReadFile(filepath.Join(m.dir, "home-admin", ".agents", "skills", "tunn", "SKILL.md"))
-	if err != nil {
-		t.Fatalf("served skill not installed: %v", err)
-	}
-	if !strings.Contains(string(served), "test-room-01") {
-		t.Errorf("served skill does not name the room:\n%s", served)
-	}
-	installed, err := os.ReadFile(filepath.Join(m.dir, "home-mac", ".agents", "skills", "tunn", "SKILL.md"))
-	if err != nil {
-		t.Fatalf("node skill not installed: %v", err)
-	}
-	if string(installed) != string(served) {
-		t.Errorf("node's installed skill differs from the served one:\n--- node ---\n%s\n--- served ---\n%s", installed, served)
-	}
-}
