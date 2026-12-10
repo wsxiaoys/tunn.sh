@@ -517,9 +517,13 @@ void main() {
       await tester.tap(find.text('a.txt'));
       await tester.pumpAndSettle();
 
+      // #777 renders the +/- sign in the gutter and the line body without its
+      // prefix, so the prefixed line is no longer one Text.
       expect(find.text('@@ -1 +1 @@'), findsOneWidget);
-      expect(find.text('-old'), findsOneWidget);
-      expect(find.text('+new'), findsOneWidget);
+      expect(find.text('old'), findsOneWidget);
+      expect(find.text('new'), findsOneWidget);
+      expect(find.text('-old'), findsNothing);
+      expect(find.text('+new'), findsNothing);
     });
 
     _FakeFilesSession slowDiffSession(
@@ -574,8 +578,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('terminal-diff-loading')), findsNothing);
-      expect(find.text('-old'), findsOneWidget);
-      expect(find.text('+new'), findsOneWidget);
+      expect(find.text('old'), findsOneWidget);
+      expect(find.text('new'), findsOneWidget);
     });
 
     testWidgets('a diff that lands after Back does not reopen the view', (
