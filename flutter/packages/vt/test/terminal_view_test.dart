@@ -642,4 +642,213 @@ void main() {
       expect(resizes.last, first);
     },
   );
+
+  group('soft keyboard (TextInputClient)', () {
+    testWidgets('tapping readOnly: false opens TextInput and re-shows after closeKeyboard', (
+      tester,
+    ) async {
+      final terminal = VtTerminal(cols: 40, rows: 10);
+      final focusNode = FocusNode();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      addTearDown(() {
+        focusNode.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            focusNode: focusNode,
+            autoResize: false,
+            deleteDetection: true,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(viewKey.currentState!.hasInputConnection, isFalse);
+
+      await tester.tap(find.byType(VtTerminalView));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      expect(focusNode.hasFocus, isTrue);
+      expect(viewKey.currentState!.hasInputConnection, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      // Closing keyboard keeps focus; tapping again while focused re-shows it.
+      viewKey.currentState!.closeKeyboard();
+      await tester.pump();
+      expect(focusNode.hasFocus, isTrue);
+      expect(viewKey.currentState!.hasInputConnection, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      await tester.tap(find.byType(VtTerminalView));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      expect(focusNode.hasFocus, isTrue);
+      expect(viewKey.currentState!.hasInputConnection, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+    });
+
+    testWidgets('tapping readOnly: true does not open TextInput', (
+      tester,
+    ) async {
+      final terminal = VtTerminal(cols: 40, rows: 10);
+      final focusNode = FocusNode();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      addTearDown(() {
+        focusNode.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            focusNode: focusNode,
+            readOnly: true,
+            autoResize: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byType(VtTerminalView));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      expect(focusNode.hasFocus, isFalse);
+      expect(viewKey.currentState!.hasInputConnection, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+    });
+
+    testWidgets(
+      'soft keyboard text entry, backspace, and actions emit expected terminal bytes',
+      (tester) async {
+        final terminal = VtTerminal(cols: 40, rows: 10);
+        final focusNode = FocusNode();
+        final emitted = <Uint8List>[];
+        addTearDown(() {
+          focusNode.dispose();
+          terminal.dispose();
+        });
+
+        await tester.pumpWidget(
+          _wrap(
+            VtTerminalView(
+              terminal,
+              focusNode: focusNode,
+              autoResize: false,
+              deleteDetection: true,
+              onInput: emitted.add,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await tester.tap(find.byType(VtTerminalView));
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump();
+        expect(tester.testTextInput.isVisible, isTrue);
+
+        // Text entry with deleteDetection sentinel ('  ' + 'hi').
+        tester.testTextInput.enterText('  hi');
+        await tester.pump();
+        expect(emitted.length, 1);
+        expect(utf8.decode(emitted[0]), 'hi');
+        expect(tester.testTextInput.editingState?['text'], '  ');
+
+        // Backspace deletes one sentinel space ('  ' -> ' ').
+        tester.testTextInput.enterText(' ');
+        await tester.pump();
+        expect(emitted.length, 2);
+        expect(emitted[1], Uint8List.fromList([0x7f]));
+        expect(tester.testTextInput.editingState?['text'], '  ');
+
+        // TextInputAction.newline and TextInputAction.done emit CR ('\r').
+        await tester.testTextInput.receiveAction(TextInputAction.newline);
+        await tester.pump();
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pump();
+        expect(emitted.length, 4);
+        expect(emitted[2], Uint8List.fromList([0x0d]));
+        expect(emitted[3], Uint8List.fromList([0x0d]));
+      },
+    );
+
+    testWidgets('switching readOnly from false to true closes TextInput', (
+      tester,
+    ) async {
+      final terminal = VtTerminal(cols: 40, rows: 10);
+      final focusNode = FocusNode();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      addTearDown(() {
+        focusNode.dispose();
+        terminal.dispose();
+      });
+
+      Widget buildView({required bool readOnly}) => _wrap(
+        VtTerminalView(
+          terminal,
+          key: viewKey,
+          focusNode: focusNode,
+          readOnly: readOnly,
+          autoResize: false,
+        ),
+      );
+
+      await tester.pumpWidget(buildView(readOnly: false));
+      await tester.pump();
+
+      await tester.tap(find.byType(VtTerminalView));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(viewKey.currentState!.hasInputConnection, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      await tester.pumpWidget(buildView(readOnly: true));
+      await tester.pump();
+      expect(viewKey.currentState!.hasInputConnection, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+    });
+
+    testWidgets('hardwareKeyboardOnly: true does not open TextInput on tap', (
+      tester,
+    ) async {
+      final terminal = VtTerminal(cols: 40, rows: 10);
+      final focusNode = FocusNode();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      addTearDown(() {
+        focusNode.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            focusNode: focusNode,
+            hardwareKeyboardOnly: true,
+            autoResize: false,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byType(VtTerminalView));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      expect(focusNode.hasFocus, isTrue);
+      expect(viewKey.currentState!.hasInputConnection, isFalse);
+      expect(tester.testTextInput.isVisible, isFalse);
+    });
+  });
 }
