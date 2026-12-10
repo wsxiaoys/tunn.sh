@@ -125,6 +125,7 @@ func (s *session) runProto(src muxer.ProtoSource) {
 	}()
 
 	switched := false
+	noticeEmitted := false
 	initialFallbackPending := unit != ""
 	for {
 		q := s.term().muxQuery(false)
@@ -234,11 +235,12 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		}
 		s.focusMu.Unlock()
 
-		// Build any attach/switch preamble (terminal reset + screen replay)
-		// before pumping live output. Combining reset + replay into one write
-		// avoids a blank flash while a client's tab-switch scrim waits for the
-		// first stdout bytes.
+		// Build any attach/switch preamble (terminal reset + screen replay, or
+		// a once-per-session fallback notice) before pumping live output.
+		// Combining reset + replay into one write avoids a blank flash while a
+		// client's tab-switch scrim waits for the first stdout bytes.
 		var preamble []byte
+		emittedNotice := false
 		if replayer, ok := stream.(muxer.ProtoReplayer); ok {
 			replay, rerr := replayer.Replay(ctx)
 			reset := protoAttachReset
@@ -255,10 +257,28 @@ func (s *session) runProto(src muxer.ProtoSource) {
 				s.mu.Unlock()
 				if !aborted {
 					preamble = append(preamble, reset...)
+					if !noticeEmitted {
+						if noticer, ok := stream.(muxer.ProtoNoticer); ok {
+							if notice := noticer.AttachNotice(); len(notice) > 0 {
+								preamble = append(preamble, notice...)
+								emittedNotice = true
+							}
+						}
+					}
 				}
 			}
-		} else if switched {
-			preamble = append(preamble, protoSwitchReset...)
+		} else {
+			if switched {
+				preamble = append(preamble, protoSwitchReset...)
+			}
+			if !noticeEmitted {
+				if noticer, ok := stream.(muxer.ProtoNoticer); ok {
+					if notice := noticer.AttachNotice(); len(notice) > 0 {
+						preamble = append(preamble, notice...)
+						emittedNotice = true
+					}
+				}
+			}
 		}
 		if len(preamble) > 0 {
 			s.mu.Lock()
@@ -266,6 +286,9 @@ func (s *session) runProto(src muxer.ProtoSource) {
 			s.mu.Unlock()
 			if !aborted {
 				_, _ = s.ch.Write(preamble)
+				if emittedNotice {
+					noticeEmitted = true
+				}
 			}
 		}
 

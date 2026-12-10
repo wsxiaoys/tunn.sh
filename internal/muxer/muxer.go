@@ -213,6 +213,13 @@ type ProtoReplayer interface {
 	Replay(ctx context.Context) ([]byte, error)
 }
 
+// ProtoNoticer is an optional capability on a ProtoStream that returns a dim,
+// single-line fallback notice shown at most once per SSH session when screen
+// replay is unavailable or fails.
+type ProtoNoticer interface {
+	AttachNotice() []byte
+}
+
 // ProtoUnit is an optional capability on a ProtoStream that reports the
 // concrete unit ID the stream resolved to (e.g. a rex block ID when attached
 // with an empty pick).
