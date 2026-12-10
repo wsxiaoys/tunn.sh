@@ -1238,9 +1238,7 @@ class _EdgeTuckedHandle extends StatelessWidget {
         .withValues(alpha: 0.92);
     final hairline = palette.hairlineFor(brightness);
     final dotColor = palette.foregroundFor(brightness).withValues(alpha: 0.72);
-    final middleDotColor = count > 1
-        ? palette.accentFor(brightness)
-        : dotColor;
+    final middleDotColor = count > 1 ? palette.accentFor(brightness) : dotColor;
     final radius = edge == TerminalFloatingDockEdge.right
         ? const BorderRadius.horizontal(left: Radius.circular(10))
         : const BorderRadius.horizontal(right: Radius.circular(10));

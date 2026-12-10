@@ -641,7 +641,8 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     final canvas = widget.palette.canvasFor(widget.brightness);
     final dark = widget.brightness == Brightness.dark;
     final activeDraft = _activeDraft;
-    final showTray = _commentsTrayOpen && _comments.isNotEmpty && activeDraft == null;
+    final showTray =
+        _commentsTrayOpen && _comments.isNotEmpty && activeDraft == null;
 
     return Material(
       color: canvas,
@@ -1182,9 +1183,7 @@ class _FloatingIconButton extends StatelessWidget {
               height: 38,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                border: Border.all(
-                  color: active ? accent : border,
-                ),
+                border: Border.all(color: active ? accent : border),
               ),
               child: Icon(
                 icon,
@@ -1531,8 +1530,10 @@ class _CommentsReviewTray extends StatelessWidget {
                               Tooltip(
                                 message: 'Remove comment',
                                 child: InkResponse(
-                                  key: TerminalDevPreviewOverlay
-                                      .commentRemoveKeyFor(item.id),
+                                  key:
+                                      TerminalDevPreviewOverlay.commentRemoveKeyFor(
+                                        item.id,
+                                      ),
                                   onTap: () => onRemoveComment(item.id),
                                   radius: 16,
                                   child: SizedBox(
@@ -1635,11 +1636,7 @@ class _CommentsReviewTray extends StatelessWidget {
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(
-                              Icons.send_rounded,
-                              size: 15,
-                              color: onAccent,
-                            ),
+                            Icon(Icons.send_rounded, size: 15, color: onAccent),
                             const SizedBox(width: 8),
                             Text(
                               sendLabel,
@@ -1743,11 +1740,7 @@ class _ScreenshotThumbnail extends StatelessWidget {
           const Positioned(
             left: 16,
             top: 11,
-            child: Icon(
-              Icons.north_east_rounded,
-              size: 14,
-              color: markupRed,
-            ),
+            child: Icon(Icons.north_east_rounded, size: 14, color: markupRed),
           ),
         ],
       ),
@@ -1817,9 +1810,7 @@ class _InlineCommentPopover extends StatelessWidget {
           Row(
             children: [
               Icon(
-                isElement
-                    ? Icons.ads_click_rounded
-                    : Icons.add_comment_rounded,
+                isElement ? Icons.ads_click_rounded : Icons.add_comment_rounded,
                 size: 16,
                 color: accent,
               ),
@@ -2165,7 +2156,8 @@ class _MockDevAppCanvas extends StatelessWidget {
                   key: TerminalDevPreviewOverlay.elementTargetChartKey,
                   behavior: HitTestBehavior.opaque,
                   onTap: elementPickerActive
-                      ? () => onSelectElement('<LatencyChart />', _chartSelector)
+                      ? () =>
+                            onSelectElement('<LatencyChart />', _chartSelector)
                       : null,
                   child: Container(
                     width: double.infinity,
