@@ -195,21 +195,6 @@ void main() {
       },
     );
 
-    test('a refused new tab rolls the placeholder back', () async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
-      final controller = await _connected(session);
-      session.holdTabs = true;
-
-      final done = controller.newTab();
-      expect(controller.tabs, hasLength(4));
-
-      session.releaseTab(refuse: true);
-      expect(await done, isFalse);
-      await _settle();
-      expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3']);
-      expect(controller.activeTab?.id, '@1');
-    });
-
     test('a placeholder cannot be closed or selected', () async {
       final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
@@ -260,8 +245,14 @@ void main() {
     // Each case parks a state poll that left before the tab mutation, lets it
     // resolve while the tab action is still unanswered, and checks the
     // optimistic tab list survives it.
-    Future<(TerminalSessionController, _GatedAuxSession)> withStalePoll() async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+    Future<(TerminalSessionController, _GatedAuxSession)> withStalePoll({
+      String cwdValue = '',
+    }) async {
+      final session = _GatedAuxSession(
+        muxer: 'zellij',
+        cwdValue: cwdValue,
+        tabs: _threeTabs(),
+      );
       final controller = await _connected(
         session,
         cpuWarmupDelay: const Duration(milliseconds: 40),
@@ -295,9 +286,11 @@ void main() {
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
     });
 
-    test('does not revert newTab', () async {
-      final (controller, session) = await withStalePoll();
+    test('does not revert newTab or optimistic cwd/placeholder', () async {
+      final (controller, session) = await withStalePoll(cwdValue: '/work/old');
       unawaited(controller.newTab());
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, '~');
       session.releaseState();
       await _settle();
       expect(controller.tabs, hasLength(4));
@@ -305,6 +298,8 @@ void main() {
         TerminalSessionController.isPendingTabId(controller.activeTab!.id),
         isTrue,
       );
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, '~');
       session.releaseAllTabs();
       await _settle();
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3', '4']);
@@ -536,6 +531,7 @@ void main() {
       session.holdTabs = true;
 
       final done = controller.newTab();
+      expect(controller.tabs, hasLength(4));
       expect(controller.cwd, isNull);
       expect(controller.cwdPlaceholder, '~');
       expect(controller.gitBranch, isNull);
@@ -543,37 +539,11 @@ void main() {
       session.releaseTab(refuse: true);
       expect(await done, isFalse);
       await _settle();
+      expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3']);
+      expect(controller.activeTab?.id, '@1');
       expect(controller.cwd, '/work/web');
       expect(controller.cwdPlaceholder, isNull);
       expect(controller.gitBranch, 'main');
-    });
-
-    test('stale poll during newTab does not overwrite optimistic cwd or placeholder', () async {
-      final session = _GatedAuxSession(
-        muxer: 'zellij',
-        cwdValue: '/work/old',
-        tabs: _threeTabs(),
-      );
-      final controller = await _connected(
-        session,
-        cpuWarmupDelay: const Duration(milliseconds: 40),
-      );
-      session.holdState = true;
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(session.pendingStates, hasLength(1));
-      session.holdTabs = true;
-
-      unawaited(controller.newTab());
-      expect(controller.cwd, isNull);
-      expect(controller.cwdPlaceholder, '~');
-
-      session.releaseState();
-      await _settle();
-      expect(controller.cwd, isNull);
-      expect(controller.cwdPlaceholder, '~');
-
-      session.releaseAllTabs();
-      await _settle();
     });
 
     test('selectTab uses remembered cwd, workspace path, cwdLabel fallback, or clears unknown dir', () async {

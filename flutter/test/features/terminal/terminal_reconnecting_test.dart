@@ -38,32 +38,85 @@ void main() {
     WakelockPlusPlatformInterface.instance = _NoopWakelock();
   });
 
-  testWidgets('a detached resume link shows Resuming header chip with no '
-      'floating banner and without dropping the session', (tester) async {
+  Future<
+    ({
+      ValueNotifier<TunnelRoute?> route,
+      CountingTerminalRepository repository,
+      List<TrackableTerminalSession> sessions,
+      TerminalSessionController controller,
+    })
+  >
+  pumpReconnectingTerminalPage(
+    WidgetTester tester, {
+    required String hostId,
+    required TunnelRoute initialRoute,
+    void Function(TerminalEvent)? eventSink,
+    Duration? settleDelay,
+    GlobalKey<NavigatorState>? pushOverRoot,
+  }) async {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
 
-    final route = ValueNotifier<TunnelRoute?>(
-      const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
-    );
+    final route = ValueNotifier<TunnelRoute?>(initialRoute);
     addTearDown(route.dispose);
-    final session = TrackableTerminalSession(tunnelRoute: route);
-    final repository = CountingTerminalRepository((_) => session);
-    final workspace = TerminalWorkspaceController(repository);
-    addTearDown(workspace.dispose);
-    final controller = workspace.open(buildHost('reconnecting'));
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TerminalPage(
-          workspace: workspace,
-          themeController: themeController,
-          sftpRepository: NoNetworkSftpRepository(),
-        ),
-      ),
+    final sessions = <TrackableTerminalSession>[];
+    final repository = CountingTerminalRepository((_) {
+      final session = TrackableTerminalSession(tunnelRoute: route);
+      sessions.add(session);
+      return session;
+    });
+    final workspace = TerminalWorkspaceController(
+      repository,
+      eventSink: eventSink,
     );
+    addTearDown(workspace.dispose);
+    final controller = workspace.open(buildHost(hostId));
+
+    Widget buildPage() => TerminalPage(
+      workspace: workspace,
+      themeController: themeController,
+      sftpRepository: NoNetworkSftpRepository(),
+    );
+
+    if (pushOverRoot != null) {
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: pushOverRoot,
+          home: const Scaffold(body: Text('RoomRoot')),
+        ),
+      );
+      unawaited(
+        pushOverRoot.currentState!.push<void>(
+          MaterialPageRoute<void>(builder: (_) => buildPage()),
+        ),
+      );
+    } else {
+      await tester.pumpWidget(MaterialApp(home: buildPage()));
+    }
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(settleDelay ?? const Duration(milliseconds: 300));
+
+    return (
+      route: route,
+      repository: repository,
+      sessions: sessions,
+      controller: controller,
+    );
+  }
+
+  testWidgets('a detached resume link shows Resuming header chip with no '
+      'floating banner and without dropping the session', (tester) async {
+    final (:route, :repository, :sessions, :controller) =
+        await pumpReconnectingTerminalPage(
+          tester,
+          hostId: 'reconnecting',
+          initialRoute: const TunnelRoute(
+            kind: routeKind,
+            rtt: rtt,
+            link: TunnelLink.up,
+          ),
+        );
+    final session = sessions.single;
 
     expect(repository.connectCount, 1);
     expect(find.byType(TerminalDisconnectedOverlay), findsNothing);
@@ -269,34 +322,18 @@ void main() {
   testWidgets(
     'R5: transient link down (< 1.5s) keeps linkReconnecting false, while >= 1.5s flips it without a floating banner and clears immediately on link up',
     (tester) async {
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
       final events = <TerminalEvent>[];
-      final route = ValueNotifier<TunnelRoute?>(
-        const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
-      );
-      addTearDown(route.dispose);
-      final session = TrackableTerminalSession(tunnelRoute: route);
-      final repository = CountingTerminalRepository((_) => session);
-      final workspace = TerminalWorkspaceController(
-        repository,
-        eventSink: events.add,
-      );
-      addTearDown(workspace.dispose);
-      final controller = workspace.open(buildHost('debounce'));
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      final (:route, :controller, repository: _, sessions: _) =
+          await pumpReconnectingTerminalPage(
+            tester,
+            hostId: 'debounce',
+            initialRoute: const TunnelRoute(
+              kind: routeKind,
+              rtt: rtt,
+              link: TunnelLink.up,
+            ),
+            eventSink: events.add,
+          );
       events.clear();
 
       expect(controller.linkReconnecting, isFalse);
@@ -482,9 +519,6 @@ void main() {
   testWidgets(
     'tapping Resuming header chip opens unified recovery sheet with live diagnostics, Copy, and Reconnect',
     (tester) async {
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
       String? copiedText;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(SystemChannels.platform, (call) async {
@@ -498,40 +532,22 @@ void main() {
             .setMockMethodCallHandler(SystemChannels.platform, null),
       );
 
-      final route = ValueNotifier<TunnelRoute?>(
-        const TunnelRoute(
-          kind: TunnelRouteKind.directWan,
-          rtt: rtt,
-          link: TunnelLink.down,
-          reconnect: TunnelReconnectInfo(
-            phase: 'backoff',
-            attempt: 3,
-            lastError: 'dial udp: timeout',
-          ),
-        ),
-      );
-      addTearDown(route.dispose);
-      final sessions = <TrackableTerminalSession>[];
-      final repository = CountingTerminalRepository((_) {
-        final s = TrackableTerminalSession(tunnelRoute: route);
-        sessions.add(s);
-        return s;
-      });
-      final workspace = TerminalWorkspaceController(repository);
-      addTearDown(workspace.dispose);
-      workspace.open(buildHost('diag-node'));
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 1600));
+      final (:route, :repository, :sessions, controller: _) =
+          await pumpReconnectingTerminalPage(
+            tester,
+            hostId: 'diag-node',
+            initialRoute: const TunnelRoute(
+              kind: TunnelRouteKind.directWan,
+              rtt: rtt,
+              link: TunnelLink.down,
+              reconnect: TunnelReconnectInfo(
+                phase: 'backoff',
+                attempt: 3,
+                lastError: 'dial udp: timeout',
+              ),
+            ),
+            settleDelay: const Duration(milliseconds: 1600),
+          );
 
       // Tap the yellow Resuming chip in the header to open the recovery sheet.
       await tester.tap(find.byType(TunnelRouteChip));
@@ -589,34 +605,17 @@ void main() {
   testWidgets(
     'unified recovery sheet in linkResuming mode auto-dismisses when link recovers',
     (tester) async {
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
-      final route = ValueNotifier<TunnelRoute?>(
-        const TunnelRoute(
-          kind: TunnelRouteKind.direct,
-          rtt: rtt,
-          link: TunnelLink.down,
-        ),
-      );
-      addTearDown(route.dispose);
-      final session = TrackableTerminalSession(tunnelRoute: route);
-      final repository = CountingTerminalRepository((_) => session);
-      final workspace = TerminalWorkspaceController(repository);
-      addTearDown(workspace.dispose);
-      workspace.open(buildHost('auto-dismiss-link'));
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      final (:route, :repository, :sessions, controller: _) =
+          await pumpReconnectingTerminalPage(
+            tester,
+            hostId: 'auto-dismiss-link',
+            initialRoute: const TunnelRoute(
+              kind: TunnelRouteKind.direct,
+              rtt: rtt,
+              link: TunnelLink.down,
+            ),
+          );
+      final session = sessions.single;
 
       await tester.tap(find.byType(TunnelRouteChip));
       await tester.pump();
@@ -640,43 +639,19 @@ void main() {
   testWidgets(
     'link recovery during sheet closing animation does not pop TerminalPage',
     (tester) async {
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
-      final route = ValueNotifier<TunnelRoute?>(
-        const TunnelRoute(
-          kind: TunnelRouteKind.direct,
-          rtt: rtt,
-          link: TunnelLink.down,
-        ),
-      );
-      addTearDown(route.dispose);
-      final session = TrackableTerminalSession(tunnelRoute: route);
-      final repository = CountingTerminalRepository((_) => session);
-      final workspace = TerminalWorkspaceController(repository);
-      addTearDown(workspace.dispose);
-      workspace.open(buildHost('no-double-pop'));
-
       final navKey = GlobalKey<NavigatorState>();
-      await tester.pumpWidget(
-        MaterialApp(
-          navigatorKey: navKey,
-          home: const Scaffold(body: Text('RoomRoot')),
-        ),
-      );
-      unawaited(
-        navKey.currentState!.push<void>(
-          MaterialPageRoute<void>(
-            builder: (_) => TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
+      final (:route, repository: _, sessions: _, controller: _) =
+          await pumpReconnectingTerminalPage(
+            tester,
+            hostId: 'no-double-pop',
+            initialRoute: const TunnelRoute(
+              kind: TunnelRouteKind.direct,
+              rtt: rtt,
+              link: TunnelLink.down,
             ),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
+            settleDelay: const Duration(milliseconds: 350),
+            pushOverRoot: navKey,
+          );
       expect(find.byType(TerminalPage), findsOneWidget);
 
       await tester.tap(find.byType(TunnelRouteChip));

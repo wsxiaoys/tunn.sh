@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
@@ -72,6 +73,7 @@ void main() {
     Duration pillDuration = const Duration(seconds: 7),
     Brightness brightness = Brightness.dark,
     double viewInsetsBottom = 0,
+    ValueListenable<double>? viewInsetsBottomListenable,
     List<BlockedAgentTarget> initialTargets = const [
       BlockedAgentTarget(
         nodeName: 'laptop',
@@ -137,23 +139,30 @@ void main() {
     addTearDown(blockedTargets.dispose);
     final selected = <BlockedAgentTarget>[];
 
+    Widget buildMediaQuery(double bottom) => MediaQuery(
+      data: MediaQueryData(
+        size: const Size(360, 800),
+        viewInsets: EdgeInsets.only(bottom: bottom),
+      ),
+      child: TerminalPage(
+        workspace: workspace,
+        themeController: themeController,
+        sftpRepository: NoNetworkSftpRepository(),
+        blockedTargets: blockedTargets,
+        onSelectBlockedTarget: selected.add,
+        nextBlockedPillDuration: pillDuration,
+      ),
+    );
+
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData(brightness: brightness),
-        home: MediaQuery(
-          data: MediaQueryData(
-            size: const Size(360, 800),
-            viewInsets: EdgeInsets.only(bottom: viewInsetsBottom),
-          ),
-          child: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            blockedTargets: blockedTargets,
-            onSelectBlockedTarget: selected.add,
-            nextBlockedPillDuration: pillDuration,
-          ),
-        ),
+        home: viewInsetsBottomListenable != null
+            ? ValueListenableBuilder<double>(
+                valueListenable: viewInsetsBottomListenable,
+                builder: (_, bottom, _) => buildMediaQuery(bottom),
+              )
+            : buildMediaQuery(viewInsetsBottom),
       ),
     );
     await tester.pump();
@@ -462,58 +471,17 @@ void main() {
     });
 
     testWidgets('dismisses when soft keyboard opens', (tester) async {
-      useCompactPhoneViewport(tester);
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-      final laptopAux = ControllableAuxSession(
-        state: const TermState(
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(
-              id: 't1',
-              title: 'approve-pr',
-              active: true,
-              status: _blockedStatus,
-            ),
-          ],
-        ),
-      );
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(laptopAux),
-      );
-      addTearDown(workspace.dispose);
-      workspace.open(_namedHost('laptop'));
-      final blockedTargets = ValueNotifier<List<BlockedAgentTarget>>(const [
-        BlockedAgentTarget(nodeName: 'server', tab: 's1', title: 'deploy'),
-      ]);
-      addTearDown(blockedTargets.dispose);
       final insets = ValueNotifier<double>(0);
       addTearDown(insets.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ValueListenableBuilder<double>(
-            valueListenable: insets,
-            builder: (context, bottom, _) => MediaQuery(
-              data: MediaQueryData(
-                size: const Size(360, 800),
-                viewInsets: EdgeInsets.only(bottom: bottom),
-              ),
-              child: TerminalPage(
-                workspace: workspace,
-                themeController: themeController,
-                sftpRepository: NoNetworkSftpRepository(),
-                blockedTargets: blockedTargets,
-                onSelectBlockedTarget: (_) {},
-              ),
-            ),
-          ),
-        ),
+      final env = await pumpBlockedTerminalPage(
+        tester,
+        viewInsetsBottomListenable: insets,
+        initialTargets: const [
+          BlockedAgentTarget(nodeName: 'server', tab: 's1', title: 'deploy'),
+        ],
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
 
-      await setActiveTabState(tester, workspace, laptopAux);
+      await setActiveTabState(tester, env.workspace, env.laptopAux);
       expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
 
       insets.value = 300;

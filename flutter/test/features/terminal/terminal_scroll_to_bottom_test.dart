@@ -1031,60 +1031,6 @@ void main() {
 
   group('lockMainBufferHeight', () {
     testWidgets(
-      'main buffer keeps rows locked across keyboard and compose height shrinks without firing onResize',
-      (tester) async {
-        final resizes = <(int, int)>[];
-        final box = _VtBox();
-        addTearDown(box.dispose);
-        final terminal = box.terminal;
-        box.writeLines( 120);
-        final scrollController = ScrollController();
-        addTearDown(scrollController.dispose);
-        final heightNotifier = ValueNotifier<double>(600);
-        addTearDown(heightNotifier.dispose);
-
-        await tester.pumpWidget(
-          ValueListenableBuilder<double>(
-            valueListenable: heightNotifier,
-            builder: (_, height, _) => wrapIos(
-              VtTerminalView(
-                terminal,
-                repaint: box.repaint,
-                scrollController: scrollController,
-                lockMainBufferHeight: true,
-                onResize: (w, h, _, _) => resizes.add((w, h)),
-                readOnly: true,
-              ),
-              height: height,
-            ),
-          ),
-        );
-        await tester.pump();
-
-        expect(resizes.length, 1);
-        final (initialCols, initialRows) = resizes.single;
-        expect(terminal.rows, initialRows);
-        expect(
-          scrollController.offset,
-          closeTo(scrollController.position.maxScrollExtent, 0.5),
-        );
-
-        // Soft keyboard pops up, compose bar expands to 4 lines, clears on Send,
-        // then soft keyboard dismisses — zero additional onResize callbacks.
-        for (final h in [320.0, 260.0, 320.0, 600.0]) {
-          heightNotifier.value = h;
-          await tester.pump();
-          expect(resizes, [(initialCols, initialRows)]);
-          expect(terminal.rows, initialRows);
-          expect(
-            scrollController.offset,
-            closeTo(scrollController.position.maxScrollExtent, 0.5),
-          );
-        }
-      },
-    );
-
-    testWidgets(
       'sparse main buffer does not scroll past content into trailing blank rows when keyboard shrinks viewport',
       (tester) async {
         final box = _VtBox();
@@ -1343,8 +1289,8 @@ void main() {
         expect(resizes.length, 1);
         final (initialCols, initialRows) = resizes.single;
 
-        // Simulate multi-frame iOS keyboard animation up and down.
-        for (final h in [520.0, 420.0, 320.0, 420.0, 520.0, 600.0]) {
+        // Simulate multi-frame iOS keyboard animation and compose shrink up and down.
+        for (final h in [520.0, 420.0, 320.0, 260.0, 320.0, 420.0, 520.0, 600.0]) {
           heightNotifier.value = h;
           await tester.pump();
           expect(resizes, [(initialCols, initialRows)]);
