@@ -83,7 +83,7 @@ class TerminalPane extends StatefulWidget {
   final VoidCallback onTapTerminal;
   final ValueChanged<String>? onTapUrl;
   final ValueChanged<TerminalFilePathTarget> onTapFilePath;
-  final Future<bool> Function(TerminalFilePathTarget target)?
+  final Future<PlainTextFilePathClaim> Function(TerminalFilePathTarget target)?
   onClaimPlainTextFilePath;
   final ValueChanged<String> onComposeSend;
   final ValueChanged<String> onComposeInsert;
