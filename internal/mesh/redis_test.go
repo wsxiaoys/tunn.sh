@@ -447,8 +447,7 @@ func TestRedisBusIgnoresOwnEvents(t *testing.T) {
 	if _, err := b.SetNote(f.room, "gpu", "hi"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "b's change on a", func() bool { return a.Generation() >= gen+2 })
-	time.Sleep(20 * time.Millisecond)
+	fencePubSub(t, b, a)
 	if got := a.Generation(); got != gen+2 {
 		t.Fatalf("a's generation advanced %d times, want 2 (own change + b's)", got-gen)
 	}
