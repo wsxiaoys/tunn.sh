@@ -90,6 +90,176 @@ class TerminalImageMarkupTopBar extends StatelessWidget {
   }
 }
 
+/// Subtle centered top pill displayed during crop mode showing the resulting
+/// output pixel dimensions (e.g., `842 × 510`).
+class TerminalImageMarkupCropTopBar extends StatelessWidget {
+  const TerminalImageMarkupCropTopBar({
+    required this.foregroundColor,
+    required this.outputWidth,
+    required this.outputHeight,
+    super.key,
+  });
+
+  final Color foregroundColor;
+  final int outputWidth;
+  final int outputHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.only(top: 12),
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.62),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+            ),
+            child: Text(
+              '$outputWidth × $outputHeight',
+              key: const ValueKey('markup-crop-dimensions'),
+              style: TextStyle(
+                color: foregroundColor,
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// WeChat-style bottom dock shown while in crop & rotate mode.
+class TerminalImageMarkupCropDock extends StatelessWidget {
+  const TerminalImageMarkupCropDock({
+    required this.foregroundColor,
+    required this.mutedColor,
+    required this.accentColor,
+    required this.onAccentColor,
+    required this.canReset,
+    required this.onRotate,
+    required this.onCancel,
+    required this.onReset,
+    required this.onDone,
+    super.key,
+  });
+
+  final Color foregroundColor;
+  final Color mutedColor;
+  final Color accentColor;
+  final Color onAccentColor;
+  final bool canReset;
+  final VoidCallback onRotate;
+  final VoidCallback onCancel;
+  final VoidCallback onReset;
+  final VoidCallback onDone;
+
+  @override
+  Widget build(BuildContext context) {
+    final pillBg = Colors.black.withValues(alpha: 0.68);
+    final pillBorder = Colors.white.withValues(alpha: 0.14);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.bottomCenter,
+          end: Alignment.topCenter,
+          colors: <Color>[
+            Colors.black.withValues(alpha: 0.82),
+            Colors.black.withValues(alpha: 0.0),
+          ],
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    decoration: BoxDecoration(
+                      color: pillBg,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: pillBorder),
+                    ),
+                    child: IconButton(
+                      key: const ValueKey('markup-crop-rotate'),
+                      tooltip: 'Rotate 90°',
+                      onPressed: onRotate,
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 40,
+                      ),
+                      icon: Icon(
+                        Icons.rotate_right_rounded,
+                        size: 22,
+                        color: foregroundColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      TextButton(
+                        key: const ValueKey('markup-crop-cancel'),
+                        onPressed: onCancel,
+                        style: TextButton.styleFrom(
+                          foregroundColor: foregroundColor,
+                          minimumSize: const Size(64, 42),
+                        ),
+                        child: const Text('Cancel'),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        key: const ValueKey('markup-crop-reset'),
+                        onPressed: canReset ? onReset : null,
+                        style: TextButton.styleFrom(
+                          foregroundColor: foregroundColor,
+                          disabledForegroundColor: mutedColor.withValues(
+                            alpha: 0.55,
+                          ),
+                          minimumSize: const Size(64, 42),
+                        ),
+                        child: const Text('Reset'),
+                      ),
+                      const Spacer(),
+                      FilledButton(
+                        key: const ValueKey('markup-crop-done'),
+                        onPressed: onDone,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: accentColor,
+                          foregroundColor: onAccentColor,
+                          shape: const StadiumBorder(),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 10,
+                          ),
+                          minimumSize: const Size(64, 42),
+                        ),
+                        child: const Text('Done'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Translucent floating bottom dock containing the contextual palette/brush
 /// pill (plus Undo/Redo) and the primary tool-selector + confirm row.
 class TerminalImageMarkupBottomDock extends StatelessWidget {
@@ -102,12 +272,14 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
     required this.activeColorValue,
     required this.mosaicWidthRatio,
     required this.activeToolUsesColor,
+    required this.hasCropOrRotation,
     required this.canUndo,
     required this.canRedo,
     required this.canConfirm,
     required this.saving,
     required this.confirmLabel,
     required this.onSelectTool,
+    required this.onEnterCrop,
     required this.onSelectColor,
     required this.onSelectMosaicWidthRatio,
     required this.onUndo,
@@ -124,12 +296,14 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
   final int activeColorValue;
   final double mosaicWidthRatio;
   final bool activeToolUsesColor;
+  final bool hasCropOrRotation;
   final bool canUndo;
   final bool canRedo;
   final bool canConfirm;
   final bool saving;
   final String confirmLabel;
   final ValueChanged<ImageMarkupTool> onSelectTool;
+  final VoidCallback onEnterCrop;
   final ValueChanged<int> onSelectColor;
   final ValueChanged<double> onSelectMosaicWidthRatio;
   final VoidCallback onUndo;
@@ -265,7 +439,7 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             _ToolButton(
-                              tool: ImageMarkupTool.pen,
+                              buttonKey: const ValueKey('markup-tool-pen'),
                               icon: Icons.edit_rounded,
                               tooltip: 'Pen',
                               selected: activeTool == ImageMarkupTool.pen,
@@ -275,7 +449,7 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                                   : () => onSelectTool(ImageMarkupTool.pen),
                             ),
                             _ToolButton(
-                              tool: ImageMarkupTool.arrow,
+                              buttonKey: const ValueKey('markup-tool-arrow'),
                               icon: Icons.north_east_rounded,
                               tooltip: 'Arrow',
                               selected: activeTool == ImageMarkupTool.arrow,
@@ -285,7 +459,9 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                                   : () => onSelectTool(ImageMarkupTool.arrow),
                             ),
                             _ToolButton(
-                              tool: ImageMarkupTool.rectangle,
+                              buttonKey: const ValueKey(
+                                'markup-tool-rectangle',
+                              ),
                               icon: Icons.crop_square_rounded,
                               tooltip: 'Rectangle',
                               selected:
@@ -297,7 +473,7 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                                         onSelectTool(ImageMarkupTool.rectangle),
                             ),
                             _ToolButton(
-                              tool: ImageMarkupTool.mosaic,
+                              buttonKey: const ValueKey('markup-tool-mosaic'),
                               icon: Icons.grid_on_rounded,
                               tooltip: 'Mosaic',
                               selected: activeTool == ImageMarkupTool.mosaic,
@@ -305,6 +481,17 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                               onTap: saving
                                   ? null
                                   : () => onSelectTool(ImageMarkupTool.mosaic),
+                            ),
+                            _ToolButton(
+                              buttonKey: const ValueKey('markup-tool-crop'),
+                              icon: Icons.crop_rounded,
+                              tooltip: 'Crop',
+                              selected: false,
+                              showActiveDot: hasCropOrRotation,
+                              accent: accentColor,
+                              onTap: (canConfirm && !saving)
+                                  ? onEnterCrop
+                                  : null,
                             ),
                           ],
                         ),
@@ -318,7 +505,7 @@ class TerminalImageMarkupBottomDock extends StatelessWidget {
                           foregroundColor: onAccentColor,
                           shape: const StadiumBorder(),
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 20,
+                            horizontal: 18,
                             vertical: 10,
                           ),
                           minimumSize: const Size(0, 44),
@@ -480,32 +667,39 @@ class _MosaicSizeButton extends StatelessWidget {
 
 class _ToolButton extends StatelessWidget {
   const _ToolButton({
-    required this.tool,
+    required this.buttonKey,
     required this.icon,
     required this.tooltip,
     required this.selected,
     required this.accent,
     required this.onTap,
+    this.showActiveDot = false,
   });
 
-  final ImageMarkupTool tool;
+  final Key buttonKey;
   final IconData icon;
   final String tooltip;
   final bool selected;
+  final bool showActiveDot;
   final Color accent;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    final iconColor = selected
+        ? accent
+        : showActiveDot
+        ? accent
+        : Colors.white.withValues(alpha: 0.8);
     return Tooltip(
       message: tooltip,
       child: InkWell(
-        key: ValueKey('markup-tool-${tool.name}'),
+        key: buttonKey,
         borderRadius: BorderRadius.circular(999),
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 120),
-          width: 44,
+          width: 40,
           height: 36,
           decoration: BoxDecoration(
             color: selected
@@ -513,10 +707,24 @@ class _ToolButton extends StatelessWidget {
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(999),
           ),
-          child: Icon(
-            icon,
-            size: 20,
-            color: selected ? accent : Colors.white.withValues(alpha: 0.8),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Icon(icon, size: 20, color: iconColor),
+              if (showActiveDot)
+                Positioned(
+                  top: 6,
+                  right: 7,
+                  child: Container(
+                    width: 5,
+                    height: 5,
+                    decoration: BoxDecoration(
+                      color: accent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       ),

@@ -5,6 +5,67 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 import 'package:tunn_app/features/terminal/domain/image_markup_model.dart';
 
+/// Returns the pixel dimensions of an image of [imageSize] after rotating
+/// clockwise by [quarterTurns] (modulo 4).
+Size rotatedImageSize(Size imageSize, int quarterTurns) {
+  return (quarterTurns % 4).isOdd
+      ? Size(imageSize.height, imageSize.width)
+      : imageSize;
+}
+
+/// Computes the integer-aligned pixel crop rectangle in clockwise-rotated image
+/// space for [cropRect] (stored in original unrotated space) and [quarterTurns].
+///
+/// Guarantees a non-empty rectangle of at least 1×1 pixels when [imageSize] is
+/// non-empty.
+Rect cropPixelRectInRotatedSpace(
+  Size imageSize,
+  ImageMarkupCropRect cropRect,
+  int quarterTurns,
+) {
+  final rotSize = rotatedImageSize(imageSize, quarterTurns);
+  if (rotSize.isEmpty) {
+    return Rect.zero;
+  }
+  final maxW = math.max(1, rotSize.width.round());
+  final maxH = math.max(1, rotSize.height.round());
+  final rotCrop = cropRect.rotatedClockwise(quarterTurns);
+
+  final left = (rotCrop.left * maxW).round().clamp(0, maxW - 1);
+  final top = (rotCrop.top * maxH).round().clamp(0, maxH - 1);
+  final right = (rotCrop.right * maxW).round().clamp(left + 1, maxW);
+  final bottom = (rotCrop.bottom * maxH).round().clamp(top + 1, maxH);
+  return Rect.fromLTRB(
+    left.toDouble(),
+    top.toDouble(),
+    right.toDouble(),
+    bottom.toDouble(),
+  );
+}
+
+/// Applies the clockwise rotation transform for [quarterTurns] (modulo 4) so
+/// that drawing an image of [imageSize] at [Offset.zero] lands inside
+/// `Rect.fromLTWH(0, 0, rotatedSize.width, rotatedSize.height)`.
+void applyImageRotationTransform(
+  Canvas canvas,
+  Size imageSize,
+  int quarterTurns,
+) {
+  switch (quarterTurns % 4) {
+    case 0:
+      return;
+    case 1:
+      canvas.translate(imageSize.height, 0);
+      canvas.rotate(math.pi / 2);
+    case 2:
+      canvas.translate(imageSize.width, imageSize.height);
+      canvas.rotate(math.pi);
+    case 3:
+      canvas.translate(0, imageSize.width);
+      canvas.rotate(-math.pi / 2);
+  }
+}
+
 /// Computes the [BoxFit.contain] destination rectangle of [imageSize] centered
 /// within [viewportSize].
 Rect fittedImageRect(Size viewportSize, Size imageSize) {
@@ -18,8 +79,9 @@ Rect fittedImageRect(Size viewportSize, Size imageSize) {
   return Rect.fromLTWH(left, top, dstSize.width, dstSize.height);
 }
 
-/// Maps [viewportPoint] from the editor viewport coordinate space into image
-/// pixel coordinates, accounting for an optional zoom/pan [canvasTransform].
+/// Maps [viewportPoint] from the editor viewport coordinate space into original
+/// (unrotated) image pixel coordinates, accounting for [cropRect],
+/// [quarterTurns], and an optional zoom/pan [canvasTransform].
 ///
 /// Returns `null` if [canvasTransform] is non-invertible or if the fitted image
 /// rectangle is degenerate.
@@ -28,6 +90,8 @@ ImageMarkupPoint? mapViewportToImagePoint({
   required Size viewportSize,
   required Size imageSize,
   Matrix4? canvasTransform,
+  ImageMarkupCropRect cropRect = ImageMarkupCropRect.full,
+  int quarterTurns = 0,
 }) {
   final Offset contentPoint;
   if (canvasTransform != null) {
@@ -40,7 +104,16 @@ ImageMarkupPoint? mapViewportToImagePoint({
     contentPoint = viewportPoint;
   }
 
-  final fittedRect = fittedImageRect(viewportSize, imageSize);
+  final pixelCrop = cropPixelRectInRotatedSpace(
+    imageSize,
+    cropRect,
+    quarterTurns,
+  );
+  if (pixelCrop.isEmpty) {
+    return null;
+  }
+
+  final fittedRect = fittedImageRect(viewportSize, pixelCrop.size);
   if (fittedRect.width <= 0 || fittedRect.height <= 0) {
     return null;
   }
@@ -53,7 +126,20 @@ ImageMarkupPoint? mapViewportToImagePoint({
     0.0,
     1.0,
   );
-  return ImageMarkupPoint(normX * imageSize.width, normY * imageSize.height);
+  final rx = pixelCrop.left + normX * pixelCrop.width;
+  final ry = pixelCrop.top + normY * pixelCrop.height;
+
+  final (double ox, double oy) = switch (quarterTurns % 4) {
+    0 => (rx, ry),
+    1 => (ry, imageSize.height - rx),
+    2 => (imageSize.width - rx, imageSize.height - ry),
+    _ => (imageSize.width - ry, rx),
+  };
+
+  return ImageMarkupPoint(
+    ox.clamp(0.0, imageSize.width),
+    oy.clamp(0.0, imageSize.height),
+  );
 }
 
 /// Creates a coarse downscaled copy of [source] used to paint authentic
@@ -113,12 +199,50 @@ void paintImageMarkup({
   }
 }
 
-/// Flattens [image] and [strokes] into PNG bytes at the image's native
-/// pixel dimensions.
+/// Paints [image] and [strokes] with [cropRect] and [quarterTurns] applied
+/// into the pixel coordinate space `[0, pixelCrop.width] × [0, pixelCrop.height]`.
+///
+/// Shared between the live preview painter and [renderMarkedUpImagePng] so
+/// on-screen preview and exported PNG pixels match 1:1.
+void paintCroppedRotatedImageMarkup({
+  required Canvas canvas,
+  required ui.Image image,
+  required List<ImageMarkupStroke> strokes,
+  ui.Image? mosaicImage,
+  ImageMarkupCropRect cropRect = ImageMarkupCropRect.full,
+  int quarterTurns = 0,
+}) {
+  final imageSize = Size(image.width.toDouble(), image.height.toDouble());
+  final pixelCrop = cropPixelRectInRotatedSpace(
+    imageSize,
+    cropRect,
+    quarterTurns,
+  );
+  if (pixelCrop.isEmpty) {
+    return;
+  }
+
+  canvas.save();
+  canvas.translate(-pixelCrop.left, -pixelCrop.top);
+  applyImageRotationTransform(canvas, imageSize, quarterTurns);
+  canvas.drawImage(image, Offset.zero, Paint());
+  paintImageMarkup(
+    canvas: canvas,
+    image: image,
+    strokes: strokes,
+    mosaicImage: mosaicImage,
+  );
+  canvas.restore();
+}
+
+/// Flattens [image], [strokes], [cropRect], and [quarterTurns] into PNG bytes
+/// at the resulting cropped & rotated pixel dimensions.
 Future<Uint8List> renderMarkedUpImagePng({
   required ui.Image image,
   required List<ImageMarkupStroke> strokes,
   ui.Image? mosaicImage,
+  ImageMarkupCropRect cropRect = ImageMarkupCropRect.full,
+  int quarterTurns = 0,
 }) async {
   ui.Image? ownedMosaic;
   ui.Picture? picture;
@@ -131,18 +255,28 @@ Future<Uint8List> renderMarkedUpImagePng({
       ownedMosaic = await buildMosaicImage(image);
     }
 
+    final imageSize = Size(image.width.toDouble(), image.height.toDouble());
+    final pixelCrop = cropPixelRectInRotatedSpace(
+      imageSize,
+      cropRect,
+      quarterTurns,
+    );
+    final outW = math.max(1, pixelCrop.width.round());
+    final outH = math.max(1, pixelCrop.height.round());
+
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
-    canvas.drawImage(image, Offset.zero, Paint());
-    paintImageMarkup(
+    paintCroppedRotatedImageMarkup(
       canvas: canvas,
       image: image,
       strokes: strokes,
       mosaicImage: mosaicImage ?? ownedMosaic,
+      cropRect: cropRect,
+      quarterTurns: quarterTurns,
     );
 
     picture = recorder.endRecording();
-    flattened = await picture.toImage(image.width, image.height);
+    flattened = await picture.toImage(outW, outH);
     final byteData = await flattened.toByteData(format: ui.ImageByteFormat.png);
     if (byteData == null) {
       throw StateError('Failed to encode marked-up image as PNG.');
