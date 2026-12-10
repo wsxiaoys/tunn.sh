@@ -6,6 +6,7 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
@@ -104,7 +105,7 @@ void main() {
       final initialMax = scrollController.position.maxScrollExtent;
 
       // Scroll up into history.
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(TerminalSurface), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(scrollController.offset, lessThan(initialMax - 50));
       expect(viewState.isStickingToBottom, isFalse);
@@ -149,7 +150,7 @@ void main() {
       final initialMax = scrollController.position.maxScrollExtent;
 
       // Scroll up into history.
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(TerminalSurface), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(scrollController.offset, lessThan(initialMax - 50));
       expect(viewState.isStickingToBottom, isFalse);

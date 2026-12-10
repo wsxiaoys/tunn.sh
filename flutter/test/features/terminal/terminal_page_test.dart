@@ -267,7 +267,7 @@ void main() {
     await tester.pump();
     expect(fieldNode.hasFocus, isTrue);
 
-    await tester.tap(find.byType(VtTerminalView));
+    await tester.tap(find.byType(TerminalSurface));
     // Let the terminal's tap-recognition timer elapse so onTapUp fires.
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump();
@@ -297,7 +297,7 @@ void main() {
     await tester.pump();
 
     final initialFontSize = themeController.terminalFontSize;
-    final terminalCenter = tester.getCenter(find.byType(VtTerminalView));
+    final terminalCenter = tester.getCenter(find.byType(TerminalSurface));
     final firstFinger = await tester.createGesture(pointer: 1);
     final secondFinger = await tester.createGesture(pointer: 2);
 

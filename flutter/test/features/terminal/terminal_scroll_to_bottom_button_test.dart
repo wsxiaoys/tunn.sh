@@ -6,6 +6,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:vt/vt.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
@@ -136,7 +137,7 @@ void main() {
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
 
-    await tester.drag(find.byType(VtTerminalView), const Offset(0, 220));
+    await tester.drag(find.byType(TerminalSurface), const Offset(0, 220));
     await tester.pumpAndSettle();
 
     final distanceFromBottom =
@@ -158,7 +159,7 @@ void main() {
       writeSessionLines(env.session, 160, prefix: 'history');
       await tester.pump();
 
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 240));
+      await tester.drag(find.byType(TerminalSurface), const Offset(0, 240));
       await tester.pumpAndSettle();
       expect(isButtonVisible(tester), isTrue);
 
@@ -193,7 +194,7 @@ void main() {
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
 
-    await tester.drag(find.byType(VtTerminalView), const Offset(0, 220));
+    await tester.drag(find.byType(TerminalSurface), const Offset(0, 220));
     await tester.pumpAndSettle();
     expect(isButtonVisible(tester), isTrue);
 
@@ -213,7 +214,7 @@ void main() {
       await tester.pump();
 
       // Scroll up and verify button is visible, then clear scrollback.
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 220));
+      await tester.drag(find.byType(TerminalSurface), const Offset(0, 220));
       await tester.pumpAndSettle();
       expect(isButtonVisible(tester), isTrue);
 
@@ -226,7 +227,7 @@ void main() {
       writeSessionLines(env.session, 160, prefix: 'main');
       await tester.pump();
 
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 220));
+      await tester.drag(find.byType(TerminalSurface), const Offset(0, 220));
       await tester.pumpAndSettle();
       expect(isButtonVisible(tester), isTrue);
 
@@ -248,7 +249,7 @@ void main() {
 
       // Nudge slightly up (disengages follow-bottom, still below 80px show
       // threshold).
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 40));
+      await tester.drag(find.byType(TerminalSurface), const Offset(0, 40));
       await tester.pumpAndSettle();
 
       final initialDistance =
@@ -280,7 +281,7 @@ void main() {
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
 
-    await tester.drag(find.byType(VtTerminalView), const Offset(0, 220));
+    await tester.drag(find.byType(TerminalSurface), const Offset(0, 220));
     await tester.pumpAndSettle();
     expect(isButtonVisible(tester), isTrue);
 
@@ -313,7 +314,7 @@ void main() {
       final env = await pumpTerminalPage(tester);
 
       // Write just enough lines to create a small scrollback (< 80px).
-      writeSessionLines(env.session, 28, prefix: 'short');
+      writeSessionLines(env.session, 26, prefix: 'short');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 

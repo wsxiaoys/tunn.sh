@@ -23,6 +23,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:vt/vt.dart';
@@ -1031,7 +1032,7 @@ void main() {
       // Tapping while already focused still forces aux.focus() so mobile can
       // reclaim ownership after desktop took focus without backgrounding.
       final focusWhileFocused = aux.focusCalls;
-      await tester.tap(find.byType(VtTerminalView));
+      await tester.tap(find.byType(TerminalSurface));
       await tester.pump(const Duration(milliseconds: 350));
       expect(aux.focusCalls, greaterThan(focusWhileFocused));
 
@@ -1040,7 +1041,7 @@ void main() {
       await tester.pump();
       final focusBefore = aux.focusCalls;
 
-      await tester.tap(find.byType(VtTerminalView));
+      await tester.tap(find.byType(TerminalSurface));
       await tester.pump(const Duration(milliseconds: 350));
 
       expect(aux.focusCalls, greaterThan(focusBefore));

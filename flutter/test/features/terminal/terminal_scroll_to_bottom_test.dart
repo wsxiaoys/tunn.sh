@@ -7,6 +7,7 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
@@ -356,7 +357,7 @@ void main() {
       expect(scrollController.offset, closeTo(initialMax, 0.5));
 
       // User scrolls up into scrollback and leaves the terminal page open.
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(TerminalSurface), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(scrollController.offset, lessThan(initialMax - 50));
 
@@ -592,7 +593,7 @@ void main() {
 
       // Case A: scrolled slightly up, tap compose & open keyboard, TUI emits
       // empty chunk 1 (`CSI 2 J` + `CSI 3 J` + `CSI H`), then chunk 2 redraw.
-      await tester.drag(find.byType(VtTerminalView), const Offset(0, 60));
+      await tester.drag(find.byType(TerminalSurface), const Offset(0, 60));
       await tester.pumpAndSettle();
       expect(
         scrollController.offset,

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
@@ -152,7 +153,7 @@ void main() {
       ScrollController verticalScrollController,
     })> pumpPhoneTerminal(
       WidgetTester tester, {
-      bool initialAutoResize = true,
+      bool initialAutoResize = false,
     }) async {
       final themeController = ThemeController(
         InMemoryThemePreferences(
@@ -202,41 +203,38 @@ void main() {
     }
 
     testWidgets(
-      'header toggle switches autoResize, enables horizontal pan, preserves scroll-to-bottom and input, and re-fits on toggle back ON',
+      'defaults to locked width (inactive icon), enables horizontal pan, preserves scroll-to-bottom and input, and toggles Fit width ON (accent active) and back OFF',
       (tester) async {
         final env = await pumpPhoneTerminal(tester);
         final toggleFinder = find.byKey(
           const Key('terminal_header_resize_toggle'),
         );
+        final palette = env.themeController.palette;
+        final brightness = Theme.of(
+          tester.element(toggleFinder),
+        ).brightness;
 
-        // Initially ON: no horizontal SingleChildScrollView around VtTerminalView.
+        // Default is OFF (locked 120 cols, non-accent foreground icon,
+        // horizontal SingleChildScrollView around VtTerminalView).
         expect(toggleFinder, findsOneWidget);
-        expect(env.themeController.terminalAutoResize, isTrue);
-        expect(find.byTooltip('Fit width: ON'), findsOneWidget);
-        expect(
-          find.ancestor(
-            of: find.byType(VtTerminalView),
-            matching: find.byType(SingleChildScrollView),
-          ),
-          findsNothing,
-        );
-
-        final phoneCols = env.session.terminal.cols;
-        expect(phoneCols, lessThan(defaultLockedTerminalColumns));
-        env.wire.resizes.clear();
-
-        // Tap header toggle -> OFF.
-        await tester.tap(toggleFinder);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
         expect(env.themeController.terminalAutoResize, isFalse);
         expect(env.session.autoResize, isFalse);
         expect(env.session.terminal.cols, defaultLockedTerminalColumns);
         expect(find.byTooltip('Fit width: OFF (pan)'), findsOneWidget);
+        expect(
+          tester
+              .widget<IconButton>(
+                find.descendant(
+                  of: toggleFinder,
+                  matching: find.byType(IconButton),
+                ),
+              )
+              .color,
+          palette.foregroundFor(brightness),
+        );
         expect(env.wire.resizes, isEmpty);
 
-        // VtTerminalView is now wrapped in a horizontal SingleChildScrollView
+        // VtTerminalView is wrapped in a horizontal SingleChildScrollView
         // wider than the 390px phone viewport.
         final horizontalScrollFinder = find.ancestor(
           of: find.byType(VtTerminalView),
@@ -292,8 +290,9 @@ void main() {
         await tester.pump();
         expect(env.wire.sent.map(String.fromCharCodes), ['echo wide']);
 
-        // Toggle back ON: removes horizontal SingleChildScrollView and resizes
-        // the remote PTY immediately to fit the phone viewport.
+        // Tap header toggle -> ON (Fit mobile active = accent color):
+        // removes horizontal SingleChildScrollView and resizes remote PTY
+        // immediately to fit the phone viewport.
         await tester.tap(toggleFinder);
         await tester.pump();
 
@@ -301,15 +300,39 @@ void main() {
         expect(env.session.autoResize, isTrue);
         expect(find.byTooltip('Fit width: ON'), findsOneWidget);
         expect(
+          tester
+              .widget<IconButton>(
+                find.descendant(
+                  of: toggleFinder,
+                  matching: find.byType(IconButton),
+                ),
+              )
+              .color,
+          palette.accentFor(brightness),
+        );
+        expect(
           find.ancestor(
             of: find.byType(VtTerminalView),
             matching: find.byType(SingleChildScrollView),
           ),
           findsNothing,
         );
-        expect(env.session.terminal.cols, phoneCols);
+        final phoneCols = env.session.terminal.cols;
+        expect(phoneCols, lessThan(defaultLockedTerminalColumns));
         expect(env.wire.resizes, isNotEmpty);
         expect(env.wire.resizes.last.$1, phoneCols);
+
+        // Tap header toggle -> back OFF without sending another remote resize.
+        env.wire.resizes.clear();
+        await tester.tap(toggleFinder);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(env.themeController.terminalAutoResize, isFalse);
+        expect(env.session.autoResize, isFalse);
+        expect(env.session.terminal.cols, defaultLockedTerminalColumns);
+        expect(find.byTooltip('Fit width: OFF (pan)'), findsOneWidget);
+        expect(env.wire.resizes, isEmpty);
       },
     );
   });
