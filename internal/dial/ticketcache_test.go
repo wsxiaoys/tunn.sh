@@ -510,32 +510,18 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 		t.Fatal("cache miss after reload from disk")
 	}
 
+	// Put(_, nil) must not evict an existing on-disk ticket (crypto/tls calls
+	// Put(_, nil) optimistically when starting a TLS 1.3 resumption attempt).
+	c.Put("sni-a.tunn", nil)
+	if _, ok := c.Get("sni-a.tunn"); !ok {
+		t.Fatal("Put(nil) must not evict the cached ticket")
+	}
+
 	// Another node's host-key fingerprint does not see it.
 	other := testHostKey(t).Public().(ed25519.PublicKey)
 	c3 := &ticketCache{path: path, key: ticketCacheKey(other)}
 	if _, ok := c3.Get("sni-d.tunn"); ok {
 		t.Fatal("a different node's fingerprint read this node's ticket")
-	}
-}
-
-// TestTicketCachePutNilPreservesTicket verifies that Put(_, nil) does NOT wipe
-// an existing on-disk ticket: crypto/tls calls Put(_, nil) optimistically when
-// starting a TLS 1.3 resumption attempt, which would let a racing unreachable
-// candidate or a short-lived 0-RTT ping evict the ticket for subsequent runs.
-func TestTicketCachePutNilPreservesTicket(t *testing.T) {
-	t.Parallel()
-	key := testHostKey(t)
-	pub := key.Public().(ed25519.PublicKey)
-	cs := captureSessionState(t, key, pub)
-	path := filepath.Join(t.TempDir(), "ticket.json")
-	c := &ticketCache{path: path, key: ticketCacheKey(pub)}
-	c.Put("k", cs)
-	if _, ok := c.Get("k"); !ok {
-		t.Fatal("put/get round trip failed")
-	}
-	c.Put("k", nil)
-	if _, ok := c.Get("k"); !ok {
-		t.Fatal("Put(nil) must not evict the cached ticket")
 	}
 }
 
