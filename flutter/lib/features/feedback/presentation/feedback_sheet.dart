@@ -268,6 +268,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
         child: SafeArea(
           top: false,
           child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
             child: Column(
@@ -287,14 +288,17 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                 const SizedBox(height: 12),
                 Row(
                   children: [
-                    Text(
-                      'Send feedback',
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        color: fg,
-                        fontWeight: FontWeight.w600,
+                    Expanded(
+                      child: Text(
+                        'Send feedback',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          color: fg,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
-                    const Spacer(),
                     IconButton(
                       key: const ValueKey('feedback-dismiss-keyboard-button'),
                       tooltip: 'Hide keyboard',
