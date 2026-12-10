@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
@@ -11,7 +10,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.d
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 
@@ -117,27 +115,6 @@ class TerminalPane extends StatelessWidget {
                       previewAlertState: previewAlertState,
                     ),
                   ),
-                // The resume link is detached but the session is intact: a
-                // compact banner, not a takeover — the engine is redialing,
-                // the shell keeps running, and the compose input below stays
-                // usable (buffered keystrokes replay on reattach). Wrapped in
-                // TunnTransientBanner so it yields automatically while a modal
-                // sheet covers the terminal.
-                TerminalOverlayReconnectingBanner() => Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: TunnTransientBanner(
-                    child: TerminalReconnectingNotice(
-                      palette: palette,
-                      brightness: brightness,
-                      reconnectInfo: session.tunnelRoute?.reconnect,
-                      hostName: session.host.name,
-                      routeKind: session.tunnelRoute?.kind,
-                      onReconnect: () => unawaited(session.reconnect()),
-                    ),
-                  ),
-                ),
                 TerminalOverlayDisconnected(
                   :final isReconnecting,
                   :final failed,

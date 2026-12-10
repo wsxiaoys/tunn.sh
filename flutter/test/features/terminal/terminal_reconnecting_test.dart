@@ -19,7 +19,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
@@ -37,8 +38,8 @@ void main() {
     WakelockPlusPlatformInterface.instance = _NoopWakelock();
   });
 
-  testWidgets('a detached resume link shows reconnecting without dropping the '
-      'session', (tester) async {
+  testWidgets('a detached resume link shows Resuming header chip with no '
+      'floating banner and without dropping the session', (tester) async {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
 
@@ -50,7 +51,7 @@ void main() {
     final repository = CountingTerminalRepository((_) => session);
     final workspace = TerminalWorkspaceController(repository);
     addTearDown(workspace.dispose);
-    workspace.open(buildHost('reconnecting'));
+    final controller = workspace.open(buildHost('reconnecting'));
 
     await tester.pumpWidget(
       MaterialApp(
@@ -65,12 +66,22 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(repository.connectCount, 1);
-    expect(find.byType(TerminalReconnectingNotice), findsNothing);
     expect(find.byType(TerminalDisconnectedOverlay), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(TunnelRouteChip),
+        matching: find.text('Peer relay · 7ms'),
+      ),
+      findsOneWidget,
+    );
+    // Healthy route chip is not tappable and does not open the recovery sheet.
+    await tester.tap(find.byType(TunnelRouteChip));
+    await tester.pumpAndSettle();
+    expect(find.byKey(terminalRecoverySheetKey), findsNothing);
 
     // The transport drops. Same route, same RTT — only the link flips, which is
     // why the link has to be part of the value's identity. Advance past the
-    // 1.5s grace delay so the reconnecting notice surfaces.
+    // 1.5s grace delay so linkReconnecting becomes true.
     route.value = const TunnelRoute(
       kind: routeKind,
       rtt: rtt,
@@ -78,8 +89,25 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 1600));
 
-    expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
-    expect(find.text('Reconnecting…'), findsOneWidget);
+    expect(controller.linkReconnecting, isTrue);
+    // No floating reconnecting banner over the terminal surface.
+    expect(resolveTerminalOverlayState(controller), isA<TerminalOverlayLive>());
+    expect(find.text('Reconnecting…'), findsNothing);
+    // Header route chip shows static 'Resuming' (no spinner).
+    expect(
+      find.descendant(
+        of: find.byType(TunnelRouteChip),
+        matching: find.text('Resuming'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(TunnelRouteChip),
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsNothing,
+    );
     // The shell is intact, so the fresh-shell overlay must NOT take over.
     expect(find.byType(TerminalDisconnectedOverlay), findsNothing);
     expect(find.text('Connection lost'), findsNothing);
@@ -88,7 +116,7 @@ void main() {
     expect(session.closeCount, 0);
     expect(session.sent, isEmpty);
 
-    // The link returns: the notice clears with no session churn at all.
+    // The link returns: the chip returns to the healthy route with no churn.
     route.value = const TunnelRoute(
       kind: routeKind,
       rtt: rtt,
@@ -96,7 +124,14 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.byType(TerminalReconnectingNotice), findsNothing);
+    expect(controller.linkReconnecting, isFalse);
+    expect(
+      find.descendant(
+        of: find.byType(TunnelRouteChip),
+        matching: find.text('Peer relay · 7ms'),
+      ),
+      findsOneWidget,
+    );
     expect(repository.connectCount, 1);
     expect(session.closeCount, 0);
   });
@@ -232,7 +267,7 @@ void main() {
   );
 
   testWidgets(
-    'R5: transient link down (< 1.5s) does not flash TerminalReconnectingNotice, while >= 1.5s shows it and clears immediately on link up',
+    'R5: transient link down (< 1.5s) keeps linkReconnecting false, while >= 1.5s flips it without a floating banner and clears immediately on link up',
     (tester) async {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
@@ -265,11 +300,13 @@ void main() {
       events.clear();
 
       expect(controller.linkReconnecting, isFalse);
-      expect(find.byType(TerminalReconnectingNotice), findsNothing);
+      expect(
+        resolveTerminalOverlayState(controller),
+        isA<TerminalOverlayLive>(),
+      );
 
       // Transient drop: down for 1400ms (< 1500ms) -> raw telemetry emits
-      // immediately, but linkReconnecting stays false and
-      // TerminalReconnectingNotice never flashes.
+      // immediately, but linkReconnecting stays false.
       route.value = const TunnelRoute(
         kind: routeKind,
         rtt: rtt,
@@ -281,11 +318,9 @@ void main() {
         isTrue,
       );
       expect(controller.linkReconnecting, isFalse);
-      expect(find.byType(TerminalReconnectingNotice), findsNothing);
 
       await tester.pump(const Duration(milliseconds: 1400));
       expect(controller.linkReconnecting, isFalse);
-      expect(find.byType(TerminalReconnectingNotice), findsNothing);
 
       // Reattached before grace elapsed.
       route.value = const TunnelRoute(
@@ -296,10 +331,9 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       expect(controller.linkReconnecting, isFalse);
-      expect(find.byType(TerminalReconnectingNotice), findsNothing);
 
-      // Sustained drop (>= 1500ms): shows notice after 1.5s and clears
-      // immediately (0ms) on link up.
+      // Sustained drop (>= 1500ms): flips linkReconnecting after 1.5s (with no
+      // floating overlay) and clears immediately (0ms) on link up.
       route.value = const TunnelRoute(
         kind: routeKind,
         rtt: rtt,
@@ -307,11 +341,13 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 1400));
       expect(controller.linkReconnecting, isFalse);
-      expect(find.byType(TerminalReconnectingNotice), findsNothing);
 
       await tester.pump(const Duration(milliseconds: 200));
       expect(controller.linkReconnecting, isTrue);
-      expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
+      expect(
+        resolveTerminalOverlayState(controller),
+        isA<TerminalOverlayLive>(),
+      );
 
       route.value = const TunnelRoute(
         kind: routeKind,
@@ -320,7 +356,6 @@ void main() {
       );
       await tester.pump();
       expect(controller.linkReconnecting, isFalse);
-      expect(find.byType(TerminalReconnectingNotice), findsNothing);
     },
   );
 
@@ -445,7 +480,7 @@ void main() {
   );
 
   testWidgets(
-    'TerminalReconnectingNotice expands diagnostics, copies to clipboard, and supports inline Reconnect',
+    'tapping Resuming header chip opens unified recovery sheet with live diagnostics, Copy, and Reconnect',
     (tester) async {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
@@ -498,35 +533,171 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 1600));
 
-      expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
-      expect(find.byKey(const ValueKey('reconnecting_notice_details')), findsNothing);
-
-      // Tap banner to expand diagnostic details.
-      await tester.tap(find.byKey(const ValueKey('reconnecting_notice_toggle')));
+      // Tap the yellow Resuming chip in the header to open the recovery sheet.
+      await tester.tap(find.byType(TunnelRouteChip));
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
-      expect(find.byKey(const ValueKey('reconnecting_notice_details')), findsOneWidget);
-      expect(find.textContaining('backoff'), findsOneWidget);
-      expect(find.textContaining('#3'), findsOneWidget);
+      expect(find.byKey(terminalRecoverySheetKey), findsOneWidget);
+      expect(find.text('Resuming…'), findsOneWidget);
+      expect(
+        find.text(
+          'The shell keeps running; keystrokes are delivered when the link returns.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.byKey(terminalRecoveryDiagnosticsKey), findsOneWidget);
+      expect(find.text('Phase: backoff · Attempt #3'), findsOneWidget);
       expect(find.text('dial udp: timeout'), findsOneWidget);
 
+      // Diagnostics update live while the sheet is open.
+      route.value = const TunnelRoute(
+        kind: TunnelRouteKind.directWan,
+        rtt: rtt,
+        link: TunnelLink.down,
+        reconnect: TunnelReconnectInfo(
+          phase: 'dial',
+          attempt: 4,
+          lastError: 'dial udp: timeout',
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Phase: dial · Attempt #4'), findsOneWidget);
+
       // Copy diagnostics to clipboard.
-      await tester.tap(find.byKey(const ValueKey('reconnecting_notice_copy')));
+      await tester.tap(find.byKey(terminalRecoveryCopyKey));
       await tester.pump();
       expect(copiedText, contains('host=Host diag-node'));
       expect(copiedText, contains('route=direct-wan'));
-      expect(copiedText, contains('backoff #3: dial udp: timeout'));
+      expect(copiedText, contains('dial #4: dial udp: timeout'));
       expect(find.text('Copied'), findsOneWidget);
 
-      // Tap inline Reconnect button: triggers a fresh reconnect.
+      // Tap Reconnect button: pops the sheet and triggers a fresh reconnect.
       expect(repository.connectCount, 1);
-      await tester.tap(find.byKey(const ValueKey('reconnecting_notice_reconnect')));
+      await tester.tap(find.byKey(terminalRecoveryReconnectKey));
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(terminalRecoverySheetKey), findsNothing);
       expect(sessions.first.closeCount, 1);
       expect(repository.connectCount, 2);
+    },
+  );
+
+  testWidgets(
+    'unified recovery sheet in linkResuming mode auto-dismisses when link recovers',
+    (tester) async {
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(
+          kind: TunnelRouteKind.direct,
+          rtt: rtt,
+          link: TunnelLink.down,
+        ),
+      );
+      addTearDown(route.dispose);
+      final session = TrackableTerminalSession(tunnelRoute: route);
+      final repository = CountingTerminalRepository((_) => session);
+      final workspace = TerminalWorkspaceController(repository);
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('auto-dismiss-link'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.tap(find.byType(TunnelRouteChip));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(terminalRecoverySheetKey), findsOneWidget);
+      expect(find.text('Waiting for resume status…'), findsOneWidget);
+
+      // Link recovers -> sheet auto-dismisses cleanly.
+      route.value = const TunnelRoute(
+        kind: TunnelRouteKind.direct,
+        rtt: rtt,
+        link: TunnelLink.up,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(terminalRecoverySheetKey), findsNothing);
+      expect(repository.connectCount, 1);
+      expect(session.closeCount, 0);
+    },
+  );
+
+  testWidgets(
+    'link recovery during sheet closing animation does not pop TerminalPage',
+    (tester) async {
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(
+          kind: TunnelRouteKind.direct,
+          rtt: rtt,
+          link: TunnelLink.down,
+        ),
+      );
+      addTearDown(route.dispose);
+      final session = TrackableTerminalSession(tunnelRoute: route);
+      final repository = CountingTerminalRepository((_) => session);
+      final workspace = TerminalWorkspaceController(repository);
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('no-double-pop'));
+
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          home: const Scaffold(body: Text('RoomRoot')),
+        ),
+      );
+      unawaited(
+        navKey.currentState!.push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(TerminalPage), findsOneWidget);
+
+      await tester.tap(find.byType(TunnelRouteChip));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byKey(terminalRecoverySheetKey), findsOneWidget);
+
+      // Start dismissing the modal sheet, then recover link mid-animation.
+      navKey.currentState!.pop();
+      await tester.pump(const Duration(milliseconds: 50));
+      route.value = const TunnelRoute(
+        kind: TunnelRouteKind.direct,
+        rtt: rtt,
+        link: TunnelLink.up,
+      );
+      await tester.pumpAndSettle();
+
+      // Sheet is gone, and TerminalPage itself must NOT have been popped.
+      expect(find.byKey(terminalRecoverySheetKey), findsNothing);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(find.text('RoomRoot'), findsNothing);
     },
   );
 

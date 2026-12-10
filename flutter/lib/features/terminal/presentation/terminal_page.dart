@@ -19,6 +19,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/empty_terminal_s
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:vt/vt.dart';
@@ -421,8 +422,29 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
+  Future<void> _openRecoverySheet(
+    TerminalSessionController session,
+    TerminalRecoveryMode mode,
+  ) async {
+    _tapResolutionGeneration += 1;
+    await showTerminalRecoverySheet(
+      context: context,
+      session: session,
+      mode: mode,
+      palette: widget.themeController.palette,
+      brightness: Theme.of(context).brightness,
+    );
+    _focusTerminalIfDirect();
+  }
+
   Future<void> _openTabSelector(TerminalSessionController session) async {
     _tapResolutionGeneration += 1;
+    final linkDown = session.tunnelRoute?.linkDown ?? false;
+    if (!linkDown &&
+        (session.isCtrlDegraded || session.isUsingSnapshotTabs)) {
+      await _openRecoverySheet(session, TerminalRecoveryMode.ctrlDegraded);
+      return;
+    }
     await showTerminalTabSelector(
       context: context,
       session: session,
@@ -570,6 +592,12 @@ class _TerminalPageState extends State<TerminalPage>
                           unawaited(_openFilesPanel(activeSession)),
                       onOpenTabs: () =>
                           unawaited(_openTabSelector(activeSession)),
+                      onTapResuming: () => unawaited(
+                        _openRecoverySheet(
+                          activeSession,
+                          TerminalRecoveryMode.linkResuming,
+                        ),
+                      ),
                       inputLineActive: inputLineActive,
                       onToggleKeyboardCompose: _handleKeyboardComposeToggle,
                     ),

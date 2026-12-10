@@ -23,17 +23,11 @@ Key terminalTabCloseKey(String id) => Key('terminalTabClose:$id');
 /// One tab's agent status dot in the sheet.
 Key terminalTabStatusDotKey(String id) => Key('terminalTabStatusDot:$id');
 
-/// The subtle degraded-control-channel notice banner inside the tab sheet.
-const terminalTabDegradedNoticeKey = Key('terminalTabDegradedNotice');
-
-/// The compact Reconnect action button inside the tab sheet's degraded banner.
-const terminalTabDegradedReconnectKey = Key('terminalTabDegradedReconnect');
-
 /// The inline tab-action failure banner inside the tab sheet.
 const terminalTabActionErrorKey = Key('terminalTabActionError');
 
 /// The live tabs list view inside the tab selector bottom sheet: header,
-/// error/degraded banner, grouped tab rows, and bottom footer bar.
+/// action-error banner, grouped tab rows, and bottom footer bar.
 class TerminalTabListView extends StatelessWidget {
   const TerminalTabListView({
     required this.session,
@@ -44,7 +38,6 @@ class TerminalTabListView extends StatelessWidget {
     required this.onSelectTab,
     required this.onCloseTab,
     required this.onOpenNewTab,
-    this.onReconnect,
     super.key,
   });
 
@@ -56,7 +49,6 @@ class TerminalTabListView extends StatelessWidget {
   final ValueChanged<TerminalTab> onSelectTab;
   final Future<bool> Function(String tabId) onCloseTab;
   final ValueChanged<String?> onOpenNewTab;
-  final VoidCallback? onReconnect;
 
   static String _title(String muxer, int count) {
     final noun = count == 1 ? 'tab' : 'tabs';
@@ -72,7 +64,6 @@ class TerminalTabListView extends StatelessWidget {
     final tabs = session.tabs;
     final groups = groupTerminalTabs(tabs);
     final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
-    final degraded = session.isCtrlDegraded || session.isUsingSnapshotTabs;
     final actionError = session.tabActionFailure;
 
     return Column(
@@ -99,27 +90,6 @@ class TerminalTabListView extends StatelessWidget {
               color: palette.dangerFor(brightness),
               textColor: foreground,
               message: actionError,
-              actionLabel: degraded && onReconnect != null ? 'Reconnect' : null,
-              onAction: degraded ? onReconnect : null,
-              actionKey: degraded && onReconnect != null
-                  ? terminalTabDegradedReconnectKey
-                  : null,
-            ),
-          )
-        else if (degraded)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: TerminalTabSheetStatusBanner(
-              key: terminalTabDegradedNoticeKey,
-              icon: Icons.sync_problem_rounded,
-              color: palette.warningFor(brightness),
-              textColor: muted,
-              message: session.isUsingSnapshotTabs
-                  ? 'Control channel unavailable · showing room snapshot'
-                  : 'Control channel unavailable · retrying',
-              actionLabel: onReconnect != null ? 'Reconnect' : null,
-              onAction: onReconnect,
-              actionKey: terminalTabDegradedReconnectKey,
             ),
           ),
         Flexible(
@@ -277,17 +247,13 @@ class TerminalTabWorkspaceHeader extends StatelessWidget {
   }
 }
 
-/// Inline status banner inside the tab selector sheet (action error or
-/// degraded control channel notice).
+/// Inline status banner inside the tab selector sheet (tab action error).
 class TerminalTabSheetStatusBanner extends StatelessWidget {
   const TerminalTabSheetStatusBanner({
     required this.icon,
     required this.color,
     required this.textColor,
     required this.message,
-    this.actionLabel,
-    this.onAction,
-    this.actionKey,
     super.key,
   });
 
@@ -295,9 +261,6 @@ class TerminalTabSheetStatusBanner extends StatelessWidget {
   final Color color;
   final Color textColor;
   final String message;
-  final String? actionLabel;
-  final VoidCallback? onAction;
-  final Key? actionKey;
 
   @override
   Widget build(BuildContext context) {
@@ -323,29 +286,6 @@ class TerminalTabSheetStatusBanner extends StatelessWidget {
               ),
             ),
           ),
-          if (actionLabel != null && onAction != null) ...[
-            const SizedBox(width: 8),
-            TextButton(
-              key: actionKey,
-              onPressed: onAction,
-              style: TextButton.styleFrom(
-                foregroundColor: color,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 4,
-                ),
-                minimumSize: Size.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: Text(
-                actionLabel!,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
         ],
       ),
     );

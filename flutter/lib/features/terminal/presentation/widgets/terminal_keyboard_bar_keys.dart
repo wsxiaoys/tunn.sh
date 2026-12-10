@@ -479,8 +479,10 @@ class TerminalKeyboardTabButton extends StatelessWidget {
         final count = controller.tabs.length;
         final empty = count == 0;
         final alert = controller.hasBackgroundBlockedTab;
+        final linkDown = controller.tunnelRoute?.linkDown ?? false;
         final degraded =
-            controller.isUsingSnapshotTabs || controller.isCtrlDegraded;
+            !linkDown &&
+            (controller.isUsingSnapshotTabs || controller.isCtrlDegraded);
         final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
         final tooltipMessage = empty
             ? degraded
