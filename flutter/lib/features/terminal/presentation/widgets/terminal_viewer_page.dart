@@ -5,6 +5,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
@@ -25,6 +26,7 @@ Future<bool> showTerminalFileViewer({
   TerminalFloatingItem? initialFloatingItem,
   ValueChanged<String>? onOpenLink,
   ValueChanged<String>? onInsertPath,
+  FutureOr<bool> Function(String prompt, int commentCount)? onSendComments,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
 }) async {
   final result = await Navigator.of(context).push<bool>(
@@ -37,6 +39,7 @@ Future<bool> showTerminalFileViewer({
         initialFloatingItem: initialFloatingItem,
         onOpenLink: onOpenLink,
         onInsertPath: onInsertPath,
+        onSendComments: onSendComments,
         onFloatItem: onFloatItem,
       ),
     ),
@@ -57,6 +60,7 @@ class TerminalFileViewerPage extends StatefulWidget {
     this.initialFloatingItem,
     this.onOpenLink,
     this.onInsertPath,
+    this.onSendComments,
     this.onFloatItem,
     super.key,
   });
@@ -68,6 +72,8 @@ class TerminalFileViewerPage extends StatefulWidget {
   final TerminalFloatingItem? initialFloatingItem;
   final ValueChanged<String>? onOpenLink;
   final ValueChanged<String>? onInsertPath;
+  final FutureOr<bool> Function(String prompt, int commentCount)?
+  onSendComments;
   final ValueChanged<TerminalFloatingItem>? onFloatItem;
 
   @override
@@ -180,6 +186,21 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
     _pop(inserted: true);
   }
 
+  Future<bool> _sendComments(String prompt, int commentCount) async {
+    final onSendComments = widget.onSendComments;
+    final bool sent;
+    if (onSendComments != null) {
+      sent = await onSendComments(prompt, commentCount);
+    } else {
+      widget.session.sendText(prompt);
+      sent = true;
+    }
+    if (sent && mounted) {
+      _pop(inserted: true);
+    }
+    return sent;
+  }
+
   void _floatFile(TerminalFileViewerSnapshot snapshot) {
     final onFloatItem = widget.onFloatItem;
     if (onFloatItem == null) {
@@ -198,6 +219,7 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
         cachedImageBytes: snapshot.cachedImageBytes,
         cachedTruncated: snapshot.cachedTruncated,
         cachedSize: snapshot.cachedSize,
+        comments: snapshot.comments,
         floatedAt: DateTime.now(),
       ),
     );
@@ -279,6 +301,7 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
     return TerminalFileViewer(
       sftp: _sftp,
       path: widget.path,
+      displayPath: tildePath(widget.path, _home ?? ''),
       name: baseName(widget.path),
       subtitle: subtitle,
       palette: palette,
@@ -293,6 +316,8 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
       initialImageBytes: restore?.cachedImageBytes,
       initialTruncated: restore?.cachedTruncated ?? false,
       initialSize: restore?.cachedSize ?? 0,
+      initialComments: restore?.comments ?? const <TerminalInlineComment>[],
+      onSendComments: _sendComments,
       onMinimize: widget.onFloatItem != null ? _floatFile : null,
     );
   }
@@ -313,6 +338,7 @@ Future<bool> showTerminalDiffViewer({
   bool staged = false,
   TerminalFloatingItem? initialFloatingItem,
   ValueChanged<String>? onInsertPath,
+  FutureOr<bool> Function(String prompt, int commentCount)? onSendComments,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
 }) async {
   final resolvedRelative =
@@ -329,6 +355,7 @@ Future<bool> showTerminalDiffViewer({
         staged: staged,
         initialFloatingItem: initialFloatingItem,
         onInsertPath: onInsertPath,
+        onSendComments: onSendComments,
         onFloatItem: onFloatItem,
       ),
     ),
@@ -366,6 +393,7 @@ class TerminalDiffViewerPage extends StatefulWidget {
     this.staged = false,
     this.initialFloatingItem,
     this.onInsertPath,
+    this.onSendComments,
     this.onFloatItem,
     super.key,
   });
@@ -379,6 +407,8 @@ class TerminalDiffViewerPage extends StatefulWidget {
   final bool staged;
   final TerminalFloatingItem? initialFloatingItem;
   final ValueChanged<String>? onInsertPath;
+  final FutureOr<bool> Function(String prompt, int commentCount)?
+  onSendComments;
   final ValueChanged<TerminalFloatingItem>? onFloatItem;
 
   @override
@@ -492,6 +522,21 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
     _pop(inserted: true);
   }
 
+  Future<bool> _sendComments(String prompt, int commentCount) async {
+    final onSendComments = widget.onSendComments;
+    final bool sent;
+    if (onSendComments != null) {
+      sent = await onSendComments(prompt, commentCount);
+    } else {
+      widget.session.sendText(prompt);
+      sent = true;
+    }
+    if (sent && mounted) {
+      _pop(inserted: true);
+    }
+    return sent;
+  }
+
   void _floatDiff(TerminalDiffViewerSnapshot snapshot) {
     final onFloatItem = widget.onFloatItem;
     if (onFloatItem == null) {
@@ -509,6 +554,7 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
         diffStaged: widget.staged,
         scrollOffset: snapshot.scrollOffset,
         cachedText: snapshot.cachedText,
+        comments: snapshot.comments,
         floatedAt: DateTime.now(),
       ),
     );
@@ -517,17 +563,24 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
 
   @override
   Widget build(BuildContext context) {
+    final restore = widget.initialFloatingItem;
     return TerminalDiffView(
       path: widget.path,
+      displayPath: widget.relativePath.isNotEmpty
+          ? widget.relativePath
+          : widget.path,
       name: baseName(widget.path),
       subtitle: _subtitle,
+      staged: widget.staged,
       text: _diffText,
       palette: widget.palette,
       brightness: widget.brightness,
       onBack: _pop,
       onInsert: _insertPath,
       linkReconnecting: widget.session.linkReconnecting,
-      initialScrollOffset: widget.initialFloatingItem?.scrollOffset ?? 0,
+      initialScrollOffset: restore?.scrollOffset ?? 0,
+      initialComments: restore?.comments ?? const <TerminalInlineComment>[],
+      onSendComments: _sendComments,
       onMinimize: widget.onFloatItem != null ? _floatDiff : null,
     );
   }

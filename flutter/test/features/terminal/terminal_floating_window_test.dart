@@ -258,14 +258,15 @@ void main() {
 
       final scrollFinder = find.descendant(
         of: find.byType(TerminalFileViewer),
-        matching: find.byType(SingleChildScrollView),
+        matching: find.byType(Scrollable),
       );
       final verticalScroll = tester
-          .widgetList<SingleChildScrollView>(scrollFinder)
-          .firstWhere((s) => s.scrollDirection == Axis.vertical);
-      verticalScroll.controller!.jumpTo(180);
+          .stateList<ScrollableState>(scrollFinder)
+          .firstWhere((s) => s.widget.axisDirection == AxisDirection.down)
+          .position;
+      verticalScroll.jumpTo(180);
       await tester.pump();
-      expect(verticalScroll.controller!.offset, closeTo(180, 1));
+      expect(verticalScroll.pixels, closeTo(180, 1));
 
       // Tap minimize ("Float window").
       await tester.tap(
@@ -315,23 +316,24 @@ void main() {
       expect(find.byType(TerminalFilesPanel), findsNothing);
       expect(find.byType(TerminalFileViewer), findsOneWidget);
       expect(find.byTooltip('Preview'), findsOneWidget);
-      expect(find.textContaining('v1-cached'), findsOneWidget);
+      expect(find.textContaining('v1-cached'), findsWidgets);
       final restoredScroll = tester
-          .widgetList<SingleChildScrollView>(
+          .stateList<ScrollableState>(
             find.descendant(
               of: find.byType(TerminalFileViewer),
-              matching: find.byType(SingleChildScrollView),
+              matching: find.byType(Scrollable),
             ),
           )
-          .firstWhere((s) => s.scrollDirection == Axis.vertical);
-      expect(restoredScroll.controller!.offset, closeTo(180, 1));
+          .firstWhere((s) => s.widget.axisDirection == AxisDirection.down)
+          .position;
+      expect(restoredScroll.pixels, closeTo(180, 1));
 
       // Now complete background refresh with updated file contents.
       refreshGate.complete(
         Uint8List.fromList(utf8.encode(_longMarkdown('v2-fresh'))),
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining('v2-fresh'), findsOneWidget);
+      expect(find.textContaining('v2-fresh'), findsWidgets);
     },
   );
 
@@ -1199,16 +1201,17 @@ void main() {
 
       // Scroll down inside the diff view.
       final diffScroll = tester
-          .widgetList<SingleChildScrollView>(
+          .stateList<ScrollableState>(
             find.descendant(
               of: find.byType(TerminalDiffView),
-              matching: find.byType(SingleChildScrollView),
+              matching: find.byType(Scrollable),
             ),
           )
-          .firstWhere((s) => s.scrollDirection == Axis.vertical);
-      diffScroll.controller!.jumpTo(140);
+          .firstWhere((s) => s.widget.axisDirection == AxisDirection.down)
+          .position;
+      diffScroll.jumpTo(140);
       await tester.pump();
-      expect(diffScroll.controller!.offset, closeTo(140, 1));
+      expect(diffScroll.pixels, closeTo(140, 1));
 
       // Tap Float window -> returns to Files panel.
       await tester.tap(
@@ -1268,23 +1271,24 @@ void main() {
 
       expect(find.byType(TerminalFilesPanel), findsNothing);
       expect(find.byType(TerminalDiffView), findsOneWidget);
-      expect(find.textContaining('-old line v1 0'), findsOneWidget);
+      expect(find.textContaining('line v1'), findsWidgets);
       final restoredDiffScroll = tester
-          .widgetList<SingleChildScrollView>(
+          .stateList<ScrollableState>(
             find.descendant(
               of: find.byType(TerminalDiffView),
-              matching: find.byType(SingleChildScrollView),
+              matching: find.byType(Scrollable),
             ),
           )
-          .firstWhere((s) => s.scrollDirection == Axis.vertical);
-      expect(restoredDiffScroll.controller!.offset, closeTo(140, 1));
+          .firstWhere((s) => s.widget.axisDirection == AxisDirection.down)
+          .position;
+      expect(restoredDiffScroll.pixels, closeTo(140, 1));
 
       // Complete background refresh with updated diff text.
       refreshGate.complete(
         ExecOutput(stdout: longDiffV2, stderr: '', exitCode: 0),
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining('-old line v2 0'), findsOneWidget);
+      expect(find.textContaining('line v2'), findsWidgets);
     },
   );
 

@@ -64,6 +64,9 @@ class TerminalFloatingDock extends StatefulWidget {
   static Key cardCloseKeyFor(String itemId) =>
       ValueKey('terminal_floating_card_close_$itemId');
 
+  static Key cardCommentBadgeKeyFor(String itemId) =>
+      ValueKey('terminal_floating_card_comment_badge_$itemId');
+
   static const double cardWidth = 104.0;
   static const double cardHeight = 142.0;
   static const double cardGap = 8.0;
@@ -460,6 +463,9 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
                           key: TerminalFloatingDock.edgeHandleKey,
                           item: primary,
                           count: count,
+                          hasComments: widget.items.any(
+                            (item) => item.commentCount > 0,
+                          ),
                           edge: widget.edge,
                           palette: palette,
                           brightness: brightness,
@@ -774,6 +780,19 @@ class _FloatingPipCard extends StatelessWidget {
                           right: 6,
                           child: _DiffKindBadge(
                             staged: item.diffStaged,
+                            palette: palette,
+                            brightness: brightness,
+                          ),
+                        ),
+                      if (item.commentCount > 0)
+                        Positioned(
+                          bottom: 24,
+                          right: 5,
+                          child: _FloatingCommentCountBadge(
+                            key: TerminalFloatingDock.cardCommentBadgeKeyFor(
+                              item.id,
+                            ),
+                            count: item.commentCount,
                             palette: palette,
                             brightness: brightness,
                           ),
@@ -1214,10 +1233,56 @@ class _MiniKpiBlock extends StatelessWidget {
   }
 }
 
+class _FloatingCommentCountBadge extends StatelessWidget {
+  const _FloatingCommentCountBadge({
+    required this.count,
+    required this.palette,
+    required this.brightness,
+    super.key,
+  });
+
+  final int count;
+  final AppPalette palette;
+  final Brightness brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = palette.accentFor(brightness);
+    final onAccent = palette.onAccentFor(brightness);
+    final surface = palette.panelElevatedFor(brightness);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: accent,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: surface, width: 1),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.chat_bubble_outline_rounded, size: 8.5, color: onAccent),
+          const SizedBox(width: 2.5),
+          Text(
+            '$count',
+            style: TextStyle(
+              color: onAccent,
+              fontSize: 8.5,
+              fontWeight: FontWeight.w800,
+              height: 1.0,
+              decoration: TextDecoration.none,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _EdgeTuckedHandle extends StatelessWidget {
   const _EdgeTuckedHandle({
     required this.item,
     required this.count,
+    required this.hasComments,
     required this.edge,
     required this.palette,
     required this.brightness,
@@ -1226,6 +1291,7 @@ class _EdgeTuckedHandle extends StatelessWidget {
 
   final TerminalFloatingItem item;
   final int count;
+  final bool hasComments;
   final TerminalFloatingDockEdge edge;
   final AppPalette palette;
   final Brightness brightness;
@@ -1238,7 +1304,9 @@ class _EdgeTuckedHandle extends StatelessWidget {
         .withValues(alpha: 0.92);
     final hairline = palette.hairlineFor(brightness);
     final dotColor = palette.foregroundFor(brightness).withValues(alpha: 0.72);
-    final middleDotColor = count > 1 ? palette.accentFor(brightness) : dotColor;
+    final middleDotColor = (count > 1 || hasComments)
+        ? palette.accentFor(brightness)
+        : dotColor;
     final radius = edge == TerminalFloatingDockEdge.right
         ? const BorderRadius.horizontal(left: Radius.circular(10))
         : const BorderRadius.horizontal(right: Radius.circular(10));

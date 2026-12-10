@@ -764,6 +764,9 @@ class _TerminalPageState extends State<TerminalPage>
           previewUrl: latest.url,
           hmrConnected: latest.hmrConnected,
           cachedImageBytes: snapshot,
+          comments: latest.comments
+              .map((comment) => comment.toInlineComment())
+              .toList(growable: false),
         ),
       );
       final route = _devPreviewRoute;
@@ -1432,6 +1435,22 @@ class _TerminalPageState extends State<TerminalPage>
     _focusTerminalIfDirect();
   }
 
+  bool _sendViewerCommentsPrompt(
+    TerminalSessionController session,
+    String prompt,
+    int commentCount,
+  ) {
+    if (!mounted || prompt.trim().isEmpty) {
+      return false;
+    }
+    _handleComposeSend(session, prompt);
+    showTunnToast(
+      context,
+      'Sent $commentCount comment${commentCount == 1 ? '' : 's'} to agent',
+    );
+    return true;
+  }
+
   Future<void> _openFilesPanel(
     TerminalSessionController session, {
     String? initialDirectory,
@@ -1451,6 +1470,8 @@ class _TerminalPageState extends State<TerminalPage>
           : _handleTerminalUrlTap,
       onOpenNewTabInDirectory: (dir) => openTabDir = dir,
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
+      onSendComments: (prompt, count) =>
+          _sendViewerCommentsPrompt(session, prompt, count),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
     );
     if (openTabDir != null && mounted) {
@@ -1479,6 +1500,8 @@ class _TerminalPageState extends State<TerminalPage>
           ? null
           : _handleTerminalUrlTap,
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
+      onSendComments: (prompt, count) =>
+          _sendViewerCommentsPrompt(session, prompt, count),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
     );
     _focusTerminalIfDirect();
@@ -1500,6 +1523,8 @@ class _TerminalPageState extends State<TerminalPage>
       staged: item.diffStaged,
       initialFloatingItem: item,
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
+      onSendComments: (prompt, count) =>
+          _sendViewerCommentsPrompt(session, prompt, count),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
     );
     _focusTerminalIfDirect();

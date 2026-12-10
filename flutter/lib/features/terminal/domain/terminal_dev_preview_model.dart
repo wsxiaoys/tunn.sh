@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+
 /// Kind of target anchored by a [TerminalDevPreviewComment].
 enum TerminalDevPreviewCommentTargetKind { text, element, screenshot }
 
@@ -21,6 +23,24 @@ class TerminalDevPreviewComment {
   final String comment;
   final TerminalDevPreviewCommentTargetKind targetKind;
   final Uint8List? screenshotBytes;
+
+  TerminalInlineComment toInlineComment() {
+    return TerminalInlineComment(
+      id: id,
+      kind: switch (targetKind) {
+        TerminalDevPreviewCommentTargetKind.text =>
+          TerminalInlineCommentKind.text,
+        TerminalDevPreviewCommentTargetKind.element =>
+          TerminalInlineCommentKind.element,
+        TerminalDevPreviewCommentTargetKind.screenshot =>
+          TerminalInlineCommentKind.screenshot,
+      },
+      targetLabel: selectedText,
+      anchor: selector,
+      comment: comment,
+      screenshotBytes: screenshotBytes,
+    );
+  }
 }
 
 /// Pure Dart domain model for the in-terminal Dev Preview overlay mock.
@@ -60,9 +80,7 @@ class TerminalDevPreviewSession {
     } else {
       nodeName = fallbackNodeName.isNotEmpty ? fallbackNodeName : host;
     }
-    final port = uri.hasPort
-        ? uri.port
-        : (uri.scheme == 'https' ? 443 : 80);
+    final port = uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80);
     final basePath = uri.path.isEmpty ? '/' : uri.path;
     final path = uri.hasQuery ? '$basePath?${uri.query}' : basePath;
     return TerminalDevPreviewSession(
@@ -172,7 +190,8 @@ List<TerminalDevPreviewComment> mockTerminalDevPreviewComments() {
 TerminalDevPreviewSession mockTerminalDevPreviewSession({
   String nodeName = 'workstation-a',
   int port = 5173,
-  List<TerminalDevPreviewComment> comments = const <TerminalDevPreviewComment>[],
+  List<TerminalDevPreviewComment> comments =
+      const <TerminalDevPreviewComment>[],
 }) {
   return TerminalDevPreviewSession(
     nodeName: nodeName,
