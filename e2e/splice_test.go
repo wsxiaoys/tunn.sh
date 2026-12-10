@@ -1031,7 +1031,6 @@ func probeSplice(t *testing.T, pool *interedge.Pool, addr string, o interedge.Op
 	return result, relayed
 }
 
-
 // ── Redis unavailable ──────────────────────────────────────────────────────
 
 // redisOutageRefusalBound is how long a new grant may take to be refused

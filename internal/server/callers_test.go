@@ -238,6 +238,10 @@ func TestCallerSessionsEndOnce(t *testing.T) {
 		defer slog.SetDefault(prev)
 
 		stop := c.sweep(time.Millisecond)
+		defer func() {
+			stop()
+			synctest.Wait()
+		}()
 		if err := m.RemoveMember(room.ID, "peer"); err != nil {
 			t.Fatal(err)
 		}

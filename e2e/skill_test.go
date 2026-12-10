@@ -355,4 +355,3 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 		}
 	}
 }
-

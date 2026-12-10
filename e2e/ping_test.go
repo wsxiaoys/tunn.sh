@@ -288,7 +288,6 @@ func TestPingRacesUnreachableCandidates(t *testing.T) {
 	}
 }
 
-
 // fixedSTUNServer answers STUN Binding Requests on loopback with a fixed
 // XOR-MAPPED-ADDRESS. Running two with differing ports makes stun.DetectNAT
 // classify the caller as symmetric.
