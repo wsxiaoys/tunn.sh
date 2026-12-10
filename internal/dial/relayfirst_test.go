@@ -94,6 +94,9 @@ func TestRelayFirstInstantRelay(t *testing.T) {
 	if carry == nil {
 		t.Fatal("relayFirstRace returned a nil carry; the in-flight direct attempt must be handed to pipeResume")
 	}
+	if tr.calls.Load() != 1 {
+		t.Errorf("peer-relay signaling calls = %d, want 1", tr.calls.Load())
+	}
 }
 
 // TestRelayFirstLanWinsWithoutRelay is the PRD's LAN head-start case: a
@@ -247,37 +250,6 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 		t.Errorf("the central relay was started %d time(s) on a peer-relay win; want 0", n)
 	}
 	defer w.rw.Close()
-}
-
-// TestRelayFirstNoOfferStartsRelayImmediately: when the signaling answers "no
-// peer relay" the central relay starts at once — the peer-relay window must not
-// be spent (the instant-relay property behind TestRelayFirstInstantRelay).
-func TestRelayFirstNoOfferStartsRelayImmediately(t *testing.T) {
-	t.Parallel()
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
-	r := newPeerRelayRunner(t, Config{
-		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
-	}, tr)
-
-	relayCh := make(chan time.Duration, 1)
-	start := time.Now()
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- time.Since(start) }
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	go func() { _, _, _ = r.relayFirstRace(ctx, peer{}) }()
-
-	select {
-	case d := <-relayCh:
-		if d > 500*time.Millisecond {
-			t.Errorf("relay started after %s; a no-offer room must skip the peer-relay window", d)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the relay was never started")
-	}
-	if tr.calls.Load() != 1 {
-		t.Errorf("peer-relay signaling calls = %d, want 1", tr.calls.Load())
-	}
 }
 
 // TestRelayFirstOfferedButDeadWaitsWindow: a relay the signaling offers whose
