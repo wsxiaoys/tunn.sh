@@ -806,6 +806,78 @@ func TestSpliceGate(t *testing.T) {
 			t.Fatalf("local caller made an inter-edge hop: tap %d→%d, log lines %d→%d", taps, t2, lines, l2)
 		}
 	})
+
+	// The holding edge's re-check is the splice's authorization: a
+	// crafted Open line on edge B's inter-edge listener, as any machine on the
+	// private network could send, is answered with the exact result for each
+	// case, and on every refusal B never relays a byte: the stream
+	// ends right after the result, and the node's inner SSH server, which
+	// answers the accepted control with its banner, never sees the stream.
+	// B's answer does not tell an unauthorized caller whether a node is
+	// connected, and does not tell an authorized one whether it is connected
+	// to another edge.
+	t.Run("authorization", func(t *testing.T) {
+		adminPub, _ := os.ReadFile(h.admin + ".pub")
+		admin := strings.Join(strings.Fields(string(adminPub))[:2], " ")
+
+		// In gpu's room: node idle (allowed for the admin, never connected).
+		idle := memberKey(t)
+		if _, err := h.st.AddMember(h.room, idle, "idle", store.Access{Node: true}); err != nil {
+			t.Fatal(err)
+		}
+		// Another room, whose admin outsider is no member of gpu's.
+		outsider := memberKey(t)
+		other, err := h.st.CreateRoom(outsider)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pool := interedge.NewPool("probe-edge")
+		defer pool.Close()
+		splice := func(o interedge.Open) (string, []byte) { t.Helper(); return probeSplice(t, pool, h.edge[edgeB], o) }
+
+		ok, banner := splice(interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: admin})
+		if ok != interedge.ResultOK || !bytes.HasPrefix(banner, []byte("SSH-2.0-")) {
+			t.Fatalf("control: the admin's splice to gpu = %q, relayed %q; want ok and the node's banner", ok, banner)
+		}
+
+		for _, c := range []struct {
+			what string
+			open interedge.Open
+			want string
+		}{
+			{"no such room", interedge.Open{Room: "no-such-room-00", Target: h.gpuKey, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
+			{"target not a member", interedge.Open{Room: h.room, Target: memberKey(t), Kind: "ssh", Caller: admin}, interedge.ResultDenied},
+			{"target not a node", interedge.Open{Room: h.room, Target: admin, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
+			{"caller not a member", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: memberKey(t)}, interedge.ResultDenied},
+			{"no caller", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh"}, interedge.ResultDenied},
+			{"caller in another room", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
+			{"caller's room named, target held by B in another", interedge.Open{Room: other.ID, Target: h.gpuKey, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
+			{"target's room named, caller in another", interedge.Open{Room: other.ID, Target: h.gpuKey, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
+			{"not allowed: a node on itself", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: h.gpuKey}, interedge.ResultDenied},
+			{"unauthorized, target not connected", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
+			{"B does not hold the target", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}, interedge.ResultOffline},
+			{"kind the node does not serve", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "bogus", Caller: admin}, interedge.ResultUnsupported},
+		} {
+			got, relayed := splice(c.open)
+			if got != c.want || len(relayed) != 0 {
+				t.Errorf("%s: B answered %q and relayed %q; want %q and nothing", c.what, got, relayed, c.want)
+			}
+		}
+
+		// A lease naming edge A for idle changes nothing B tells: offline.
+		lease, _ := json.Marshal(map[string]any{"edge_id": h.edgeID[edgeA], "edge_addr": h.edge[edgeA],
+			"epoch": "0", "kinds": []string{"ssh"}, "room": h.room})
+		h.mr.Set("tunn:node:"+idle, string(lease))
+		if got, relayed := splice(interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}); got != interedge.ResultOffline || len(relayed) != 0 {
+			t.Errorf("idle leased by A: B answered %q and relayed %q; want offline and nothing", got, relayed)
+		}
+
+		// The node saw one stream: the control.
+		if n := strings.Count(h.logs[edgeB].String(), `msg="inter-edge splice in" peer=probe-edge kind=ssh node=gpu result=ok`); n != 1 {
+			t.Fatalf("B accepted %d splices from the probe; want 1 (the control)", n)
+		}
+	})
 }
 
 // A revocation ends a live spliced session within spliceTeardownBound: the
@@ -957,79 +1029,6 @@ func probeSplice(t *testing.T, pool *interedge.Pool, addr string, o interedge.Op
 		}
 	}
 	return result, relayed
-}
-
-// The holding edge's re-check is the splice's authorization: a
-// crafted Open line on edge B's inter-edge listener, as any machine on the
-// private network could send, is answered with the exact result for each
-// case, and on every refusal B never relays a byte: the stream
-// ends right after the result, and the node's inner SSH server, which
-// answers the accepted control with its banner, never sees the stream.
-// B's answer does not tell an unauthorized caller whether a node is
-// connected, and does not tell an authorized one whether it is connected
-// to another edge.
-func TestSpliceAuthorization(t *testing.T) {
-	h := newSpliceHarness(t)
-	adminPub, _ := os.ReadFile(h.admin + ".pub")
-	admin := strings.Join(strings.Fields(string(adminPub))[:2], " ")
-
-	// In gpu's room: node idle (allowed for the admin, never connected).
-	idle := memberKey(t)
-	if _, err := h.st.AddMember(h.room, idle, "idle", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	// Another room, whose admin outsider is no member of gpu's.
-	outsider := memberKey(t)
-	other, err := h.st.CreateRoom(outsider)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pool := interedge.NewPool("probe-edge")
-	defer pool.Close()
-	splice := func(o interedge.Open) (string, []byte) { t.Helper(); return probeSplice(t, pool, h.edge[edgeB], o) }
-
-	ok, banner := splice(interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: admin})
-	if ok != interedge.ResultOK || !bytes.HasPrefix(banner, []byte("SSH-2.0-")) {
-		t.Fatalf("control: the admin's splice to gpu = %q, relayed %q; want ok and the node's banner", ok, banner)
-	}
-
-	for _, c := range []struct {
-		what string
-		open interedge.Open
-		want string
-	}{
-		{"no such room", interedge.Open{Room: "no-such-room-00", Target: h.gpuKey, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
-		{"target not a member", interedge.Open{Room: h.room, Target: memberKey(t), Kind: "ssh", Caller: admin}, interedge.ResultDenied},
-		{"target not a node", interedge.Open{Room: h.room, Target: admin, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
-		{"caller not a member", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: memberKey(t)}, interedge.ResultDenied},
-		{"no caller", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh"}, interedge.ResultDenied},
-		{"caller in another room", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
-		{"caller's room named, target held by B in another", interedge.Open{Room: other.ID, Target: h.gpuKey, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
-		{"target's room named, caller in another", interedge.Open{Room: other.ID, Target: h.gpuKey, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
-		{"not allowed: a node on itself", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: h.gpuKey}, interedge.ResultDenied},
-		{"unauthorized, target not connected", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
-		{"B does not hold the target", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}, interedge.ResultOffline},
-		{"kind the node does not serve", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "bogus", Caller: admin}, interedge.ResultUnsupported},
-	} {
-		got, relayed := splice(c.open)
-		if got != c.want || len(relayed) != 0 {
-			t.Errorf("%s: B answered %q and relayed %q; want %q and nothing", c.what, got, relayed, c.want)
-		}
-	}
-
-	// A lease naming edge A for idle changes nothing B tells: offline.
-	lease, _ := json.Marshal(map[string]any{"edge_id": h.edgeID[edgeA], "edge_addr": h.edge[edgeA],
-		"epoch": "0", "kinds": []string{"ssh"}, "room": h.room})
-	h.mr.Set("tunn:node:"+idle, string(lease))
-	if got, relayed := splice(interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}); got != interedge.ResultOffline || len(relayed) != 0 {
-		t.Errorf("idle leased by A: B answered %q and relayed %q; want offline and nothing", got, relayed)
-	}
-
-	// The node saw one stream: the control.
-	if n := strings.Count(h.logs[edgeB].String(), `msg="inter-edge splice in" peer=probe-edge kind=ssh node=gpu result=ok`); n != 1 {
-		t.Fatalf("B accepted %d splices from the probe; want 1 (the control)", n)
-	}
 }
 
 // ── Redis unavailable ──────────────────────────────────────────────────────

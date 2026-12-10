@@ -8,9 +8,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,10 +80,14 @@ type recordedLiveEvent struct {
 }
 
 type fakeLivePushProvider struct {
-	liveCh chan recordedLiveEvent
+	liveCh  chan recordedLiveEvent
+	fenceCh chan struct{}
 }
 
-func (f *fakeLivePushProvider) Push(context.Context, push.Endpoint, *proto.AlertEnvelope) error {
+func (f *fakeLivePushProvider) Push(_ context.Context, ep push.Endpoint, _ *proto.AlertEnvelope) error {
+	if strings.HasPrefix(ep.Token, "fence-") {
+		f.fenceCh <- struct{}{}
+	}
 	return nil
 }
 
@@ -94,6 +100,16 @@ func (f *fakeLivePushProvider) PushLive(_ context.Context, ep push.Endpoint, sum
 	return nil
 }
 
+type observingLiveObserver struct {
+	*push.LiveCoordinator
+	schedules atomic.Int64
+}
+
+func (o *observingLiveObserver) Schedule(roomID string) {
+	o.LiveCoordinator.Schedule(roomID)
+	o.schedules.Add(1)
+}
+
 type pushSSHHarness struct {
 	t           *testing.T
 	mr          *miniredis.Miniredis
@@ -102,6 +118,8 @@ type pushSSHHarness struct {
 	room        store.Room
 	adminSigner gossh.Signer
 	prov        *fakeLivePushProvider
+	liveObs     *observingLiveObserver
+	fenceSeq    atomic.Int64
 }
 
 func newPushSSHHarness(t *testing.T, withLive bool) *pushSSHHarness {
@@ -118,15 +136,20 @@ func newPushSSHHarness(t *testing.T, withLive bool) *pushSSHHarness {
 	t.Cleanup(func() { _ = s.Close() })
 
 	var prov *fakeLivePushProvider
+	var liveObs *observingLiveObserver
 	if withLive {
-		prov = &fakeLivePushProvider{liveCh: make(chan recordedLiveEvent, 8)}
+		prov = &fakeLivePushProvider{
+			liveCh:  make(chan recordedLiveEvent, 8),
+			fenceCh: make(chan struct{}, 1),
+		}
 		reg := s.Mesh.Store.(store.PushRegistry)
 		sender := push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
 		s.Mesh.Push = sender
 		s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{
 			Debounce: 20 * time.Millisecond,
 		})
-		s.Mesh.SetLiveObserver(s.LivePush)
+		liveObs = &observingLiveObserver{LiveCoordinator: s.LivePush}
+		s.Mesh.SetLiveObserver(liveObs)
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -149,6 +172,55 @@ func newPushSSHHarness(t *testing.T, withLive bool) *pushSSHHarness {
 		room:        room,
 		adminSigner: adminSigner,
 		prov:        prov,
+		liveObs:     liveObs,
+	}
+}
+
+// sendAndSyncCounts sends a node's AgentCounts snapshot, waits until Mesh has
+// stored it and scheduled the live observer, then synchronously flushes the
+// LiveCoordinator so no debounce timer remains pending.
+func (h *pushSSHHarness) sendAndSyncCounts(sendCounts func(string, *proto.AgentCounts), fp string, counts *proto.AgentCounts) {
+	h.t.Helper()
+	schedBefore := h.liveObs.schedules.Load()
+	sendCounts(fp, counts)
+	want := push.LiveSummary{
+		Working: int(counts.Working),
+		Blocked: int(counts.Blocked),
+		Error:   int(counts.Error),
+		Done:    int(counts.Done),
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, reported := h.s.Mesh.RoomAgentCounts(h.room.ID)
+		if reported && got == want && h.liveObs.schedules.Load() > schedBefore {
+			break
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("timed out waiting for room counts %+v (last=%+v reported=%v schedules=%d>%d)", want, got, reported, h.liveObs.schedules.Load(), schedBefore)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.s.LivePush.Sync(h.room.ID)
+}
+
+// assertNoLivePush fences the single-worker FIFO push sender so any live push
+// enqueued prior to this call has been delivered to h.prov.liveCh, then fails
+// if h.prov.liveCh is non-empty.
+func (h *pushSSHHarness) assertNoLivePush(msg string) {
+	h.t.Helper()
+	tok := fmt.Sprintf("fence-%d", h.fenceSeq.Add(1))
+	if !h.s.Mesh.Push.Enqueue(push.Endpoint{Token: tok}, nil) {
+		h.t.Fatalf("failed to enqueue push sender fence %q", tok)
+	}
+	select {
+	case <-h.prov.fenceCh:
+	case <-time.After(2 * time.Second):
+		h.t.Fatalf("timed out waiting for push sender fence %q", tok)
+	}
+	select {
+	case extra := <-h.prov.liveCh:
+		h.t.Fatalf("%s: %+v", msg, extra)
+	default:
 	}
 }
 
@@ -623,30 +695,21 @@ func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 	}
 
 	// 2. Idle -> active cycle without uploading LiveUpdateToken must NOT send a duplicate LiveEventStart.
-	sendCounts(iosFP, &proto.AgentCounts{Done: 1})
-	time.Sleep(60 * time.Millisecond)
-	sendCounts(iosFP, &proto.AgentCounts{Working: 1})
-	select {
-	case extra := <-h.prov.liveCh:
-		t.Fatalf("unexpected duplicate live push across idle->active cycle: %+v", extra)
-	case <-time.After(100 * time.Millisecond):
-	}
+	h.sendAndSyncCounts(sendCounts, iosFP, &proto.AgentCounts{Done: 1})
+	h.sendAndSyncCounts(sendCounts, iosFP, &proto.AgentCounts{Working: 1})
+	h.assertNoLivePush("unexpected duplicate live push across idle->active cycle")
 
 	// 3. Drop to idle, then run `push live --enabled=true --clear-update-token`.
 	// This must release the Redis start claim and clear local subscriber state.
-	sendCounts(iosFP, &proto.AgentCounts{Done: 1})
-	time.Sleep(60 * time.Millisecond)
+	h.sendAndSyncCounts(sendCounts, iosFP, &proto.AgentCounts{Done: 1})
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --clear-update-token"); code != 0 || stderr != "" {
 		t.Fatalf("ios clear-update-token = code %d, stderr %q", code, stderr)
 	}
 	if h.mr.Exists(claimKey) {
 		t.Fatalf("expected live-start claim key %q to be released by --clear-update-token", claimKey)
 	}
-	select {
-	case extra := <-h.prov.liveCh:
-		t.Fatalf("unexpected live push while idle after --clear-update-token: %+v", extra)
-	case <-time.After(80 * time.Millisecond):
-	}
+	h.s.LivePush.Sync(h.room.ID)
+	h.assertNoLivePush("unexpected live push while idle after --clear-update-token")
 
 	// 4. Next active cycle must now send a fresh LiveEventStart.
 	sendCounts(iosFP, &proto.AgentCounts{Working: 1})

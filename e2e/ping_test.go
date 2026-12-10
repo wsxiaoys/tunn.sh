@@ -128,71 +128,111 @@ func (m *directMesh) pingShimHomeCands(t *testing.T, candsJSON string) string {
 	return home
 }
 
-// TestPingLANAndRelay runs `tunn ping --json` on a LAN where the target is
-// directly reachable: LAN direct and the relay both answer, all four
-// routes are reported, and the verdict names the fastest *measured* route.
-//
-// It deliberately does not require direct-lan to win: in this harness both the
-// LAN candidate (the host's own address) and the relay (a loopback edge) are
-// host-local, so their min RTTs sit tens of microseconds apart and the absolute
-// winner is a sub-millisecond coin flip under CPU load (measured: relay ~0.2ms
-// vs direct-lan 0.35-6ms on a loaded 4-CPU host). Pinning "direct-lan is
-// fastest" here would be asserting the machine's scheduler, not the product. So
-// this asserts the deterministic, meaningful property instead — the verdict
-// agrees with the measurements it just took. The fixed-ranking cases (direct-lan
-// wins, relay wins, relay down) are covered deterministically by TestVerdict*
-// in internal/dial with synthetic RTTs.
-func TestPingLANAndRelay(t *testing.T) {
+// TestPingLANRelayAndTickets consolidates the LAN/relay verdict, --bw JSON,
+// and TLS session ticket persistence checks on one shared directMesh fixture.
+func TestPingLANRelayAndTickets(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
-	home := m.callerHome("")
-	pj, res := m.ping(home)
-	if res.code != 0 {
-		t.Fatalf("tunn ping: %+v\n%s", res, res.stderr)
-	}
-	if len(pj.Routes) != 4 {
-		t.Fatalf("routes = %d, want 4: %+v", len(pj.Routes), pj.Routes)
-	}
-	lan, ok := pj.routeByName("direct-lan")
-	if !ok || lan.Status != "ok" {
-		t.Fatalf("direct-lan = %+v; want ok (stderr: %s)", lan, res.stderr)
-	}
-	relay, ok := pj.routeByName("relay")
-	if !ok || relay.Status != "ok" {
-		t.Fatalf("relay = %+v; want ok (stderr: %s)", relay, res.stderr)
-	}
-	// The verdict must name the fastest route the report actually measured (see
-	// the doc comment: which route wins here is not pinnable, but the verdict
-	// agreeing with the measurements is).
-	want, ok := pj.measuredFastest()
-	if !ok {
-		t.Fatalf("no route reported ok: %+v", pj.Routes)
-	}
-	if !strings.Contains(pj.Verdict, "fastest: "+want.Route) {
-		t.Fatalf("verdict = %q; want it to name %s, the fastest measured route (direct-lan %vms, relay %vms)",
-			pj.Verdict, want.Route, lan.MinMs, relay.MinMs)
-	}
-}
+	// Runs `tunn ping --json` on a LAN where the target is directly reachable:
+	// LAN direct and the relay both answer, all four routes are reported, and
+	// the verdict names the fastest *measured* route.
+	//
+	// It deliberately does not require direct-lan to win: in this harness both the
+	// LAN candidate (the host's own address) and the relay (a loopback edge) are
+	// host-local, so their min RTTs sit tens of microseconds apart and the absolute
+	// winner is a sub-millisecond coin flip under CPU load (measured: relay ~0.2ms
+	// vs direct-lan 0.35-6ms on a loaded 4-CPU host). Pinning "direct-lan is
+	// fastest" here would be asserting the machine's scheduler, not the product. So
+	// this asserts the deterministic, meaningful property instead — the verdict
+	// agrees with the measurements it just took. The fixed-ranking cases (direct-lan
+	// wins, relay wins, relay down) are covered deterministically by TestVerdict*
+	// in internal/dial with synthetic RTTs.
+	t.Run("lan_and_relay", func(t *testing.T) {
+		home := m.callerHome("")
+		pj, res := m.ping(home)
+		if res.code != 0 {
+			t.Fatalf("tunn ping: %+v\n%s", res, res.stderr)
+		}
+		if len(pj.Routes) != 4 {
+			t.Fatalf("routes = %d, want 4: %+v", len(pj.Routes), pj.Routes)
+		}
+		lan, ok := pj.routeByName("direct-lan")
+		if !ok || lan.Status != "ok" {
+			t.Fatalf("direct-lan = %+v; want ok (stderr: %s)", lan, res.stderr)
+		}
+		relay, ok := pj.routeByName("relay")
+		if !ok || relay.Status != "ok" {
+			t.Fatalf("relay = %+v; want ok (stderr: %s)", relay, res.stderr)
+		}
+		// The verdict must name the fastest route the report actually measured (see
+		// the doc comment: which route wins here is not pinnable, but the verdict
+		// agreeing with the measurements is).
+		want, ok := pj.measuredFastest()
+		if !ok {
+			t.Fatalf("no route reported ok: %+v", pj.Routes)
+		}
+		if !strings.Contains(pj.Verdict, "fastest: "+want.Route) {
+			t.Fatalf("verdict = %q; want it to name %s, the fastest measured route (direct-lan %vms, relay %vms)",
+				pj.Verdict, want.Route, lan.MinMs, relay.MinMs)
+		}
+	})
 
-// TestPingBwJSON measures throughput with --bw: the relay route (always
-// reachable here) reports non-zero upload and download MB/s.
-func TestPingBwJSON(t *testing.T) {
-	m := newDirectMesh(t, server.Config{})
-	m.startNode()
+	// Measures throughput with --bw: the relay route (always reachable here)
+	// reports non-zero upload and download MB/s.
+	t.Run("bw_json", func(t *testing.T) {
+		home := m.callerHome("")
+		pj, res := m.ping(home, "--count", "2", "--bw")
+		if res.code != 0 {
+			t.Fatalf("tunn ping --bw: %+v\n%s", res, res.stderr)
+		}
+		relay, ok := pj.routeByName("relay")
+		if !ok || relay.Status != "ok" {
+			t.Fatalf("relay = %+v; want ok", relay)
+		}
+		if relay.UpMbs <= 0 || relay.DownMbs <= 0 {
+			t.Fatalf("relay --bw up=%v down=%v; want both > 0", relay.UpMbs, relay.DownMbs)
+		}
+	})
 
-	home := m.callerHome("")
-	pj, res := m.ping(home, "--count", "2", "--bw")
-	if res.code != 0 {
-		t.Fatalf("tunn ping --bw: %+v\n%s", res, res.stderr)
-	}
-	relay, ok := pj.routeByName("relay")
-	if !ok || relay.Status != "ok" {
-		t.Fatalf("relay = %+v; want ok", relay)
-	}
-	if relay.UpMbs <= 0 || relay.DownMbs <= 0 {
-		t.Fatalf("relay --bw up=%v down=%v; want both > 0", relay.UpMbs, relay.DownMbs)
-	}
+	// Verifies end-to-end that the TLS session ticket minted on a direct ping is
+	// preserved across consecutive `tunn ping` invocations (never wiped by Go
+	// crypto/tls's optimistic Put(nil) eviction on subsequent runs or racing
+	// unreachable candidates).
+	t.Run("ticket_persists", func(t *testing.T) {
+		t.Setenv("XDG_CACHE_HOME", "")
+
+		home := m.callerHome("")
+		ticketPath := filepath.Join(home, ".cache", "tunn.sh", "ticket.json")
+
+		readCount := func(run int) int {
+			b, err := os.ReadFile(ticketPath)
+			if err != nil {
+				t.Fatalf("run %d: read %s: %v", run, ticketPath, err)
+			}
+			var f struct {
+				Entries map[string]json.RawMessage `json:"entries"`
+			}
+			if err := json.Unmarshal(b, &f); err != nil {
+				t.Fatalf("run %d: parse %s: %v", run, ticketPath, err)
+			}
+			return len(f.Entries)
+		}
+
+		for run := 1; run <= 3; run++ {
+			pj, res := m.ping(home, "--count", "2")
+			if res.code != 0 {
+				t.Fatalf("run %d: tunn ping: %+v\n%s", run, res, res.stderr)
+			}
+			lan, ok := pj.routeByName("direct-lan")
+			if !ok || lan.Status != "ok" {
+				t.Fatalf("run %d: direct-lan = %+v; want ok (stderr: %s)", run, lan, res.stderr)
+			}
+			if n := readCount(run); n == 0 {
+				t.Fatalf("run %d: %s has 0 entries; ticket was evicted", run, ticketPath)
+			}
+		}
+	})
 }
 
 // TestPingRacesUnreachableCandidates is the timing regression for the stall this
@@ -245,47 +285,6 @@ func TestPingRacesUnreachableCandidates(t *testing.T) {
 	}
 	if elapsed >= 9*time.Second {
 		t.Fatalf("tunn ping took %s; want well below the serial 3 x 4s candidate stall", elapsed)
-	}
-}
-
-// TestPingTicketPersistsAcrossConsecutiveRuns verifies end-to-end that the
-// TLS session ticket minted on a direct ping is preserved across consecutive
-// `tunn ping` invocations (never wiped by Go crypto/tls's optimistic Put(nil)
-// eviction on subsequent runs or racing unreachable candidates).
-func TestPingTicketPersistsAcrossConsecutiveRuns(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", "")
-	m := newDirectMesh(t, server.Config{})
-	m.startNode()
-
-	home := m.callerHome("")
-	ticketPath := filepath.Join(home, ".cache", "tunn.sh", "ticket.json")
-
-	readCount := func(run int) int {
-		b, err := os.ReadFile(ticketPath)
-		if err != nil {
-			t.Fatalf("run %d: read %s: %v", run, ticketPath, err)
-		}
-		var f struct {
-			Entries map[string]json.RawMessage `json:"entries"`
-		}
-		if err := json.Unmarshal(b, &f); err != nil {
-			t.Fatalf("run %d: parse %s: %v", run, ticketPath, err)
-		}
-		return len(f.Entries)
-	}
-
-	for run := 1; run <= 3; run++ {
-		pj, res := m.ping(home, "--count", "2")
-		if res.code != 0 {
-			t.Fatalf("run %d: tunn ping: %+v\n%s", run, res, res.stderr)
-		}
-		lan, ok := pj.routeByName("direct-lan")
-		if !ok || lan.Status != "ok" {
-			t.Fatalf("run %d: direct-lan = %+v; want ok (stderr: %s)", run, lan, res.stderr)
-		}
-		if n := readCount(run); n == 0 {
-			t.Fatalf("run %d: %s has 0 entries; ticket was evicted", run, ticketPath)
-		}
 	}
 }
 

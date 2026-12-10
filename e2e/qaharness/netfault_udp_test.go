@@ -239,8 +239,18 @@ func TestUDPFaultProxyDistinctFlowsAndModes(t *testing.T) {
 		t.Fatalf("new flow c4 unexpectedly passed during all blackhole: %q", reply)
 	}
 
-	// Wait past the 250ms auto-expiry window and verify both c1 and c4 work again.
-	time.Sleep(150 * time.Millisecond)
+	// Poll /udp/status until the 250ms auto-expiry window completes, then verify both c1 and c4 work again.
+	expiryDeadline := time.Now().Add(2 * time.Second)
+	for {
+		st = getUDPStatus(t, tcpProxy.ControlURL())
+		if st.Mode == "clean" && st.BlackholeRemainingMS == 0 {
+			break
+		}
+		if time.Now().After(expiryDeadline) {
+			t.Fatalf("timed out waiting for timed all blackhole to expire; last status=%+v", st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if _, ok := udpRoundTrip(t, c1, "after-expiry-c1", time.Second); !ok {
 		t.Fatal("c1 failed to recover after timed all blackhole expired")
 	}
@@ -412,7 +422,13 @@ func TestUDPFaultProxyImpairAndRebindUpstream(t *testing.T) {
 
 	udpProxy.SetImpairment(5000, 0, 0)
 	_, _ = c.Write([]byte("in-flight-during-close"))
-	time.Sleep(20 * time.Millisecond)
+	delayDeadline := time.Now().Add(2 * time.Second)
+	for udpProxy.DelayedInFlight() < 1 {
+		if time.Now().After(delayDeadline) {
+			t.Fatalf("timed out waiting for delayed packet to enter impairment timer (in_flight=%d)", udpProxy.DelayedInFlight())
+		}
+		time.Sleep(time.Millisecond)
+	}
 	closeStart := time.Now()
 	_ = udpProxy.Close()
 	if elapsed := time.Since(closeStart); elapsed > time.Second {

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"io"
 	"net"
 	"path/filepath"
 	"testing"
@@ -37,6 +36,7 @@ func TestSessionRateFromConfig(t *testing.T) {
 	node := connectFakeNode(t, s, gpu)
 	waitFor(t, "node online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
 	received := make(chan int64, 2)
+	burstSeen := make(chan struct{}, 2)
 	go func() {
 		for {
 			st, err := node.AcceptStream()
@@ -47,7 +47,22 @@ func TestSessionRateFromConfig(t *testing.T) {
 				if _, err := proto.ReadStreamHeader(st); err != nil {
 					return
 				}
-				n, _ := io.Copy(io.Discard, st)
+				var n int64
+				signalled := false
+				buf := make([]byte, 4096)
+				for {
+					k, err := st.Read(buf)
+					if k > 0 {
+						n += int64(k)
+						if !signalled && n >= burst {
+							signalled = true
+							burstSeen <- struct{}{}
+						}
+					}
+					if err != nil {
+						break
+					}
+				}
 				received <- n
 				st.Close()
 			}()
@@ -77,6 +92,7 @@ func TestSessionRateFromConfig(t *testing.T) {
 	if n := <-received; n != payload {
 		t.Fatalf("node received %d bytes; want %d", n, payload)
 	}
+	<-burstSeen
 	d := time.Since(start)
 	want := time.Duration(payload-burst) * time.Second / bytesPerSec
 	t.Logf("%d bytes in %s at %d B/s after a %d byte burst (want ≈ %s)", payload, d.Round(time.Millisecond), bytesPerSec, burst, want)
@@ -87,7 +103,11 @@ func TestSessionRateFromConfig(t *testing.T) {
 	// A session closed mid-transfer, waiting on its empty bucket, ends at once.
 	caller, ended := relay()
 	go caller.Write(make([]byte, payload*2)) // ~500 ms at this rate
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-burstSeen:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for burst bytes on node")
+	}
 	start = time.Now()
 	caller.Close()
 	select {
