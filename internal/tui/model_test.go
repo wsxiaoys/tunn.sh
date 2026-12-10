@@ -748,7 +748,7 @@ func TestPreview(t *testing.T) {
 		fmt.Println(v.render())
 	}
 	big := send(m, tea.WindowSizeMsg{Width: 100, Height: 40})
-	big = big.WithPairing(pair.New(), func(s string) string { return "https://tunn.sh/pair#t=" + s }).WithBrowser(true)
+	big = big.WithPairing(pair.New(), func(s string) string { return "https://tunn.sh/app#t=" + s }).WithBrowser(true)
 	fmt.Println(send(big, keyPress("2"), keyPress("a")).render())
 	fmt.Println(send(big, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render())
 }
@@ -760,7 +760,7 @@ func TestPairBrowser(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
-	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s }).WithBrowser(true)
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/app#t=" + s }).WithBrowser(true)
 	if m = send(m, keyPress("a")); m.mode != modeForm || m.link != nil {
 		t.Fatal("a on the nodes tab should open the node form, not pairing")
 	}
@@ -777,7 +777,7 @@ func TestPairBrowser(t *testing.T) {
 		t.Fatal("pair dialog not open")
 	}
 	v := plain(m)
-	if !strings.Contains(v, "https://app.example/pair#t="+m.link.Secret) ||
+	if !strings.Contains(v, "https://app.example/app#t="+m.link.Secret) ||
 		!strings.Contains(v, "Pair an app") || !strings.Contains(v, "Waiting for an app") ||
 		!strings.Contains(v, "c copy link") {
 		t.Fatalf("pair view:\n%s", v)
@@ -828,7 +828,7 @@ func TestPairBrowser(t *testing.T) {
 // The pairing QR code is shown whole or not at all: a clipped code doesn't scan.
 func TestPairQRWhole(t *testing.T) {
 	t.Parallel()
-	link := func(s string) string { return "https://tunn.sh/pair#t=" + s }
+	link := func(s string) string { return "https://tunn.sh/app#t=" + s }
 	rows := lipgloss.Height(qrBlock(link("L5UHzfIr7sIRU3CcG7dkYQ")))
 	for _, h := range []int{26, 40} {
 		m, _ := newTestModel(t, 100, h)
@@ -856,7 +856,7 @@ func TestInviteNode(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
-	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/app#t=" + s })
 	m = send(m, keyPress("i"))
 	if m.mode != modePair || m.link == nil || m.link.Kind != pair.KindNode {
 		t.Fatalf("i should open the invite dialog: mode=%v link=%+v", m.mode, m.link)
@@ -941,7 +941,7 @@ func TestInviteWithoutWeb(t *testing.T) {
 	t.Parallel()
 	m, _ := newTestModel(t, 100, 40)
 	reg := pair.New()
-	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/app#t=" + s })
 
 	if v := plain(m); !strings.Contains(v, "i invite") {
 		t.Fatalf("nodes footer should still offer the invite hint:\n%s", v)

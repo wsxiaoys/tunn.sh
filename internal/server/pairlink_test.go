@@ -17,9 +17,12 @@ func TestPairLink(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := s.PairLink("s3cret")
-		const want = "https://tunn.sh/pair#t=s3cret"
+		const want = "https://tunn.sh/app#t=s3cret"
 		if got != want {
 			t.Fatalf("PairLink = %q, want %q", got, want)
+		}
+		if strings.Contains(got, "/pair#") {
+			t.Fatalf("PairLink %q should not use /pair#", got)
 		}
 		if strings.Contains(got, "relay=") {
 			t.Fatalf("PairLink %q should not contain relay=", got)

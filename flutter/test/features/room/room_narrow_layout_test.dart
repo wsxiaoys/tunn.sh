@@ -17,7 +17,7 @@ import '../../support/test_doubles.dart';
 /// iPhone 13/14 portrait, in physical pixels (3x device pixel ratio).
 const _iphonePortraitPhysical = Size(390 * 3, 844 * 3);
 
-const _link = 'https://tunn.sh/pair#t=secret123';
+const _link = 'https://tunn.sh/app#t=secret123';
 
 /// A relay pairing socket the test scripts.
 class _ScriptedSocket implements PairingSocket {
