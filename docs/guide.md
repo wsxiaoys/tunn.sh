@@ -14,7 +14,9 @@ tunn.sh app on your phone. A **node** is a machine, container, or sandbox
 you want to reach; it runs the tunn daemon under a local OS user. Your SSH
 key selects your room. There's no separate account or password.
 
-If you don't have an SSH key yet, create one first: `ssh-keygen -t ed25519`.
+If you don't have an SSH key yet, create one first: `ssh-keygen -t ed25519`. A
+node runs unattended and can't ask for a key passphrase, so press Enter for an
+empty passphrase, or load the key into an `ssh-agent` the node can reach.
 
 1. On your computer, run `ssh tunn.sh` from a terminal. If the key isn't in a
    room yet, this creates a room and adds your computer as its first device.
@@ -266,6 +268,7 @@ access, run `tunn disconnect` on the node.
 | Missing node or permission denied | Run `ssh -v tunn.sh info` to see which key SSH offers. `ssh tunn.sh info --json` lists the nodes that key can reach. |
 | Invite won't finish | Keep the invite dialog open on the device that created it and approve the claim. Create a fresh code if it expired or was canceled. |
 | Node is listed but offline | On the node, run `tunn status` and `tunn logs -n 100` or `tunn logs -f`. Check whether a container restart stopped a detached daemon. |
+| Node is offline and `tunn status` shows `error:   ssh: exit status 255` | The node's SSH key is encrypted with a passphrase: `tunn` runs unattended and can't ask for it, so the node never reaches the relay. Load the key into an `ssh-agent` the node can reach, or switch the node to a key generated without a passphrase (the key is the node's room identity, so authorize the new one with a fresh `connect`). |
 | Short SSH target doesn't work | Try `ssh -J tunn.sh builder` to separate a dialer or SSH config issue from a room or node issue. Check the effective config with `ssh -G builder.tunn`. |
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |
 | Connection works but isn't direct | On your computer, run `tunn netcheck` and `tunn ping builder` to compare routes. `tunn ping --bw builder` also measures throughput. Symmetric NAT can rule out a direct WAN path; using a relay is expected in that case. |
