@@ -188,6 +188,9 @@ func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
 	if alert["title"] != "tunn.sh" || alert["body"] != "An agent needs your attention" {
 		t.Fatalf("aps.alert = %+v", alert)
 	}
+	if _, hasAlertSound := alert["sound"]; hasAlertSound {
+		t.Fatalf("aps.alert must not include sound: %+v", alert)
+	}
 	if aps["mutable-content"] != float64(1) || aps["sound"] != "default" || aps["interruption-level"] != "active" {
 		t.Fatalf("aps = %+v", aps)
 	}
@@ -556,7 +559,7 @@ func TestAPNsPushLiveStartUpdateEndPayloadsAndHeaders(t *testing.T) {
 		t.Fatalf("start must not include sound: %+v", aps)
 	}
 	alert := aps["alert"].(map[string]any)
-	if alert["title"] != "tunn.sh" || alert["body"] != "1 blocked · 2 working" {
+	if alert["title"] != "tunn.sh" || alert["body"] != "1 blocked · 2 working" || alert["sound"] != "silent.caf" {
 		t.Fatalf("start alert = %+v", alert)
 	}
 	cs := aps["content-state"].(map[string]any)

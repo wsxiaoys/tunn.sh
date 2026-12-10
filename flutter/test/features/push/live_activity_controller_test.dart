@@ -488,7 +488,18 @@ void main() {
           '--start-token aa11bb22 --clear-update-token');
     });
 
-    test('handleForegroundResume sends clearUpdateToken on iOS only when updateToken is null', () async {
+    test('handleForegroundResume sends clearUpdateToken on iOS only when idle and updateToken is null', () async {
+      roomClient.info = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.done)],
+          ),
+        ],
+      );
       await roomController.init();
       await controller.load();
       await controller.setEnabled(true);
@@ -504,8 +515,9 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       relayCmds.clear();
 
-      // 1. iOS with _updateToken == null -> sends --clear-update-token.
+      // 1. iOS non-stale idle with _updateToken == null -> sends --clear-update-token.
       await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
       expect(relayCmds, [
         'push live --enabled=true --platform ios --env sandbox '
             '--start-token aa11bb22 --clear-update-token',
@@ -553,6 +565,114 @@ void main() {
       await androidController.handleForegroundResume();
       expect(relayCmds, [
         'push live --enabled=true --platform android --env prod',
+      ]);
+    });
+
+    test('handleForegroundResume defers clearUpdateToken when stale and skips it if fresh snapshot is active', () async {
+      final activeRoom = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.working)],
+          ),
+        ],
+      );
+      final idleRoom = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.done)],
+          ),
+        ],
+      );
+
+      roomClient.info = activeRoom;
+      await roomController.init();
+      await controller.load();
+      await controller.setEnabled(true);
+
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.start,
+          token: 'aa11bb22',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      relayCmds.clear();
+      pushService.syncedLiveActivityCounts.clear();
+
+      // Case 1: Stale -> active (even with unchanged counts from before backgrounding).
+      controller.markRoomSnapshotStale();
+      await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+
+      // Must NOT send --clear-update-token while snapshot is stale.
+      expect(relayCmds, isEmpty);
+      expect(pushService.syncedLiveActivityCounts, isEmpty);
+
+      // Fresh active snapshot arrives -> syncs local Live Activity, still no --clear-update-token.
+      roomClient.info = activeRoom;
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(relayCmds, isEmpty);
+      expect(pushService.syncedLiveActivityCounts, [
+        const LiveActivityCounts(working: 1),
+      ]);
+
+      // Case 2: Stale -> idle.
+      controller.markRoomSnapshotStale();
+      await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(relayCmds, isEmpty);
+
+      // Fresh idle snapshot arrives -> now sends --clear-update-token once.
+      roomClient.info = idleRoom;
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --clear-update-token',
+      ]);
+
+      // Subsequent idle refresh does NOT re-send --clear-update-token.
+      relayCmds.clear();
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        relayCmds.where((cmd) => cmd.contains('--clear-update-token')),
+        isEmpty,
+      );
+
+      // Case 3: Non-stale -> idle immediately sends --clear-update-token.
+      relayCmds.clear();
+      await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --clear-update-token',
+      ]);
+
+      // Case 4: Non-stale -> active does NOT send --clear-update-token.
+      roomClient.info = activeRoom;
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      relayCmds.clear();
+      pushService.syncedLiveActivityCounts.clear();
+
+      await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(relayCmds, isEmpty);
+      expect(pushService.syncedLiveActivityCounts, [
+        const LiveActivityCounts(working: 1),
       ]);
     });
 
@@ -771,6 +891,17 @@ void main() {
       );
       addTearDown(serialController.dispose);
 
+      roomClient.info = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.done)],
+          ),
+        ],
+      );
       await roomController.init();
       await serialController.load();
       await serialController.setEnabled(true);
@@ -815,6 +946,7 @@ void main() {
       // Release clearUpdateToken; the queued update RPC runs next in strict order.
       gate.complete();
       await resumeFuture;
+      await Future<void>.delayed(Duration.zero);
 
       expect(maxConcurrent, 1);
       expect(completedCmds, [
