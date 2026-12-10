@@ -79,6 +79,7 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
   String? _home;
   String? _fatalError;
   bool _initializing = false;
+  bool _pendingReinit = false;
   bool _wasConnected = false;
   bool _wasLinkReconnecting = false;
 
@@ -112,12 +113,14 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
     final reconnected = connected && !_wasConnected;
     final linkReconnecting = widget.session.linkReconnecting;
     final linkChanged = linkReconnecting != _wasLinkReconnecting;
+    final linkRecovered =
+        connected && _wasLinkReconnecting && !linkReconnecting;
     _wasConnected = connected;
     _wasLinkReconnecting = linkReconnecting;
     if (linkChanged && mounted) {
       setState(() {});
     }
-    if (!reconnected) {
+    if (!reconnected && !linkRecovered) {
       return;
     }
     if (_fatalError != null && mounted) {
@@ -128,6 +131,7 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
 
   Future<void> _init() async {
     if (_initializing) {
+      _pendingReinit = true;
       return;
     }
     _initializing = true;
@@ -151,6 +155,13 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
       }
     } finally {
       _initializing = false;
+      if (_pendingReinit && mounted) {
+        _pendingReinit = false;
+        if (_fatalError != null) {
+          setState(() => _fatalError = null);
+        }
+        unawaited(_init());
+      }
     }
   }
 
@@ -404,12 +415,14 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
     final reconnected = connected && !_wasConnected;
     final linkReconnecting = widget.session.linkReconnecting;
     final linkChanged = linkReconnecting != _wasLinkReconnecting;
+    final linkRecovered =
+        connected && _wasLinkReconnecting && !linkReconnecting;
     _wasConnected = connected;
     _wasLinkReconnecting = linkReconnecting;
     if (linkChanged && mounted) {
       setState(() {});
     }
-    if (!reconnected) {
+    if (!reconnected && !linkRecovered) {
       return;
     }
     unawaited(_resolveHome());

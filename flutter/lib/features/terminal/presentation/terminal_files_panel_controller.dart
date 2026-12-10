@@ -47,6 +47,8 @@ class TerminalFilesPanelController extends ChangeNotifier {
   // Guards against overlapping `_init()` runs: a reconnect notification or a
   // rapid Refresh must not stack two inits.
   bool _initializing = false;
+  bool _pendingReinit = false;
+  bool _pendingForceReload = false;
   // The connection state last seen from the session, so a false → true edge
   // (the session came back) re-runs `_init()`.
   bool _wasConnected = false;
@@ -129,19 +131,22 @@ class TerminalFilesPanelController extends ChangeNotifier {
     final reconnected = connected && !_wasConnected;
     final linkReconnecting = session.linkReconnecting;
     final linkChanged = linkReconnecting != _wasLinkReconnecting;
+    final linkRecovered =
+        connected && _wasLinkReconnecting && !linkReconnecting;
     _wasConnected = connected;
     _wasLinkReconnecting = linkReconnecting;
     if (linkChanged) {
       _emit();
     }
-    if (!reconnected) {
+    if (!reconnected && !linkRecovered) {
       return;
     }
-    if (_fatalError != null) {
+    if (_fatalError != null || _browseError != null) {
       _fatalError = null;
+      _browseError = null;
       _emit();
     }
-    unawaited(_init());
+    unawaited(_init(force: true));
   }
 
   /// Paints the active tab from a warm cache before the async init resolves, so
@@ -177,8 +182,12 @@ class TerminalFilesPanelController extends ChangeNotifier {
     }
   }
 
-  Future<void> _init() async {
+  Future<void> _init({bool force = false}) async {
     if (_initializing) {
+      _pendingReinit = true;
+      if (force) {
+        _pendingForceReload = true;
+      }
       return;
     }
     _initializing = true;
@@ -207,8 +216,9 @@ class TerminalFilesPanelController extends ChangeNotifier {
       _home = home;
       _cwd = cwd;
       _ready = true;
+      _fatalError = null;
       _emit();
-      await _reload();
+      await _reload(force: force);
     } catch (error) {
       if (_disposed) {
         return;
@@ -217,6 +227,17 @@ class TerminalFilesPanelController extends ChangeNotifier {
       _emit();
     } finally {
       _initializing = false;
+      if (_pendingReinit && !_disposed) {
+        final retryForce = _pendingForceReload;
+        _pendingReinit = false;
+        _pendingForceReload = false;
+        if (_fatalError != null || _browseError != null) {
+          _fatalError = null;
+          _browseError = null;
+          _emit();
+        }
+        unawaited(_init(force: retryForce));
+      }
     }
   }
 

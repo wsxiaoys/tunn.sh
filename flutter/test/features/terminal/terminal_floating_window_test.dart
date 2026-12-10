@@ -395,12 +395,13 @@ void main() {
       final rectB = tester.getRect(cardBFinder);
       expect(rectA.right <= rectB.left || rectB.right <= rectA.left, isTrue);
 
-      // 1-tap on b.md card directly restores b.md.
+      // 1-tap on b.md card directly restores b.md while keeping it floated.
       await tester.tap(cardBFinder);
       await tester.pumpAndSettle();
       expect(find.byType(TerminalFileViewer), findsOneWidget);
       expect(find.text('b.md'), findsOneWidget);
-      expect(env.workspace.floatingWindows.itemsForNode('node-a').length, 1);
+      expect(env.workspace.floatingWindows.itemsForNode('node-a').length, 2);
+      expect(env.workspace.floatingWindows.tucked, isTrue);
 
       // Re-minimize b.md -> starts tucked; expand to see both side-by-side.
       await tester.tap(
@@ -1206,6 +1207,118 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('-old line v2 0'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'restoring a floated file and pressing Back keeps it in the floating dock',
+    (tester) async {
+      final sftp = _MutableSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u/repo': [_file('/home/u/repo/README.md', 'README.md')],
+        },
+        files: {
+          '/home/u/repo/README.md': Uint8List.fromList(
+            utf8.encode('# Hello\n\nBody text'),
+          ),
+        },
+      );
+      final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u/repo');
+      final env = await pumpPage(tester, sessions: {'node-a': aux});
+
+      final item = TerminalFloatingItem(
+        id: TerminalFloatingItem.idFor('/home/u/repo/README.md'),
+        nodeId: 'node-a',
+        path: '/home/u/repo/README.md',
+        title: 'README.md',
+        subtitle: '~/repo',
+        cachedText: '# Hello\n\nBody text',
+        floatedAt: DateTime(2026),
+      );
+      env.workspace.floatingWindows.floatItem(item);
+      await tester.pumpAndSettle();
+
+      // Expand edge handle and tap PiP card to restore file viewer.
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(TerminalFloatingDock.cardKeyFor(item.id)));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+
+      // Press Back -> viewer closes, item stays floated in the tucked dock.
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalFileViewer), findsNothing);
+      expect(
+        env.workspace.floatingWindows.itemsForNode('node-a'),
+        hasLength(1),
+      );
+      expect(
+        env.workspace.floatingWindows.itemsForNode('node-a').single.id,
+        item.id,
+      );
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'restoring a floated diff and pressing Back keeps it in the floating dock',
+    (tester) async {
+      const repo = '/home/u/repo';
+      const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
+      final sftp = _MutableSftp(home: '/home/u', tree: {repo: []}, files: {});
+      final aux = _AuxTerminalSession(
+        sftp: sftp,
+        cwd: repo,
+        execResults: {
+          diffCmd(repo, change, staged: false): const ExecOutput(
+            stdout: '@@ -1 +1 @@\n-old\n+new\n',
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+      );
+      final env = await pumpPage(tester, sessions: {'node-a': aux});
+
+      final item = TerminalFloatingItem(
+        id: TerminalFloatingItem.idForDiff('$repo/lib/app.dart', staged: false),
+        nodeId: 'node-a',
+        path: '$repo/lib/app.dart',
+        title: 'app.dart',
+        subtitle: 'Diff · ~/repo/lib',
+        kind: TerminalFloatingItemKind.diff,
+        diffRepo: repo,
+        cachedText: '@@ -1 +1 @@\n-old\n+new\n',
+        floatedAt: DateTime(2026),
+      );
+      env.workspace.floatingWindows.floatItem(item);
+      await tester.pumpAndSettle();
+
+      // Expand edge handle and tap PiP card to restore diff viewer.
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(TerminalFloatingDock.cardKeyFor(item.id)));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalDiffView), findsOneWidget);
+
+      // Press Back -> diff closes, item stays floated in the tucked dock.
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalDiffView), findsNothing);
+      expect(
+        env.workspace.floatingWindows.itemsForNode('node-a'),
+        hasLength(1),
+      );
+      expect(
+        env.workspace.floatingWindows.itemsForNode('node-a').single.id,
+        item.id,
+      );
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
     },
   );
 }

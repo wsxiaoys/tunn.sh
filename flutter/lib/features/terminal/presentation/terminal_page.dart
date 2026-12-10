@@ -635,7 +635,46 @@ class _TerminalPageState extends State<TerminalPage>
     if (minimized) {
       _focusTerminalIfDirect();
     } else {
-      _closeDevPreview();
+      final nodeId = _devPreviewNodeId;
+      final floatedPreview = nodeId == null
+          ? null
+          : widget.workspace.floatingWindows
+                .itemsForNode(nodeId)
+                .where((item) => item.isDevPreview)
+                .firstOrNull;
+      if (floatedPreview != null) {
+        final latest = _devPreviewSession;
+        if (latest != null) {
+          final nextId = TerminalFloatingItem.idForDevPreview(latest.hostLabel);
+          final nextTitle = ':${latest.port} · ${latest.nodeName}';
+          if (floatedPreview.id != nextId ||
+              floatedPreview.previewUrl != latest.url ||
+              floatedPreview.title != nextTitle ||
+              floatedPreview.subtitle != latest.url ||
+              floatedPreview.hmrConnected != latest.hmrConnected) {
+            if (floatedPreview.id != nextId) {
+              widget.workspace.floatingWindows.removeItem(
+                nodeId!,
+                floatedPreview.id,
+              );
+            }
+            widget.workspace.floatingWindows.floatItem(
+              floatedPreview.copyWith(
+                id: nextId,
+                path: latest.url,
+                title: nextTitle,
+                subtitle: latest.url,
+                previewUrl: latest.url,
+                hmrConnected: latest.hmrConnected,
+              ),
+            );
+          }
+        }
+        widget.workspace.floatingWindows.setTucked(true);
+        _focusTerminalIfDirect();
+      } else {
+        _closeDevPreview();
+      }
     }
   }
 
@@ -1455,28 +1494,29 @@ class _TerminalPageState extends State<TerminalPage>
     TerminalSessionController session,
     TerminalFloatingItem item,
   ) async {
-    final taken = widget.workspace.floatingWindows.takeItem(
+    final found = widget.workspace.floatingWindows.findItem(
       session.host.id,
       item.id,
     );
-    if (taken == null || !mounted) {
+    if (found == null || !mounted) {
       return;
     }
-    if (taken.isDevPreview) {
+    widget.workspace.floatingWindows.setTucked(true);
+    if (found.isDevPreview) {
       if (_devPreviewSessionNotifier != null &&
           _devPreviewBridge != null &&
           _devPreviewNodeId == session.host.id) {
         unawaited(_pushDevPreviewRoute());
-      } else if (taken.previewUrl != null && taken.previewUrl!.isNotEmpty) {
-        _openDevPreview(taken.previewUrl!);
+      } else if (found.previewUrl != null && found.previewUrl!.isNotEmpty) {
+        _openDevPreview(found.previewUrl!);
       }
       return;
     }
-    if (taken.isDiff) {
-      await _openDiffViewer(session, taken);
+    if (found.isDiff) {
+      await _openDiffViewer(session, found);
       return;
     }
-    await _openFileViewer(session, taken.path, initialFloatingItem: taken);
+    await _openFileViewer(session, found.path, initialFloatingItem: found);
   }
 
   Future<void> _openFloatingSwitcher(TerminalSessionController session) async {

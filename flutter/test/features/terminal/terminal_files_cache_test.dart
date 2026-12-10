@@ -258,6 +258,118 @@ void main() {
       expect(h.cache.peekDocs(_cwd), isNull);
       expect(h.sftp.closeCount, 1);
     });
+
+    test(
+      'loadGitStatus does not cache transient exec exceptions so later calls succeed without force',
+      () async {
+        var shouldThrow = true;
+        var execCount = 0;
+        final sftp = _FakeSftp(home: '/home/u', tree: {_cwd: []});
+        final cache = TerminalFilesCache(
+          openSftp: () async => sftp,
+          exec: (command) async {
+            execCount += 1;
+            if (shouldThrow) {
+              throw StateError('not connected');
+            }
+            return const ExecOutput(
+              stdout: '$_cwd\u0000## main\u0000 M a.txt\u0000',
+              stderr: '',
+              exitCode: 0,
+            );
+          },
+        );
+
+        final first = await cache.loadGitStatus(_cwd);
+        expect(first.isRepo, isFalse);
+        expect(first.message, 'Git is unavailable on this node');
+        expect(cache.peekGitStatus(_cwd), isNull);
+        expect(execCount, 1);
+
+        // Once connected, a subsequent load without force: true fetches real status.
+        shouldThrow = false;
+        final second = await cache.loadGitStatus(_cwd);
+        expect(second.isRepo, isTrue);
+        expect(second.branch?.name, 'main');
+        expect(second.changes, hasLength(1));
+        expect(cache.peekGitStatus(_cwd)?.isRepo, isTrue);
+        expect(execCount, 2);
+      },
+    );
+
+    test(
+      'reset prevents stale in-flight openSftp, loadEntries, and loadGitStatus from polluting cache',
+      () async {
+        final staleSftpGate = Completer<SftpSession>();
+        final staleExecGate = Completer<ExecOutput>();
+        final freshSftp = _FakeSftp(
+          home: '/home/fresh',
+          tree: {
+            _cwd: [_file('$_cwd/fresh.txt', 'fresh.txt')],
+          },
+        );
+        final staleSftp = _FakeSftp(
+          home: '/home/stale',
+          tree: {
+            _cwd: [_file('$_cwd/stale.txt', 'stale.txt')],
+          },
+        );
+        var openCalls = 0;
+        var execCalls = 0;
+        final cache = TerminalFilesCache(
+          openSftp: () {
+            openCalls += 1;
+            if (openCalls == 1) {
+              return staleSftpGate.future;
+            }
+            return Future.value(freshSftp);
+          },
+          exec: (command) {
+            execCalls += 1;
+            if (execCalls == 1) {
+              return staleExecGate.future;
+            }
+            return Future.value(
+              const ExecOutput(
+                stdout: '$_cwd\u0000## fresh-branch\u0000',
+                stderr: '',
+                exitCode: 0,
+              ),
+            );
+          },
+        );
+
+        // Start in-flight operations before reset().
+        final staleEntriesFuture = cache.loadEntries(_cwd);
+        final staleGitFuture = cache.loadGitStatus(_cwd);
+
+        // Reset invalidates the generation before stale operations finish.
+        await cache.reset();
+
+        // Resolve stale operations after reset.
+        staleSftpGate.complete(staleSftp);
+        staleExecGate.complete(
+          const ExecOutput(
+            stdout: '$_cwd\u0000## stale-branch\u0000',
+            stderr: '',
+            exitCode: 0,
+          ),
+        );
+        await Future.wait([staleEntriesFuture, staleGitFuture]);
+
+        // Stale results must NOT have populated the cache.
+        expect(cache.peekSftp, isNull);
+        expect(cache.peekEntries(_cwd), isNull);
+        expect(cache.peekGitStatus(_cwd), isNull);
+
+        // Fresh loads after reset use the new generation cleanly.
+        final freshEntries = await cache.loadEntries(_cwd);
+        final freshGit = await cache.loadGitStatus(_cwd);
+        expect(freshEntries.entries.map((e) => e.name), ['fresh.txt']);
+        expect(freshGit.branch?.name, 'fresh-branch');
+        expect(cache.peekSftp, same(freshSftp));
+      },
+    );
   });
 
   group('TerminalFilesCache deduplication', () {
@@ -394,7 +506,8 @@ void main() {
           attempts += 1;
           throw StateError('no sftp');
         },
-        exec: (_) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+        exec: (_) async =>
+            const ExecOutput(stdout: '', stderr: '', exitCode: 1),
       );
       await expectLater(cache.prefetch(_cwd), completes);
       expect(attempts, greaterThanOrEqualTo(1));
@@ -420,7 +533,11 @@ void main() {
 
     test('answers a repository from git, rooted at its top level', () async {
       const sub = '/home/u/project/docs';
-      final h = _Harness(tree: {sub: [_file('$sub/local.md', 'local.md')]});
+      final h = _Harness(
+        tree: {
+          sub: [_file('$sub/local.md', 'local.md')],
+        },
+      );
       h.execResults[statusCmd(sub)] = repoStatus(repo);
       h.execResults[lsFiles] = const ExecOutput(
         // A repository answer carries every file git does not ignore, not just
@@ -444,21 +561,23 @@ void main() {
       expect(h.sftp.listCalls[sub], isNull);
     });
 
-    test('sends git no pathspec, which --literal-pathspecs would neutralise',
-        () async {
-      final h = _Harness(tree: {repo: []});
-      h.execResults[statusCmd(repo)] = repoStatus(repo);
-      h.execResults[lsFiles] = const ExecOutput(
-        stdout: 'README.md\u0000',
-        stderr: '',
-        exitCode: 0,
-      );
+    test(
+      'sends git no pathspec, which --literal-pathspecs would neutralise',
+      () async {
+        final h = _Harness(tree: {repo: []});
+        h.execResults[statusCmd(repo)] = repoStatus(repo);
+        h.execResults[lsFiles] = const ExecOutput(
+          stdout: 'README.md\u0000',
+          stderr: '',
+          exitCode: 0,
+        );
 
-      await h.cache.loadDocs(repo);
+        await h.cache.loadDocs(repo);
 
-      expect(h.callsFor(lsFiles), 1);
-      expect(h.execCalls.keys.where((c) => c.contains(' -- ')), isEmpty);
-    });
+        expect(h.callsFor(lsFiles), 1);
+        expect(h.execCalls.keys.where((c) => c.contains(' -- ')), isEmpty);
+      },
+    );
 
     test('walks a folder git does not answer for, folder by folder', () async {
       const root = '/home/u/notes';
@@ -532,55 +651,58 @@ void main() {
       expect(h.sftp.listCalls.containsKey('$root/Downloads'), isFalse);
     });
 
-    test('lists Desktop, Documents and Downloads on a non-darwin node', () async {
-      const root = '/home/u';
-      final h = _Harness(
-        platform: 'linux/amd64',
-        tree: {
-          root: [
-            _file('$root/README.md', 'README.md'),
-            const SftpEntry(
-              name: 'Desktop',
-              path: '$root/Desktop',
-              kind: SftpEntryKind.directory,
-            ),
-            const SftpEntry(
-              name: 'Documents',
-              path: '$root/Documents',
-              kind: SftpEntryKind.directory,
-            ),
-            const SftpEntry(
-              name: 'Downloads',
-              path: '$root/Downloads',
-              kind: SftpEntryKind.directory,
-            ),
-            const SftpEntry(
-              name: 'notes',
-              path: '$root/notes',
-              kind: SftpEntryKind.directory,
-            ),
-          ],
-          '$root/Desktop': [_file('$root/Desktop/desk.md', 'desk.md')],
-          '$root/Documents': [_file('$root/Documents/doc.md', 'doc.md')],
-          '$root/Downloads': [_file('$root/Downloads/dl.md', 'dl.md')],
-          '$root/notes': [_file('$root/notes/ok.md', 'ok.md')],
-        },
-      );
+    test(
+      'lists Desktop, Documents and Downloads on a non-darwin node',
+      () async {
+        const root = '/home/u';
+        final h = _Harness(
+          platform: 'linux/amd64',
+          tree: {
+            root: [
+              _file('$root/README.md', 'README.md'),
+              const SftpEntry(
+                name: 'Desktop',
+                path: '$root/Desktop',
+                kind: SftpEntryKind.directory,
+              ),
+              const SftpEntry(
+                name: 'Documents',
+                path: '$root/Documents',
+                kind: SftpEntryKind.directory,
+              ),
+              const SftpEntry(
+                name: 'Downloads',
+                path: '$root/Downloads',
+                kind: SftpEntryKind.directory,
+              ),
+              const SftpEntry(
+                name: 'notes',
+                path: '$root/notes',
+                kind: SftpEntryKind.directory,
+              ),
+            ],
+            '$root/Desktop': [_file('$root/Desktop/desk.md', 'desk.md')],
+            '$root/Documents': [_file('$root/Documents/doc.md', 'doc.md')],
+            '$root/Downloads': [_file('$root/Downloads/dl.md', 'dl.md')],
+            '$root/notes': [_file('$root/notes/ok.md', 'ok.md')],
+          },
+        );
 
-      final docs = await h.cache.loadDocs(root);
+        final docs = await h.cache.loadDocs(root);
 
-      expect(docs.docs.map((d) => d.path), [
-        '$root/Desktop/desk.md',
-        '$root/Documents/doc.md',
-        '$root/Downloads/dl.md',
-        '$root/notes/ok.md',
-        '$root/README.md',
-      ]);
-      expect(docs.partial, isFalse);
-      expect(h.sftp.listCalls['$root/Desktop'], 1);
-      expect(h.sftp.listCalls['$root/Documents'], 1);
-      expect(h.sftp.listCalls['$root/Downloads'], 1);
-    });
+        expect(docs.docs.map((d) => d.path), [
+          '$root/Desktop/desk.md',
+          '$root/Documents/doc.md',
+          '$root/Downloads/dl.md',
+          '$root/notes/ok.md',
+          '$root/README.md',
+        ]);
+        expect(docs.partial, isFalse);
+        expect(h.sftp.listCalls['$root/Desktop'], 1);
+        expect(h.sftp.listCalls['$root/Documents'], 1);
+        expect(h.sftp.listCalls['$root/Downloads'], 1);
+      },
+    );
 
     test('marks a scan partial when the document limit cuts it', () async {
       final h = _Harness(tree: {repo: []});

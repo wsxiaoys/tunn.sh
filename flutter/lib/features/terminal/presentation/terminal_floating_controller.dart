@@ -49,23 +49,19 @@ class TerminalFloatingController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Removes and returns the floated item matching [itemId] for [nodeId], or
-  /// null if none exists.
-  TerminalFloatingItem? takeItem(String nodeId, String itemId) {
+  /// Returns the floated item matching [itemId] for [nodeId] without removing
+  /// it, or null if none exists.
+  TerminalFloatingItem? findItem(String nodeId, String itemId) {
     final list = _itemsByNode[nodeId];
     if (list == null) {
       return null;
     }
-    final index = list.indexWhere((item) => item.id == itemId);
-    if (index == -1) {
-      return null;
+    for (final item in list) {
+      if (item.id == itemId) {
+        return item;
+      }
     }
-    final removed = list.removeAt(index);
-    if (list.isEmpty) {
-      _itemsByNode.remove(nodeId);
-    }
-    notifyListeners();
-    return removed;
+    return null;
   }
 
   /// Dismisses a single floated item for [nodeId].

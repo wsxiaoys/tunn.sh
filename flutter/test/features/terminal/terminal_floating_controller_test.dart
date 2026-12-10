@@ -146,8 +146,8 @@ void main() {
       expect(ctrl.itemsForNode('node-b').map((e) => e.path), ['/b.txt']);
       expect(ctrl.itemsForNode('node-c'), isEmpty);
 
-      // Taking node-a's item via node-b must return null and leave node-a intact.
-      expect(ctrl.takeItem('node-b', 'file:/a.txt'), isNull);
+      // Looking up node-a's item via node-b must return null and leave node-a intact.
+      expect(ctrl.findItem('node-b', 'file:/a.txt'), isNull);
       expect(ctrl.itemsForNode('node-a').length, 1);
 
       ctrl.clearNode('node-a');
@@ -155,36 +155,46 @@ void main() {
       expect(ctrl.hasItemsForNode('node-b'), isTrue);
     });
 
-    test('takeItem and removeItem remove matching entries and notify', () {
-      final ctrl = TerminalFloatingController();
-      addTearDown(ctrl.dispose);
+    test(
+      'findItem returns matching entry without removing or notifying; removeItem removes and notifies',
+      () {
+        final ctrl = TerminalFloatingController();
+        addTearDown(ctrl.dispose);
 
-      var notifications = 0;
-      ctrl.addListener(() => notifications += 1);
+        var notifications = 0;
+        ctrl.addListener(() => notifications += 1);
 
-      final a = _item(nodeId: 'node-a', path: '/a.txt');
-      final b = _item(nodeId: 'node-a', path: '/b.txt');
-      ctrl.floatItem(a);
-      ctrl.floatItem(b);
-      notifications = 0;
+        final a = _item(nodeId: 'node-a', path: '/a.txt');
+        final b = _item(nodeId: 'node-a', path: '/b.txt');
+        ctrl.floatItem(a);
+        ctrl.floatItem(b);
+        notifications = 0;
 
-      final taken = ctrl.takeItem('node-a', a.id);
-      expect(taken?.path, '/a.txt');
-      expect(notifications, 1);
-      expect(ctrl.itemsForNode('node-a').map((e) => e.path), ['/b.txt']);
+        final found = ctrl.findItem('node-a', a.id);
+        expect(found?.path, '/a.txt');
+        expect(notifications, 0);
+        expect(ctrl.itemsForNode('node-a').map((e) => e.path), [
+          '/b.txt',
+          '/a.txt',
+        ]);
 
-      // Removing a nonexistent item is a no-op.
-      ctrl.removeItem('node-a', 'file:/missing.txt');
-      expect(notifications, 1);
+        // Removing a nonexistent item is a no-op.
+        ctrl.removeItem('node-a', 'file:/missing.txt');
+        expect(notifications, 0);
 
-      ctrl.removeItem('node-a', b.id);
-      expect(notifications, 2);
-      expect(ctrl.hasItemsForNode('node-a'), isFalse);
+        ctrl.removeItem('node-a', a.id);
+        expect(notifications, 1);
+        expect(ctrl.itemsForNode('node-a').map((e) => e.path), ['/b.txt']);
 
-      // Clearing an already-empty node is a no-op.
-      ctrl.clearNode('node-a');
-      expect(notifications, 2);
-    });
+        ctrl.removeItem('node-a', b.id);
+        expect(notifications, 2);
+        expect(ctrl.hasItemsForNode('node-a'), isFalse);
+
+        // Clearing an already-empty node is a no-op.
+        ctrl.clearNode('node-a');
+        expect(notifications, 2);
+      },
+    );
 
     test('setDockPosition clamps verticalFraction to [0.0, 1.0]', () {
       final ctrl = TerminalFloatingController();
