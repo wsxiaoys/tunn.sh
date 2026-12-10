@@ -193,48 +193,6 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 	}
 }
 
-// A node's direct-link candidates ride in its lease, so a caller on another
-// edge resolves them (the multi-edge case): edge B reads edge A's node lease
-// and gets the same candidates A holds in memory.
-func TestRedisLeaseCarriesCandidates(t *testing.T) {
-	t.Parallel()
-	f := newRedisFleet(t)
-	a, b := f.edge(t, "a"), f.edge(t, "b")
-	key := newKey(t)
-	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	cands := []proto.Candidate{
-		{Type: "host", Host: "192.168.1.20", Port: 2222},
-		{Type: "host", Host: "127.0.0.1", Port: 2222}, // sanitized away
-	}
-	connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
-		Streams: []string{proto.StreamSSH}, Candidates: cands})
-	waitFor(t, "lease registered", func() bool { l, ok := leaseOf(t, a, key); return ok && l.EdgeID == "a" })
-
-	l, ok := leaseOf(t, b, key)
-	if !ok || len(l.Candidates) != 1 || l.Candidates[0] != (proto.Candidate{Type: "host", Host: "192.168.1.20", Port: 2222}) {
-		t.Fatalf("b's lease candidates = %+v", l.Candidates)
-	}
-
-	// B resolves A's node and reads the candidates off the lease.
-	tg, err := b.Resolve(f.admin, "gpu.tunn")
-	if err != nil || tg.node != nil || tg.lease == nil || tg.lease.EdgeID != "a" {
-		t.Fatalf("b resolves a's node: %+v, %v", tg, err)
-	}
-	if got := tg.Candidates(); len(got) != 1 || got[0].Host != "192.168.1.20" || got[0].Port != 2222 {
-		t.Fatalf("b resolved candidates = %+v", got)
-	}
-	// A reads the same candidates off the live node.
-	ta, err := a.Resolve(f.admin, "gpu.tunn")
-	if err != nil || ta.node == nil {
-		t.Fatalf("a resolves its own node: %+v, %v", ta, err)
-	}
-	if got := ta.Candidates(); len(got) != 1 || got[0].Host != "192.168.1.20" {
-		t.Fatalf("a resolved candidates = %+v", got)
-	}
-}
-
 // A node's NAT classification rides its hello and its live "candidates"
 // refresh into the shared lease, so `info` on any edge can say why WAN
 // punching is unavailable — and a value the server does not recognize is
@@ -285,20 +243,36 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
-		Streams:    []string{proto.StreamSSH},
-		Candidates: []proto.Candidate{{Type: "host", Host: "192.168.1.20", Port: 2222}}})
+		Streams: []string{proto.StreamSSH},
+		Candidates: []proto.Candidate{
+			{Type: "host", Host: "192.168.1.20", Port: 2222},
+			{Type: "host", Host: "127.0.0.1", Port: 2222}, // sanitized away
+		}})
 	waitFor(t, "lease registered with candidates", func() bool {
 		l, ok := leaseOf(t, a, key)
-		return ok && len(l.Candidates) == 1 && l.Candidates[0].Port == 2222
+		return ok && l.EdgeID == "a" && len(l.Candidates) == 1 && l.Candidates[0].Port == 2222
 	})
+
+	l, ok := leaseOf(t, b, key)
+	if !ok || len(l.Candidates) != 1 || l.Candidates[0] != (proto.Candidate{Type: "host", Host: "192.168.1.20", Port: 2222}) {
+		t.Fatalf("b's lease candidates = %+v", l.Candidates)
+	}
 
 	// B reads the initial set off the lease (a remote resolve).
 	tg, err := b.Resolve(f.admin, "gpu.tunn")
-	if err != nil || tg.node != nil {
+	if err != nil || tg.node != nil || tg.lease == nil || tg.lease.EdgeID != "a" {
 		t.Fatalf("b resolves a's node: %+v, %v", tg, err)
 	}
-	if got := tg.Candidates(); len(got) != 1 || got[0].Port != 2222 {
+	if got := tg.Candidates(); len(got) != 1 || got[0].Host != "192.168.1.20" || got[0].Port != 2222 {
 		t.Fatalf("b's initial candidates = %+v", got)
+	}
+	// A reads the same candidates off the live node.
+	ta, err := a.Resolve(f.admin, "gpu.tunn")
+	if err != nil || ta.node == nil {
+		t.Fatalf("a resolves its own node: %+v, %v", ta, err)
+	}
+	if got := ta.Candidates(); len(got) != 1 || got[0].Host != "192.168.1.20" || got[0].Port != 2222 {
+		t.Fatalf("a's initial candidates = %+v", got)
 	}
 
 	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: []proto.Candidate{
@@ -473,8 +447,7 @@ func TestRedisBusIgnoresOwnEvents(t *testing.T) {
 	if _, err := b.SetNote(f.room, "gpu", "hi"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "b's change on a", func() bool { return a.Generation() >= gen+2 })
-	time.Sleep(20 * time.Millisecond)
+	fencePubSub(t, b, a)
 	if got := a.Generation(); got != gen+2 {
 		t.Fatalf("a's generation advanced %d times, want 2 (own change + b's)", got-gen)
 	}

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -975,40 +976,44 @@ func TestSampleRTTAndLastRTT(t *testing.T) {
 // in order.
 func TestIncomingBackpressureBounded(t *testing.T) {
 	t.Parallel()
-	ccfg := ClientDefaults()
-	ccfg.MaxInbuf = 64 << 10
-	_, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+	synctest.Test(t, func(t *testing.T) {
+		ccfg := ClientDefaults()
+		ccfg.MaxInbuf = 64 << 10
+		_, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
 
-	const total = 2 << 20
-	data := pattern(5, total)
-	go func() { _, _ = sc.Write(data) }()
+		const total = 2 << 20
+		data := pattern(5, total)
+		go func() { _, _ = sc.Write(data) }()
 
-	// The reader is paused (we never call cc.Read); the queue must fill to its
-	// cap, which means the read loop has parked on backpressure.
-	if !waitFor(5*time.Second, func() bool {
-		cl.s.mu.Lock()
-		defer cl.s.mu.Unlock()
-		return cl.s.inc.len() >= ccfg.MaxInbuf
-	}) {
-		t.Fatal("incoming queue never reached its cap")
-	}
+		// The reader is paused (we never call cc.Read); the queue must fill to its
+		// cap, which means the read loop has parked on backpressure.
+		if !waitFor(5*time.Second, func() bool {
+			cl.s.mu.Lock()
+			defer cl.s.mu.Unlock()
+			return cl.s.inc.len() >= ccfg.MaxInbuf
+		}) {
+			t.Fatal("incoming queue never reached its cap")
+		}
 
-	// Hold the reader paused: the queue cannot grow past the cap plus one frame.
-	limit := ccfg.MaxInbuf + maxFramePayload
-	for i := 0; i < 25; i++ {
+		// Hold the reader paused: prove the read loop is durably parked on
+		// backpressure, advance virtual time 500ms, and confirm the queue cannot
+		// grow past the cap plus one frame.
+		synctest.Wait()
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		limit := ccfg.MaxInbuf + maxFramePayload
 		cl.s.mu.Lock()
 		n := cl.s.inc.len()
 		cl.s.mu.Unlock()
 		if n > limit {
 			t.Fatalf("incoming queue grew to %d bytes, past cap+frame %d", n, limit)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
 
-	// Resume reading: every byte arrives intact and in order, with zero loss.
-	if got := readN(t, cl.Conn(), total); !bytes.Equal(got, data) {
-		t.Fatal("bytes after incoming backpressure mismatch")
-	}
+		// Resume reading: every byte arrives intact and in order, with zero loss.
+		if got := readN(t, cl.Conn(), total); !bytes.Equal(got, data) {
+			t.Fatal("bytes after incoming backpressure mismatch")
+		}
+	})
 }
 
 // TestBackpressureKeepsSessionAlive proves a backpressured session is not

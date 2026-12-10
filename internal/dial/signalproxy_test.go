@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -555,54 +554,6 @@ func TestServeSignalMuxNoIdleTimeout(t *testing.T) {
 	}
 }
 
-// TestRunSignalProxyPersistentReconnects proves the persistent supervisor keeps
-// the socket available across upstream failures instead of exiting: an upstream
-// that dies is rebuilt for as long as its context lives.
-func TestRunSignalProxyPersistentReconnects(t *testing.T) {
-	t.Parallel()
-	rtDir := shortTempDir(t, "sigrt")
-	logPath := filepath.Join(t.TempDir(), "starts")
-
-	// A stand-in ssh that lives briefly, then dies: each cycle forces the
-	// supervisor to rebuild the upstream stream.
-	script := signalStub(t, logPath, "0.06")
-
-	relay := "127.0.0.1:9"
-	cfg := SignalProxyConfig{
-		Relay:          relay,
-		SSH:            []string{"/bin/sh", script},
-		Log:            io.Discard,
-		runtimeDir:     rtDir,
-		reconnectDelay: 20 * time.Millisecond,
-		disableSSH443:  true,
-	}
-	sock := cfg.socketPath()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- RunSignalProxyPersistent(ctx, cfg) }()
-
-	if err := waitForSignal(sock); err != nil {
-		t.Fatalf("proxy never came up: %v", err)
-	}
-	eventually(t, 3*time.Second, "second upstream reconnect", func() bool {
-		return signalStarts(t, logPath) >= 2
-	})
-
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("RunSignalProxyPersistent returned %v, want context.Canceled", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("persistent supervisor did not stop after cancel")
-	}
-	if signalDialable(sock) {
-		t.Error("socket still dialable after cancel")
-	}
-}
-
 // signalStub writes a stand-in ssh that appends one line to logPath on every
 // invocation and then, via exec, becomes a single `sleep` process so the
 // supervisor's teardown kills it outright (no orphaned sleep child).
@@ -737,6 +688,7 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 		reconnectDelay: delay,
 		disableSSH443:  true,
 	}
+	sock := cfg.socketPath()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -748,6 +700,9 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 		t.Fatal("the first upstream never started")
 	}
 	first := time.Now()
+	if err := waitForSignal(sock); err != nil {
+		t.Fatalf("proxy never came up: %v", err)
+	}
 	if !waitSignalStarts(t, logPath, 2, 3*time.Second) {
 		t.Fatal("the supervisor never rebuilt the upstream after a real failure")
 	}
@@ -763,5 +718,8 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("persistent supervisor did not stop after cancel")
+	}
+	if signalDialable(sock) {
+		t.Error("socket still dialable after cancel")
 	}
 }

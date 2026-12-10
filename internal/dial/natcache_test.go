@@ -247,30 +247,59 @@ func TestNATCacheBlockedBypassesStun(t *testing.T) {
 	}
 }
 
-// A cached "cone" entry queries the primary only and never touches the
-// secondary, yet still returns the new socket's fresh srflx mapping. The
-// request counters are the contract: primary queried, secondary untouched.
-// There is no wall-clock bound — the secondary here is a live server, so a
-// timing budget would measure the host's load, not the short-circuit.
-func TestNATCacheConeQueriesPrimaryOnly(t *testing.T) {
-	t.Setenv("TUNN_NAT_CACHE", "1")
-	path := filepath.Join(t.TempDir(), "nat.json")
-	primary := startCountingStun(t, 0)
-	secondary := startCountingStun(t, 0)
-	seedNatCache(t, path, map[string]natCacheEntry{
-		natKey(t, primary.addr.String(), secondary.addr.String()): {Class: natCacheCone, UpdatedAt: time.Now().UnixNano()},
-	})
-	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+// A cached "cone" entry queries the primary only and never resolves or contacts
+// the secondary (whether literal IP, resolvable hostname, or unresolvable
+// hostname), yet still returns the new socket's fresh srflx mapping.
+func TestNATCacheConeHit(t *testing.T) {
+	cases := []struct {
+		name      string
+		secondary func(t *testing.T) (addr string, srv *countingStun)
+	}{
+		{
+			name: "literal_ip",
+			secondary: func(t *testing.T) (string, *countingStun) {
+				s := startCountingStun(t, 0)
+				return s.addr.String(), s
+			},
+		},
+		{
+			name: "hostname_localhost",
+			secondary: func(t *testing.T) (string, *countingStun) {
+				s := startCountingStun(t, 0)
+				return net.JoinHostPort("localhost", strconv.Itoa(s.addr.Port)), s
+			},
+		},
+		{
+			name: "unresolvable_hostname",
+			secondary: func(t *testing.T) (string, *countingStun) {
+				return "stun-secondary.invalid:3478", nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TUNN_NAT_CACHE", "1")
+			path := filepath.Join(t.TempDir(), "nat.json")
+			primary := startCountingStun(t, 0)
+			secAddr, secondary := tc.secondary(t)
+			seedNatCache(t, path, map[string]natCacheEntry{
+				natKey(t, primary.addr.String(), secAddr): {Class: natCacheCone, UpdatedAt: time.Now().UnixNano()},
+			})
+			r := newCacheRunner(t, path, primary.addr.String(), secAddr)
 
-	srflx, symmetric := gatherNow(t, r)
-	if symmetric || srflx == nil || srflx.Type != "srflx" {
-		t.Fatalf("gatherStun = (%+v, %v); want a fresh srflx from the primary", srflx, symmetric)
-	}
-	if primary.reqs.Load() == 0 {
-		t.Fatal("primary was not queried; a cone hit must still fetch the fresh mapping")
-	}
-	if n := secondary.reqs.Load(); n != 0 {
-		t.Fatalf("secondary STUN requests = %d; want 0 (cone hit skips it)", n)
+			srflx, symmetric := gatherNow(t, r)
+			if symmetric || srflx == nil || srflx.Type != "srflx" {
+				t.Fatalf("gatherStun = (%+v, %v); want a fresh srflx from the primary", srflx, symmetric)
+			}
+			if primary.reqs.Load() == 0 {
+				t.Fatal("primary was not queried; a cone hit must still fetch the fresh mapping")
+			}
+			if secondary != nil {
+				if n := secondary.reqs.Load(); n != 0 {
+					t.Fatalf("secondary STUN requests = %d; want 0 (cone hit skips it)", n)
+				}
+			}
+		})
 	}
 }
 
@@ -298,61 +327,6 @@ func TestNATCachePrimaryOnlySkipsBlackholedSecondary(t *testing.T) {
 	}
 	if n := blackhole.reqs.Load(); n != 0 {
 		t.Fatalf("blackholed secondary STUN requests = %d; want 0 (primary_only hit skips it)", n)
-	}
-}
-
-// A cached cone hit keys on the *raw hostname* of the secondary: gatherStun
-// never resolves (or contacts) that secondary and still returns the primary's
-// fresh srflx. The old behaviour resolved both servers before the cache lookup
-// and keyed on the resolved address, so a hostname/Anycast secondary whose
-// resolved IP differs from the raw string would miss the cache and stall on the
-// secondary's DNS — here the seeded key uses the hostname form, which only
-// matches if the normalized raw string is the key.
-func TestNATCacheConeHitHostnameSecondaryNotResolved(t *testing.T) {
-	t.Setenv("TUNN_NAT_CACHE", "1")
-	path := filepath.Join(t.TempDir(), "nat.json")
-	primary := startCountingStun(t, 0)
-	secondary := startCountingStun(t, 0)
-	// A hostname (not a literal IP) that resolves to the counting server via
-	// the hosts file: were the secondary resolved and contacted, its request
-	// counter would prove it.
-	secHost := net.JoinHostPort("localhost", strconv.Itoa(secondary.addr.Port))
-	seedNatCache(t, path, map[string]natCacheEntry{
-		natKey(t, primary.addr.String(), secHost): {Class: natCacheCone, UpdatedAt: time.Now().UnixNano()},
-	})
-	r := newCacheRunner(t, path, primary.addr.String(), secHost)
-
-	srflx, symmetric := gatherNow(t, r)
-	if symmetric || srflx == nil || srflx.Type != "srflx" {
-		t.Fatalf("gatherStun = (%+v, %v); want a fresh srflx from the primary", srflx, symmetric)
-	}
-	if primary.reqs.Load() == 0 {
-		t.Fatal("primary was not queried; a cone hit must still fetch the fresh mapping")
-	}
-	if n := secondary.reqs.Load(); n != 0 {
-		t.Fatalf("secondary STUN requests = %d; want 0 (cone hit never resolves or contacts it)", n)
-	}
-}
-
-// A cone hit with an unresolvable secondary hostname still yields the primary's
-// srflx: the secondary's DNS is never on the critical path, so a poisoned or
-// NXDOMAIN secondary cannot fail the gather.
-func TestNATCacheConeHitUnresolvableSecondary(t *testing.T) {
-	t.Setenv("TUNN_NAT_CACHE", "1")
-	path := filepath.Join(t.TempDir(), "nat.json")
-	primary := startCountingStun(t, 0)
-	const sec = "stun-secondary.invalid:3478"
-	seedNatCache(t, path, map[string]natCacheEntry{
-		natKey(t, primary.addr.String(), sec): {Class: natCacheCone, UpdatedAt: time.Now().UnixNano()},
-	})
-	r := newCacheRunner(t, path, primary.addr.String(), sec)
-
-	srflx, symmetric := gatherNow(t, r)
-	if symmetric || srflx == nil {
-		t.Fatalf("gatherStun = (%+v, %v); want a srflx despite the unresolvable secondary", srflx, symmetric)
-	}
-	if n := primary.reqs.Load(); n == 0 {
-		t.Fatal("primary was not queried")
 	}
 }
 

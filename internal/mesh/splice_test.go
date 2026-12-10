@@ -380,73 +380,6 @@ func hasMember(r store.Room, key string) bool {
 	return ok
 }
 
-// A spliced session whose node is lost ends on the caller at once, and a
-// caller without a half-close that goes away reaches the node as EOF at
-// once: neither side of the splice waits on the other's FIN.
-func TestSpliceTeardown(t *testing.T) {
-	t.Parallel()
-	f := newRedisFleet(t)
-	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
-	key := newKey(t)
-	if _, err := b.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	n := connectLeased(t, b.m, key)
-	nodeEOF := make(chan struct{}, 1)
-	nodeStreams(n, func(_ string, st net.Conn) {
-		st.Write([]byte("up"))
-		io.Copy(io.Discard, st)
-		nodeEOF <- struct{}{}
-	})
-	open := func() *Stream {
-		tg, err := a.m.Resolve(f.admin, "gpu.tunn")
-		if err != nil {
-			t.Fatal(err)
-		}
-		st, err := a.m.Open(tg, proto.StreamSSH)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return st
-	}
-	readUp := func(c net.Conn) {
-		buf := make([]byte, 2)
-		c.SetReadDeadline(time.Now().Add(5 * time.Second))
-		if _, err := io.ReadFull(c, buf); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// The caller goes away (no half-close): the node sees EOF, and A's
-	// relay ends without waiting for B's FIN.
-	st := open()
-	caller, edge := tcpPair(t)
-	relayed := make(chan struct{})
-	go func() { st.Relay(edge, nil); close(relayed) }()
-	readUp(caller)
-	caller.Close()
-	for _, ch := range []chan struct{}{nodeEOF, relayed} {
-		select {
-		case <-ch:
-		case <-time.After(2 * time.Second):
-			t.Fatal("caller gone: the splice did not end")
-		}
-	}
-
-	// The node is lost mid-session: the caller reads EOF.
-	st = open()
-	caller, edge = tcpPair(t)
-	go st.Relay(edge, edge.CloseWrite)
-	readUp(caller)
-	start := time.Now()
-	n.sess.Close()
-	caller.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := caller.Read(make([]byte, 1)); err != io.EOF {
-		t.Fatalf("caller read after the node was lost: %v; want EOF", err)
-	}
-	t.Logf("node lost → caller EOF in %v", time.Since(start))
-}
-
 // hashicorp/yamux v0.1.2 has no stream reset: Close is a FIN that leaves a
 // Read blocked on the same stream waiting for the far side's FIN. abort's
 // read deadline returns it at once, and the far side still sees the EOF.
@@ -506,10 +439,12 @@ func TestLiveStreamsCountsSplicedSessionOnBothEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := connectLeased(t, b.m, key)
+	nodeEOF := make(chan struct{}, 4)
 	nodeStreams(n, func(_ string, st net.Conn) {
 		st.Write([]byte("up"))
 		io.Copy(io.Discard, st)
 		st.Close()
+		nodeEOF <- struct{}{}
 	})
 	if a.m.HeldNodes() != 0 || b.m.HeldNodes() != 1 {
 		t.Fatalf("held nodes a=%d b=%d; want 0 and 1", a.m.HeldNodes(), b.m.HeldNodes())
@@ -546,12 +481,20 @@ func TestLiveStreamsCountsSplicedSessionOnBothEdges(t *testing.T) {
 	caller, ended := live(func(st *Stream, e *net.TCPConn) { st.Relay(e, e.CloseWrite) })
 	caller.CloseWrite()
 	<-ended
+	<-nodeEOF
 	idle("caller half-close")
 
-	// The caller goes away without a half-close.
+	// The caller goes away without a half-close: the node sees EOF, and A's
+	// relay ends without waiting for B's FIN.
 	caller, ended = live(func(st *Stream, e *net.TCPConn) { st.Relay(e, nil) })
 	caller.Close()
-	<-ended
+	for _, ch := range []chan struct{}{nodeEOF, ended} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("caller gone: the splice did not end")
+		}
+	}
 	idle("caller gone")
 
 	// The node is lost mid-session.
