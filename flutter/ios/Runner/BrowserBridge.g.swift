@@ -447,6 +447,8 @@ protocol TunnBrowserHostApi {
   func setPageZoom(zoom: Double) throws
   func clearSiteData() async throws
   func updateProxy(proxy: BridgeBrowserProxyConfig) async throws
+  func evaluateJavaScript(script: String) async throws -> String?
+  func takeSnapshot() async throws -> FlutterStandardTypedData?
 }
 
 /// Generated setup class from Pigeon to handle messages through the `binaryMessenger`.
@@ -601,6 +603,38 @@ class TunnBrowserHostApiSetup {
       }
     } else {
       updateProxyChannel.setMessageHandler(nil)
+    }
+    let evaluateJavaScriptChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.evaluateJavaScript\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      evaluateJavaScriptChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let scriptArg = args[0] as! String
+        Task { @MainActor in
+          do {
+            let result = try await api.evaluateJavaScript(script: scriptArg)
+            reply(wrapResult(result))
+          } catch {
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      evaluateJavaScriptChannel.setMessageHandler(nil)
+    }
+    let takeSnapshotChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.takeSnapshot\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      takeSnapshotChannel.setMessageHandler { _, reply in
+        Task { @MainActor in
+          do {
+            let result = try await api.takeSnapshot()
+            reply(wrapResult(result))
+          } catch {
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      takeSnapshotChannel.setMessageHandler(nil)
     }
   }
 }

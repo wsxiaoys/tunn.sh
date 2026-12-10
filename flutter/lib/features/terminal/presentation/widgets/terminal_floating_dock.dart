@@ -8,9 +8,12 @@ import 'package:tunn_app/features/terminal/presentation/terminal_floating_contro
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 
-/// Returns the icon representing [item]'s file kind (image, markdown document,
-/// or code/text).
+/// Returns the icon representing [item]'s kind (Dev Preview, image, markdown
+/// document, or code/text).
 IconData terminalFloatingItemIcon(TerminalFloatingItem item) {
+  if (item.isDevPreview) {
+    return Icons.language_rounded;
+  }
   return switch (terminalFileKind(item.title)) {
     TerminalFileKind.image => Icons.image_outlined,
     TerminalFileKind.markdown => Icons.description_outlined,
@@ -736,6 +739,20 @@ class _FloatingPipCard extends StatelessWidget {
                           ),
                         ),
                       ),
+                      if (item.isDevPreview && item.hmrConnected)
+                        Positioned(
+                          top: 7,
+                          right: 7,
+                          child: Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: palette.success,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: surface, width: 1.5),
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 );
@@ -785,6 +802,14 @@ class _PipPreviewBody extends StatelessWidget {
       );
     }
 
+    if (item.isDevPreview) {
+      return _DevPreviewPipThumbnail(
+        item: item,
+        palette: palette,
+        brightness: brightness,
+      );
+    }
+
     final text = item.cachedText;
     if (text == null || text.trim().isEmpty) {
       return _placeholder(terminalFloatingItemIcon(item));
@@ -827,6 +852,208 @@ class _PipPreviewBody extends StatelessWidget {
   }
 }
 
+class _DevPreviewPipThumbnail extends StatelessWidget {
+  const _DevPreviewPipThumbnail({
+    required this.item,
+    required this.palette,
+    required this.brightness,
+  });
+
+  final TerminalFloatingItem item;
+  final AppPalette palette;
+  final Brightness brightness;
+
+  static const List<double> _barFractions = <double>[
+    0.35,
+    0.55,
+    0.45,
+    0.78,
+    0.62,
+    0.92,
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = brightness == Brightness.dark;
+    final canvas = palette.canvasFor(brightness);
+    final panel = palette.panelFor(brightness);
+    final hairline = palette.hairlineFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    final foreground = palette.foregroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+
+    return ColoredBox(
+      color: canvas,
+      child: ClipRect(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(6, 30, 6, 22),
+          child: SingleChildScrollView(
+            physics: const NeverScrollableScrollPhysics(),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Tiny browser header bar with live HMR indicator.
+                Container(
+                  height: 14,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  decoration: BoxDecoration(
+                    color: panel,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: hairline, width: 0.75),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 5,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          color: item.hmrConnected ? palette.success : muted,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 3),
+                      Text(
+                        'HMR',
+                        style: TextStyle(
+                          color: item.hmrConnected ? palette.success : muted,
+                          fontSize: 6.5,
+                          fontWeight: FontWeight.w700,
+                          height: 1.0,
+                          decoration: TextDecoration.none,
+                        ),
+                      ),
+                      const Spacer(),
+                      Container(
+                        width: 22,
+                        height: 3,
+                        decoration: BoxDecoration(
+                          color: muted.withValues(alpha: 0.35),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 5),
+                // Two miniature KPI blocks.
+                Row(
+                  children: [
+                    Expanded(
+                      child: _MiniKpiBlock(
+                        panel: panel,
+                        hairline: hairline,
+                        labelColor: muted.withValues(alpha: 0.45),
+                        valueColor: accent.withValues(alpha: 0.85),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: _MiniKpiBlock(
+                        panel: panel,
+                        hairline: hairline,
+                        labelColor: muted.withValues(alpha: 0.45),
+                        valueColor: foreground.withValues(alpha: 0.72),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                // Miniature accent-colored chart block.
+                Container(
+                  height: 36,
+                  padding: const EdgeInsets.fromLTRB(5, 6, 5, 4),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: dark ? 0.16 : 0.10),
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(
+                      color: accent.withValues(alpha: 0.45),
+                      width: 0.75,
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      for (var i = 0; i < _barFractions.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 3),
+                        Expanded(
+                          child: FractionallySizedBox(
+                            heightFactor: _barFractions[i],
+                            alignment: Alignment.bottomCenter,
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: accent.withValues(
+                                  alpha: i == _barFractions.length - 1
+                                      ? 0.92
+                                      : 0.55,
+                                ),
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MiniKpiBlock extends StatelessWidget {
+  const _MiniKpiBlock({
+    required this.panel,
+    required this.hairline,
+    required this.labelColor,
+    required this.valueColor,
+  });
+
+  final Color panel;
+  final Color hairline;
+  final Color labelColor;
+  final Color valueColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 22,
+      padding: const EdgeInsets.all(3.5),
+      decoration: BoxDecoration(
+        color: panel,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: hairline, width: 0.75),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Container(
+            width: 18,
+            height: 3,
+            decoration: BoxDecoration(
+              color: labelColor,
+              borderRadius: BorderRadius.circular(1.5),
+            ),
+          ),
+          Container(
+            width: 26,
+            height: 5,
+            decoration: BoxDecoration(
+              color: valueColor,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _EdgeTuckedHandle extends StatelessWidget {
   const _EdgeTuckedHandle({
     required this.item,
@@ -851,7 +1078,9 @@ class _EdgeTuckedHandle extends StatelessWidget {
         .withValues(alpha: 0.92);
     final hairline = palette.hairlineFor(brightness);
     final dotColor = palette.foregroundFor(brightness).withValues(alpha: 0.72);
-    final middleDotColor = count > 1 ? palette.accentFor(brightness) : dotColor;
+    final middleDotColor = count > 1
+        ? palette.accentFor(brightness)
+        : dotColor;
     final radius = edge == TerminalFloatingDockEdge.right
         ? const BorderRadius.horizontal(left: Radius.circular(10))
         : const BorderRadius.horizontal(right: Radius.circular(10));

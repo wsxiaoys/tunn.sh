@@ -6,6 +6,7 @@ import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
+import 'package:tunn_app/app/terminal_dev_preview_native_bridge.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
@@ -1080,6 +1081,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         sftpRepository: widget.sftpRepository,
         draftStore: _composeDraftStore,
         onOpenBrowserUrl: _openTerminalUrl,
+        devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
+          socksProxy: widget.socksProxy,
+          ensureProxy: _socksSyncCoordinator.ensureProxy,
+          endpointListenable: _socksSyncCoordinator.endpointListenable,
+        ),
         blockedTargets: _blockedTargets,
         onSelectBlockedTarget: _onSelectBlockedTarget,
         screenshotEvents:

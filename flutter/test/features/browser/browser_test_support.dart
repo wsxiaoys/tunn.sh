@@ -95,6 +95,18 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   final List<(String, int, String, String)> proxyUpdates =
       <(String, int, String, String)>[];
 
+  /// Each `evaluateJavaScript` script passed to the driver, in order.
+  final List<String> evaluatedScripts = <String>[];
+
+  /// Optional handler for `evaluateJavaScript` calls in tests.
+  String? Function(String script)? onEvaluateJavaScript;
+
+  /// Number of `takeSnapshot` calls received.
+  int snapshotRequests = 0;
+
+  /// Result returned by `takeSnapshot`.
+  Uint8List? snapshotResult;
+
   /// When set, `updateProxy` waits on it before recording the update, so a test
   /// can close a tab while the workspace's re-point loop is suspended.
   Future<void>? proxyGate;
@@ -163,6 +175,18 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   void clearError() {
     clears += 1;
     error.value = null;
+  }
+
+  @override
+  Future<String?> evaluateJavaScript(String script) async {
+    evaluatedScripts.add(script);
+    return onEvaluateJavaScript?.call(script);
+  }
+
+  @override
+  Future<Uint8List?> takeSnapshot() async {
+    snapshotRequests += 1;
+    return snapshotResult;
   }
 
   void dispose() {

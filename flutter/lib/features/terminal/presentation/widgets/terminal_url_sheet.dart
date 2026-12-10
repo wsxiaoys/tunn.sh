@@ -9,14 +9,19 @@ class TerminalUrlSheet extends StatelessWidget {
     required this.url,
     this.rewrittenFrom,
     this.external = false,
+    this.preferDevPreview = false,
     super.key,
   });
 
   final String url;
 
   /// True when the primary action leaves the app for the system browser;
-  /// false when it opens the in-app Browser through the room.
+  /// false when it opens the in-app Browser or Dev Preview through the room.
   final bool external;
+
+  /// True when an in-app loopback URL should open in the in-terminal Dev
+  /// Preview overlay instead of the full Browser tab.
+  final bool preferDevPreview;
 
   /// The URL as printed in the terminal, when it differed — a loopback host
   /// rewritten to the node's room name. Null when no rewrite happened.
@@ -25,6 +30,18 @@ class TerminalUrlSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final IconData primaryIcon;
+    final String primaryLabel;
+    if (external) {
+      primaryIcon = Icons.launch;
+      primaryLabel = 'Open';
+    } else if (preferDevPreview) {
+      primaryIcon = Icons.web_asset_rounded;
+      primaryLabel = 'Preview';
+    } else {
+      primaryIcon = Icons.open_in_new;
+      primaryLabel = 'Open in Browser';
+    }
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
@@ -53,8 +70,8 @@ class TerminalUrlSheet extends StatelessWidget {
             Row(
               children: [
                 // `Copy` is sized to its own content, so the primary
-                // `Open in Browser` action keeps the rest of the row and stays
-                // on one line at a phone width.
+                // `Open in Browser` / `Preview` action keeps the rest of the
+                // row and stays on one line at a phone width.
                 OutlinedButton.icon(
                   onPressed: () =>
                       Navigator.of(context).pop(TerminalUrlAction.copy),
@@ -66,9 +83,9 @@ class TerminalUrlSheet extends StatelessWidget {
                   child: FilledButton.icon(
                     onPressed: () =>
                         Navigator.of(context).pop(TerminalUrlAction.open),
-                    icon: Icon(external ? Icons.launch : Icons.open_in_new),
+                    icon: Icon(primaryIcon),
                     label: Text(
-                      external ? 'Open' : 'Open in Browser',
+                      primaryLabel,
                       maxLines: 1,
                       softWrap: false,
                       overflow: TextOverflow.ellipsis,

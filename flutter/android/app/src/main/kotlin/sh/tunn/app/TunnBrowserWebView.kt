@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -45,12 +46,15 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONTokener
 
 internal enum class BrowserSchemeDecision {
     ALLOW_IN_WEBVIEW,
@@ -120,6 +124,7 @@ private class TunnBrowserPlatformView(
     private var mainFrameLoadFailed: Boolean = false
     private var activeFindQuery: String? = null
     private var pendingFindCallback: ((Result<BridgeBrowserFindResult>) -> Unit)? = null
+    private val pendingEvalContinuations = mutableSetOf<CancellableContinuation<String?>>()
     private var pageZoom: Double = 1.0
     private var disposed: Boolean = false
 
@@ -456,6 +461,19 @@ private class TunnBrowserPlatformView(
         )
     }
 
+    private fun completePendingEvals() {
+        val pending = synchronized(pendingEvalContinuations) {
+            val copy = pendingEvalContinuations.toList()
+            pendingEvalContinuations.clear()
+            copy
+        }
+        for (continuation in pending) {
+            if (continuation.isActive) {
+                continuation.resume(null)
+            }
+        }
+    }
+
     /**
      * Rebuilds the crashed WebView inside [swipeRefreshLayout] so Android does
      * not kill the host process on WebView renderer termination (API 26+), and
@@ -473,6 +491,7 @@ private class TunnBrowserPlatformView(
         activeDialog = null
         activeFindQuery = null
         completePendingFind()
+        completePendingEvals()
         lastScrollY = 0
         chromeCollapsed = false
         mainFrameLoadFailed = false
@@ -760,12 +779,96 @@ private class TunnBrowserPlatformView(
         }
     }
 
+    override suspend fun evaluateJavaScript(script: String): String? {
+        if (disposed) return null
+        return suspendCancellableCoroutine { continuation ->
+            synchronized(pendingEvalContinuations) {
+                if (disposed) {
+                    if (continuation.isActive) {
+                        continuation.resume(null)
+                    }
+                    return@suspendCancellableCoroutine
+                }
+                pendingEvalContinuations.add(continuation)
+            }
+            continuation.invokeOnCancellation {
+                synchronized(pendingEvalContinuations) {
+                    pendingEvalContinuations.remove(continuation)
+                }
+            }
+            val resumeOnce: (String?) -> Unit = { value ->
+                synchronized(pendingEvalContinuations) {
+                    pendingEvalContinuations.remove(continuation)
+                }
+                if (continuation.isActive) {
+                    continuation.resume(value)
+                }
+            }
+            val runEval = {
+                if (disposed) {
+                    resumeOnce(null)
+                } else {
+                    try {
+                        webView.evaluateJavascript(script) { raw ->
+                            val decoded = when {
+                                raw == null || raw == "null" -> null
+                                raw.startsWith("\"") && raw.endsWith("\"") ->
+                                    runCatching { JSONTokener(raw).nextValue()?.toString() }
+                                        .getOrDefault(raw)
+                                else -> raw
+                            }
+                            resumeOnce(decoded)
+                        }
+                    } catch (_: Throwable) {
+                        resumeOnce(null)
+                    }
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runEval()
+            } else {
+                mainHandler.post(runEval)
+            }
+        }
+    }
+
+    override suspend fun takeSnapshot(): ByteArray? {
+        if (disposed) return null
+        val width = webView.width
+        val height = webView.height
+        if (width <= 0 || height <= 0) return null
+        val captured = try {
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
+                val canvas = Canvas(bmp)
+                canvas.translate(-webView.scrollX.toFloat(), -webView.scrollY.toFloat())
+                webView.draw(canvas)
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        return try {
+            withContext(Dispatchers.Default) {
+                val out = ByteArrayOutputStream()
+                if (captured.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    out.toByteArray()
+                } else {
+                    null
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            captured.recycle()
+        }
+    }
+
     override fun getView(): View = swipeRefreshLayout
 
     override fun dispose() {
         disposed = true
         pendingLoadUrl = null
         completePendingFind()
+        completePendingEvals()
         activeDialog?.dismiss()
         activeDialog = null
         bridgeScope.cancel()

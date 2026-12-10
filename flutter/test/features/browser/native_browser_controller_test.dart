@@ -1,4 +1,7 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
@@ -24,11 +27,13 @@ void main() {
     );
   }
 
-  /// Registers mock handlers for all 10 `TunnBrowserHostApi` channels for [viewId].
+  /// Registers mock handlers for all 12 `TunnBrowserHostApi` channels for [viewId].
   void registerHostRecorder(
     int viewId,
     List<(String method, List<Object?>? args)> calls, {
     BridgeBrowserFindResult Function()? findReply,
+    String? Function(String script)? evalReply,
+    Uint8List? Function()? snapshotReply,
   }) {
     const methods = <String>[
       'loadUrl',
@@ -41,6 +46,8 @@ void main() {
       'setPageZoom',
       'clearSiteData',
       'updateProxy',
+      'evaluateJavaScript',
+      'takeSnapshot',
     ];
     for (final method in methods) {
       messenger.setMockMessageHandler(hostChannel(viewId, method), (
@@ -57,6 +64,17 @@ void main() {
               BridgeBrowserFindResult(activeMatch: 0, totalMatches: 0);
           return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
             result,
+          ]);
+        }
+        if (method == 'evaluateJavaScript') {
+          final script = decoded?.first as String? ?? '';
+          return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            evalReply?.call(script),
+          ]);
+        }
+        if (method == 'takeSnapshot') {
+          return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            snapshotReply?.call(),
           ]);
         }
         return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
@@ -78,6 +96,8 @@ void main() {
       'setPageZoom',
       'clearSiteData',
       'updateProxy',
+      'evaluateJavaScript',
+      'takeSnapshot',
     ];
     for (final method in methods) {
       messenger.setMockMessageHandler(hostChannel(viewId, method), null);
@@ -453,6 +473,35 @@ void main() {
       );
 
       expect(calls, isEmpty);
+    });
+
+    test('evaluateJavaScript and takeSnapshot return results when attached', () async {
+      final png = Uint8List.fromList(<int>[137, 80, 78, 71]);
+      registerHostRecorder(
+        7,
+        calls,
+        evalReply: (script) => 'result:$script',
+        snapshotReply: () => png,
+      );
+      controller.attach(7);
+
+      final jsResult = await controller.evaluateJavaScript('document.title');
+      final snapResult = await controller.takeSnapshot();
+
+      expect(jsResult, 'result:document.title');
+      expect(snapResult, png);
+      expect(calls.map((c) => c.$1), ['evaluateJavaScript', 'takeSnapshot']);
+      expect(calls.first.$2, ['document.title']);
+    });
+
+    test('evaluateJavaScript and takeSnapshot return null when unattached or on PlatformException', () async {
+      expect(await controller.evaluateJavaScript('1+1'), isNull);
+      expect(await controller.takeSnapshot(), isNull);
+
+      controller.attach(7);
+      // No mock handler registered -> Pigeon throws PlatformException(channel-error).
+      expect(await controller.evaluateJavaScript('1+1'), isNull);
+      expect(await controller.takeSnapshot(), isNull);
     });
   });
 
