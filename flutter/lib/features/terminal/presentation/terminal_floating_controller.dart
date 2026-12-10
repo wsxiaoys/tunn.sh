@@ -12,7 +12,7 @@ class TerminalFloatingController extends ChangeNotifier {
   final Map<String, List<TerminalFloatingItem>> _itemsByNode = {};
   TerminalFloatingDockEdge _edge = TerminalFloatingDockEdge.right;
   double _verticalFraction = 0.38;
-  bool _tucked = false;
+  bool _tucked = true;
 
   TerminalFloatingDockEdge get edge => _edge;
   double get verticalFraction => _verticalFraction;
@@ -33,7 +33,8 @@ class TerminalFloatingController extends ChangeNotifier {
 
   /// Upserts [item] at the front (most recent) of its node's floating list,
   /// deduplicating by [TerminalFloatingItem.id] and evicting the oldest tail
-  /// entries if the count exceeds [maxItemsPerNode].
+  /// entries if the count exceeds [maxItemsPerNode]. Always collapses the dock
+  /// into its slim edge-tucked handle so floating windows start out of the way.
   void floatItem(TerminalFloatingItem item) {
     final list = _itemsByNode.putIfAbsent(
       item.nodeId,
@@ -44,7 +45,7 @@ class TerminalFloatingController extends ChangeNotifier {
     if (list.length > maxItemsPerNode) {
       list.removeRange(maxItemsPerNode, list.length);
     }
-    _tucked = false;
+    _tucked = true;
     notifyListeners();
   }
 

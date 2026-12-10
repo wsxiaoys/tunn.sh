@@ -423,48 +423,60 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
               top: effectiveTop,
               width: activeWidth,
               height: activeHeight,
-              child: GestureDetector(
-                key: TerminalFloatingDock.bubbleKey,
-                behavior: HitTestBehavior.opaque,
-                onTap: widget.tucked
-                    ? () => widget.onTuckedChanged(false)
-                    : null,
-                onLongPress: widget.onOpenSwitcher,
-                onPanStart: (_) =>
-                    _handlePanStart(Offset(dockedLeft, dockedTop)),
-                onPanUpdate: (details) => _handlePanUpdate(
-                  details,
-                  viewport,
-                  activeWidth,
-                  activeHeight,
+              child: TapRegion(
+                enabled: !widget.tucked,
+                onTapOutside: (_) {
+                  if (!_dragging) {
+                    widget.onTuckedChanged(true);
+                  }
+                },
+                child: GestureDetector(
+                  key: TerminalFloatingDock.bubbleKey,
+                  behavior: HitTestBehavior.opaque,
+                  onTap: widget.tucked
+                      ? () => widget.onTuckedChanged(false)
+                      : null,
+                  onLongPress: widget.onOpenSwitcher,
+                  onPanStart: (_) =>
+                      _handlePanStart(Offset(dockedLeft, dockedTop)),
+                  onPanUpdate: (details) => _handlePanUpdate(
+                    details,
+                    viewport,
+                    activeWidth,
+                    activeHeight,
+                  ),
+                  onPanEnd: (details) => _handlePanEnd(
+                    details,
+                    viewport,
+                    activeWidth,
+                    activeHeight,
+                  ),
+                  onPanCancel: _handlePanCancel,
+                  child: widget.tucked
+                      ? _EdgeTuckedHandle(
+                          key: TerminalFloatingDock.edgeHandleKey,
+                          item: primary,
+                          count: count,
+                          edge: widget.edge,
+                          palette: palette,
+                          brightness: brightness,
+                        )
+                      : _FloatingCardStrip(
+                          items: widget.items,
+                          rowWidth: rowWidth,
+                          cardHeight: effectiveCardHeight,
+                          scrollable: scrollable,
+                          edge: widget.edge,
+                          palette: palette,
+                          brightness: brightness,
+                          onRestoreItem: widget.onRestoreItem,
+                          onDismissItem: widget.onDismissItem,
+                          onTuckByOverscroll: () {
+                            HapticFeedback.selectionClick();
+                            widget.onTuckedChanged(true);
+                          },
+                        ),
                 ),
-                onPanEnd: (details) =>
-                    _handlePanEnd(details, viewport, activeWidth, activeHeight),
-                onPanCancel: _handlePanCancel,
-                child: widget.tucked
-                    ? _EdgeTuckedHandle(
-                        key: TerminalFloatingDock.edgeHandleKey,
-                        item: primary,
-                        count: count,
-                        edge: widget.edge,
-                        palette: palette,
-                        brightness: brightness,
-                      )
-                    : _FloatingCardStrip(
-                        items: widget.items,
-                        rowWidth: rowWidth,
-                        cardHeight: effectiveCardHeight,
-                        scrollable: scrollable,
-                        edge: widget.edge,
-                        palette: palette,
-                        brightness: brightness,
-                        onRestoreItem: widget.onRestoreItem,
-                        onDismissItem: widget.onDismissItem,
-                        onTuckByOverscroll: () {
-                          HapticFeedback.selectionClick();
-                          widget.onTuckedChanged(true);
-                        },
-                      ),
               ),
             ),
           ],

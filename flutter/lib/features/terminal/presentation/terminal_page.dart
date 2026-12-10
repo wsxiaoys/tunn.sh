@@ -1536,9 +1536,7 @@ class _TerminalPageState extends State<TerminalPage>
                               activeSession.notifyFocus(force: true);
                               if (!widget.workspace.floatingWindows.tucked &&
                                   widget.workspace.floatingWindows
-                                          .itemsForNode(activeSession.host.id)
-                                          .length >
-                                      1) {
+                                      .hasItemsForNode(activeSession.host.id)) {
                                 widget.workspace.floatingWindows.setTucked(
                                   true,
                                 );

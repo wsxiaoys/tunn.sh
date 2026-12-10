@@ -185,7 +185,7 @@ void main() {
     });
 
     test(
-      'tucked defaults to false, notifies on change, and auto-untucks on floatItem',
+      'tucked defaults to true, notifies on change, and stays tucked on floatItem',
       () {
         final ctrl = TerminalFloatingController();
         addTearDown(ctrl.dispose);
@@ -193,31 +193,31 @@ void main() {
         var notifications = 0;
         ctrl.addListener(() => notifications += 1);
 
-        expect(ctrl.tucked, isFalse);
-
-        // Setting false when already false is a no-op.
-        ctrl.setTucked(false);
-        expect(notifications, 0);
-
-        ctrl.setTucked(true);
         expect(ctrl.tucked, isTrue);
-        expect(notifications, 1);
 
         // Setting true when already true is a no-op.
         ctrl.setTucked(true);
-        expect(notifications, 1);
-
-        // Floating a new item automatically untucks to reveal the PiP card.
-        ctrl.floatItem(_item(nodeId: 'node-a', path: '/notes.md'));
-        expect(ctrl.tucked, isFalse);
-        expect(notifications, 2);
-
-        ctrl.setTucked(true);
-        expect(ctrl.tucked, isTrue);
-        expect(notifications, 3);
+        expect(notifications, 0);
 
         ctrl.setTucked(false);
         expect(ctrl.tucked, isFalse);
+        expect(notifications, 1);
+
+        // Setting false when already false is a no-op.
+        ctrl.setTucked(false);
+        expect(notifications, 1);
+
+        // Floating a new item collapses the dock into the edge-tucked handle.
+        ctrl.floatItem(_item(nodeId: 'node-a', path: '/notes.md'));
+        expect(ctrl.tucked, isTrue);
+        expect(notifications, 2);
+
+        ctrl.setTucked(false);
+        expect(ctrl.tucked, isFalse);
+        expect(notifications, 3);
+
+        ctrl.setTucked(true);
+        expect(ctrl.tucked, isTrue);
         expect(notifications, 4);
       },
     );

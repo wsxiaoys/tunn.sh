@@ -56,7 +56,7 @@ class TerminalPane extends StatefulWidget {
     this.floatingItems = const [],
     this.floatingDockEdge = TerminalFloatingDockEdge.right,
     this.floatingVerticalFraction = 0.38,
-    this.floatingTucked = false,
+    this.floatingTucked = true,
     this.onDockPositionChanged,
     this.onFloatingTuckedChanged,
     this.onRestoreFloatingItem,
