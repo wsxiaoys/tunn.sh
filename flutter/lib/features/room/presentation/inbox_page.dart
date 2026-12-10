@@ -13,6 +13,8 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
 import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_blocked_keypad.dart';
+import 'package:vt/vt.dart';
 
 /// Persistent agent reminder inbox across all nodes in the room with
 /// `Unread` and `All` filters.
@@ -92,8 +94,86 @@ class InboxPage extends StatefulWidget {
 
 class _InboxPageState extends State<InboxPage> {
   late InboxFilter _filter;
+  String? _selectedQuickReplyId;
 
   InboxFilter get _effectiveFilter => widget.filter ?? _filter;
+
+  static bool _isQuickReplyEligible(InboxProjectionItem item) {
+    final nodeOnline = item.liveNode?.online ?? false;
+    return item.isLiveAlert &&
+        item.needsAttention &&
+        item.entry.alertState == AgentState.blocked &&
+        nodeOnline;
+  }
+
+  static String _primaryTitleFor(InboxProjectionItem item) {
+    final agent = item.isLiveAlert && item.liveAgent != null
+        ? item.liveAgent!
+        : item.entry.toSnapshotAgent();
+    return resolveAgentRowDisplay(
+      title: agent.title,
+      app: agent.app,
+      status: agent.status,
+      fallbackId: agent.tab,
+      cwd: agent.cwd,
+      cwdLabel: agent.cwdLabel,
+      workspaceLabel: agent.workspaceLabel,
+    ).primaryText;
+  }
+
+  static String _formatTextLabel(String text) {
+    if (text == ' ') {
+      return 'Space';
+    }
+    return '"$text"';
+  }
+
+  static String _formatKeyLabel(VtKey key, {bool shift = false}) {
+    return switch (key) {
+      VtKey.enter => 'Enter',
+      VtKey.escape => 'Esc',
+      VtKey.tab => shift ? 'Shift+Tab' : 'Tab',
+      VtKey.arrowUp => '↑',
+      VtKey.arrowDown => '↓',
+      _ => key.name,
+    };
+  }
+
+  void _toggleQuickReply(InboxProjectionItem item) {
+    setState(() {
+      _selectedQuickReplyId = _selectedQuickReplyId == item.entry.id
+          ? null
+          : item.entry.id;
+    });
+  }
+
+  void _handleMockQuickReply(
+    BuildContext context, {
+    required InboxProjectionItem item,
+    required String label,
+    required List<InboxProjectionItem> quickReplyItems,
+    required int currentIndex,
+  }) {
+    final targetTitle = _primaryTitleFor(item);
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger
+      ?..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('Sent $label to $targetTitle (mock)'),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    if (quickReplyItems.length > 1) {
+      setState(() {
+        _selectedQuickReplyId =
+            quickReplyItems[(currentIndex + 1) % quickReplyItems.length]
+                .entry
+                .id;
+      });
+    }
+  }
 
   @override
   void initState() {
@@ -121,6 +201,27 @@ class _InboxPageState extends State<InboxPage> {
                   projectInbox(room, widget.entries));
         final showMarkAllRead =
             projection != null && projection.hasMarkableUnreadItems;
+        final visibleItems = projection?.itemsFor(_effectiveFilter) ?? const [];
+        final quickReplyItems = [
+          for (final item in visibleItems)
+            if (_isQuickReplyEligible(item)) item,
+        ];
+        final selectedQuickReplyIndex = _selectedQuickReplyId == null
+            ? -1
+            : quickReplyItems.indexWhere(
+                (item) => item.entry.id == _selectedQuickReplyId,
+              );
+        final selectedQuickReplyItem = selectedQuickReplyIndex >= 0
+            ? quickReplyItems[selectedQuickReplyIndex]
+            : null;
+        if (_selectedQuickReplyId != null && selectedQuickReplyItem == null) {
+          final staleId = _selectedQuickReplyId;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _selectedQuickReplyId == staleId) {
+              setState(() => _selectedQuickReplyId = null);
+            }
+          });
+        }
 
         return Scaffold(
           appBar: AppBar(
@@ -148,9 +249,51 @@ class _InboxPageState extends State<InboxPage> {
           body: TunnBackdrop(
             palette: widget.palette,
             child: SafeArea(
-              child: _buildBody(context, room: room, projection: projection),
+              bottom: selectedQuickReplyItem == null,
+              child: _buildBody(
+                context,
+                room: room,
+                projection: projection,
+                visibleItems: visibleItems,
+                selectedQuickReplyItem: selectedQuickReplyItem,
+              ),
             ),
           ),
+          bottomNavigationBar: selectedQuickReplyItem == null
+              ? null
+              : _InboxQuickReplyTray(
+                  item: selectedQuickReplyItem,
+                  targetTitle: _primaryTitleFor(selectedQuickReplyItem),
+                  index: selectedQuickReplyIndex,
+                  totalCount: quickReplyItems.length,
+                  palette: widget.palette,
+                  onSendText: (text) => _handleMockQuickReply(
+                    context,
+                    item: selectedQuickReplyItem,
+                    label: _formatTextLabel(text),
+                    quickReplyItems: quickReplyItems,
+                    currentIndex: selectedQuickReplyIndex,
+                  ),
+                  onSendKey: (key, {shift = false}) => _handleMockQuickReply(
+                    context,
+                    item: selectedQuickReplyItem,
+                    label: _formatKeyLabel(key, shift: shift),
+                    quickReplyItems: quickReplyItems,
+                    currentIndex: selectedQuickReplyIndex,
+                  ),
+                  onNextBlocked: quickReplyItems.length > 1
+                      ? () => setState(() {
+                          _selectedQuickReplyId =
+                              quickReplyItems[(selectedQuickReplyIndex + 1) %
+                                      quickReplyItems.length]
+                                  .entry
+                                  .id;
+                        })
+                      : null,
+                  onOpenTerminal: () =>
+                      widget.onOpenItem(selectedQuickReplyItem),
+                  onDismiss: () => setState(() => _selectedQuickReplyId = null),
+                ),
         );
       },
     );
@@ -160,6 +303,8 @@ class _InboxPageState extends State<InboxPage> {
     BuildContext context, {
     required RoomInfo? room,
     required InboxProjection? projection,
+    required List<InboxProjectionItem> visibleItems,
+    required InboxProjectionItem? selectedQuickReplyItem,
   }) {
     if (room == null || projection == null) {
       if (widget.controller.status == RoomStatus.error) {
@@ -181,7 +326,6 @@ class _InboxPageState extends State<InboxPage> {
     }
 
     final colorScheme = Theme.of(context).colorScheme;
-    final visibleItems = projection.itemsFor(_effectiveFilter);
     final now = widget.clock();
     final deniedHint = widget.showPushDeniedHint
         ? _PushDeniedHintBanner(
@@ -286,11 +430,11 @@ class _InboxPageState extends State<InboxPage> {
       onRefresh: widget.controller.pullRefresh,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(
+        padding: EdgeInsets.fromLTRB(
           TunnSpace.lg,
           TunnSpace.md,
           TunnSpace.lg,
-          TunnSpace.xxl,
+          selectedQuickReplyItem != null ? TunnSpace.lg : TunnSpace.xxl,
         ),
         children: [
           header,
@@ -301,7 +445,12 @@ class _InboxPageState extends State<InboxPage> {
               filter: _effectiveFilter,
               palette: widget.palette,
               now: now,
+              isQuickReplySelected:
+                  selectedQuickReplyItem?.entry.id == item.entry.id,
               onTap: () => widget.onOpenItem(item),
+              onToggleQuickReply: _isQuickReplyEligible(item)
+                  ? () => _toggleQuickReply(item)
+                  : null,
               onMarkRead: () => widget.onMarkRead(item),
               onMarkUnread: () => widget.onMarkUnread(item),
             ),
@@ -425,6 +574,8 @@ class _InboxEntryRow extends StatelessWidget {
     required this.onTap,
     required this.onMarkRead,
     required this.onMarkUnread,
+    this.isQuickReplySelected = false,
+    this.onToggleQuickReply,
   });
 
   final InboxProjectionItem item;
@@ -434,6 +585,8 @@ class _InboxEntryRow extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onMarkRead;
   final VoidCallback onMarkUnread;
+  final bool isQuickReplySelected;
+  final VoidCallback? onToggleQuickReply;
 
   @override
   Widget build(BuildContext context) {
@@ -513,22 +666,64 @@ class _InboxEntryRow extends StatelessWidget {
       titleStyle = baseTitleStyle?.copyWith(fontWeight: FontWeight.w600);
     }
 
-    final Widget? trailingStatus;
+    final Widget? rawTrailingStatus;
     if (isLiveUrgent && alertColor != null) {
       final pillLabel = display.primaryIsBlockedFallback
           ? 'Blocked'
           : agentStatusPillLabel(agent.status);
-      trailingStatus = fittedAccessory(
-        context,
-        TunnStatusPill(label: pillLabel, color: alertColor, compact: true),
+      rawTrailingStatus = TunnStatusPill(
+        label: pillLabel,
+        color: alertColor,
+        compact: true,
       );
     } else if (isLiveDone) {
-      trailingStatus = Tooltip(
+      rawTrailingStatus = Tooltip(
         message: agentStatusPillLabel(agent.status),
         child: AgentStatusDot(color: palette.success, size: 8),
       );
     } else {
-      trailingStatus = null;
+      rawTrailingStatus = null;
+    }
+
+    final Widget? trailingAccessory;
+    if (rawTrailingStatus != null && onToggleQuickReply != null) {
+      final maxAccessoryWidth = (MediaQuery.sizeOf(context).width * 0.52).clamp(
+        130.0,
+        260.0,
+      );
+      trailingAccessory = ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxAccessoryWidth),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerRight,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              rawTrailingStatus,
+              const SizedBox(width: 6),
+              _InboxQuickReplyButton(
+                entryId: entry.id,
+                selected: isQuickReplySelected,
+                accentColor: alertColor ?? scheme.primary,
+                onPressed: onToggleQuickReply!,
+              ),
+            ],
+          ),
+        ),
+      );
+    } else if (rawTrailingStatus != null) {
+      trailingAccessory = isLiveUrgent
+          ? fittedAccessory(context, rawTrailingStatus)
+          : rawTrailingStatus;
+    } else if (onToggleQuickReply != null) {
+      trailingAccessory = _InboxQuickReplyButton(
+        entryId: entry.id,
+        selected: isQuickReplySelected,
+        accentColor: alertColor ?? scheme.primary,
+        onPressed: onToggleQuickReply!,
+      );
+    } else {
+      trailingAccessory = null;
     }
 
     final leading = TunnIconWell(
@@ -616,9 +811,9 @@ class _InboxEntryRow extends StatelessWidget {
               Row(
                 children: [
                   Expanded(child: locationTag),
-                  if (trailingStatus != null) ...[
+                  if (trailingAccessory != null) ...[
                     const SizedBox(width: TunnSpace.sm),
-                    trailingStatus,
+                    trailingAccessory,
                   ],
                 ],
               ),
@@ -640,18 +835,36 @@ class _InboxEntryRow extends StatelessWidget {
                 entryId: entry.id,
                 snippet: trimmedSnippet,
                 isLive: isLiveHighlight,
+                expanded: isQuickReplySelected,
                 alertColor: alertColor,
                 palette: palette,
               ),
             ],
           );
 
+    final selectedAccent = alertColor ?? scheme.primary;
+    final cardColor = isQuickReplySelected
+        ? Color.alphaBlend(
+            selectedAccent.withValues(
+              alpha: theme.brightness == Brightness.dark ? 0.12 : 0.08,
+            ),
+            scheme.surfaceContainerHighest,
+          )
+        : (needsAttention
+              ? scheme.surfaceContainerHighest
+              : scheme.surfaceContainerHigh);
+    final cardShape = isQuickReplySelected
+        ? RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: selectedAccent, width: 1.5),
+          )
+        : null;
+
     final card = Card(
       key: ValueKey('inbox-item:${entry.nodeName}:${entry.tab}'),
       elevation: 0,
-      color: needsAttention
-          ? scheme.surfaceContainerHighest
-          : scheme.surfaceContainerHigh,
+      color: cardColor,
+      shape: cardShape,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
@@ -724,11 +937,13 @@ class _InboxSnippetShelf extends StatelessWidget {
     required this.isLive,
     required this.alertColor,
     required this.palette,
+    this.expanded = false,
   });
 
   final String entryId;
   final String snippet;
   final bool isLive;
+  final bool expanded;
   final Color? alertColor;
   final AppPalette palette;
 
@@ -771,7 +986,7 @@ class _InboxSnippetShelf extends StatelessWidget {
                   padding: const EdgeInsets.fromLTRB(9, 7, 10, 7),
                   child: Text(
                     snippet,
-                    maxLines: isLive ? 5 : 2,
+                    maxLines: expanded ? 10 : (isLive ? 5 : 2),
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontFamily: 'AtkynsonMonoNerdFontMono',
@@ -786,6 +1001,232 @@ class _InboxSnippetShelf extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _InboxQuickReplyButton extends StatelessWidget {
+  const _InboxQuickReplyButton({
+    required this.entryId,
+    required this.selected,
+    required this.accentColor,
+    required this.onPressed,
+  });
+
+  final String entryId;
+  final bool selected;
+  final Color accentColor;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = selected
+        ? (ThemeData.estimateBrightnessForColor(accentColor) == Brightness.dark
+              ? Colors.white
+              : Colors.black)
+        : accentColor;
+    final background = selected
+        ? accentColor
+        : accentColor.withValues(alpha: 0.12);
+
+    return Tooltip(
+      message: selected ? 'Hide quick reply' : 'Quick reply',
+      child: Semantics(
+        button: true,
+        selected: selected,
+        label: selected ? 'Hide quick reply' : 'Quick reply',
+        child: Material(
+          color: background,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(999),
+            side: BorderSide(
+              color: selected
+                  ? accentColor
+                  : accentColor.withValues(alpha: 0.35),
+              width: 0.75,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: ValueKey('inbox-quick-reply-toggle:$entryId'),
+            onTap: onPressed,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.dialpad_rounded, size: 13, color: foreground),
+                  const SizedBox(width: 3),
+                  Text(
+                    'Reply',
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1.15,
+                      fontWeight: FontWeight.w600,
+                      color: foreground,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _InboxQuickReplyTray extends StatelessWidget {
+  const _InboxQuickReplyTray({
+    required this.item,
+    required this.targetTitle,
+    required this.index,
+    required this.totalCount,
+    required this.palette,
+    required this.onSendText,
+    required this.onSendKey,
+    required this.onNextBlocked,
+    required this.onOpenTerminal,
+    required this.onDismiss,
+  });
+
+  final InboxProjectionItem item;
+  final String targetTitle;
+  final int index;
+  final int totalCount;
+  final AppPalette palette;
+  final ValueChanged<String> onSendText;
+  final TerminalBlockedKeySender onSendKey;
+  final VoidCallback? onNextBlocked;
+  final VoidCallback onOpenTerminal;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final brightness = theme.brightness;
+    final scheme = theme.colorScheme;
+    final alertColor =
+        agentStatusColor(item.entry.alertState, palette, brightness) ??
+        scheme.primary;
+
+    final safePadding = MediaQuery.paddingOf(context);
+    return DecoratedBox(
+      key: const ValueKey('inbox-quick-reply-tray'),
+      decoration: BoxDecoration(
+        color: palette.canvasFor(brightness),
+        border: Border(
+          top: BorderSide(color: palette.hairlineFor(brightness)),
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        left: false,
+        right: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                safePadding.left + 12,
+                8,
+                safePadding.right + 8,
+                6,
+              ),
+              child: Row(
+                children: [
+                  AgentStatusDot(color: alertColor, size: 8),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '$targetTitle · ${item.entry.nodeName}',
+                      key: const ValueKey('inbox-quick-reply-target'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: palette.foregroundFor(brightness),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (totalCount > 1) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      key: const ValueKey('inbox-quick-reply-counter'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '${index + 1}/$totalCount',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: palette.mutedForegroundFor(brightness),
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 8),
+                  Material(
+                    color: scheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(8),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      key: const ValueKey('inbox-quick-reply-open-terminal'),
+                      onTap: onOpenTerminal,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 5,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.terminal_rounded,
+                              size: 14,
+                              color: palette.accentFor(brightness),
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              'Open terminal',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: palette.foregroundFor(brightness),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(0, 0, safePadding.right + 4, 8),
+              child: TerminalBlockedKeypad(
+                palette: palette,
+                brightness: brightness,
+                safePadding: safePadding,
+                onSendText: onSendText,
+                onSendKey: onSendKey,
+                onSecondaryAction: onNextBlocked,
+                secondaryTooltip: 'Next blocked',
+                secondaryIcon: Icons.skip_next_rounded,
+                secondaryKey: const ValueKey('inbox-quick-reply-next'),
+                onDismiss: onDismiss,
+                dismissTooltip: 'Close quick reply',
+              ),
+            ),
+          ],
         ),
       ),
     );

@@ -227,11 +227,17 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                       Expanded(
                         child: showBlockedKeypad
                             ? TerminalBlockedKeypad(
-                                controller: controller,
-                                focusNode: focusNode,
                                 palette: palette,
                                 brightness: brightness,
                                 safePadding: safePadding,
+                                onSendText: controller.sendText,
+                                onSendKey: (key, {shift = false}) =>
+                                    controller.sendKey(key, shift: shift),
+                                onSecondaryAction: () {
+                                  if (focusNode.canRequestFocus) {
+                                    focusNode.requestFocus();
+                                  }
+                                },
                                 onDismiss: () => setState(
                                   () => _dismissedBlockedKeypad = true,
                                 ),

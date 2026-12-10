@@ -43,7 +43,7 @@ class TerminalKeyboardChromeButton extends StatelessWidget {
   final String tooltip;
   final IconData icon;
   final Color color;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
   final double iconSize;
 
   @override

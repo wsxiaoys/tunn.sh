@@ -9,6 +9,8 @@ import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_blocked_keypad.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -969,4 +971,267 @@ void main() {
       );
     },
   );
+
+  group('blocked card quick-reply mock', () {
+    testWidgets(
+      'tapping blocked card body still opens terminal in 1 tap without docking keypad',
+      (tester) async {
+        final opened = <InboxProjectionItem>[];
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'p-blk',
+                title: 'approve-deploy',
+                app: 'claude',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                since: '2026-12-05T11:55:00Z',
+              ),
+            ],
+          ),
+        ]);
+        addTearDown(controller.dispose);
+
+        const entryId = 'workstation-a:p-blk:blocked:2026-12-05T11:55:00Z';
+        final entries = [
+          InboxEntry(
+            id: entryId,
+            nodeName: 'workstation-a',
+            tab: 'p-blk',
+            alertState: AgentState.blocked,
+            blockedKind: AgentBlockedKind.permission,
+            title: 'approve-deploy',
+            app: 'claude',
+            snippet: 'Do you want to proceed?\n1. Yes\n2. No',
+            since: '2026-12-05T11:55:00Z',
+            receivedAt: fixedNow,
+          ),
+        ];
+
+        await tester.pumpWidget(
+          wrap(controller, entries: entries, onOpenItem: opened.add),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalBlockedKeypad), findsNothing);
+        expect(
+          find.byKey(const ValueKey('inbox-quick-reply-toggle:$entryId')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text('approve-deploy'));
+        await tester.pumpAndSettle();
+
+        expect(opened, hasLength(1));
+        expect(opened.single.entry.id, entryId);
+        expect(find.byType(TerminalBlockedKeypad), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'quick-reply toggle selects card, expands snippet, docks single keypad, and Open terminal calls onOpenItem',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final opened = <InboxProjectionItem>[];
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'p-blk',
+                title: 'approve-deploy',
+                app: 'claude',
+                workspaceLabel: 'api',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                since: '2026-12-05T11:55:00Z',
+              ),
+            ],
+          ),
+        ]);
+        addTearDown(controller.dispose);
+
+        const entryId = 'workstation-a:p-blk:blocked:2026-12-05T11:55:00Z';
+        final entries = [
+          InboxEntry(
+            id: entryId,
+            nodeName: 'workstation-a',
+            tab: 'p-blk',
+            alertState: AgentState.blocked,
+            blockedKind: AgentBlockedKind.permission,
+            title: 'approve-deploy',
+            app: 'claude',
+            workspaceLabel: 'api',
+            snippet: 'line 1\nline 2\nline 3\nline 4\nline 5\nline 6',
+            since: '2026-12-05T11:55:00Z',
+            receivedAt: fixedNow,
+          ),
+        ];
+
+        await tester.pumpWidget(
+          wrap(controller, entries: entries, onOpenItem: opened.add),
+        );
+        await tester.pumpAndSettle();
+
+        final snippetFinder = find.descendant(
+          of: find.byKey(const ValueKey('inbox-snippet:$entryId')),
+          matching: find.byType(Text),
+        );
+        expect(tester.widget<Text>(snippetFinder).maxLines, 5);
+
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-quick-reply-toggle:$entryId')),
+        );
+        await tester.pumpAndSettle();
+
+        // Tapping the toggle must not open the terminal.
+        expect(opened, isEmpty);
+        expect(tester.takeException(), isNull);
+
+        // Snippet expands from 5 to 10 lines and a single keypad is docked.
+        expect(tester.widget<Text>(snippetFinder).maxLines, 10);
+        expect(find.byType(TerminalBlockedKeypad), findsOneWidget);
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.text('approve-deploy · workstation-a'), findsOneWidget);
+
+        final openTerminalBtn = find.byKey(
+          const ValueKey('inbox-quick-reply-open-terminal'),
+        );
+        expect(openTerminalBtn, findsOneWidget);
+        await tester.tap(openTerminalBtn);
+        await tester.pumpAndSettle();
+
+        expect(opened, hasLength(1));
+        expect(opened.single.entry.id, entryId);
+      },
+    );
+
+    testWidgets(
+      'multiple blocked cards share one keypad, show mock toast, auto-advance on key tap, and dismiss cleanly',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'p-1',
+                title: 'approve-deploy',
+                app: 'claude',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                since: '2026-12-05T11:54:00Z',
+              ),
+              RoomAgent(
+                tab: 'p-2',
+                title: 'run-migrations',
+                app: 'codex',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.question,
+                ),
+                since: '2026-12-05T11:56:00Z',
+              ),
+            ],
+          ),
+        ]);
+        addTearDown(controller.dispose);
+
+        const id1 = 'workstation-a:p-1:blocked:2026-12-05T11:54:00Z';
+        const id2 = 'workstation-a:p-2:blocked:2026-12-05T11:56:00Z';
+        final entries = [
+          InboxEntry(
+            id: id1,
+            nodeName: 'workstation-a',
+            tab: 'p-1',
+            alertState: AgentState.blocked,
+            blockedKind: AgentBlockedKind.permission,
+            title: 'approve-deploy',
+            app: 'claude',
+            since: '2026-12-05T11:54:00Z',
+            receivedAt: DateTime.utc(2026, 12, 5, 11, 54),
+          ),
+          InboxEntry(
+            id: id2,
+            nodeName: 'workstation-a',
+            tab: 'p-2',
+            alertState: AgentState.blocked,
+            blockedKind: AgentBlockedKind.question,
+            title: 'run-migrations',
+            app: 'codex',
+            since: '2026-12-05T11:56:00Z',
+            receivedAt: DateTime.utc(2026, 12, 5, 11, 56),
+          ),
+        ];
+
+        await tester.pumpWidget(wrap(controller, entries: entries));
+        await tester.pumpAndSettle();
+
+        // Select first blocked card.
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-quick-reply-toggle:$id1')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalBlockedKeypad), findsOneWidget);
+        expect(find.text('approve-deploy · workstation-a'), findsOneWidget);
+        expect(find.text('1/2'), findsOneWidget);
+
+        // Tap key "1": shows mock toast and auto-advances to second blocked card.
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(keyboardBarBlockedKeypadKey),
+            matching: find.text('1'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalBlockedKeypad), findsOneWidget);
+        expect(
+          find.text('Sent "1" to approve-deploy (mock)'),
+          findsOneWidget,
+        );
+        expect(find.text('run-migrations · workstation-a'), findsOneWidget);
+        expect(find.text('2/2'), findsOneWidget);
+
+        // Tap Enter: shows mock toast for second card and wraps back to first.
+        await tester.tap(find.byKey(keyboardBarBlockedEnterKey));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('Sent Enter to run-migrations (mock)'),
+          findsOneWidget,
+        );
+        expect(find.text('approve-deploy · workstation-a'), findsOneWidget);
+        expect(find.text('1/2'), findsOneWidget);
+
+        // Tap dismiss chevron: hides the docked tray.
+        await tester.tap(find.byKey(keyboardBarExitBlockedKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalBlockedKeypad), findsNothing);
+        expect(
+          find.byKey(const ValueKey('inbox-quick-reply-tray')),
+          findsNothing,
+        );
+      },
+    );
+  });
 }

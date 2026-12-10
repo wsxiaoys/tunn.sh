@@ -1,33 +1,47 @@
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keyboard_bar_keys.dart';
 import 'package:vt/vt.dart';
 
+/// Callback that dispatches a special [VtKey] (with optional [shift] modifier)
+/// from [TerminalBlockedKeypad].
+typedef TerminalBlockedKeySender = void Function(VtKey key, {bool shift});
+
 /// Compact 2-row quick-reply keypad shown while an agent is blocked waiting
-/// for user input and the soft keyboard is down. Key taps send directly
-/// without summoning the soft keyboard.
+/// for user input. Key taps dispatch via callbacks without summoning the soft
+/// keyboard.
 class TerminalBlockedKeypad extends StatelessWidget {
   const TerminalBlockedKeypad({
-    required this.controller,
-    required this.focusNode,
     required this.palette,
     required this.brightness,
     required this.safePadding,
+    required this.onSendText,
+    required this.onSendKey,
     required this.onDismiss,
+    this.onSecondaryAction,
+    this.secondaryTooltip = 'Show keyboard',
+    this.secondaryIcon = Icons.keyboard_rounded,
+    this.secondaryKey = keyboardBarShowKeyboardKey,
+    this.dismissTooltip = 'Standard keys',
     super.key,
   });
 
-  final TerminalSessionController controller;
-  final FocusNode focusNode;
   final AppPalette palette;
   final Brightness brightness;
   final EdgeInsets safePadding;
+  final ValueChanged<String> onSendText;
+  final TerminalBlockedKeySender onSendKey;
   final VoidCallback onDismiss;
+  final VoidCallback? onSecondaryAction;
+  final String secondaryTooltip;
+  final IconData secondaryIcon;
+  final Key? secondaryKey;
+  final String dismissTooltip;
 
   @override
   Widget build(BuildContext context) {
+    final mutedColor = palette.mutedForegroundFor(brightness);
     return Padding(
       key: keyboardBarBlockedKeypadKey,
       padding: EdgeInsets.only(left: safePadding.left + 6),
@@ -45,20 +59,18 @@ class TerminalBlockedKeypad extends StatelessWidget {
                       brightness: brightness,
                       minWidth: 0,
                       horizontalPadding: 4,
-                      onPressed: () => controller.sendText(ch),
+                      onPressed: () => onSendText(ch),
                     ),
                   ),
                 const SizedBox(width: terminalKeyboardDockGap),
                 TerminalKeyboardChromeButton(
-                  key: keyboardBarShowKeyboardKey,
-                  tooltip: 'Show keyboard',
-                  icon: Icons.keyboard_rounded,
-                  color: palette.mutedForegroundFor(brightness),
-                  onPressed: () {
-                    if (focusNode.canRequestFocus) {
-                      focusNode.requestFocus();
-                    }
-                  },
+                  key: secondaryKey,
+                  tooltip: secondaryTooltip,
+                  icon: secondaryIcon,
+                  color: onSecondaryAction == null
+                      ? mutedColor.withValues(alpha: 0.35)
+                      : mutedColor,
+                  onPressed: onSecondaryAction,
                 ),
               ],
             ),
@@ -75,7 +87,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     brightness: brightness,
                     minWidth: 0,
                     horizontalPadding: 4,
-                    onPressed: () => controller.sendKey(VtKey.escape),
+                    onPressed: () => onSendKey(VtKey.escape),
                   ),
                 ),
                 Expanded(
@@ -85,9 +97,8 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     brightness: brightness,
                     minWidth: 0,
                     horizontalPadding: 4,
-                    onPressed: () => controller.sendKey(VtKey.tab),
-                    onLongPress: () =>
-                        controller.sendKey(VtKey.tab, shift: true),
+                    onPressed: () => onSendKey(VtKey.tab),
+                    onLongPress: () => onSendKey(VtKey.tab, shift: true),
                   ),
                 ),
                 Expanded(
@@ -98,7 +109,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     brightness: brightness,
                     minWidth: 0,
                     horizontalPadding: 4,
-                    onPressed: () => controller.sendText(' '),
+                    onPressed: () => onSendText(' '),
                   ),
                 ),
                 Expanded(
@@ -108,7 +119,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     palette: palette,
                     brightness: brightness,
                     minWidth: 0,
-                    onPressed: () => controller.sendKey(VtKey.arrowUp),
+                    onPressed: () => onSendKey(VtKey.arrowUp),
                   ),
                 ),
                 Expanded(
@@ -118,7 +129,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     palette: palette,
                     brightness: brightness,
                     minWidth: 0,
-                    onPressed: () => controller.sendKey(VtKey.arrowDown),
+                    onPressed: () => onSendKey(VtKey.arrowDown),
                   ),
                 ),
                 Expanded(
@@ -128,16 +139,16 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     palette: palette,
                     brightness: brightness,
                     minWidth: 0,
-                    onPressed: () => controller.sendKey(VtKey.enter),
+                    onPressed: () => onSendKey(VtKey.enter),
                   ),
                 ),
                 const SizedBox(width: terminalKeyboardDockGap),
                 TerminalKeyboardChromeButton(
                   key: keyboardBarExitBlockedKey,
-                  tooltip: 'Standard keys',
+                  tooltip: dismissTooltip,
                   icon: Icons.expand_more_rounded,
                   iconSize: terminalKeyboardToggleIconSize,
-                  color: palette.mutedForegroundFor(brightness),
+                  color: mutedColor,
                   onPressed: onDismiss,
                 ),
               ],
