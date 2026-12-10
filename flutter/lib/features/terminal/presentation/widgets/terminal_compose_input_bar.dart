@@ -2,6 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 
+/// Callback fired when the OS keyboard/clipboard inserts an image directly into
+/// [TerminalComposeInputBar] via [ContentInsertionConfiguration].
+typedef TerminalComposeImageInsertedCallback =
+    void Function(Uint8List bytes, String mimeType, String? uri);
+
 class TerminalComposeInputBar extends StatefulWidget {
   const TerminalComposeInputBar({
     required this.palette,
@@ -11,6 +16,7 @@ class TerminalComposeInputBar extends StatefulWidget {
     required this.onInsert,
     required this.modifiersArmed,
     required this.onModifierChord,
+    this.onImageInserted,
     super.key,
   });
 
@@ -34,6 +40,10 @@ class TerminalComposeInputBar extends StatefulWidget {
 
   /// Sends one typed character as a Ctrl/Alt chord and consumes the latch.
   final ValueChanged<String> onModifierChord;
+
+  /// Called when an image is pasted/inserted directly via the keyboard or
+  /// clipboard (invisible; adds no extra buttons to the compose bar).
+  final TerminalComposeImageInsertedCallback? onImageInserted;
 
   @override
   State<TerminalComposeInputBar> createState() =>
@@ -89,6 +99,29 @@ class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
                 minLines: 1,
                 maxLines: 4,
                 onSubmitted: (_) => _send(),
+                contentInsertionConfiguration: widget.onImageInserted == null
+                    ? null
+                    : ContentInsertionConfiguration(
+                        allowedMimeTypes: const <String>[
+                          'image/png',
+                          'image/jpeg',
+                          'image/webp',
+                          'image/gif',
+                          'image/heic',
+                        ],
+                        onContentInserted: (KeyboardInsertedContent content) {
+                          final data = content.data;
+                          if (content.hasData &&
+                              data != null &&
+                              data.isNotEmpty) {
+                            widget.onImageInserted!(
+                              data,
+                              content.mimeType,
+                              content.uri,
+                            );
+                          }
+                        },
+                      ),
                 inputFormatters: [
                   // Armed Ctrl/Alt: the next typed character is a shell chord,
                   // not text (Web mobile's input-line onBeforeInput). Send it and

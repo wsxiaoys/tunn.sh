@@ -3,6 +3,28 @@ import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 
+const Set<String> _editableImageExtensions = <String>{
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.heic',
+  '.bmp',
+};
+
+/// Returns true when [fileName] has a raster image extension that can be opened
+/// in the terminal image markup editor.
+bool isUploadImageFileName(String fileName) {
+  final lower = fileName.toLowerCase();
+  for (final ext in _editableImageExtensions) {
+    if (lower.endsWith(ext)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Formats a byte count for display: `532 B`, `1.4 MB`, `2.1 GB`.
 String formatUploadSize(int bytes) {
   if (bytes < 1024) {
@@ -62,6 +84,13 @@ class _TerminalUploadSheetState extends State<TerminalUploadSheet> {
   void initState() {
     super.initState();
     widget.controller.addListener(_handleControllerChanged);
+    if (widget.controller.phase == TerminalUploadPhase.success) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _handleControllerChanged();
+        }
+      });
+    }
   }
 
   @override
@@ -71,6 +100,13 @@ class _TerminalUploadSheetState extends State<TerminalUploadSheet> {
       oldWidget.controller.removeListener(_handleControllerChanged);
       _autoInserted = false;
       widget.controller.addListener(_handleControllerChanged);
+      if (widget.controller.phase == TerminalUploadPhase.success) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _handleControllerChanged();
+          }
+        });
+      }
     }
   }
 

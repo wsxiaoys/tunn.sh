@@ -1082,6 +1082,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         onOpenBrowserUrl: _openTerminalUrl,
         blockedTargets: _blockedTargets,
         onSelectBlockedTarget: _onSelectBlockedTarget,
+        screenshotEvents:
+            (widget.screenshotSignal ?? _defaultScreenshotSignal).onScreenshot,
       ),
     );
     _terminalRoute = route;

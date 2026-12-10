@@ -6,6 +6,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_la
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_blocked_keypad.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keyboard_bar_keys.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:vt/vt.dart';
 
 export 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart'
@@ -37,6 +38,8 @@ class TerminalKeyboardBar extends StatefulWidget {
     this.onOpenTabs,
     this.onDismissKeyboard,
     this.onUpload,
+    this.hasRecentScreenshot = false,
+    this.onUploadLongPress,
     super.key,
   });
 
@@ -65,6 +68,13 @@ class TerminalKeyboardBar extends StatefulWidget {
   /// Starts the phone-file upload flow for the active session; null hides the
   /// Upload key.
   final VoidCallback? onUpload;
+
+  /// Whether a fresh in-app screenshot is ready to mark up & upload on tap.
+  final bool hasRecentScreenshot;
+
+  /// Optional long-press action on the upload keycap (used to fall back to the
+  /// photo/file picker while [hasRecentScreenshot] is true).
+  final VoidCallback? onUploadLongPress;
 
   @override
   State<TerminalKeyboardBar> createState() => _TerminalKeyboardBarState();
@@ -147,6 +157,8 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   VoidCallback? get onOpenTabs => widget.onOpenTabs;
   VoidCallback? get onDismissKeyboard => widget.onDismissKeyboard;
   VoidCallback? get onUpload => widget.onUpload;
+  bool get hasRecentScreenshot => widget.hasRecentScreenshot;
+  VoidCallback? get onUploadLongPress => widget.onUploadLongPress;
 
   /// The dismiss-soft-keyboard button shows only while the keyboard is up, so
   /// the collapsed drawer toggle keeps its right-edge anchor when it is down.
@@ -503,12 +515,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           onPressed: _paste,
         );
       case TerminalKeyboardAction.upload:
-        return TerminalKeyboardKey(
-          icon: Icons.upload_file_rounded,
-          palette: palette,
-          brightness: brightness,
-          onPressed: onUpload == null ? null : () => onUpload!(),
-        );
+        return _buildUploadKey();
       case TerminalKeyboardAction.functionKeys:
         return TerminalKeyboardMenuKey<VtKey>(
           label: 'Fn',
@@ -542,6 +549,58 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           onPressed: () => _triggerAction(action),
         );
     }
+  }
+
+  Widget _buildUploadKey() {
+    final enabled = onUpload != null;
+    final screenshotReady = enabled && hasRecentScreenshot;
+    final keycapBg = terminalKeycapColor(palette, brightness);
+    final accent = palette.accentFor(brightness);
+    final iconColor = enabled
+        ? palette.foregroundFor(brightness)
+        : palette.mutedForegroundFor(brightness);
+    return Tooltip(
+      message: screenshotReady
+          ? 'Markup & upload recent screenshot'
+          : 'Upload image',
+      child: TerminalKeyboardKeySurface(
+        key: screenshotReady
+            ? const ValueKey('terminal-upload-screenshot-ready')
+            : null,
+        color: keycapBg,
+        onPressed: enabled ? () => onUpload!() : null,
+        onLongPress: screenshotReady ? onUploadLongPress : null,
+        child: Container(
+          height: terminalKeyboardKeyHeight,
+          constraints: const BoxConstraints(
+            minWidth: terminalKeyboardIconKeyMinWidth,
+          ),
+          alignment: Alignment.center,
+          decoration: terminalKeycapDecoration(palette, brightness),
+          child: Stack(
+            clipBehavior: Clip.none,
+            alignment: Alignment.center,
+            children: [
+              Icon(Icons.upload_file_rounded, color: iconColor, size: 20),
+              if (screenshotReady)
+                Positioned(
+                  top: -3,
+                  right: -4,
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: accent,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: keycapBg, width: 1.5),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _triggerAction(TerminalKeyboardAction action) {

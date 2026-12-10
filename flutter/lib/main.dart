@@ -487,7 +487,8 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 netcheckProbe: widget.netcheckProbe,
                 pingProbe: widget.pingProbe,
                 feedbackService: widget.feedbackService,
-                screenshotSignal: widget.screenshotSignal,
+                screenshotSignal:
+                    widget.screenshotSignal ?? _defaultScreenshotSignal,
                 onSendFeedback: _openFeedback,
                 relayHostKey: widget.roomController.relay.hostKey,
               );
