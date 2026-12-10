@@ -49,7 +49,6 @@ import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 /// Optional pre-constructed controllers that [AppShell] borrows from its parent
@@ -786,25 +785,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       widget.workspaceController.sessions.isNotEmpty ||
       _browserWorkspace.tabCount > 0;
 
-  TerminalSessionController? _sessionFor(RoomNode node) {
-    final hostId = widget.roomController.hostFor(node).id;
-    for (final session in widget.workspaceController.sessions) {
-      if (session.host.id == hostId) {
-        return session;
-      }
-    }
-    return null;
-  }
-
-  bool _isSessionLive(RoomNode node) => _sessionFor(node) != null;
-
-  void _endSession(RoomNode node) {
-    final session = _sessionFor(node);
-    if (session != null) {
-      unawaited(widget.workspaceController.close(session));
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final content = ListenableBuilder(
@@ -913,9 +893,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           RoomPage(
             controller: controller,
             hasOpenWork: _hasOpenWork,
-            sessionListenable: widget.workspaceController,
-            isSessionLive: _isSessionLive,
-            onEndSession: _endSession,
             palette: widget.themeController.palette,
             onOpenTerminal: _openTerminal,
             onOpenAppearance: _openAppearance,
