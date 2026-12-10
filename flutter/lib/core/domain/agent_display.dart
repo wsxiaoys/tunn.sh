@@ -134,8 +134,8 @@ class AgentRowDisplay {
   /// etc.) promoted because [title] was generic and `status.msg` was empty.
   final bool primaryIsBlockedFallback;
 
-  /// Secondary status line when [primaryText] holds a title or folder identity;
-  /// null when promoted to [primaryText] or when there is no status line.
+  /// Secondary status line when [primaryText] holds an explicit title; null
+  /// when promoted to [primaryText] or when there is no status line.
   final String? secondaryMsg;
 
   /// True when [secondaryMsg] is a carried-over `prev_msg`.
@@ -150,15 +150,11 @@ class AgentRowDisplay {
 ///
 /// When the harness icon (`app`) is present and [title] is generic/redundant
 /// with [app] (or a bare numbered tab id):
-/// 1. If an explicit status message exists, it is promoted to
-///    [AgentRowDisplay.primaryText].
+/// 1. If a status line exists, it is promoted to [AgentRowDisplay.primaryText].
 /// 2. Otherwise, if a folder name can be derived from [cwd], [cwdLabel], or a
 ///    non-numeric [workspaceLabel], that folder name replaces the generic app
-///    title so the row identifies the project instead of repeating the icon
-///    (keeping any blocked-kind fallback in [AgentRowDisplay.secondaryMsg]).
-/// 3. Otherwise, if a blocked-kind fallback exists, it is promoted to
-///    [AgentRowDisplay.primaryText]; else falls back to the raw title /
-///    [fallbackId].
+///    title so the row identifies the project instead of repeating the icon.
+/// 3. Otherwise, falls back to the raw title / [fallbackId].
 AgentRowDisplay resolveAgentRowDisplay({
   required String title,
   required String app,
@@ -178,10 +174,11 @@ AgentRowDisplay resolveAgentRowDisplay({
       status != null && status.isBlocked && status.msg.isEmpty;
 
   if (isGenericAgentTitle(rawTitle, app)) {
-    if (statusLine != null && !isBlockedFallback) {
+    if (statusLine != null) {
       return AgentRowDisplay(
         primaryText: statusLine,
         primaryIsPrevMsg: isPrevMsg,
+        primaryIsBlockedFallback: isBlockedFallback,
       );
     }
     final cwdBasename = _fallbackCwdBasename(
@@ -190,17 +187,7 @@ AgentRowDisplay resolveAgentRowDisplay({
       workspaceLabel: workspaceLabel,
     );
     if (cwdBasename.isNotEmpty) {
-      return AgentRowDisplay(
-        primaryText: cwdBasename,
-        secondaryMsg: statusLine,
-        secondaryIsBlockedFallback: isBlockedFallback,
-      );
-    }
-    if (statusLine != null) {
-      return AgentRowDisplay(
-        primaryText: statusLine,
-        primaryIsBlockedFallback: isBlockedFallback,
-      );
+      return AgentRowDisplay(primaryText: cwdBasename);
     }
   }
   return AgentRowDisplay(

@@ -156,7 +156,8 @@ class AgentListRow extends StatelessWidget {
       cwdLabel: agent.cwdLabel,
       primaryText: display.primaryText,
     );
-    final showSecondaryMsg = display.secondaryMsg != null;
+    final showSecondaryMsg =
+        display.secondaryMsg != null && !display.secondaryIsBlockedFallback;
 
     final baseTitleStyle = TunnListRow.titleStyleOf(context);
     final TextStyle? titleStyle;
