@@ -233,6 +233,10 @@ type directLink struct {
 	// netmon.Subscribe.
 	subscribeNetmon func(context.Context) (<-chan netmon.Change, func())
 
+	// acceptStreamErrs counts QUIC connections that closed/timed out before
+	// opening a first stream (observable seam for tests).
+	acceptStreamErrs atomic.Int64
+
 	closed    chan struct{}
 	closeOnce sync.Once
 }

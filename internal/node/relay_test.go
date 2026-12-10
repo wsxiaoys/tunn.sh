@@ -59,9 +59,9 @@ func TestRelaySpliceFlagsPassthrough(t *testing.T) {
 	aFlags := byte(proto.DirectFlagResume | proto.DirectFlagDiag)
 	// Both legs are rung 3 (token + flags in the SNI). Open both streams first
 	// so the pair attaches before either ack is read.
-	aConn := quicDial3(t, dlR, r.hostPriv, "resFlagA", aFlags)
+	aConn := quicDial(t, dlR, r.hostPriv, "resFlagA", aFlags)
 	aSt := openLeg(t, aConn)
-	bConn := quicDial3(t, dlR, r.hostPriv, "resFlagB", 0)
+	bConn := quicDial(t, dlR, r.hostPriv, "resFlagB", 0)
 	bSt := openLeg(t, bConn)
 
 	// Each ack carries the OTHER leg's flags.
@@ -155,7 +155,7 @@ func TestRelaySlotExpiry(t *testing.T) {
 		t.Fatalf("active slots = %d, want 1", got)
 	}
 
-	conn := quicDial3(t, dlR, r.hostPriv, "expA", 0)
+	conn := quicDial(t, dlR, r.hostPriv, "expA", 0)
 	st := openLeg(t, conn)
 	_ = st.SetDeadline(time.Now().Add(3 * time.Second))
 	if _, err := proto.ReadDirectAck(st); err == nil {

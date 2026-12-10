@@ -345,41 +345,10 @@ func TestEditNode(t *testing.T) {
 	}
 }
 
-// Editing a node also edits its note: the note row opens a full-width
-// dialog, and the value shows in the detail block after saving.
-func TestEditNodeNote(t *testing.T) {
-	t.Parallel()
-	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-	m.refresh()
-	m = send(m, keyPress("e"))
-	if m.focus != fieldName {
-		t.Fatalf("edit should focus the name, got %d", m.focus)
-	}
-	m = send(m, keyPress("tab"), keyPress(" "))
-	if m.mode != modeNote {
-		t.Fatalf("space on the note row should open the dialog, mode=%v", m.mode)
-	}
-	m = typeText(m, "gpu: training")
-	m = send(m, keyPress("enter"))
-	if m.mode != modeForm {
-		t.Fatalf("dialog should close on enter, mode=%v", m.mode)
-	}
-	m = send(m, keyPress("esc"))
-	if m.mode != modeNormal {
-		t.Fatalf("form still open: %q", m.formErr)
-	}
-	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != "gpu: training" {
-		t.Fatalf("note = %q", mem.Note)
-	}
-	if v := plain(m); !strings.Contains(v, "gpu: training") {
-		t.Errorf("note not shown in the TUI:\n%s", v)
-	}
-}
-
 // Editing an existing node auto-saves without needing enter on the edit screen:
-// renaming saves on tab/esc, and the note dialog saves on its single enter
-// (esc in the note dialog still cancels).
+// renaming saves on tab/esc, and the note dialog opens on space, saves on its
+// single enter, and shows in the detail block (esc in the note dialog still
+// cancels).
 func TestEditNodeAutoSaves(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
@@ -388,14 +357,20 @@ func TestEditNodeAutoSaves(t *testing.T) {
 
 	// Rename saves when tabbing off Name.
 	m = send(m, keyPress("e"))
+	if m.focus != fieldName {
+		t.Fatalf("edit should focus the name, got %d", m.focus)
+	}
 	m = typeText(m, "-1")
 	m = send(m, keyPress("tab"))
 	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Node {
 		t.Fatalf("rename not auto-saved on tab: %+v", mem)
 	}
 
-	// Note dialog saves on its single enter.
+	// Note dialog opens on space and saves on its single enter.
 	m = send(m, keyPress(" "))
+	if m.mode != modeNote {
+		t.Fatalf("space on the note row should open the dialog, mode=%v", m.mode)
+	}
 	m = typeText(m, "gpu: training box")
 	m = send(m, keyPress("enter"))
 	if m.mode != modeForm {
@@ -412,6 +387,9 @@ func TestEditNodeAutoSaves(t *testing.T) {
 	}
 	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" {
 		t.Fatalf("edits lost after form esc: %+v", mem)
+	}
+	if v := plain(m); !strings.Contains(v, "gpu: training box") {
+		t.Errorf("note not shown in the TUI:\n%s", v)
 	}
 
 	// Esc inside the note dialog still discards the edit.
@@ -1109,18 +1087,25 @@ func TestFilterNodes(t *testing.T) {
 	}
 }
 
-// The node detail block surfaces the node's edge region and NAT class.
-func TestNodeDetailRegionNAT(t *testing.T) {
+// The node detail block surfaces the node's edge region, NAT class, and uptime,
+// matching `ssh tunn.sh info` (`region · nat · up <dur>`, or subsets thereof).
+func TestNodeDetailEdgeRow(t *testing.T) {
 	t.Parallel()
-	m, ms := newTestModel(t, 100, 40)
+	m, ms := newTestModel(t, 120, 40)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 	mem := member(t, ms, m.roomID, "gpu")
+	m.now = time.Now()
+	since := m.now.Add(-3 * 24 * time.Hour)
+
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sjc", NAT: "cone", Since: since}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "edge") || !strings.Contains(got, "sjc · cone · up 3d") {
+		t.Errorf("region, nat and uptime:\n%s", got)
+	}
 
 	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sin", NAT: "cone"}
-	got := ansi.Strip(m.nodeDetail(mem, m.frameW()))
-	if !strings.Contains(got, "edge") || !strings.Contains(got, "sin · cone") {
-		t.Errorf("both set should render an edge row with region and nat:\n%s", got)
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "edge") || !strings.Contains(got, "sin · cone") || strings.Contains(got, "up ") {
+		t.Errorf("region and nat with no uptime:\n%s", got)
 	}
 
 	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sin"}
@@ -1131,6 +1116,16 @@ func TestNodeDetailRegionNAT(t *testing.T) {
 	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, NAT: "cone"}
 	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "nat: cone") {
 		t.Errorf("nat only should render nat:\n%s", got)
+	}
+
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Since: since}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "up 3d") || strings.Contains(got, " · ") {
+		t.Errorf("uptime only (no edge):\n%s", got)
+	}
+
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); strings.Contains(got, "edge") {
+		t.Errorf("a node with no edge info should have no edge row:\n%s", got)
 	}
 
 	m.online = map[string]mesh.NodeInfo{}
@@ -1268,35 +1263,5 @@ func TestFilterArrowNavigation(t *testing.T) {
 	m = send(m, keyPress("down"), keyPress("enter"))
 	if m.mode != modeNormal || m.cursor != 1 || m.query != "gpu" {
 		t.Fatalf("enter: mode=%v cursor=%d query=%q", m.mode, m.cursor, m.query)
-	}
-}
-
-// TestNodeDetailUptime: the edge row carries the node's uptime, matching
-// `ssh tunn.sh info` — `region · nat · up <dur>`, or just `up <dur>` when the
-// mesh reports no edge.
-func TestNodeDetailUptime(t *testing.T) {
-	t.Parallel()
-	m, ms := newTestModel(t, 120, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-	m.refresh()
-	mem := member(t, ms, m.roomID, "gpu")
-	m.now = time.Now()
-	since := m.now.Add(-3 * 24 * time.Hour)
-
-	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sjc", NAT: "cone", Since: since}
-	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "sjc · cone · up 3d") {
-		t.Errorf("region, nat and uptime:\n%s", got)
-	}
-	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Since: since}
-	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "up 3d") || strings.Contains(got, " · ") {
-		t.Errorf("uptime only (no edge):\n%s", got)
-	}
-	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sjc", NAT: "cone"}
-	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "sjc · cone") || strings.Contains(got, "up ") {
-		t.Errorf("an old node with no uptime should show just the edge:\n%s", got)
-	}
-	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key}
-	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); strings.Contains(got, "edge") {
-		t.Errorf("a node with no edge info should have no edge row:\n%s", got)
 	}
 }

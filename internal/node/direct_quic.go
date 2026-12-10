@@ -163,6 +163,7 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	defer cancel()
 	stream, err := conn.AcceptStream(sctx)
 	if err != nil {
+		d.acceptStreamErrs.Add(1)
 		return
 	}
 	if !ticketOnly {

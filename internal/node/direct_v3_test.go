@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +17,6 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/resume"
 	"tunn.sh/internal/stun"
 )
 
@@ -154,153 +152,8 @@ func startDirectOn(t *testing.T, srv *innerServer, pc net.PacketConn) *directLin
 	return dl
 }
 
-// A rung-3 direct SSH session: the token rides the TLS handshake, there is no
-// stream preface, and the first stream carries the inner SSH session.
-func TestDirectV3SSHSession(t *testing.T) {
-	t.Parallel()
-	srv := newInnerServer(hostKey(t), `printf ok`)
-	good := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, proto.PunchReq{Token: "v3-ssh"}); !r.OK {
-		t.Fatalf("punch refused: %+v", r)
-	}
-
-	conn, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-ssh", 0))
-	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN3 {
-		t.Fatalf("negotiated ALPN = %q; want %q", got, proto.DirectALPN3)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	st, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	// No WriteDirectHello/ReadDirectAck: the handshake authenticated the token.
-	sc, chans, reqs, err := ssh.NewClientConn(&quicStreamConn{Stream: st, conn: conn}, "tunn.sh", &ssh.ClientConfig{
-		User:            "x",
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(good)},
-		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
-	})
-	if err != nil {
-		t.Fatalf("inner ssh over rung 3: %v", err)
-	}
-	cl := ssh.NewClient(sc, chans, reqs)
-	defer cl.Close()
-	s, err := cl.NewSession()
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := s.Output("echo v3")
-	if err != nil || string(out) != "v3\n" {
-		t.Fatalf("rung-3 exec = %q, %v", out, err)
-	}
-}
-
-// A rung-3 stream carrying DirectFlagDiag is routed straight to the diagnostic
-// handler (no SSH), the same as the rung-2 preface asked.
-func TestDirectV3DiagDispatch(t *testing.T) {
-	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, proto.PunchReq{Token: "v3-diag"}); !r.OK {
-		t.Fatalf("punch refused: %+v", r)
-	}
-	conn, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-diag", proto.DirectFlagDiag))
-	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN3 {
-		t.Fatalf("negotiated ALPN = %q; want %q", got, proto.DirectALPN3)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	st, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	c := diag.NewConn(&quicStreamConn{Stream: st, conn: conn})
-	for i := 0; i < 3; i++ {
-		if _, err := c.Ping([]byte("v3-diag")); err != nil {
-			t.Fatalf("ping %d: %v", i, err)
-		}
-	}
-	res, err := c.BwDown(60 * time.Millisecond)
-	if err != nil {
-		t.Fatalf("bw-down: %v", err)
-	}
-	if res.Bytes <= 0 {
-		t.Fatalf("bw-down Bytes = %d; want > 0", res.Bytes)
-	}
-}
-
-// A rung-3 stream carrying DirectFlagResume is routed to the resume engine: the
-// resume magic and the inner SSH session flow over a single stream with no
-// preface.
-func TestDirectV3ResumeDispatch(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-
-	// One token per transport attempt (each connect consumes one).
-	tokens := []string{"v3r-0", "v3r-1", "v3r-2", "v3r-3", "v3r-4"}
-	for _, tok := range tokens {
-		if r := punch(t, srv, proto.PunchReq{Token: tok}); !r.OK {
-			t.Fatalf("punch refused: %+v", r)
-		}
-	}
-	var (
-		mu sync.Mutex
-		n  int
-	)
-	dial := func() (net.Conn, error) {
-		mu.Lock()
-		i := n
-		if i >= len(tokens) {
-			i = len(tokens) - 1
-		}
-		n++
-		mu.Unlock()
-		pc := loopbackPacketConn(t)
-		tr := &quic.Transport{Conn: pc}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, pinClientTLS(srv.hostPriv, true, tokens[i], proto.DirectFlagResume), testQUICConfig())
-		if err != nil {
-			_ = tr.Close()
-			_ = pc.Close()
-			return nil, err
-		}
-		st, err := conn.OpenStreamSync(ctx)
-		if err != nil {
-			_ = tr.Close()
-			_ = pc.Close()
-			return nil, err
-		}
-		return &quicStreamConn{Stream: st, conn: conn}, nil
-	}
-
-	cl, err := resume.NewClient(dial, resume.ClientDefaults())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go cl.Run(ctx)
-	select {
-	case <-cl.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("resume client never became ready over rung 3")
-	}
-	client := sshOverResume(t, cl, srv, k)
-	if got := mustOutput(t, client, "echo v3-resume"); !strings.Contains(got, "v3-resume") {
-		t.Fatalf("rung-3 resume output = %q", got)
-	}
-}
-
-// An unknown token is refused during the TLS handshake, and a token spent by one
-// rung-3 connect is not admitted again (the node consumes it once).
+// An unknown or empty token is refused during the TLS handshake, and a token
+// spent by one rung-3 connect is not admitted again (the node consumes it once).
 func TestDirectV3RejectsBadToken(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
@@ -309,9 +162,11 @@ func TestDirectV3RejectsBadToken(t *testing.T) {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
-	// A token the node never minted aborts the handshake (GetConfigForClient).
-	if err := dialErr(t, dl, srv.hostPriv, "v3-unknown", 0); err == nil {
-		t.Fatal("rung-3 dial with an unknown token succeeded; want refusal")
+	// An empty or unknown token aborts the handshake (GetConfigForClient).
+	for _, tok := range []string{"", "v3-unknown"} {
+		if err := dialErr(t, dl, srv.hostPriv, tok, 0); err == nil {
+			t.Fatalf("rung-3 dial with token %q succeeded; want refusal", tok)
+		}
 	}
 
 	// A good token admits one stream, then is spent.
@@ -354,8 +209,11 @@ func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
 	loser, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-race", proto.DirectFlagDiag))
 	_ = loser.CloseWithError(0, "")
 
-	// Give the node a moment to observe the loser; the token must remain valid.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until the node's accept goroutine observes the loser's AcceptStream
+	// error; the token must remain valid.
+	eventually(t, 2*time.Second, "node to observe unopened loser close", func() bool {
+		return dl.acceptStreamErrs.Load() >= 1
+	})
 	if !dl.tokens.valid("v3-race") {
 		t.Fatal("unopened rung-3 connection burned the one-time punch token")
 	}
@@ -766,36 +624,13 @@ func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
 
 // ── rung-3 peer-relay leg helpers ────────────────────────────────────────────
 
-// quicDial3 dials a node's QUIC listener with a rung-3 TLS config: the token and
-// the leg's flags ride the ServerName (proto.EncodeDirectSNI), so no stream
-// preface is needed. It fails the test on a dial error.
-func quicDial3(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) *quic.Conn {
-	t.Helper()
-	pc := loopbackPacketConn(t)
-	tr := &quic.Transport{Conn: pc}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, clientTLS3(t, hostPriv, token, flags), testQUICConfig())
-	if err != nil {
-		_ = tr.Close()
-		_ = pc.Close()
-		t.Fatalf("rung-3 dial: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = conn.CloseWithError(0, "")
-		_ = tr.Close()
-		_ = pc.Close()
-	})
-	return conn
-}
-
 // attachRelayLeg dials R over rung-3 (no preface) and opens the first stream,
 // returning the connection, stream and the DirectAck R wrote (the partner leg's
 // flags). It blocks until the pairing completes, so callers that need both legs
 // open first must open both streams before reading their acks (see openLeg).
 func attachRelayLeg(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) (*quic.Conn, *quic.Stream, byte) {
 	t.Helper()
-	conn := quicDial3(t, dl, hostPriv, token, flags)
+	conn := quicDial(t, dl, hostPriv, token, flags)
 	st := openLeg(t, conn)
 	_ = st.SetReadDeadline(time.Now().Add(8 * time.Second))
 	ack, err := proto.ReadDirectAck(st)

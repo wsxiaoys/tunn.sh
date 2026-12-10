@@ -29,6 +29,10 @@ var dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
 	return dialbridge.Start(cfg)
 }
 
+// dialBeforeOnLinkLock is an optional test hook called right before OnLink
+// acquires statusMu, letting tests synchronize without wall-clock sleeps.
+var dialBeforeOnLinkLock func()
+
 type dialEntry struct {
 	sess    dialSession
 	stopped atomic.Bool
@@ -108,6 +112,9 @@ func dialStart(
 			}
 		},
 		OnLink: func(up bool) {
+			if h := dialBeforeOnLinkLock; h != nil {
+				h()
+			}
 			statusMu.Lock()
 			defer statusMu.Unlock()
 			if statusClosed || entry.stopped.Load() {
