@@ -142,13 +142,32 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
     if (renderObject is! RenderRepaintBoundary) return null;
     if (!renderObject.hasSize || renderObject.size.isEmpty) return null;
 
+    if (renderObject.debugNeedsPaint) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return null;
+    }
+
+    const maxBytes = 2 * 1024 * 1024;
     final devicePixelRatio = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
-    final pixelRatio = math.min(math.max(devicePixelRatio, 1.0), 2.0);
+    final initialRatio = math.min(math.max(devicePixelRatio, 1.0), 2.0);
     try {
-      final image = await renderObject.toImage(pixelRatio: pixelRatio);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      return byteData?.buffer.asUint8List();
+      Future<Uint8List?> renderAt(double ratio) async {
+        final image = await renderObject.toImage(pixelRatio: ratio);
+        try {
+          final byteData = await image.toByteData(
+            format: ui.ImageByteFormat.png,
+          );
+          return byteData?.buffer.asUint8List();
+        } finally {
+          image.dispose();
+        }
+      }
+
+      final bytes = await renderAt(initialRatio);
+      if (bytes != null && bytes.length > maxBytes && initialRatio > 1.0) {
+        return await renderAt(1.0);
+      }
+      return bytes;
     } catch (_) {
       return null;
     }
@@ -268,7 +287,7 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
             const SizedBox(width: 8),
             Flexible(
               child: Text(
-                'Share feedback with screenshot?',
+                'Send feedback?',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall?.copyWith(
@@ -295,14 +314,17 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
               child: const Text('Share'),
             ),
             const SizedBox(width: 2),
-            IconButton(
-              key: const ValueKey('feedback-pill-dismiss'),
-              tooltip: 'Dismiss',
-              onPressed: onDismiss,
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.all(6),
-              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-              icon: Icon(Icons.close_rounded, size: 18, color: muted),
+            Semantics(
+              label: 'Dismiss',
+              button: true,
+              child: IconButton(
+                key: const ValueKey('feedback-pill-dismiss'),
+                onPressed: onDismiss,
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.all(6),
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                icon: Icon(Icons.close_rounded, size: 18, color: muted),
+              ),
             ),
           ],
         ),

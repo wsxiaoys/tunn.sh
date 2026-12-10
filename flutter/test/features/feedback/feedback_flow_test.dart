@@ -118,7 +118,7 @@ void main() {
         find.byKey(const ValueKey('feedback-screenshot-pill')),
         findsOneWidget,
       );
-      expect(find.text('Share feedback with screenshot?'), findsOneWidget);
+      expect(find.text('Send feedback?'), findsOneWidget);
 
       // Tap Share to open FeedbackSheet.
       await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
@@ -386,4 +386,45 @@ void main() {
     expect(find.byKey(const ValueKey('feedback-error-text')), findsOneWidget);
     expect(find.text('Upstream unavailable'), findsOneWidget);
   });
+
+  testWidgets(
+    'long-pressing dismiss pill inside MaterialApp.builder does not throw No Overlay',
+    (tester) async {
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      final navKey = GlobalKey<NavigatorState>();
+      addTearDown(signal.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          builder: (context, child) => FeedbackScreenshotHost(
+            enabled: true,
+            palette: AppPalette.tunn,
+            feedbackService: service,
+            screenshotSignal: signal,
+            navigatorKey: navKey,
+            captureOverride: () async => whitePng,
+            child: child ?? const SizedBox.shrink(),
+          ),
+          home: const Scaffold(body: Center(child: Text('Terminal content'))),
+        ),
+      );
+
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+
+      final dismiss = find.byKey(const ValueKey('feedback-pill-dismiss'));
+      expect(dismiss, findsOneWidget);
+
+      await tester.longPress(dismiss);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

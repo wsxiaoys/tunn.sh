@@ -11,6 +11,9 @@ const MAX_CONTACT_LENGTH = 200;
 const MAX_META_LENGTH = 4000;
 const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_DISCORD_FIELD_LENGTH = 1024;
+const MAX_SHORT_FIELD_LENGTH = 128;
+const MAX_DISCORD_EMBED_TOTAL = 6000;
+const EMBED_TITLE = "tunn.sh mobile feedback";
 
 const ALLOWED_IMAGE_EXT: Record<string, string> = {
   "image/png": "png",
@@ -46,8 +49,15 @@ function feedbackJsonResponse(body: Record<string, unknown>, status: number): Re
 }
 
 function truncateField(value: string, maxLen: number): string {
+  if (maxLen <= 0) return "";
   if (value.length <= maxLen) return value;
-  return `${value.slice(0, maxLen - 1)}…`;
+  const codePoints = Array.from(value);
+  let out = "";
+  for (const cp of codePoints) {
+    if (out.length + cp.length + 1 > maxLen) break;
+    out += cp;
+  }
+  return `${out}…`;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -171,48 +181,38 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
   }
 
   const fields: DiscordEmbedField[] = [];
+  let remainingBudget = MAX_DISCORD_EMBED_TOTAL - EMBED_TITLE.length - message.length;
+  const pushField = (name: string, rawValue: string, maxLen: number, inline: boolean) => {
+    const budgetForValue = Math.min(maxLen, remainingBudget - name.length);
+    if (budgetForValue < 2) return;
+    const value = truncateField(rawValue, budgetForValue);
+    if (!value) return;
+    fields.push({ name, value, inline });
+    remainingBudget -= name.length + value.length;
+  };
+
   const platformParts = [meta.platform, meta.osVersion].filter(Boolean);
   if (platformParts.length > 0) {
-    fields.push({
-      name: "Platform",
-      value: truncateField(platformParts.join(" "), MAX_DISCORD_FIELD_LENGTH),
-      inline: true,
-    });
+    pushField("Platform", platformParts.join(" "), MAX_SHORT_FIELD_LENGTH, true);
   }
   if (meta.appVersion || meta.buildNumber) {
     const appValue = meta.appVersion && meta.buildNumber
       ? `${meta.appVersion} (${meta.buildNumber})`
       : (meta.appVersion || meta.buildNumber || "");
-    fields.push({
-      name: "App",
-      value: truncateField(appValue, MAX_DISCORD_FIELD_LENGTH),
-      inline: true,
-    });
+    pushField("App", appValue, MAX_SHORT_FIELD_LENGTH, true);
   }
   if (meta.deviceModel) {
-    fields.push({
-      name: "Device",
-      value: truncateField(meta.deviceModel, MAX_DISCORD_FIELD_LENGTH),
-      inline: true,
-    });
+    pushField("Device", meta.deviceModel, MAX_SHORT_FIELD_LENGTH, true);
   }
   if (contact) {
-    fields.push({
-      name: "Contact",
-      value: truncateField(contact, MAX_DISCORD_FIELD_LENGTH),
-      inline: false,
-    });
+    pushField("Contact", contact, MAX_CONTACT_LENGTH, false);
   }
   if (meta.diagnostics) {
-    fields.push({
-      name: "Diagnostics",
-      value: truncateField(meta.diagnostics, MAX_DISCORD_FIELD_LENGTH),
-      inline: false,
-    });
+    pushField("Diagnostics", meta.diagnostics, MAX_DISCORD_FIELD_LENGTH, false);
   }
 
   const embed: Record<string, unknown> = {
-    title: "tunn.sh mobile feedback",
+    title: EMBED_TITLE,
     description: message,
     color: 0x161616,
     timestamp: new Date().toISOString(),

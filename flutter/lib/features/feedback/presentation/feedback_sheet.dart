@@ -474,20 +474,26 @@ class _ScreenshotPreviewCard extends StatelessWidget {
       ),
       child: Row(
         children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Image.memory(
-              bytes,
-              width: 64,
-              height: 92,
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              errorBuilder: (_, _, _) => Container(
+          Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: border),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(7),
+              child: Image.memory(
+                bytes,
                 width: 64,
                 height: 92,
-                color: border,
-                alignment: Alignment.center,
-                child: Icon(Icons.image_outlined, color: muted),
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, _, _) => Container(
+                  width: 64,
+                  height: 92,
+                  color: border,
+                  alignment: Alignment.center,
+                  child: Icon(Icons.image_outlined, color: muted),
+                ),
               ),
             ),
           ),
@@ -582,16 +588,22 @@ class _ScreenshotRedactionPageState extends State<ScreenshotRedactionPage> {
   }
 
   Future<void> _decodeImage() async {
-    final codec = await ui.instantiateImageCodec(widget.pngBytes);
-    final frame = await codec.getNextFrame();
-    codec.dispose();
-    if (!mounted) {
-      frame.image.dispose();
-      return;
+    try {
+      final codec = await ui.instantiateImageCodec(widget.pngBytes);
+      final frame = await codec.getNextFrame();
+      codec.dispose();
+      if (!mounted) {
+        frame.image.dispose();
+        return;
+      }
+      setState(() {
+        _image = frame.image;
+      });
+    } catch (_) {
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
     }
-    setState(() {
-      _image = frame.image;
-    });
   }
 
   Rect _fittedImageRect(Size canvasSize, ui.Image image) {

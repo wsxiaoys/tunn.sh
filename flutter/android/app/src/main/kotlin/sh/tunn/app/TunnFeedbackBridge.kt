@@ -3,6 +3,7 @@ package sh.tunn.app
 import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.annotation.RequiresApi
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -77,16 +78,8 @@ class TunnFeedbackBridge(private val activity: Activity) : EventChannel.StreamHa
         if (screenCaptureCallback != null) {
             return
         }
-        val callback = Activity.ScreenCaptureCallback {
+        screenCaptureCallback = Api34ScreenCapture.register(activity) {
             eventSink?.success(true)
-        }
-        try {
-            activity.registerScreenCaptureCallback(activity.mainExecutor, callback)
-            screenCaptureCallback = callback
-        } catch (_: SecurityException) {
-            screenCaptureCallback = null
-        } catch (_: RuntimeException) {
-            screenCaptureCallback = null
         }
     }
 
@@ -94,8 +87,27 @@ class TunnFeedbackBridge(private val activity: Activity) : EventChannel.StreamHa
         val cb = screenCaptureCallback ?: return
         screenCaptureCallback = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            Api34ScreenCapture.unregister(activity, cb)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private object Api34ScreenCapture {
+        fun register(activity: Activity, onCapture: () -> Unit): Any? {
+            val callback = Activity.ScreenCaptureCallback { onCapture() }
+            return try {
+                activity.registerScreenCaptureCallback(activity.mainExecutor, callback)
+                callback
+            } catch (_: SecurityException) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+
+        fun unregister(activity: Activity, callback: Any) {
             try {
-                activity.unregisterScreenCaptureCallback(cb as Activity.ScreenCaptureCallback)
+                activity.unregisterScreenCaptureCallback(callback as Activity.ScreenCaptureCallback)
             } catch (_: IllegalStateException) {
                 // Already unregistered or activity finishing.
             } catch (_: RuntimeException) {

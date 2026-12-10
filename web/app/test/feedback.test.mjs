@@ -186,4 +186,35 @@ describe("POST /app/feedback", () => {
     assert.ok(!text.includes("super-secret-token"));
     assert.ok(!text.includes("discord.example"));
   });
+
+  it("enforces Discord 6000-char total embed budget across max-length fields", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const req = makeFeedbackRequest({
+      message: "m".repeat(4000),
+      contact: "c".repeat(200),
+      meta: JSON.stringify({
+        platform: "ios",
+        osVersion: "18.2 " + "o".repeat(500),
+        appVersion: "1.5.0",
+        buildNumber: "b".repeat(500),
+        deviceModel: "d".repeat(500),
+        diagnostics: "x".repeat(2000),
+      }),
+    });
+
+    const resp = await worker.fetch(req, makeEnv());
+    assert.equal(resp.status, 200);
+    const payloadJson = JSON.parse(capturedForm.get("payload_json"));
+    const embed = payloadJson.embeds[0];
+    const totalChars =
+      embed.title.length +
+      embed.description.length +
+      (embed.fields || []).reduce((sum, f) => sum + f.name.length + f.value.length, 0);
+    assert.ok(totalChars <= 6000, `expected <= 6000, got ${totalChars}`);
+  });
 });
