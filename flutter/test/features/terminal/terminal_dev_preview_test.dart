@@ -255,7 +255,19 @@ void main() {
           ),
         );
 
+        expect(
+          find.byKey(TerminalDevPreviewOverlay.backButtonKey),
+          findsOneWidget,
+        );
         expect(find.byKey(TerminalDevPreviewOverlay.pillKey), findsOneWidget);
+        expect(
+          tester
+              .getTopLeft(find.byKey(TerminalDevPreviewOverlay.backButtonKey))
+              .dx,
+          lessThan(
+            tester.getTopLeft(find.byKey(TerminalDevPreviewOverlay.pillKey)).dx,
+          ),
+        );
         expect(find.text('workstation-a.tunn:5173'), findsOneWidget);
         expect(find.text('tunn.sh · Node Telemetry'), findsOneWidget);
         expect(find.text('14 ms'), findsOneWidget);
@@ -271,7 +283,7 @@ void main() {
         await tester.tap(
           find.byKey(TerminalDevPreviewOverlay.openInBrowserButtonKey),
         );
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.closeButtonKey));
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
         await tester.pump();
 
         expect(reloadCount, 1);
@@ -789,7 +801,7 @@ void main() {
 
   group('TerminalPage Dev Preview host integration', () {
     testWidgets(
-      'floats into TerminalFloatingDock alongside file cards, keeps preview alive via Offstage, restores, and dismisses cleanly',
+      'pushes a full-screen MaterialPageRoute, floats into TerminalFloatingDock alongside file cards, restores reusing bridge and queued comments, and dismisses cleanly',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -838,7 +850,6 @@ void main() {
                 final bridge = _FakeDevPreviewBridge(
                   initialUrl: initialUrl,
                   onUrlChanged: onUrlChanged,
-                  customView: const _StatefulCounterPreview(),
                 );
                 createdBridges.add(bridge);
                 return bridge;
@@ -863,22 +874,51 @@ void main() {
         await tester.tap(find.text('Preview'));
         await tester.pumpAndSettle();
 
-        // Increment state inside the preview body before minimizing.
-        expect(find.text('Counter: 0'), findsOneWidget);
-        await tester.tap(find.byKey(_StatefulCounterPreview.incrementKey));
-        await tester.pump();
-        expect(find.text('Counter: 1'), findsOneWidget);
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
+        final route = ModalRoute.of(
+          tester.element(find.byType(TerminalDevPreviewPage)),
+        );
+        expect(route, isA<MaterialPageRoute<bool>>());
+        expect(createdBridges.length, 1);
 
-        // Minimize via float button -> starts tucked in edge handle; tap handle to expand.
+        // Bridge URL changes reactively update the top-bar host pill.
+        createdBridges.single.onUrlChanged?.call(
+          'http://workstation-a.tunn:5174/settings',
+        );
+        await tester.pump();
+        expect(find.text('workstation-a.tunn:5174'), findsOneWidget);
+
+        // Queue a comment before floating to verify comments survive float/restore.
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(TerminalDevPreviewOverlay.inlineCommentInputKey),
+          'Keep this queued across float',
+        );
+        await tester.tap(
+          find.byKey(TerminalDevPreviewOverlay.inlineCommentSubmitKey),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(TerminalDevPreviewOverlay.commentsTrayTriggerKey),
+          findsOneWidget,
+        );
+
+        // Minimize via float button -> pops route back to terminal, starts
+        // tucked in edge handle; tap handle to expand.
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
         await tester.pumpAndSettle();
 
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(createdBridges.single.disposeCount, 0);
         expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
 
         final previewId = TerminalFloatingItem.idForDevPreview(
-          'workstation-a.tunn:5173',
+          'workstation-a.tunn:5174',
         );
         expect(
           find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
@@ -890,18 +930,20 @@ void main() {
         );
         expect(find.text('HMR'), findsOneWidget);
 
-        final offstage = tester.widget<Offstage>(
-          find.byKey(TerminalPage.devPreviewOffstageKey),
-        );
-        expect(offstage.offstage, isTrue);
-
-        // Restore by tapping the Dev Preview PiP card; counter state is
-        // preserved and the file card remains floated.
+        // Restore by tapping the Dev Preview PiP card; bridge is reused,
+        // queued comments are preserved, and the file card remains floated.
         await tester.tap(
           find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
         );
         await tester.pumpAndSettle();
 
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
+        expect(createdBridges.length, 1);
+        expect(createdBridges.single.disposeCount, 0);
+        expect(
+          find.byKey(TerminalDevPreviewOverlay.commentsTrayTriggerKey),
+          findsOneWidget,
+        );
         expect(
           find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
           findsNothing,
@@ -914,7 +956,6 @@ void main() {
           workspace.floatingWindows.itemsForNode('workstation-a').single.id,
           fileId,
         );
-        expect(find.text('Counter: 1'), findsOneWidget);
 
         // Float again, expand the edge handle, and dismiss the Dev Preview PiP
         // card -> bridge disposed, file card preserved.
@@ -929,13 +970,166 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(createdBridges.single.disposeCount, 1);
-        expect(
-          find.byKey(TerminalPage.devPreviewOffstageKey),
-          findsNothing,
-        );
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
         expect(
           workspace.floatingWindows.itemsForNode('workstation-a').single.id,
           fileId,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'leading Back button pops the Dev Preview route and disposes the bridge',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(TrackableTerminalSession()),
+        );
+        addTearDown(workspace.dispose);
+        final sessionController = workspace.open(
+          buildHost('workstation-a').copyWith(name: 'workstation-a'),
+        );
+
+        final createdBridges = <_FakeDevPreviewBridge>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: FakeSftpRepository(
+                FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
+              ),
+              onOpenBrowserUrl: (_) {},
+              devPreviewBridgeFactory: ({
+                required String initialUrl,
+                required ValueChanged<String>? onUrlChanged,
+              }) {
+                final bridge = _FakeDevPreviewBridge(
+                  initialUrl: initialUrl,
+                  onUrlChanged: onUrlChanged,
+                );
+                createdBridges.add(bridge);
+                return bridge;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        sessionController.writeTerminal(
+          'Server ready at http://localhost:5173/dashboard\r\n',
+        );
+        await tester.pump();
+        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(22, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
+        expect(createdBridges.single.disposeCount, 0);
+
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(createdBridges.single.disposeCount, 1);
+        expect(
+          workspace.floatingWindows.hasItemsForNode('workstation-a'),
+          isFalse,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'system/swipe back (Navigator.maybePop) pops Dev Preview and disposes the bridge',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(TrackableTerminalSession()),
+        );
+        addTearDown(workspace.dispose);
+        final sessionController = workspace.open(
+          buildHost('workstation-a').copyWith(name: 'workstation-a'),
+        );
+
+        final createdBridges = <_FakeDevPreviewBridge>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: FakeSftpRepository(
+                FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
+              ),
+              onOpenBrowserUrl: (_) {},
+              devPreviewBridgeFactory: ({
+                required String initialUrl,
+                required ValueChanged<String>? onUrlChanged,
+              }) {
+                final bridge = _FakeDevPreviewBridge(
+                  initialUrl: initialUrl,
+                  onUrlChanged: onUrlChanged,
+                );
+                createdBridges.add(bridge);
+                return bridge;
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        sessionController.writeTerminal(
+          'Server ready at http://localhost:5173/dashboard\r\n',
+        );
+        await tester.pump();
+        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(22, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
+        expect(createdBridges.single.disposeCount, 0);
+
+        final navigator = Navigator.of(
+          tester.element(find.byType(TerminalDevPreviewPage)),
+        );
+        final popped = await navigator.maybePop();
+        expect(popped, isTrue);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(createdBridges.single.disposeCount, 1);
+        expect(
+          workspace.floatingWindows.hasItemsForNode('workstation-a'),
+          isFalse,
         );
         expect(tester.takeException(), isNull);
       },
@@ -1520,10 +1714,12 @@ void main() {
         expect(find.byKey(_FakeDevPreviewBridge.viewKey), findsOneWidget);
         expect(find.text('box.tunn:5173'), findsOneWidget);
 
-        // Minimize into #756 TerminalFloatingDock with snapshot + Offstage alive.
+        // Minimize into #756 TerminalFloatingDock with snapshot + bridge alive.
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
         await tester.pumpAndSettle();
 
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(createdBridges.single.disposeCount, 0);
         expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
@@ -1537,19 +1733,12 @@ void main() {
         expect(floated.isDevPreview, isTrue);
         expect(floated.cachedImageBytes, fakePng);
 
-        final offstageWhileFloated = tester.widget<Offstage>(
-          find.byKey(TerminalPage.devPreviewOffstageKey),
-        );
-        expect(offstageWhileFloated.offstage, isTrue);
-
         // Restore by tapping the PiP card.
         await tester.tap(find.byKey(TerminalFloatingDock.cardKeyFor(previewId)));
         await tester.pumpAndSettle();
 
-        final offstageAfterRestore = tester.widget<Offstage>(
-          find.byKey(TerminalPage.devPreviewOffstageKey),
-        );
-        expect(offstageAfterRestore.offstage, isFalse);
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
+        expect(createdBridges.length, 1);
         expect(workspace.floatingWindows.hasItemsForNode('box'), isFalse);
 
         // Send a unified comment queue containing text + screenshot bytes via
@@ -1583,13 +1772,8 @@ void main() {
         final uploadedPath = fakeSftp.writtenFiles.keys.single;
         expect(uploadedPath, endsWith('.png'));
 
-        // Dev Preview minimized into PiP dock.
-        expect(
-          tester
-              .widget<Offstage>(find.byKey(TerminalPage.devPreviewOffstageKey))
-              .offstage,
-          isTrue,
-        );
+        // Dev Preview popped and minimized into PiP dock.
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
         expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
@@ -1684,12 +1868,7 @@ void main() {
 
         expect(sent, isFalse);
         expect(terminalSession.sent, isEmpty);
-        expect(
-          tester
-              .widget<Offstage>(find.byKey(TerminalPage.devPreviewOffstageKey))
-              .offstage,
-          isFalse,
-        );
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
         expect(find.textContaining('boom'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
@@ -1771,18 +1950,11 @@ void main() {
         final bridgeA = createdBridges.single;
 
         // Switch active terminal session to node B while node A's Dev Preview
-        // remains open (offstaged because node != active).
+        // route remains open.
         workspace.activate(sessionB);
         await tester.pumpAndSettle();
 
-        expect(
-          tester
-              .widget<Offstage>(find.byKey(TerminalPage.devPreviewOffstageKey))
-              .offstage,
-          isTrue,
-        );
-
-        // Fire OS screenshot event while viewing node B.
+        // Fire OS screenshot event while active session is node B.
         screenshotController.add(null);
         await tester.pump(const Duration(milliseconds: 100));
 
@@ -1798,7 +1970,6 @@ class _FakeDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
     required this.initialUrl,
     this.onUrlChanged,
     this.snapshotBytes,
-    this.customView,
   });
 
   static const Key viewKey = Key('fake_dev_preview_bridge_view');
@@ -1806,7 +1977,6 @@ class _FakeDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
   final String initialUrl;
   final ValueChanged<String>? onUrlChanged;
   final Uint8List? snapshotBytes;
-  final Widget? customView;
 
   final List<String> loadedUrls = <String>[];
   final List<bool> pickerHistory = <bool>[];
@@ -1819,12 +1989,11 @@ class _FakeDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
 
   @override
   Widget buildView(BuildContext context) {
-    return customView ??
-        ColoredBox(
-          key: viewKey,
-          color: const Color(0xFF101418),
-          child: Center(child: Text('Live WebView: $initialUrl')),
-        );
+    return ColoredBox(
+      key: viewKey,
+      color: const Color(0xFF101418),
+      child: Center(child: Text('Live WebView: $initialUrl')),
+    );
   }
 
   @override
@@ -1863,36 +2032,5 @@ class _FakeDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
   @override
   Future<void> dispose() async {
     disposeCount++;
-  }
-}
-
-class _StatefulCounterPreview extends StatefulWidget {
-  const _StatefulCounterPreview();
-
-  static const Key incrementKey = Key('stateful_counter_preview_increment');
-
-  @override
-  State<_StatefulCounterPreview> createState() =>
-      _StatefulCounterPreviewState();
-}
-
-class _StatefulCounterPreviewState extends State<_StatefulCounterPreview> {
-  int _count = 0;
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text('Counter: $_count'),
-          TextButton(
-            key: _StatefulCounterPreview.incrementKey,
-            onPressed: () => setState(() => _count++),
-            child: const Text('Increment'),
-          ),
-        ],
-      ),
-    );
   }
 }

@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
@@ -24,13 +24,112 @@ class TerminalDevPreviewInlineDraft {
   final TerminalDevPreviewCommentTargetKind targetKind;
 }
 
-/// Full-screen, ultra-minimal in-terminal Dev Preview overlay mock.
+/// Pushes [TerminalDevPreviewPage] as a full-screen [MaterialPageRoute] with
+/// native edge swipe-back and Android system back support.
+///
+/// Returns `true` when popped via **Float** (minimized to PiP dock), or
+/// `false` when popped via the leading Back (`←`) button, iOS edge swipe-back,
+/// or Android system back.
+Future<bool> showTerminalDevPreview({
+  required BuildContext context,
+  required ValueListenable<TerminalDevPreviewSession> sessionListenable,
+  required AppPalette palette,
+  required Brightness brightness,
+  TerminalDevPreviewWebViewBridge? bridge,
+  Widget? previewBody,
+  VoidCallback? onReload,
+  VoidCallback? onFloat,
+  VoidCallback? onOpenInBrowser,
+  FutureOr<bool> Function(List<TerminalDevPreviewComment> comments)?
+  onSendComments,
+  Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot,
+  ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
+}) async {
+  final minimized = await Navigator.of(context).push<bool>(
+    MaterialPageRoute<bool>(
+      builder: (_) => TerminalDevPreviewPage(
+        sessionListenable: sessionListenable,
+        palette: palette,
+        brightness: brightness,
+        bridge: bridge,
+        previewBody: previewBody,
+        onReload: onReload,
+        onFloat: onFloat,
+        onOpenInBrowser: onOpenInBrowser,
+        onSendComments: onSendComments,
+        onCaptureScreenshot: onCaptureScreenshot,
+        onCommentsChanged: onCommentsChanged,
+      ),
+    ),
+  );
+  return minimized ?? false;
+}
+
+/// Full-screen route hosting [TerminalDevPreviewOverlay] and reactively
+/// rebuilding its top-bar session state from [sessionListenable].
+class TerminalDevPreviewPage extends StatelessWidget {
+  const TerminalDevPreviewPage({
+    required this.sessionListenable,
+    required this.palette,
+    required this.brightness,
+    this.bridge,
+    this.previewBody,
+    this.onReload,
+    this.onFloat,
+    this.onOpenInBrowser,
+    this.onSendComments,
+    this.onCaptureScreenshot,
+    this.onCommentsChanged,
+    super.key,
+  });
+
+  final ValueListenable<TerminalDevPreviewSession> sessionListenable;
+  final AppPalette palette;
+  final Brightness brightness;
+  final TerminalDevPreviewWebViewBridge? bridge;
+  final Widget? previewBody;
+  final VoidCallback? onReload;
+  final VoidCallback? onFloat;
+  final VoidCallback? onOpenInBrowser;
+  final FutureOr<bool> Function(List<TerminalDevPreviewComment> comments)?
+  onSendComments;
+  final Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot;
+  final ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: palette.canvasFor(brightness),
+      body: ValueListenableBuilder<TerminalDevPreviewSession>(
+        valueListenable: sessionListenable,
+        builder: (context, session, _) {
+          return TerminalDevPreviewOverlay(
+            session: session,
+            palette: palette,
+            brightness: brightness,
+            bridge: bridge,
+            previewBody: previewBody,
+            onReload: onReload,
+            onFloat: onFloat,
+            onOpenInBrowser: onOpenInBrowser,
+            onClose: () => unawaited(Navigator.of(context).maybePop(false)),
+            onSendComments: onSendComments,
+            onCaptureScreenshot: onCaptureScreenshot,
+            onCommentsChanged: onCommentsChanged,
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Full-screen, ultra-minimal in-terminal Dev Preview view.
 ///
 /// Designed for mobile-first visual UI, layout, and copy inspection of dev
 /// servers detected via #720:
-/// - Minimal top bar with `<node>.tunn:<port>` pill, live HMR indicator,
-///   reload, minimize-to-float (#756 `TerminalFloatingDock` with `Offstage`),
-///   open-in-browser, and close actions.
+/// - Minimal top bar with a leading Back (`←`) button, `<node>.tunn:<port>`
+///   pill with live HMR indicator, reload, minimize-to-float (#756
+///   `TerminalFloatingDock`), and open-in-browser actions.
 /// - Full-bleed preview canvas accepting an optional live WebView [previewBody]
 ///   or falling back to a crisp local mock web app canvas with selectable copy,
 ///   explicit element inspection, and inline comment pin badges.
@@ -55,16 +154,17 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
     this.onClose,
     this.onSendComments,
     this.onCaptureScreenshot,
+    this.onCommentsChanged,
     super.key,
   });
 
+  static const Key backButtonKey = Key('terminal_dev_preview_back');
   static const Key pillKey = Key('terminal_dev_preview_pill');
   static const Key reloadButtonKey = Key('terminal_dev_preview_reload');
   static const Key floatButtonKey = Key('terminal_dev_preview_float');
   static const Key openInBrowserButtonKey = Key(
     'terminal_dev_preview_open_in_browser',
   );
-  static const Key closeButtonKey = Key('terminal_dev_preview_close');
   static const Key commentButtonKey = Key('terminal_dev_preview_comment');
   static const Key elementPickerButtonKey = Key(
     'terminal_dev_preview_element_picker',
@@ -126,8 +226,8 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
 
   final VoidCallback? onReload;
 
-  /// Minimizes the overlay into the edge-docked floating window (#756
-  /// `TerminalFloatingDock`) while keeping the WebView alive via `Offstage`.
+  /// Minimizes the preview into the edge-docked floating window (#756
+  /// `TerminalFloatingDock`) while keeping the live WebView bridge alive.
   final VoidCallback? onFloat;
 
   final VoidCallback? onOpenInBrowser;
@@ -143,6 +243,10 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   /// (#759). If omitted in mock mode, appends a realistic mock screenshot
   /// comment directly into the unified queue.
   final Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot;
+
+  /// Optional callback invoked whenever the queued inline comments change so
+  /// a hosting route can preserve comments across float/restore.
+  final ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged;
 
   @override
   State<TerminalDevPreviewOverlay> createState() =>
@@ -340,14 +444,21 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     });
   }
 
+  void _notifyCommentsChanged() {
+    widget.onCommentsChanged?.call(
+      List<TerminalDevPreviewComment>.unmodifiable(_comments),
+    );
+  }
+
   void _commitDraft({bool sendImmediately = false}) {
     if (sendImmediately && _sendingComments) return;
     final draft = _activeDraft;
     if (draft == null) return;
     final trimmed = _commentController.text.trim();
     List<TerminalDevPreviewComment>? toSend;
+    final addedComment = trimmed.isNotEmpty;
     setState(() {
-      if (trimmed.isNotEmpty) {
+      if (addedComment) {
         _comments = <TerminalDevPreviewComment>[
           ..._comments,
           TerminalDevPreviewComment(
@@ -366,6 +477,9 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
         toSend = List<TerminalDevPreviewComment>.unmodifiable(_comments);
       }
     });
+    if (addedComment) {
+      _notifyCommentsChanged();
+    }
     if (toSend != null) {
       unawaited(_dispatchSendComments(toSend!));
     }
@@ -423,6 +537,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
         _commentsTrayOpen = false;
       }
     });
+    _notifyCommentsChanged();
   }
 
   Future<void> _handleCaptureScreenshot() async {
@@ -443,6 +558,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
         _elementPickerActive = false;
         _highlightedElementSelector = null;
       });
+      _notifyCommentsChanged();
       return;
     }
 
@@ -461,6 +577,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       _elementPickerActive = false;
       _highlightedElementSelector = null;
     });
+    _notifyCommentsChanged();
   }
 
   Future<void> _dispatchSendComments(
@@ -489,6 +606,9 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
             _commentController.clear();
           }
         });
+        if (sent) {
+          _notifyCommentsChanged();
+        }
       }
     }
   }
@@ -517,12 +637,12 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
             session: widget.session,
             palette: widget.palette,
             brightness: widget.brightness,
+            onBack: widget.onClose,
             onReload: widget.bridge != null || widget.onReload != null
                 ? _handleReload
                 : null,
             onFloat: widget.onFloat == null ? null : _handleFloat,
             onOpenInBrowser: widget.onOpenInBrowser,
-            onClose: widget.onClose,
           ),
           Expanded(
             child: Stack(
@@ -664,19 +784,19 @@ class _DevPreviewTopBar extends StatelessWidget {
     required this.session,
     required this.palette,
     required this.brightness,
+    required this.onBack,
     required this.onReload,
     required this.onFloat,
     required this.onOpenInBrowser,
-    required this.onClose,
   });
 
   final TerminalDevPreviewSession session;
   final AppPalette palette;
   final Brightness brightness;
+  final VoidCallback? onBack;
   final VoidCallback? onReload;
   final VoidCallback? onFloat;
   final VoidCallback? onOpenInBrowser;
-  final VoidCallback? onClose;
 
   @override
   Widget build(BuildContext context) {
@@ -697,9 +817,17 @@ class _DevPreviewTopBar extends StatelessWidget {
         child: SizedBox(
           height: 46,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
+            padding: const EdgeInsets.fromLTRB(6, 0, 10, 0),
             child: Row(
               children: [
+                _TopBarIconButton(
+                  buttonKey: TerminalDevPreviewOverlay.backButtonKey,
+                  icon: Icons.arrow_back_rounded,
+                  tooltip: 'Back',
+                  color: foreground,
+                  onPressed: onBack,
+                ),
+                const SizedBox(width: 4),
                 Expanded(
                   child: Align(
                     alignment: Alignment.centerLeft,
@@ -755,7 +883,7 @@ class _DevPreviewTopBar extends StatelessWidget {
                   onPressed: onReload,
                 ),
                 // Plugs into #756 `TerminalFloatingDock` and keeps the WebView
-                // alive via `Offstage` so HMR never drops.
+                // bridge alive so HMR never drops.
                 _TopBarIconButton(
                   buttonKey: TerminalDevPreviewOverlay.floatButtonKey,
                   icon: Icons.picture_in_picture_alt_rounded,
@@ -769,13 +897,6 @@ class _DevPreviewTopBar extends StatelessWidget {
                   tooltip: 'Open in Browser tab',
                   color: muted,
                   onPressed: onOpenInBrowser,
-                ),
-                _TopBarIconButton(
-                  buttonKey: TerminalDevPreviewOverlay.closeButtonKey,
-                  icon: Icons.close_rounded,
-                  tooltip: 'Close preview',
-                  color: foreground,
-                  onPressed: onClose,
                 ),
               ],
             ),
