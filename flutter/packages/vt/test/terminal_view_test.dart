@@ -976,5 +976,55 @@ void main() {
         expect(tester.testTextInput.isVisible, isFalse);
       },
     );
+
+    testWidgets(
+      'closing keyboard during active IME composition resets composing so hardware keys still work',
+      (tester) async {
+        final terminal = VtTerminal(cols: 40, rows: 10);
+        final focusNode = FocusNode();
+        final viewKey = GlobalKey<VtTerminalViewState>();
+        final emitted = <Uint8List>[];
+        addTearDown(() {
+          focusNode.dispose();
+          terminal.dispose();
+        });
+
+        await tester.pumpWidget(
+          _wrap(
+            VtTerminalView(
+              terminal,
+              key: viewKey,
+              focusNode: focusNode,
+              autoResize: false,
+              deleteDetection: true,
+              onInput: emitted.add,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await tester.tap(find.byType(VtTerminalView));
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump();
+
+        // Enter active IME composition, then close the soft keyboard while focused.
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: '  ni',
+            selection: TextSelection.collapsed(offset: 4),
+            composing: TextRange(start: 2, end: 4),
+          ),
+        );
+        await tester.pump();
+        viewKey.currentState!.closeKeyboard();
+        await tester.pump();
+        expect(focusNode.hasFocus, isTrue);
+
+        // Hardware key must not be stuck blocked by stale composing state.
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+        await tester.pump();
+        expect(emitted.map(utf8.decode).toList(), ['a']);
+      },
+    );
   });
 }

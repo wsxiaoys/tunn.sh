@@ -90,13 +90,16 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
       widget.focusNode.addListener(_onFocusChange);
     }
 
+    final wasAttached = hasInputConnection;
     if (!_shouldCreateInputConnection ||
         (focusNodeChanged && !widget.focusNode.hasFocus)) {
       _closeInputConnectionIfNeeded();
     } else if ((oldWidget.readOnly || focusNodeChanged) &&
         widget.focusNode.hasFocus) {
       _openInputConnection();
-    } else if (hasInputConnection) {
+    }
+
+    if (wasAttached && hasInputConnection) {
       final configChanged =
           widget.inputType != oldWidget.inputType ||
           widget.inputAction != oldWidget.inputAction ||
@@ -159,11 +162,19 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     }
   }
 
+  void _clearComposingIfNeeded() {
+    if (_isComposing(_currentEditingState)) {
+      widget.onComposing?.call(null);
+    }
+    _currentEditingState = _initEditingState;
+  }
+
   void _closeInputConnectionIfNeeded() {
     if (_connection != null && _connection!.attached) {
       _connection!.close();
     }
     _connection = null;
+    _clearComposingIfNeeded();
   }
 
   KeyEventResult _onKeyEvent(FocusNode focusNode, KeyEvent event) {
@@ -220,7 +231,9 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     if (!_isComposing(_currentEditingState) &&
         _currentEditingState != _initEditingState) {
       _currentEditingState = _initEditingState;
-      _connection?.setEditingState(_initEditingState);
+      if (hasInputConnection) {
+        _connection!.setEditingState(_initEditingState);
+      }
     }
   }
 
@@ -238,6 +251,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
   @override
   void connectionClosed() {
     _connection = null;
+    _clearComposingIfNeeded();
   }
 
   @override

@@ -756,7 +756,7 @@ void main() {
       await tester.pump();
       expect(tester.testTextInput.isVisible, isFalse);
 
-      await tester.tap(find.byType(VtTerminalView));
+      await tester.tap(find.byType(TerminalSurface));
       await tester.pump(const Duration(milliseconds: 400));
       await tester.pump();
       expect(tester.testTextInput.isVisible, isTrue);
@@ -802,7 +802,7 @@ void main() {
       expect(find.byType(TextField), findsOneWidget);
       expect(tester.testTextInput.isVisible, isFalse);
 
-      await tester.tap(find.byType(VtTerminalView));
+      await tester.tap(find.byType(TerminalSurface));
       await tester.pump(const Duration(milliseconds: 400));
       await tester.pump();
 
