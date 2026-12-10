@@ -37,6 +37,7 @@ Future<void> showTerminalFilesPanel({
   ValueChanged<String>? onOpenLink,
   ValueChanged<String>? onOpenNewTabInDirectory,
   ValueChanged<String>? onInsertPath,
+  FutureOr<bool> Function(String prompt, int commentCount)? onSendComments,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
 }) {
   Widget buildPanel({ScrollController? scrollController}) => TerminalFilesPanel(
@@ -48,6 +49,7 @@ Future<void> showTerminalFilesPanel({
     onOpenLink: onOpenLink,
     onOpenNewTabInDirectory: onOpenNewTabInDirectory,
     onInsertPath: onInsertPath,
+    onSendComments: onSendComments,
     onFloatItem: onFloatItem,
   );
 
@@ -110,6 +112,7 @@ class TerminalFilesPanel extends StatefulWidget {
     this.onOpenLink,
     this.onOpenNewTabInDirectory,
     this.onInsertPath,
+    this.onSendComments,
     this.onFloatItem,
     super.key,
   });
@@ -136,6 +139,11 @@ class TerminalFilesPanel extends StatefulWidget {
   /// Receives a shell-quoted path when the user inserts a file or folder path.
   /// When null, falls back to sending `'$quoted '` directly to [session].
   final ValueChanged<String>? onInsertPath;
+
+  /// Receives formatted inline comments when the user sends queued comments
+  /// from a file or diff viewer to the active terminal agent.
+  final FutureOr<bool> Function(String prompt, int commentCount)?
+  onSendComments;
 
   /// Minimizes a standalone file or diff viewer opened from this panel into an
   /// edge-docked floating window.
@@ -194,6 +202,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       path: path,
       onOpenLink: widget.onOpenLink,
       onInsertPath: _deliverInsertPath,
+      onSendComments: widget.onSendComments,
       onFloatItem: widget.onFloatItem,
     );
     if (inserted && mounted) {
@@ -228,6 +237,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       relativePath: change.path,
       staged: staged,
       onInsertPath: _deliverInsertPath,
+      onSendComments: widget.onSendComments,
       onFloatItem: widget.onFloatItem,
     );
     if (inserted && mounted) {

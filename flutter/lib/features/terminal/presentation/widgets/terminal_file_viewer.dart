@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,8 @@ import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
 
 /// Files larger than this are not previewed at all.
 const int previewMaxBytes = 16 << 20;
@@ -60,8 +63,25 @@ bool looksBinary(Uint8List bytes) {
   return false;
 }
 
-/// Snapshot of a [TerminalFileViewer]'s reading position and loaded content,
-/// captured when minimizing the viewer to an edge-docked floating window.
+String _compactDraftLabel(String raw, {int maxChars = 64}) {
+  final collapsed = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (collapsed.length <= maxChars) {
+    return collapsed;
+  }
+  return '${collapsed.substring(0, maxChars)}…';
+}
+
+double _estimateLineWidth(String line, double charWidth) {
+  var units = 0;
+  for (var i = 0; i < line.length; i++) {
+    units += line.codeUnitAt(i) > 0x7F ? 2 : 1;
+  }
+  return units * charWidth;
+}
+
+/// Snapshot of a [TerminalFileViewer]'s reading position, loaded content, and
+/// queued inline comments, captured when minimizing the viewer to an
+/// edge-docked floating window.
 @immutable
 class TerminalFileViewerSnapshot {
   const TerminalFileViewerSnapshot({
@@ -71,6 +91,7 @@ class TerminalFileViewerSnapshot {
     this.cachedImageBytes,
     this.cachedTruncated = false,
     this.cachedSize = 0,
+    this.comments = const <TerminalInlineComment>[],
   });
 
   final double scrollOffset;
@@ -79,10 +100,12 @@ class TerminalFileViewerSnapshot {
   final Uint8List? cachedImageBytes;
   final bool cachedTruncated;
   final int cachedSize;
+  final List<TerminalInlineComment> comments;
 }
 
 /// One file from the node: Markdown rendered with a source toggle, images in
-/// a pinch-zoom viewer, code and text with line numbers.
+/// a pinch-zoom viewer, code and text with line numbers, and inline comments
+/// that batch-send to the active terminal agent.
 class TerminalFileViewer extends StatefulWidget {
   const TerminalFileViewer({
     required this.sftp,
@@ -93,6 +116,7 @@ class TerminalFileViewer extends StatefulWidget {
     required this.brightness,
     required this.onBack,
     required this.onInsert,
+    this.displayPath,
     this.onOpenLink,
     this.linkReconnecting = false,
     this.initialScrollOffset = 0,
@@ -101,12 +125,52 @@ class TerminalFileViewer extends StatefulWidget {
     this.initialImageBytes,
     this.initialTruncated = false,
     this.initialSize = 0,
+    this.initialComments = const <TerminalInlineComment>[],
+    this.initialInlineDraft,
+    this.initialCommentsTrayOpen = false,
+    this.onSendComments,
     this.onMinimize,
     super.key,
   });
 
+  static const Key commentsTrayTriggerKey = Key(
+    'terminal_file_viewer_comments_tray_trigger',
+  );
+  static const Key commentsTrayKey = Key('terminal_file_viewer_comments_tray');
+  static const Key inlineCommentPopoverKey = Key(
+    'terminal_file_viewer_inline_comment_popover',
+  );
+  static const Key inlineCommentInputKey = Key(
+    'terminal_file_viewer_inline_comment_input',
+  );
+  static const Key inlineCommentSubmitKey = Key(
+    'terminal_file_viewer_inline_comment_submit',
+  );
+  static const Key sendCommentsButtonKey = Key(
+    'terminal_file_viewer_send_comments',
+  );
+  static const Key clearCommentsButtonKey = Key(
+    'terminal_file_viewer_clear_comments',
+  );
+
+  static Key codeLineGutterKeyFor(int lineNumber) =>
+      Key('terminal_file_viewer_code_line_$lineNumber');
+
+  static Key codeLineCommentIndicatorKeyFor(int lineNumber) =>
+      Key('terminal_file_viewer_code_line_indicator_$lineNumber');
+
+  static Key commentRemoveKeyFor(String id) =>
+      Key('terminal_file_viewer_comment_remove_$id');
+
+  static Key commentEditKeyFor(String id) =>
+      Key('terminal_file_viewer_comment_edit_$id');
+
   final SftpSession? sftp;
   final String path;
+
+  /// Shortened path used in inline comment anchors and agent prompts; falls
+  /// back to [path] when omitted.
+  final String? displayPath;
 
   /// The file's name, shown as the title.
   final String name;
@@ -144,8 +208,22 @@ class TerminalFileViewer extends StatefulWidget {
   /// Byte size associated with [initialText] or [initialImageBytes].
   final int initialSize;
 
+  /// Initial queued inline comments (e.g. restored from a floating window).
+  final List<TerminalInlineComment> initialComments;
+
+  /// Optional initial inline comment draft to open immediately.
+  final TerminalInlineCommentDraft? initialInlineDraft;
+
+  /// Optional initial open state for the comments review tray.
+  final bool initialCommentsTrayOpen;
+
+  /// Invoked when the user sends queued inline comments to the terminal agent.
+  /// Returns `true` on success so the viewer clears its queue.
+  final FutureOr<bool> Function(String prompt, int commentCount)?
+  onSendComments;
+
   /// Minimizes the viewer into a floating window, passing a snapshot of its
-  /// current scroll position, mode, and loaded content.
+  /// current scroll position, mode, loaded content, and queued comments.
   final ValueChanged<TerminalFileViewerSnapshot>? onMinimize;
 
   @override
@@ -167,12 +245,33 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   bool _showSource = false;
   bool _copied = false;
 
+  late List<TerminalInlineComment> _comments;
+  int _nextCommentSeq = 1;
+  TerminalInlineCommentDraft? _activeDraft;
+  bool _commentsTrayOpen = false;
+  bool _sendingComments = false;
+  late final TextEditingController _commentController;
+  String _selectedText = '';
+
   TerminalFileKind get _kind => terminalFileKind(widget.name);
+
+  String get _displayPath {
+    final override = widget.displayPath;
+    return override != null && override.isNotEmpty ? override : widget.path;
+  }
 
   @override
   void initState() {
     super.initState();
     _showSource = widget.initialShowSource;
+    _comments = List<TerminalInlineComment>.of(widget.initialComments);
+    _nextCommentSeq = nextTerminalInlineCommentSeq(_comments.map((c) => c.id));
+    _activeDraft = widget.initialInlineDraft;
+    _commentsTrayOpen = widget.initialCommentsTrayOpen && _comments.isNotEmpty;
+    _commentController = TextEditingController(
+      text: widget.initialInlineDraft?.initialText ?? '',
+    );
+
     if (_kind == TerminalFileKind.image && widget.initialImageBytes != null) {
       _phase = _ViewerPhase.image;
       _imageBytes = widget.initialImageBytes;
@@ -198,6 +297,15 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path) {
       _showSource = widget.initialShowSource;
+      _comments = List<TerminalInlineComment>.of(widget.initialComments);
+      _nextCommentSeq = nextTerminalInlineCommentSeq(
+        _comments.map((c) => c.id),
+      );
+      _activeDraft = widget.initialInlineDraft;
+      _commentsTrayOpen =
+          widget.initialCommentsTrayOpen && _comments.isNotEmpty;
+      _selectedText = '';
+      _commentController.text = widget.initialInlineDraft?.initialText ?? '';
       if (_scrollController.hasClients) {
         _scrollController.jumpTo(0);
       }
@@ -214,6 +322,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   @override
   void dispose() {
     _scrollController.dispose();
+    _commentController.dispose();
     super.dispose();
   }
 
@@ -348,13 +457,274 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     });
   }
 
+  void _openDraft(TerminalInlineCommentDraft draft) {
+    setState(() {
+      _activeDraft = draft;
+      _commentsTrayOpen = false;
+      _commentController
+        ..text = draft.initialText
+        ..selection = TextSelection.collapsed(offset: draft.initialText.length);
+    });
+  }
+
+  void _cancelDraft() {
+    setState(() {
+      _activeDraft = null;
+      _commentController.clear();
+    });
+  }
+
+  void _openCommentsTray() {
+    if (_comments.isEmpty) {
+      return;
+    }
+    setState(() {
+      _commentsTrayOpen = true;
+      _activeDraft = null;
+    });
+  }
+
+  void _closeCommentsTray() {
+    setState(() => _commentsTrayOpen = false);
+  }
+
+  void _removeComment(String id) {
+    setState(() {
+      _comments = _comments.where((item) => item.id != id).toList();
+      if (_comments.isEmpty) {
+        _commentsTrayOpen = false;
+      }
+    });
+  }
+
+  void _editComment(TerminalInlineComment item) {
+    _openDraft(
+      TerminalInlineCommentDraft(
+        kind: item.kind,
+        targetLabel: item.targetLabel,
+        anchor: item.anchor,
+        initialText: item.comment,
+        editingCommentId: item.id,
+        lineNumber: item.lineNumber,
+        diffLineIndex: item.diffLineIndex,
+        snippet: item.snippet,
+      ),
+    );
+  }
+
+  void _clearAllComments() {
+    if (_comments.isEmpty || _sendingComments) {
+      return;
+    }
+    setState(() {
+      _comments = <TerminalInlineComment>[];
+      _commentsTrayOpen = false;
+    });
+  }
+
+  void _commitDraft({bool sendImmediately = false}) {
+    if (sendImmediately && _sendingComments) {
+      return;
+    }
+    final draft = _activeDraft;
+    if (draft == null) {
+      return;
+    }
+    final trimmed = _commentController.text.trim();
+    List<TerminalInlineComment>? toSend;
+    setState(() {
+      if (trimmed.isNotEmpty) {
+        final editingId = draft.editingCommentId;
+        if (editingId != null) {
+          _comments = <TerminalInlineComment>[
+            for (final item in _comments)
+              if (item.id == editingId)
+                item.copyWith(comment: trimmed)
+              else
+                item,
+          ];
+        } else {
+          _comments = <TerminalInlineComment>[
+            ..._comments,
+            TerminalInlineComment(
+              id: 'comment-${_nextCommentSeq++}',
+              kind: draft.kind,
+              targetLabel: draft.targetLabel,
+              anchor: draft.anchor,
+              comment: trimmed,
+              lineNumber: draft.lineNumber,
+              diffLineIndex: draft.diffLineIndex,
+              snippet: draft.snippet,
+            ),
+          ];
+        }
+      }
+      _activeDraft = null;
+      _commentController.clear();
+      if (sendImmediately && _comments.isNotEmpty) {
+        toSend = List<TerminalInlineComment>.unmodifiable(_comments);
+      }
+    });
+    if (toSend != null) {
+      unawaited(_dispatchSendComments(toSend!));
+    }
+  }
+
+  void _sendQueuedComments() {
+    if (_comments.isEmpty || _sendingComments) {
+      return;
+    }
+    unawaited(
+      _dispatchSendComments(
+        List<TerminalInlineComment>.unmodifiable(_comments),
+      ),
+    );
+  }
+
+  Future<void> _dispatchSendComments(
+    List<TerminalInlineComment> payload,
+  ) async {
+    if (_sendingComments || payload.isEmpty) {
+      return;
+    }
+    final callback = widget.onSendComments;
+    if (callback == null) {
+      return;
+    }
+    final prompt = formatTerminalViewerCommentsPrompt(
+      displayPath: _displayPath,
+      comments: payload,
+    );
+    setState(() => _sendingComments = true);
+    var sent = false;
+    try {
+      sent = await callback(prompt, payload.length);
+    } catch (_) {
+      sent = false;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _sendingComments = false;
+          if (sent) {
+            _comments = <TerminalInlineComment>[];
+            _commentsTrayOpen = false;
+            _activeDraft = null;
+            _commentController.clear();
+          }
+        });
+      }
+    }
+  }
+
+  void _openCodeLineDraft(int lineNumber, String lineText) {
+    final target = '$_displayPath:L$lineNumber';
+    _openDraft(
+      TerminalInlineCommentDraft(
+        kind: TerminalInlineCommentKind.line,
+        targetLabel: target,
+        anchor: target,
+        lineNumber: lineNumber,
+        snippet: lineText.trim(),
+      ),
+    );
+  }
+
+  Widget _buildSelectionContextMenu(
+    BuildContext context,
+    SelectableRegionState selectableRegionState, {
+    required bool isMarkdown,
+  }) {
+    final items = List<ContextMenuButtonItem>.of(
+      selectableRegionState.contextMenuButtonItems,
+    );
+    final selected = _selectedText.trim();
+    if (selected.isNotEmpty) {
+      items.insert(
+        0,
+        ContextMenuButtonItem(
+          label: 'Comment',
+          onPressed: () {
+            final quote = _selectedText.trim();
+            selectableRegionState.hideToolbar();
+            selectableRegionState.clearSelection();
+            _selectedText = '';
+            if (quote.isEmpty) {
+              return;
+            }
+            if (isMarkdown) {
+              final heading = findMarkdownHeadingForSelection(
+                _text ?? '',
+                quote,
+              );
+              _openDraft(
+                TerminalInlineCommentDraft(
+                  kind: TerminalInlineCommentKind.quote,
+                  targetLabel: _compactDraftLabel(quote),
+                  anchor: heading ?? _displayPath,
+                  snippet: quote,
+                ),
+              );
+            } else {
+              final lineNumber = findCodeLineNumberForSelection(
+                _text ?? '',
+                quote,
+              );
+              if (lineNumber != null) {
+                final target = '$_displayPath:L$lineNumber';
+                _openDraft(
+                  TerminalInlineCommentDraft(
+                    kind: TerminalInlineCommentKind.line,
+                    targetLabel: target,
+                    anchor: target,
+                    lineNumber: lineNumber,
+                    snippet: quote,
+                  ),
+                );
+              } else {
+                _openDraft(
+                  TerminalInlineCommentDraft(
+                    kind: TerminalInlineCommentKind.quote,
+                    targetLabel: _compactDraftLabel(quote),
+                    anchor: _displayPath,
+                    snippet: quote,
+                  ),
+                );
+              }
+            }
+          },
+        ),
+      );
+    }
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: selectableRegionState.contextMenuAnchors,
+      buttonItems: items,
+    );
+  }
+
+  Map<int, int> _commentCountsByCodeLine() {
+    final counts = <int, int>{};
+    for (final comment in _comments) {
+      final lineNumber = comment.lineNumber;
+      if (lineNumber != null) {
+        counts[lineNumber] = (counts[lineNumber] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = widget.palette;
     final brightness = widget.brightness;
+    final dark = brightness == Brightness.dark;
     final text = _text;
     final rendered =
         _kind == TerminalFileKind.markdown && !_showSource && text != null;
+    final isCodeBody = _phase == _ViewerPhase.text && !rendered;
+    final activeDraft = _activeDraft;
+    final showTray =
+        _commentsTrayOpen && _comments.isNotEmpty && activeDraft == null;
+
     return Material(
       color: palette.panelFor(brightness),
       child: SafeArea(
@@ -362,8 +732,11 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
           children: [
             _viewerHeader(context, text != null),
             Expanded(
-              child: _phase == _ViewerPhase.loading
-                  ? TunnSurfaceOverlay(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (_phase == _ViewerPhase.loading)
+                    TunnSurfaceOverlay(
                       loading: true,
                       spinnerColor: palette.accentFor(brightness),
                       title: widget.linkReconnecting
@@ -375,10 +748,116 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                         fontWeight: FontWeight.w500,
                       ),
                     )
-                  : SingleChildScrollView(
+                  else if (isCodeBody)
+                    _CodeView(
+                      text: text ?? '',
+                      truncated: _truncated,
+                      scrollController: _scrollController,
+                      palette: palette,
+                      brightness: brightness,
+                      commentCountsByLine: _commentCountsByCodeLine(),
+                      onTapLineNumber: _openCodeLineDraft,
+                      onSelectionChanged: (selected) =>
+                          _selectedText = selected,
+                      contextMenuBuilder: (ctx, state) =>
+                          _buildSelectionContextMenu(
+                            ctx,
+                            state,
+                            isMarkdown: false,
+                          ),
+                    )
+                  else
+                    SingleChildScrollView(
                       controller: _scrollController,
                       child: _viewerBody(context, rendered: rendered),
                     ),
+                  if (_comments.isNotEmpty && activeDraft == null && !showTray)
+                    Positioned(
+                      right: 14,
+                      bottom: 16,
+                      child: TerminalInlineCommentsTrayTrigger(
+                        count: _comments.length,
+                        palette: palette,
+                        brightness: brightness,
+                        onPressed: _openCommentsTray,
+                        buttonKey: TerminalFileViewer.commentsTrayTriggerKey,
+                      ),
+                    ),
+                  if (showTray) ...[
+                    Positioned.fill(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _closeCommentsTray,
+                        child: ColoredBox(
+                          color: Colors.black.withValues(
+                            alpha: dark ? 0.36 : 0.16,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: TerminalInlineCommentsReviewTray(
+                        comments: _comments,
+                        palette: palette,
+                        brightness: brightness,
+                        sending: _sendingComments,
+                        onCollapse: _closeCommentsTray,
+                        onRemoveComment: _removeComment,
+                        onEditComment: _editComment,
+                        onClearAll: _clearAllComments,
+                        onSendComments: _sendQueuedComments,
+                        trayKey: TerminalFileViewer.commentsTrayKey,
+                        sendButtonKey: TerminalFileViewer.sendCommentsButtonKey,
+                        clearAllKey: TerminalFileViewer.clearCommentsButtonKey,
+                        removeKeyFor: TerminalFileViewer.commentRemoveKeyFor,
+                        editKeyFor: TerminalFileViewer.commentEditKeyFor,
+                      ),
+                    ),
+                  ],
+                  if (activeDraft != null) ...[
+                    Positioned.fill(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _cancelDraft,
+                        child: ColoredBox(
+                          color: Colors.black.withValues(
+                            alpha: dark ? 0.34 : 0.14,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          14,
+                          12,
+                          14,
+                          16 + MediaQuery.viewInsetsOf(context).bottom,
+                        ),
+                        child: TerminalInlineCommentPopover(
+                          draft: activeDraft,
+                          controller: _commentController,
+                          palette: palette,
+                          brightness: brightness,
+                          sending: _sendingComments,
+                          onCancel: _cancelDraft,
+                          onSaveComment: _commitDraft,
+                          onSendToAgent: () =>
+                              _commitDraft(sendImmediately: true),
+                          popoverKey:
+                              TerminalFileViewer.inlineCommentPopoverKey,
+                          inputKey: TerminalFileViewer.inlineCommentInputKey,
+                          submitKey: TerminalFileViewer.inlineCommentSubmitKey,
+                          sendButtonKey:
+                              TerminalFileViewer.sendCommentsButtonKey,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ],
         ),
@@ -469,6 +948,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                     cachedImageBytes: _imageBytes,
                     cachedTruncated: _truncated,
                     cachedSize: _size,
+                    comments: List<TerminalInlineComment>.unmodifiable(
+                      _comments,
+                    ),
                   ),
                 );
               },
@@ -533,17 +1015,22 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (rendered)
-              TunnMarkdown(
-                data: text,
-                palette: palette,
-                brightness: brightness,
-                fontSize: 14,
-                selectable: true,
-                onOpenLink: widget.onOpenLink,
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-              )
-            else
-              _CodeView(text: text, palette: palette, brightness: brightness),
+              SelectionArea(
+                onSelectionChanged: (content) {
+                  _selectedText = content?.plainText ?? '';
+                },
+                contextMenuBuilder: (ctx, state) =>
+                    _buildSelectionContextMenu(ctx, state, isMarkdown: true),
+                child: TunnMarkdown(
+                  data: text,
+                  palette: palette,
+                  brightness: brightness,
+                  fontSize: 14,
+                  selectable: true,
+                  onOpenLink: widget.onOpenLink,
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 72),
+                ),
+              ),
             if (_truncated)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
@@ -561,21 +1048,25 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   }
 }
 
-/// Snapshot of a [TerminalDiffView]'s reading position and loaded diff text,
-/// captured when minimizing the diff viewer to an edge-docked floating window.
+/// Snapshot of a [TerminalDiffView]'s reading position, loaded diff text, and
+/// queued inline comments, captured when minimizing the diff viewer to an
+/// edge-docked floating window.
 @immutable
 class TerminalDiffViewerSnapshot {
   const TerminalDiffViewerSnapshot({
     required this.scrollOffset,
     this.cachedText,
+    this.comments = const <TerminalInlineComment>[],
   });
 
   final double scrollOffset;
   final String? cachedText;
+  final List<TerminalInlineComment> comments;
 }
 
 /// One change's diff: monospace lines tinted green for additions, red for
-/// deletions and muted for hunk headers.
+/// deletions and accent for hunk headers, with tap-to-comment inline review
+/// and batch handoff to the active terminal agent.
 class TerminalDiffView extends StatefulWidget {
   const TerminalDiffView({
     required this.path,
@@ -586,15 +1077,55 @@ class TerminalDiffView extends StatefulWidget {
     required this.brightness,
     required this.onBack,
     required this.onInsert,
+    this.displayPath,
+    this.staged = false,
     this.linkReconnecting = false,
     this.initialScrollOffset = 0,
+    this.initialComments = const <TerminalInlineComment>[],
+    this.initialInlineDraft,
+    this.initialCommentsTrayOpen = false,
+    this.onSendComments,
     this.onMinimize,
     super.key,
   });
 
+  static const Key commentsTrayTriggerKey = Key(
+    'terminal_diff_viewer_comments_tray_trigger',
+  );
+  static const Key commentsTrayKey = Key('terminal_diff_viewer_comments_tray');
+  static const Key inlineCommentPopoverKey = Key(
+    'terminal_diff_viewer_inline_comment_popover',
+  );
+  static const Key inlineCommentInputKey = Key(
+    'terminal_diff_viewer_inline_comment_input',
+  );
+  static const Key inlineCommentSubmitKey = Key(
+    'terminal_diff_viewer_inline_comment_submit',
+  );
+  static const Key sendCommentsButtonKey = Key(
+    'terminal_diff_viewer_send_comments',
+  );
+  static const Key clearCommentsButtonKey = Key(
+    'terminal_diff_viewer_clear_comments',
+  );
+
+  static Key diffLineKeyFor(int rawIndex) =>
+      Key('terminal_diff_viewer_line_$rawIndex');
+
+  static Key diffLineCommentIndicatorKeyFor(int rawIndex) =>
+      Key('terminal_diff_viewer_line_indicator_$rawIndex');
+
+  static Key commentRemoveKeyFor(String id) =>
+      Key('terminal_diff_viewer_comment_remove_$id');
+
+  static Key commentEditKeyFor(String id) =>
+      Key('terminal_diff_viewer_comment_edit_$id');
+
   final String path;
+  final String? displayPath;
   final String name;
   final String subtitle;
+  final bool staged;
 
   /// The unified diff; null while `git diff` is still running, in which case
   /// the header is shown with an inline loading indicator below it.
@@ -611,8 +1142,22 @@ class TerminalDiffView extends StatefulWidget {
   /// Initial vertical scroll offset when restoring a floated diff viewer.
   final double initialScrollOffset;
 
+  /// Initial queued inline comments (e.g. restored from a floating window).
+  final List<TerminalInlineComment> initialComments;
+
+  /// Optional initial inline comment draft to open immediately.
+  final TerminalInlineCommentDraft? initialInlineDraft;
+
+  /// Optional initial open state for the comments review tray.
+  final bool initialCommentsTrayOpen;
+
+  /// Invoked when the user sends queued inline comments to the terminal agent.
+  /// Returns `true` on success so the viewer clears its queue.
+  final FutureOr<bool> Function(String prompt, int commentCount)?
+  onSendComments;
+
   /// Minimizes the diff viewer into a floating window, passing a snapshot of
-  /// its current scroll position and loaded diff text.
+  /// its current scroll position, loaded diff text, and queued comments.
   final ValueChanged<TerminalDiffViewerSnapshot>? onMinimize;
 
   @override
@@ -623,38 +1168,284 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   late final ScrollController _scrollController = ScrollController(
     initialScrollOffset: widget.initialScrollOffset,
   );
+  late List<TerminalInlineComment> _comments;
+  int _nextCommentSeq = 1;
+  TerminalInlineCommentDraft? _activeDraft;
+  bool _commentsTrayOpen = false;
+  bool _sendingComments = false;
+  late final TextEditingController _commentController;
+  List<ParsedDiffLine> _parsedLines = const <ParsedDiffLine>[];
+
+  String get _displayPath {
+    final override = widget.displayPath;
+    return override != null && override.isNotEmpty ? override : widget.path;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _comments = List<TerminalInlineComment>.of(widget.initialComments);
+    _nextCommentSeq = nextTerminalInlineCommentSeq(_comments.map((c) => c.id));
+    _activeDraft = widget.initialInlineDraft;
+    _commentsTrayOpen = widget.initialCommentsTrayOpen && _comments.isNotEmpty;
+    _commentController = TextEditingController(
+      text: widget.initialInlineDraft?.initialText ?? '',
+    );
+    _parsedLines = widget.text != null
+        ? parseUnifiedDiffLines(widget.text!)
+        : const <ParsedDiffLine>[];
+  }
 
   @override
   void didUpdateWidget(TerminalDiffView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text && widget.text != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_scrollController.hasClients) {
-          return;
-        }
-        final position = _scrollController.position;
-        if (!position.hasContentDimensions) {
-          return;
-        }
-        if (position.pixels > position.maxScrollExtent) {
-          _scrollController.jumpTo(position.maxScrollExtent);
-        }
-      });
+    if (oldWidget.text != widget.text) {
+      _parsedLines = widget.text != null
+          ? parseUnifiedDiffLines(widget.text!)
+          : const <ParsedDiffLine>[];
+      if (widget.text != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_scrollController.hasClients) {
+            return;
+          }
+          final position = _scrollController.position;
+          if (!position.hasContentDimensions) {
+            return;
+          }
+          if (position.pixels > position.maxScrollExtent) {
+            _scrollController.jumpTo(position.maxScrollExtent);
+          }
+        });
+      }
     }
   }
 
   @override
   void dispose() {
     _scrollController.dispose();
+    _commentController.dispose();
     super.dispose();
+  }
+
+  void _openDraft(TerminalInlineCommentDraft draft) {
+    setState(() {
+      _activeDraft = draft;
+      _commentsTrayOpen = false;
+      _commentController
+        ..text = draft.initialText
+        ..selection = TextSelection.collapsed(offset: draft.initialText.length);
+    });
+  }
+
+  void _cancelDraft() {
+    setState(() {
+      _activeDraft = null;
+      _commentController.clear();
+    });
+  }
+
+  void _openCommentsTray() {
+    if (_comments.isEmpty) {
+      return;
+    }
+    setState(() {
+      _commentsTrayOpen = true;
+      _activeDraft = null;
+    });
+  }
+
+  void _closeCommentsTray() {
+    setState(() => _commentsTrayOpen = false);
+  }
+
+  void _removeComment(String id) {
+    setState(() {
+      _comments = _comments.where((item) => item.id != id).toList();
+      if (_comments.isEmpty) {
+        _commentsTrayOpen = false;
+      }
+    });
+  }
+
+  void _editComment(TerminalInlineComment item) {
+    _openDraft(
+      TerminalInlineCommentDraft(
+        kind: item.kind,
+        targetLabel: item.targetLabel,
+        anchor: item.anchor,
+        initialText: item.comment,
+        editingCommentId: item.id,
+        lineNumber: item.lineNumber,
+        diffLineIndex: item.diffLineIndex,
+        snippet: item.snippet,
+      ),
+    );
+  }
+
+  void _clearAllComments() {
+    if (_comments.isEmpty || _sendingComments) {
+      return;
+    }
+    setState(() {
+      _comments = <TerminalInlineComment>[];
+      _commentsTrayOpen = false;
+    });
+  }
+
+  void _commitDraft({bool sendImmediately = false}) {
+    if (sendImmediately && _sendingComments) {
+      return;
+    }
+    final draft = _activeDraft;
+    if (draft == null) {
+      return;
+    }
+    final trimmed = _commentController.text.trim();
+    List<TerminalInlineComment>? toSend;
+    setState(() {
+      if (trimmed.isNotEmpty) {
+        final editingId = draft.editingCommentId;
+        if (editingId != null) {
+          _comments = <TerminalInlineComment>[
+            for (final item in _comments)
+              if (item.id == editingId)
+                item.copyWith(comment: trimmed)
+              else
+                item,
+          ];
+        } else {
+          _comments = <TerminalInlineComment>[
+            ..._comments,
+            TerminalInlineComment(
+              id: 'comment-${_nextCommentSeq++}',
+              kind: draft.kind,
+              targetLabel: draft.targetLabel,
+              anchor: draft.anchor,
+              comment: trimmed,
+              lineNumber: draft.lineNumber,
+              diffLineIndex: draft.diffLineIndex,
+              snippet: draft.snippet,
+            ),
+          ];
+        }
+      }
+      _activeDraft = null;
+      _commentController.clear();
+      if (sendImmediately && _comments.isNotEmpty) {
+        toSend = List<TerminalInlineComment>.unmodifiable(_comments);
+      }
+    });
+    if (toSend != null) {
+      unawaited(_dispatchSendComments(toSend!));
+    }
+  }
+
+  void _sendQueuedComments() {
+    if (_comments.isEmpty || _sendingComments) {
+      return;
+    }
+    unawaited(
+      _dispatchSendComments(
+        List<TerminalInlineComment>.unmodifiable(_comments),
+      ),
+    );
+  }
+
+  Future<void> _dispatchSendComments(
+    List<TerminalInlineComment> payload,
+  ) async {
+    if (_sendingComments || payload.isEmpty) {
+      return;
+    }
+    final callback = widget.onSendComments;
+    if (callback == null) {
+      return;
+    }
+    final prompt = formatTerminalViewerCommentsPrompt(
+      displayPath: _displayPath,
+      comments: payload,
+      isDiff: true,
+      staged: widget.staged,
+    );
+    setState(() => _sendingComments = true);
+    var sent = false;
+    try {
+      sent = await callback(prompt, payload.length);
+    } catch (_) {
+      sent = false;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _sendingComments = false;
+          if (sent) {
+            _comments = <TerminalInlineComment>[];
+            _commentsTrayOpen = false;
+            _activeDraft = null;
+            _commentController.clear();
+          }
+        });
+      }
+    }
+  }
+
+  void _handleTapDiffLine(ParsedDiffLine line) {
+    if (!line.isCommentable) {
+      return;
+    }
+    if (line.kind == DiffLineKind.hunk) {
+      _openDraft(
+        TerminalInlineCommentDraft(
+          kind: TerminalInlineCommentKind.hunk,
+          targetLabel: line.rawLine.trim(),
+          anchor: _displayPath,
+          diffLineIndex: line.rawIndex,
+        ),
+      );
+      return;
+    }
+    final lineNumber = line.primaryLineNumber;
+    final target = lineNumber != null
+        ? '$_displayPath:L$lineNumber'
+        : _displayPath;
+    final raw = line.rawLine;
+    final stripped =
+        raw.isNotEmpty && (raw[0] == '+' || raw[0] == '-' || raw[0] == ' ')
+        ? raw.substring(1).trim()
+        : raw.trim();
+    _openDraft(
+      TerminalInlineCommentDraft(
+        kind: TerminalInlineCommentKind.line,
+        targetLabel: target,
+        anchor: target,
+        lineNumber: lineNumber,
+        diffLineIndex: line.rawIndex,
+        snippet: stripped,
+      ),
+    );
+  }
+
+  Map<int, int> _commentCountsByDiffIndex() {
+    final counts = <int, int>{};
+    for (final comment in _comments) {
+      final idx = comment.diffLineIndex;
+      if (idx != null) {
+        counts[idx] = (counts[idx] ?? 0) + 1;
+      }
+    }
+    return counts;
   }
 
   @override
   Widget build(BuildContext context) {
     final palette = widget.palette;
     final brightness = widget.brightness;
+    final dark = brightness == Brightness.dark;
     final foreground = palette.foregroundFor(brightness);
     final text = widget.text;
+    final activeDraft = _activeDraft;
+    final showTray =
+        _commentsTrayOpen && _comments.isNotEmpty && activeDraft == null;
+
     return Material(
       color: palette.panelFor(brightness),
       child: SafeArea(
@@ -717,6 +1508,9 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
                           TerminalDiffViewerSnapshot(
                             scrollOffset: offset,
                             cachedText: widget.text,
+                            comments: List<TerminalInlineComment>.unmodifiable(
+                              _comments,
+                            ),
                           ),
                         );
                       },
@@ -732,8 +1526,11 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
               ),
             ),
             Expanded(
-              child: text == null
-                  ? TunnSurfaceOverlay(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (text == null)
+                    TunnSurfaceOverlay(
                       key: const ValueKey('terminal-diff-loading'),
                       loading: true,
                       spinnerColor: palette.accentFor(brightness),
@@ -746,7 +1543,93 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
                         fontWeight: FontWeight.w500,
                       ),
                     )
-                  : _diffBody(text, foreground),
+                  else
+                    _diffBody(foreground),
+                  if (_comments.isNotEmpty && activeDraft == null && !showTray)
+                    Positioned(
+                      right: 14,
+                      bottom: 16,
+                      child: TerminalInlineCommentsTrayTrigger(
+                        count: _comments.length,
+                        palette: palette,
+                        brightness: brightness,
+                        onPressed: _openCommentsTray,
+                        buttonKey: TerminalDiffView.commentsTrayTriggerKey,
+                      ),
+                    ),
+                  if (showTray) ...[
+                    Positioned.fill(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _closeCommentsTray,
+                        child: ColoredBox(
+                          color: Colors.black.withValues(
+                            alpha: dark ? 0.36 : 0.16,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: TerminalInlineCommentsReviewTray(
+                        comments: _comments,
+                        palette: palette,
+                        brightness: brightness,
+                        sending: _sendingComments,
+                        onCollapse: _closeCommentsTray,
+                        onRemoveComment: _removeComment,
+                        onEditComment: _editComment,
+                        onClearAll: _clearAllComments,
+                        onSendComments: _sendQueuedComments,
+                        trayKey: TerminalDiffView.commentsTrayKey,
+                        sendButtonKey: TerminalDiffView.sendCommentsButtonKey,
+                        clearAllKey: TerminalDiffView.clearCommentsButtonKey,
+                        removeKeyFor: TerminalDiffView.commentRemoveKeyFor,
+                        editKeyFor: TerminalDiffView.commentEditKeyFor,
+                      ),
+                    ),
+                  ],
+                  if (activeDraft != null) ...[
+                    Positioned.fill(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _cancelDraft,
+                        child: ColoredBox(
+                          color: Colors.black.withValues(
+                            alpha: dark ? 0.34 : 0.14,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          14,
+                          12,
+                          14,
+                          16 + MediaQuery.viewInsetsOf(context).bottom,
+                        ),
+                        child: TerminalInlineCommentPopover(
+                          draft: activeDraft,
+                          controller: _commentController,
+                          palette: palette,
+                          brightness: brightness,
+                          sending: _sendingComments,
+                          onCancel: _cancelDraft,
+                          onSaveComment: _commitDraft,
+                          onSendToAgent: () =>
+                              _commitDraft(sendImmediately: true),
+                          popoverKey: TerminalDiffView.inlineCommentPopoverKey,
+                          inputKey: TerminalDiffView.inlineCommentInputKey,
+                          submitKey: TerminalDiffView.inlineCommentSubmitKey,
+                          sendButtonKey: TerminalDiffView.sendCommentsButtonKey,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ],
         ),
@@ -754,51 +1637,184 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     );
   }
 
-  Widget _diffBody(String text, Color foreground) {
-    final lines = text.split('\n');
-    return SingleChildScrollView(
-      controller: _scrollController,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: IntrinsicWidth(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              for (final line in lines)
-                Container(
-                  color: _diffLineColor(line),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 1,
+  Widget _diffBody(Color foreground) {
+    final palette = widget.palette;
+    final brightness = widget.brightness;
+    final muted = palette.mutedForegroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+    final lines = _parsedLines;
+    final countsByIndex = _commentCountsByDiffIndex();
+
+    var maxLineNum = 1;
+    var maxContentWidth = 0.0;
+    for (final line in lines) {
+      final n = line.primaryLineNumber;
+      if (n != null && n > maxLineNum) {
+        maxLineNum = n;
+      }
+      final w = _estimateLineWidth(line.rawLine, 8.2);
+      if (w > maxContentWidth) {
+        maxContentWidth = w;
+      }
+    }
+    final hasComments = countsByIndex.isNotEmpty;
+    final gutterWidth = math.max(
+      hasComments ? 52.0 : 38.0,
+      maxLineNum.toString().length * 9.0 + (hasComments ? 36.0 : 18.0),
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final totalWidth = math.max(
+          constraints.maxWidth,
+          gutterWidth + maxContentWidth + 44,
+        );
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: totalWidth,
+            height: constraints.maxHeight,
+            child: ListView.builder(
+              controller: _scrollController,
+              padding: const EdgeInsets.only(bottom: 72),
+              itemCount: lines.length,
+              itemBuilder: (context, index) {
+                final line = lines[index];
+                final commentCount = countsByIndex[line.rawIndex] ?? 0;
+                final baseColor = _diffLineColor(line.kind);
+                final bgColor = commentCount > 0
+                    ? Color.alphaBlend(
+                        accent.withValues(alpha: 0.12),
+                        baseColor ?? Colors.transparent,
+                      )
+                    : baseColor;
+                final lineNumberText = line.primaryLineNumber?.toString() ?? '';
+
+                final row = Container(
+                  decoration: BoxDecoration(
+                    color: bgColor,
+                    border: commentCount > 0
+                        ? Border(left: BorderSide(color: accent, width: 3))
+                        : null,
                   ),
-                  child: Text(
-                    line.isEmpty ? ' ' : line,
-                    softWrap: false,
-                    style: _monoStyle(foreground, 12),
+                  padding: EdgeInsets.fromLTRB(
+                    commentCount > 0 ? 5 : 8,
+                    1.5,
+                    10,
+                    1.5,
                   ),
-                ),
-            ],
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(
+                        width: gutterWidth,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            if (commentCount > 0)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: _InlineLineCommentBadge(
+                                  key:
+                                      TerminalDiffView.diffLineCommentIndicatorKeyFor(
+                                        line.rawIndex,
+                                      ),
+                                  count: commentCount,
+                                  accent: accent,
+                                  onAccent: palette.onAccentFor(brightness),
+                                ),
+                              ),
+                            Text(
+                              lineNumberText,
+                              textAlign: TextAlign.right,
+                              style: _monoStyle(
+                                muted.withValues(alpha: 0.72),
+                                11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          line.rawLine.isEmpty ? ' ' : line.rawLine,
+                          softWrap: false,
+                          style: _monoStyle(foreground, 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+
+                if (!line.isCommentable) {
+                  return row;
+                }
+                return GestureDetector(
+                  key: TerminalDiffView.diffLineKeyFor(line.rawIndex),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => _handleTapDiffLine(line),
+                  child: row,
+                );
+              },
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
-  Color? _diffLineColor(String line) {
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      return widget.palette.success.withValues(alpha: 0.14);
-    }
-    if (line.startsWith('-') && !line.startsWith('---')) {
-      return widget.palette
-          .dangerFor(widget.brightness)
-          .withValues(alpha: 0.14);
-    }
-    if (line.startsWith('@@')) {
-      return widget.palette
-          .accentFor(widget.brightness)
-          .withValues(alpha: 0.12);
-    }
-    return null;
+  Color? _diffLineColor(DiffLineKind kind) {
+    return switch (kind) {
+      DiffLineKind.added => widget.palette.success.withValues(alpha: 0.14),
+      DiffLineKind.removed =>
+        widget.palette.dangerFor(widget.brightness).withValues(alpha: 0.14),
+      DiffLineKind.hunk =>
+        widget.palette.accentFor(widget.brightness).withValues(alpha: 0.12),
+      DiffLineKind.header || DiffLineKind.context => null,
+    };
+  }
+}
+
+class _InlineLineCommentBadge extends StatelessWidget {
+  const _InlineLineCommentBadge({
+    required this.count,
+    required this.accent,
+    required this.onAccent,
+    super.key,
+  });
+
+  final int count;
+  final Color accent;
+  final Color onAccent;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: EdgeInsets.symmetric(horizontal: count > 1 ? 4 : 3, vertical: 1),
+      decoration: BoxDecoration(
+        color: accent,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.chat_bubble_outline_rounded, size: 8.5, color: onAccent),
+          if (count > 1) ...[
+            const SizedBox(width: 2),
+            Text(
+              '$count',
+              style: TextStyle(
+                color: onAccent,
+                fontSize: 8,
+                fontWeight: FontWeight.w800,
+                height: 1.0,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }
 
@@ -809,61 +1825,179 @@ TextStyle _monoStyle(Color color, double size) => TextStyle(
   height: 1.35,
 );
 
-/// Source with line numbers: two text nodes, cheap for long files.
+/// Virtualized code/plain-text view with tappable line-number gutter, inline
+/// comment indicators, and SelectionArea text selection that excludes line
+/// numbers.
 class _CodeView extends StatelessWidget {
   const _CodeView({
     required this.text,
+    required this.truncated,
+    required this.scrollController,
     required this.palette,
     required this.brightness,
+    required this.commentCountsByLine,
+    required this.onTapLineNumber,
+    required this.onSelectionChanged,
+    required this.contextMenuBuilder,
   });
 
   final String text;
+  final bool truncated;
+  final ScrollController scrollController;
   final AppPalette palette;
   final Brightness brightness;
+  final Map<int, int> commentCountsByLine;
+  final void Function(int lineNumber, String lineText) onTapLineNumber;
+  final ValueChanged<String> onSelectionChanged;
+  final SelectableRegionContextMenuBuilder contextMenuBuilder;
+
+  List<String> _splitLines(String source) {
+    if (source.isEmpty) {
+      return const <String>[''];
+    }
+    final lines = source.split('\n');
+    if (source.endsWith('\n') && lines.length > 1) {
+      lines.removeLast();
+    }
+    return lines;
+  }
 
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
-    final count = _lineCount(text);
-    final gutter = List.generate(count, (i) => '${i + 1}').join('\n');
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
-            child: Text(
-              gutter,
-              textAlign: TextAlign.right,
-              style: _monoStyle(muted, 12),
+    final accent = palette.accentFor(brightness);
+    final onAccent = palette.onAccentFor(brightness);
+    final lines = _splitLines(text);
+    final digits = lines.length.toString().length;
+    final hasComments = commentCountsByLine.isNotEmpty;
+    final gutterWidth = math.max(
+      hasComments ? 58.0 : 42.0,
+      digits * 9.0 + (hasComments ? 44.0 : 24.0),
+    );
+    var maxLineWidth = 0.0;
+    for (final line in lines) {
+      final w = _estimateLineWidth(line, 8.2);
+      if (w > maxLineWidth) {
+        maxLineWidth = w;
+      }
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final totalWidth = math.max(
+          constraints.maxWidth,
+          gutterWidth + maxLineWidth + 32,
+        );
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: totalWidth,
+            height: constraints.maxHeight,
+            child: SelectionArea(
+              onSelectionChanged: (content) {
+                onSelectionChanged(content?.plainText ?? '');
+              },
+              contextMenuBuilder: contextMenuBuilder,
+              child: ListView.builder(
+                controller: scrollController,
+                padding: const EdgeInsets.only(top: 10, bottom: 72),
+                itemCount: lines.length + (truncated ? 1 : 0),
+                itemBuilder: (context, index) {
+                  if (index >= lines.length) {
+                    return SelectionContainer.disabled(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                        child: Text(
+                          'Showing first 1 MB',
+                          style: TextStyle(color: muted, fontSize: 11),
+                        ),
+                      ),
+                    );
+                  }
+                  final lineNumber = index + 1;
+                  final lineText = lines[index];
+                  final commentCount = commentCountsByLine[lineNumber] ?? 0;
+
+                  return Container(
+                    decoration: BoxDecoration(
+                      color: commentCount > 0
+                          ? accent.withValues(alpha: 0.10)
+                          : null,
+                      border: commentCount > 0
+                          ? Border(left: BorderSide(color: accent, width: 3))
+                          : null,
+                    ),
+                    padding: EdgeInsets.fromLTRB(
+                      commentCount > 0 ? 5 : 8,
+                      0,
+                      12,
+                      0,
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SelectionContainer.disabled(
+                          child: GestureDetector(
+                            key: TerminalFileViewer.codeLineGutterKeyFor(
+                              lineNumber,
+                            ),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => onTapLineNumber(lineNumber, lineText),
+                            child: SizedBox(
+                              width: gutterWidth,
+                              child: Padding(
+                                padding: const EdgeInsets.only(right: 10),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: [
+                                    if (commentCount > 0)
+                                      Padding(
+                                        padding: const EdgeInsets.only(
+                                          right: 4,
+                                        ),
+                                        child: _InlineLineCommentBadge(
+                                          key:
+                                              TerminalFileViewer.codeLineCommentIndicatorKeyFor(
+                                                lineNumber,
+                                              ),
+                                          count: commentCount,
+                                          accent: accent,
+                                          onAccent: onAccent,
+                                        ),
+                                      ),
+                                    Text(
+                                      '$lineNumber',
+                                      textAlign: TextAlign.right,
+                                      style: _monoStyle(
+                                        commentCount > 0 ? accent : muted,
+                                        12,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: Text(
+                            lineText.isEmpty ? ' ' : lineText,
+                            softWrap: false,
+                            style: _monoStyle(foreground, 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(0, 10, 12, 10),
-            child: Text(text, style: _monoStyle(foreground, 12)),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
-}
-
-int _lineCount(String text) {
-  if (text.isEmpty) {
-    return 1;
-  }
-  var count = 1;
-  for (var i = 0; i < text.length; i++) {
-    if (text.codeUnitAt(i) == 0x0A) {
-      count += 1;
-    }
-  }
-  if (text.endsWith('\n')) {
-    count -= 1;
-  }
-  return count < 1 ? 1 : count;
 }
 
 class _Notice extends StatelessWidget {

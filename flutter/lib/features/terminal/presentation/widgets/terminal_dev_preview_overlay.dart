@@ -4,7 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
 
 const String _monoFontFamily = 'AtkynsonMonoNerdFontMono';
 
@@ -16,12 +18,31 @@ class TerminalDevPreviewInlineDraft {
     required this.selector,
     this.initialText = '',
     this.targetKind = TerminalDevPreviewCommentTargetKind.text,
+    this.editingCommentId,
   });
 
   final String selectedText;
   final String selector;
   final String initialText;
   final TerminalDevPreviewCommentTargetKind targetKind;
+  final String? editingCommentId;
+
+  TerminalInlineCommentDraft toInlineDraft() {
+    return TerminalInlineCommentDraft(
+      kind: switch (targetKind) {
+        TerminalDevPreviewCommentTargetKind.text =>
+          TerminalInlineCommentKind.text,
+        TerminalDevPreviewCommentTargetKind.element =>
+          TerminalInlineCommentKind.element,
+        TerminalDevPreviewCommentTargetKind.screenshot =>
+          TerminalInlineCommentKind.screenshot,
+      },
+      targetLabel: selectedText,
+      anchor: selector,
+      initialText: initialText,
+      editingCommentId: editingCommentId,
+    );
+  }
 }
 
 /// Pushes [TerminalDevPreviewPage] as a full-screen [MaterialPageRoute] with
@@ -272,26 +293,13 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   bool _pollingPickedElement = false;
   bool _sendingComments = false;
 
-  static int _nextCommentSeqFor(List<TerminalDevPreviewComment> comments) {
-    var maxSeq = comments.length;
-    for (final comment in comments) {
-      if (comment.id.startsWith('comment-')) {
-        final parsed = int.tryParse(comment.id.substring('comment-'.length));
-        if (parsed != null && parsed > maxSeq) {
-          maxSeq = parsed;
-        }
-      }
-    }
-    return maxSeq + 1;
-  }
-
   @override
   void initState() {
     super.initState();
     _comments = List<TerminalDevPreviewComment>.of(
       widget.initialComments ?? widget.session.comments,
     );
-    _nextCommentSeq = _nextCommentSeqFor(_comments);
+    _nextCommentSeq = nextTerminalInlineCommentSeq(_comments.map((c) => c.id));
     _activeDraft = widget.initialInlineDraft;
     _elementPickerActive = widget.initialElementPickerActive;
     _commentsTrayOpen = widget.initialCommentsTrayOpen && _comments.isNotEmpty;
@@ -470,19 +478,37 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     if (draft == null) return;
     final trimmed = _commentController.text.trim();
     List<TerminalDevPreviewComment>? toSend;
-    final addedComment = trimmed.isNotEmpty;
+    final mutated = trimmed.isNotEmpty;
     setState(() {
-      if (addedComment) {
-        _comments = <TerminalDevPreviewComment>[
-          ..._comments,
-          TerminalDevPreviewComment(
-            id: 'comment-${_nextCommentSeq++}',
-            selectedText: draft.selectedText,
-            selector: draft.selector,
-            comment: trimmed,
-            targetKind: draft.targetKind,
-          ),
-        ];
+      if (mutated) {
+        final editingId = draft.editingCommentId;
+        if (editingId != null) {
+          _comments = <TerminalDevPreviewComment>[
+            for (final item in _comments)
+              if (item.id == editingId)
+                TerminalDevPreviewComment(
+                  id: item.id,
+                  selectedText: item.selectedText,
+                  selector: item.selector,
+                  comment: trimmed,
+                  targetKind: item.targetKind,
+                  screenshotBytes: item.screenshotBytes,
+                )
+              else
+                item,
+          ];
+        } else {
+          _comments = <TerminalDevPreviewComment>[
+            ..._comments,
+            TerminalDevPreviewComment(
+              id: 'comment-${_nextCommentSeq++}',
+              selectedText: draft.selectedText,
+              selector: draft.selector,
+              comment: trimmed,
+              targetKind: draft.targetKind,
+            ),
+          ];
+        }
       }
       _activeDraft = null;
       _highlightedElementSelector = null;
@@ -491,7 +517,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
         toSend = List<TerminalDevPreviewComment>.unmodifiable(_comments);
       }
     });
-    if (addedComment) {
+    if (mutated) {
       _notifyCommentsChanged();
     }
     if (toSend != null) {
@@ -550,6 +576,32 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       if (_comments.isEmpty) {
         _commentsTrayOpen = false;
       }
+    });
+    _notifyCommentsChanged();
+  }
+
+  void _editComment(TerminalInlineComment comment) {
+    final existing = _comments.where((item) => item.id == comment.id);
+    if (existing.isEmpty) {
+      return;
+    }
+    final target = existing.first;
+    _openDraft(
+      TerminalDevPreviewInlineDraft(
+        selectedText: target.selectedText,
+        selector: target.selector,
+        initialText: target.comment,
+        targetKind: target.targetKind,
+        editingCommentId: target.id,
+      ),
+    );
+  }
+
+  void _clearAllComments() {
+    if (_comments.isEmpty || _sendingComments) return;
+    setState(() {
+      _comments = <TerminalDevPreviewComment>[];
+      _commentsTrayOpen = false;
     });
     _notifyCommentsChanged();
   }
@@ -741,14 +793,23 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                   ),
                   Align(
                     alignment: Alignment.bottomCenter,
-                    child: _CommentsReviewTray(
-                      comments: _comments,
+                    child: TerminalInlineCommentsReviewTray(
+                      comments: _comments
+                          .map((item) => item.toInlineComment())
+                          .toList(growable: false),
                       palette: widget.palette,
                       brightness: widget.brightness,
                       sending: _sendingComments,
                       onCollapse: _closeCommentsTray,
                       onRemoveComment: _removeComment,
+                      onEditComment: _editComment,
+                      onClearAll: _clearAllComments,
                       onSendComments: _sendQueuedComments,
+                      trayKey: TerminalDevPreviewOverlay.commentsTrayKey,
+                      sendButtonKey:
+                          TerminalDevPreviewOverlay.sendCommentsPillKey,
+                      removeKeyFor:
+                          TerminalDevPreviewOverlay.commentRemoveKeyFor,
                     ),
                   ),
                 ],
@@ -769,17 +830,28 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                     child: SafeArea(
                       top: false,
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
-                        child: _InlineCommentPopover(
-                          draft: activeDraft,
+                        padding: EdgeInsets.fromLTRB(
+                          14,
+                          12,
+                          14,
+                          16 + MediaQuery.viewInsetsOf(context).bottom,
+                        ),
+                        child: TerminalInlineCommentPopover(
+                          draft: activeDraft.toInlineDraft(),
                           controller: _commentController,
                           palette: widget.palette,
                           brightness: widget.brightness,
                           sending: _sendingComments,
                           onCancel: _cancelDraft,
-                          onAddComment: _commitDraft,
+                          onSaveComment: _commitDraft,
                           onSendToAgent: () =>
                               _commitDraft(sendImmediately: true),
+                          popoverKey:
+                              TerminalDevPreviewOverlay.inlineCommentPopoverKey,
+                          inputKey:
+                              TerminalDevPreviewOverlay.inlineCommentInputKey,
+                          submitKey:
+                              TerminalDevPreviewOverlay.inlineCommentSubmitKey,
                         ),
                       ),
                     ),
@@ -1111,17 +1183,19 @@ class _FloatingActionBar extends StatelessWidget {
             onPressed: onAddComment,
           ),
           const SizedBox(width: 8),
-          _FloatingCommentsTrayTrigger(
+          TerminalInlineCommentsTrayTrigger(
             count: commentCount,
             palette: palette,
             brightness: brightness,
             onPressed: onOpenCommentsTray,
+            buttonKey: TerminalDevPreviewOverlay.commentsTrayTriggerKey,
           ),
         ] else
-          _FloatingCommentPill(
+          TerminalInlineCommentPill(
             palette: palette,
             brightness: brightness,
             onPressed: onAddComment,
+            buttonKey: TerminalDevPreviewOverlay.commentButtonKey,
           ),
       ],
     );
@@ -1193,768 +1267,6 @@ class _FloatingIconButton extends StatelessWidget {
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// Thumb-reachable floating pill that opens the inline comment popover without
-/// consuming bottom bar height.
-class _FloatingCommentPill extends StatelessWidget {
-  const _FloatingCommentPill({
-    required this.palette,
-    required this.brightness,
-    required this.onPressed,
-  });
-
-  final AppPalette palette;
-  final Brightness brightness;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = brightness == Brightness.dark;
-    final surface = palette.panelElevatedFor(brightness);
-    final accent = palette.accentFor(brightness);
-    final foreground = palette.foregroundFor(brightness);
-
-    return Tooltip(
-      message: 'Add inline comment for agent',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(22),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: dark ? 0.45 : 0.16),
-              blurRadius: 16,
-              offset: const Offset(0, 6),
-            ),
-          ],
-        ),
-        child: Material(
-          color: surface,
-          borderRadius: BorderRadius.circular(22),
-          child: InkWell(
-            key: TerminalDevPreviewOverlay.commentButtonKey,
-            onTap: onPressed,
-            borderRadius: BorderRadius.circular(22),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(22),
-                border: Border.all(color: accent.withValues(alpha: 0.55)),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.add_comment_outlined, size: 16, color: accent),
-                  const SizedBox(width: 6),
-                  Text(
-                    'Comment',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: foreground,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Accent floating pill shown once one or more inline comments are queued;
-/// tapping opens [_CommentsReviewTray] to inspect, prune, and send all items.
-class _FloatingCommentsTrayTrigger extends StatelessWidget {
-  const _FloatingCommentsTrayTrigger({
-    required this.count,
-    required this.palette,
-    required this.brightness,
-    required this.onPressed,
-  });
-
-  final int count;
-  final AppPalette palette;
-  final Brightness brightness;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = brightness == Brightness.dark;
-    final accent = palette.accentFor(brightness);
-    final onAccent = palette.onAccentFor(brightness);
-    final label = count == 1 ? '1 comment' : '$count comments';
-
-    return Tooltip(
-      message: 'Review queued comments and send to agent',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(22),
-          boxShadow: [
-            BoxShadow(
-              color: accent.withValues(alpha: dark ? 0.38 : 0.28),
-              blurRadius: 16,
-              offset: const Offset(0, 6),
-            ),
-          ],
-        ),
-        child: Material(
-          color: accent,
-          borderRadius: BorderRadius.circular(22),
-          child: InkWell(
-            key: TerminalDevPreviewOverlay.commentsTrayTriggerKey,
-            onTap: onPressed,
-            borderRadius: BorderRadius.circular(22),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.chat_bubble_outline_rounded,
-                    size: 14,
-                    color: onAccent,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: onAccent,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Sleek bottom tray for reviewing, pruning, and sending all queued inline
-/// text, element, and screenshot comments to the terminal agent in one tap.
-class _CommentsReviewTray extends StatelessWidget {
-  const _CommentsReviewTray({
-    required this.comments,
-    required this.palette,
-    required this.brightness,
-    required this.sending,
-    required this.onCollapse,
-    required this.onRemoveComment,
-    required this.onSendComments,
-  });
-
-  final List<TerminalDevPreviewComment> comments;
-  final AppPalette palette;
-  final Brightness brightness;
-  final bool sending;
-  final VoidCallback onCollapse;
-  final ValueChanged<String> onRemoveComment;
-  final VoidCallback onSendComments;
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = brightness == Brightness.dark;
-    final surface = palette.panelElevatedFor(brightness);
-    final itemBg = palette.canvasFor(brightness);
-    final hairline = palette.hairlineFor(brightness);
-    final border = palette.borderFor(brightness);
-    final foreground = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
-    final onAccent = palette.onAccentFor(brightness);
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.52;
-    final headerTitle = comments.length == 1
-        ? '1 inline comment'
-        : '${comments.length} inline comments';
-    final sendLabel = 'Send ${comments.length} to agent';
-
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: maxHeight),
-      child: Container(
-        key: TerminalDevPreviewOverlay.commentsTrayKey,
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: surface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-          border: Border(
-            top: BorderSide(color: accent.withValues(alpha: 0.45)),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: dark ? 0.55 : 0.20),
-              blurRadius: 24,
-              offset: const Offset(0, -6),
-            ),
-          ],
-        ),
-        child: SafeArea(
-          top: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
-                child: Row(
-                  children: [
-                    Icon(Icons.forum_outlined, size: 16, color: accent),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        headerTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          color: foreground,
-                        ),
-                      ),
-                    ),
-                    Tooltip(
-                      message: 'Collapse comments',
-                      child: InkResponse(
-                        onTap: onCollapse,
-                        radius: 18,
-                        child: SizedBox(
-                          width: 32,
-                          height: 32,
-                          child: Icon(
-                            Icons.keyboard_arrow_down_rounded,
-                            size: 20,
-                            color: muted,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Divider(height: 1, thickness: 1, color: hairline),
-              Flexible(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-                  itemCount: comments.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 8),
-                  itemBuilder: (context, index) {
-                    final item = comments[index];
-                    final kindLabel = switch (item.targetKind) {
-                      TerminalDevPreviewCommentTargetKind.text => 'Text',
-                      TerminalDevPreviewCommentTargetKind.element => 'Element',
-                      TerminalDevPreviewCommentTargetKind.screenshot => 'Shot',
-                    };
-                    final targetDisplay =
-                        item.targetKind ==
-                            TerminalDevPreviewCommentTargetKind.text
-                        ? '"${item.selectedText}"'
-                        : item.selectedText;
-
-                    return Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: itemBg,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: border),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: accent,
-                                  borderRadius: BorderRadius.circular(7),
-                                ),
-                                child: Text(
-                                  '#${index + 1}',
-                                  style: TextStyle(
-                                    fontFamily: _monoFontFamily,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w800,
-                                    color: onAccent,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: accent.withValues(
-                                    alpha: dark ? 0.18 : 0.12,
-                                  ),
-                                  borderRadius: BorderRadius.circular(6),
-                                  border: Border.all(
-                                    color: accent.withValues(alpha: 0.4),
-                                  ),
-                                ),
-                                child: Text(
-                                  kindLabel,
-                                  style: TextStyle(
-                                    fontFamily: _monoFontFamily,
-                                    fontSize: 9,
-                                    fontWeight: FontWeight.w700,
-                                    color: accent,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  targetDisplay,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontFamily: _monoFontFamily,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: foreground,
-                                  ),
-                                ),
-                              ),
-                              Tooltip(
-                                message: 'Remove comment',
-                                child: InkResponse(
-                                  key:
-                                      TerminalDevPreviewOverlay.commentRemoveKeyFor(
-                                        item.id,
-                                      ),
-                                  onTap: () => onRemoveComment(item.id),
-                                  radius: 16,
-                                  child: SizedBox(
-                                    width: 26,
-                                    height: 26,
-                                    child: Icon(
-                                      Icons.close_rounded,
-                                      size: 16,
-                                      color: muted,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 5),
-                          if (item.targetKind ==
-                              TerminalDevPreviewCommentTargetKind.screenshot)
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                _ScreenshotThumbnail(
-                                  bytes: item.screenshotBytes,
-                                  palette: palette,
-                                  brightness: brightness,
-                                ),
-                                const SizedBox(width: 9),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        item.selector,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontFamily: _monoFontFamily,
-                                          fontSize: 10,
-                                          color: muted,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 3),
-                                      Text(
-                                        item.comment,
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: foreground,
-                                          height: 1.32,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            )
-                          else ...[
-                            Text(
-                              item.selector,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontFamily: _monoFontFamily,
-                                fontSize: 10,
-                                color: muted,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              item.comment,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: foreground,
-                                height: 1.32,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    );
-                  },
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: Material(
-                    color: sending ? accent.withValues(alpha: 0.55) : accent,
-                    borderRadius: BorderRadius.circular(12),
-                    child: InkWell(
-                      key: TerminalDevPreviewOverlay.sendCommentsPillKey,
-                      onTap: sending ? null : onSendComments,
-                      borderRadius: BorderRadius.circular(12),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 11,
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.send_rounded, size: 15, color: onAccent),
-                            const SizedBox(width: 8),
-                            Text(
-                              sendLabel,
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                                color: onAccent,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ScreenshotThumbnail extends StatelessWidget {
-  const _ScreenshotThumbnail({
-    required this.bytes,
-    required this.palette,
-    required this.brightness,
-  });
-
-  final Uint8List? bytes;
-  final AppPalette palette;
-  final Brightness brightness;
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = brightness == Brightness.dark;
-    final border = palette.borderFor(brightness);
-    final bg = dark ? const Color(0xFF0E1420) : const Color(0xFFEDF1F8);
-    const markupRed = Color(0xFFFF5A5F);
-
-    if (bytes != null) {
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(7),
-        child: Container(
-          width: 52,
-          height: 38,
-          decoration: BoxDecoration(border: Border.all(color: border)),
-          child: Image.memory(bytes!, fit: BoxFit.cover),
-        ),
-      );
-    }
-
-    return Container(
-      width: 52,
-      height: 38,
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: markupRed.withValues(alpha: 0.55)),
-      ),
-      child: Stack(
-        children: [
-          Positioned(
-            left: 6,
-            top: 6,
-            right: 16,
-            child: Container(
-              height: 4,
-              decoration: BoxDecoration(
-                color: border,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-          ),
-          Positioned(
-            left: 6,
-            bottom: 6,
-            right: 6,
-            height: 12,
-            child: Container(
-              decoration: BoxDecoration(
-                color: border.withValues(alpha: 0.55),
-                borderRadius: BorderRadius.circular(3),
-              ),
-            ),
-          ),
-          Positioned(
-            right: 6,
-            top: 5,
-            child: Container(
-              width: 14,
-              height: 14,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: markupRed, width: 1.6),
-              ),
-            ),
-          ),
-          const Positioned(
-            left: 16,
-            top: 11,
-            child: Icon(Icons.north_east_rounded, size: 14, color: markupRed),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Google Docs / Figma-style floating inline comment composer anchored over the
-/// lower-middle of the preview canvas.
-class _InlineCommentPopover extends StatelessWidget {
-  const _InlineCommentPopover({
-    required this.draft,
-    required this.controller,
-    required this.palette,
-    required this.brightness,
-    required this.sending,
-    required this.onCancel,
-    required this.onAddComment,
-    required this.onSendToAgent,
-  });
-
-  final TerminalDevPreviewInlineDraft draft;
-  final TextEditingController controller;
-  final AppPalette palette;
-  final Brightness brightness;
-  final bool sending;
-  final VoidCallback onCancel;
-  final VoidCallback onAddComment;
-  final VoidCallback onSendToAgent;
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = brightness == Brightness.dark;
-    final surface = palette.panelElevatedFor(brightness);
-    final inputBg = palette.canvasFor(brightness);
-    final border = palette.borderFor(brightness);
-    final foreground = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
-    final onAccent = palette.onAccentFor(brightness);
-    final isElement =
-        draft.targetKind == TerminalDevPreviewCommentTargetKind.element;
-    final targetLabel = isElement
-        ? draft.selectedText
-        : '"${draft.selectedText}"';
-
-    return Container(
-      key: TerminalDevPreviewOverlay.inlineCommentPopoverKey,
-      width: double.infinity,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: accent.withValues(alpha: 0.45)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? 0.55 : 0.18),
-            blurRadius: 24,
-            offset: const Offset(0, 10),
-          ),
-        ],
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                isElement ? Icons.ads_click_rounded : Icons.add_comment_rounded,
-                size: 16,
-                color: accent,
-              ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: accent.withValues(alpha: dark ? 0.22 : 0.14),
-                    borderRadius: BorderRadius.circular(7),
-                    border: Border.all(color: accent.withValues(alpha: 0.45)),
-                  ),
-                  child: Text(
-                    targetLabel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontFamily: _monoFontFamily,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: foreground,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(
-            draft.selector,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontFamily: _monoFontFamily,
-              fontSize: 10,
-              color: muted,
-            ),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            key: TerminalDevPreviewOverlay.inlineCommentInputKey,
-            controller: controller,
-            minLines: 2,
-            maxLines: 3,
-            style: TextStyle(fontSize: 13, color: foreground, height: 1.35),
-            decoration: InputDecoration(
-              hintText: 'Add inline comment for agent...',
-              hintStyle: TextStyle(fontSize: 13, color: muted),
-              filled: true,
-              fillColor: inputBg,
-              isDense: true,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 11,
-                vertical: 10,
-              ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(color: border),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: BorderSide(color: accent, width: 1.4),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          SizedBox(
-            width: double.infinity,
-            child: Wrap(
-              alignment: WrapAlignment.end,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                InkWell(
-                  onTap: onCancel,
-                  borderRadius: BorderRadius.circular(8),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                    child: Text(
-                      'Cancel',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: muted,
-                      ),
-                    ),
-                  ),
-                ),
-                InkWell(
-                  key: TerminalDevPreviewOverlay.inlineCommentSubmitKey,
-                  onTap: onAddComment,
-                  borderRadius: BorderRadius.circular(10),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: border),
-                    ),
-                    child: Text(
-                      'Add comment',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: foreground,
-                      ),
-                    ),
-                  ),
-                ),
-                InkWell(
-                  onTap: sending ? null : onSendToAgent,
-                  borderRadius: BorderRadius.circular(10),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: sending ? accent.withValues(alpha: 0.55) : accent,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      'Send to agent',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: onAccent,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
       ),
     );
   }

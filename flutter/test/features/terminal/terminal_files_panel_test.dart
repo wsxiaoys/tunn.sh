@@ -761,8 +761,10 @@ void main() {
 
       await _pumpViewer(tester, sftp: sftp, path: '/f/a.txt', name: 'a.txt');
 
-      expect(find.text('one\ntwo\n'), findsOneWidget);
-      expect(find.text('1\n2'), findsOneWidget);
+      expect(find.text('one'), findsOneWidget);
+      expect(find.text('two'), findsOneWidget);
+      expect(find.text('1'), findsOneWidget);
+      expect(find.text('2'), findsOneWidget);
     });
 
     testWidgets('notices a binary file', (tester) async {

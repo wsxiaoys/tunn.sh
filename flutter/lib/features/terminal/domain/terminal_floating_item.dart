@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+
 /// Which horizontal edge of the terminal viewport the floating bubble docks to.
 enum TerminalFloatingDockEdge { left, right }
 
@@ -31,6 +33,7 @@ class TerminalFloatingItem {
     this.cachedImageBytes,
     this.cachedTruncated = false,
     this.cachedSize = 0,
+    this.comments = const <TerminalInlineComment>[],
   });
 
   /// Deterministic identity for deduplicating floated files.
@@ -59,11 +62,13 @@ class TerminalFloatingItem {
   final Uint8List? cachedImageBytes;
   final bool cachedTruncated;
   final int cachedSize;
+  final List<TerminalInlineComment> comments;
   final DateTime floatedAt;
 
   bool get isFile => kind == TerminalFloatingItemKind.file;
   bool get isDiff => kind == TerminalFloatingItemKind.diff;
   bool get isDevPreview => kind == TerminalFloatingItemKind.devPreview;
+  int get commentCount => comments.length;
 
   TerminalFloatingItem copyWith({
     String? id,
@@ -82,6 +87,7 @@ class TerminalFloatingItem {
     Uint8List? cachedImageBytes,
     bool? cachedTruncated,
     int? cachedSize,
+    List<TerminalInlineComment>? comments,
     DateTime? floatedAt,
   }) {
     return TerminalFloatingItem(
@@ -101,6 +107,7 @@ class TerminalFloatingItem {
       cachedImageBytes: cachedImageBytes ?? this.cachedImageBytes,
       cachedTruncated: cachedTruncated ?? this.cachedTruncated,
       cachedSize: cachedSize ?? this.cachedSize,
+      comments: comments ?? this.comments,
       floatedAt: floatedAt ?? this.floatedAt,
     );
   }
