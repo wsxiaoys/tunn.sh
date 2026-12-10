@@ -51,7 +51,13 @@ func retryConfig(t *testing.T, log io.Writer, hooks *nodeHooks) Config {
 		hooks.ssh443Mode = func() string { return "off" }
 	}
 	return Config{
-		Server:        "tunn.sh",
+		Server: "tunn.sh",
+		// A no-op ssh binary keeps the identity preflight (Run -> CheckIdentity)
+		// off the host's real ~/.ssh: ResolveIdentity runs `ssh -G <host>` and,
+		// with SSH unset, would resolve the machine's default key — so on a
+		// developer host whose default key carries a passphrase these retry
+		// tests would refuse before ever reaching the reconnect loop they test.
+		SSH:           []string{"/bin/false"},
 		StateDir:      t.TempDir(),
 		DataDir:       t.TempDir(),
 		CacheDir:      t.TempDir(),
@@ -184,6 +190,7 @@ func TestRunPublishesLiveStatus(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{
 		Server:        "tunn.sh",
+		SSH:           []string{"/bin/false"}, // keep CheckIdentity off the host ~/.ssh
 		StateDir:      dir,
 		DataDir:       t.TempDir(),
 		CacheDir:      t.TempDir(),
@@ -244,6 +251,7 @@ func TestRunKeepsHostKeyInDataDir(t *testing.T) {
 	data := filepath.Join(base, "data") // must be created by Run
 	cfg := Config{
 		Server:        "tunn.sh",
+		SSH:           []string{"/bin/false"}, // keep CheckIdentity off the host ~/.ssh
 		StateDir:      state,
 		DataDir:       data,
 		CacheDir:      filepath.Join(base, "cache"),
@@ -300,6 +308,7 @@ func TestRunRefusesWithoutDataDir(t *testing.T) {
 	state := t.TempDir()
 	err := Run(context.Background(), Config{
 		Server:        "tunn.sh",
+		SSH:           []string{"/bin/false"}, // keep CheckIdentity off the host ~/.ssh
 		StateDir:      state,
 		StunPrimary:   "off",
 		StunSecondary: "off",
