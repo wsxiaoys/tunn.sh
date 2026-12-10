@@ -71,8 +71,9 @@ type Config struct {
 	// ingress preserves the client source IP and port, bind that address so
 	// the mapping survives.
 	STUNAddr string
-	// AppUpstream, when non-empty, is the HTTP(S) origin that serves /app and
-	// /app/* on tunn.sh via edgehttp's reverse proxy ("" = off).
+	// AppUpstream, when non-empty, is the HTTP(S) origin that serves /app,
+	// /app/*, and the Universal Links / App Links /.well-known files on
+	// tunn.sh via edgehttp's reverse proxy ("" = off).
 	AppUpstream string
 }
 
