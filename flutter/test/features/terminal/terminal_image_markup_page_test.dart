@@ -116,6 +116,57 @@ Future<void> _pumpUntilFound(
   expect(finder, findsOneWidget);
 }
 
+Future<
+  ({TerminalImageMarkupResult? Function() result, bool Function() closed})
+>
+_pumpMarkupLauncher(
+  WidgetTester tester, {
+  required Uint8List imageBytes,
+  String confirmLabel = 'Done',
+  bool showPickOther = false,
+}) async {
+  TerminalImageMarkupResult? lastResult;
+  var isClosed = false;
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: Center(
+            child: ElevatedButton(
+              key: const ValueKey('open-markup'),
+              onPressed: () async {
+                isClosed = false;
+                lastResult = await showTerminalImageMarkupPage(
+                  context: context,
+                  imageBytes: imageBytes,
+                  palette: AppPalette.tunn,
+                  confirmLabel: confirmLabel,
+                  showPickOther: showPickOther,
+                );
+                isClosed = true;
+              },
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.byKey(const ValueKey('open-markup')));
+  await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+  return (result: () => lastResult, closed: () => isClosed);
+}
+
+bool _iconEnabled(WidgetTester tester, String key) =>
+    tester.widget<IconButton>(find.byKey(ValueKey(key))).onPressed != null;
+
+bool _textButtonEnabled(WidgetTester tester, String key) =>
+    tester.widget<TextButton>(find.byKey(ValueKey(key))).onPressed != null;
+
+String? _cropDims(WidgetTester tester) => tester
+    .widget<Text>(find.byKey(const ValueKey('markup-crop-dimensions')))
+    .data;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -482,66 +533,24 @@ void main() {
     testWidgets('draws, undoes, resets, switches tools, and confirms PNG', (
       tester,
     ) async {
-      TerminalImageMarkupResult? result;
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: Center(
-                child: ElevatedButton(
-                  key: const ValueKey('open-markup'),
-                  onPressed: () async {
-                    result = await showTerminalImageMarkupPage(
-                      context: context,
-                      imageBytes: testPng,
-                      palette: AppPalette.tunn,
-                      confirmLabel: 'Upload',
-                    );
-                  },
-                  child: const Text('Open'),
-                ),
-              ),
-            ),
-          ),
-        ),
+      final launcher = await _pumpMarkupLauncher(
+        tester,
+        imageBytes: testPng,
+        confirmLabel: 'Upload',
       );
-
-      await tester.tap(find.byKey(const ValueKey('open-markup')));
       final canvasFinder = find.byKey(const ValueKey('markup-canvas'));
-      await _pumpUntilFound(tester, canvasFinder);
 
       // Initially Undo, Redo, and Reset are disabled.
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-            .onPressed,
-        isNull,
-      );
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-redo')))
-            .onPressed,
-        isNull,
-      );
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-reset')))
-            .onPressed,
-        isNull,
-      );
+      expect(_iconEnabled(tester, 'markup-undo'), isFalse);
+      expect(_iconEnabled(tester, 'markup-redo'), isFalse);
+      expect(_iconEnabled(tester, 'markup-reset'), isFalse);
 
       // Draw a pen stroke.
       final center = tester.getCenter(canvasFinder);
       await tester.dragFrom(center - const Offset(30, 20), const Offset(60, 0));
       await tester.pump();
 
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-            .onPressed,
-        isNotNull,
-      );
+      expect(_iconEnabled(tester, 'markup-undo'), isTrue);
 
       // Switch to arrow tool and draw another stroke.
       await tester.tap(find.byKey(const ValueKey('markup-tool-arrow')));
@@ -552,45 +561,20 @@ void main() {
       // Undo removes the second stroke and enables Redo; Redo restores it.
       await tester.tap(find.byKey(const ValueKey('markup-undo')));
       await tester.pump();
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-            .onPressed,
-        isNotNull,
-      );
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-redo')))
-            .onPressed,
-        isNotNull,
-      );
+      expect(_iconEnabled(tester, 'markup-undo'), isTrue);
+      expect(_iconEnabled(tester, 'markup-redo'), isTrue);
 
       await tester.tap(find.byKey(const ValueKey('markup-redo')));
       await tester.pump();
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-redo')))
-            .onPressed,
-        isNull,
-      );
+      expect(_iconEnabled(tester, 'markup-redo'), isFalse);
 
       // Undo again then Reset clears both strokes and redo stack.
       await tester.tap(find.byKey(const ValueKey('markup-undo')));
       await tester.pump();
       await tester.tap(find.byKey(const ValueKey('markup-reset')));
       await tester.pump();
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-            .onPressed,
-        isNull,
-      );
-      expect(
-        tester
-            .widget<IconButton>(find.byKey(const ValueKey('markup-redo')))
-            .onPressed,
-        isNull,
-      );
+      expect(_iconEnabled(tester, 'markup-undo'), isFalse);
+      expect(_iconEnabled(tester, 'markup-redo'), isFalse);
 
       // Switch to mosaic, pick large brush size, draw a stroke, then confirm.
       await tester.tap(find.byKey(const ValueKey('markup-tool-mosaic')));
@@ -606,62 +590,38 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('markup-confirm')));
       await _pumpUntilFound(tester, find.byKey(const ValueKey('open-markup')));
 
+      final result = launcher.result();
       expect(result, isNotNull);
       expect(result!.pickOtherRequested, isFalse);
-      expect(result!.pngBytes, isNotNull);
-      expect(result!.pngBytes!.length, greaterThan(8));
+      expect(result.pngBytes, isNotNull);
+      expect(result.pngBytes!.length, greaterThan(8));
       // PNG magic header: 89 50 4E 47
-      expect(result!.pngBytes!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+      expect(result.pngBytes!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
     });
 
     testWidgets('cancel pops null and Pick photo pops pickOtherRequested', (
       tester,
     ) async {
-      TerminalImageMarkupResult? result;
-      var closed = false;
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: Center(
-                child: ElevatedButton(
-                  key: const ValueKey('open-markup'),
-                  onPressed: () async {
-                    closed = false;
-                    result = await showTerminalImageMarkupPage(
-                      context: context,
-                      imageBytes: testPng,
-                      palette: AppPalette.tunn,
-                      showPickOther: true,
-                    );
-                    closed = true;
-                  },
-                  child: const Text('Open'),
-                ),
-              ),
-            ),
-          ),
-        ),
+      final launcher = await _pumpMarkupLauncher(
+        tester,
+        imageBytes: testPng,
+        showPickOther: true,
       );
-
-      await tester.tap(find.byKey(const ValueKey('open-markup')));
-      await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
 
       await tester.tap(find.byKey(const ValueKey('markup-cancel')));
       await tester.pumpAndSettle();
-      expect(closed, isTrue);
-      expect(result, isNull);
+      expect(launcher.closed(), isTrue);
+      expect(launcher.result(), isNull);
 
       await tester.tap(find.byKey(const ValueKey('open-markup')));
       await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
 
       await tester.tap(find.byKey(const ValueKey('markup-pick-other')));
       await tester.pumpAndSettle();
-      expect(closed, isTrue);
-      expect(result, isNotNull);
-      expect(result!.pickOtherRequested, isTrue);
-      expect(result!.pngBytes, isNull);
+      expect(launcher.closed(), isTrue);
+      expect(launcher.result(), isNotNull);
+      expect(launcher.result()!.pickOtherRequested, isTrue);
+      expect(launcher.result()!.pngBytes, isNull);
     });
 
     testWidgets(
@@ -729,101 +689,44 @@ void main() {
         await tester.pump();
 
         // Zero accidental strokes committed (Undo remains disabled).
-        expect(
-          tester
-              .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-              .onPressed,
-          isNull,
-        );
+        expect(_iconEnabled(tester, 'markup-undo'), isFalse);
 
         // Once all pointers have lifted, normal 1-finger drawing works again.
         await tester.dragFrom(center - const Offset(20, 0), const Offset(40, 0));
         await tester.pumpAndSettle();
-        expect(
-          tester
-              .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-              .onPressed,
-          isNotNull,
-        );
+        expect(_iconEnabled(tester, 'markup-undo'), isTrue);
       },
     );
 
     testWidgets(
       'crop & rotate mode supports drag, rotate, cancel, reset without losing strokes, done, separated undo, global reset, and exports cropped PNG',
       (tester) async {
-        TerminalImageMarkupResult? result;
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: Center(
-                  child: ElevatedButton(
-                    key: const ValueKey('open-markup'),
-                    onPressed: () async {
-                      result = await showTerminalImageMarkupPage(
-                        context: context,
-                        imageBytes: quadrantPng, // 80x40
-                        palette: AppPalette.tunn,
-                        confirmLabel: 'Upload',
-                      );
-                    },
-                    child: const Text('Open'),
-                  ),
-                ),
-              ),
-            ),
-          ),
+        final launcher = await _pumpMarkupLauncher(
+          tester,
+          imageBytes: quadrantPng, // 80x40
+          confirmLabel: 'Upload',
         );
-
-        await tester.tap(find.byKey(const ValueKey('open-markup')));
         final canvasFinder = find.byKey(const ValueKey('markup-canvas'));
-        await _pumpUntilFound(tester, canvasFinder);
 
         // Draw one stroke first so we can verify crop Reset & Undo separation.
         final center = tester.getCenter(canvasFinder);
         await tester.dragFrom(center - const Offset(20, 0), const Offset(40, 0));
         await tester.pump();
-        expect(
-          tester
-              .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-              .onPressed,
-          isNotNull,
-        );
+        expect(_iconEnabled(tester, 'markup-undo'), isTrue);
 
         // Enter crop mode.
         await tester.tap(find.byKey(const ValueKey('markup-tool-crop')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('markup-crop-overlay')), findsOneWidget);
-        expect(
-          tester
-              .widget<Text>(find.byKey(const ValueKey('markup-crop-dimensions')))
-              .data,
-          '80 × 40',
-        );
+        expect(_cropDims(tester), '80 × 40');
         // Crop Reset is initially disabled.
-        expect(
-          tester
-              .widget<TextButton>(find.byKey(const ValueKey('markup-crop-reset')))
-              .onPressed,
-          isNull,
-        );
+        expect(_textButtonEnabled(tester, 'markup-crop-reset'), isFalse);
 
         // Rotate 90° CW -> dimensions swap to 40 × 80 and Reset becomes enabled.
         await tester.tap(find.byKey(const ValueKey('markup-crop-rotate')));
         await tester.pump();
-        expect(
-          tester
-              .widget<Text>(find.byKey(const ValueKey('markup-crop-dimensions')))
-              .data,
-          '40 × 80',
-        );
-        expect(
-          tester
-              .widget<TextButton>(find.byKey(const ValueKey('markup-crop-reset')))
-              .onPressed,
-          isNotNull,
-        );
+        expect(_cropDims(tester), '40 × 80');
+        expect(_textButtonEnabled(tester, 'markup-crop-reset'), isTrue);
 
         // Cancel discards draft and returns to normal mode.
         await tester.tap(find.byKey(const ValueKey('markup-crop-cancel')));
@@ -833,12 +736,7 @@ void main() {
         // Re-enter crop mode: dimensions are still 80 × 40.
         await tester.tap(find.byKey(const ValueKey('markup-tool-crop')));
         await tester.pumpAndSettle();
-        expect(
-          tester
-              .widget<Text>(find.byKey(const ValueKey('markup-crop-dimensions')))
-              .data,
-          '80 × 40',
-        );
+        expect(_cropDims(tester), '80 × 40');
 
         // Drag top-left corner inward to shrink crop box.
         final overlayRect = tester.getRect(
@@ -858,9 +756,7 @@ void main() {
           Offset(imageRectInOverlay.width * 0.25, imageRectInOverlay.height * 0.25),
         );
         await tester.pump();
-        final shrunkText = tester
-            .widget<Text>(find.byKey(const ValueKey('markup-crop-dimensions')))
-            .data!;
+        final shrunkText = _cropDims(tester)!;
         expect(shrunkText, isNot('80 × 40'));
 
         // Crop Reset resets crop & rotation back to 80 × 40 without losing stroke.
@@ -868,18 +764,8 @@ void main() {
         await tester.pump();
         await tester.tap(find.byKey(const ValueKey('markup-crop-reset')));
         await tester.pump();
-        expect(
-          tester
-              .widget<Text>(find.byKey(const ValueKey('markup-crop-dimensions')))
-              .data,
-          '80 × 40',
-        );
-        expect(
-          tester
-              .widget<TextButton>(find.byKey(const ValueKey('markup-crop-reset')))
-              .onPressed,
-          isNull,
-        );
+        expect(_cropDims(tester), '80 × 40');
+        expect(_textButtonEnabled(tester, 'markup-crop-reset'), isFalse);
 
         // Drag right edge inward and rotate 90° CW, then commit with Done.
         final rightEdgeHandle =
@@ -891,43 +777,27 @@ void main() {
         await tester.pump();
         await tester.tap(find.byKey(const ValueKey('markup-crop-rotate')));
         await tester.pump();
-        final committedDims = tester
-            .widget<Text>(find.byKey(const ValueKey('markup-crop-dimensions')))
-            .data!;
+        final committedDims = _cropDims(tester)!;
         await tester.tap(find.byKey(const ValueKey('markup-crop-done')));
         await tester.pumpAndSettle();
 
         // Back in normal mode: stroke is still there; Undo removes only stroke,
         // NOT crop/rotation (global Reset stays enabled!).
-        expect(
-          tester
-              .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-              .onPressed,
-          isNotNull,
-        );
+        expect(_iconEnabled(tester, 'markup-undo'), isTrue);
         await tester.tap(find.byKey(const ValueKey('markup-undo')));
         await tester.pump();
-        expect(
-          tester
-              .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-              .onPressed,
-          isNull,
-        );
+        expect(_iconEnabled(tester, 'markup-undo'), isFalse);
         // Global Reset is still enabled because crop/rotation is still active!
-        expect(
-          tester
-              .widget<IconButton>(find.byKey(const ValueKey('markup-reset')))
-              .onPressed,
-          isNotNull,
-        );
+        expect(_iconEnabled(tester, 'markup-reset'), isTrue);
 
         // Confirm and verify exported PNG matches the committed cropped+rotated dimensions.
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
         await _pumpUntilFound(tester, find.byKey(const ValueKey('open-markup')));
+        final result = launcher.result();
         expect(result, isNotNull);
         expect(result!.pngBytes, isNotNull);
         final exported = (await tester.runAsync(
-          () => _decodePng(result!.pngBytes!),
+          () => _decodePng(result.pngBytes!),
         ))!;
         addTearDown(exported.dispose);
         expect('${exported.width} × ${exported.height}', committedDims);
@@ -948,18 +818,8 @@ void main() {
 
         await tester.tap(find.byKey(const ValueKey('markup-reset')));
         await tester.pump();
-        expect(
-          tester
-              .widget<IconButton>(find.byKey(const ValueKey('markup-undo')))
-              .onPressed,
-          isNull,
-        );
-        expect(
-          tester
-              .widget<IconButton>(find.byKey(const ValueKey('markup-reset')))
-              .onPressed,
-          isNull,
-        );
+        expect(_iconEnabled(tester, 'markup-undo'), isFalse);
+        expect(_iconEnabled(tester, 'markup-reset'), isFalse);
       },
     );
 
