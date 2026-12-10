@@ -65,6 +65,7 @@ type liveDispatchState struct {
 	working     int
 	blocked     int
 	error       int
+	done        int
 	active      bool
 	lingering   bool
 	lingerGen   uint64
@@ -448,7 +449,7 @@ func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string, gen uin
 		Room:      roomID,
 	}, LiveSummary{
 		Event:        LiveEventEnd,
-		Done:         1,
+		Done:         st.done,
 		HighPriority: true,
 	}) {
 		c.clearUpdateTokenAndReleaseClaim(fp, expectedToken)
@@ -606,7 +607,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 				if usableUpdate {
 					newUpdateToken := !hasPrev || prev.updateToken != ep.LiveUpdateToken
 					if !newUpdateToken && prevActive &&
-						agg.working == prev.working && agg.blocked == prev.blocked && agg.error == prev.error {
+						agg.working == prev.working && agg.blocked == prev.blocked && agg.error == prev.error && agg.done == prev.done {
 						continue
 					}
 					if c.sender.EnqueueLive(Endpoint{
@@ -629,6 +630,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 							working:     agg.working,
 							blocked:     agg.blocked,
 							error:       agg.error,
+							done:        agg.done,
 							active:      true,
 							lingering:   false,
 							updateToken: ep.LiveUpdateToken,
@@ -658,6 +660,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 								working:     agg.working,
 								blocked:     agg.blocked,
 								error:       agg.error,
+								done:        agg.done,
 								active:      true,
 								startSent:   true,
 								startToken:  ep.LiveStartToken,
@@ -692,6 +695,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 							working:     agg.working,
 							blocked:     agg.blocked,
 							error:       agg.error,
+							done:        agg.done,
 							active:      true,
 							startSent:   true,
 							startToken:  ep.LiveStartToken,
@@ -719,12 +723,13 @@ func (c *LiveCoordinator) flush(roomID string) {
 							Room:      roomID,
 						}, LiveSummary{
 							Event:        LiveEventUpdate,
-							Done:         1,
+							Done:         agg.done,
 							HighPriority: true,
 							StaleAfter:   c.endLinger,
 						}) {
 							gen := c.nextLingerGen()
 							c.setState(roomID, fp, liveDispatchState{
+								done:        agg.done,
 								active:      false,
 								lingering:   true,
 								lingerGen:   gen,
@@ -790,7 +795,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 			}
 			if nowActive {
 				if prevActive && prev.updateToken == ep.Token &&
-					agg.working == prev.working && agg.blocked == prev.blocked && agg.error == prev.error {
+					agg.working == prev.working && agg.blocked == prev.blocked && agg.error == prev.error && agg.done == prev.done {
 					continue
 				}
 				if c.sender.EnqueueLive(Endpoint{
@@ -812,6 +817,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 						working:     agg.working,
 						blocked:     agg.blocked,
 						error:       agg.error,
+						done:        agg.done,
 						active:      true,
 						updateToken: ep.Token,
 					})

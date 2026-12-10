@@ -559,7 +559,7 @@ func TestAPNsPushLiveStartUpdateEndPayloadsAndHeaders(t *testing.T) {
 		t.Fatalf("start must not include sound: %+v", aps)
 	}
 	alert := aps["alert"].(map[string]any)
-	if alert["title"] != "tunn.sh" || alert["body"] != "1 blocked · 2 working" || alert["sound"] != "silent.caf" {
+	if alert["title"] != "tunn.sh" || alert["body"] != "1 blocked  2 working" || alert["sound"] != "silent.caf" {
 		t.Fatalf("start alert = %+v", alert)
 	}
 	cs := aps["content-state"].(map[string]any)
@@ -642,5 +642,30 @@ func TestAPNsPushLiveStartUpdateEndPayloadsAndHeaders(t *testing.T) {
 	cs = aps["content-state"].(map[string]any)
 	if int(cs["done"].(float64)) != 1 || int(cs["working"].(float64)) != 0 {
 		t.Fatalf("end content-state = %+v", cs)
+	}
+}
+
+func TestFormatLiveSummaryBodyIncludesDoneWithoutMiddleDots(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		s    LiveSummary
+		want string
+	}{
+		{"all_four", LiveSummary{Blocked: 1, Error: 2, Working: 3, Done: 4}, "1 blocked  2 error  4 done  3 working"},
+		{"working_and_done", LiveSummary{Working: 2, Done: 1}, "1 done  2 working"},
+		{"done_only", LiveSummary{Done: 3}, "All done"},
+		{"all_zero", LiveSummary{}, "Agents active"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatLiveSummaryBody(tc.s)
+			if got != tc.want {
+				t.Fatalf("formatLiveSummaryBody(%+v) = %q, want %q", tc.s, got, tc.want)
+			}
+			if strings.Contains(got, "·") {
+				t.Fatalf("formatLiveSummaryBody(%+v) contains middle dot: %q", tc.s, got)
+			}
+		})
 	}
 }

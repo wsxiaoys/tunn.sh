@@ -82,6 +82,12 @@ func validLiveEvent(event string) bool {
 // formatLiveSummaryBody renders desensitized count text for an APNs
 // liveactivity start alert banner (never includes tab titles, paths, or msgs).
 func formatLiveSummaryBody(s LiveSummary) string {
+	if s.Blocked <= 0 && s.Error <= 0 && s.Working <= 0 {
+		if s.Done > 0 {
+			return "All done"
+		}
+		return "Agents active"
+	}
 	var parts []string
 	if s.Blocked > 0 {
 		parts = append(parts, fmt.Sprintf("%d blocked", s.Blocked))
@@ -89,16 +95,13 @@ func formatLiveSummaryBody(s LiveSummary) string {
 	if s.Error > 0 {
 		parts = append(parts, fmt.Sprintf("%d error", s.Error))
 	}
+	if s.Done > 0 {
+		parts = append(parts, fmt.Sprintf("%d done", s.Done))
+	}
 	if s.Working > 0 {
 		parts = append(parts, fmt.Sprintf("%d working", s.Working))
 	}
-	if len(parts) == 0 {
-		if s.Done > 0 {
-			return "All done"
-		}
-		return "Agents active"
-	}
-	return strings.Join(parts, " · ")
+	return strings.Join(parts, "  ")
 }
 
 // Endpoint identifies a target device and the node context needed to build the

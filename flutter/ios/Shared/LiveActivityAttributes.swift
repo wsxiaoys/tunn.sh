@@ -60,16 +60,31 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
     let working = max(0, rawWorking)
     let blocked = max(0, rawBlocked)
     let error = max(0, rawError)
-    _ = max(0, rawDone)
+    let done = max(0, rawDone)
+
+    if working == 0 && blocked == 0 && error == 0 {
+      return TunnLiveActivityDisplay(
+        urgency: .done,
+        headline: "All done",
+        subtitle: "No active agents",
+        pillLabel: nil,
+        compactText: "✓",
+        minimalText: "✓"
+      )
+    }
+
+    var parts: [String] = []
+    if blocked > 0 { parts.append("\(blocked) blocked") }
+    if error > 0 { parts.append("\(error) error") }
+    if done > 0 { parts.append("\(done) done") }
+    if working > 0 { parts.append("\(working) working") }
+    let headline = parts.joined(separator: "  ")
 
     if error > 0 {
-      var parts = ["\(error) error"]
-      if blocked > 0 { parts.append("\(blocked) blocked") }
-      if working > 0 { parts.append("\(working) working") }
       return TunnLiveActivityDisplay(
         urgency: .error,
-        headline: parts.joined(separator: " · "),
-        subtitle: "Attention required · Tap for Inbox",
+        headline: headline,
+        subtitle: "Attention required, tap for Inbox",
         pillLabel: "Error",
         compactText: "\(error)×",
         minimalText: "!"
@@ -77,36 +92,23 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
     }
 
     if blocked > 0 {
-      var parts = ["\(blocked) blocked"]
-      if working > 0 { parts.append("\(working) working") }
       return TunnLiveActivityDisplay(
         urgency: .blocked,
-        headline: parts.joined(separator: " · "),
-        subtitle: "Input needed · Tap to open Inbox",
+        headline: headline,
+        subtitle: "Input needed, tap for Inbox",
         pillLabel: "Blocked",
-        compactText: "\(blocked)!",
-        minimalText: "\(blocked)!"
-      )
-    }
-
-    if working > 0 {
-      return TunnLiveActivityDisplay(
-        urgency: .working,
-        headline: "\(working) working",
-        subtitle: "Agents running · Tap for Inbox",
-        pillLabel: nil,
-        compactText: "\(working)",
-        minimalText: "\(working)"
+        compactText: "\(blocked)",
+        minimalText: "\(blocked)"
       )
     }
 
     return TunnLiveActivityDisplay(
-      urgency: .done,
-      headline: "All done",
-      subtitle: "No active agents",
+      urgency: .working,
+      headline: headline,
+      subtitle: "Agents running, tap for Inbox",
       pillLabel: nil,
-      compactText: "✓",
-      minimalText: "✓"
+      compactText: "\(working)",
+      minimalText: "\(working)"
     )
   }
 }
