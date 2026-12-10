@@ -205,7 +205,15 @@ func startTestAgent(t *testing.T, keys ...any) string {
 			t.Fatal(err)
 		}
 	}
-	sock := filepath.Join(t.TempDir(), "agent.sock")
+	// Keep the socket path short: t.TempDir() embeds the test name, and a unix
+	// socket path is capped at 104 bytes on macOS / 108 on Windows, so the
+	// expanded path makes net.Listen fail with EINVAL on those runners.
+	dir, err := os.MkdirTemp("", "tsock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "a.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
