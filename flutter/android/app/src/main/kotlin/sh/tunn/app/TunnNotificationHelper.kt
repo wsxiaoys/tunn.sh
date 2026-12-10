@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -373,6 +374,12 @@ object TunnNotificationHelper {
         intent.removeExtra(EXTRA_FALLBACK_ID)
     }
 
+    private fun isPairingAppLink(uri: Uri?): Boolean =
+        uri != null &&
+            uri.scheme.equals("https", ignoreCase = true) &&
+            uri.host.equals("tunn.sh", ignoreCase = true) &&
+            (uri.path == "/app" || uri.path == "/app/")
+
     /**
      * Extracts a `tunn://inbox` deep link from a Live Status notification tap
      * ([EXTRA_OPEN_INBOX]) or a `tunn://inbox` URI launch intent, or an
@@ -391,12 +398,8 @@ object TunnNotificationHelper {
         ) {
             return "tunn://inbox"
         }
-        if (uri != null &&
-            uri.scheme.equals("https", ignoreCase = true) &&
-            uri.host.equals("tunn.sh", ignoreCase = true) &&
-            (uri.path == "/app" || uri.path == "/app/")
-        ) {
-            return uri.toString()
+        if (isPairingAppLink(uri)) {
+            return uri?.toString()
         }
         return null
     }
@@ -405,9 +408,10 @@ object TunnNotificationHelper {
         if (intent == null) return
         intent.removeExtra(EXTRA_OPEN_INBOX)
         val uri = intent.data
-        if (uri != null &&
-            uri.scheme.equals("tunn", ignoreCase = true) &&
-            uri.host.equals("inbox", ignoreCase = true)
+        if ((uri != null &&
+                uri.scheme.equals("tunn", ignoreCase = true) &&
+                uri.host.equals("inbox", ignoreCase = true)) ||
+            isPairingAppLink(uri)
         ) {
             intent.data = null
         }
