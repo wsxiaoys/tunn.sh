@@ -79,6 +79,7 @@ class LiveActivityController extends ChangeNotifier {
   bool _wasActive = false;
   int? _staleSnapshotVersion;
   bool _pendingIdleCleanup = false;
+  bool _pendingClearUpdateTokenOnResume = false;
   LiveActivityCounts? _lastSyncedCounts;
   String? _lastRelaySyncKey;
   Future<void>? _syncRelayInFlight;
@@ -226,6 +227,7 @@ class LiveActivityController extends ChangeNotifier {
     if (!enabled) {
       _wasActive = false;
       _pendingIdleCleanup = false;
+      _pendingClearUpdateTokenOnResume = false;
       _lastSyncedCounts = null;
       _lastRelaySyncKey = null;
       _updateToken = null;
@@ -307,10 +309,13 @@ class LiveActivityController extends ChangeNotifier {
     }
     if (_isSupported && _enabled && _isPaired) {
       _pendingIdleCleanup = true;
-      await _syncRelay(
-        force: true,
-        clearUpdateToken: _platform == 'ios' && _updateToken == null,
-      );
+      if (_platform == 'ios' && _updateToken == null) {
+        _pendingClearUpdateTokenOnResume = true;
+        await _syncRelay(force: false);
+      } else {
+        _pendingClearUpdateTokenOnResume = false;
+        await _syncRelay(force: true);
+      }
       _syncRoomCounts(force: true);
     }
   }
@@ -329,6 +334,7 @@ class LiveActivityController extends ChangeNotifier {
     _wasActive = false;
     _staleSnapshotVersion = null;
     _pendingIdleCleanup = false;
+    _pendingClearUpdateTokenOnResume = false;
     _lastSyncedCounts = null;
     _lastRelaySyncKey = null;
     _startToken = null;
@@ -416,6 +422,7 @@ class LiveActivityController extends ChangeNotifier {
         _startToken = event.token;
       case LiveActivityTokenKind.update:
         _updateToken = event.token;
+        _pendingClearUpdateTokenOnResume = false;
       case LiveActivityTokenKind.clearUpdate:
         _updateToken = null;
         clearUpdateToken = true;
@@ -433,6 +440,7 @@ class LiveActivityController extends ChangeNotifier {
       _wasActive = false;
       _staleSnapshotVersion = null;
       _pendingIdleCleanup = false;
+      _pendingClearUpdateTokenOnResume = false;
       return;
     }
     if (!_loaded || !_isSupported || !_enabled || !_isPaired) {
@@ -450,20 +458,30 @@ class LiveActivityController extends ChangeNotifier {
     final counts = LiveActivityCounts.fromRoom(room);
     if (counts.isActive) {
       _pendingIdleCleanup = false;
-      if (!force && _lastSyncedCounts == counts) return;
+      final hadPendingClear = _pendingClearUpdateTokenOnResume;
+      _pendingClearUpdateTokenOnResume = false;
+      if (!force && !hadPendingClear && _lastSyncedCounts == counts) return;
       _lastSyncedCounts = counts;
       _wasActive = true;
       unawaited(_safeSyncLiveActivity(counts));
-    } else if (_wasActive) {
-      _wasActive = false;
-      _pendingIdleCleanup = false;
-      _lastSyncedCounts = counts;
-      unawaited(_safeEndLiveActivity(dismissImmediately: false));
-    } else if (_pendingIdleCleanup && _roomController.liveSnapshotVersion > 0) {
-      _pendingIdleCleanup = false;
-      if (_platform == 'ios' && _updateToken != null) {
+    } else {
+      if (_pendingClearUpdateTokenOnResume) {
+        _pendingClearUpdateTokenOnResume = false;
+        if (_platform == 'ios' && _updateToken == null) {
+          unawaited(_syncRelay(force: true, clearUpdateToken: true));
+        }
+      }
+      if (_wasActive) {
+        _wasActive = false;
+        _pendingIdleCleanup = false;
         _lastSyncedCounts = counts;
         unawaited(_safeEndLiveActivity(dismissImmediately: false));
+      } else if (_pendingIdleCleanup && _roomController.liveSnapshotVersion > 0) {
+        _pendingIdleCleanup = false;
+        if (_platform == 'ios' && _updateToken != null) {
+          _lastSyncedCounts = counts;
+          unawaited(_safeEndLiveActivity(dismissImmediately: false));
+        }
       }
     }
   }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -658,5 +659,70 @@ func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for LiveEventStart after --clear-update-token")
+	}
+}
+
+func TestPushLiveWatchInfoSuppressesStartUntilDisconnect(t *testing.T) {
+	t.Parallel()
+	h := newPushSSHHarness(t, true)
+	iosSigner, iosMem, iosClient := h.addApp("iphone-fg")
+	iosFP := iosMem.Fingerprint()
+	sendCounts := h.connectNode("gpu")
+
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env prod --start-token deadbeef01"); code != 0 || stderr != "" {
+		t.Fatalf("ios push live enable = code %d, stderr %q", code, stderr)
+	}
+
+	// Start `info --json --watch` on a dedicated SSH connection (matching the
+	// mobile client) and wait for the initial JSON snapshot so WatchApp is
+	// active before any agents start working.
+	watchClient := dialSSH(t, h.addr, iosSigner)
+	watchSess, err := watchClient.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := watchSess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := watchSess.Start("info --json --watch"); err != nil {
+		t.Fatal(err)
+	}
+	lineCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		if sc.Scan() {
+			lineCh <- sc.Text()
+		}
+	}()
+	select {
+	case line := <-lineCh:
+		if !strings.Contains(line, h.room.ID) {
+			t.Fatalf("unexpected initial watchInfo line: %q", line)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial info --json --watch line")
+	}
+
+	// Agents become active while the app holds the watch stream -> LiveEventStart is suppressed.
+	sendCounts(iosFP, &proto.AgentCounts{Working: 2})
+	select {
+	case got := <-h.prov.liveCh:
+		t.Fatalf("unexpected live push while info --json --watch is connected: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Closing the watch connection simulates backgrounding -> relay schedules and sends LiveEventStart.
+	_ = watchSess.Close()
+	_ = watchClient.Close()
+	select {
+	case got := <-h.prov.liveCh:
+		if got.ep.FP != iosFP || got.ep.Token != "deadbeef01" ||
+			got.ep.TokenKind != push.TokenKindLiveStart ||
+			got.summary.Event != push.LiveEventStart || got.summary.Working != 2 {
+			t.Fatalf("unexpected live start after watchInfo disconnect: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LiveEventStart after info --json --watch disconnect")
 	}
 }

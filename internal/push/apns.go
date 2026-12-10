@@ -296,6 +296,12 @@ type apnsLivePayload struct {
 	APS apsLiveBody `json:"aps"`
 }
 
+type apsLiveAlert struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+	Sound string `json:"sound,omitempty"`
+}
+
 type apsLiveBody struct {
 	Timestamp      int64               `json:"timestamp"`
 	Event          string              `json:"event"`
@@ -304,7 +310,7 @@ type apsLiveBody struct {
 	Attributes     *apnsLiveAttributes `json:"attributes,omitempty"`
 	StaleDate      int64               `json:"stale-date,omitempty"`
 	DismissalDate  int64               `json:"dismissal-date,omitempty"`
-	Alert          *apsAlert           `json:"alert,omitempty"`
+	Alert          *apsLiveAlert       `json:"alert,omitempty"`
 }
 
 type apnsLiveAttributes struct{}
@@ -427,9 +433,10 @@ func (a *APNs) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) e
 		aps.AttributesType = "TunnAgentsAttributes"
 		aps.Attributes = &apnsLiveAttributes{}
 		aps.StaleDate = ts.Add(staleAfter).Unix()
-		aps.Alert = &apsAlert{
+		aps.Alert = &apsLiveAlert{
 			Title: "tunn.sh",
 			Body:  formatLiveSummaryBody(summary),
+			Sound: "silent.caf",
 		}
 	case LiveEventUpdate:
 		aps.StaleDate = ts.Add(staleAfter).Unix()

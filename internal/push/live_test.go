@@ -1002,3 +1002,53 @@ func TestLiveCoordinatorFinishLingerIgnoresStaleGeneration(t *testing.T) {
 		t.Fatalf("expected gen 2 LiveEventEnd, got: %+v", rec)
 	}
 }
+
+func TestLiveCoordinatorWatchAppSuppressesStartAndTriggersOnUnwatch(t *testing.T) {
+	t.Parallel()
+
+	// Nil receiver and empty args are safe no-ops.
+	var nilCoord *LiveCoordinator
+	nilCoord.WatchApp("room", "fp")()
+
+	h := newLiveHarness(t, liveHarnessOpts{
+		liveOpts: LiveOptions{Debounce: 20 * time.Millisecond},
+	})
+	h.coord.WatchApp("", "fp")()
+	h.coord.WatchApp(h.roomID, "")()
+
+	fpStartOnly, _ := h.addIOS("iphone-start-only", "start-watch-1", "")
+	fpWithUpdate, _ := h.addIOS("iphone-with-upd", "start-watch-2", "upd-watch-2")
+
+	// 1. Active foreground watcher suppresses LiveEventStart, while still
+	// allowing LiveEventUpdate when a LiveUpdateToken is present.
+	unwatch1 := h.coord.WatchApp(h.roomID, fpStartOnly)
+	unwatchUpd := h.coord.WatchApp(h.roomID, fpWithUpdate)
+	defer unwatchUpd()
+
+	h.setActive(LiveSummary{Working: 2})
+	h.sync()
+
+	rec := recvLivePush(t, h.ios.ch)
+	if rec.ep.FP != fpWithUpdate || rec.ep.Token != "upd-watch-2" ||
+		rec.summary.Event != LiveEventUpdate || rec.summary.Working != 2 {
+		t.Fatalf("expected LiveEventUpdate for endpoint with update token, got: %+v", rec)
+	}
+	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+
+	// 2. Refcounting with 2 concurrent watchers: closing 1 keeps suppression,
+	// closing both schedules and sends LiveEventStart.
+	unwatch2 := h.coord.WatchApp(h.roomID, fpStartOnly)
+	unwatch1()
+	// Idempotent second call must not decrement again.
+	unwatch1()
+	h.sync()
+	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+
+	unwatch2()
+	rec = recvLivePush(t, h.ios.ch)
+	if rec.ep.FP != fpStartOnly || rec.ep.Token != "start-watch-1" ||
+		rec.ep.TokenKind != TokenKindLiveStart ||
+		rec.summary.Event != LiveEventStart || rec.summary.Working != 2 {
+		t.Fatalf("expected LiveEventStart after last watcher disconnected, got: %+v", rec)
+	}
+}

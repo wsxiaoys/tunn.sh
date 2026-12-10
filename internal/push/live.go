@@ -95,6 +95,7 @@ type LiveCoordinator struct {
 	timers    map[string]*time.Timer
 	endTimers map[string]*time.Timer
 	state     map[string]map[string]liveDispatchState
+	watchers  map[string]map[string]int
 	roomMu    map[string]*sync.Mutex
 }
 
@@ -144,6 +145,7 @@ func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountsFunc,
 		timers:        map[string]*time.Timer{},
 		endTimers:     map[string]*time.Timer{},
 		state:         map[string]map[string]liveDispatchState{},
+		watchers:      map[string]map[string]int{},
 		roomMu:        map[string]*sync.Mutex{},
 	}
 }
@@ -166,6 +168,7 @@ func (c *LiveCoordinator) Close() {
 		delete(c.endTimers, k)
 	}
 	clear(c.state)
+	clear(c.watchers)
 	c.mu.Unlock()
 }
 
@@ -249,8 +252,63 @@ func (c *LiveCoordinator) DropRoom(roomID string) {
 	}
 	c.stopRoomEndTimersLocked(roomID)
 	delete(c.state, roomID)
+	delete(c.watchers, roomID)
 	delete(c.roomMu, roomID)
 	c.mu.Unlock()
+}
+
+// WatchApp marks app fingerprint fp as having an active foreground
+// `info --json --watch` stream in roomID. While at least one watcher is
+// active, flush suppresses APNs push-to-start (LiveEventStart) for fp so
+// local ActivityKit creation wins without racing the relay; LiveEventUpdate
+// continues normally when a LiveUpdateToken is present. The returned unwatch
+// function is idempotent and schedules a room sync when the last watcher for
+// (roomID, fp) disconnects.
+func (c *LiveCoordinator) WatchApp(roomID, fp string) func() {
+	if c == nil || roomID == "" || fp == "" {
+		return func() {}
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return func() {}
+	}
+	byFP := c.watchers[roomID]
+	if byFP == nil {
+		byFP = map[string]int{}
+		c.watchers[roomID] = byFP
+	}
+	byFP[fp]++
+	c.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			schedule := false
+			if byFP := c.watchers[roomID]; byFP != nil {
+				if n := byFP[fp]; n > 1 {
+					byFP[fp] = n - 1
+				} else if n == 1 {
+					delete(byFP, fp)
+					if len(byFP) == 0 {
+						delete(c.watchers, roomID)
+					}
+					schedule = !c.closed
+				}
+			}
+			c.mu.Unlock()
+			if schedule {
+				c.Schedule(roomID)
+			}
+		})
+	}
+}
+
+func (c *LiveCoordinator) isForegroundWatcher(roomID, fp string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.watchers[roomID][fp] > 0
 }
 
 func endTimerKey(roomID, fp string) string {
@@ -577,6 +635,9 @@ func (c *LiveCoordinator) flush(roomID string) {
 						})
 					}
 				} else if ep.LiveStartToken != "" {
+					if c.isForegroundWatcher(roomID, fp) {
+						continue
+					}
 					if hasPrev && prev.startSent && prev.startToken == ep.LiveStartToken {
 						if prev.active {
 							continue
