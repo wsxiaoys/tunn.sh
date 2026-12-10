@@ -11,10 +11,12 @@ import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_page.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -31,10 +33,10 @@ Future<void> _pumpPanel(
   double height = 700,
   TerminalFilesTab tab = TerminalFilesTab.browse,
   String? initialDirectory,
-  String? initialFile,
   bool settle = true,
   ValueChanged<String>? onOpenNewTabInDirectory,
   ValueChanged<String>? onInsertPath,
+  ValueChanged<TerminalFloatingItem>? onFloatItem,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -50,9 +52,9 @@ Future<void> _pumpPanel(
               brightness: Brightness.dark,
               initialTab: tab,
               initialDirectory: initialDirectory,
-              initialFile: initialFile,
               onOpenNewTabInDirectory: onOpenNewTabInDirectory,
               onInsertPath: onInsertPath,
+              onFloatItem: onFloatItem,
             ),
           ),
         ),
@@ -556,13 +558,14 @@ void main() {
       await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
       await tester.tap(find.text('a.txt'));
       await tester.pump();
+      await tester.pump();
 
       // Frame 0 after the tap: the diff view's header is up, with a loader,
       // although `git diff` has not answered yet.
       expect(find.byType(TerminalDiffView), findsOneWidget);
       expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
       expect(find.byTooltip('Back'), findsOneWidget);
-      expect(find.text('a.txt'), findsOneWidget);
+      expect(find.text('a.txt'), findsAtLeastNWidgets(1));
 
       diff.complete(
         const ExecOutput(
@@ -589,10 +592,11 @@ void main() {
       await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
       await tester.tap(find.text('a.txt'));
       await tester.pump();
+      await tester.pump();
       expect(find.byType(TerminalDiffView), findsOneWidget);
 
       await tester.tap(find.byTooltip('Back'));
-      await tester.pump();
+      await tester.pumpAndSettle();
       expect(find.byType(TerminalDiffView), findsNothing);
 
       diff.complete(
@@ -929,7 +933,7 @@ void main() {
     });
   });
 
-  group('initialDirectory and initialFile', () {
+  group('initialDirectory and standalone viewers', () {
     testWidgets('initialDirectory overrides session cwd in Browse tab', (
       tester,
     ) async {
@@ -959,9 +963,8 @@ void main() {
     });
 
     testWidgets(
-      'initialFile shows loading without flashing Browse, opens viewer, and Back lists parent',
+      'tapping a file pushes standalone viewer; Back and Float return to panel; Insert closes both',
       (tester) async {
-        final gate = Completer<SftpSession>();
         final sftp = _FakeSftp(
           home: '/home/dev',
           tree: {
@@ -978,78 +981,195 @@ void main() {
         );
         final session = _FakeFilesSession(
           sftp: sftp,
+          cwdValue: '/home/dev/docs',
+        );
+        addTearDown(session.dispose);
+
+        final floated = <TerminalFloatingItem>[];
+        final inserted = <String>[];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: TextButton(
+                    onPressed: () => unawaited(
+                      showTerminalFilesPanel(
+                        context: context,
+                        session: session,
+                        palette: AppPalette.catppuccin,
+                        brightness: Brightness.dark,
+                        onFloatItem: floated.add,
+                        onInsertPath: inserted.add,
+                      ),
+                    ),
+                    child: const Text('Open Files'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open Files'));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalFilesPanel), findsOneWidget);
+
+        // Tap file -> full-screen TerminalFileViewer pushed above panel.
+        await tester.tap(find.text('guide.txt'));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('hello from guide'), findsOneWidget);
+
+        // Back pops only the viewer -> panel still open on the same folder.
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalFileViewer), findsNothing);
+        expect(find.byType(TerminalFilesPanel), findsOneWidget);
+        expect(find.text('other.txt'), findsOneWidget);
+
+        // Reopen and tap Float -> floats item and pops only the viewer.
+        await tester.tap(find.text('guide.txt'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-file-viewer-minimize')),
+        );
+        await tester.pumpAndSettle();
+        expect(floated, hasLength(1));
+        expect(floated.single.isFile, isTrue);
+        expect(floated.single.path, '/home/dev/docs/guide.txt');
+        expect(find.byType(TerminalFileViewer), findsNothing);
+        expect(find.byType(TerminalFilesPanel), findsOneWidget);
+
+        // Reopen and tap Insert path -> closes BOTH viewer and panel.
+        await tester.tap(find.text('guide.txt'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Insert path'));
+        await tester.pumpAndSettle();
+        expect(inserted, ['/home/dev/docs/guide.txt']);
+        expect(find.byType(TerminalFileViewer), findsNothing);
+        expect(find.byType(TerminalFilesPanel), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'Changes tab floats tracked diff as TerminalFloatingItemKind.diff and returns to panel',
+      (tester) async {
+        const cwd = '/home/dev/repo';
+        const change = GitChange(x: 'M', y: ' ', path: 'src/app.dart');
+        final sftp = _FakeSftp(home: '/home/dev', tree: {cwd: []});
+        final session = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: cwd,
+          execResults: {
+            statusCmd(cwd): const ExecOutput(
+              stdout: '$cwd\u0000## main\u0000M  src/app.dart\u0000',
+              stderr: '',
+              exitCode: 0,
+            ),
+            diffCmd(cwd, change, staged: true): const ExecOutput(
+              stdout: '@@ -1 +1 @@\n-old\n+new\n',
+              stderr: '',
+              exitCode: 0,
+            ),
+          },
+        );
+        addTearDown(session.dispose);
+
+        final floated = <TerminalFloatingItem>[];
+        await _pumpPanel(
+          tester,
+          session: session,
+          tab: TerminalFilesTab.changes,
+          onFloatItem: floated.add,
+        );
+
+        await tester.tap(find.text('app.dart'));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalDiffView), findsOneWidget);
+        expect(find.textContaining('Staged · ~/repo/src'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDiffView), findsNothing);
+        expect(find.byType(TerminalFilesPanel), findsOneWidget);
+        expect(floated, hasLength(1));
+        expect(floated.single.isDiff, isTrue);
+        expect(floated.single.diffStaged, isTrue);
+        expect(floated.single.diffRepo, cwd);
+        expect(
+          floated.single.id,
+          TerminalFloatingItem.idForDiff(
+            '/home/dev/repo/src/app.dart',
+            staged: true,
+          ),
+        );
+        expect(floated.single.cachedText, contains('+new'));
+      },
+    );
+
+    testWidgets(
+      'TerminalFileViewerPage renders cached floated content before SFTP opens and silently refreshes',
+      (tester) async {
+        final gate = Completer<SftpSession>();
+        final sftp = _FakeSftp(
+          home: '/home/dev',
+          tree: {
+            '/home/dev/docs': [_file('/home/dev/docs/guide.txt', 'guide.txt')],
+          },
+          files: {
+            '/home/dev/docs/guide.txt': Uint8List.fromList(
+              utf8.encode('fresh-after-sftp'),
+            ),
+          },
+        );
+        final session = _FakeFilesSession(
+          sftp: sftp,
           cwdValue: '/home/dev',
           openSftpGate: gate.future,
         );
         addTearDown(session.dispose);
 
-        await _pumpPanel(
-          tester,
-          session: session,
-          initialFile: '/home/dev/docs/guide.txt',
-          settle: false,
+        final cachedItem = TerminalFloatingItem(
+          id: TerminalFloatingItem.idFor('/home/dev/docs/guide.txt'),
+          nodeId: session.host.id,
+          path: '/home/dev/docs/guide.txt',
+          title: 'guide.txt',
+          subtitle: '~/docs',
+          cachedText: 'cached-before-sftp',
+          floatedAt: DateTime(2026),
         );
 
-        // Before SFTP attaches, never flash the Browse tab bar or list.
-        expect(find.text('Browse'), findsNothing);
-        expect(find.byType(TerminalFileViewer), findsNothing);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalFileViewerPage(
+              session: session,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              path: cachedItem.path,
+              initialFloatingItem: cachedItem,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Cached content renders immediately before SFTP opens.
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('cached-before-sftp'), findsOneWidget);
 
         gate.complete(sftp);
         await tester.pumpAndSettle();
 
-        expect(find.byType(TerminalFileViewer), findsOneWidget);
-        expect(find.text('guide.txt'), findsOneWidget);
-        expect(find.textContaining('hello from guide'), findsOneWidget);
-
-        await tester.tap(find.byTooltip('Back'));
-        await tester.pumpAndSettle();
-
-        expect(find.byType(TerminalFileViewer), findsNothing);
-        expect(find.text('/home/dev/docs'), findsOneWidget);
-        expect(find.text('other.txt'), findsOneWidget);
+        expect(find.textContaining('fresh-after-sftp'), findsOneWidget);
       },
     );
 
-    testWidgets('initialFile on a dotfile enables hidden files for Back', (
-      tester,
-    ) async {
-      final sftp = _FakeSftp(
-        home: '/home/dev',
-        tree: {
-          '/home/dev/project': [
-            _file('/home/dev/project/.env', '.env'),
-            _file('/home/dev/project/README.md', 'README.md'),
-          ],
-        },
-        files: {
-          '/home/dev/project/.env': Uint8List.fromList(utf8.encode('KEY=val')),
-        },
-      );
-      final session = _FakeFilesSession(
-        sftp: sftp,
-        cwdValue: '/home/dev',
-      );
-      addTearDown(session.dispose);
-
-      await _pumpPanel(
-        tester,
-        session: session,
-        initialFile: '/home/dev/project/.env',
-      );
-
-      expect(find.byType(TerminalFileViewer), findsOneWidget);
-      expect(find.text('.env'), findsOneWidget);
-
-      await tester.tap(find.byTooltip('Back'));
-      await tester.pumpAndSettle();
-
-      // Hidden files were auto-enabled so the opened dotfile is visible.
-      expect(find.text('.env'), findsOneWidget);
-      expect(find.text('README.md'), findsOneWidget);
-    });
-
     testWidgets(
-      'initialFile fatal open error still renders top bar with Refresh and Close',
+      'TerminalFileViewerPage fatal open error shows Back header and heals on reconnect',
       (tester) async {
         final sftp = _FakeSftp(
           home: '/home/dev',
@@ -1063,22 +1183,28 @@ void main() {
         final session = _FakeFilesSession(
           sftp: sftp,
           cwdValue: '/home/dev',
+          connected: false,
           openSftpFailures: 1,
         );
         addTearDown(session.dispose);
 
-        await _pumpPanel(
-          tester,
-          session: session,
-          initialFile: '/home/dev/docs/a.txt',
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalFileViewerPage(
+              session: session,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              path: '/home/dev/docs/a.txt',
+            ),
+          ),
         );
+        await tester.pumpAndSettle();
 
         expect(find.textContaining('Not connected to a node.'), findsOneWidget);
-        expect(find.byTooltip('Refresh'), findsOneWidget);
-        expect(find.byTooltip('Close'), findsOneWidget);
+        expect(find.byTooltip('Back'), findsOneWidget);
 
-        // Retrying from Refresh heals and opens the viewer.
-        await tester.tap(find.byTooltip('Refresh'));
+        // Reconnect heals automatically and loads the file.
+        session.setConnected(true);
         await tester.pumpAndSettle();
         expect(find.byType(TerminalFileViewer), findsOneWidget);
         expect(find.textContaining('ok'), findsOneWidget);

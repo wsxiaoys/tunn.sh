@@ -118,9 +118,13 @@ Future<void> handleTerminalFilePathTap({
   required Future<void> Function(
     TerminalSessionController session, {
     String? initialDirectory,
-    String? initialFile,
   })
   onOpenFilesPanel,
+  required Future<void> Function(
+    TerminalSessionController session,
+    String path,
+  )
+  onOpenFileViewer,
   ResolvedTerminalFile? resolvedHint,
 }) async {
   if (!session.isConnected) {
@@ -224,7 +228,7 @@ Future<void> handleTerminalFilePathTap({
         initialDirectory: dir.isEmpty ? '/' : dir,
       );
     case TerminalFileActionKind.open:
-      await onOpenFilesPanel(session, initialFile: result.path);
+      await onOpenFileViewer(session, result.path);
   }
 }
 

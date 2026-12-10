@@ -8,6 +8,7 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
@@ -18,6 +19,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:vt/vt.dart';
@@ -91,10 +93,16 @@ class _MutableSftp implements SftpSession {
 
 class _AuxTerminalSession extends TrackableTerminalSession
     implements SshSessionAux {
-  _AuxTerminalSession({required this.sftp, required this.cwd});
+  _AuxTerminalSession({
+    required this.sftp,
+    required this.cwd,
+    this.execResults = const {},
+  });
 
   final SftpSession sftp;
   final String cwd;
+  final Map<String, ExecOutput> execResults;
+  Completer<ExecOutput>? execGate;
 
   @override
   Future<TermState?> fetchState() async => TermState(cwd: cwd);
@@ -121,7 +129,15 @@ class _AuxTerminalSession extends TrackableTerminalSession
   Future<ExecOutput> exec(
     String command, {
     Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 0);
+  }) async {
+    final gate = execGate;
+    if (gate != null && command.contains('diff')) {
+      execGate = null;
+      return gate.future;
+    }
+    return execResults[command] ??
+        const ExecOutput(stdout: '', stderr: '', exitCode: 0);
+  }
 
   @override
   Future<SftpSession> openSftp() async => sftp;
@@ -256,8 +272,20 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Viewer closed and starts tucked into the slim edge handle.
+      // Viewer closed and returned to Files panel; dismiss the panel to return
+      // to the terminal where the floating window starts tucked into the slim
+      // edge handle.
       expect(find.byType(TerminalFileViewer), findsNothing);
+      expect(find.byType(TerminalFilesPanel), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(TerminalFilesPanel),
+          matching: find.byTooltip('Close'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalFilesPanel), findsNothing);
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
       expect(find.byKey(TerminalFloatingDock.cardKey), findsNothing);
       expect(find.byKey(TerminalFloatingDock.bubbleKey), findsOneWidget);
@@ -278,10 +306,12 @@ void main() {
       final refreshGate = Completer<Uint8List>();
       sftp.readGate = refreshGate;
 
-      // 1-tap PiP card restores viewer immediately from cache with saved state.
+      // 1-tap PiP card restores viewer directly (bypassing Files panel) from
+      // cache with saved state.
       await tester.tap(find.byKey(TerminalFloatingDock.cardKey));
       await tester.pumpAndSettle();
 
+      expect(find.byType(TerminalFilesPanel), findsNothing);
       expect(find.byType(TerminalFileViewer), findsOneWidget);
       expect(find.byTooltip('Preview'), findsOneWidget);
       expect(find.textContaining('v1-cached'), findsOneWidget);
@@ -1039,6 +1069,139 @@ void main() {
 
       expect(env.workspace.floatingWindows.tucked, isTrue);
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'floats a git diff with scrollOffset, renders DIFF badge & preview card, and restores directly',
+    (tester) async {
+      const repo = '/home/u/repo';
+      const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
+      final longDiffV1 = [
+        '@@ -1,40 +1,40 @@',
+        for (var i = 0; i < 40; i++) '-old line v1 $i',
+        for (var i = 0; i < 40; i++) '+new line v1 $i',
+      ].join('\n');
+      final longDiffV2 = [
+        '@@ -1,40 +1,40 @@',
+        for (var i = 0; i < 40; i++) '-old line v2 $i',
+        for (var i = 0; i < 40; i++) '+new line v2 $i',
+      ].join('\n');
+
+      final sftp = _MutableSftp(home: '/home/u', tree: {repo: []}, files: {});
+      final aux = _AuxTerminalSession(
+        sftp: sftp,
+        cwd: repo,
+        execResults: {
+          statusCmd(repo): const ExecOutput(
+            stdout: '$repo\u0000## main\u0000 M lib/app.dart\u0000',
+            stderr: '',
+            exitCode: 0,
+          ),
+          diffCmd(repo, change, staged: false): ExecOutput(
+            stdout: longDiffV1,
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+      );
+      await pumpPage(tester, sessions: {'node-a': aux});
+
+      // Open Files panel -> Changes tab -> tap app.dart.
+      await tester.tap(find.byTooltip('Files'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Changes'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('app.dart'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalDiffView), findsOneWidget);
+      expect(find.textContaining('Diff · ~/repo/lib'), findsOneWidget);
+
+      // Scroll down inside the diff view.
+      final diffScroll = tester
+          .widgetList<SingleChildScrollView>(
+            find.descendant(
+              of: find.byType(TerminalDiffView),
+              matching: find.byType(SingleChildScrollView),
+            ),
+          )
+          .firstWhere((s) => s.scrollDirection == Axis.vertical);
+      diffScroll.controller!.jumpTo(140);
+      await tester.pump();
+      expect(diffScroll.controller!.offset, closeTo(140, 1));
+
+      // Tap Float window -> returns to Files panel.
+      await tester.tap(
+        find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalDiffView), findsNothing);
+      expect(find.byType(TerminalFilesPanel), findsOneWidget);
+
+      // Dismiss Files panel -> PiP card shows DIFF badge and diff lines.
+      await tester.tap(
+        find.descendant(
+          of: find.byType(TerminalFilesPanel),
+          matching: find.byTooltip('Close'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+      expect(find.byKey(TerminalFloatingDock.cardKey), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(TerminalFloatingDock.cardKey),
+          matching: find.text('DIFF'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(TerminalFloatingDock.cardKey),
+          matching: find.textContaining('-old line v1 0'),
+        ),
+        findsOneWidget,
+      );
+
+      // Long-press opens switcher showing Icons.difference_rounded.
+      await tester.longPress(find.byKey(TerminalFloatingDock.bubbleKey));
+      await tester.pumpAndSettle();
+      expect(find.text('Floating windows'), findsOneWidget);
+      expect(find.byIcon(Icons.difference_rounded), findsOneWidget);
+
+      // Hold background diff refresh to verify instant cached restore + scroll.
+      final refreshGate = Completer<ExecOutput>();
+      aux.execGate = refreshGate;
+
+      // Tap row in switcher -> restores standalone TerminalDiffView directly.
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ListTile),
+          matching: find.text('app.dart'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+      expect(find.byType(TerminalDiffView), findsOneWidget);
+      expect(find.textContaining('-old line v1 0'), findsOneWidget);
+      final restoredDiffScroll = tester
+          .widgetList<SingleChildScrollView>(
+            find.descendant(
+              of: find.byType(TerminalDiffView),
+              matching: find.byType(SingleChildScrollView),
+            ),
+          )
+          .firstWhere((s) => s.scrollDirection == Axis.vertical);
+      expect(restoredDiffScroll.controller!.offset, closeTo(140, 1));
+
+      // Complete background refresh with updated diff text.
+      refreshGate.complete(
+        ExecOutput(stdout: longDiffV2, stderr: '', exitCode: 0),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('-old line v2 0'), findsOneWidget);
     },
   );
 }

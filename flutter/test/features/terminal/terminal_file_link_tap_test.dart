@@ -211,7 +211,7 @@ void main() {
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
 
-    expect(find.byType(TerminalFilesPanel), findsOneWidget);
+    expect(find.byType(TerminalFilesPanel), findsNothing);
     expect(find.byType(TerminalFileViewer), findsOneWidget);
     expect(find.text('Hello Guide'), findsOneWidget);
   });
@@ -565,7 +565,7 @@ void main() {
       await tester.tap(find.text('Open'));
       await tester.pumpAndSettle();
 
-      expect(find.byType(TerminalFilesPanel), findsOneWidget);
+      expect(find.byType(TerminalFilesPanel), findsNothing);
       expect(find.byType(TerminalFileViewer), findsOneWidget);
       expect(find.byType(InteractiveViewer), findsOneWidget);
       expect(find.byType(Image), findsOneWidget);
