@@ -1074,7 +1074,7 @@ func TestBackpressureKeepsSessionAlive(t *testing.T) {
 	if !waitFor(3*time.Second, func() bool {
 		cl.s.mu.Lock()
 		defer cl.s.mu.Unlock()
-		return cl.s.recvSeq > seqBefore
+		return cl.s.recvSeq > seqBefore && len(cl.s.pending) == 0 && len(cl.s.pingSent) == 0
 	}) {
 		t.Fatal("heartbeat PING after drain was not answered")
 	}
@@ -2612,43 +2612,40 @@ func TestWriteTriggeredProbeBulkWriteThrottle(t *testing.T) {
 		recvDone <- buf
 	}()
 
-	pokeWatchdog := func() {
-		cl.s.mu.Lock()
-		ch := cl.s.writeProbeCh
-		cl.s.mu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
-		}
-	}
-
 	chunk := bytes.Repeat([]byte("A"), chunkSize)
 	start := clock.Now()
 	for i := 0; i < numChunks; i++ {
 		if _, err := cc.Write(chunk); err != nil {
 			t.Fatalf("chunk %d write: %v", i, err)
 		}
-		if i == 0 {
-			// Ensure writeLoop has armed awaitingSince at start before advancing
-			// the injected clock, so the first WriteProbeDelay window is measured
-			// from start rather than after the loop finishes.
+		// Spread 512 writes across 32 steps of 15ms (= 480ms on the injected
+		// clock) so several WriteProbeDelay (40ms) and WriteProbeCooldown
+		// (160ms) windows elapse. Wait for writeLoop to flush every chunk
+		// written so far, advance the clock, and drive the probe decision
+		// directly so coalesced channel pokes cannot mask a broken cooldown.
+		if i%16 == 0 {
+			wantSent := uint64((i + 1) * chunkSize)
 			if !waitFor(3*time.Second, func() bool {
 				cl.s.mu.Lock()
 				defer cl.s.mu.Unlock()
-				return cl.s.awaitingPeer || cl.s.sentOffset > 0
+				return cl.s.sentOffset >= wantSent
 			}) {
-				t.Fatal("writeLoop never armed write-probe state on first chunk")
+				t.Fatalf("writeLoop never flushed chunk %d (sentOffset < %d)", i, wantSent)
 			}
-		}
-		// Spread 512 writes across 32 steps of 15ms (= 480ms on the injected
-		// clock) so several WriteProbeDelay (40ms) and WriteProbeCooldown
-		// (160ms) windows elapse; poke writeProbeCh so the watchdog evaluates
-		// each step without wall-clock sleeps.
-		if i%16 == 0 {
 			clock.Advance(15 * time.Millisecond)
-			pokeWatchdog()
+			if due, _ := cl.s.writeProbeDue(gen0); due {
+				cl.s.mu.Lock()
+				seqBefore := cl.s.recvSeq
+				cl.s.mu.Unlock()
+				cl.ProbeNow()
+				if !waitFor(3*time.Second, func() bool {
+					cl.s.mu.Lock()
+					defer cl.s.mu.Unlock()
+					return cl.s.recvSeq > seqBefore
+				}) {
+					t.Fatalf("write-triggered probe at step %d (t=%v) was not answered", i, clock.Now().Sub(start))
+				}
+			}
 		}
 	}
 
@@ -2663,15 +2660,10 @@ func TestWriteTriggeredProbeBulkWriteThrottle(t *testing.T) {
 	if g := cl.s.genOf(); g != gen0 {
 		t.Fatalf("gen changed from %d to %d", gen0, g)
 	}
-	// Wake the watchdog once more at the final clock time and wait for at least
-	// one PING to hit the wire so the count read does not race the watchdog.
-	pokeWatchdog()
-	if !waitFor(3*time.Second, func() bool { return pings.Load() >= 1 }) {
-		t.Fatalf("expected at least 1 write-triggered PING over %v, got 0", elapsed)
-	}
 	// Maximum allowed PINGs over 480ms with 160ms cooldown is 480/160 + 2 = 5.
 	maxPings := int64(elapsed/ccfg.WriteProbeCooldown) + 2
 	gotPings := pings.Load()
+	t.Logf("PING count = %d over %v (cooldown %v, max %d)", gotPings, elapsed, ccfg.WriteProbeCooldown, maxPings)
 	if gotPings < 1 || gotPings > maxPings {
 		t.Fatalf("PING count = %d over %v (cooldown %v), want in [1, %d] (not proportional to %d writes)",
 			gotPings, elapsed, ccfg.WriteProbeCooldown, maxPings, numChunks)
