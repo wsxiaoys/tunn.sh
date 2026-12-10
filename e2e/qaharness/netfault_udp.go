@@ -79,11 +79,12 @@ type UDPFaultProxy struct {
 	lossPct        float64
 	flows          map[netip.AddrPort]*udpFlow
 
-	totalFlows atomic.Int64
-	packetsC2S atomic.Int64
-	packetsS2C atomic.Int64
-	droppedC2S atomic.Int64
-	droppedS2C atomic.Int64
+	totalFlows      atomic.Int64
+	packetsC2S      atomic.Int64
+	packetsS2C      atomic.Int64
+	droppedC2S      atomic.Int64
+	droppedS2C      atomic.Int64
+	delayedInFlight atomic.Int64
 
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -432,6 +433,12 @@ func sampleUDPDelay(delayMS, jitterMS int64) time.Duration {
 	return time.Duration(ms * float64(time.Millisecond))
 }
 
+// DelayedInFlight returns the number of datagrams currently waiting on an
+// impairment delay timer before forwarding.
+func (u *UDPFaultProxy) DelayedInFlight() int64 {
+	return u.delayedInFlight.Load()
+}
+
 func (u *UDPFaultProxy) scheduleDelayed(d time.Duration, fn func()) {
 	u.mu.Lock()
 	if u.closed {
@@ -439,9 +446,11 @@ func (u *UDPFaultProxy) scheduleDelayed(d time.Duration, fn func()) {
 		return
 	}
 	u.wg.Add(1)
+	u.delayedInFlight.Add(1)
 	u.mu.Unlock()
 	go func() {
 		defer u.wg.Done()
+		defer u.delayedInFlight.Add(-1)
 		t := time.NewTimer(d)
 		defer t.Stop()
 		select {
