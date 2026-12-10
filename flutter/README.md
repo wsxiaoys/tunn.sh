@@ -193,6 +193,10 @@ Tick these on the device after `flutter run -d <device-id>`:
 - [ ] **Background/foreground** — lock the phone, unlock, and confirm an open
       session reattaches (background reconnect) with scrollback intact.
 
+## Testing
+
+See [docs/dev/flutter-testing.md](../docs/dev/flutter-testing.md) for the shared-double and shared-harness rules for Flutter tests.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
