@@ -343,104 +343,6 @@ func TestDirectQUIC0RTTRejectedFallsBack(t *testing.T) {
 	_ = w2.rw.Close()
 }
 
-// TestPingDialCandidateUses0RTT proves `tunn ping` shares the ticket cache with
-// `tunn dial`: a second dig with a new punch token resumes in 0-RTT.
-func TestPingDialCandidateUses0RTT(t *testing.T) {
-	t.Parallel()
-	const d = 60 * time.Millisecond
-	key := testHostKey(t)
-	pub := key.Public().(ed25519.PublicKey)
-	var tk [32]byte
-	tk[0] = 3
-	sim := startEarlySim(t, key, tk, true, d, func(c net.Conn) { _ = diag.Serve(c) })
-
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
-	pc := newDelayPC(mustLoopback(t), d)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
-	p.tr = &quic.Transport{Conn: pc}
-	t.Cleanup(func() {
-		_ = p.tr.Close()
-		_ = pc.Close()
-	})
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-
-	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second, false, false)
-	if err != nil {
-		t.Fatalf("warm dig: %v", err)
-	}
-	// The diagnostic protocol is client-speaks-first: the ping is what makes
-	// the node accept (and report) the stream, so send it before observing.
-	if _, err := live1.c.Ping([]byte("warm")); err != nil {
-		t.Fatalf("warm ping: %v", err)
-	}
-	if u := sim.awaitUsed(t); u {
-		t.Fatal("the first dig reported 0-RTT")
-	}
-	waitTicket(t, p.ticketCacheFor(pub))
-	live1.close()
-
-	live2, err := p.dialCandidate(ctx5(t), cand, "tok-2", p.directTLS(pub, "tok-2", proto.DirectFlagDiag), 5*time.Second, true, false)
-	if err != nil {
-		t.Fatalf("0-RTT dig: %v", err)
-	}
-	defer live2.close()
-	if _, err := live2.c.Ping([]byte("fast")); err != nil {
-		t.Fatalf("0-RTT ping: %v", err)
-	}
-	if u := sim.awaitUsed(t); !u {
-		t.Fatal("the second dig did not use 0-RTT")
-	}
-}
-
-// TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT guards against the
-// classic 0-RTT + Happy-Eyeballs trap: DialEarly returns immediately before any
-// server packet arrives, so calling DialEarly on an unreachable candidate (e.g.
-// a remote node's private LAN IP in routeLAN or r.race) would falsely "connect"
-// in <1ms and blackhole the session or stall ping orchestration. With
-// allow0RTT=false, plain Dial still mints tickets on reachable legs while
-// failing cleanly at timeout on unreachable ones even when a ticket is cached.
-func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
-	t.Parallel()
-	key := testHostKey(t)
-	pub := key.Public().(ed25519.PublicKey)
-	var tk [32]byte
-	tk[0] = 4
-	sim := startEarlySim(t, key, tk, true, 0, func(c net.Conn) { _ = diag.Serve(c) })
-
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
-	pc := mustLoopback(t)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
-	p.tr = &quic.Transport{Conn: pc}
-	t.Cleanup(func() {
-		_ = p.tr.Close()
-		_ = pc.Close()
-	})
-	reachable := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-	live1, err := p.dialCandidate(ctx5(t), reachable, "tok-warm", p.directTLS(pub, "tok-warm", proto.DirectFlagDiag), 5*time.Second, false, false)
-	if err != nil {
-		t.Fatalf("warm dialCandidate: %v", err)
-	}
-	if _, err := live1.c.Ping([]byte("warm")); err != nil {
-		t.Fatalf("warm ping: %v", err)
-	}
-	waitTicket(t, p.ticketCacheFor(pub))
-	live1.close()
-
-	// Bind a UDP socket that never replies (simulates an unreachable LAN IP).
-	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sink.Close()
-	blackhole := proto.Candidate{Type: "host", Host: "127.0.0.1", Port: sink.LocalAddr().(*net.UDPAddr).Port}
-
-	live2, err := p.dialCandidate(ctx5(t), blackhole, "tok-dead", p.directTLS(pub, "tok-dead", proto.DirectFlagDiag), 150*time.Millisecond, false, false)
-	if err == nil {
-		live2.close()
-		t.Fatal("unverified dialCandidate unexpectedly succeeded against blackhole with cached ticket")
-	}
-}
-
 // TestPingConsecutive0RTT proves that consecutive 0-RTT dials (runs #2, #3, #4)
 // all resume in 0-RTT without alternating back to 1-RTT, even when an
 // unreachable LAN candidate races alongside them on every run.
@@ -501,7 +403,11 @@ func TestPingConsecutive0RTT(t *testing.T) {
 			t.Fatalf("dial %d did NOT use 0-RTT", i)
 		}
 		live.close()
-		_, _ = p.dialCandidate(ctx5(t), blackhole, "tok-lan", p.directTLS(pub, "tok-lan", proto.DirectFlagDiag), 80*time.Millisecond, false, false)
+		bhLive, err := p.dialCandidate(ctx5(t), blackhole, "tok-lan", p.directTLS(pub, "tok-lan", proto.DirectFlagDiag), 80*time.Millisecond, false, false)
+		if err == nil {
+			bhLive.close()
+			t.Fatalf("dial %d: unverified dialCandidate unexpectedly succeeded against blackhole with cached ticket", i)
+		}
 	}
 }
 
