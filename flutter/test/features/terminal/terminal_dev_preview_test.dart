@@ -11,6 +11,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
@@ -242,30 +243,17 @@ void main() {
     testWidgets(
       'renders at 390x844 in dark mode and fires top-bar action callbacks',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
         var reloadCount = 0;
         var floatCount = 0;
         var openInBrowserCount = 0;
         var closeCount = 0;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              onReload: () => reloadCount++,
-              onFloat: () => floatCount++,
-              onOpenInBrowser: () => openInBrowserCount++,
-              onClose: () => closeCount++,
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          onReload: () => reloadCount++,
+          onFloat: () => floatCount++,
+          onOpenInBrowser: () => openInBrowserCount++,
+          onClose: () => closeCount++,
         );
 
         expect(
@@ -307,56 +295,17 @@ void main() {
       },
     );
 
-    testWidgets('renders cleanly at 390x844 in light mode', (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() {
-        tester.view.resetPhysicalSize();
-        tester.view.resetDevicePixelRatio();
-      });
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalDevPreviewOverlay(
-            session: mockTerminalDevPreviewSession(),
-            palette: AppPalette.tunn,
-            brightness: Brightness.light,
-          ),
-        ),
-      );
-
-      expect(find.byKey(TerminalDevPreviewOverlay.pillKey), findsOneWidget);
-      expect(
-        find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
-        findsOneWidget,
-      );
-      expect(tester.takeException(), isNull);
-    });
-
     testWidgets(
       'default mode: tapping LatencyChart does not open comment popover; Comment opens text flow -> tray -> Send 1 to agent at 390x844',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
         List<TerminalDevPreviewComment>? sentComments;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              onSendComments: (comments) {
-                sentComments = comments;
-                return true;
-              },
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          onSendComments: (comments) {
+            sentComments = comments;
+            return true;
+          },
         );
 
         // Normal tap on LatencyChart does NOT open an element comment popover.
@@ -449,27 +398,14 @@ void main() {
     testWidgets(
       'explicit Element Picker mode: toggle picker -> tap LatencyChart -> element comment queued at 390x844',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
         List<TerminalDevPreviewComment>? sentComments;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              onSendComments: (comments) {
-                sentComments = comments;
-                return true;
-              },
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          onSendComments: (comments) {
+            sentComments = comments;
+            return true;
+          },
         );
 
         // Activate Element Picker mode explicitly.
@@ -522,28 +458,15 @@ void main() {
     testWidgets(
       'multi-comment review tray displays Text, Element, and Screenshot items, supports delete and send at 390x844',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
         List<TerminalDevPreviewComment>? sentComments;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              initialComments: mockTerminalDevPreviewComments(),
-              onSendComments: (comments) {
-                sentComments = comments;
-                return true;
-              },
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          initialComments: mockTerminalDevPreviewComments(),
+          onSendComments: (comments) {
+            sentComments = comments;
+            return true;
+          },
         );
 
         expect(find.text('3 comments'), findsOneWidget);
@@ -601,21 +524,12 @@ void main() {
     testWidgets(
       'screenshot button appends a screenshot comment into the unified queue at 390x844',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
+        await pumpDevPreviewOverlay(tester, brightness: Brightness.light);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.light,
-            ),
-          ),
+        expect(find.byKey(TerminalDevPreviewOverlay.pillKey), findsOneWidget);
+        expect(
+          find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
+          findsOneWidget,
         );
 
         await tester.tap(
@@ -639,23 +553,10 @@ void main() {
     testWidgets(
       'preview control flags render highlighted element outline and open tray cleanly at 390x844',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              initialElementPickerActive: true,
-              initialHighlightedElementSelector: 'section.latency-chart',
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          initialElementPickerActive: true,
+          initialHighlightedElementSelector: 'section.latency-chart',
         );
 
         expect(find.text('Select an element to comment'), findsOneWidget);
@@ -665,17 +566,12 @@ void main() {
         );
         expect(tester.takeException(), isNull);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              key: const ValueKey('tray_open'),
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              initialComments: mockTerminalDevPreviewComments(),
-              initialCommentsTrayOpen: true,
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          key: const ValueKey('tray_open'),
+          initialComments: mockTerminalDevPreviewComments(),
+          initialCommentsTrayOpen: true,
+          setPhoneViewport: false,
         );
 
         expect(
@@ -690,36 +586,23 @@ void main() {
     testWidgets(
       'supports initialInlineDraft + initialComments and Send to agent at 390x844',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
         List<TerminalDevPreviewComment>? sentComments;
         final existing = <TerminalDevPreviewComment>[
           mockTerminalDevPreviewComments().first,
         ];
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              initialComments: existing,
-              initialInlineDraft: const TerminalDevPreviewInlineDraft(
-                selectedText: 'P95 LATENCY',
-                selector: '.kpi-card[data-metric="p95"] .label',
-                initialText: 'Change to "P95 Delay"',
-              ),
-              onSendComments: (comments) {
-                sentComments = comments;
-                return true;
-              },
-            ),
+        await pumpDevPreviewOverlay(
+          tester,
+          initialComments: existing,
+          initialInlineDraft: const TerminalDevPreviewInlineDraft(
+            selectedText: 'P95 LATENCY',
+            selector: '.kpi-card[data-metric="p95"] .label',
+            initialText: 'Change to "P95 Delay"',
           ),
+          onSendComments: (comments) {
+            sentComments = comments;
+            return true;
+          },
         );
 
         expect(
@@ -745,30 +628,17 @@ void main() {
     testWidgets(
       'sending comments clears queue on success, prevents concurrent double-tap sends, and preserves queue on failure',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
         var sendCalls = 0;
         var nextCompleter = Completer<bool>();
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              initialComments: mockTerminalDevPreviewComments(),
-              initialCommentsTrayOpen: true,
-              onSendComments: (_) {
-                sendCalls++;
-                return nextCompleter.future;
-              },
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          initialComments: mockTerminalDevPreviewComments(),
+          initialCommentsTrayOpen: true,
+          onSendComments: (_) {
+            sendCalls++;
+            return nextCompleter.future;
+          },
         );
 
         expect(find.text('3 inline comments'), findsOneWidget);
@@ -818,77 +688,25 @@ void main() {
     testWidgets(
       'pushes a full-screen MaterialPageRoute, floats into TerminalFloatingDock alongside file cards, restores reusing bridge and queued comments, and dismisses cleanly',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(TrackableTerminalSession()),
-        );
-        addTearDown(workspace.dispose);
-        final sessionController = workspace.open(
-          buildHost('workstation-a').copyWith(name: 'workstation-a'),
-        );
-
         final fileId = TerminalFloatingItem.idFor('/workspace/README.md');
-        workspace.floatingWindows.floatItem(
-          TerminalFloatingItem(
-            id: fileId,
-            nodeId: 'workstation-a',
-            path: '/workspace/README.md',
-            title: 'README.md',
-            subtitle: '/workspace/README.md',
-            cachedText: '# tunn.sh\nTerminal dev preview',
-            floatedAt: DateTime(2026, 12, 10),
-          ),
-        );
-
-        final createdBridges = <_FakeDevPreviewBridge>[];
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(
-                FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
+        final env = await pumpTerminalPageAndOpenDevPreview(
+          tester,
+          beforePump: (workspace) {
+            workspace.floatingWindows.floatItem(
+              TerminalFloatingItem(
+                id: fileId,
+                nodeId: 'workstation-a',
+                path: '/workspace/README.md',
+                title: 'README.md',
+                subtitle: '/workspace/README.md',
+                cachedText: '# tunn.sh\nTerminal dev preview',
+                floatedAt: DateTime(2026, 12, 10),
               ),
-              onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) {
-                    final bridge = _FakeDevPreviewBridge(
-                      initialUrl: initialUrl,
-                      onUrlChanged: onUrlChanged,
-                    );
-                    createdBridges.add(bridge);
-                    return bridge;
-                  },
-            ),
-          ),
+            );
+          },
         );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        // Open Dev Preview via loopback URL tap.
-        sessionController.writeTerminal(
-          'Server ready at http://localhost:5173/dashboard\r\n',
-        );
-        await tester.pump();
-        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
-        view.onTapUp!(
-          TapUpDetails(kind: PointerDeviceKind.touch),
-          const VtCellOffset(22, 0),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Preview'));
-        await tester.pumpAndSettle();
+        final workspace = env.workspace;
+        final createdBridges = env.bridges;
 
         expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
         final route = ModalRoute.of(
@@ -1001,66 +819,16 @@ void main() {
     testWidgets(
       'leading Back button pops the Dev Preview route and disposes the bridge',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(TrackableTerminalSession()),
-        );
-        addTearDown(workspace.dispose);
-        final sessionController = workspace.open(
-          buildHost('workstation-a').copyWith(name: 'workstation-a'),
-        );
-
-        final createdBridges = <_FakeDevPreviewBridge>[];
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(
-                FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
-              ),
-              onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) {
-                    final bridge = _FakeDevPreviewBridge(
-                      initialUrl: initialUrl,
-                      onUrlChanged: onUrlChanged,
-                    );
-                    createdBridges.add(bridge);
-                    return bridge;
-                  },
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        sessionController.writeTerminal(
-          'Server ready at http://localhost:5173/dashboard\r\n',
-        );
-        await tester.pump();
-        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
-        view.onTapUp!(
-          TapUpDetails(kind: PointerDeviceKind.touch),
-          const VtCellOffset(22, 0),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Preview'));
-        await tester.pumpAndSettle();
+        final env = await pumpTerminalPageAndOpenDevPreview(tester);
+        final workspace = env.workspace;
+        final createdBridges = env.bridges;
 
         expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
         expect(createdBridges.single.disposeCount, 0);
+        expect(
+          workspace.floatingWindows.hasItemsForNode('workstation-a'),
+          isFalse,
+        );
 
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
         await tester.pumpAndSettle();
@@ -1078,63 +846,9 @@ void main() {
     testWidgets(
       'system/swipe back (Navigator.maybePop) pops Dev Preview and disposes the bridge',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(TrackableTerminalSession()),
-        );
-        addTearDown(workspace.dispose);
-        final sessionController = workspace.open(
-          buildHost('workstation-a').copyWith(name: 'workstation-a'),
-        );
-
-        final createdBridges = <_FakeDevPreviewBridge>[];
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(
-                FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
-              ),
-              onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) {
-                    final bridge = _FakeDevPreviewBridge(
-                      initialUrl: initialUrl,
-                      onUrlChanged: onUrlChanged,
-                    );
-                    createdBridges.add(bridge);
-                    return bridge;
-                  },
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        sessionController.writeTerminal(
-          'Server ready at http://localhost:5173/dashboard\r\n',
-        );
-        await tester.pump();
-        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
-        view.onTapUp!(
-          TapUpDetails(kind: PointerDeviceKind.touch),
-          const VtCellOffset(22, 0),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Preview'));
-        await tester.pumpAndSettle();
+        final env = await pumpTerminalPageAndOpenDevPreview(tester);
+        final workspace = env.workspace;
+        final createdBridges = env.bridges;
 
         expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
         expect(createdBridges.single.disposeCount, 0);
@@ -1517,13 +1231,6 @@ void main() {
     testWidgets(
       'uses bridge.buildView, reload, readTextSelection, element picker polling, and cleans up on dispose',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
         final bridge = _FakeDevPreviewBridge(
           initialUrl: 'http://workstation-a.tunn:5173/dashboard',
         );
@@ -1535,16 +1242,10 @@ void main() {
 
         var reloadCallbackCount = 0;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              bridge: bridge,
-              onReload: () => reloadCallbackCount++,
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          bridge: bridge,
+          onReload: () => reloadCallbackCount++,
         );
 
         expect(find.byKey(_FakeDevPreviewBridge.viewKey), findsOneWidget);
@@ -1618,28 +1319,15 @@ void main() {
     testWidgets(
       'tapping Float stops element picker polling and disables picker in bridge',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
         final bridge = _FakeDevPreviewBridge(
           initialUrl: 'http://workstation-a.tunn:5173/dashboard',
         );
         var floatCount = 0;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDevPreviewOverlay(
-              session: mockTerminalDevPreviewSession(),
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              bridge: bridge,
-              onFloat: () => floatCount++,
-            ),
-          ),
+        await pumpDevPreviewOverlay(
+          tester,
+          bridge: bridge,
+          onFloat: () => floatCount++,
         );
 
         // Enable element picker and verify polling starts.
@@ -1670,89 +1358,25 @@ void main() {
     testWidgets(
       'loopback URL opens Dev Preview route, floats into #756 dock with snapshot, restores, and sends SFTP screenshot prompt',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
-        );
-        addTearDown(workspace.dispose);
-        final controller = workspace.open(
-          buildHost('box').copyWith(name: 'box'),
-        );
-
         final fakeSftp = FakeSftpSession(
           home: '/home/dev',
           listMissingAsEmpty: true,
         );
-        final createdBridges = <_FakeDevPreviewBridge>[];
-        final fakePng = Uint8List.fromList(<int>[
-          137,
-          80,
-          78,
-          71,
-          13,
-          10,
-          26,
-          10,
-          0,
-          0,
-          0,
-          13,
-        ]);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(fakeSftp),
-              onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) {
-                    final bridge = _FakeDevPreviewBridge(
-                      initialUrl: initialUrl,
-                      onUrlChanged: onUrlChanged,
-                      snapshotBytes: fakePng,
-                    );
-                    createdBridges.add(bridge);
-                    return bridge;
-                  },
-            ),
-          ),
+        final fakePng = _fakePngBytes;
+        final env = await pumpTerminalPageAndOpenDevPreview(
+          tester,
+          hostName: 'box',
+          sftpRepository: FakeSftpRepository(fakeSftp),
+          snapshotBytes: fakePng,
+          onLinkSheetOpen: () {
+            // Sheet shows "Preview" instead of "Open in Browser".
+            expect(find.text('Preview'), findsOneWidget);
+            expect(find.text('Open in Browser'), findsNothing);
+          },
         );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        // Emit a loopback dev server URL in the terminal and tap it.
-        controller.writeTerminal(
-          'VITE ready at http://localhost:5173/dashboard\r\n',
-        );
-        await tester.pump();
-
-        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
-        view.onTapUp!(
-          TapUpDetails(kind: PointerDeviceKind.touch),
-          const VtCellOffset(20, 0),
-        );
-        await tester.pumpAndSettle();
-
-        // Sheet shows "Preview" instead of "Open in Browser".
-        expect(find.text('Preview'), findsOneWidget);
-        expect(find.text('Open in Browser'), findsNothing);
-
-        await tester.tap(find.text('Preview'));
-        await tester.pumpAndSettle();
+        final workspace = env.workspace;
+        final terminalSession = env.terminalSession;
+        final createdBridges = env.bridges;
 
         expect(createdBridges.length, 1);
         expect(
@@ -1861,71 +1485,14 @@ void main() {
     testWidgets(
       'preserves comments and shows error toast without sending prompt when SFTP upload fails',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+        final fakePng = _fakePngBytes;
+        final env = await pumpTerminalPageAndOpenDevPreview(
+          tester,
+          hostName: 'box',
+          sftpRepository: ThrowingSftpRepository(),
+          snapshotBytes: fakePng,
         );
-        addTearDown(workspace.dispose);
-        final controller = workspace.open(
-          buildHost('box').copyWith(name: 'box'),
-        );
-
-        final fakePng = Uint8List.fromList(<int>[
-          137,
-          80,
-          78,
-          71,
-          13,
-          10,
-          26,
-          10,
-          0,
-          0,
-          0,
-          13,
-        ]);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: ThrowingSftpRepository(),
-              onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) => _FakeDevPreviewBridge(
-                    initialUrl: initialUrl,
-                    onUrlChanged: onUrlChanged,
-                    snapshotBytes: fakePng,
-                  ),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        controller.writeTerminal('VITE http://localhost:5173/dashboard\r\n');
-        await tester.pump();
-        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
-        view.onTapUp!(
-          TapUpDetails(kind: PointerDeviceKind.touch),
-          const VtCellOffset(12, 0),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Preview'));
-        await tester.pumpAndSettle();
+        final terminalSession = env.terminalSession;
 
         final overlay = tester.widget<TerminalDevPreviewOverlay>(
           find.byType(TerminalDevPreviewOverlay),
@@ -1953,93 +1520,29 @@ void main() {
     testWidgets(
       'switching to node B while Dev Preview is open on node A does NOT capture node A WebView in _captureScreenPng',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(TrackableTerminalSession()),
-        );
-        addTearDown(workspace.dispose);
-        final sessionA = workspace.open(
-          buildHost('node-a').copyWith(name: 'node-a'),
-        );
-        final sessionB = workspace.open(
-          buildHost('node-b').copyWith(name: 'node-b'),
-        );
-        workspace.activate(sessionA);
-
         final screenshotController = StreamController<void>.broadcast();
         addTearDown(screenshotController.close);
 
-        final createdBridges = <_FakeDevPreviewBridge>[];
-        final fakePng = Uint8List.fromList(<int>[
-          137,
-          80,
-          78,
-          71,
-          13,
-          10,
-          26,
-          10,
-          0,
-          0,
-          0,
-          13,
-        ]);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(
-                FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
-              ),
-              onOpenBrowserUrl: (_) {},
-              screenshotEvents: screenshotController.stream,
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) {
-                    final bridge = _FakeDevPreviewBridge(
-                      initialUrl: initialUrl,
-                      onUrlChanged: onUrlChanged,
-                      snapshotBytes: fakePng,
-                    );
-                    createdBridges.add(bridge);
-                    return bridge;
-                  },
-            ),
-          ),
+        final env = await pumpTerminalPageAndOpenDevPreview(
+          tester,
+          hostName: 'node-a',
+          screenshotEvents: screenshotController.stream,
+          snapshotBytes: _fakePngBytes,
+          beforePump: (workspace) {
+            final sessionA = workspace.activeSession!;
+            workspace.open(buildHost('node-b').copyWith(name: 'node-b'));
+            workspace.activate(sessionA);
+          },
         );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        // Open Dev Preview on node A.
-        sessionA.writeTerminal('VITE http://localhost:5173/dashboard\r\n');
-        await tester.pump();
-        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
-        view.onTapUp!(
-          TapUpDetails(kind: PointerDeviceKind.touch),
-          const VtCellOffset(12, 0),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Preview'));
-        await tester.pumpAndSettle();
+        final workspace = env.workspace;
+        final createdBridges = env.bridges;
 
         expect(createdBridges.length, 1);
         final bridgeA = createdBridges.single;
 
         // Switch active terminal session to node B while node A's Dev Preview
         // route remains open.
-        workspace.activate(sessionB);
+        workspace.activate(workspace.sessions.last);
         await tester.pumpAndSettle();
 
         // Fire OS screenshot event while active session is node B.
@@ -2120,63 +1623,13 @@ void main() {
     testWidgets(
       'restoring a floated Dev Preview and pressing Back keeps it floated and bridge alive; explicit close disposes it',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+        final env = await pumpTerminalPageAndOpenDevPreview(
+          tester,
+          hostName: 'box',
+          sftpRepository: NoNetworkSftpRepository(),
         );
-        addTearDown(workspace.dispose);
-        final controller = workspace.open(
-          buildHost('box').copyWith(name: 'box'),
-        );
-
-        final createdBridges = <_FakeDevPreviewBridge>[];
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-              onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) {
-                    final bridge = _FakeDevPreviewBridge(
-                      initialUrl: initialUrl,
-                      onUrlChanged: onUrlChanged,
-                    );
-                    createdBridges.add(bridge);
-                    return bridge;
-                  },
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        // Open Dev Preview via terminal URL tap.
-        controller.writeTerminal(
-          'VITE ready at http://localhost:5173/dashboard\r\n',
-        );
-        await tester.pump();
-        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
-        view.onTapUp!(
-          TapUpDetails(kind: PointerDeviceKind.touch),
-          const VtCellOffset(20, 0),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Preview'));
-        await tester.pumpAndSettle();
+        final workspace = env.workspace;
+        final createdBridges = env.bridges;
 
         expect(createdBridges, hasLength(1));
         final bridge = createdBridges.single;
@@ -2229,138 +1682,32 @@ void main() {
     );
 
     testWidgets(
-      'opening a non-floated Dev Preview and pressing Back closes and disposes the bridge',
-      (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
-        );
-        addTearDown(workspace.dispose);
-        final controller = workspace.open(
-          buildHost('box').copyWith(name: 'box'),
-        );
-
-        final createdBridges = <_FakeDevPreviewBridge>[];
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-              onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) {
-                    final bridge = _FakeDevPreviewBridge(
-                      initialUrl: initialUrl,
-                      onUrlChanged: onUrlChanged,
-                    );
-                    createdBridges.add(bridge);
-                    return bridge;
-                  },
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
-
-        // Open Dev Preview directly without floating it.
-        controller.writeTerminal(
-          'VITE ready at http://localhost:5173/dashboard\r\n',
-        );
-        await tester.pump();
-        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
-        view.onTapUp!(
-          TapUpDetails(kind: PointerDeviceKind.touch),
-          const VtCellOffset(20, 0),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Preview'));
-        await tester.pumpAndSettle();
-
-        expect(createdBridges, hasLength(1));
-        expect(workspace.floatingWindows.hasItemsForNode('box'), isFalse);
-
-        // Press Back -> non-floated preview closes and disposes bridge.
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
-        await tester.pumpAndSettle();
-
-        expect(find.byType(TerminalDevPreviewPage), findsNothing);
-        expect(createdBridges.single.disposeCount, 1);
-        expect(workspace.floatingWindows.hasItemsForNode('box'), isFalse);
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
       'restoring a floated Dev Preview with no live bridge recreates bridge and keeps it floated on Back',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(TrackableTerminalSession()),
-        );
-        addTearDown(workspace.dispose);
-        workspace.open(buildHost('box').copyWith(name: 'box'));
-
         final previewId = TerminalFloatingItem.idForDevPreview('box.tunn:5173');
-        workspace.floatingWindows.floatItem(
-          TerminalFloatingItem(
-            id: previewId,
-            nodeId: 'box',
-            path: 'http://box.tunn:5173/dashboard',
-            title: ':5173 · box',
-            subtitle: 'http://box.tunn:5173/dashboard',
-            floatedAt: DateTime(2026),
-            kind: TerminalFloatingItemKind.devPreview,
-            previewUrl: 'http://box.tunn:5173/dashboard',
-            hmrConnected: true,
-          ),
+        final env = await pumpTerminalPageAndOpenDevPreview(
+          tester,
+          hostName: 'box',
+          sftpRepository: NoNetworkSftpRepository(),
+          openDevPreview: false,
+          beforePump: (workspace) {
+            workspace.floatingWindows.floatItem(
+              TerminalFloatingItem(
+                id: previewId,
+                nodeId: 'box',
+                path: 'http://box.tunn:5173/dashboard',
+                title: ':5173 · box',
+                subtitle: 'http://box.tunn:5173/dashboard',
+                floatedAt: DateTime(2026),
+                kind: TerminalFloatingItemKind.devPreview,
+                previewUrl: 'http://box.tunn:5173/dashboard',
+                hmrConnected: true,
+              ),
+            );
+          },
         );
-
-        final createdBridges = <_FakeDevPreviewBridge>[];
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-              onOpenBrowserUrl: (_) {},
-              devPreviewBridgeFactory:
-                  ({
-                    required String initialUrl,
-                    required ValueChanged<String>? onUrlChanged,
-                  }) {
-                    final bridge = _FakeDevPreviewBridge(
-                      initialUrl: initialUrl,
-                      onUrlChanged: onUrlChanged,
-                    );
-                    createdBridges.add(bridge);
-                    return bridge;
-                  },
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+        final workspace = env.workspace;
+        final createdBridges = env.bridges;
 
         // No bridge exists yet; expand dock and tap floated Dev Preview card.
         expect(createdBridges, isEmpty);
@@ -2392,6 +1739,165 @@ void main() {
       },
     );
   });
+}
+
+final Uint8List _fakePngBytes = Uint8List.fromList(const <int>[
+  137,
+  80,
+  78,
+  71,
+  13,
+  10,
+  26,
+  10,
+  0,
+  0,
+  0,
+  13,
+]);
+
+void _usePhoneViewport(WidgetTester tester) {
+  tester.view.physicalSize = const Size(390, 844);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(() {
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+}
+
+Future<void> pumpDevPreviewOverlay(
+  WidgetTester tester, {
+  Key? key,
+  TerminalDevPreviewSession? session,
+  AppPalette palette = AppPalette.tunn,
+  Brightness brightness = Brightness.dark,
+  TerminalDevPreviewWebViewBridge? bridge,
+  List<TerminalDevPreviewComment> initialComments =
+      const <TerminalDevPreviewComment>[],
+  bool initialElementPickerActive = false,
+  String? initialHighlightedElementSelector,
+  bool initialCommentsTrayOpen = false,
+  TerminalDevPreviewInlineDraft? initialInlineDraft,
+  VoidCallback? onReload,
+  VoidCallback? onFloat,
+  VoidCallback? onOpenInBrowser,
+  VoidCallback? onClose,
+  FutureOr<bool> Function(List<TerminalDevPreviewComment> comments)?
+  onSendComments,
+  ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
+  bool setPhoneViewport = true,
+}) async {
+  if (setPhoneViewport) {
+    _usePhoneViewport(tester);
+  }
+  await tester.pumpWidget(
+    MaterialApp(
+      home: TerminalDevPreviewOverlay(
+        key: key,
+        session: session ?? mockTerminalDevPreviewSession(),
+        palette: palette,
+        brightness: brightness,
+        bridge: bridge,
+        initialComments: initialComments,
+        initialElementPickerActive: initialElementPickerActive,
+        initialHighlightedElementSelector: initialHighlightedElementSelector,
+        initialCommentsTrayOpen: initialCommentsTrayOpen,
+        initialInlineDraft: initialInlineDraft,
+        onReload: onReload,
+        onFloat: onFloat,
+        onOpenInBrowser: onOpenInBrowser,
+        onClose: onClose,
+        onSendComments: onSendComments,
+        onCommentsChanged: onCommentsChanged,
+      ),
+    ),
+  );
+}
+
+Future<
+  ({
+    TerminalWorkspaceController workspace,
+    TrackableTerminalSession terminalSession,
+    List<_FakeDevPreviewBridge> bridges,
+  })
+>
+pumpTerminalPageAndOpenDevPreview(
+  WidgetTester tester, {
+  String hostName = 'workstation-a',
+  SftpRepository? sftpRepository,
+  Stream<void>? screenshotEvents,
+  Uint8List? snapshotBytes,
+  void Function(TerminalWorkspaceController workspace)? beforePump,
+  bool openDevPreview = true,
+  VoidCallback? onLinkSheetOpen,
+}) async {
+  _usePhoneViewport(tester);
+
+  final themeController = ThemeController(InMemoryThemePreferences());
+  await themeController.load();
+  final terminalSession = TrackableTerminalSession();
+  final workspace = TerminalWorkspaceController(
+    ImmediateTerminalRepository(terminalSession),
+  );
+  addTearDown(workspace.dispose);
+  final sessionController = workspace.open(
+    buildHost(hostName).copyWith(name: hostName),
+  );
+  beforePump?.call(workspace);
+
+  final createdBridges = <_FakeDevPreviewBridge>[];
+  await tester.pumpWidget(
+    MaterialApp(
+      home: TerminalPage(
+        workspace: workspace,
+        themeController: themeController,
+        sftpRepository:
+            sftpRepository ??
+            FakeSftpRepository(
+              FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
+            ),
+        onOpenBrowserUrl: (_) {},
+        screenshotEvents: screenshotEvents,
+        devPreviewBridgeFactory:
+            ({
+              required String initialUrl,
+              required ValueChanged<String>? onUrlChanged,
+            }) {
+              final bridge = _FakeDevPreviewBridge(
+                initialUrl: initialUrl,
+                onUrlChanged: onUrlChanged,
+                snapshotBytes: snapshotBytes,
+              );
+              createdBridges.add(bridge);
+              return bridge;
+            },
+      ),
+    ),
+  );
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+
+  if (openDevPreview) {
+    sessionController.writeTerminal(
+      'Server ready at http://localhost:5173/dashboard\r\n',
+    );
+    await tester.pump();
+    final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+    view.onTapUp!(
+      TapUpDetails(kind: PointerDeviceKind.touch),
+      const VtCellOffset(22, 0),
+    );
+    await tester.pumpAndSettle();
+    onLinkSheetOpen?.call();
+    await tester.tap(find.text('Preview'));
+    await tester.pumpAndSettle();
+  }
+
+  return (
+    workspace: workspace,
+    terminalSession: terminalSession,
+    bridges: createdBridges,
+  );
 }
 
 class _FakeDevPreviewBridge implements TerminalDevPreviewWebViewBridge {

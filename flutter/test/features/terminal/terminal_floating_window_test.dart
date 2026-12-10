@@ -163,6 +163,31 @@ class _MapTerminalRepository implements SshTerminalRepository {
 SftpEntry _file(String path, String name, {int size = 100}) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.file, size: size);
 
+TerminalFloatingItem _floatingItem(
+  String path, {
+  String nodeId = 'node-a',
+  String? title,
+  String subtitle = '~/repo',
+  String? cachedText,
+  DateTime? floatedAt,
+  TerminalFloatingItemKind kind = TerminalFloatingItemKind.file,
+  String? diffRepo,
+  bool diffStaged = false,
+}) => TerminalFloatingItem(
+  id: kind == TerminalFloatingItemKind.diff
+      ? TerminalFloatingItem.idForDiff(path, staged: diffStaged)
+      : TerminalFloatingItem.idFor(path),
+  nodeId: nodeId,
+  path: path,
+  title: title ?? path.split('/').last,
+  subtitle: subtitle,
+  kind: kind,
+  diffRepo: diffRepo,
+  diffStaged: diffStaged,
+  cachedText: cachedText,
+  floatedAt: floatedAt ?? DateTime(2026),
+);
+
 String _longMarkdown(String marker) {
   final buf = StringBuffer('# Heading $marker\n\n');
   for (var i = 0; i < 60; i++) {
@@ -358,24 +383,8 @@ void main() {
       final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u/repo');
       final env = await pumpPage(tester, sessions: {'node-a': aux});
 
-      final itemA = TerminalFloatingItem(
-        id: TerminalFloatingItem.idFor('/home/u/repo/a.md'),
-        nodeId: 'node-a',
-        path: '/home/u/repo/a.md',
-        title: 'a.md',
-        subtitle: '~/repo',
-        cachedText: '# Alpha',
-        floatedAt: DateTime(2026),
-      );
-      final itemB = TerminalFloatingItem(
-        id: TerminalFloatingItem.idFor('/home/u/repo/b.md'),
-        nodeId: 'node-a',
-        path: '/home/u/repo/b.md',
-        title: 'b.md',
-        subtitle: '~/repo',
-        cachedText: '# Beta',
-        floatedAt: DateTime(2026),
-      );
+      final itemA = _floatingItem('/home/u/repo/a.md', cachedText: '# Alpha');
+      final itemB = _floatingItem('/home/u/repo/b.md', cachedText: '# Beta');
 
       env.workspace.floatingWindows.floatItem(itemA);
       env.workspace.floatingWindows.floatItem(itemB);
@@ -429,15 +438,7 @@ void main() {
       // Float c.md as well (auto-tucks into the edge handle), and long-press
       // the handle to open the switcher sheet (per-item remove + Clear all).
       env.workspace.floatingWindows.floatItem(
-        TerminalFloatingItem(
-          id: TerminalFloatingItem.idFor('/home/u/repo/c.md'),
-          nodeId: 'node-a',
-          path: '/home/u/repo/c.md',
-          title: 'c.md',
-          subtitle: '~/repo',
-          cachedText: '# Gamma',
-          floatedAt: DateTime(2026),
-        ),
+        _floatingItem('/home/u/repo/c.md', cachedText: '# Gamma'),
       );
       await tester.pumpAndSettle();
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
@@ -464,48 +465,6 @@ void main() {
   );
 
   testWidgets(
-    'floating 5 items on a 390px phone renders horizontally scrollable strip without overflow',
-    (tester) async {
-      final env = await pumpPage(
-        tester,
-        sessions: {'node-a': TrackableTerminalSession()},
-      );
-
-      for (var i = 1; i <= 5; i++) {
-        env.workspace.floatingWindows.floatItem(
-          TerminalFloatingItem(
-            id: TerminalFloatingItem.idFor('/repo/doc_$i.md'),
-            nodeId: 'node-a',
-            path: '/repo/doc_$i.md',
-            title: 'doc_$i.md',
-            subtitle: '~/repo',
-            cachedText: '# Document $i\nLine 2',
-            floatedAt: DateTime(2026),
-          ),
-        );
-      }
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
-      await tester.pumpAndSettle();
-
-      expect(tester.takeException(), isNull);
-      final dockRect = tester.getRect(
-        find.byKey(TerminalFloatingDock.bubbleKey),
-      );
-      expect(dockRect.left, greaterThanOrEqualTo(0));
-      expect(dockRect.right, lessThanOrEqualTo(390));
-      expect(
-        find.byKey(
-          TerminalFloatingDock.cardKeyFor(
-            TerminalFloatingItem.idFor('/repo/doc_5.md'),
-          ),
-        ),
-        findsOneWidget,
-      );
-    },
-  );
-
-  testWidgets(
     '1-tap X close button on PiP card removes item and hides dock when last card closes',
     (tester) async {
       final env = await pumpPage(
@@ -515,15 +474,7 @@ void main() {
 
       for (final name in ['first.md', 'second.md']) {
         env.workspace.floatingWindows.floatItem(
-          TerminalFloatingItem(
-            id: TerminalFloatingItem.idFor('/repo/$name'),
-            nodeId: 'node-a',
-            path: '/repo/$name',
-            title: name,
-            subtitle: '~/repo',
-            cachedText: '# Content of $name',
-            floatedAt: DateTime(2026),
-          ),
+          _floatingItem('/repo/$name', cachedText: '# Content of $name'),
         );
       }
       await tester.pumpAndSettle();
@@ -559,14 +510,9 @@ void main() {
       );
 
       env.workspace.floatingWindows.floatItem(
-        TerminalFloatingItem(
-          id: TerminalFloatingItem.idFor('/repo/plan.md'),
-          nodeId: 'node-a',
-          path: '/repo/plan.md',
-          title: 'plan.md',
-          subtitle: '~/repo',
+        _floatingItem(
+          '/repo/plan.md',
           cachedText: '# Architecture Plan\nLine 2',
-          floatedAt: DateTime(2026),
         ),
       );
       await tester.pumpAndSettle();
@@ -651,15 +597,7 @@ void main() {
     );
 
     env.workspace.floatingWindows.floatItem(
-      TerminalFloatingItem(
-        id: TerminalFloatingItem.idFor('/home/a/notes.md'),
-        nodeId: 'node-a',
-        path: '/home/a/notes.md',
-        title: 'notes.md',
-        subtitle: '~',
-        cachedText: 'hello',
-        floatedAt: DateTime(2026),
-      ),
+      _floatingItem('/home/a/notes.md', subtitle: '~', cachedText: 'hello'),
     );
     await tester.pumpAndSettle();
     expect(find.byKey(TerminalFloatingDock.bubbleKey), findsOneWidget);
@@ -686,14 +624,7 @@ void main() {
     );
 
     env.workspace.floatingWindows.floatItem(
-      TerminalFloatingItem(
-        id: TerminalFloatingItem.idFor('/a.txt'),
-        nodeId: 'node-a',
-        path: '/a.txt',
-        title: 'a.txt',
-        subtitle: '/',
-        floatedAt: DateTime(2026),
-      ),
+      _floatingItem('/a.txt', subtitle: '/'),
     );
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
@@ -752,14 +683,7 @@ void main() {
     );
 
     env.workspace.floatingWindows.floatItem(
-      TerminalFloatingItem(
-        id: TerminalFloatingItem.idFor('/a.txt'),
-        nodeId: 'node-a',
-        path: '/a.txt',
-        title: 'a.txt',
-        subtitle: '/',
-        floatedAt: DateTime(2026),
-      ),
+      _floatingItem('/a.txt', subtitle: '/'),
     );
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
@@ -835,14 +759,7 @@ void main() {
         verticalFraction: 1.0,
       );
       env.workspace.floatingWindows.floatItem(
-        TerminalFloatingItem(
-          id: TerminalFloatingItem.idFor('/a.txt'),
-          nodeId: 'node-a',
-          path: '/a.txt',
-          title: 'a.txt',
-          subtitle: '/',
-          floatedAt: DateTime(2026),
-        ),
+        _floatingItem('/a.txt', subtitle: '/'),
       );
       await tester.pumpAndSettle();
 
@@ -917,14 +834,7 @@ void main() {
         sessions: {'node-a': TrackableTerminalSession()},
       );
       env.workspace.floatingWindows.floatItem(
-        TerminalFloatingItem(
-          id: TerminalFloatingItem.idFor('/a.txt'),
-          nodeId: 'node-a',
-          path: '/a.txt',
-          title: 'a.txt',
-          subtitle: '/',
-          floatedAt: DateTime(2026),
-        ),
+        _floatingItem('/a.txt', subtitle: '/'),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
@@ -1044,14 +954,7 @@ void main() {
 
       // (a) Single floated item starts tucked (edge handle visible, card hidden).
       env.workspace.floatingWindows.floatItem(
-        TerminalFloatingItem(
-          id: TerminalFloatingItem.idFor('/a.md'),
-          nodeId: 'node-a',
-          path: '/a.md',
-          title: 'a.md',
-          subtitle: '/',
-          floatedAt: DateTime(2026),
-        ),
+        _floatingItem('/a.md', subtitle: '/'),
       );
       await tester.pumpAndSettle();
       expect(env.workspace.floatingWindows.tucked, isTrue);
@@ -1091,14 +994,7 @@ void main() {
 
       // (d) Multi-card strip also starts tucked and auto-tucks on outside tap.
       env.workspace.floatingWindows.floatItem(
-        TerminalFloatingItem(
-          id: TerminalFloatingItem.idFor('/b.md'),
-          nodeId: 'node-a',
-          path: '/b.md',
-          title: 'b.md',
-          subtitle: '/',
-          floatedAt: DateTime(2026, 1, 2),
-        ),
+        _floatingItem('/b.md', subtitle: '/', floatedAt: DateTime(2026, 1, 2)),
       );
       await tester.pumpAndSettle();
       expect(env.workspace.floatingWindows.tucked, isTrue);
@@ -1125,12 +1021,10 @@ void main() {
       );
       for (var i = 1; i <= 5; i++) {
         env.workspace.floatingWindows.floatItem(
-          TerminalFloatingItem(
-            id: TerminalFloatingItem.idFor('/doc_$i.md'),
-            nodeId: 'node-a',
-            path: '/doc_$i.md',
-            title: 'doc_$i.md',
+          _floatingItem(
+            '/doc_$i.md',
             subtitle: '/',
+            cachedText: '# Document $i\nLine 2',
             floatedAt: DateTime(2026, 1, i),
           ),
         );
@@ -1140,6 +1034,21 @@ void main() {
       await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
       await tester.pumpAndSettle();
       expect(env.workspace.floatingWindows.tucked, isFalse);
+
+      expect(tester.takeException(), isNull);
+      final dockRect = tester.getRect(
+        find.byKey(TerminalFloatingDock.bubbleKey),
+      );
+      expect(dockRect.left, greaterThanOrEqualTo(0));
+      expect(dockRect.right, lessThanOrEqualTo(390));
+      expect(
+        find.byKey(
+          TerminalFloatingDock.cardKeyFor(
+            TerminalFloatingItem.idFor('/doc_5.md'),
+          ),
+        ),
+        findsOneWidget,
+      );
 
       // Docked right at minScrollExtent: dragging rightward overscrolls outward.
       final stripCenter = tester.getCenter(
@@ -1309,14 +1218,9 @@ void main() {
       final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u/repo');
       final env = await pumpPage(tester, sessions: {'node-a': aux});
 
-      final item = TerminalFloatingItem(
-        id: TerminalFloatingItem.idFor('/home/u/repo/README.md'),
-        nodeId: 'node-a',
-        path: '/home/u/repo/README.md',
-        title: 'README.md',
-        subtitle: '~/repo',
+      final item = _floatingItem(
+        '/home/u/repo/README.md',
         cachedText: '# Hello\n\nBody text',
-        floatedAt: DateTime(2026),
       );
       env.workspace.floatingWindows.floatItem(item);
       await tester.pumpAndSettle();
@@ -1365,16 +1269,12 @@ void main() {
       );
       final env = await pumpPage(tester, sessions: {'node-a': aux});
 
-      final item = TerminalFloatingItem(
-        id: TerminalFloatingItem.idForDiff('$repo/lib/app.dart', staged: false),
-        nodeId: 'node-a',
-        path: '$repo/lib/app.dart',
-        title: 'app.dart',
+      final item = _floatingItem(
+        '$repo/lib/app.dart',
         subtitle: 'Diff · ~/repo/lib',
         kind: TerminalFloatingItemKind.diff,
         diffRepo: repo,
         cachedText: '@@ -1 +1 @@\n-old\n+new\n',
-        floatedAt: DateTime(2026),
       );
       env.workspace.floatingWindows.floatItem(item);
       await tester.pumpAndSettle();

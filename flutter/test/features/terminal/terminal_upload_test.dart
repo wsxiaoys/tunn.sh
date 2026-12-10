@@ -157,11 +157,56 @@ class _FailOnWriteSftpSession extends FakeSftpSession {
   }
 }
 
+Future<
+  ({TrackableTerminalSession terminalSession, FakeSftpSession sftpSession})
+>
+_pumpUploadPage(
+  WidgetTester tester, {
+  SftpRepository? sftpRepository,
+  Future<List<SftpUploadFile>> Function()? uploadFilePicker,
+  Stream<void>? screenshotEvents,
+  Future<Uint8List?> Function()? captureScreenshotOverride,
+  Duration recentScreenshotTtl = const Duration(seconds: 30),
+  GlobalKey<NavigatorState>? navigatorKey,
+}) async {
+  final terminalSession = TrackableTerminalSession();
+  final workspace = TerminalWorkspaceController(
+    ImmediateTerminalRepository(terminalSession),
+  );
+  final themeController = ThemeController(InMemoryThemePreferences());
+  final sftpSession = FakeSftpSession(home: '/home/u', tree: {'/home/u': []});
+  final controller = workspace.open(buildHost('h1'));
+  await tester.runAsync(controller.connect);
+  addTearDown(workspace.dispose);
+
+  await tester.pumpWidget(
+    MaterialApp(
+      navigatorKey: navigatorKey,
+      home: TerminalPage(
+        workspace: workspace,
+        themeController: themeController,
+        sftpRepository: sftpRepository ?? FakeSftpRepository(sftpSession),
+        uploadFilePicker: uploadFilePicker,
+        screenshotEvents: screenshotEvents,
+        captureScreenshotOverride: captureScreenshotOverride,
+        recentScreenshotTtl: recentScreenshotTtl,
+      ),
+    ),
+  );
+  await tester.pump();
+  return (terminalSession: terminalSession, sftpSession: sftpSession);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   WakelockPlusPlatformInterface.instance = _NoopWakelock();
 
   final fixedNow = DateTime(2026, 7, 4, 14, 35, 2);
+  late Uint8List samplePng;
+
+  setUpAll(() async {
+    samplePng = await _createValidPngBytes();
+  });
 
   group('TerminalUploadController', () {
     late FakeSftpSession session;
@@ -588,102 +633,48 @@ void main() {
     }
 
     testWidgets(
-      'compose mode auto-inserts quoted path into compose box and closes sheet',
+      'compose mode auto-inserts quoted path, closes sheet, and smart-spaces after draft and across consecutive uploads',
       (tester) async {
-        final samplePng = (await tester.runAsync(_createValidPngBytes))!;
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+        const names = ['first shot.png', 'my shot.png', 'second.png'];
+        var pickCount = 0;
+        final env = await _pumpUploadPage(
+          tester,
+          uploadFilePicker: () async => [
+            _file(names[pickCount++], samplePng),
+          ],
         );
-        final themeController = ThemeController(InMemoryThemePreferences());
-        final sftpSession = FakeSftpSession(
-          home: '/home/u',
-          tree: {'/home/u': []},
-        );
-        final controller = workspace.open(buildHost('h1'));
-        await tester.runAsync(controller.connect);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-              uploadFilePicker: () async => [
-                _file('my shot.png', samplePng),
-              ],
-            ),
-          ),
-        );
-        await tester.pump();
 
         await tapUploadKeycap(tester);
 
         // Single image skips the pending sheet and opens markup directly.
         await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
         expect(find.byType(TerminalUploadSheet), findsNothing);
-        expect(sftpSession.writtenFiles, isEmpty);
+        expect(env.sftpSession.writtenFiles, isEmpty);
 
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
         await _pumpUntilCondition(
           tester,
-          () => sftpSession.writtenFiles.isNotEmpty,
+          () => env.sftpSession.writtenFiles.isNotEmpty,
         );
         await tester.pumpAndSettle();
 
         // Sheet auto-dismissed without tapping "Insert path".
         expect(find.byType(TerminalUploadSheet), findsNothing);
-        expect(sftpSession.writtenFiles.keys.single, endsWith('/my shot.png'));
+        expect(
+          env.sftpSession.writtenFiles.keys.single,
+          endsWith('/first shot.png'),
+        );
 
         // Nothing sent to the PTY yet; the quoted path + trailing space is in
         // the compose box.
-        expect(terminalSession.sent, isEmpty);
+        expect(env.terminalSession.sent, isEmpty);
         final field = tester.widget<TextField>(find.byType(TextField));
-        final text = field.controller!.text;
-        expect(text, startsWith('~/.cache/tunn.sh/uploads/'));
-        expect(text, endsWith("/'my shot.png' "));
+        final emptyBoxText = field.controller!.text;
+        expect(emptyBoxText, startsWith('~/.cache/tunn.sh/uploads/'));
+        expect(emptyBoxText, endsWith("/'first shot.png' "));
 
-        // Flush the terminal resize debounce timer.
-        await tester.pump(const Duration(milliseconds: 300));
-      },
-    );
-
-    testWidgets(
-      'compose mode smart-spaces after existing draft and across consecutive uploads',
-      (tester) async {
-        final samplePng = (await tester.runAsync(_createValidPngBytes))!;
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
-        );
-        final themeController = ThemeController(InMemoryThemePreferences());
-        final sftpSession = FakeSftpSession(
-          home: '/home/u',
-          tree: {'/home/u': []},
-        );
-        final controller = workspace.open(buildHost('h1'));
-        await tester.runAsync(controller.connect);
-        addTearDown(workspace.dispose);
-
-        var pickCount = 0;
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-              uploadFilePicker: () async {
-                pickCount += 1;
-                return [
-                  _file(pickCount == 1 ? 'my shot.png' : 'second.png', samplePng),
-                ];
-              },
-            ),
-          ),
-        );
-        await tester.pump();
-
+        // Now seed an existing draft and verify smart-spacing across two
+        // consecutive uploads.
         await tester.enterText(find.byType(TextField), 'check this');
         await tester.pump();
 
@@ -692,11 +683,10 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
         await _pumpUntilCondition(
           tester,
-          () => sftpSession.writtenFiles.length == 1,
+          () => env.sftpSession.writtenFiles.length == 2,
         );
         await tester.pumpAndSettle();
 
-        final field = tester.widget<TextField>(find.byType(TextField));
         final afterFirst = field.controller!.text;
         expect(
           afterFirst,
@@ -713,7 +703,7 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
         await _pumpUntilCondition(
           tester,
-          () => sftpSession.writtenFiles.length == 2,
+          () => env.sftpSession.writtenFiles.length == 3,
         );
         await tester.pumpAndSettle();
 
@@ -727,8 +717,9 @@ void main() {
             ),
           ),
         );
-        expect(terminalSession.sent, isEmpty);
+        expect(env.terminalSession.sent, isEmpty);
 
+        // Flush the terminal resize debounce timer.
         await tester.pump(const Duration(milliseconds: 300));
       },
     );
@@ -736,33 +727,10 @@ void main() {
     testWidgets(
       'direct mode auto-inserts quoted path with trailing space to terminal and closes sheet',
       (tester) async {
-        final samplePng = (await tester.runAsync(_createValidPngBytes))!;
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+        final env = await _pumpUploadPage(
+          tester,
+          uploadFilePicker: () async => [_file('my shot.png', samplePng)],
         );
-        final themeController = ThemeController(InMemoryThemePreferences());
-        final sftpSession = FakeSftpSession(
-          home: '/home/u',
-          tree: {'/home/u': []},
-        );
-        final controller = workspace.open(buildHost('h1'));
-        await tester.runAsync(controller.connect);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-              uploadFilePicker: () async => [
-                _file('my shot.png', samplePng),
-              ],
-            ),
-          ),
-        );
-        await tester.pump();
 
         // Hide the Input line to enter direct keyboard mode.
         await tester.tap(find.byTooltip('Hide input line'));
@@ -774,12 +742,12 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
         await _pumpUntilCondition(
           tester,
-          () => sftpSession.writtenFiles.isNotEmpty,
+          () => env.sftpSession.writtenFiles.isNotEmpty,
         );
         await tester.pumpAndSettle();
 
         expect(find.byType(TerminalUploadSheet), findsNothing);
-        final sent = terminalSession.sent
+        final sent = env.terminalSession.sent
             .map((bytes) => utf8.decode(bytes))
             .join();
         expect(
@@ -799,47 +767,26 @@ void main() {
     testWidgets(
       'multi-photo pick skips pending confirmation and uploads all photos immediately',
       (tester) async {
-        final samplePng = (await tester.runAsync(_createValidPngBytes))!;
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+        final env = await _pumpUploadPage(
+          tester,
+          uploadFilePicker: () async => [
+            _file('shot-1.png', samplePng),
+            _file('shot-2.png', samplePng),
+            _file('shot-3.png', samplePng),
+          ],
         );
-        final themeController = ThemeController(InMemoryThemePreferences());
-        final sftpSession = FakeSftpSession(
-          home: '/home/u',
-          tree: {'/home/u': []},
-        );
-        final controller = workspace.open(buildHost('h1'));
-        await tester.runAsync(controller.connect);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-              uploadFilePicker: () async => [
-                _file('shot-1.png', samplePng),
-                _file('shot-2.png', samplePng),
-                _file('shot-3.png', samplePng),
-              ],
-            ),
-          ),
-        );
-        await tester.pump();
 
         await tapUploadKeycap(tester);
         await _pumpUntilCondition(
           tester,
-          () => sftpSession.writtenFiles.length == 3,
+          () => env.sftpSession.writtenFiles.length == 3,
         );
         await tester.pumpAndSettle();
 
         // No pending confirmation sheet or single-image markup page blocked it.
         expect(find.byType(TerminalUploadSheet), findsNothing);
         expect(find.byKey(const ValueKey('markup-canvas')), findsNothing);
-        expect(sftpSession.writtenFiles.length, 3);
+        expect(env.sftpSession.writtenFiles.length, 3);
 
         final field = tester.widget<TextField>(find.byType(TextField));
         expect(
@@ -860,28 +807,13 @@ void main() {
     testWidgets('failed uploads keep sheet open and do not auto-insert', (
       tester,
     ) async {
-      final terminalSession = TrackableTerminalSession();
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(terminalSession),
+      final env = await _pumpUploadPage(
+        tester,
+        sftpRepository: ThrowingSftpRepository(),
+        uploadFilePicker: () async => [
+          _file('a.txt', [1]),
+        ],
       );
-      final themeController = ThemeController(InMemoryThemePreferences());
-      final controller = workspace.open(buildHost('h1'));
-      await tester.runAsync(controller.connect);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: ThrowingSftpRepository(),
-            uploadFilePicker: () async => [
-              _file('a.txt', [1]),
-            ],
-          ),
-        ),
-      );
-      await tester.pump();
       await tapUploadKeycap(tester);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
@@ -889,7 +821,7 @@ void main() {
       expect(find.byType(TerminalUploadSheet), findsOneWidget);
       expect(find.text('Upload failed'), findsOneWidget);
       expect(find.textContaining('Nothing was inserted'), findsOneWidget);
-      expect(terminalSession.sent, isEmpty);
+      expect(env.terminalSession.sent, isEmpty);
       expect(
         tester.widget<TextField>(find.byType(TextField)).controller!.text,
         isEmpty,
@@ -906,30 +838,15 @@ void main() {
     testWidgets(
       'partial upload before failure stays open and lets manual Insert path route to compose box',
       (tester) async {
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
-        );
-        final themeController = ThemeController(InMemoryThemePreferences());
         final sftpSession = _FailOnWriteSftpSession(failOnWrite: 2);
-        final controller = workspace.open(buildHost('h1'));
-        await tester.runAsync(controller.connect);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-              uploadFilePicker: () async => [
-                _file('first.png', [1]),
-                _file('second.png', [2]),
-              ],
-            ),
-          ),
+        final env = await _pumpUploadPage(
+          tester,
+          sftpRepository: FakeSftpRepository(sftpSession),
+          uploadFilePicker: () async => [
+            _file('first.png', [1]),
+            _file('second.png', [2]),
+          ],
         );
-        await tester.pump();
         await tester.enterText(find.byType(TextField), 'look');
         await tester.pump();
 
@@ -951,7 +868,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 350));
 
         expect(find.byType(TerminalUploadSheet), findsNothing);
-        expect(terminalSession.sent, isEmpty);
+        expect(env.terminalSession.sent, isEmpty);
         expect(
           field.controller!.text,
           matches(
@@ -969,28 +886,13 @@ void main() {
       tester,
     ) async {
       final connect = Completer<SftpSession>();
-      final terminalSession = TrackableTerminalSession();
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(terminalSession),
+      final env = await _pumpUploadPage(
+        tester,
+        sftpRepository: _GatedSftpRepository(connect.future),
+        uploadFilePicker: () async => [
+          _file('a.txt', [1]),
+        ],
       );
-      final themeController = ThemeController(InMemoryThemePreferences());
-      final controller = workspace.open(buildHost('h1'));
-      await tester.runAsync(controller.connect);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: _GatedSftpRepository(connect.future),
-            uploadFilePicker: () async => [
-              _file('a.txt', [1]),
-            ],
-          ),
-        ),
-      );
-      await tester.pump();
       await tapUploadKeycap(tester);
       await tester.pump();
 
@@ -1000,7 +902,7 @@ void main() {
 
       expect(find.byType(TerminalUploadSheet), findsOneWidget);
       expect(find.text('Upload cancelled'), findsOneWidget);
-      expect(terminalSession.sent, isEmpty);
+      expect(env.terminalSession.sent, isEmpty);
       expect(
         tester.widget<TextField>(find.byType(TextField)).controller!.text,
         isEmpty,
@@ -1071,12 +973,6 @@ void main() {
   });
 
   group('Screenshot-aware upload button in TerminalPage', () {
-    late Uint8List samplePng;
-
-    setUpAll(() async {
-      samplePng = await _createValidPngBytes();
-    });
-
     Future<void> scrollUploadKeyVisible(WidgetTester tester) async {
       await tester.scrollUntilVisible(
         find.byIcon(Icons.upload_file_rounded),
@@ -1096,32 +992,12 @@ void main() {
         final screenshotEvents = StreamController<void>.broadcast();
         addTearDown(screenshotEvents.close);
 
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+        final env = await _pumpUploadPage(
+          tester,
+          screenshotEvents: screenshotEvents.stream,
+          captureScreenshotOverride: () async => samplePng,
+          recentScreenshotTtl: const Duration(seconds: 2),
         );
-        final themeController = ThemeController(InMemoryThemePreferences());
-        final sftpSession = FakeSftpSession(
-          home: '/home/u',
-          tree: {'/home/u': []},
-        );
-        final sessionController = workspace.open(buildHost('h1'));
-        await tester.runAsync(sessionController.connect);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-              screenshotEvents: screenshotEvents.stream,
-              captureScreenshotOverride: () async => samplePng,
-              recentScreenshotTtl: const Duration(seconds: 2),
-            ),
-          ),
-        );
-        await tester.pump();
         await scrollUploadKeyVisible(tester);
 
         // Before screenshot: normal keycap, no screenshot-ready key.
@@ -1174,8 +1050,8 @@ void main() {
         await _pumpUntilFound(tester, find.byType(TerminalKeyboardBar));
         await tester.pump(const Duration(milliseconds: 350));
 
-        expect(sftpSession.writtenFiles.keys, hasLength(1));
-        expect(sftpSession.writtenFiles.keys.single, endsWith('.png'));
+        expect(env.sftpSession.writtenFiles.keys, hasLength(1));
+        expect(env.sftpSession.writtenFiles.keys.single, endsWith('.png'));
         expect(
           find.byKey(const ValueKey('terminal-upload-screenshot-ready')),
           findsNothing,
@@ -1197,36 +1073,16 @@ void main() {
         final screenshotEvents = StreamController<void>.broadcast();
         addTearDown(screenshotEvents.close);
 
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
-        );
-        final themeController = ThemeController(InMemoryThemePreferences());
-        final sftpSession = FakeSftpSession(
-          home: '/home/u',
-          tree: {'/home/u': []},
-        );
-        final sessionController = workspace.open(buildHost('h1'));
-        await tester.runAsync(sessionController.connect);
-        addTearDown(workspace.dispose);
-
         var pickerCalls = 0;
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-              screenshotEvents: screenshotEvents.stream,
-              captureScreenshotOverride: () async => samplePng,
-              uploadFilePicker: () async {
-                pickerCalls += 1;
-                return [_file('picked.png', samplePng)];
-              },
-            ),
-          ),
+        await _pumpUploadPage(
+          tester,
+          screenshotEvents: screenshotEvents.stream,
+          captureScreenshotOverride: () async => samplePng,
+          uploadFilePicker: () async {
+            pickerCalls += 1;
+            return [_file('picked.png', samplePng)];
+          },
         );
-        await tester.pump();
         await scrollUploadKeyVisible(tester);
 
         screenshotEvents.add(null);
@@ -1261,37 +1117,17 @@ void main() {
         final screenshotEvents = StreamController<void>.broadcast();
         addTearDown(screenshotEvents.close);
 
-        final terminalSession = TrackableTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
-        );
-        final themeController = ThemeController(InMemoryThemePreferences());
-        final sftpSession = FakeSftpSession(
-          home: '/home/u',
-          tree: {'/home/u': []},
-        );
-        final sessionController = workspace.open(buildHost('h1'));
-        await tester.runAsync(sessionController.connect);
-        addTearDown(workspace.dispose);
-
         var captureCalls = 0;
         final navigatorKey = GlobalKey<NavigatorState>();
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorKey: navigatorKey,
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-              screenshotEvents: screenshotEvents.stream,
-              captureScreenshotOverride: () async {
-                captureCalls += 1;
-                return samplePng;
-              },
-            ),
-          ),
+        await _pumpUploadPage(
+          tester,
+          navigatorKey: navigatorKey,
+          screenshotEvents: screenshotEvents.stream,
+          captureScreenshotOverride: () async {
+            captureCalls += 1;
+            return samplePng;
+          },
         );
-        await tester.pump();
         await scrollUploadKeyVisible(tester);
 
         // Push another route on top of TerminalPage (e.g. Browser or Markup).

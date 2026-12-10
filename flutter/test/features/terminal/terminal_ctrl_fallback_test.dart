@@ -15,6 +15,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -194,6 +195,65 @@ const _sampleAgents = <RoomAgent>[
   ),
 ];
 
+Future<void> _flushAsync() => Future<void>.delayed(Duration.zero);
+
+Future<
+  ({
+    TerminalWorkspaceController workspace,
+    TerminalSessionController session,
+    ThemeController theme,
+  })
+>
+_pumpTerminalPage(
+  WidgetTester tester, {
+  required SshTerminalRepository repository,
+  List<RoomNode>? roomNodes,
+  bool useRoomNodeHost = false,
+  bool connectBeforePump = false,
+  Duration? postPumpDuration,
+}) async {
+  final previousWakelock = WakelockPlusPlatformInterface.instance;
+  WakelockPlusPlatformInterface.instance = _NoopWakelock();
+  addTearDown(() => WakelockPlusPlatformInterface.instance = previousWakelock);
+
+  final workspace = TerminalWorkspaceController(repository);
+  addTearDown(workspace.dispose);
+  if (roomNodes != null) {
+    workspace.syncRoomNodes(roomNodes);
+  }
+  final host = useRoomNodeHost
+      ? buildHost('workstation-a').copyWith(
+          id: roomNodeHostId('workstation-a'),
+          name: 'workstation-a',
+        )
+      : buildHost('workstation-a');
+  final session = workspace.open(host);
+  if (connectBeforePump) {
+    await session.connect();
+  }
+
+  final theme = ThemeController(InMemoryThemePreferences());
+  await theme.load();
+  addTearDown(theme.dispose);
+
+  await tester.pumpWidget(
+    MaterialApp(
+      home: TerminalPage(
+        workspace: workspace,
+        themeController: theme,
+        sftpRepository: NoNetworkSftpRepository(),
+      ),
+    ),
+  );
+  await tester.pump();
+  if (postPumpDuration != null) {
+    await tester.pump(postPumpDuration);
+  } else {
+    await tester.pump();
+  }
+  return (workspace: workspace, session: session, theme: theme);
+}
+
 void main() {
   const palette = AppPalette.catppuccin;
   const brightness = Brightness.dark;
@@ -212,9 +272,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
 
         // Control channel returned null, so controller falls back to
         // deduplicated snapshot agents (2 unique tabs, active: false) and
@@ -367,9 +425,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
 
         expect(controller.hasMuxer, isFalse);
         expect(controller.isUsingSnapshotTabs, isFalse);
@@ -408,7 +464,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(controller.isUsingSnapshotTabs, isTrue);
         expect(controller.isCtrlDegraded, isTrue);
         expect(controller.tabs, hasLength(2));
@@ -424,7 +480,7 @@ void main() {
           ],
         );
         controller.refreshState();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
 
         expect(controller.isUsingSnapshotTabs, isFalse);
         expect(controller.isCtrlDegraded, isFalse);
@@ -436,7 +492,7 @@ void main() {
         auxSession.state = null;
         auxSession.failTabActions = true;
         final created = await controller.newTab(harness: 'claude');
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
 
         expect(created, isFalse);
         expect(controller.tabs.map((t) => t.id), ['pane-1', 'pane-2', 'pane-3']);
@@ -472,7 +528,7 @@ void main() {
         ),
       );
       await session.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await _flushAsync();
 
       expect(session.hasMuxer, isTrue);
       expect(session.tabs, hasLength(2));
@@ -492,51 +548,31 @@ void main() {
     testWidgets(
       'ctrl degrade on live TUI stays quiet on main pane, tints [N] badge with warning color, and recovers cleanly',
       (tester) async {
-        final previousWakelock = WakelockPlusPlatformInterface.instance;
-        WakelockPlusPlatformInterface.instance = _NoopWakelock();
-        addTearDown(
-          () => WakelockPlusPlatformInterface.instance = previousWakelock,
-        );
-
         const liveState = TermState(
           cwd: '/repo/app',
           muxer: 'herdr',
           tabs: [
             TerminalTab(id: 'pane-1', title: 'claude', active: true),
-            TerminalTab(id: 'pane-2', title: 'shell'),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'shell',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                msg: 'Approve edit?',
+              ),
+            ),
           ],
         );
         final aux = _ControllableAuxSession(state: liveState);
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(aux),
+        final (:session, :theme, workspace: _) = await _pumpTerminalPage(
+          tester,
+          repository: ImmediateTerminalRepository(aux),
         );
-        addTearDown(workspace.dispose);
-        final session = workspace.open(buildHost('workstation-a'));
-
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-        addTearDown(theme.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump();
 
         // Simulate a full-screen TUI on the alternate screen buffer.
         aux.emitStdout('\x1b[?1049h\x1b[2J\x1b[1;1HClaude Code TUI Screen');
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         await tester.pump();
 
         final palette = theme.palette;
@@ -560,10 +596,15 @@ void main() {
         Color badgeBorderColor() =>
             (tester
                     .widget<Container>(
-                      find.descendant(
-                        of: find.byType(TerminalTabBadge),
-                        matching: find.byType(Container),
-                      ),
+                      find
+                          .ancestor(
+                            of: find.descendant(
+                              of: find.byType(TerminalTabBadge),
+                              matching: find.text('2'),
+                            ),
+                            matching: find.byType(Container),
+                          )
+                          .first,
                     )
                     .decoration!
                 as BoxDecoration)
@@ -578,15 +619,16 @@ void main() {
         expect(badgeBorderColor(), healthyColor);
 
         // Control channel degrades -> no overlay banner on main pane, VT buffer
-        // stays intact, and [N] badge switches to warning tint.
+        // stays intact, [N] badge switches to warning tint, and blocked corner
+        // alert dot is preserved.
         aux.state = null;
         session.refreshState();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         await tester.pump();
 
         expect(session.isCtrlDegraded, isTrue);
+        expect(session.hasBackgroundBlockedTab, isTrue);
+        expect(find.byKey(terminalTabAlertDotKey), findsOneWidget);
         expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
         expect(find.text('Control channel unavailable'), findsNothing);
         expect(_terminalText(session.terminal), bufferBefore);
@@ -596,9 +638,7 @@ void main() {
         // Control channel recovers -> [N] badge returns to normal foreground.
         aux.state = liveState;
         session.refreshState();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         await tester.pump();
 
         expect(session.isCtrlDegraded, isFalse);
@@ -610,91 +650,8 @@ void main() {
     );
 
     testWidgets(
-      '[N] tab badge preserves blocked corner alert dot alongside degraded warning tint',
-      (tester) async {
-        final previousWakelock = WakelockPlusPlatformInterface.instance;
-        WakelockPlusPlatformInterface.instance = _NoopWakelock();
-        addTearDown(
-          () => WakelockPlusPlatformInterface.instance = previousWakelock,
-        );
-
-        const blockedState = TermState(
-          cwd: '/repo/app',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'pane-1', title: 'shell', active: true),
-            TerminalTab(
-              id: 'pane-2',
-              title: 'claude',
-              app: 'claude',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                msg: 'Approve edit?',
-              ),
-            ),
-          ],
-        );
-        final aux = _ControllableAuxSession(state: blockedState);
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(aux),
-        );
-        addTearDown(workspace.dispose);
-        final session = workspace.open(buildHost('workstation-a'));
-
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-        addTearDown(theme.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump();
-
-        // Degrade ctrl while a background tab is blocked.
-        aux.state = null;
-        session.refreshState();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump();
-
-        final brightness = Theme.of(
-          tester.element(find.byType(TerminalPage)),
-        ).brightness;
-        final warningColor = theme.palette.warningFor(brightness);
-
-        expect(session.isCtrlDegraded, isTrue);
-        expect(session.hasBackgroundBlockedTab, isTrue);
-        expect(find.byKey(terminalTabAlertDotKey), findsOneWidget);
-        final badgeText = tester.widget<Text>(
-          find.descendant(
-            of: find.byType(TerminalTabBadge),
-            matching: find.text('2'),
-          ),
-        );
-        expect(badgeText.style?.color, warningColor);
-      },
-    );
-
-    testWidgets(
       'when linkDown is true, header shows Resuming and [N] badge stays normal (no double-yellow) even if ctrl is degraded',
       (tester) async {
-        final previousWakelock = WakelockPlusPlatformInterface.instance;
-        WakelockPlusPlatformInterface.instance = _NoopWakelock();
-        addTearDown(
-          () => WakelockPlusPlatformInterface.instance = previousWakelock,
-        );
-
         final route = ValueNotifier<TunnelRoute?>(
           const TunnelRoute(
             kind: TunnelRouteKind.relay,
@@ -704,42 +661,19 @@ void main() {
         );
         addTearDown(route.dispose);
         final aux = _ControllableAuxSession(route: route);
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(aux),
-        );
-        addTearDown(workspace.dispose);
-        workspace.syncRoomNodes(const [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: _sampleAgents,
-          ),
-        ]);
-        final session = workspace.open(
-          buildHost('workstation-a').copyWith(
-            id: roomNodeHostId('workstation-a'),
-            name: 'workstation-a',
-          ),
-        );
-
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-        addTearDown(theme.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
+        final (:session, :theme, workspace: _) = await _pumpTerminalPage(
+          tester,
+          repository: ImmediateTerminalRepository(aux),
+          roomNodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: _sampleAgents,
             ),
-          ),
+          ],
+          useRoomNodeHost: true,
+          postPumpDuration: const Duration(milliseconds: 1600),
         );
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump(const Duration(milliseconds: 1600));
 
         expect(session.linkReconnecting, isTrue);
         expect(session.isCtrlDegraded, isTrue);
@@ -786,12 +720,6 @@ void main() {
     testWidgets(
       'swiping TerminalTabSwipeDetector when ctrl is down shows SnackBar toast without writing to terminal buffer',
       (tester) async {
-        final previousWakelock = WakelockPlusPlatformInterface.instance;
-        WakelockPlusPlatformInterface.instance = _NoopWakelock();
-        addTearDown(
-          () => WakelockPlusPlatformInterface.instance = previousWakelock,
-        );
-
         final aux = _ControllableAuxSession(
           state: const TermState(
             cwd: '/repo/app',
@@ -802,44 +730,20 @@ void main() {
             ],
           ),
         );
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(aux),
+        final (:session, theme: _, workspace: _) = await _pumpTerminalPage(
+          tester,
+          repository: ImmediateTerminalRepository(aux),
         );
-        addTearDown(workspace.dispose);
-        final session = workspace.open(buildHost('workstation-a'));
-
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-        addTearDown(theme.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump();
 
         aux.emitStdout('\x1b[?1049h\x1b[2J\x1b[1;1HTUI Intact');
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         await tester.pump();
 
         // Degrade ctrl so swiping to the next tab fails.
         aux.state = null;
         aux.failTabActions = true;
         session.refreshState();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         await tester.pump();
         expect(session.isCtrlDegraded, isTrue);
 
@@ -884,40 +788,40 @@ void main() {
       addTearDown(controller.dispose);
 
       await controller.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await _flushAsync();
 
       // First focus sends once; repeated focus is a no-op; forced focus re-sends.
       controller.notifyFocus();
       controller.notifyFocus();
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(first.focusCalls, 1);
       expect(first.blurCalls, 0);
 
       controller.notifyFocus(force: true);
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(first.focusCalls, 2);
 
       // Non-forced focus still deduplicates after a forced focus.
       controller.notifyFocus();
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(first.focusCalls, 2);
 
       // Pause/blur sends once; repeated blur is a no-op.
       controller.handleAppPaused();
       controller.notifyBlur();
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(first.blurCalls, 1);
 
       // Resume while alive resets ctrl backoff and sends focus once.
       await controller.handleAppResumed();
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(first.resetBackoffCalls, 1);
       expect(first.focusCalls, 3);
 
       // Simulate silent reconnect on resume after drop -> re-sends focus on new session.
       first.alive = false;
       await controller.handleAppResumed();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await _flushAsync();
       expect(second.focusCalls, 1);
     });
 
@@ -936,18 +840,18 @@ void main() {
 
       final ctrlA = workspace.open(buildHost('workstation-a'));
       await ctrlA.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await _flushAsync();
       expect(sessionA.focusCalls, 1);
       expect(sessionA.blurCalls, 0);
 
       final ctrlB = workspace.open(buildHost('workstation-b'));
       await ctrlB.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await _flushAsync();
       expect(sessionA.blurCalls, 1);
       expect(sessionB.focusCalls, 1);
 
       workspace.activate(ctrlA);
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(sessionB.blurCalls, 1);
       expect(sessionA.focusCalls, 2);
     });
@@ -961,7 +865,7 @@ void main() {
 
       final session = workspace.open(buildHost('workstation-a'));
       await session.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await _flushAsync();
       expect(aux.focusCalls, 1);
       expect(aux.blurCalls, 0);
 
@@ -978,11 +882,11 @@ void main() {
 
       // Transient inactive -> blurs once; resumed -> focuses once.
       coordinator.handleLifecycleState(AppLifecycleState.inactive);
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(aux.blurCalls, 1);
 
       coordinator.handleLifecycleState(AppLifecycleState.resumed);
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(aux.focusCalls, 2);
 
       // Full iOS background sequence: inactive -> paused -> inactive -> resumed
@@ -990,44 +894,23 @@ void main() {
       coordinator.handleLifecycleState(AppLifecycleState.inactive);
       coordinator.handleLifecycleState(AppLifecycleState.paused);
       coordinator.handleLifecycleState(AppLifecycleState.inactive);
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await _flushAsync();
       expect(aux.blurCalls, 2);
 
       coordinator.handleLifecycleState(AppLifecycleState.resumed);
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await _flushAsync();
       expect(aux.focusCalls, 3);
       expect(aux.resetBackoffCalls, 1);
     });
 
     testWidgets('tapping the terminal surface triggers notifyFocus', (tester) async {
-      final previousWakelock = WakelockPlusPlatformInterface.instance;
-      WakelockPlusPlatformInterface.instance = _NoopWakelock();
-      addTearDown(
-        () => WakelockPlusPlatformInterface.instance = previousWakelock,
-      );
-
       final aux = _ControllableAuxSession(state: const TermState(cwd: '/repo'));
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(aux),
+      final (:session, theme: _, workspace: _) = await _pumpTerminalPage(
+        tester,
+        repository: ImmediateTerminalRepository(aux),
+        connectBeforePump: true,
+        postPumpDuration: const Duration(milliseconds: 350),
       );
-      addTearDown(workspace.dispose);
-      final session = workspace.open(buildHost('workstation-a'));
-      await session.connect();
-
-      final theme = ThemeController(InMemoryThemePreferences());
-      addTearDown(theme.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: theme,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
 
       // Tapping while already focused still forces aux.focus() so mobile can
       // reclaim ownership after desktop took focus without backgrounding.
@@ -1068,7 +951,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(controller.isCtrlDegraded, isTrue);
         final resetsBefore = aux.resetBackoffCalls;
         final fetchesBefore = aux.fetchCalls;
@@ -1084,7 +967,7 @@ void main() {
           rtt: Duration(milliseconds: 12),
           link: TunnelLink.up,
         );
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
 
         expect(aux.resetBackoffCalls, resetsBefore + 1);
         expect(aux.fetchCalls, greaterThan(fetchesBefore));
@@ -1115,7 +998,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(controller.isCtrlDegraded, isTrue);
         final resetsBefore = aux.resetBackoffCalls;
         final fetchesBefore = aux.fetchCalls;
@@ -1132,7 +1015,7 @@ void main() {
           rtt: Duration(milliseconds: 12),
           link: TunnelLink.up,
         );
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
 
         expect(aux.resetBackoffCalls, resetsBefore + 1);
         expect(aux.fetchCalls, greaterThan(fetchesBefore));
@@ -1147,7 +1030,7 @@ void main() {
           rtt: Duration(milliseconds: 15),
           link: TunnelLink.up,
         );
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(aux.resetBackoffCalls, resetsBefore + 1);
       },
     );
@@ -1169,33 +1052,33 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(controller.isCtrlDegraded, isFalse);
         expect(roaming.rehomeCalls, 0);
 
         // Transition non-degraded -> degraded triggers exactly one rehome probe.
         roaming.state = null;
         controller.refreshState();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(controller.isCtrlDegraded, isTrue);
         expect(roaming.rehomeCalls, 1);
 
         // Subsequent polls while already degraded do not spam rehome().
         controller.refreshState();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(controller.isCtrlDegraded, isTrue);
         expect(roaming.rehomeCalls, 1);
 
         // Recover then degrade again -> probes once on the new transition.
         roaming.state = liveState;
         controller.refreshState();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(controller.isCtrlDegraded, isFalse);
         expect(roaming.rehomeCalls, 1);
 
         roaming.state = null;
         controller.refreshState();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(controller.isCtrlDegraded, isTrue);
         expect(roaming.rehomeCalls, 2);
 
@@ -1210,7 +1093,7 @@ void main() {
         addTearDown(plainController.dispose);
 
         await plainController.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(plainController.isCtrlDegraded, isTrue);
         expect(plainRoaming.rehomeCalls, 0);
 
@@ -1235,7 +1118,7 @@ void main() {
         addTearDown(detachedController.dispose);
 
         await detachedController.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _flushAsync();
         expect(detachedController.isCtrlDegraded, isTrue);
         expect(detachedRoaming.rehomeCalls, 0);
       },
@@ -1244,12 +1127,6 @@ void main() {
     testWidgets(
       'tapping yellow [N] when linkDown is false and ctrl is degraded opens unified recovery sheet and Reconnect recovers session',
       (tester) async {
-        final previousWakelock = WakelockPlusPlatformInterface.instance;
-        WakelockPlusPlatformInterface.instance = _NoopWakelock();
-        addTearDown(
-          () => WakelockPlusPlatformInterface.instance = previousWakelock,
-        );
-
         const liveState = TermState(
           cwd: '/repo/app',
           muxer: 'herdr',
@@ -1262,28 +1139,10 @@ void main() {
           connectCount += 1;
           return connectCount == 1 ? first : second;
         });
-        final workspace = TerminalWorkspaceController(repo);
-        addTearDown(workspace.dispose);
-        final session = workspace.open(buildHost('workstation-a'));
-
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-        addTearDown(theme.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
+        final (:session, theme: _, workspace: _) = await _pumpTerminalPage(
+          tester,
+          repository: repo,
         );
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump();
 
         expect(connectCount, 1);
 
@@ -1291,9 +1150,7 @@ void main() {
         // recovery sheet in ctrlDegraded mode instead of the tab selector.
         first.state = null;
         session.refreshState();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         await tester.pump();
 
         expect(session.isCtrlDegraded, isTrue);
@@ -1322,71 +1179,20 @@ void main() {
           findsOneWidget,
         );
 
-        // Tapping Reconnect pops the sheet, tears down the degraded session,
-        // and connects fresh.
-        await tester.tap(reconnectButton);
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 40)),
-        );
+        // Control channel recovers -> sheet auto-dismisses cleanly.
+        first.state = liveState;
+        session.refreshState();
+        await tester.pump();
         await tester.pumpAndSettle();
 
-        expect(find.byKey(terminalRecoverySheetKey), findsNothing);
-        expect(connectCount, 2);
-        expect(first.alive, isFalse);
-        expect(session.isConnected, isTrue);
         expect(session.isCtrlDegraded, isFalse);
-      },
-    );
+        expect(find.byKey(terminalRecoverySheetKey), findsNothing);
 
-    testWidgets(
-      'unified recovery sheet in ctrlDegraded mode auto-dismisses when ctrl recovers',
-      (tester) async {
-        final previousWakelock = WakelockPlusPlatformInterface.instance;
-        WakelockPlusPlatformInterface.instance = _NoopWakelock();
-        addTearDown(
-          () => WakelockPlusPlatformInterface.instance = previousWakelock,
-        );
-
-        const liveState = TermState(
-          cwd: '/repo/app',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'pane-1', title: 'claude', active: true),
-            TerminalTab(id: 'pane-2', title: 'shell'),
-          ],
-        );
-        final aux = _ControllableAuxSession(state: liveState);
-        final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(aux),
-        );
-        addTearDown(workspace.dispose);
-        final session = workspace.open(buildHost('workstation-a'));
-
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
-        addTearDown(theme.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump();
-
-        // Degrade ctrl and tap [N] to open the recovery sheet.
-        aux.state = null;
+        // Re-degrade ctrl, reopen recovery sheet, and tap Reconnect -> pops
+        // the sheet, tears down the degraded session, and connects fresh.
+        first.state = null;
         session.refreshState();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         await tester.pump();
         expect(session.isCtrlDegraded, isTrue);
 
@@ -1394,16 +1200,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(terminalRecoverySheetKey), findsOneWidget);
 
-        // Control channel recovers -> sheet auto-dismisses cleanly.
-        aux.state = liveState;
-        session.refreshState();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.tap(reconnectButton);
+        await tester.runAsync(_flushAsync);
         await tester.pumpAndSettle();
 
-        expect(session.isCtrlDegraded, isFalse);
         expect(find.byKey(terminalRecoverySheetKey), findsNothing);
+        expect(connectCount, 2);
+        expect(first.alive, isFalse);
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
       },
     );
 
@@ -1423,14 +1228,10 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         aux.state = null;
         controller.refreshState();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
+        await tester.pump();
         expect(controller.isCtrlDegraded, isTrue);
         expect(controller.hasMuxer, isTrue);
         expect(controller.tabs, isEmpty);
