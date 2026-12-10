@@ -55,37 +55,6 @@ class _NoopPushRelayClient implements PushRelayClient {
   }) async {}
 }
 
-class _FakeWatchHandle implements RoomWatchHandle {
-  final StreamController<String> controller = StreamController<String>();
-  int stopCount = 0;
-
-  @override
-  Stream<String> get lines => controller.stream;
-
-  @override
-  void stop() {
-    stopCount += 1;
-    if (!controller.isClosed) {
-      unawaited(controller.close());
-    }
-  }
-}
-
-class _FakeRoomWatchSource implements RoomWatchSource {
-  final List<_FakeWatchHandle> handles = [];
-
-  @override
-  RoomWatchHandle start({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-    String relayHostKey = '',
-  }) {
-    final handle = _FakeWatchHandle();
-    handles.add(handle);
-    return handle;
-  }
-}
-
 void main() {
   Future<void> settle(WidgetTester tester) async {
     for (var i = 0; i < 15; i++) {
@@ -134,7 +103,7 @@ void main() {
       addTearDown(tester.view.reset);
 
       final inboxRepo = KvInboxRepository(MemoryKvStore());
-      final watchSource = _FakeRoomWatchSource();
+      final watchSource = FakeRoomWatchSource();
       final client = FakeRoomClient(
         info: const RoomInfo(
           room: 'ab12',

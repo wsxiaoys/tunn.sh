@@ -216,6 +216,16 @@ void main() {
     netcheck.calls.single.complete(_netcheck);
     await tester.pumpAndSettle();
 
+    // No global refresh button in the AppBar.
+    expect(find.byTooltip('Run again'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byIcon(Icons.refresh_rounded),
+      ),
+      findsNothing,
+    );
+
     expect(find.text('cone'), findsOneWidget);
     expect(find.text('18ms · sjc'), findsOneWidget);
     expect(find.text('203.0.113.42:54321'), findsOneWidget);
@@ -514,52 +524,6 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets(
-    'AppBar has no refresh action while per-card netcheck and node ping work',
-    (tester) async {
-      final controller = await readyController(const [
-        RoomNode(name: 'laptop', online: true),
-        RoomNode(name: 'nas', online: true),
-      ]);
-      final netcheck = _NetcheckProbe();
-      final ping = _PingProbe();
-
-      await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
-      await tester.pump();
-      netcheck.calls.single.complete(_netcheck);
-      await tester.pumpAndSettle();
-
-      // No global refresh button in the AppBar.
-      expect(find.byTooltip('Run again'), findsNothing);
-      expect(
-        find.descendant(
-          of: find.byType(AppBar),
-          matching: find.byIcon(Icons.refresh_rounded),
-        ),
-        findsNothing,
-      );
-
-      // Per-card netcheck reload re-runs only the netcheck.
-      await tester.tap(find.byKey(const ValueKey('room-info-netcheck-reload')));
-      await tester.pump();
-      expect(netcheck.relays, hasLength(2));
-      expect(ping.calls, isEmpty);
-      netcheck.calls[1].complete(_netcheck);
-      await tester.pumpAndSettle();
-
-      // Per-node ping still pings only that node.
-      await tapPing(tester, 'laptop');
-      expect(ping.targets, ['laptop']);
-      ping.call('laptop').completer.complete(_result('laptop'));
-      await tester.pumpAndSettle();
-      expect(
-        inCard('laptop', find.text('direct-lan · 0.6ms avg')),
-        findsOneWidget,
-      );
-      expect(inCard('nas', find.text('Not pinged yet')), findsOneWidget);
-    },
-  );
-
   testWidgets('netcheck reload is disabled while a probe is already in flight', (
     tester,
   ) async {
@@ -710,41 +674,6 @@ void main() {
     final firstGap = relayTop - (natTop + natSize.height);
     final secondGap = externalTop - (relayTop + relaySize.height);
     expect(firstGap, closeTo(secondGap, 0.01));
-  });
-
-  testWidgets('the netcheck card fits a 390pt phone with a long endpoint and '
-      'still taps its reload control', (tester) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-
-    final controller = await readyController(const []);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
-    final reload = find.byKey(const ValueKey('room-info-netcheck-reload'));
-
-    await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
-    await tester.pump();
-    netcheck.calls.single.complete(
-      const NetcheckResult(
-        nat: 'symmetric',
-        external: '114.92.172.210:52839',
-        relayRtt: Duration(milliseconds: 18),
-        relayRegion: 'sjc',
-        notes: ['secondary STUN timed out'],
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    // No RenderFlex / "overflowed by" error on a phone-width card.
-    expect(tester.takeException(), isNull);
-
-    // The 32pt action slots are still hit-testable.
-    await tester.ensureVisible(reload);
-    await tester.tap(reload);
-    await tester.pump();
-    expect(netcheck.relays, hasLength(2));
   });
 
   testWidgets('the netcheck card always holds the reload control and warns '
@@ -927,5 +856,12 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(find.byKey(const ValueKey('room-info-route-relay')), findsOneWidget);
+
+    // The 32pt reload control is still hit-testable on a narrow phone.
+    final reload = find.byKey(const ValueKey('room-info-netcheck-reload'));
+    await tester.ensureVisible(reload);
+    await tester.tap(reload);
+    await tester.pump();
+    expect(netcheck.relays, hasLength(2));
   });
 }

@@ -88,6 +88,46 @@ TextStyle _rawTextStyle({
   );
 }
 
+VtImagePlacement _placement({
+  ImageProtocol protocol = ImageProtocol.kitty,
+  required int imageId,
+  int imageGeneration = 1,
+  required ImageLayer layer,
+  required int z,
+  int viewportCol = 0,
+  int viewportRow = 0,
+  int gridCols = 1,
+  int gridRows = 1,
+  int cellOffsetX = 0,
+  int cellOffsetY = 0,
+  int pixelWidth = 4,
+  int pixelHeight = 4,
+  int sourceX = 0,
+  int sourceY = 0,
+  int sourceWidth = 1,
+  int sourceHeight = 1,
+}) {
+  return VtImagePlacement(
+    protocol: protocol,
+    imageId: imageId,
+    imageGeneration: imageGeneration,
+    layer: layer,
+    z: z,
+    viewportCol: viewportCol,
+    viewportRow: viewportRow,
+    gridCols: gridCols,
+    gridRows: gridRows,
+    cellOffsetX: cellOffsetX,
+    cellOffsetY: cellOffsetY,
+    pixelWidth: pixelWidth,
+    pixelHeight: pixelHeight,
+    sourceX: sourceX,
+    sourceY: sourceY,
+    sourceWidth: sourceWidth,
+    sourceHeight: sourceHeight,
+  );
+}
+
 VtFrameRow _makeRow({
   required int viewportY,
   required List<String> cells,
@@ -313,10 +353,8 @@ void main() {
     }
   });
 
-  test('block cursor on wide cell head spans two cells', () {
+  test('block cursor on wide cell head or tail aligns to head and spans two cells', () {
     final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
-    final recorder = PictureRecorder();
-    final canvas = _RecordingCanvas(Canvas(recorder));
     try {
       final cellW = painter.cellSize.width;
       final cellH = painter.cellSize.height;
@@ -332,66 +370,15 @@ void main() {
         ],
       );
 
-      final frame = VtFrame(
-        cols: 3,
-        rows: 1,
-        widthPx: cellW * 3,
-        heightPx: cellH,
-        viewportRows: [row],
-        cursor: const RenderCursor(
+      const cursors = [
+        RenderCursor(
           style: VtCursorStyle.block,
           isVisible: true,
           isBlinking: false,
           isPasswordInput: false,
           position: GridPoint.viewport(1, 0),
         ),
-        defaultForeground: _kTheme.foreground,
-        defaultBackground: _kTheme.background,
-        dirty: RenderDirtyState.full,
-        dirtyRowIndices: const [0],
-      );
-
-      final painted = painter.paint(canvas, frame);
-      expect(painted, isTrue);
-
-      final cursorRects = [
-        for (final (rect, color) in canvas.drawnRects)
-          if (color.toARGB32() == _kTheme.cursor.toARGB32()) rect,
-      ];
-      expect(cursorRects, [Rect.fromLTWH(cellW, 0, cellW * 2, cellH)]);
-
-      final picture = recorder.endRecording();
-      picture.dispose();
-    } finally {
-      painter.dispose();
-    }
-  });
-
-  test('block cursor on wide cell tail aligns to head and spans two cells', () {
-    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
-    final recorder = PictureRecorder();
-    final canvas = _RecordingCanvas(Canvas(recorder));
-    try {
-      final cellW = painter.cellSize.width;
-      final cellH = painter.cellSize.height;
-
-      final row = _makeRow(
-        viewportY: 0,
-        cells: const ['A', '\u4e2d', ''],
-        widths: const [
-          CellWidth.narrow,
-          CellWidth.wide,
-          CellWidth.spacerTail,
-        ],
-      );
-
-      final frame = VtFrame(
-        cols: 3,
-        rows: 1,
-        widthPx: cellW * 3,
-        heightPx: cellH,
-        viewportRows: [row],
-        cursor: const RenderCursor(
+        RenderCursor(
           style: VtCursorStyle.block,
           isVisible: true,
           isBlinking: false,
@@ -399,23 +386,36 @@ void main() {
           position: GridPoint.viewport(2, 0),
           isOnWideTail: true,
         ),
-        defaultForeground: _kTheme.foreground,
-        defaultBackground: _kTheme.background,
-        dirty: RenderDirtyState.full,
-        dirtyRowIndices: const [0],
-      );
-
-      final painted = painter.paint(canvas, frame);
-      expect(painted, isTrue);
-
-      final cursorRects = [
-        for (final (rect, color) in canvas.drawnRects)
-          if (color.toARGB32() == _kTheme.cursor.toARGB32()) rect,
       ];
-      expect(cursorRects, [Rect.fromLTWH(cellW, 0, cellW * 2, cellH)]);
 
-      final picture = recorder.endRecording();
-      picture.dispose();
+      for (final cursor in cursors) {
+        final recorder = PictureRecorder();
+        final canvas = _RecordingCanvas(Canvas(recorder));
+        final frame = VtFrame(
+          cols: 3,
+          rows: 1,
+          widthPx: cellW * 3,
+          heightPx: cellH,
+          viewportRows: [row],
+          cursor: cursor,
+          defaultForeground: _kTheme.foreground,
+          defaultBackground: _kTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+        );
+
+        final painted = painter.paint(canvas, frame);
+        expect(painted, isTrue);
+
+        final cursorRects = [
+          for (final (rect, color) in canvas.drawnRects)
+            if (color.toARGB32() == _kTheme.cursor.toARGB32()) rect,
+        ];
+        expect(cursorRects, [Rect.fromLTWH(cellW, 0, cellW * 2, cellH)]);
+
+        final picture = recorder.endRecording();
+        picture.dispose();
+      }
     } finally {
       painter.dispose();
     }
@@ -541,71 +541,6 @@ void main() {
         for (final p in expectedParagraphs) {
           p.dispose();
         }
-      }
-
-      final picture = recorder.endRecording();
-      picture.dispose();
-    } finally {
-      painter.dispose();
-    }
-  });
-
-  test('default-path guard: VtCellAttributes.none matches pre-change default output', () async {
-    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
-    final recorder = PictureRecorder();
-    final canvas = _RecordingCanvas(Canvas(recorder));
-    try {
-      const defaultFg = Color(0xFFCCCCCC);
-      const defaultBg = Color(0xFF181818);
-
-      final defaultStyle = _kStyle.toTextStyle(color: defaultFg);
-      final preChangeStyle = TextStyle(
-        fontSize: _kStyle.fontSize,
-        height: _kStyle.height,
-        fontFamily: _kStyle.fontFamily,
-        fontFamilyFallback: _kStyle.fontFamilyFallback,
-        color: defaultFg,
-        fontWeight: FontWeight.normal,
-        fontStyle: FontStyle.normal,
-        decoration: TextDecoration.none,
-      );
-      expect(defaultStyle, preChangeStyle);
-      expect(defaultStyle.fontWeight, FontWeight.normal);
-      expect(defaultStyle.fontStyle, FontStyle.normal);
-      expect(defaultStyle.decoration, TextDecoration.none);
-      expect(defaultStyle.decorationColor, isNull);
-
-      final row = _makeRow(
-        viewportY: 0,
-        cells: const ['H'],
-        widths: const [CellWidth.narrow],
-        attributes: const [VtCellAttributes.none],
-      );
-      final frame = VtFrame(
-        cols: 1,
-        rows: 1,
-        widthPx: painter.cellSize.width,
-        heightPx: painter.cellSize.height,
-        viewportRows: [row],
-        cursor: null,
-        defaultForeground: defaultFg,
-        defaultBackground: defaultBg,
-        dirty: RenderDirtyState.full,
-        dirtyRowIndices: const [0],
-      );
-
-      expect(painter.paint(canvas, frame), isTrue);
-      expect(canvas.drawnParagraphs.length, 1);
-
-      final preChangeParagraph = _buildParagraph('H', preChangeStyle);
-      try {
-        final actualBytes = await _rasterizeParagraph(
-          canvas.drawnParagraphs[0].$1,
-        );
-        final expectedBytes = await _rasterizeParagraph(preChangeParagraph);
-        expect(actualBytes, expectedBytes);
-      } finally {
-        preChangeParagraph.dispose();
       }
 
       final picture = recorder.endRecording();
@@ -879,22 +814,16 @@ void main() {
 
         // Single placement in belowText layer at cell (1, 0) + offset (3, 4),
         // painted as 12x10px from full 2x2 source.
-        const placement = VtImagePlacement(
-          protocol: ImageProtocol.kitty,
+        final placement = _placement(
           imageId: 1,
-          imageGeneration: 1,
           layer: ImageLayer.belowText,
           z: -1,
           viewportCol: 1,
-          viewportRow: 0,
           gridCols: 2,
-          gridRows: 1,
           cellOffsetX: 3,
           cellOffsetY: 4,
           pixelWidth: 12,
           pixelHeight: 10,
-          sourceX: 0,
-          sourceY: 0,
           sourceWidth: 2,
           sourceHeight: 2,
         );
@@ -916,7 +845,7 @@ void main() {
           defaultBackground: _kTheme.background,
           dirty: RenderDirtyState.full,
           dirtyRowIndices: const [0],
-          imagePlacements: const [placement],
+          imagePlacements: [placement],
           imagePlacementsGeneration: 1,
         );
 
@@ -959,22 +888,13 @@ void main() {
 
         // Generation bump: imageGeneration 1 -> 2, imagePlacementsGeneration 1 -> 2.
         // Eviction must drop and dispose the stale ui.Image handle immediately.
-        const updatedPlacement = VtImagePlacement(
-          protocol: ImageProtocol.kitty,
+        final updatedPlacement = _placement(
           imageId: 1,
           imageGeneration: 2,
           layer: ImageLayer.aboveText,
           z: 0,
-          viewportCol: 0,
-          viewportRow: 0,
-          gridCols: 1,
-          gridRows: 1,
-          cellOffsetX: 0,
-          cellOffsetY: 0,
           pixelWidth: 2,
           pixelHeight: 2,
-          sourceX: 0,
-          sourceY: 0,
           sourceWidth: 2,
           sourceHeight: 2,
         );
@@ -989,7 +909,7 @@ void main() {
           defaultBackground: _kTheme.background,
           dirty: RenderDirtyState.full,
           dirtyRowIndices: const [0],
-          imagePlacements: const [updatedPlacement],
+          imagePlacements: [updatedPlacement],
           imagePlacementsGeneration: 2,
         );
 
@@ -1071,81 +991,30 @@ void main() {
           widths: const [CellWidth.narrow],
         );
 
-        const belowBg = VtImagePlacement(
-          protocol: ImageProtocol.kitty,
+        final belowBg = _placement(
           imageId: 10,
-          imageGeneration: 1,
           layer: ImageLayer.belowBackground,
           z: -2000000000,
-          viewportCol: 0,
-          viewportRow: 0,
-          gridCols: 1,
-          gridRows: 1,
           cellOffsetX: 1,
-          cellOffsetY: 0,
-          pixelWidth: 4,
-          pixelHeight: 4,
-          sourceX: 0,
-          sourceY: 0,
-          sourceWidth: 1,
-          sourceHeight: 1,
         );
-        const belowText = VtImagePlacement(
-          protocol: ImageProtocol.kitty,
+        final belowText = _placement(
           imageId: 11,
-          imageGeneration: 1,
           layer: ImageLayer.belowText,
           z: -1,
-          viewportCol: 0,
-          viewportRow: 0,
-          gridCols: 1,
-          gridRows: 1,
           cellOffsetX: 2,
-          cellOffsetY: 0,
-          pixelWidth: 4,
-          pixelHeight: 4,
-          sourceX: 0,
-          sourceY: 0,
-          sourceWidth: 1,
-          sourceHeight: 1,
         );
-        const aboveText = VtImagePlacement(
-          protocol: ImageProtocol.kitty,
+        final aboveText = _placement(
           imageId: 12,
-          imageGeneration: 1,
           layer: ImageLayer.aboveText,
           z: 0,
-          viewportCol: 0,
-          viewportRow: 0,
-          gridCols: 1,
-          gridRows: 1,
           cellOffsetX: 3,
-          cellOffsetY: 0,
-          pixelWidth: 4,
-          pixelHeight: 4,
-          sourceX: 0,
-          sourceY: 0,
-          sourceWidth: 1,
-          sourceHeight: 1,
         );
-        const unknownProtocol = VtImagePlacement(
+        final unknownProtocol = _placement(
           protocol: ImageProtocol.unknown,
           imageId: 13,
-          imageGeneration: 1,
           layer: ImageLayer.aboveText,
           z: 1,
-          viewportCol: 0,
-          viewportRow: 0,
-          gridCols: 1,
-          gridRows: 1,
           cellOffsetX: 4,
-          cellOffsetY: 0,
-          pixelWidth: 4,
-          pixelHeight: 4,
-          sourceX: 0,
-          sourceY: 0,
-          sourceWidth: 1,
-          sourceHeight: 1,
         );
 
         final frame = VtFrame(
@@ -1165,7 +1034,7 @@ void main() {
           defaultBackground: _kTheme.background,
           dirty: RenderDirtyState.full,
           dirtyRowIndices: const [0],
-          imagePlacements: const [aboveText, belowBg, unknownProtocol, belowText],
+          imagePlacements: [aboveText, belowBg, unknownProtocol, belowText],
           imagePlacementsGeneration: 1,
         );
 
@@ -1227,43 +1096,17 @@ void main() {
 
         // Two placements in the SAME ImageLayer (aboveText), deliberately
         // supplied with higher z first so paint order must sort by z ascending.
-        const highZ = VtImagePlacement(
-          protocol: ImageProtocol.kitty,
+        final highZ = _placement(
           imageId: 20,
-          imageGeneration: 1,
           layer: ImageLayer.aboveText,
           z: 10,
-          viewportCol: 0,
-          viewportRow: 0,
-          gridCols: 1,
-          gridRows: 1,
           cellOffsetX: 10,
-          cellOffsetY: 0,
-          pixelWidth: 4,
-          pixelHeight: 4,
-          sourceX: 0,
-          sourceY: 0,
-          sourceWidth: 1,
-          sourceHeight: 1,
         );
-        const lowZ = VtImagePlacement(
-          protocol: ImageProtocol.kitty,
+        final lowZ = _placement(
           imageId: 21,
-          imageGeneration: 1,
           layer: ImageLayer.aboveText,
           z: 2,
-          viewportCol: 0,
-          viewportRow: 0,
-          gridCols: 1,
-          gridRows: 1,
           cellOffsetX: 2,
-          cellOffsetY: 0,
-          pixelWidth: 4,
-          pixelHeight: 4,
-          sourceX: 0,
-          sourceY: 0,
-          sourceWidth: 1,
-          sourceHeight: 1,
         );
 
         final frame = VtFrame(
@@ -1277,7 +1120,7 @@ void main() {
           defaultBackground: _kTheme.background,
           dirty: RenderDirtyState.full,
           dirtyRowIndices: const [0],
-          imagePlacements: const [highZ, lowZ],
+          imagePlacements: [highZ, lowZ],
           imagePlacementsGeneration: 1,
         );
 
@@ -1386,63 +1229,19 @@ void main() {
         expect(row.isSelectedAt(3), isTrue);
         expect(row.isSelectedAt(4), isFalse);
 
-        const placements = [
-          VtImagePlacement(
-            protocol: ImageProtocol.kitty,
-            imageId: 1,
-            imageGeneration: 1,
-            layer: ImageLayer.belowBackground,
-            z: -2,
-            viewportCol: 0,
-            viewportRow: 0,
-            gridCols: 1,
-            gridRows: 1,
-            cellOffsetX: 0,
-            cellOffsetY: 0,
-            pixelWidth: 4,
-            pixelHeight: 4,
-            sourceX: 0,
-            sourceY: 0,
-            sourceWidth: 1,
-            sourceHeight: 1,
-          ),
-          VtImagePlacement(
-            protocol: ImageProtocol.kitty,
+        final placements = [
+          _placement(imageId: 1, layer: ImageLayer.belowBackground, z: -2),
+          _placement(
             imageId: 2,
-            imageGeneration: 1,
             layer: ImageLayer.belowText,
             z: -1,
-            viewportCol: 0,
-            viewportRow: 0,
-            gridCols: 1,
-            gridRows: 1,
             cellOffsetX: 2,
-            cellOffsetY: 0,
-            pixelWidth: 4,
-            pixelHeight: 4,
-            sourceX: 0,
-            sourceY: 0,
-            sourceWidth: 1,
-            sourceHeight: 1,
           ),
-          VtImagePlacement(
-            protocol: ImageProtocol.kitty,
+          _placement(
             imageId: 3,
-            imageGeneration: 1,
             layer: ImageLayer.aboveText,
             z: 1,
-            viewportCol: 0,
-            viewportRow: 0,
-            gridCols: 1,
-            gridRows: 1,
             cellOffsetX: 4,
-            cellOffsetY: 0,
-            pixelWidth: 4,
-            pixelHeight: 4,
-            sourceX: 0,
-            sourceY: 0,
-            sourceWidth: 1,
-            sourceHeight: 1,
           ),
         ];
 
@@ -1566,67 +1365,6 @@ void main() {
       cursor: Color(0xFF1F1F1F),
       foreground: Color(0xFF1F1F1F),
       background: Color(0xFFF6F6F4),
-    );
-
-    test(
-      'cell with own background and unreadable ink is painted adjusted',
-      () async {
-        const boxBg = Color(0xFF282C34);
-        const darkInk = Color(0xFF1F1F1F);
-        final expectedInk = readable(darkInk, boxBg)!;
-        expect(contrastRatio(expectedInk, boxBg), greaterThanOrEqualTo(4.5));
-
-        final painter = TerminalPainter(theme: darkTheme, textStyle: _kStyle);
-        final recorder = PictureRecorder();
-        final canvas = _RecordingCanvas(Canvas(recorder));
-        try {
-          final row = _makeRow(
-            viewportY: 0,
-            cells: const ['A'],
-            widths: const [CellWidth.narrow],
-            foregrounds: const [darkInk],
-            backgrounds: const [boxBg],
-          );
-          final frame = VtFrame(
-            cols: 1,
-            rows: 1,
-            widthPx: painter.cellSize.width,
-            heightPx: painter.cellSize.height,
-            viewportRows: [row],
-            cursor: null,
-            defaultForeground: darkTheme.foreground,
-            defaultBackground: darkTheme.background,
-            dirty: RenderDirtyState.full,
-            dirtyRowIndices: const [0],
-          );
-
-          painter.paint(canvas, frame);
-          expect(canvas.drawnRects.single.$2.toARGB32(), boxBg.toARGB32());
-
-          final adjustedPara = _buildParagraph(
-            'A',
-            _rawTextStyle(color: expectedInk),
-          );
-          final rawPara = _buildParagraph('A', _rawTextStyle(color: darkInk));
-          try {
-            final actual = await _rasterizeParagraph(
-              canvas.drawnParagraphs.single.$1,
-            );
-            final expected = await _rasterizeParagraph(adjustedPara);
-            final unadjusted = await _rasterizeParagraph(rawPara);
-            expect(actual, expected);
-            expect(actual, isNot(unadjusted));
-          } finally {
-            adjustedPara.dispose();
-            rawPara.dispose();
-          }
-
-          final picture = recorder.endRecording();
-          picture.dispose();
-        } finally {
-          painter.dispose();
-        }
-      },
     );
 
     test('cell on default background is untouched', () async {

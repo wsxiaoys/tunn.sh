@@ -8,7 +8,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -20,11 +19,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -86,27 +81,10 @@ String _sealedWatchLine({
   });
 }
 
-class _FakeWatchHandle implements RoomWatchHandle {
-  final StreamController<String> controller = StreamController<String>();
-  int stopCount = 0;
-
-  @override
-  Stream<String> get lines => controller.stream;
-
-  @override
-  void stop() {
-    stopCount += 1;
-    if (!controller.isClosed) {
-      unawaited(controller.close());
-    }
-  }
-}
-
-class _FakeRoomWatchSource implements RoomWatchSource {
-  final List<_FakeWatchHandle> handles = [];
+class _FakeRoomWatchSource extends FakeRoomWatchSource {
   final List<String> startedRelayHostKeys = [];
 
-  _FakeWatchHandle get latest => handles.last;
+  FakeWatchHandle get latest => handles.last;
 
   @override
   RoomWatchHandle start({
@@ -114,81 +92,13 @@ class _FakeRoomWatchSource implements RoomWatchSource {
     required RoomIdentity identity,
     String relayHostKey = '',
   }) {
-    final handle = _FakeWatchHandle();
-    handles.add(handle);
     startedRelayHostKeys.add(relayHostKey);
-    return handle;
+    return super.start(
+      relay: relay,
+      identity: identity,
+      relayHostKey: relayHostKey,
+    );
   }
-}
-
-class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
-  _AuxTerminalSession(this.state, {this.fetchGate});
-
-  TermState state;
-  final Completer<void>? fetchGate;
-  final List<String> selectedTabs = [];
-
-  @override
-  Future<TermState?> fetchState() async {
-    final gate = fetchGate;
-    if (gate != null && !gate.isCompleted) {
-      await gate.future;
-    }
-    return state;
-  }
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    if (action == TerminalTabAction.select && id != null) {
-      selectedTabs.add(id);
-      state = TermState(
-        muxer: state.muxer,
-        tabs: [
-          for (final tab in state.tabs) tab.copyWith(active: tab.id == id),
-        ],
-      );
-      return state;
-    }
-    return state;
-  }
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
-
-  @override
-  Future<SftpSession> openSftp() async => throw UnimplementedError();
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-}
-
-class _SingleSessionRepo implements SshTerminalRepository {
-  _SingleSessionRepo(this.session);
-
-  final SshTerminalSession session;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-  }) async => session;
 }
 
 class _WatchOnlyBackend implements TunnDialBackend {
@@ -288,41 +198,70 @@ void main() {
     await settle(tester);
   }
 
+  Future<
+    ({
+      RoomController controller,
+      TerminalWorkspaceController workspace,
+      AppLockController lockController,
+    })
+  >
+  pumpShell(
+    WidgetTester tester, {
+    required RoomInfo info,
+    SshTerminalRepository? terminalRepository,
+    RoomWatchSource? roomWatch,
+    bool unlock = true,
+    bool openRoom = true,
+  }) async {
+    final controller = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(info: info),
+    );
+    final repo = terminalRepository ?? NoNetworkTerminalRepository();
+    final workspace = TerminalWorkspaceController(repo);
+    addTearDown(workspace.dispose);
+    final lockController = unlock
+        ? await unlockedLock()
+        : AppLockController(AlwaysAuthenticates());
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AppShell(
+          roomController: controller,
+          terminalRepository: repo,
+          workspaceController: workspace,
+          themeController: ThemeController(InMemoryThemePreferences()),
+          lockController: lockController,
+          sftpRepository: NoNetworkSftpRepository(),
+          browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          roomWatch: roomWatch,
+        ),
+      ),
+    );
+    await settle(tester);
+    if (openRoom) {
+      await openRoomTab(tester);
+    }
+    return (
+      controller: controller,
+      workspace: workspace,
+      lockController: lockController,
+    );
+  }
+
   testWidgets(
     'watcher stream error and end leave the room list intact (never RoomStatus.error)',
     (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
+      final watchSource = _FakeRoomWatchSource();
+      final (:controller, workspace: _, lockController: _) = await pumpShell(
+        tester,
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
           nodes: [RoomNode(name: 'laptop', online: true)],
         ),
+        roomWatch: watchSource,
       );
-      final controller = RoomController(repository, client);
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-      final watchSource = _FakeRoomWatchSource();
-      final lockController = await unlockedLock();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: NoNetworkTerminalRepository(),
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            roomWatch: watchSource,
-          ),
-        ),
-      );
-      await settle(tester);
-      await openRoomTab(tester);
 
       expect(controller.status, RoomStatus.ready);
       expect(watchSource.handles, hasLength(1));
@@ -363,36 +302,18 @@ void main() {
   testWidgets(
     'watch stays alive across pushed foreground pages, stops on background or disconnect, and restarts on resume',
     (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
+      final watchSource = _FakeRoomWatchSource();
+      final (:controller, workspace: _, :lockController) = await pumpShell(
+        tester,
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
           nodes: [RoomNode(name: 'laptop', online: true)],
         ),
+        terminalRepository: CompletingTerminalRepository(),
+        roomWatch: watchSource,
+        openRoom: false,
       );
-      final controller = RoomController(repository, client);
-      final repo = CompletingTerminalRepository();
-      final workspace = TerminalWorkspaceController(repo);
-      addTearDown(workspace.dispose);
-      final watchSource = _FakeRoomWatchSource();
-      final lockController = await unlockedLock();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: repo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            roomWatch: watchSource,
-          ),
-        ),
-      );
-      await settle(tester);
 
       expect(watchSource.handles, hasLength(1));
       final first = watchSource.handles.first;
@@ -447,20 +368,6 @@ void main() {
   testWidgets(
     'terminal {"error":...} on NativeRoomWatch tears down handle so refresh restarts watch',
     (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
-        info: const RoomInfo(
-          room: 'ab12',
-          self: 'meng',
-          nodes: [RoomNode(name: 'laptop', online: true)],
-        ),
-      );
-      final controller = RoomController(repository, client);
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final backend = _WatchOnlyBackend('{"id":"w1"}');
       final ports = <ReceivePort>[];
       final nativeWatch = NativeRoomWatch(
@@ -471,24 +378,15 @@ void main() {
           return port;
         },
       );
-      final lockController = await unlockedLock();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: NoNetworkTerminalRepository(),
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            roomWatch: nativeWatch,
-          ),
+      final (:controller, workspace: _, lockController: _) = await pumpShell(
+        tester,
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [RoomNode(name: 'laptop', online: true)],
         ),
+        roomWatch: nativeWatch,
       );
-      await settle(tester);
-      await openRoomTab(tester);
 
       expect(backend.startCalls, 1);
       expect(ports, hasLength(1));
@@ -536,92 +434,28 @@ void main() {
   );
 
   testWidgets(
-    'tapping an agent row in AppShell opens Terminal view and selects initialTabId',
-    (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
-        info: const RoomInfo(
-          room: 'ab12',
-          self: 'meng',
-          nodes: [
-            RoomNode(
-              name: 'laptop',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'pane-2',
-                  title: 'fix-bug',
-                  status: AgentStatus(
-                    state: AgentState.blocked,
-                    kind: AgentBlockedKind.permission,
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      );
-      final controller = RoomController(repository, client);
-      final fakeSession = _AuxTerminalSession(
-        const TermState(
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'pane-1', title: 'main', active: true),
-            TerminalTab(
-              id: 'pane-2',
-              title: 'fix-bug',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.permission,
-              ),
-            ),
-          ],
-        ),
-      );
-      final repo = _SingleSessionRepo(fakeSession);
-      final workspace = TerminalWorkspaceController(repo);
-      addTearDown(workspace.dispose);
-      final watchSource = _FakeRoomWatchSource();
-      final lockController = await unlockedLock();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: repo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            roomWatch: watchSource,
-          ),
-        ),
-      );
-      await settle(tester);
-      await openRoomTab(tester);
-
-      expect(watchSource.handles, hasLength(1));
-
-      await tester.tap(
-        find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
-      );
-      await settle(tester);
-
-      // Watch stays alive while TerminalPage is pushed so in-app alerts work.
-      expect(watchSource.handles.first.stopCount, 0);
-
-      // Session selected pane-2.
-      expect(workspace.activeSession, isNotNull);
-      expect(fakeSession.selectedTabs, contains('pane-2'));
-    },
-  );
-
-  testWidgets(
     'tapping a blocked agent row shows the blocked keypad before TermState arrives',
     (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
+      final fetchGate = Completer<void>();
+      final fakeSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'main', active: true),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'fix-bug',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+            ),
+          ],
+        ),
+        fetchStateGate: fetchGate,
+      );
+      final (controller: _, :workspace, lockController: _) = await pumpShell(
+        tester,
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
@@ -642,45 +476,9 @@ void main() {
             ),
           ],
         ),
+        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        unlock: false,
       );
-      final controller = RoomController(repository, client);
-      final fetchGate = Completer<void>();
-      final fakeSession = _AuxTerminalSession(
-        const TermState(
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'pane-1', title: 'main', active: true),
-            TerminalTab(
-              id: 'pane-2',
-              title: 'fix-bug',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.permission,
-              ),
-            ),
-          ],
-        ),
-        fetchGate: fetchGate,
-      );
-      final repo = _SingleSessionRepo(fakeSession);
-      final workspace = TerminalWorkspaceController(repo);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: repo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          ),
-        ),
-      );
-      await settle(tester);
-      await openRoomTab(tester);
 
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
@@ -697,6 +495,7 @@ void main() {
       fetchGate.complete();
       await settle(tester);
 
+      expect(workspace.activeSession, isNotNull);
       expect(fakeSession.selectedTabs, contains('pane-2'));
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
     },
@@ -705,8 +504,23 @@ void main() {
   testWidgets(
     'blocked keypad clears if live TermState reports the tapped tab unblocked',
     (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
+      final fetchGate = Completer<void>();
+      final fakeSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'main', active: true),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'fix-bug',
+              status: AgentStatus(state: AgentState.working),
+            ),
+          ],
+        ),
+        fetchStateGate: fetchGate,
+      );
+      await pumpShell(
+        tester,
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
@@ -727,42 +541,9 @@ void main() {
             ),
           ],
         ),
+        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        unlock: false,
       );
-      final controller = RoomController(repository, client);
-      final fetchGate = Completer<void>();
-      final fakeSession = _AuxTerminalSession(
-        const TermState(
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'pane-1', title: 'main', active: true),
-            TerminalTab(
-              id: 'pane-2',
-              title: 'fix-bug',
-              status: AgentStatus(state: AgentState.working),
-            ),
-          ],
-        ),
-        fetchGate: fetchGate,
-      );
-      final repo = _SingleSessionRepo(fakeSession);
-      final workspace = TerminalWorkspaceController(repo);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: repo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          ),
-        ),
-      );
-      await settle(tester);
-      await openRoomTab(tester);
 
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
@@ -784,8 +565,24 @@ void main() {
   testWidgets(
     'tapping an agent on an existing session reuses the session and selects the tab',
     (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
+      final fakeSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'main', active: true),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'fix-bug',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+            ),
+          ],
+        ),
+      );
+      final (controller: _, :workspace, lockController: _) = await pumpShell(
+        tester,
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
@@ -806,44 +603,10 @@ void main() {
             ),
           ],
         ),
+        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        roomWatch: _FakeRoomWatchSource(),
+        unlock: false,
       );
-      final controller = RoomController(repository, client);
-      final fakeSession = _AuxTerminalSession(
-        const TermState(
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'pane-1', title: 'main', active: true),
-            TerminalTab(
-              id: 'pane-2',
-              title: 'fix-bug',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.permission,
-              ),
-            ),
-          ],
-        ),
-      );
-      final repo = _SingleSessionRepo(fakeSession);
-      final workspace = TerminalWorkspaceController(repo);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: repo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            roomWatch: _FakeRoomWatchSource(),
-          ),
-        ),
-      );
-      await settle(tester);
-      await openRoomTab(tester);
 
       // Open the node normally first.
       await tester.tap(find.byKey(const ValueKey('node-status-dot')));
@@ -872,8 +635,14 @@ void main() {
   testWidgets(
     'popping TerminalPage before target tab appears cancels pending tab-jump listener and timer',
     (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
+      final fakeSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'pane-1', title: 'main', active: true)],
+        ),
+      );
+      final (controller: _, :workspace, lockController: _) = await pumpShell(
+        tester,
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
@@ -891,34 +660,10 @@ void main() {
             ),
           ],
         ),
+        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        roomWatch: _FakeRoomWatchSource(),
+        unlock: false,
       );
-      final controller = RoomController(repository, client);
-      final fakeSession = _AuxTerminalSession(
-        const TermState(
-          muxer: 'herdr',
-          tabs: [TerminalTab(id: 'pane-1', title: 'main', active: true)],
-        ),
-      );
-      final repo = _SingleSessionRepo(fakeSession);
-      final workspace = TerminalWorkspaceController(repo);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: repo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            roomWatch: _FakeRoomWatchSource(),
-          ),
-        ),
-      );
-      await settle(tester);
-      await openRoomTab(tester);
 
       // Tap agent row while pane-2 is not yet reported by the session.
       await tester.tap(
@@ -957,8 +702,14 @@ void main() {
   testWidgets(
     'pending tab-jump listener expires after 15s when tab never appears',
     (tester) async {
-      final repository = InMemoryRoomRepository(paired: true);
-      final client = FakeRoomClient(
+      final fakeSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'pane-1', title: 'main', active: true)],
+        ),
+      );
+      final (controller: _, :workspace, lockController: _) = await pumpShell(
+        tester,
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
@@ -976,34 +727,10 @@ void main() {
             ),
           ],
         ),
+        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        roomWatch: _FakeRoomWatchSource(),
+        unlock: false,
       );
-      final controller = RoomController(repository, client);
-      final fakeSession = _AuxTerminalSession(
-        const TermState(
-          muxer: 'herdr',
-          tabs: [TerminalTab(id: 'pane-1', title: 'main', active: true)],
-        ),
-      );
-      final repo = _SingleSessionRepo(fakeSession);
-      final workspace = TerminalWorkspaceController(repo);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: repo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            roomWatch: _FakeRoomWatchSource(),
-          ),
-        ),
-      );
-      await settle(tester);
-      await openRoomTab(tester);
 
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
