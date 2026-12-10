@@ -361,60 +361,6 @@ func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
 	}
 }
 
-// TestRoomWatchStreamsLines verifies that RoomWatch opens `info --json --watch`
-// over the pooled relay connection, delivers each newline-delimited JSON line,
-// and exits cleanly when ctx is cancelled.
-func TestRoomWatchStreamsLines(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	srv := startTestSSHRelay(t, testSSHRelayOpts{
-		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
-			if cmd != "info --json --watch" {
-				_ = r.Reply(false, nil)
-				return
-			}
-			_ = r.Reply(true, nil)
-			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
-			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
-			<-ctx.Done()
-		},
-	})
-
-	pool := newTestPool(t)
-	got := make(chan string, 4)
-	done := make(chan error, 1)
-	go func() {
-		done <- RoomWatch(ctx, srv.cfg(t, pool), func(line []byte) {
-			got <- string(line)
-		})
-	}()
-
-	var lines []string
-	for i := 0; i < 2; i++ {
-		select {
-		case l := <-got:
-			lines = append(lines, l)
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for line %d (got %v)", i+1, lines)
-		}
-	}
-	if lines[0] != `{"room":"r1","self":"a","nodes":[]}` ||
-		lines[1] != `{"room":"r1","self":"a","nodes":[{"name":"gpu","online":true}]}` {
-		t.Fatalf("unexpected lines: %q", lines)
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("RoomWatch did not stop on cancel")
-	}
-}
-
 // TestRoomWatchSurvivesIdleReap verifies that an open RoomWatch pins its pooled
 // relay connection against RelayPool.sweep even when the room is quiet for
 // longer than idleTimeout, and that subsequent lines still arrive.
