@@ -119,6 +119,11 @@ func runConnect(args []string, stderr io.Writer) int {
 		autoStatus = "enabled"
 	}
 
+	if err := node.CheckIdentity(cfg); err != nil {
+		fmt.Fprintln(stderr, "tunn.sh:", err)
+		return exitErr
+	}
+
 	bin := filepath.Join(cfg.CacheDir, "tunn")
 	if _, err := os.Stat(bin); err != nil {
 		if exe, err := os.Executable(); err == nil {

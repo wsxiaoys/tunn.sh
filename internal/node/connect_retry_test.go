@@ -3,7 +3,10 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"os"
@@ -13,6 +16,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/ssh443"
 )
 
 type lockedBuf struct {
@@ -44,7 +51,13 @@ func retryConfig(t *testing.T, log io.Writer, hooks *nodeHooks) Config {
 		hooks.ssh443Mode = func() string { return "off" }
 	}
 	return Config{
-		Server:        "tunn.sh",
+		Server: "tunn.sh",
+		// A no-op ssh binary keeps the identity preflight (Run -> CheckIdentity)
+		// off the host's real ~/.ssh: ResolveIdentity runs `ssh -G <host>` and,
+		// with SSH unset, would resolve the machine's default key — so on a
+		// developer host whose default key carries a passphrase these retry
+		// tests would refuse before ever reaching the reconnect loop they test.
+		SSH:           []string{"/bin/false"},
 		StateDir:      t.TempDir(),
 		DataDir:       t.TempDir(),
 		CacheDir:      t.TempDir(),
@@ -177,6 +190,7 @@ func TestRunPublishesLiveStatus(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{
 		Server:        "tunn.sh",
+		SSH:           []string{"/bin/false"}, // keep CheckIdentity off the host ~/.ssh
 		StateDir:      dir,
 		DataDir:       t.TempDir(),
 		CacheDir:      t.TempDir(),
@@ -237,6 +251,7 @@ func TestRunKeepsHostKeyInDataDir(t *testing.T) {
 	data := filepath.Join(base, "data") // must be created by Run
 	cfg := Config{
 		Server:        "tunn.sh",
+		SSH:           []string{"/bin/false"}, // keep CheckIdentity off the host ~/.ssh
 		StateDir:      state,
 		DataDir:       data,
 		CacheDir:      filepath.Join(base, "cache"),
@@ -293,6 +308,7 @@ func TestRunRefusesWithoutDataDir(t *testing.T) {
 	state := t.TempDir()
 	err := Run(context.Background(), Config{
 		Server:        "tunn.sh",
+		SSH:           []string{"/bin/false"}, // keep CheckIdentity off the host ~/.ssh
 		StateDir:      state,
 		StunPrimary:   "off",
 		StunSecondary: "off",
@@ -303,5 +319,45 @@ func TestRunRefusesWithoutDataDir(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(state, "host_ed25519")); !os.IsNotExist(serr) {
 		t.Errorf("host key written into the state dir (stat err = %v)", serr)
+	}
+}
+
+// Run refuses before spawning ssh when the resolved identity key is encrypted
+// and not loaded in ssh-agent.
+func TestRunRefusesEncryptedIdentity(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "", []byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = Run(ctx, Config{
+		Server:        "127.0.0.1:1",
+		SSH:           []string{"ssh", "-i", keyPath},
+		StateDir:      t.TempDir(),
+		DataDir:       t.TempDir(),
+		CacheDir:      t.TempDir(),
+		StunPrimary:   "off",
+		StunSecondary: "off",
+		Log:           &lockedBuf{},
+	})
+	var fatal *FatalError
+	if !errors.As(err, &fatal) {
+		t.Fatalf("Run returned %v, want *FatalError", err)
+	}
+	want := (&ssh443.PassphraseProtectedError{Path: keyPath}).Error()
+	if fatal.Msg != want {
+		t.Errorf("FatalError.Msg = %q, want %q", fatal.Msg, want)
 	}
 }
