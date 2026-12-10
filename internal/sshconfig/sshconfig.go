@@ -9,11 +9,10 @@
 //
 // The `Host *.tunn` entry has two modes. The default (what `install`
 // and `tunn connect` install) writes a `ProxyCommand` that runs the tunn
-// client's `dial` agent (LAN direct with a relay fallback), degrading to a
-// plain `ssh -W` when that binary is absent. The opt-out `--dial=false` mode
-// writes a `ProxyJump`, which needs nothing installed and works on any
-// machine. `tunn connect` installs the dial mode, because a node already has
-// `$cache/tunn`.
+// client's `dial` agent (LAN direct with a relay fallback). The opt-out
+// `--dial=false` mode writes a `ProxyJump`, which needs nothing installed and
+// works on any machine. `tunn connect` installs the dial mode, because a node
+// already has `~/.local/bin/tunn`.
 package sshconfig
 
 import (
@@ -43,10 +42,8 @@ func Block(relay, port, identity string) string {
 }
 
 // DialBlock is the default (dial) mode: `Host *.tunn` carries a
-// ProxyCommand that runs the tunn `dial` agent (LAN direct with a relay
-// fallback) when `$cache/tunn` is present, and degrades to a plain
-// `ssh -W %h:%p <relay>` when it is not — so the block stays safe even on a
-// machine that lost the binary.
+// ProxyCommand that invokes the tunn `dial` agent directly (LAN direct with a
+// relay fallback).
 //
 // ServerAliveInterval 0 disables OpenSSH's own keepalive: liveness of the
 // connection is owned by `tunn dial`, whose resume engine holds the byte
@@ -59,18 +56,18 @@ func DialBlock(relay, port, identity string) string {
 	return DialBlockFor("unix", relay, port, identity, "")
 }
 
-// DialBlockFor renders the dial managed block for goos. On Unix it emits the
-// sh-guarded ProxyCommand that falls back to `ssh -W` if the binary is absent.
-// On Windows it invokes tunn.exe directly with forward slashes and double
-// quotes (avoiding PowerShell cold-start latency and working across
-// Win32-OpenSSH, PowerShell, VS Code/Cursor Remote-SSH, and Git Bash).
+// DialBlockFor renders the dial managed block for goos. On Unix it invokes
+// `~/.local/bin/tunn dial` directly. On Windows it invokes tunn.exe directly
+// with forward slashes and double quotes (avoiding PowerShell cold-start
+// latency and working across Win32-OpenSSH, PowerShell, VS Code/Cursor
+// Remote-SSH, and Git Bash).
 func DialBlockFor(goos, relay, port, identity, binPath string) string {
 	if goos == "windows" {
 		if binPath == "" {
 			binPath = "tunn.exe"
 		}
 		slashBin := strings.ReplaceAll(binPath, `\`, "/")
-		pc := fmt.Sprintf(`"%s" dial --relay %s -- %%h %%p`, slashBin, relay)
+		pc := fmt.Sprintf(`"%s" %s`, slashBin, dialArgs(relay))
 		return block(relay, port, identity, "  ProxyCommand "+pc+"\n  ServerAliveInterval 0\n")
 	}
 	return block(relay, port, identity, "  ProxyCommand "+proxyCommand(relay)+"\n  ServerAliveInterval 0\n")
@@ -97,17 +94,18 @@ func block(relay, port, identity, hostLine string) string {
 	return b.String()
 }
 
-// proxyCommand is the dial ProxyCommand value. OpenSSH substitutes %h / %p
-// and runs it through the user's shell; the inner sh positions them as $1/$2.
-// The guard execs the tunn agent when `$cache/tunn` is executable, else falls
-// back to `ssh -W` (what ProxyJump does anyway), so a missing binary is never
-// worse than the default mode. The relay host is passed explicitly: a
-// ProxyCommand inherits no relay context (unlike ProxyJump).
+// proxyCommand is the Unix dial ProxyCommand value. OpenSSH substitutes %h / %p
+// and expands ~ via the user's shell. The relay flag is omitted for the default
+// relay ("tunn.sh") since `tunn dial` defaults to it.
 func proxyCommand(relay string) string {
-	body := `b="${TUNN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh}/tunn"; ` +
-		`if [ -x "$b" ]; then exec "$b" dial --relay ` + relay + ` -- "$1" "$2"; ` +
-		`else exec ssh -W "$1:$2" ` + relay + `; fi`
-	return "sh -c '" + body + "' sh %h %p"
+	return "~/.local/bin/tunn " + dialArgs(relay)
+}
+
+func dialArgs(relay string) string {
+	if relay == "" || relay == "tunn.sh" {
+		return "dial -- %h %p"
+	}
+	return fmt.Sprintf("dial --relay %s -- %%h %%p", relay)
 }
 
 // Replace drops any existing managed block from existing and appends block,

@@ -25,7 +25,6 @@ import (
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/store"
 
 	"github.com/alicebob/miniredis/v2"
@@ -453,19 +452,6 @@ func randSuffix() string {
 	return fmt.Sprintf("%x", b)
 }
 
-// dialBlockProxy returns the ProxyCommand line of the dial managed block, so
-// the guard scenario exercises the shipped block text.
-func dialBlockProxy(t *testing.T) string {
-	t.Helper()
-	for _, line := range strings.Split(sshconfig.DialBlock("tunn.sh", "22", ""), "\n") {
-		if s, ok := strings.CutPrefix(line, "  ProxyCommand "); ok {
-			return "ProxyCommand " + s
-		}
-	}
-	t.Fatal("DialBlock has no ProxyCommand")
-	return ""
-}
-
 // dialProxy is the ProxyCommand line that runs the real dial agent.
 func dialProxy() string {
 	return "ProxyCommand " + clientBin + " dial --relay tunn.sh %h %p"
@@ -521,32 +507,6 @@ func TestDirectFallbackUnreachable(t *testing.T) {
 	// The relay must carry a full session (multi-KB), not just the punch
 	// exchange; wait for the counters to catch up to the session rather than
 	// reading once and racing the edge's accounting (see waitRelaySession).
-	m.waitRelaySession()
-}
-
-// Scenario 4: the installed dial block on a machine whose $cache/tunn is
-// absent degrades to `ssh -W` (the relay leg) and still connects.
-func TestDirectMissingBinaryGuard(t *testing.T) {
-	m := newDirectMesh(t, server.Config{})
-	m.startNode()
-
-	// Install the block itself (no ProxyCommand override here): the guard must
-	// fall back because no client is in $cache.
-	home := m.callerHome("")
-	cfgPath := filepath.Join(home, ".ssh", "config")
-	guard := dialBlockProxy(t)
-	b, _ := os.ReadFile(cfgPath)
-	b = append(b, []byte("Host *.tunn\n  "+guard+"\n")...)
-	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	r := m.ssh(home, "gpu.tunn", "echo guard-ok")
-	if r.code != 0 || !strings.Contains(r.stdout, "guard-ok") {
-		t.Fatalf("guard ssh: %+v", r)
-	}
-	// Same accounting race as TestDirectFallbackUnreachable: wait for the
-	// relay to carry the session instead of reading the counters once.
 	m.waitRelaySession()
 }
 

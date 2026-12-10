@@ -231,8 +231,8 @@ fi
 // strict selects the failure mode. The `connect` bootstrapper is strict: an
 // unsupported platform, a platform no client is served for, or a download /
 // checksum failure exits 1 — it goes on to exec the client. The `install`
-// dial installer is best effort: it warns and lets the block's missing-binary
-// guard fall back to `ssh -W`. ok reports whether at least one platform is
+// dial installer is best effort: it warns and falls back to writing a
+// ProxyJump block. ok reports whether at least one platform is
 // servable; the strict caller prints noClientScript when it is not.
 //
 // binExpr is the shell word naming the installed client in the warm line:
