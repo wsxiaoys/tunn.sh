@@ -103,8 +103,8 @@ void main() {
         find.byKey(const ValueKey('live-activity-preview-card')),
         findsOneWidget,
       );
-      expect(find.text('1 blocked · 2 working'), findsOneWidget);
-      expect(find.text('Input needed · Tap to open Inbox'), findsOneWidget);
+      expect(find.text('1 blocked  1 done  2 working'), findsOneWidget);
+      expect(find.text('Input needed, tap for Inbox'), findsOneWidget);
       expect(find.text('Blocked'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('live-activity-privacy-box')),

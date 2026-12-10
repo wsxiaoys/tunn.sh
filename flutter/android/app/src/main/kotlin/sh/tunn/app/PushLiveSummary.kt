@@ -82,6 +82,7 @@ fun formatLiveSummaryNotification(
     val w = maxOf(0, working)
     val b = maxOf(0, blocked)
     val e = maxOf(0, error)
+    val d = maxOf(0, done)
     if (isEnd || (w + b + e == 0)) {
         return LiveSummaryPresentation(
             title = "All done",
@@ -90,32 +91,22 @@ fun formatLiveSummaryNotification(
         )
     }
 
-    if (e > 0) {
-        val parts = ArrayList<String>(3)
-        parts.add("$e error")
-        if (b > 0) parts.add("$b blocked")
-        if (w > 0) parts.add("$w working")
-        return LiveSummaryPresentation(
-            title = parts.joinToString(" · "),
-            text = "Attention required · Tap for Inbox",
-            ongoing = true,
-        )
-    }
+    val parts = ArrayList<String>(4)
+    if (b > 0) parts.add("$b blocked")
+    if (e > 0) parts.add("$e error")
+    if (d > 0) parts.add("$d done")
+    if (w > 0) parts.add("$w working")
+    val title = parts.joinToString("  ")
 
-    if (b > 0) {
-        val parts = ArrayList<String>(2)
-        parts.add("$b blocked")
-        if (w > 0) parts.add("$w working")
-        return LiveSummaryPresentation(
-            title = parts.joinToString(" · "),
-            text = "Input needed · Tap to open Inbox",
-            ongoing = true,
-        )
+    val text = when {
+        e > 0 -> "Attention required, tap for Inbox"
+        b > 0 -> "Input needed, tap for Inbox"
+        else -> "Agents running, tap for Inbox"
     }
 
     return LiveSummaryPresentation(
-        title = "$w working",
-        text = "Agents running · Tap for Inbox",
+        title = title,
+        text = text,
         ongoing = true,
     )
 }

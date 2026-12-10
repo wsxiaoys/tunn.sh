@@ -556,6 +556,29 @@ class PushAlertTest {
     }
 
     @Test
+    fun formatsLiveSummaryIncludesDoneWithoutMiddleDots() {
+        val working = formatLiveSummaryNotification(2, 0, 0, 3, isEnd = false)
+        assertEquals("3 done  2 working", working.title)
+        assertEquals("Agents running, tap for Inbox", working.text)
+        assertTrue(working.ongoing)
+
+        val blocked = formatLiveSummaryNotification(2, 1, 0, 3, isEnd = false)
+        assertEquals("1 blocked  3 done  2 working", blocked.title)
+        assertEquals("Input needed, tap for Inbox", blocked.text)
+        assertTrue(blocked.ongoing)
+
+        val error = formatLiveSummaryNotification(2, 1, 4, 3, isEnd = false)
+        assertEquals("1 blocked  4 error  3 done  2 working", error.title)
+        assertEquals("Attention required, tap for Inbox", error.text)
+        assertTrue(error.ongoing)
+
+        for (pres in listOf(working, blocked, error)) {
+            assertFalse("title must not contain middle dot: ${pres.title}", pres.title.contains("·"))
+            assertFalse("text must not contain middle dot: ${pres.text}", pres.text.contains("·"))
+        }
+    }
+
+    @Test
     fun testSharedCrossPlatformBehaviorVectors() {
         val vectors = loadBehaviorVectors()
         assertEquals(1, vectors.getInt("version"))

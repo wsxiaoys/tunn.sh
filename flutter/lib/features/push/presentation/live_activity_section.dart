@@ -177,7 +177,7 @@ class LiveActivityOptionAPreviewCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '1 blocked · 2 working',
+                  '1 blocked  1 done  2 working',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -189,7 +189,7 @@ class LiveActivityOptionAPreviewCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  'Input needed · Tap to open Inbox',
+                  'Input needed, tap for Inbox',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: subtitleText, fontSize: 12),

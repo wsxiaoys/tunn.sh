@@ -10,8 +10,8 @@ final class LiveActivityTests: XCTestCase {
 
     let blocked = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 0, done: 0)
     XCTAssertEqual(blocked.pillLabel, "Blocked")
-    XCTAssertEqual(blocked.compactText, "1!")
-    XCTAssertEqual(blocked.minimalText, "1!")
+    XCTAssertEqual(blocked.compactText, "1")
+    XCTAssertEqual(blocked.minimalText, "1")
 
     let errorAll = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 1, done: 0)
     XCTAssertEqual(errorAll.pillLabel, "Error")
@@ -22,6 +22,33 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertNil(done.pillLabel)
     XCTAssertEqual(done.compactText, "✓")
     XCTAssertEqual(done.minimalText, "✓")
+  }
+
+  func testDisplayIncludesDoneAcrossUrgenciesWithoutMiddleDots() {
+    let workingWithDone = TunnLiveActivityDisplay.from(working: 2, blocked: 0, error: 0, done: 3)
+    XCTAssertEqual(workingWithDone.urgency, .working)
+    XCTAssertEqual(workingWithDone.headline, "3 done  2 working")
+    XCTAssertEqual(workingWithDone.subtitle, "Agents running, tap for Inbox")
+
+    let blockedWithDone = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 0, done: 3)
+    XCTAssertEqual(blockedWithDone.urgency, .blocked)
+    XCTAssertEqual(blockedWithDone.headline, "1 blocked  3 done  2 working")
+    XCTAssertEqual(blockedWithDone.subtitle, "Input needed, tap for Inbox")
+
+    let errorWithDone = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 4, done: 3)
+    XCTAssertEqual(errorWithDone.urgency, .error)
+    XCTAssertEqual(errorWithDone.headline, "1 blocked  4 error  3 done  2 working")
+    XCTAssertEqual(errorWithDone.subtitle, "Attention required, tap for Inbox")
+
+    let allDone = TunnLiveActivityDisplay.from(working: 0, blocked: 0, error: 0, done: 3)
+    XCTAssertEqual(allDone.urgency, .done)
+    XCTAssertEqual(allDone.headline, "All done")
+    XCTAssertEqual(allDone.subtitle, "No active agents")
+
+    for display in [workingWithDone, blockedWithDone, errorWithDone, allDone] {
+      XCTAssertFalse(display.headline.contains("·"), "headline must not contain middle dot: \(display.headline)")
+      XCTAssertFalse(display.subtitle.contains("·"), "subtitle must not contain middle dot: \(display.subtitle)")
+    }
   }
 
   func testCountsClampNegativesAndReportActiveState() {
@@ -145,7 +172,7 @@ final class LiveActivityTests: XCTestCase {
       TunnAgentsAttributes.ContentState(working: 2, blocked: 1, error: 0, done: 3)
     )
     XCTAssertTrue(decoded.isActive)
-    XCTAssertEqual(decoded.display.headline, "1 blocked · 2 working")
+    XCTAssertEqual(decoded.display.headline, "1 blocked  3 done  2 working")
   }
   #endif
 }

@@ -359,13 +359,13 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
 	expectNoLivePush(t, h.android.ch, 60*time.Millisecond)
 
-	// 6. Drop to 0 active -> iOS lingers active with Done=1 then receives end
+	// 6. Drop to 0 active -> iOS lingers active with Done=2 then receives end
 	// after EndLinger; Android receives end immediately, then both dedupe.
 	h.setActive(LiveSummary{Done: 2})
 	h.sync()
 	iosRec = recvLivePush(t, h.ios.ch)
 	andRec = recvLivePush(t, h.android.ch)
-	if iosRec.summary.Event != LiveEventUpdate || iosRec.summary.Done != 1 || !iosRec.summary.HighPriority ||
+	if iosRec.summary.Event != LiveEventUpdate || iosRec.summary.Done != 2 || !iosRec.summary.HighPriority ||
 		iosRec.summary.StaleAfter != 40*time.Millisecond || iosRec.ep.Token != "iosupd01" {
 		t.Fatalf("unexpected iOS linger update: %+v", iosRec)
 	}
@@ -373,7 +373,7 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 		t.Fatalf("unexpected Android end: %+v", andRec)
 	}
 	iosRec = recvLivePush(t, h.ios.ch)
-	if iosRec.summary.Event != LiveEventEnd || iosRec.summary.Done != 1 || iosRec.ep.Token != "iosupd01" {
+	if iosRec.summary.Event != LiveEventEnd || iosRec.summary.Done != 2 || iosRec.ep.Token != "iosupd01" {
 		t.Fatalf("unexpected iOS end after linger: %+v", iosRec)
 	}
 	h.sync()
@@ -1051,4 +1051,49 @@ func TestLiveCoordinatorWatchAppSuppressesStartAndTriggersOnUnwatch(t *testing.T
 		rec.summary.Event != LiveEventStart || rec.summary.Working != 2 {
 		t.Fatalf("expected LiveEventStart after last watcher disconnected, got: %+v", rec)
 	}
+}
+
+func TestLiveCoordinatorDoneOnlyChangeTriggersUpdate(t *testing.T) {
+	t.Parallel()
+	h := newLiveHarness(t, liveHarnessOpts{
+		dualRouter: true,
+		senderOpts: SenderOptions{Workers: 2, QueueSize: 32, LiveBurst: 50},
+		liveOpts:   LiveOptions{Debounce: 20 * time.Millisecond},
+	})
+
+	h.addIOS("iphone-done", "iosstart-done", "iosupd-done")
+	h.addEndpoint("pixel-done", store.PushEndpoint{
+		Platform:    "android",
+		Token:       "fcm-done-01",
+		LiveEnabled: true,
+	})
+
+	// 1. Initial active state with working=2, done=0.
+	h.setActive(LiveSummary{Working: 2, Done: 0})
+	h.sync()
+	iosRec := recvLivePush(t, h.ios.ch)
+	andRec := recvLivePush(t, h.android.ch)
+	if iosRec.summary.Event != LiveEventUpdate || iosRec.summary.Working != 2 || iosRec.summary.Done != 0 {
+		t.Fatalf("unexpected initial iOS update: %+v", iosRec)
+	}
+	if andRec.summary.Event != LiveEventUpdate || andRec.summary.Working != 2 || andRec.summary.Done != 0 {
+		t.Fatalf("unexpected initial Android update: %+v", andRec)
+	}
+
+	// 2. Only done changes (working stays 2) -> must trigger update on both iOS and Android.
+	h.setActive(LiveSummary{Working: 2, Done: 1})
+	h.sync()
+	iosRec = recvLivePush(t, h.ios.ch)
+	andRec = recvLivePush(t, h.android.ch)
+	if iosRec.summary.Event != LiveEventUpdate || iosRec.summary.Working != 2 || iosRec.summary.Done != 1 {
+		t.Fatalf("expected iOS update on done-only change, got: %+v", iosRec)
+	}
+	if andRec.summary.Event != LiveEventUpdate || andRec.summary.Working != 2 || andRec.summary.Done != 1 {
+		t.Fatalf("expected Android update on done-only change, got: %+v", andRec)
+	}
+
+	// 3. Re-syncing identical counts (including same done=1) is deduped.
+	h.sync()
+	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+	expectNoLivePush(t, h.android.ch, 60*time.Millisecond)
 }

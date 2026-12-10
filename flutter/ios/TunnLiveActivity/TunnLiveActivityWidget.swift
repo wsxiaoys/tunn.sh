@@ -252,9 +252,8 @@ struct TunnLiveActivityWidget: Widget {
           .frame(maxWidth: .infinity, alignment: .leading)
         }
         DynamicIslandExpandedRegion(.bottom) {
-          HStack(spacing: 10) {
-            HStack(spacing: 10) {
-              expandedMetric(label: "working", value: state.working, tint: TunnLivePalette.textDark)
+          HStack(spacing: 8) {
+            HStack(spacing: 8) {
               expandedMetric(
                 label: "blocked",
                 value: state.blocked,
@@ -265,7 +264,18 @@ struct TunnLiveActivityWidget: Widget {
                 value: state.error,
                 tint: state.error > 0 ? TunnLivePalette.dangerDark : TunnLivePalette.subtitleDark
               )
+              expandedMetric(
+                label: "done",
+                value: state.done,
+                tint: state.done > 0 ? TunnLivePalette.mintDark : TunnLivePalette.subtitleDark
+              )
+              expandedMetric(
+                label: "working",
+                value: state.working,
+                tint: state.working > 0 ? TunnLivePalette.textDark : TunnLivePalette.subtitleDark
+              )
             }
+            .minimumScaleFactor(0.8)
             Spacer(minLength: 6)
             Text("Inbox ›")
               .font(.system(size: 11.5, weight: .semibold))

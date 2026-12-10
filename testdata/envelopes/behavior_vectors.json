@@ -481,7 +481,18 @@
       "error": 0,
       "done": 0,
       "expected_title": "3 working",
-      "expected_subtitle": "Agents running · Tap for Inbox",
+      "expected_subtitle": "Agents running, tap for Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "working"
+    },
+    {
+      "name": "working_and_done",
+      "working": 3,
+      "blocked": 0,
+      "error": 0,
+      "done": 2,
+      "expected_title": "2 done  3 working",
+      "expected_subtitle": "Agents running, tap for Inbox",
       "expected_ongoing": true,
       "expected_urgency": "working"
     },
@@ -492,7 +503,7 @@
       "error": 0,
       "done": 0,
       "expected_title": "2 blocked",
-      "expected_subtitle": "Input needed · Tap to open Inbox",
+      "expected_subtitle": "Input needed, tap for Inbox",
       "expected_ongoing": true,
       "expected_urgency": "blocked"
     },
@@ -502,8 +513,19 @@
       "blocked": 1,
       "error": 0,
       "done": 0,
-      "expected_title": "1 blocked · 2 working",
-      "expected_subtitle": "Input needed · Tap to open Inbox",
+      "expected_title": "1 blocked  2 working",
+      "expected_subtitle": "Input needed, tap for Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "blocked"
+    },
+    {
+      "name": "blocked_working_and_done",
+      "working": 2,
+      "blocked": 1,
+      "error": 0,
+      "done": 3,
+      "expected_title": "1 blocked  3 done  2 working",
+      "expected_subtitle": "Input needed, tap for Inbox",
       "expected_ongoing": true,
       "expected_urgency": "blocked"
     },
@@ -514,7 +536,7 @@
       "error": 1,
       "done": 0,
       "expected_title": "1 error",
-      "expected_subtitle": "Attention required · Tap for Inbox",
+      "expected_subtitle": "Attention required, tap for Inbox",
       "expected_ongoing": true,
       "expected_urgency": "error"
     },
@@ -524,8 +546,8 @@
       "blocked": 0,
       "error": 2,
       "done": 0,
-      "expected_title": "2 error · 4 working",
-      "expected_subtitle": "Attention required · Tap for Inbox",
+      "expected_title": "2 error  4 working",
+      "expected_subtitle": "Attention required, tap for Inbox",
       "expected_ongoing": true,
       "expected_urgency": "error"
     },
@@ -535,8 +557,8 @@
       "blocked": 3,
       "error": 1,
       "done": 0,
-      "expected_title": "1 error · 3 blocked",
-      "expected_subtitle": "Attention required · Tap for Inbox",
+      "expected_title": "3 blocked  1 error",
+      "expected_subtitle": "Attention required, tap for Inbox",
       "expected_ongoing": true,
       "expected_urgency": "error"
     },
@@ -546,8 +568,8 @@
       "blocked": 2,
       "error": 1,
       "done": 5,
-      "expected_title": "1 error · 2 blocked · 3 working",
-      "expected_subtitle": "Attention required · Tap for Inbox",
+      "expected_title": "2 blocked  1 error  5 done  3 working",
+      "expected_subtitle": "Attention required, tap for Inbox",
       "expected_ongoing": true,
       "expected_urgency": "error"
     },
@@ -569,7 +591,7 @@
       "error": -1,
       "done": 0,
       "expected_title": "2 blocked",
-      "expected_subtitle": "Input needed · Tap to open Inbox",
+      "expected_subtitle": "Input needed, tap for Inbox",
       "expected_ongoing": true,
       "expected_urgency": "blocked"
     }
