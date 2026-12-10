@@ -368,6 +368,7 @@ func TestSessionServesRelayPath(t *testing.T) {
 		dataAfter atomic.Bool
 	)
 	done := make(chan error, 1)
+	routeCh := make(chan dial.Route, 4)
 
 	s, err := Start(Config{
 		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
@@ -380,6 +381,7 @@ func TestSessionServesRelayPath(t *testing.T) {
 			mu.Unlock()
 			return true
 		},
+		OnRoute: func(rt dial.Route) { routeCh <- rt },
 		OnClose: func(err error) {
 			closed.Store(true)
 			done <- err
@@ -392,6 +394,17 @@ func TestSessionServesRelayPath(t *testing.T) {
 
 	if err := s.Write([]byte("hi\n")); err != nil {
 		t.Fatalf("Write: %v", err)
+	}
+	select {
+	case rt := <-routeCh:
+		if rt.Kind != "relay" {
+			t.Fatalf("OnRoute kind = %q, want relay", rt.Kind)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnRoute was never called after a live relay session")
+	}
+	if rt, ok := s.Route(); !ok || rt.Kind != "relay" {
+		t.Fatalf("Route() = (%+v, %v), want relay", rt, ok)
 	}
 	if err := s.CloseWrite(); err != nil {
 		t.Fatalf("CloseWrite: %v", err)
@@ -580,39 +593,6 @@ func TestSessionLinkReportsState(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("forwarded reports = %v, want %v", got, want)
 		}
-	}
-}
-
-// TestSessionRouteReportsRelay: Route reports "no route yet" before a session
-// has settled, then "relay" via both OnRoute and Route().
-func TestSessionRouteReportsRelay(t *testing.T) {
-	ft := &fakeTransport{echoAddr: startEcho(t)}
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return ft }
-	defer func() { newTransport = old }()
-
-	routeCh := make(chan dial.Route, 4)
-	s, err := Start(Config{
-		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
-		OnRoute: func(rt dial.Route) { routeCh <- rt },
-	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = s.Close() }()
-
-	select {
-	case rt := <-routeCh:
-		if rt.Kind != "relay" {
-			t.Fatalf("OnRoute kind = %q, want relay", rt.Kind)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnRoute was never called after a live relay session")
-	}
-
-	rt, ok := s.Route()
-	if !ok || rt.Kind != "relay" {
-		t.Fatalf("Route() = (%+v, %v), want relay", rt, ok)
 	}
 }
 
