@@ -71,11 +71,18 @@ void main() {
   ) async {
     final session = await pumpInputLineTerminal(tester);
     final sendButton = find.widgetWithIcon(IconButton, Icons.send_rounded);
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.focusNode?.hasFocus ?? false, isFalse);
 
-    // When empty, the right button stays Send (disabled) rather than Enter.
+    // When empty, the right button stays Send (disabled) rather than Enter, and
+    // tapping it is a no-op that does not pop the keyboard.
     expect(find.byTooltip('Send'), findsOneWidget);
     expect(find.byTooltip('Enter'), findsNothing);
     expect(tester.widget<IconButton>(sendButton).onPressed, isNull);
+    await tester.tap(find.byTooltip('Send'));
+    await tester.pump();
+    expect(session.sent, isEmpty);
+    expect(field.focusNode?.hasFocus ?? false, isFalse);
 
     await tester.enterText(find.byType(TextField), 'git status');
     await tester.pump();
@@ -104,30 +111,6 @@ void main() {
     expect(find.byTooltip('Send'), findsOneWidget);
     expect(find.byTooltip('Enter'), findsNothing);
     expect(tester.widget<IconButton>(sendButton).onPressed, isNull);
-  });
-
-  testWidgets('empty compose Send button is disabled and does not pop keyboard', (
-    tester,
-  ) async {
-    final session = await pumpInputLineTerminal(tester);
-    final field = tester.widget<TextField>(find.byType(TextField));
-    expect(field.focusNode?.hasFocus ?? false, isFalse);
-
-    expect(find.byTooltip('Enter'), findsNothing);
-    expect(
-      tester
-          .widget<IconButton>(
-            find.widgetWithIcon(IconButton, Icons.send_rounded),
-          )
-          .onPressed,
-      isNull,
-    );
-
-    await tester.tap(find.byTooltip('Send'));
-    await tester.pump();
-
-    expect(session.sent, isEmpty);
-    expect(field.focusNode?.hasFocus ?? false, isFalse);
   });
 
   testWidgets('submitting an empty compose field from the keyboard is a no-op', (
@@ -452,24 +435,32 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('a tap on a printed URL opens the confirmation sheet with the '
-        'rewritten URL', (tester) async {
-      final opened = <String>[];
-      await pumpUrlTerminal(
-        tester,
-        'VITE ready at http://localhost:5173\r\n',
-        opened,
-      );
+    testWidgets(
+      'a tap on a printed URL opens the confirmation sheet with the rewritten '
+      'URL and Open in Browser hands it to the shell',
+      (tester) async {
+        final opened = <String>[];
+        await pumpUrlTerminal(
+          tester,
+          'VITE ready at http://localhost:5173\r\n',
+          opened,
+        );
 
-      await tapCell(tester, const VtCellOffset(20, 0));
+        await tapCell(tester, const VtCellOffset(20, 0));
 
-      expect(find.text('Open in Browser'), findsOneWidget);
-      expect(find.text('External'), findsNothing);
-      expect(find.text('Copy'), findsOneWidget);
-      expect(find.text('http://box.tunn:5173'), findsOneWidget);
-      expect(find.text('Rewritten from http://localhost:5173'), findsOneWidget);
-      expect(opened, isEmpty);
-    });
+        expect(find.text('Open in Browser'), findsOneWidget);
+        expect(find.text('External'), findsNothing);
+        expect(find.text('Copy'), findsOneWidget);
+        expect(find.text('http://box.tunn:5173'), findsOneWidget);
+        expect(find.text('Rewritten from http://localhost:5173'), findsOneWidget);
+        expect(opened, isEmpty);
+
+        await tester.tap(find.text('Open in Browser'));
+        await tester.pumpAndSettle();
+
+        expect(opened, ['http://box.tunn:5173']);
+      },
+    );
 
     testWidgets('Copy puts the rewritten URL on the clipboard', (tester) async {
       final opened = <String>[];
@@ -505,99 +496,58 @@ void main() {
       expect(opened, isEmpty);
     });
 
-    testWidgets('Open in Browser hands the rewritten URL to the shell', (
-      tester,
-    ) async {
-      final opened = <String>[];
-      await pumpUrlTerminal(
-        tester,
-        'VITE ready at http://localhost:5173\r\n',
-        opened,
-      );
-      await tapCell(tester, const VtCellOffset(20, 0));
-
-      await tester.tap(find.text('Open in Browser'));
-      await tester.pumpAndSettle();
-
-      expect(opened, ['http://box.tunn:5173']);
-    });
-
-    testWidgets('a public URL opens verbatim in the system browser', (
-      tester,
-    ) async {
-      final opened = <String>[];
-      final external = <String>[];
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        externalUrlChannel,
-        (call) async {
-          external.add((call.arguments as Map)['url'] as String);
-          return true;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    testWidgets(
+      'a public URL opens verbatim in either the system browser or the in-app Browser',
+      (tester) async {
+        final opened = <String>[];
+        final external = <String>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
           externalUrlChannel,
-          null,
-        ),
-      );
-      await pumpUrlTerminal(
-        tester,
-        'docs at https://example.com/guide\r\n',
-        opened,
-      );
+          (call) async {
+            external.add((call.arguments as Map)['url'] as String);
+            return true;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            externalUrlChannel,
+            null,
+          ),
+        );
+        await pumpUrlTerminal(
+          tester,
+          'docs at https://example.com/guide\r\n',
+          opened,
+        );
 
-      await tapCell(tester, const VtCellOffset(12, 0));
+        await tapCell(tester, const VtCellOffset(12, 0));
 
-      expect(find.text('https://example.com/guide'), findsOneWidget);
-      expect(find.textContaining('Rewritten from'), findsNothing);
-      expect(find.text('External'), findsOneWidget);
-      expect(find.text('Browser'), findsOneWidget);
-      expect(find.text('Copy'), findsOneWidget);
+        expect(find.text('https://example.com/guide'), findsOneWidget);
+        expect(find.textContaining('Rewritten from'), findsNothing);
+        expect(find.text('External'), findsOneWidget);
+        expect(find.text('Browser'), findsOneWidget);
+        expect(find.text('Copy'), findsOneWidget);
 
-      await tester.tap(find.text('External'));
-      await tester.pumpAndSettle();
+        await tester.tap(find.text('External'));
+        await tester.pumpAndSettle();
 
-      expect(external, ['https://example.com/guide']);
-      expect(opened, isEmpty);
-    });
+        expect(external, ['https://example.com/guide']);
+        expect(opened, isEmpty);
 
-    testWidgets('a public URL can also open verbatim in the in-app Browser', (
-      tester,
-    ) async {
-      final opened = <String>[];
-      final external = <String>[];
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        externalUrlChannel,
-        (call) async {
-          external.add((call.arguments as Map)['url'] as String);
-          return true;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          externalUrlChannel,
-          null,
-        ),
-      );
-      await pumpUrlTerminal(
-        tester,
-        'docs at https://example.com/guide\r\n',
-        opened,
-      );
+        await tapCell(tester, const VtCellOffset(12, 0));
 
-      await tapCell(tester, const VtCellOffset(12, 0));
+        expect(find.text('https://example.com/guide'), findsOneWidget);
+        expect(find.text('External'), findsOneWidget);
+        expect(find.text('Browser'), findsOneWidget);
+        expect(find.text('Copy'), findsOneWidget);
 
-      expect(find.text('https://example.com/guide'), findsOneWidget);
-      expect(find.text('External'), findsOneWidget);
-      expect(find.text('Browser'), findsOneWidget);
-      expect(find.text('Copy'), findsOneWidget);
+        await tester.tap(find.text('Browser'));
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Browser'));
-      await tester.pumpAndSettle();
-
-      expect(opened, ['https://example.com/guide']);
-      expect(external, isEmpty);
-    });
+        expect(opened, ['https://example.com/guide']);
+        expect(external, ['https://example.com/guide']);
+      },
+    );
 
     testWidgets('a tap away from a URL does not open the sheet', (
       tester,

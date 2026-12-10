@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
@@ -225,57 +226,83 @@ void main() {
       );
     });
 
-    test('unexpected session drop auto-reconnects silently with backoff', () async {
-      final first = TrackableTerminalSession();
-      final second = TrackableTerminalSession();
-      var attempts = 0;
-      final repository = CountingTerminalRepository((_) {
-        attempts += 1;
-        if (attempts == 1) return first;
-        if (attempts == 2) {
-          throw Exception('network still down');
-        }
-        return second;
-      });
-      final controller = TerminalSessionController(
-        host: buildHost('auto-reconnect'),
-        repository: repository,
-        reconnectInitialDelay: const Duration(milliseconds: 10),
-        reconnectMaxDelay: const Duration(milliseconds: 20),
-      );
-      addTearDown(controller.dispose);
+    test(
+      'unexpected session drop auto-reconnects silently with backoff',
+      () async {
+        final fake = FakeAsync();
+        final first = TrackableTerminalSession();
+        final second = TrackableTerminalSession();
+        var attempts = 0;
+        final repository = CountingTerminalRepository((_) {
+          attempts += 1;
+          if (attempts == 1) return first;
+          if (attempts == 2) {
+            throw Exception('network still down');
+          }
+          return second;
+        });
+        late final TerminalSessionController controller;
+        fake.run((_) {
+          controller = TerminalSessionController(
+            host: buildHost('auto-reconnect'),
+            repository: repository,
+            reconnectInitialDelay: const Duration(milliseconds: 10),
+            reconnectMaxDelay: const Duration(milliseconds: 20),
+          );
+        });
+        addTearDown(() => fake.run((_) => controller.dispose()));
 
-      await controller.connect();
-      controller.writeTerminal('KEEP-ME\r\n');
-      expect(controller.status, TerminalConnectionStatus.connected);
+        fake.run((_) => unawaited(controller.connect()));
+        await _pumpFakeMicrotasks(fake);
+        controller.writeTerminal('KEEP-ME\r\n');
+        expect(controller.status, TerminalConnectionStatus.connected);
 
-      // Simulate an unexpected remote/socket drop.
-      await first.close();
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+        // Simulate an unexpected remote/socket drop.
+        fake.run((_) => unawaited(first.close()));
+        await _pumpFakeMicrotasks(fake);
 
-      expect(attempts, 3);
-      expect(controller.status, TerminalConnectionStatus.connected);
-      expect(_terminalText(controller.terminal), contains('KEEP-ME'));
-    });
+        // Retry 1 fires after initialDelay (10ms) and fails; retry 2 fires
+        // after backed-off delay (20ms) and succeeds.
+        fake.run((async) => async.elapse(const Duration(milliseconds: 10)));
+        await _pumpFakeMicrotasks(fake);
+        fake.run((async) => async.elapse(const Duration(milliseconds: 20)));
+        await _pumpFakeMicrotasks(fake);
 
-    test('explicit disconnect disables auto-reconnect and resume reconnect', () async {
-      final first = TrackableTerminalSession();
-      final repository = CountingTerminalRepository((_) => first);
-      final controller = TerminalSessionController(
-        host: buildHost('manual-disconnect'),
-        repository: repository,
-        reconnectInitialDelay: const Duration(milliseconds: 10),
-      );
-      addTearDown(controller.dispose);
+        expect(attempts, 3);
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(_terminalText(controller.terminal), contains('KEEP-ME'));
+      },
+    );
 
-      await controller.connect();
-      await controller.disconnect();
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-      await controller.handleAppResumed();
+    test(
+      'explicit disconnect disables auto-reconnect and resume reconnect',
+      () async {
+        final fake = FakeAsync();
+        final first = TrackableTerminalSession();
+        final repository = CountingTerminalRepository((_) => first);
+        late final TerminalSessionController controller;
+        fake.run((_) {
+          controller = TerminalSessionController(
+            host: buildHost('manual-disconnect'),
+            repository: repository,
+            reconnectInitialDelay: const Duration(milliseconds: 10),
+          );
+        });
+        addTearDown(() => fake.run((_) => controller.dispose()));
 
-      expect(repository.connectCount, 1);
-      expect(controller.status, TerminalConnectionStatus.disconnected);
-    });
+        fake.run((_) => unawaited(controller.connect()));
+        await _pumpFakeMicrotasks(fake);
+        fake.run((_) => unawaited(controller.disconnect()));
+        await _pumpFakeMicrotasks(fake);
+        fake.run((async) => async.elapse(const Duration(milliseconds: 30)));
+        await _pumpFakeMicrotasks(fake);
+        fake.run((_) => unawaited(controller.handleAppResumed()));
+        await _pumpFakeMicrotasks(fake);
+
+        expect(repository.connectCount, 1);
+        expect(controller.status, TerminalConnectionStatus.disconnected);
+      },
+    );
 
     test('handleAppResumed recovers a failed session with null _session', () async {
       final recovered = TrackableTerminalSession();
@@ -303,6 +330,7 @@ void main() {
     });
 
     test('auto-reconnect stops after maxAutoReconnectAttempts', () async {
+      final fake = FakeAsync();
       final first = TrackableTerminalSession();
       var attempts = 0;
       final repository = CountingTerminalRepository((_) {
@@ -310,23 +338,38 @@ void main() {
         if (attempts == 1) return first;
         throw Exception('still unreachable');
       });
-      final controller = TerminalSessionController(
-        host: buildHost('exhausted'),
-        repository: repository,
-        reconnectInitialDelay: const Duration(milliseconds: 5),
-        reconnectMaxDelay: const Duration(milliseconds: 10),
-        maxAutoReconnectAttempts: 2,
-      );
-      addTearDown(controller.dispose);
+      late final TerminalSessionController controller;
+      fake.run((_) {
+        controller = TerminalSessionController(
+          host: buildHost('exhausted'),
+          repository: repository,
+          reconnectInitialDelay: const Duration(milliseconds: 5),
+          reconnectMaxDelay: const Duration(milliseconds: 10),
+          maxAutoReconnectAttempts: 2,
+        );
+      });
+      addTearDown(() => fake.run((_) => controller.dispose()));
 
-      await controller.connect();
-      await first.close();
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+      fake.run((_) => unawaited(controller.connect()));
+      await _pumpFakeMicrotasks(fake);
+      fake.run((_) => unawaited(first.close()));
+      await _pumpFakeMicrotasks(fake);
+
+      // Retry 1 (5ms), retry 2 (10ms), then extra time to prove retries stop.
+      fake.run((async) => async.elapse(const Duration(milliseconds: 5)));
+      await _pumpFakeMicrotasks(fake);
+      fake.run((async) => async.elapse(const Duration(milliseconds: 10)));
+      await _pumpFakeMicrotasks(fake);
+      fake.run((async) => async.elapse(const Duration(milliseconds: 50)));
+      await _pumpFakeMicrotasks(fake);
 
       // 1 initial connect + 2 retries = 3 total attempts.
       expect(attempts, 3);
       expect(controller.status, TerminalConnectionStatus.failed);
-      expect(_terminalText(controller.terminal), contains('Connection closed.'));
+      expect(
+        _terminalText(controller.terminal),
+        contains('Connection closed.'),
+      );
     });
 
     test('a slow teardown stops reporting a live session first', () async {
@@ -687,6 +730,7 @@ void main() {
     test(
       'unexpected drop + scheduleAutoReconnect remembers muxer across clearStatus and resets before replay',
       () async {
+        final fake = FakeAsync();
         const hcState = TermState(
           muxer: 'hc',
           tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
@@ -697,24 +741,27 @@ void main() {
           sessions.add(session);
           return session;
         });
-        final controller = TerminalSessionController(
-          host: buildHost('auto-reconnect-muxer'),
-          repository: repository,
-          reconnectInitialDelay: const Duration(milliseconds: 10),
-          reconnectMaxDelay: const Duration(milliseconds: 20),
-          statePollInterval: const Duration(minutes: 5),
-          cpuWarmupDelay: const Duration(minutes: 5),
-        );
-        addTearDown(controller.dispose);
+        late final TerminalSessionController controller;
+        fake.run((_) {
+          controller = TerminalSessionController(
+            host: buildHost('auto-reconnect-muxer'),
+            repository: repository,
+            reconnectInitialDelay: const Duration(milliseconds: 10),
+            reconnectMaxDelay: const Duration(milliseconds: 20),
+            statePollInterval: const Duration(minutes: 5),
+            cpuWarmupDelay: const Duration(minutes: 5),
+          );
+        });
+        addTearDown(() => fake.run((_) => controller.dispose()));
 
         final replay = _buildScrollbackReplay();
 
-        await controller.connect();
-        await Future<void>.delayed(Duration.zero);
+        fake.run((_) => unawaited(controller.connect()));
+        await _pumpFakeMicrotasks(fake);
         expect(controller.muxer, 'hc');
 
-        sessions[0].emitStdout(replay);
-        await Future<void>.delayed(Duration.zero);
+        fake.run((_) => sessions[0].emitStdout(replay));
+        await _pumpFakeMicrotasks(fake);
         expect(
           _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
           1,
@@ -722,13 +769,14 @@ void main() {
 
         // Unexpected remote drop triggers _ctrl.clearStatus() (clearing muxer
         // to '') before scheduleAutoReconnect() runs _reconnectSilently().
-        await sessions[0].close();
-        await Future<void>.delayed(Duration.zero);
+        fake.run((_) => unawaited(sessions[0].close()));
+        await _pumpFakeMicrotasks(fake);
         expect(controller.muxer, isEmpty);
         expect(controller.isReconnecting, isTrue);
 
-        // Wait for auto-reconnect to connect sessions[1].
-        await _waitUntil(() => sessions.length == 2);
+        // Advance past reconnectInitialDelay to connect sessions[1].
+        fake.run((async) => async.elapse(const Duration(milliseconds: 10)));
+        await _pumpFakeMicrotasks(fake);
         expect(sessions.length, 2);
         expect(controller.status, TerminalConnectionStatus.connected);
 
@@ -738,8 +786,8 @@ void main() {
           1,
         );
 
-        sessions[1].emitStdout(replay);
-        await Future<void>.delayed(Duration.zero);
+        fake.run((_) => sessions[1].emitStdout(replay));
+        await _pumpFakeMicrotasks(fake);
         expect(
           _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
           1,
@@ -1328,17 +1376,15 @@ void main() {
   });
 }
 
-Future<void> _waitUntil(
-  bool Function() predicate, {
-  Duration timeout = const Duration(seconds: 2),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (!predicate()) {
-    if (DateTime.now().isAfter(deadline)) {
-      fail('Timed out waiting for condition');
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 5));
+/// Drains both [FakeAsync] microtasks and root-zone microtasks (such as
+/// `StreamSubscription.cancel()` on an already-closed stream returning Dart's
+/// pre-allocated `Future._nullFuture`) without advancing wall-clock time.
+Future<void> _pumpFakeMicrotasks(FakeAsync fake) async {
+  for (var i = 0; i < 8; i++) {
+    fake.flushMicrotasks();
+    await Future<void>.value();
   }
+  fake.flushMicrotasks();
 }
 
 String _terminalText(VtTerminal terminal) {

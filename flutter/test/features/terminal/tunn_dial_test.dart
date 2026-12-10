@@ -942,31 +942,6 @@ void main() {
     });
   });
 
-  group('TunnDialBackend ping', () {
-    test('forwards the five arguments and returns the engine reply', () {
-      final backend = FakeTunnDialBackend(
-        '{"id":"d1"}',
-        pingReply:
-            '{"target":"gpu.tunn","routes":[],"verdict":"all routes ok"}',
-      );
-      final reply = backend.ping(
-        relay: 'tunn.sh',
-        target: 'gpu.tunn',
-        user: 'tunn.sh',
-        keyPem: 'KEY',
-        relayHostKey: 'ssh-ed25519 AAAA',
-      );
-      expect(reply, contains('"verdict":"all routes ok"'));
-      expect(backend.pings.single, {
-        'relay': 'tunn.sh',
-        'target': 'gpu.tunn',
-        'user': 'tunn.sh',
-        'keyPem': 'KEY',
-        'relayHostKey': 'ssh-ed25519 AAAA',
-      });
-    });
-  });
-
   group('TunnDialLibrary.tryLoad', () {
     test('iOS resolves the engine from the process image and falls back to null',
         () {

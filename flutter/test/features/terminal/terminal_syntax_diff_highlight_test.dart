@@ -165,10 +165,17 @@ void main() {
         expect(plainWidget.style?.fontFamilyFallback, kMonospaceFontFallback);
 
         // Wait for background compute() highlight to complete.
-        await tester.runAsync(() async {
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-        });
-        await tester.pump();
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (tester.widget<Text>(find.text('final item0 = 0;')).textSpan ==
+            null) {
+          if (DateTime.now().isAfter(deadline)) {
+            fail('Timed out waiting for async syntax highlighting');
+          }
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump();
+        }
 
         final syntaxTheme = CodeSyntaxTheme.fromPalette(
           palette,
@@ -329,17 +336,22 @@ index 1234567..89abcdef 100644
         expect(lineBefore.textSpan, isNull);
 
         // Wait for async compute() to finish and repaint with syntax + intraline.
-        await tester.runAsync(() async {
-          await Future<void>.delayed(const Duration(milliseconds: 200));
-        });
-        await tester.pumpAndSettle();
-
-        final lineAfter = tester.widget<Text>(
-          find.descendant(
-            of: addedRow,
-            matching: find.text('final int v0 = 1;'),
-          ),
+        final addedLineFinder = find.descendant(
+          of: addedRow,
+          matching: find.text('final int v0 = 1;'),
         );
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (tester.widget<Text>(addedLineFinder).textSpan == null) {
+          if (DateTime.now().isAfter(deadline)) {
+            fail('Timed out waiting for async diff highlighting');
+          }
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump();
+        }
+
+        final lineAfter = tester.widget<Text>(addedLineFinder);
         expect(lineAfter.textSpan, isNotNull);
         final spans = _leafSpansOf(lineAfter);
         final kwSpan = spans.firstWhere((s) => s.text == 'final');

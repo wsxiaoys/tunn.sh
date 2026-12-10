@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
@@ -95,34 +98,44 @@ void main() {
       expect(controller.switchingTabTitle, isNull);
     });
 
-    test('clears switching state after switchRedrawGrace for a quiet tab', () async {
-      final session = _switchableSession(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'zellij',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api', active: true),
-            TerminalTab(id: 'tab3', title: 'quiet'),
-          ],
-        ),
-      );
-      final controller = TerminalSessionController(
-        host: buildHost('box'),
-        repository: ImmediateTerminalRepository(session),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
-        switchRedrawGrace: const Duration(milliseconds: 60),
-      );
-      addTearDown(controller.dispose);
+    test('clears switching state after switchRedrawGrace for a quiet tab', () {
+      fakeAsync((async) {
+        final session = _switchableSession(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'zellij',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api', active: true),
+              TerminalTab(id: 'tab3', title: 'quiet'),
+            ],
+          ),
+        );
+        final controller = TerminalSessionController(
+          host: buildHost('box'),
+          repository: ImmediateTerminalRepository(session),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+          switchRedrawGrace: const Duration(milliseconds: 60),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await Future<void>.delayed(Duration.zero);
+          bool? selected;
+          unawaited(controller.selectTab('tab3').then((v) => selected = v));
+          async.flushMicrotasks();
+          expect(selected, isTrue);
+          expect(controller.isSwitchingTab, isTrue);
 
-      expect(await controller.selectTab('tab3'), isTrue);
-      expect(controller.isSwitchingTab, isTrue);
+          async.elapse(const Duration(milliseconds: 59));
+          expect(controller.isSwitchingTab, isTrue);
 
-      await Future<void>.delayed(const Duration(milliseconds: 90));
-      expect(controller.isSwitchingTab, isFalse);
+          async.elapse(const Duration(milliseconds: 31));
+          expect(controller.isSwitchingTab, isFalse);
+        } finally {
+          controller.dispose();
+        }
+      });
     });
 
     test('clears switching state immediately when selectTab is refused', () async {
@@ -441,7 +454,7 @@ void main() {
 
   group('AppShell -> TerminalPage tab-switch UX', () {
     testWidgets(
-      'returning from tab1 to Room and tapping tab3 hides stale tab1 screen and cwd until tab3 redraws',
+      'returning from tab1 to Room and tapping another tab hides stale screen/cwd for unknown cwdLabel, shows known cwdLabel immediately, and skips scrim for already-active tab',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -460,11 +473,18 @@ void main() {
                   RoomAgent(
                     tab: 'tab1',
                     title: 'api-server',
+                    cwdLabel: 'tab1-dir',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                  RoomAgent(
+                    tab: 'tab2',
+                    title: 'worker-job',
                     status: AgentStatus(state: AgentState.working),
                   ),
                   RoomAgent(
                     tab: 'tab3',
                     title: 'deploy-job',
+                    cwdLabel: 'deploy-dir',
                     status: AgentStatus(state: AgentState.working),
                   ),
                 ],
@@ -478,8 +498,18 @@ void main() {
             cwd: '/workspace/tab1-dir',
             muxer: 'herdr',
             tabs: [
-              TerminalTab(id: 'tab1', title: 'api-server', active: true),
-              TerminalTab(id: 'tab3', title: 'deploy-job'),
+              TerminalTab(
+                id: 'tab1',
+                title: 'api-server',
+                cwdLabel: 'tab1-dir',
+                active: true,
+              ),
+              TerminalTab(id: 'tab2', title: 'worker-job'),
+              TerminalTab(
+                id: 'tab3',
+                title: 'deploy-job',
+                cwdLabel: 'deploy-dir',
+              ),
             ],
           ),
         );
@@ -512,7 +542,13 @@ void main() {
         );
         await settle(tester);
         expect(find.byType(TerminalPage), findsOneWidget);
-        expect(find.text('tab1-dir'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(TerminalMetaRow),
+            matching: find.text('tab1-dir'),
+          ),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const ValueKey('terminal-switching-overlay')),
           findsNothing,
@@ -527,114 +563,35 @@ void main() {
         // Hold the selectTab RPC to simulate real network / muxer switch delay.
         fakeSession.holdTabActions = true;
 
-        // Tap tab3 from Room.
+        // 1) Tap tab2 (no cwdLabel) from Room: switching scrim covers stale
+        // tab1 buffer on frame 1, and stale tab1 cwd is hidden from the header.
         await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:workstation:tab3')),
+          find.byKey(const ValueKey('room-agent-row:workstation:tab2')),
         );
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
 
         expect(find.byType(TerminalPage), findsOneWidget);
-        // Switching scrim covers stale tab1 buffer on frame 1, and stale tab1
-        // cwd is hidden from the header.
         expect(
           find.byKey(const ValueKey('terminal-switching-overlay')),
           findsOneWidget,
         );
-        expect(find.text('Switching to deploy-job…'), findsOneWidget);
+        expect(find.text('Switching to worker-job…'), findsOneWidget);
         expect(find.text('tab1-dir'), findsNothing);
 
-        // Complete selectTab with tab3's TermState: scrim stays until tab3's
+        // Complete selectTab with tab2's TermState: scrim stays until tab2's
         // redraw chunk arrives on stdout.
         fakeSession.releaseNextTabAction(
           overrideState: const TermState(
-            cwd: '/workspace/tab3-dir',
-            muxer: 'herdr',
-            tabs: [
-              TerminalTab(id: 'tab1', title: 'api-server'),
-              TerminalTab(id: 'tab3', title: 'deploy-job', active: true),
-            ],
-          ),
-        );
-        await tester.pump();
-        expect(
-          find.byKey(const ValueKey('terminal-switching-overlay')),
-          findsOneWidget,
-        );
-
-        // Deliver tab3's redraw bytes on stdout: scrim lifts and tab3's cwd
-        // appears in the header.
-        fakeSession.emitStdout('\x1b[2Jdeploy-job output\r\n');
-        await tester.pump();
-        expect(
-          find.byKey(const ValueKey('terminal-switching-overlay')),
-          findsNothing,
-        );
-        expect(find.text('tab3-dir'), findsOneWidget);
-
-        // Return to Room and tap tab3 again (already active): no scrim shown.
-        Navigator.of(tester.element(find.byType(TerminalPage))).pop();
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 500));
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:workstation:tab3')),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
-        expect(
-          find.byKey(const ValueKey('terminal-switching-overlay')),
-          findsNothing,
-        );
-        expect(find.text('tab3-dir'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'tapping a Room agent row with known cwdLabel shows target folder in header immediately while switching',
-      (tester) async {
-        tester.view.physicalSize = const Size(800, 1400);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final repository = InMemoryRoomRepository(paired: true);
-        final client = FakeRoomClient(
-          info: const RoomInfo(
-            room: 'ab12',
-            self: 'dev',
-            nodes: [
-              RoomNode(
-                name: 'workstation',
-                online: true,
-                agents: [
-                  RoomAgent(
-                    tab: 'tab1',
-                    title: 'api-server',
-                    cwdLabel: 'tab1-dir',
-                    status: AgentStatus(state: AgentState.working),
-                  ),
-                  RoomAgent(
-                    tab: 'tab3',
-                    title: 'deploy-job',
-                    cwdLabel: 'deploy-dir',
-                    status: AgentStatus(state: AgentState.working),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        );
-        final controller = RoomController(repository, client);
-        final fakeSession = _switchableSession(
-          state: const TermState(
-            cwd: '/workspace/tab1-dir',
+            cwd: '/workspace/tab2-dir',
             muxer: 'herdr',
             tabs: [
               TerminalTab(
                 id: 'tab1',
                 title: 'api-server',
                 cwdLabel: 'tab1-dir',
-                active: true,
               ),
+              TerminalTab(id: 'tab2', title: 'worker-job', active: true),
               TerminalTab(
                 id: 'tab3',
                 title: 'deploy-job',
@@ -643,59 +600,52 @@ void main() {
             ],
           ),
         );
-        final repo = ImmediateTerminalRepository(fakeSession);
-        final workspace = TerminalWorkspaceController(repo);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: AppShell(
-              roomController: controller,
-              terminalRepository: repo,
-              workspaceController: workspace,
-              themeController: ThemeController(InMemoryThemePreferences()),
-              lockController: AppLockController(AlwaysAuthenticates()),
-              sftpRepository: NoNetworkSftpRepository(),
-              browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            ),
-          ),
-        );
-        await settle(tester);
-
-        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-        await settle(tester);
-
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:workstation:tab1')),
-        );
-        await settle(tester);
+        await tester.pump();
         expect(
-          find.descendant(
-            of: find.byType(TerminalMetaRow),
-            matching: find.text('tab1-dir'),
-          ),
+          find.byKey(const ValueKey('terminal-switching-overlay')),
           findsOneWidget,
         );
 
+        // Deliver tab2's redraw bytes on stdout: scrim lifts and tab2's cwd
+        // appears in the header.
+        fakeSession.emitStdout('\x1b[2Jworker-job output\r\n');
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsNothing,
+        );
+        expect(find.text('tab2-dir'), findsOneWidget);
+
+        // 2) Return to Room and tap tab3 (known cwdLabel): target folder
+        // appears immediately in the header while switching; stale cwd is never
+        // shown.
         Navigator.of(tester.element(find.byType(TerminalPage))).pop();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
 
-        fakeSession.holdTabActions = true;
         await tester.tap(
           find.byKey(const ValueKey('room-agent-row:workstation:tab3')),
         );
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
 
-        // Target tab's cwdLabel appears immediately in the header while switching;
-        // stale tab1-dir is never shown.
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsOneWidget,
+        );
         expect(
           find.descendant(
             of: find.byType(TerminalMetaRow),
             matching: find.text('deploy-dir'),
           ),
           findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(TerminalMetaRow),
+            matching: find.text('tab2-dir'),
+          ),
+          findsNothing,
         );
         expect(
           find.descendant(
@@ -715,6 +665,7 @@ void main() {
                 title: 'api-server',
                 cwdLabel: 'tab1-dir',
               ),
+              TerminalTab(id: 'tab2', title: 'worker-job'),
               TerminalTab(
                 id: 'tab3',
                 title: 'deploy-job',
@@ -727,6 +678,31 @@ void main() {
         await tester.pump();
         fakeSession.emitStdout('ready\r\n');
         await tester.pump();
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(TerminalMetaRow),
+            matching: find.text('deploy-dir'),
+          ),
+          findsOneWidget,
+        );
+
+        // 3) Return to Room and tap tab3 again (already active): no scrim shown.
+        Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation:tab3')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsNothing,
+        );
         expect(
           find.descendant(
             of: find.byType(TerminalMetaRow),

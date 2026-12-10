@@ -1165,51 +1165,7 @@ void main() {
       terminal = _createTerminal();
     });
 
-    test('extractTerminalTapTargetAt accepts valid file:// URIs and rejects degenerate ones', () {
-      terminal.writeText('${osc8('file:///etc/hosts', 'a')}\r\n');
-      terminal.writeText('${osc8('file://localhost/tmp/a.png', 'b')}\r\n');
-      terminal.writeText(
-        '${osc8('file://workstation-a/home/dev/a.md#L10-L20', 'c')}\r\n',
-      );
-      terminal.writeText('${osc8('file://~/foo.png', 'd')}\r\n');
-      terminal.writeText('${osc8('file://', 'e')}\r\n');
-      terminal.writeText('${osc8('file://workstation-a', 'f')}\r\n');
-      terminal.writeText('${osc8('file://#a/b', 'g')}\r\n');
-      terminal.writeText('${osc8('file://?a=/b', 'h')}\r\n');
-      terminal.writeText('${osc8('file:relative', 'i')}\r\n');
-      terminal.writeText('${osc8('javascript:alert(1)', 'j')}\r\n');
-      terminal.writeText('${osc8('data:text/plain,hi', 'k')}\r\n');
-
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 0)),
-        const TerminalFilePathTarget(rawPath: '/etc/hosts', fromOsc8: true),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 1)),
-        const TerminalFilePathTarget(rawPath: '/tmp/a.png', fromOsc8: true),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 2)),
-        const TerminalFilePathTarget(
-          rawPath: '/home/dev/a.md',
-          fromOsc8: true,
-          line: 10,
-        ),
-      );
-      expect(
-        extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 3)),
-        const TerminalFilePathTarget(rawPath: '~/foo.png', fromOsc8: true),
-      );
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 4)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 5)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 6)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 7)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 8)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 9)), isNull);
-      expect(extractTerminalTapTargetAt(terminal, const VtCellOffset(0, 10)), isNull);
-    });
-
-    test('parses OSC 8 file:// URIs with decoding, tilde host, and line anchors', () {
+    test('extractTerminalTapTargetAt parses valid OSC 8 file:// URIs and rejects degenerate ones', () {
       terminal.writeText('${osc8('file:///etc/hosts', 'hosts')}\r\n');
       terminal.writeText('${osc8('file://localhost/tmp/my%20file.png', 'img')}\r\n');
       terminal.writeText(
@@ -1218,6 +1174,13 @@ void main() {
       terminal.writeText('${osc8('file://~/foo.png', 'home')}\r\n');
       terminal.writeText('${osc8('file:///home/dev/main.dart:42:7', 'src')}\r\n');
       terminal.writeText('${osc8('file:///tmp/100%ZZ/a.txt', 'badpct')}\r\n');
+      terminal.writeText('${osc8('file://', 'e')}\r\n');
+      terminal.writeText('${osc8('file://workstation-a', 'f')}\r\n');
+      terminal.writeText('${osc8('file://#a/b', 'g')}\r\n');
+      terminal.writeText('${osc8('file://?a=/b', 'h')}\r\n');
+      terminal.writeText('${osc8('file:relative', 'i')}\r\n');
+      terminal.writeText('${osc8('javascript:alert(1)', 'j')}\r\n');
+      terminal.writeText('${osc8('data:text/plain,hi', 'k')}\r\n');
 
       expect(
         extractTerminalTapTargetAt(terminal, const VtCellOffset(1, 0)),
@@ -1258,6 +1221,12 @@ void main() {
           fromOsc8: true,
         ),
       );
+      for (var row = 6; row <= 12; row++) {
+        expect(
+          extractTerminalTapTargetAt(terminal, VtCellOffset(0, row)),
+          isNull,
+        );
+      }
       // extractTerminalUrlAt still excludes file:// links.
       expect(extractTerminalUrlAt(terminal, const VtCellOffset(1, 0)), isNull);
     });
