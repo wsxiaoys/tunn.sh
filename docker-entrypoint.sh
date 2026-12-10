@@ -33,7 +33,7 @@
 # tunn.sh (HTTP/WebSocket relay for the mobile app and :443 fallback):
 #   TUNN_WEB_ADDR       relay HTTP/WebSocket listen address (default :8080; empty = off)
 #   TUNN_APP_URL        the mobile app URL pairing links point to (default https://tunn.sh)
-#   TUNN_APP_UPSTREAM   HTTP(S) upstream origin for /app and /app/* (unset = off)
+#   TUNN_APP_UPSTREAM   HTTP(S) upstream origin for /app, /app/*, and /.well-known app links (unset = off)
 #   TUNN_RELAY_URL      how the mobile app reaches the relay (default wss://tunn.sh)
 #   TUNN_WEB_ORIGINS    comma-separated allowed page origins (default: TUNN_APP_URL's)
 #   TUNN_WEB_IP_HEADER  client IP header set by the proxy (e.g. X-Real-IP)

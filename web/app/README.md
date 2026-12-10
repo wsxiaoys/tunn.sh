@@ -45,10 +45,25 @@ npx wrangler secret put DISCORD_WEBHOOK_URL
 
 If `DISCORD_WEBHOOK_URL` is not set, `POST /app/feedback` returns `503`.
 
+## Universal Links & App Links (`/.well-known/*`)
+
+The Worker generates the iOS and Android association files from Wrangler secrets:
+
+- `TUNN_ASC_TEAM_ID` — feeds `/.well-known/apple-app-site-association`
+- `TUNN_ANDROID_CERT_SHA256` — feeds `/.well-known/assetlinks.json` (comma-separated SHA-256 certificate fingerprints)
+
+```sh
+cd web/app
+npx wrangler secret put TUNN_ASC_TEAM_ID
+npx wrangler secret put TUNN_ANDROID_CERT_SHA256
+```
+
+A path whose secret is unset answers `404`.
+
 ## Tests
 
 Run the Worker unit tests with Node 22+:
 
 ```sh
-node --test web/app/test/feedback.test.mjs
+node --test web/app/test/
 ```
