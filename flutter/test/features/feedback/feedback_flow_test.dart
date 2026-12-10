@@ -1,0 +1,519 @@
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
+import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
+
+class _FakeScreenshotSignal implements ScreenshotSignal {
+  _FakeScreenshotSignal();
+
+  static const DeviceFeedbackInfo defaultDeviceInfo = DeviceFeedbackInfo(
+    platform: 'ios',
+    appVersion: '1.5.0',
+    buildNumber: '39',
+    osVersion: '18.2',
+    deviceModel: 'iPhone16,1',
+  );
+
+  final StreamController<void> _controller = StreamController<void>.broadcast();
+
+  void emitScreenshot() => _controller.add(null);
+
+  Future<void> dispose() => _controller.close();
+
+  @override
+  Stream<void> get onScreenshot => _controller.stream;
+
+  @override
+  Future<DeviceFeedbackInfo> getDeviceInfo() async => defaultDeviceInfo;
+}
+
+class _FakeFeedbackService implements FeedbackService {
+  final List<FeedbackSubmission> submissions = <FeedbackSubmission>[];
+  Object? errorToThrow;
+
+  @override
+  Future<void> submit(FeedbackSubmission submission) async {
+    if (errorToThrow != null) {
+      throw errorToThrow!;
+    }
+    submissions.add(submission);
+  }
+}
+
+/// Generates a real 32x32 solid-color PNG using `dart:ui` so `Image.memory`
+/// and `ScreenshotRedactionPage` can decode and rasterize strokes cleanly.
+Future<Uint8List> _makeSolidPng(Color color) async {
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, 32, 32));
+  canvas.drawRect(
+    const Rect.fromLTWH(0, 0, 32, 32),
+    Paint()..color = color,
+  );
+  final picture = recorder.endRecording();
+  final image = await picture.toImage(32, 32);
+  picture.dispose();
+  final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+  image.dispose();
+  return byteData!.buffer.asUint8List();
+}
+
+Widget _buildHarness({
+  required bool enabled,
+  required _FakeFeedbackService feedbackService,
+  required _FakeScreenshotSignal signal,
+  required Future<Uint8List?> Function() captureOverride,
+  Future<List<Uint8List>> Function()? pickScreenshotsOverride,
+}) {
+  return MaterialApp(
+    theme: AppTheme.build(brightness: Brightness.dark, palette: AppPalette.tunn),
+    home: FeedbackScreenshotHost(
+      enabled: enabled,
+      palette: AppPalette.tunn,
+      feedbackService: feedbackService,
+      screenshotSignal: signal,
+      diagnosticsBuilder: () => 'room=ready, nodes=1/1 online',
+      captureOverride: captureOverride,
+      pickScreenshotsOverride: pickScreenshotsOverride,
+      child: const Scaffold(body: Center(child: Text('Terminal content'))),
+    ),
+  );
+}
+
+void main() {
+  late Uint8List whitePng;
+  late Uint8List bluePng;
+  late Uint8List greenPng;
+
+  setUpAll(() async {
+    whitePng = await _makeSolidPng(Colors.white);
+    bluePng = await _makeSolidPng(Colors.blue);
+    greenPng = await _makeSolidPng(Colors.green);
+  });
+
+  testWidgets(
+    'multi-screenshot pill -> Share -> redact -> add via picker -> remove -> compact diagnostics -> submit',
+    (tester) async {
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      var captureCount = 0;
+      addTearDown(signal.dispose);
+
+      await tester.pumpWidget(
+        _buildHarness(
+          enabled: true,
+          feedbackService: service,
+          signal: signal,
+          captureOverride: () async {
+            captureCount++;
+            return captureCount == 1 ? whitePng : bluePng;
+          },
+          pickScreenshotsOverride: () async => <Uint8List>[greenPng],
+        ),
+      );
+
+      // First screenshot -> pill says "Send feedback?".
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-pill')),
+        findsOneWidget,
+      );
+      expect(find.text('Send feedback?'), findsOneWidget);
+
+      // Second screenshot while pill is visible -> accumulates and updates label.
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Send 2 screenshots?'), findsOneWidget);
+
+      // Tap Share to open FeedbackSheet with both screenshots.
+      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-strip')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-0')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-1')),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Triaged automatically by a coding agent'),
+        findsOneWidget,
+      );
+      // Pill is dismissed once sheet opens.
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-pill')),
+        findsNothing,
+      );
+
+      // Tap first screenshot tile to open Redact editor and wait for PNG decode.
+      await tester.tap(find.byKey(const ValueKey('feedback-screenshot-tile-0')));
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      final canvasFinder = find.byKey(const ValueKey('redaction-canvas'));
+      expect(canvasFinder, findsOneWidget);
+      final center = tester.getCenter(canvasFinder);
+      await tester.dragFrom(center - const Offset(30, 0), const Offset(60, 0));
+      await tester.pump();
+
+      // Verify Undo & redraw.
+      await tester.tap(find.byKey(const ValueKey('redaction-undo')));
+      await tester.pump();
+      await tester.dragFrom(center - const Offset(20, 0), const Offset(40, 0));
+      await tester.pump();
+
+      await tester.tap(find.byKey(const ValueKey('redaction-done')));
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+
+      // Add a 3rd screenshot via the + Add tile.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('feedback-add-screenshot')),
+      );
+      await tester.tap(find.byKey(const ValueKey('feedback-add-screenshot')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-2')),
+        findsOneWidget,
+      );
+
+      // Remove the 2nd screenshot (bluePng), leaving redacted whitePng + greenPng.
+      await tester.tap(
+        find.byKey(const ValueKey('feedback-remove-screenshot-1')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-2')),
+        findsNothing,
+      );
+
+      // Compact diagnostics row: tap inline Preview button.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('feedback-diagnostics-expand')),
+      );
+      expect(find.text('Preview'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('feedback-diagnostics-expand')));
+      await tester.pumpAndSettle();
+      expect(find.text('Hide'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('feedback-diagnostics-preview')),
+        findsOneWidget,
+      );
+
+      await tester.enterText(
+        find.byKey(const ValueKey('feedback-message-field')),
+        'Cursor shifted after resize',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('feedback-contact-field')),
+        '@tester',
+      );
+      await tester.pump();
+
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('feedback-submit-button')),
+      );
+      await tester.tap(find.byKey(const ValueKey('feedback-submit-button')));
+      await tester.pumpAndSettle();
+
+      expect(service.submissions, hasLength(1));
+      final submitted = service.submissions.single;
+      expect(submitted.message, 'Cursor shifted after resize');
+      expect(submitted.contact, '@tester');
+      expect(submitted.deviceInfo, _FakeScreenshotSignal.defaultDeviceInfo);
+      expect(submitted.diagnostics, 'room=ready, nodes=1/1 online');
+      expect(submitted.screenshots, hasLength(2));
+      // First screenshot was redacted so it differs from the original whitePng.
+      expect(submitted.screenshots[0], isNot(equals(whitePng)));
+      // Second screenshot is the picked greenPng.
+      expect(submitted.screenshots[1], equals(greenPng));
+
+      // Confirmation toast shown.
+      expect(find.text('Feedback sent. Thank you!'), findsOneWidget);
+    },
+  );
+
+  testWidgets('toggling diagnostics OFF and removing screenshot omits them', (
+    tester,
+  ) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService();
+    addTearDown(signal.dispose);
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: true,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+    await tester.pumpAndSettle();
+
+    // Remove the single screenshot.
+    await tester.tap(
+      find.byKey(const ValueKey('feedback-remove-screenshot-0')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-tile-0')),
+      findsNothing,
+    );
+
+    // Toggle compact diagnostics Checkbox OFF -> inline Preview disappears.
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('feedback-diagnostics-switch')),
+    );
+    await tester.tap(find.byKey(const ValueKey('feedback-diagnostics-switch')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('feedback-diagnostics-expand')),
+      findsNothing,
+    );
+
+    await tester.enterText(
+      find.byKey(const ValueKey('feedback-message-field')),
+      'No diagnostics please',
+    );
+    await tester.pump();
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('feedback-submit-button')),
+    );
+    await tester.tap(find.byKey(const ValueKey('feedback-submit-button')));
+    await tester.pumpAndSettle();
+
+    expect(service.submissions, hasLength(1));
+    final submitted = service.submissions.single;
+    expect(submitted.message, 'No diagnostics please');
+    expect(submitted.deviceInfo, isNull);
+    expect(submitted.diagnostics, isNull);
+    expect(submitted.screenshots, isEmpty);
+  });
+
+  testWidgets('lock screen (enabled: false) suppresses and dismisses pill', (
+    tester,
+  ) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService();
+    addTearDown(signal.dispose);
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: false,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsNothing,
+    );
+
+    // Unlock, emit screenshot -> pill appears, then lock -> pill immediately hides.
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: true,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsOneWidget,
+    );
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: false,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('floating pill auto-dismisses after pillDuration', (tester) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService();
+    addTearDown(signal.dispose);
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: true,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsOneWidget,
+    );
+
+    await tester.pump(const Duration(seconds: 5));
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-pill')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('submit failure displays inline error without closing sheet', (
+    tester,
+  ) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService()
+      ..errorToThrow = const FeedbackException('Upstream unavailable');
+    addTearDown(signal.dispose);
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: true,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('feedback-message-field')),
+      'Test failure',
+    );
+    await tester.pump();
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('feedback-submit-button')),
+    );
+    await tester.tap(find.byKey(const ValueKey('feedback-submit-button')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('feedback-error-text')), findsOneWidget);
+    expect(find.text('Upstream unavailable'), findsOneWidget);
+  });
+
+  testWidgets(
+    'long-pressing dismiss pill inside MaterialApp.builder does not throw No Overlay',
+    (tester) async {
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      final navKey = GlobalKey<NavigatorState>();
+      addTearDown(signal.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          builder: (context, child) => FeedbackScreenshotHost(
+            enabled: true,
+            palette: AppPalette.tunn,
+            feedbackService: service,
+            screenshotSignal: signal,
+            navigatorKey: navKey,
+            captureOverride: () async => whitePng,
+            child: child ?? const SizedBox.shrink(),
+          ),
+          home: const Scaffold(body: Center(child: Text('Terminal content'))),
+        ),
+      );
+
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+
+      final dismiss = find.byKey(const ValueKey('feedback-pill-dismiss'));
+      expect(dismiss, findsOneWidget);
+
+      await tester.longPress(dismiss);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('allows submitting screenshot-only feedback without text', (
+    tester,
+  ) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService();
+    addTearDown(signal.dispose);
+
+    await tester.pumpWidget(
+      _buildHarness(
+        enabled: true,
+        feedbackService: service,
+        signal: signal,
+        captureOverride: () async => whitePng,
+      ),
+    );
+
+    signal.emitScreenshot();
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('feedback-submit-button')),
+    );
+    await tester.tap(find.byKey(const ValueKey('feedback-submit-button')));
+    await tester.pumpAndSettle();
+
+    expect(service.submissions, hasLength(1));
+    expect(service.submissions.single.message, isEmpty);
+    expect(service.submissions.single.screenshots, hasLength(1));
+  });
+}

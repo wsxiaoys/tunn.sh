@@ -26,6 +26,10 @@ import 'package:tunn_app/features/app_lock/presentation/lock_page.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/feedback/data/http_feedback_service.dart';
+import 'package:tunn_app/features/feedback/data/platform_feedback_bridge.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
+import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
@@ -242,6 +246,8 @@ class TunnApp extends StatefulWidget {
     this.latencyTracker,
     this.netcheckProbe,
     this.pingProbe,
+    this.feedbackService,
+    this.screenshotSignal,
     super.key,
   });
 
@@ -301,12 +307,24 @@ class TunnApp extends StatefulWidget {
   /// The per-node four-route probe the Room info page runs.
   final PingProbe? pingProbe;
 
+  /// Optional feedback upload service (defaults to [HttpFeedbackService]).
+  final FeedbackService? feedbackService;
+
+  /// Optional native screenshot signal (defaults to [PlatformFeedbackBridge]).
+  final ScreenshotSignal? screenshotSignal;
+
   @override
   State<TunnApp> createState() => _TunnAppState();
 }
 
 class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
   late final AppResumeCoordinator _resumeCoordinator;
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
+      GlobalKey<FeedbackScreenshotHostState>();
+  late final FeedbackService _defaultFeedbackService = HttpFeedbackService();
+  late final ScreenshotSignal _defaultScreenshotSignal =
+      PlatformFeedbackBridge();
 
   @override
   void initState() {
@@ -365,12 +383,33 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
     super.dispose();
   }
 
+  String _buildRedactedDiagnostics() {
+    final room = widget.roomController.room;
+    final totalNodes = room?.nodes.length ?? 0;
+    final onlineNodes = room?.nodes.where((n) => n.online).length ?? 0;
+    final sessions = widget.workspaceController.sessions.length;
+    final browserTabs = widget.browserWorkspace?.tabCount ?? 0;
+    return 'room=${widget.roomController.status.name}, '
+        'nodes=$onlineNodes/$totalNodes online, '
+        'sessions=$sessions, '
+        'browserTabs=$browserTabs';
+  }
+
+  void _openFeedback() {
+    unawaited(
+      _feedbackHostKey.currentState?.openFeedbackSheet(
+        captureCurrentScreen: true,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: widget.themeController,
       builder: (context, _) {
         return MaterialApp(
+          navigatorKey: _navigatorKey,
           title: 'tunn.sh',
           debugShowCheckedModeBanner: false,
           theme: AppTheme.build(
@@ -389,7 +428,21 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
             SystemChrome.setSystemUIOverlayStyle(overlayStyle);
             return AnnotatedRegion<SystemUiOverlayStyle>(
               value: overlayStyle,
-              child: child ?? const SizedBox.shrink(),
+              child: ListenableBuilder(
+                listenable: widget.lockController,
+                builder: (context, _) => FeedbackScreenshotHost(
+                  key: _feedbackHostKey,
+                  enabled: widget.lockController.isUnlocked,
+                  palette: widget.themeController.palette,
+                  feedbackService:
+                      widget.feedbackService ?? _defaultFeedbackService,
+                  screenshotSignal:
+                      widget.screenshotSignal ?? _defaultScreenshotSignal,
+                  navigatorKey: _navigatorKey,
+                  diagnosticsBuilder: _buildRedactedDiagnostics,
+                  child: child ?? const SizedBox.shrink(),
+                ),
+              ),
             );
           },
           home: ListenableBuilder(
@@ -430,6 +483,9 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 latencyTracker: widget.latencyTracker,
                 netcheckProbe: widget.netcheckProbe,
                 pingProbe: widget.pingProbe,
+                feedbackService: widget.feedbackService,
+                screenshotSignal: widget.screenshotSignal,
+                onSendFeedback: _openFeedback,
                 relayHostKey: widget.roomController.relay.hostKey,
               );
             },

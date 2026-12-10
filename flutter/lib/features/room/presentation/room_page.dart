@@ -30,6 +30,7 @@ class RoomPage extends StatelessWidget {
     required this.onOpenRoomInfo,
     required this.onLock,
     required this.onDisconnect,
+    this.onSendFeedback,
     this.sessionListenable,
     this.isSessionLive,
     this.onEndSession,
@@ -60,6 +61,7 @@ class RoomPage extends StatelessWidget {
   /// card is its only entry.
   final VoidCallback onOpenRoomInfo;
   final VoidCallback onLock;
+  final VoidCallback? onSendFeedback;
 
   /// Disconnects from the room, returning to the pre-connection onboarding
   /// screen. The shell tears down live sessions and browser tabs first.
@@ -81,6 +83,7 @@ class RoomPage extends StatelessWidget {
           controller: controller,
           hasOpenWork: hasOpenWork,
           onOpenAppearance: onOpenAppearance,
+          onSendFeedback: onSendFeedback,
           onLock: onLock,
           onDisconnect: onDisconnect,
           bodyOwnsInitialLoading: true,

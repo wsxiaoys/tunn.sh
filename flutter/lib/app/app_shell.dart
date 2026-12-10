@@ -23,6 +23,10 @@ import 'package:tunn_app/features/browser/presentation/browser_hub_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/demo/presentation/demo_terminal_page.dart';
+import 'package:tunn_app/features/feedback/data/http_feedback_service.dart';
+import 'package:tunn_app/features/feedback/data/platform_feedback_bridge.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
+import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_section.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
@@ -103,6 +107,9 @@ class AppShell extends StatefulWidget {
     this.latencyTracker,
     this.netcheckProbe,
     this.pingProbe,
+    this.feedbackService,
+    this.screenshotSignal,
+    this.onSendFeedback,
     this.relayHostKey = '',
     this.clock = DateTime.now,
     this.alertAutoDismissAfter = const Duration(seconds: 5),
@@ -170,6 +177,17 @@ class AppShell extends StatefulWidget {
   /// The per-node four-route probe the Room info page runs. Wired in
   /// `main.dart` and injectable for tests.
   final PingProbe? pingProbe;
+
+  /// Optional feedback upload service (defaults to [HttpFeedbackService] when
+  /// [AppShell] owns its own [FeedbackScreenshotHost]).
+  final FeedbackService? feedbackService;
+
+  /// Optional native screenshot signal (defaults to [PlatformFeedbackBridge]).
+  final ScreenshotSignal? screenshotSignal;
+
+  /// Optional parent-provided callback for opening the feedback sheet (used
+  /// when [TunnApp] mounts the top-level [FeedbackScreenshotHost]).
+  final VoidCallback? onSendFeedback;
 
   /// The relay's pinned `authorized_keys` line passed to the embedded engine,
   /// or `""` to accept any — the same trust the room refresh
@@ -271,6 +289,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
+  final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
+      GlobalKey<FeedbackScreenshotHostState>();
+  late final FeedbackService _defaultFeedbackService = HttpFeedbackService();
+  late final ScreenshotSignal _defaultScreenshotSignal =
+      PlatformFeedbackBridge();
 
   @override
   void initState() {
@@ -719,7 +742,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
+    final content = ListenableBuilder(
       listenable: Listenable.merge([
         widget.roomController,
         _inboxCoordinator,
@@ -766,6 +789,52 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         }
       },
     );
+
+    // When TunnApp already mounts a top-level FeedbackScreenshotHost above the
+    // Navigator, avoid nesting a second listener/host here.
+    if (FeedbackScreenshotHost.maybeOf(context) != null) {
+      return content;
+    }
+
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        widget.lockController,
+        widget.themeController,
+      ]),
+      builder: (context, _) => FeedbackScreenshotHost(
+        key: _feedbackHostKey,
+        enabled: widget.lockController.isUnlocked,
+        palette: widget.themeController.palette,
+        feedbackService: widget.feedbackService ?? _defaultFeedbackService,
+        screenshotSignal: widget.screenshotSignal ?? _defaultScreenshotSignal,
+        diagnosticsBuilder: _buildRedactedDiagnostics,
+        child: content,
+      ),
+    );
+  }
+
+  String _buildRedactedDiagnostics() {
+    final room = widget.roomController.room;
+    final totalNodes = room?.nodes.length ?? 0;
+    final onlineNodes = room?.nodes.where((n) => n.online).length ?? 0;
+    final sessions = widget.workspaceController.sessions.length;
+    return 'room=${widget.roomController.status.name}, '
+        'nodes=$onlineNodes/$totalNodes online, '
+        'sessions=$sessions, '
+        'browserTabs=${_browserWorkspace.tabCount}';
+  }
+
+  void _openFeedback() {
+    final parentCallback = widget.onSendFeedback;
+    if (parentCallback != null) {
+      parentCallback();
+      return;
+    }
+    final host =
+        _feedbackHostKey.currentState ?? FeedbackScreenshotHost.maybeOf(context);
+    if (host != null) {
+      unawaited(host.openFeedbackSheet(captureCurrentScreen: true));
+    }
   }
 
   Widget _roomPage(RoomController controller) {
@@ -785,6 +854,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             palette: widget.themeController.palette,
             onOpenTerminal: _openTerminal,
             onOpenAppearance: _openAppearance,
+            onSendFeedback: _openFeedback,
             onOpenRoomInfo: () => unawaited(_openRoomInfo()),
             onLock: _lock,
             onDisconnect: _disconnect,
@@ -797,6 +867,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               palette: widget.themeController.palette,
               onOpenBrowser: () => unawaited(_openBrowser()),
               onOpenAppearance: _openAppearance,
+              onSendFeedback: _openFeedback,
               onLock: _lock,
               onDisconnect: _disconnect,
               focusAddress: _navigationCoordinator.pendingBrowserHubFocus,
@@ -893,6 +964,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onOpenItem: _onOpenInboxItem,
       onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
       onOpenAppearance: _openAppearance,
+      onSendFeedback: _openFeedback,
       onLock: _lock,
       onDisconnect: _disconnect,
       showPushDeniedHint: showDeniedHint,

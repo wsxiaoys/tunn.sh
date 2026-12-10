@@ -30,6 +30,7 @@ class InboxPage extends StatefulWidget {
     required this.onOpenAppearance,
     required this.onLock,
     required this.onDisconnect,
+    this.onSendFeedback,
     this.showPushDeniedHint = false,
     this.onOpenPushSettings,
     this.onDismissPushDeniedHint,
@@ -56,6 +57,7 @@ class InboxPage extends StatefulWidget {
   final VoidCallback onOpenAppearance;
   final VoidCallback onLock;
   final VoidCallback onDisconnect;
+  final VoidCallback? onSendFeedback;
 
   /// True when iOS push authorization is denied and the passive hint has not
   /// been dismissed.
@@ -136,6 +138,7 @@ class _InboxPageState extends State<InboxPage> {
                 controller: widget.controller,
                 hasOpenWork: widget.hasOpenWork,
                 onOpenAppearance: widget.onOpenAppearance,
+                onSendFeedback: widget.onSendFeedback,
                 onLock: widget.onLock,
                 onDisconnect: widget.onDisconnect,
                 bodyOwnsInitialLoading: true,
