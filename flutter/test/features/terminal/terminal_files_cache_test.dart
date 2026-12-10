@@ -1,14 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -20,155 +16,25 @@ const String _cwd = '/home/u/project';
 SftpEntry _file(String path, String name) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.file);
 
-/// A session double whose cwd, commands and SFTP session the test controls.
-class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
-  _FakeAuxSession(this.sftp);
+class _FakeSftp extends FakeSftpSession {
+  _FakeSftp({required super.home, required super.tree});
 
-  final _FakeSftp sftp;
-  String? cwdValue;
-  final Map<String, ExecOutput> execResults = {};
-  final List<String> commands = <String>[];
-  final Completer<void> _done = Completer<void>();
-
-  @override
-  Stream<List<int>> get stdout => const Stream.empty();
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> close() async {
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-  }
-
-  @override
-  Future<TermState?> fetchState() async => TermState(cwd: cwdValue ?? '');
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async => null;
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async {
-    commands.add(command);
-    return execResults[command] ??
-        const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-  }
-
-  @override
-  Future<SftpSession> openSftp() async => sftp;
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-}
-
-class _FakeSftp implements SftpSession {
-  _FakeSftp({required this.home, required this.tree});
-
-  final String home;
-  final Map<String, List<SftpEntry>> tree;
-  final Map<String, int> listCalls = {};
   int resolveCalls = 0;
-  int closeCount = 0;
   bool failList = false;
 
   @override
   Future<List<SftpEntry>> list(String path) async {
-    listCalls[path] = (listCalls[path] ?? 0) + 1;
     if (failList) {
+      listCalls[path] = (listCalls[path] ?? 0) + 1;
       throw StateError('list failed: $path');
     }
-    final entries = tree[path];
-    if (entries == null) {
-      throw StateError('No such directory: $path');
-    }
-    return List.of(entries);
-  }
-
-  @override
-  Future<SftpEntry?> stat(String path) async {
-    if (tree.containsKey(path)) {
-      return SftpEntry(
-        name: path == '/' ? '/' : path.split('/').last,
-        path: path,
-        kind: SftpEntryKind.directory,
-      );
-    }
-    for (final entries in tree.values) {
-      for (final entry in entries) {
-        if (entry.path == path) {
-          return entry;
-        }
-      }
-    }
-    return null;
+    return super.list(path);
   }
 
   @override
   Future<String> resolve(String path) async {
     resolveCalls += 1;
-    return path == '.' ? home : path;
-  }
-
-  @override
-  Future<Uint8List> read(
-    String path, {
-    void Function(int bytesRead, int? total)? onProgress,
-  }) async {
-    return Uint8List(0);
-  }
-
-  @override
-  Future<void> write(
-    String path,
-    Stream<Uint8List> data,
-    int length, {
-    void Function(int bytesSent)? onProgress,
-  }) async {}
-
-  @override
-  Future<void> makeDirectory(String path) async {}
-
-  @override
-  Future<void> rename(String from, String to) async {}
-
-  @override
-  Future<void> delete(SftpEntry entry) async {}
-
-  @override
-  Future<void> close() async {
-    closeCount += 1;
+    return super.resolve(path);
   }
 }
 
@@ -723,9 +589,20 @@ void main() {
   });
 
   group('TerminalSessionController prefetch', () {
+    ControllableAuxSession auxSession(_FakeSftp sftp, String cwd) =>
+        ControllableAuxSession(
+          state: TermState(cwd: cwd),
+          sftpSession: sftp,
+          defaultExecOutput: const ExecOutput(
+            stdout: '',
+            stderr: '',
+            exitCode: 1,
+          ),
+        );
+
     test('a cwd change triggers a debounced prefetch', () async {
       final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
-      final session = _FakeAuxSession(sftp)..cwdValue = '/repo';
+      final session = auxSession(sftp, '/repo');
       session.execResults[statusCmd('/repo')] = const ExecOutput(
         stdout: '/repo\u0000## main\u0000',
         stderr: '',
@@ -750,7 +627,7 @@ void main() {
 
     test('rapid cwd changes debounce to the final folder', () async {
       final sftp = _FakeSftp(home: '/home/u', tree: {'/a': [], '/b': []});
-      final session = _FakeAuxSession(sftp)..cwdValue = '/a';
+      final session = auxSession(sftp, '/a');
       for (final dir in ['/a', '/b']) {
         session.execResults[statusCmd(dir)] = ExecOutput(
           stdout: '$dir\u0000## main\u0000',
@@ -766,7 +643,7 @@ void main() {
 
       await controller.connect();
       await Future<void>.delayed(const Duration(milliseconds: 20));
-      session.cwdValue = '/b';
+      session.state = const TermState(cwd: '/b');
       await Future<void>.delayed(const Duration(milliseconds: 20));
       await Future<void>.delayed(const Duration(milliseconds: 140));
 
@@ -776,7 +653,7 @@ void main() {
 
     test('disconnect closes the shared sftp and clears the cache', () async {
       final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
-      final session = _FakeAuxSession(sftp)..cwdValue = '/repo';
+      final session = auxSession(sftp, '/repo');
       session.execResults[statusCmd('/repo')] = const ExecOutput(
         stdout: '/repo\u0000## main\u0000',
         stderr: '',
@@ -801,7 +678,7 @@ void main() {
 
     test('a pending prefetch is dropped on disconnect', () async {
       final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
-      final session = _FakeAuxSession(sftp)..cwdValue = '/repo';
+      final session = auxSession(sftp, '/repo');
       session.execResults[statusCmd('/repo')] = const ExecOutput(
         stdout: '/repo\u0000## main\u0000',
         stderr: '',
@@ -824,7 +701,7 @@ void main() {
 }
 
 TerminalSessionController _controllerFor(
-  _FakeAuxSession session, {
+  ControllableAuxSession session, {
   Duration debounce = const Duration(milliseconds: 1200),
 }) {
   return TerminalSessionController(

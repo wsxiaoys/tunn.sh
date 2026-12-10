@@ -1,18 +1,13 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
@@ -37,120 +32,106 @@ class _NoopWakelock extends WakelockPlusPlatformInterface {
   Future<bool> get enabled async => false;
 }
 
-class _FakeSftp implements SftpSession {
-  _FakeSftp({required this.home, required this.tree, required this.files});
-
-  final String home;
-  final Map<String, List<SftpEntry>> tree;
-  final Map<String, Uint8List> files;
-
-  @override
-  Future<String> resolve(String path) async => path == '.' ? home : path;
-
-  @override
-  Future<List<SftpEntry>> list(String path) async =>
-      tree[path] ?? const <SftpEntry>[];
-
-  @override
-  Future<Uint8List> read(
-    String path, {
-    void Function(int bytesRead, int? total)? onProgress,
-  }) async {
-    final bytes = files[path];
-    if (bytes == null) {
-      throw StateError('Missing file: $path');
-    }
-    return bytes;
-  }
-
-  @override
-  Future<SftpEntry?> stat(String path) async => null;
-
-  @override
-  Future<void> write(
-    String path,
-    Stream<Uint8List> data,
-    int length, {
-    void Function(int bytesSent)? onProgress,
-  }) async {}
-
-  @override
-  Future<void> makeDirectory(String path) async {}
-
-  @override
-  Future<void> delete(SftpEntry entry) async {}
-
-  @override
-  Future<void> rename(String from, String to) async {}
-
-  @override
-  Future<void> close() async {}
-}
-
-class _AuxTerminalSession extends TrackableTerminalSession
-    implements SshSessionAux {
-  _AuxTerminalSession({
-    required this.sftp,
-    required this.cwd,
-    this.execResults = const {},
-  });
-
-  final SftpSession sftp;
-  final String cwd;
-  final Map<String, ExecOutput> execResults;
-
-  @override
-  Future<TermState?> fetchState() async => TermState(cwd: cwd);
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async => TermState(cwd: this.cwd);
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async {
-    return execResults[command] ??
-        const ExecOutput(stdout: '', stderr: '', exitCode: 0);
-  }
-
-  @override
-  Future<SftpSession> openSftp() async => sftp;
-}
-
-class _MapTerminalRepository implements SshTerminalRepository {
-  _MapTerminalRepository(this._sessionsByHostId);
-
-  final Map<String, SshTerminalSession> _sessionsByHostId;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-  }) async {
-    return _sessionsByHostId[host.id] ?? TrackableTerminalSession();
-  }
-}
+const String _testRepo = '/home/u/repo';
 
 SftpEntry _fileEntry(String path, String name, {int size = 100}) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.file, size: size);
+
+ControllableAuxSession buildRepoSession({bool includeFiles = true}) {
+  const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
+  final sftp = FakeSftpSession(
+    home: '/home/u',
+    tree: includeFiles
+        ? {
+            _testRepo: [_fileEntry('$_testRepo/main.dart', 'main.dart')],
+          }
+        : const {},
+    files: includeFiles
+        ? {
+            '$_testRepo/main.dart': Uint8List.fromList(
+              utf8.encode('void main() {\n  final a = 1;\n  final b = 2;\n}\n'),
+            ),
+          }
+        : const {},
+    listMissingAsEmpty: true,
+  );
+  return ControllableAuxSession(
+    state: const TermState(cwd: _testRepo),
+    sftpSession: sftp,
+  )..execResults.addAll({
+    statusCmd(_testRepo): const ExecOutput(
+      stdout: '$_testRepo\x00 M lib/app.dart\x00',
+      stderr: '',
+      exitCode: 0,
+    ),
+    diffCmd(_testRepo, change, staged: false): const ExecOutput(
+      stdout: _sampleDiff,
+      stderr: '',
+      exitCode: 0,
+    ),
+  });
+}
+
+void setMobileViewport(
+  WidgetTester tester, [
+  Size size = const Size(390, 844),
+]) {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(() {
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+}
+
+Future<void> addDiffComment(
+  WidgetTester tester,
+  int rawIndex,
+  String text,
+) async {
+  await tester.tap(find.byKey(TerminalDiffView.diffLineKeyFor(rawIndex)));
+  await tester.pumpAndSettle();
+  expect(find.byKey(TerminalDiffView.inlineCommentPopoverKey), findsOneWidget);
+  await tester.enterText(
+    find.byKey(TerminalDiffView.inlineCommentInputKey),
+    text,
+  );
+  await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
+  await tester.pumpAndSettle();
+}
+
+Future<void> addFileLineComment(
+  WidgetTester tester,
+  int line,
+  String text, {
+  String? expectedTargetLabel,
+}) async {
+  await tester.tap(find.byKey(TerminalFileViewer.codeLineGutterKeyFor(line)));
+  await tester.pumpAndSettle();
+  if (expectedTargetLabel != null) {
+    expect(
+      find.byKey(TerminalFileViewer.inlineCommentPopoverKey),
+      findsOneWidget,
+    );
+    expect(find.text(expectedTargetLabel), findsOneWidget);
+  }
+  await tester.enterText(
+    find.byKey(TerminalFileViewer.inlineCommentInputKey),
+    text,
+  );
+  await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
+  await tester.pumpAndSettle();
+}
+
+Future<void> closeFilesPanel(WidgetTester tester) async {
+  await tester.tap(
+    find.descendant(
+      of: find.byType(TerminalFilesPanel),
+      matching: find.byTooltip('Close'),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
 
 class _TestDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
   _TestDevPreviewBridge({required this.initialUrl});
@@ -523,12 +504,7 @@ Specific detail sentence here.
     testWidgets(
       'tap added/removed/context lines and hunk header, edit in tray, and send formatted prompt',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
+        setMobileViewport(tester);
 
         String? sentPrompt;
         int? sentCount;
@@ -564,20 +540,11 @@ Specific detail sentence here.
         await tester.pumpAndSettle();
 
         // Tap added line -> add comment.
-        await tester.tap(
-          find.byKey(TerminalDiffView.diffLineKeyFor(addedLine.rawIndex)),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(TerminalDiffView.inlineCommentPopoverKey),
-          findsOneWidget,
-        );
-        await tester.enterText(
-          find.byKey(TerminalDiffView.inlineCommentInputKey),
+        await addDiffComment(
+          tester,
+          addedLine.rawIndex,
           'Use Duration instead of int',
         );
-        await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
 
         // Inline comment indicator appears on that diff line and tray trigger shows 1 comment.
         expect(
@@ -589,28 +556,14 @@ Specific detail sentence here.
         expect(find.text('1 comment'), findsOneWidget);
 
         // Tap removed line -> add comment.
-        await tester.tap(
-          find.byKey(TerminalDiffView.diffLineKeyFor(removedLine.rawIndex)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalDiffView.inlineCommentInputKey),
+        await addDiffComment(
+          tester,
+          removedLine.rawIndex,
           'Keep legacy default for v1',
         );
-        await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
 
         // Tap hunk header -> add hunk comment.
-        await tester.tap(
-          find.byKey(TerminalDiffView.diffLineKeyFor(hunkLine.rawIndex)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalDiffView.inlineCommentInputKey),
-          'Split config fields',
-        );
-        await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
+        await addDiffComment(tester, hunkLine.rawIndex, 'Split config fields');
 
         expect(find.text('3 comments'), findsOneWidget);
 
@@ -669,12 +622,7 @@ Specific detail sentence here.
     testWidgets(
       'code viewer: tap line gutter -> inline indicator -> selection Comment -> Send to agent',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
+        setMobileViewport(tester);
 
         String? sentPrompt;
         int? sentCount;
@@ -705,22 +653,12 @@ Specific detail sentence here.
         await tester.pumpAndSettle();
 
         // Tap line 2 gutter number.
-        await tester.tap(
-          find.byKey(TerminalFileViewer.codeLineGutterKeyFor(2)),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(TerminalFileViewer.inlineCommentPopoverKey),
-          findsOneWidget,
-        );
-        expect(find.text('~/repo/lib/main.dart:L2'), findsOneWidget);
-
-        await tester.enterText(
-          find.byKey(TerminalFileViewer.inlineCommentInputKey),
+        await addFileLineComment(
+          tester,
+          2,
           'Make retries configurable',
+          expectedTargetLabel: '~/repo/lib/main.dart:L2',
         );
-        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
 
         expect(
           find.byKey(TerminalFileViewer.codeLineCommentIndicatorKeyFor(2)),
@@ -778,12 +716,7 @@ Specific detail sentence here.
     testWidgets(
       'markdown viewer: selection context menu Comment resolves heading and sends to agent',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
+        setMobileViewport(tester);
 
         String? sentPrompt;
         int? sentCount;
@@ -866,7 +799,7 @@ Specific detail sentence here.
     >
     pumpPage(
       WidgetTester tester, {
-      required Map<String, SshTerminalSession> sessions,
+      required SshTerminalSession session,
       String initialHostId = 'node-a',
       Size size = const Size(390, 844),
       TerminalDevPreviewBridgeFactory? devPreviewBridgeFactory,
@@ -874,17 +807,12 @@ Specific detail sentence here.
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
       final workspace = TerminalWorkspaceController(
-        _MapTerminalRepository(sessions),
+        ImmediateTerminalRepository(session),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost(initialHostId));
 
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() {
-        tester.view.resetPhysicalSize();
-        tester.view.resetDevicePixelRatio();
-      });
+      setMobileViewport(tester, size);
 
       await tester.pumpWidget(
         MediaQuery(
@@ -908,37 +836,9 @@ Specific detail sentence here.
       'float/restore persists comments on File & Diff, shows PiP comment badge, '
       'preserves unique IDs after delete+add, and sends to agent end-to-end',
       (tester) async {
-        const repo = '/home/u/repo';
-        const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
-        final sftp = _FakeSftp(
-          home: '/home/u',
-          tree: {
-            repo: [_fileEntry('$repo/main.dart', 'main.dart')],
-          },
-          files: {
-            '$repo/main.dart': Uint8List.fromList(
-              utf8.encode('void main() {\n  final a = 1;\n  final b = 2;\n}\n'),
-            ),
-          },
-        );
-        final aux = _AuxTerminalSession(
-          sftp: sftp,
-          cwd: repo,
-          execResults: {
-            statusCmd(repo): const ExecOutput(
-              stdout: '$repo\x00 M lib/app.dart\x00',
-              stderr: '',
-              exitCode: 0,
-            ),
-            diffCmd(repo, change, staged: false): const ExecOutput(
-              stdout: _sampleDiff,
-              stderr: '',
-              exitCode: 0,
-            ),
-          },
-        );
+        final aux = buildRepoSession();
 
-        await pumpPage(tester, sessions: {'node-a': aux});
+        await pumpPage(tester, session: aux);
 
         // 1) Open Files -> main.dart, add 2 comments on lines 2 & 3, float it.
         await tester.tap(find.byTooltip('Files'));
@@ -946,27 +846,8 @@ Specific detail sentence here.
         await tester.tap(find.text('main.dart'));
         await tester.pumpAndSettle();
 
-        await tester.tap(
-          find.byKey(TerminalFileViewer.codeLineGutterKeyFor(2)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalFileViewer.inlineCommentInputKey),
-          'Rename a',
-        );
-        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
-
-        await tester.tap(
-          find.byKey(TerminalFileViewer.codeLineGutterKeyFor(3)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalFileViewer.inlineCommentInputKey),
-          'Rename b',
-        );
-        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
+        await addFileLineComment(tester, 2, 'Rename a');
+        await addFileLineComment(tester, 3, 'Rename b');
 
         // Float file viewer.
         await tester.tap(
@@ -975,19 +856,13 @@ Specific detail sentence here.
         await tester.pumpAndSettle();
 
         // Dismiss Files panel to inspect floating dock.
-        await tester.tap(
-          find.descendant(
-            of: find.byType(TerminalFilesPanel),
-            matching: find.byTooltip('Close'),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await closeFilesPanel(tester);
 
         // Expand edge handle -> PiP card displays comment count badge "2".
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
 
-        final fileItemId = TerminalFloatingItem.idFor('$repo/main.dart');
+        final fileItemId = TerminalFloatingItem.idFor('$_testRepo/main.dart');
         final badgeFinder = find.byKey(
           TerminalFloatingDock.cardCommentBadgeKeyFor(fileItemId),
         );
@@ -1014,16 +889,7 @@ Specific detail sentence here.
         // Close tray and add a new comment on line 1 (should get comment-3, not collide with comment-2).
         await tester.tap(find.byTooltip('Collapse comments'));
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(TerminalFileViewer.codeLineGutterKeyFor(1)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalFileViewer.inlineCommentInputKey),
-          'Add return type',
-        );
-        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
+        await addFileLineComment(tester, 1, 'Add return type');
 
         // Open tray and verify both comment-2 and comment-3 exist with unique remove keys.
         await tester.tap(find.byKey(TerminalFileViewer.commentsTrayTriggerKey));
@@ -1069,31 +935,13 @@ Specific detail sentence here.
       'float/restore persists comments on Git Diff, shows PiP comment badge, '
       'and sends formatted diff prompt to agent end-to-end',
       (tester) async {
-        const repo = '/home/u/repo';
-        const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
-        final sftp = _FakeSftp(home: '/home/u', tree: {}, files: {});
-        final aux = _AuxTerminalSession(
-          sftp: sftp,
-          cwd: repo,
-          execResults: {
-            statusCmd(repo): const ExecOutput(
-              stdout: '$repo\x00 M lib/app.dart\x00',
-              stderr: '',
-              exitCode: 0,
-            ),
-            diffCmd(repo, change, staged: false): const ExecOutput(
-              stdout: _sampleDiff,
-              stderr: '',
-              exitCode: 0,
-            ),
-          },
-        );
+        final aux = buildRepoSession(includeFiles: false);
         final parsed = parseUnifiedDiffLines(_sampleDiff);
         final addedLine = parsed.firstWhere(
           (l) => l.kind == DiffLineKind.added,
         );
 
-        await pumpPage(tester, sessions: {'node-a': aux});
+        await pumpPage(tester, session: aux);
 
         // Open Files -> Changes -> lib/app.dart diff.
         await tester.tap(find.byTooltip('Files'));
@@ -1105,16 +953,7 @@ Specific detail sentence here.
         expect(find.byType(TerminalDiffView), findsOneWidget);
 
         // Add comment on added line, then float diff viewer.
-        await tester.tap(
-          find.byKey(TerminalDiffView.diffLineKeyFor(addedLine.rawIndex)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalDiffView.inlineCommentInputKey),
-          'Use Duration here',
-        );
-        await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
+        await addDiffComment(tester, addedLine.rawIndex, 'Use Duration here');
 
         await tester.tap(
           find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
@@ -1122,19 +961,13 @@ Specific detail sentence here.
         await tester.pumpAndSettle();
 
         // Dismiss Files panel, expand dock -> verify PiP comment badge "1".
-        await tester.tap(
-          find.descendant(
-            of: find.byType(TerminalFilesPanel),
-            matching: find.byTooltip('Close'),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await closeFilesPanel(tester);
 
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
 
         final diffItemId = TerminalFloatingItem.idForDiff(
-          '$repo/lib/app.dart',
+          '$_testRepo/lib/app.dart',
           staged: false,
         );
         final badgeFinder = find.byKey(
@@ -1185,35 +1018,7 @@ Specific detail sentence here.
     testWidgets(
       'restored floated File and Diff sync added/edited/deleted comments on Back',
       (tester) async {
-        const repo = '/home/u/repo';
-        const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
-        final sftp = _FakeSftp(
-          home: '/home/u',
-          tree: {
-            repo: [_fileEntry('$repo/main.dart', 'main.dart')],
-          },
-          files: {
-            '$repo/main.dart': Uint8List.fromList(
-              utf8.encode('void main() {\n  final a = 1;\n  final b = 2;\n}\n'),
-            ),
-          },
-        );
-        final aux = _AuxTerminalSession(
-          sftp: sftp,
-          cwd: repo,
-          execResults: {
-            statusCmd(repo): const ExecOutput(
-              stdout: '$repo\x00 M lib/app.dart\x00',
-              stderr: '',
-              exitCode: 0,
-            ),
-            diffCmd(repo, change, staged: false): const ExecOutput(
-              stdout: _sampleDiff,
-              stderr: '',
-              exitCode: 0,
-            ),
-          },
-        );
+        final aux = buildRepoSession();
         final parsed = parseUnifiedDiffLines(_sampleDiff);
         final addedLine = parsed.firstWhere(
           (l) => l.kind == DiffLineKind.added,
@@ -1222,23 +1027,14 @@ Specific detail sentence here.
           (l) => l.kind == DiffLineKind.removed,
         );
 
-        await pumpPage(tester, sessions: {'node-a': aux});
+        await pumpPage(tester, session: aux);
 
         // Float main.dart with 1 comment.
         await tester.tap(find.byTooltip('Files'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('main.dart'));
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(TerminalFileViewer.codeLineGutterKeyFor(2)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalFileViewer.inlineCommentInputKey),
-          'Initial file comment',
-        );
-        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
+        await addFileLineComment(tester, 2, 'Initial file comment');
         await tester.tap(
           find.byKey(const ValueKey('terminal-file-viewer-minimize')),
         );
@@ -1249,33 +1045,22 @@ Specific detail sentence here.
         await tester.pumpAndSettle();
         await tester.tap(find.text('app.dart'));
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(TerminalDiffView.diffLineKeyFor(addedLine.rawIndex)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalDiffView.inlineCommentInputKey),
+        await addDiffComment(
+          tester,
+          addedLine.rawIndex,
           'Initial diff comment',
         );
-        await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
         );
         await tester.pumpAndSettle();
 
         // Close Files panel.
-        await tester.tap(
-          find.descendant(
-            of: find.byType(TerminalFilesPanel),
-            matching: find.byTooltip('Close'),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await closeFilesPanel(tester);
 
-        final fileItemId = TerminalFloatingItem.idFor('$repo/main.dart');
+        final fileItemId = TerminalFloatingItem.idFor('$_testRepo/main.dart');
         final diffItemId = TerminalFloatingItem.idForDiff(
-          '$repo/lib/app.dart',
+          '$_testRepo/lib/app.dart',
           staged: false,
         );
 
@@ -1300,16 +1085,7 @@ Specific detail sentence here.
         await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
         await tester.pumpAndSettle();
 
-        await tester.tap(
-          find.byKey(TerminalFileViewer.codeLineGutterKeyFor(3)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalFileViewer.inlineCommentInputKey),
-          'Second file comment',
-        );
-        await tester.tap(find.byKey(TerminalFileViewer.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
+        await addFileLineComment(tester, 3, 'Second file comment');
 
         await tester.tap(find.byTooltip('Back'));
         await tester.pumpAndSettle();
@@ -1330,16 +1106,11 @@ Specific detail sentence here.
           find.byKey(TerminalFloatingDock.cardKeyFor(diffItemId)),
         );
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(TerminalDiffView.diffLineKeyFor(removedLine.rawIndex)),
-        );
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(TerminalDiffView.inlineCommentInputKey),
+        await addDiffComment(
+          tester,
+          removedLine.rawIndex,
           'Second diff comment',
         );
-        await tester.tap(find.byKey(TerminalDiffView.inlineCommentSubmitKey));
-        await tester.pumpAndSettle();
 
         await tester.tap(find.byKey(TerminalDiffView.commentsTrayTriggerKey));
         await tester.pumpAndSettle();
@@ -1377,12 +1148,15 @@ Specific detail sentence here.
     testWidgets(
       'restored floated Dev Preview syncs PiP comment badge on Back and Send to Agent',
       (tester) async {
-        final sftp = _FakeSftp(home: '/home/u', tree: {}, files: {});
-        final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u');
+        final sftp = FakeSftpSession(home: '/home/u', listMissingAsEmpty: true);
+        final aux = ControllableAuxSession(
+          state: const TermState(cwd: '/home/u'),
+          sftpSession: sftp,
+        );
 
         final (:workspace, themeController: _) = await pumpPage(
           tester,
-          sessions: {'node-a': aux},
+          session: aux,
           devPreviewBridgeFactory:
               ({required initialUrl, required onUrlChanged}) =>
                   _TestDevPreviewBridge(initialUrl: initialUrl),

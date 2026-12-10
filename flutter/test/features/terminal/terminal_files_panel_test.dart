@@ -295,48 +295,37 @@ void main() {
       expect((eye.dx - insert.dx).abs(), lessThan(0.5));
     });
 
-    testWidgets('keeps the shared sftp open across panel opens and closes', (
-      tester,
-    ) async {
-      final sftp = _FakeSftp(
-        home: '/home/u',
-        tree: {
-          '/home/u': [_file('/home/u/README.md', 'README.md')],
-        },
-      );
-      final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
-      addTearDown(session.dispose);
+    testWidgets(
+      'keeps the shared sftp open across panel opens and closes, and closes it on dispose',
+      (tester) async {
+        final sftp = _FakeSftp(
+          home: '/home/u',
+          tree: {
+            '/home/u': [_file('/home/u/README.md', 'README.md')],
+          },
+        );
+        final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+        // No addTearDown: this test disposes the session itself.
 
-      await _pumpPanel(tester, session: session);
-      expect(session.sftpOpens, 1);
+        await _pumpPanel(tester, session: session);
+        expect(session.sftpOpens, 1);
 
-      await tester.pumpWidget(const SizedBox());
-      await tester.pumpAndSettle();
-      // The session cache owns the SFTP session; closing the panel leaves it up.
-      expect(sftp.closeCount, 0);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpAndSettle();
+        // The session cache owns the SFTP session; closing the panel leaves it up.
+        expect(sftp.closeCount, 0);
 
-      await _pumpPanel(tester, session: session);
-      expect(session.sftpOpens, 1); // reused, not reopened
-      expect(sftp.closeCount, 0);
-    });
+        await _pumpPanel(tester, session: session);
+        expect(session.sftpOpens, 1); // reused, not reopened
+        expect(sftp.closeCount, 0);
 
-    testWidgets('closes the shared sftp only when the terminal is disposed', (
-      tester,
-    ) async {
-      final sftp = _FakeSftp(home: '/home/u', tree: {'/home/u': []});
-      final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
-      // No addTearDown: this test disposes the session itself.
-
-      await _pumpPanel(tester, session: session);
-      expect(session.sftpOpens, 1);
-      expect(sftp.closeCount, 0);
-
-      await tester.pumpWidget(const SizedBox());
-      await tester.pumpAndSettle();
-      session.dispose();
-      await tester.pump();
-      expect(sftp.closeCount, 1);
-    });
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpAndSettle();
+        session.dispose();
+        await tester.pump();
+        expect(sftp.closeCount, 1);
+      },
+    );
   });
 
   group('warm cache', () {
@@ -488,44 +477,6 @@ void main() {
       expect(find.text('new.txt'), findsOneWidget);
     });
 
-    testWidgets('opens a unified diff when a changed file is tapped', (
-      tester,
-    ) async {
-      const cwd = '/repo';
-      const change = GitChange(x: ' ', y: 'M', path: 'a.txt');
-      const diff = '@@ -1 +1 @@\n-old\n+new\n';
-      final sftp = _FakeSftp(home: '/repo', tree: {cwd: []});
-      final session = _FakeFilesSession(
-        sftp: sftp,
-        cwdValue: cwd,
-        execResults: {
-          statusCmd(cwd): const ExecOutput(
-            stdout: '/repo\u0000## main\u0000 M a.txt\u0000',
-            stderr: '',
-            exitCode: 0,
-          ),
-          diffCmd(cwd, change, staged: false): const ExecOutput(
-            stdout: diff,
-            stderr: '',
-            exitCode: 0,
-          ),
-        },
-      );
-      addTearDown(session.dispose);
-
-      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
-      await tester.tap(find.text('a.txt'));
-      await tester.pumpAndSettle();
-
-      // #777 renders the +/- sign in the gutter and the line body without its
-      // prefix, so the prefixed line is no longer one Text.
-      expect(find.text('@@ -1 +1 @@'), findsOneWidget);
-      expect(find.text('old'), findsOneWidget);
-      expect(find.text('new'), findsOneWidget);
-      expect(find.text('-old'), findsNothing);
-      expect(find.text('+new'), findsNothing);
-    });
-
     _FakeFilesSession slowDiffSession(
       GitChange change,
       Completer<ExecOutput> diff,
@@ -578,8 +529,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('terminal-diff-loading')), findsNothing);
+      // #777 renders the +/- sign in the gutter and the line body without its
+      // prefix, so the prefixed line is no longer one Text.
+      expect(find.text('@@ -1 +1 @@'), findsOneWidget);
       expect(find.text('old'), findsOneWidget);
       expect(find.text('new'), findsOneWidget);
+      expect(find.text('-old'), findsNothing);
+      expect(find.text('+new'), findsNothing);
     });
 
     testWidgets('a diff that lands after Back does not reopen the view', (
