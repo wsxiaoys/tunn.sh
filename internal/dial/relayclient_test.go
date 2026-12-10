@@ -1008,71 +1008,62 @@ func (c *trackingCloser) Close() error {
 	return nil
 }
 
-// TestSetupClosesLateCloserOnCancel verifies that if fn completes with a valid
-// io.Closer after the caller already cancelled ctx, setup closes it instead of
-// leaking it.
-func TestSetupClosesLateCloserOnCancel(t *testing.T) {
+// TestSetupClosesLateCloser verifies that if fn completes with a valid
+// io.Closer after the caller's context is cancelled or times out, setup closes
+// it instead of leaking it.
+func TestSetupClosesLateCloser(t *testing.T) {
 	t.Parallel()
-	pool := newTestPool(t)
-	c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "gpu.tunn", Port: "22", Pool: pool})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	closer := newTrackingCloser()
-
-	go func() {
-		<-entered
-		cancel()
-	}()
-	v, err := setup(c, ctx, nil, func() (*trackingCloser, error) {
-		close(entered)
-		<-release
-		return closer, nil
-	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("setup err = %v, want context.Canceled", err)
+	cases := []struct {
+		name    string
+		timeout time.Duration // 0 => cancel after fn starts
+		wantErr error
+	}{
+		{"cancel", 0, context.Canceled},
+		{"timeout", 20 * time.Millisecond, context.DeadlineExceeded},
 	}
-	if v != nil {
-		t.Fatalf("setup returned non-nil value on cancel: %v", v)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pool := newTestPool(t)
+			c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "gpu.tunn", Port: "22", Pool: pool})
 
-	close(release)
-	select {
-	case <-closer.closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("late-completing closer was not closed after setup cancellation")
-	}
-}
+			var (
+				ctx    context.Context
+				cancel context.CancelFunc
+			)
+			entered := make(chan struct{})
+			if tc.timeout == 0 {
+				ctx, cancel = context.WithCancel(context.Background())
+				go func() {
+					<-entered
+					cancel()
+				}()
+			} else {
+				ctx, cancel = context.WithTimeout(context.Background(), tc.timeout)
+			}
+			defer cancel()
 
-// TestSetupClosesLateCloserOnTimeout verifies that if fn completes after the
-// caller's deadline expires, setup closes the returned io.Closer immediately.
-func TestSetupClosesLateCloserOnTimeout(t *testing.T) {
-	t.Parallel()
-	pool := newTestPool(t)
-	c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "gpu.tunn", Port: "22", Pool: pool})
+			release := make(chan struct{})
+			closer := newTrackingCloser()
+			v, err := setup(c, ctx, nil, func() (*trackingCloser, error) {
+				close(entered)
+				<-release
+				return closer, nil
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("setup err = %v, want %v", err, tc.wantErr)
+			}
+			if v != nil {
+				t.Fatalf("setup returned non-nil value on %s: %v", tc.name, v)
+			}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	release := make(chan struct{})
-	closer := newTrackingCloser()
-
-	v, err := setup(c, ctx, nil, func() (io.Closer, error) {
-		<-release
-		return closer, nil
-	})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("setup err = %v, want context.DeadlineExceeded", err)
-	}
-	if v != nil {
-		t.Fatalf("setup returned non-nil value on timeout: %v", v)
-	}
-
-	close(release)
-	select {
-	case <-closer.closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("late-completing closer was not closed after setup timeout")
+			close(release)
+			select {
+			case <-closer.closed:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("late-completing closer was not closed after setup %s", tc.name)
+			}
+		})
 	}
 }
 
