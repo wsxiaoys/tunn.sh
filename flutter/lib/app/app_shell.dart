@@ -1097,10 +1097,16 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   void _handleDeepLink(String url) {
-    if (!mounted || !isInboxDeepLink(url)) return;
-    _navigationCoordinator.navigateToInboxTab();
-    if (widget.roomController.status != RoomStatus.needsSetup) {
-      unawaited(widget.roomController.refreshSilently());
+    if (!mounted) return;
+    if (isInboxDeepLink(url)) {
+      _navigationCoordinator.navigateToInboxTab();
+      if (widget.roomController.status != RoomStatus.needsSetup) {
+        unawaited(widget.roomController.refreshSilently());
+      }
+      return;
+    }
+    if (isPairingDeepLink(url)) {
+      unawaited(widget.roomController.pairWithLink(url));
     }
   }
 

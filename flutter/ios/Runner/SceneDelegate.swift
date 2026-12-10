@@ -13,6 +13,9 @@ class SceneDelegate: FlutterSceneDelegate {
         for context in connectionOptions.urlContexts {
             (UIApplication.shared.delegate as? AppDelegate)?.handleDeepLink(context.url)
         }
+        for activity in connectionOptions.userActivities {
+            (UIApplication.shared.delegate as? AppDelegate)?.handleUserActivity(activity)
+        }
     }
 
     override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
@@ -20,6 +23,11 @@ class SceneDelegate: FlutterSceneDelegate {
         for context in URLContexts {
             (UIApplication.shared.delegate as? AppDelegate)?.handleDeepLink(context.url)
         }
+    }
+
+    override func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        super.scene(scene, continue: userActivity)
+        (UIApplication.shared.delegate as? AppDelegate)?.handleUserActivity(userActivity)
     }
 
     override func sceneWillResignActive(_ scene: UIScene) {

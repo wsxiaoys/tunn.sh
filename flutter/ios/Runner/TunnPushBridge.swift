@@ -37,19 +37,24 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
   @discardableResult
   func handleDeepLink(_ url: URL) -> Bool {
     guard let scheme = url.scheme?.lowercased(),
-          scheme == "tunn",
-          let host = url.host?.lowercased(),
-          host == "inbox"
+          let host = url.host?.lowercased()
     else {
       return false
     }
-    let normalized = "tunn://inbox"
+    let outgoing: String
+    if scheme == "tunn" && host == "inbox" {
+      outgoing = "tunn://inbox"
+    } else if scheme == "https" && host == "tunn.sh" && (url.path == "/app" || url.path == "/app/") {
+      outgoing = url.absoluteString
+    } else {
+      return false
+    }
     if initialDeepLinkConsumed, let api = flutterApi {
       Task { @MainActor in
-        try? await api.onDeepLink(url: normalized)
+        try? await api.onDeepLink(url: outgoing)
       }
     } else {
-      pendingInitialDeepLink = normalized
+      pendingInitialDeepLink = outgoing
     }
     return true
   }
