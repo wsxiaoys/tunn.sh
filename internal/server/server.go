@@ -680,7 +680,7 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 		return 2
 	}
 	key := sessionKey(sess)
-	_, mem, ok, err := s.Mesh.Store.Lookup(key)
+	room, mem, ok, err := s.Mesh.Store.Lookup(key)
 	switch {
 	case err != nil:
 		fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+store.ErrUnavailable.Error()))
@@ -690,14 +690,33 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 		// not burn the invite code.
 		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
 		return 0
+	case ok && mem.Kind == store.KindSSH && opts.code == "":
+		// An ssh device is the room owner's key: it already manages the room
+		// and reaches every node, so it may enroll as a node without an
+		// invite. Only an unknown key needs a code. (A paired app never
+		// reaches here: refusedApp refuses `connect` at the door.)
+		mem, err := s.Mesh.Enroll(room.ID, key)
+		if err != nil {
+			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+err.Error()))
+			return 1
+		}
+		if !mem.Node {
+			// Mirror cmdInvite's post-check: never print the bootstrapper for
+			// a key that did not come back a node.
+			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: the enroll did not authorize this key as a node"))
+			return 1
+		}
+		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
+		return 0
 	case opts.code != "":
 		// A code may be redeemed by an unknown key, or by a key already in
 		// the room as a device (this grants it node access too). Enroll
 		// decides.
 		return s.cmdInvite(sess, key, opts)
 	}
-	// An unknown key without a code, or a key that is not a node (a
-	// device-only key; devices are refused earlier): the plain denial.
+	// An unknown key without a code: the plain denial. (A paired app is
+	// refused earlier by refusedApp, and an ssh device without a code is
+	// enrolled above.)
 	fmt.Fprint(sess, deniedScript(s.Public, key))
 	return 0
 }
