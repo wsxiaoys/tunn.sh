@@ -86,6 +86,28 @@ Widget _buildHarness({
   );
 }
 
+/// Polls real-time engine async work (`instantiateImageCodec` / `toByteData`)
+/// without relying on a fixed sleep duration that flakes on slower CI runners.
+Future<void> _pumpUntilFound(
+  WidgetTester tester,
+  Finder finder, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (DateTime.now().isBefore(deadline)) {
+    await tester.pump();
+    if (finder.evaluate().isNotEmpty) {
+      await tester.pumpAndSettle();
+      return;
+    }
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
+  await tester.pumpAndSettle();
+  expect(finder, findsOneWidget);
+}
+
 void main() {
   late Uint8List whitePng;
   late Uint8List bluePng;
@@ -162,14 +184,8 @@ void main() {
 
       // Tap first screenshot tile to open Redact editor and wait for PNG decode.
       await tester.tap(find.byKey(const ValueKey('feedback-screenshot-tile-0')));
-      await tester.pump();
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
-      );
-      await tester.pumpAndSettle();
-
       final canvasFinder = find.byKey(const ValueKey('redaction-canvas'));
-      expect(canvasFinder, findsOneWidget);
+      await _pumpUntilFound(tester, canvasFinder);
       final center = tester.getCenter(canvasFinder);
       await tester.dragFrom(center - const Offset(30, 0), const Offset(60, 0));
       await tester.pump();
@@ -181,17 +197,12 @@ void main() {
       await tester.pump();
 
       await tester.tap(find.byKey(const ValueKey('redaction-done')));
-      await tester.pump();
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
-      );
-      await tester.pumpAndSettle();
+      final addTileFinder = find.byKey(const ValueKey('feedback-add-screenshot'));
+      await _pumpUntilFound(tester, addTileFinder);
 
       // Add a 3rd screenshot via the + Add tile.
-      await tester.ensureVisible(
-        find.byKey(const ValueKey('feedback-add-screenshot')),
-      );
-      await tester.tap(find.byKey(const ValueKey('feedback-add-screenshot')));
+      await tester.ensureVisible(addTileFinder);
+      await tester.tap(addTileFinder);
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('feedback-screenshot-tile-2')),
