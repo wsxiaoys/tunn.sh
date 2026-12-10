@@ -2302,6 +2302,95 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'restoring a floated Dev Preview with no live bridge recreates bridge and keeps it floated on Back',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(TrackableTerminalSession()),
+        );
+        addTearDown(workspace.dispose);
+        workspace.open(buildHost('box').copyWith(name: 'box'));
+
+        final previewId = TerminalFloatingItem.idForDevPreview('box.tunn:5173');
+        workspace.floatingWindows.floatItem(
+          TerminalFloatingItem(
+            id: previewId,
+            nodeId: 'box',
+            path: 'http://box.tunn:5173/dashboard',
+            title: ':5173 · box',
+            subtitle: 'http://box.tunn:5173/dashboard',
+            floatedAt: DateTime(2026),
+            kind: TerminalFloatingItemKind.devPreview,
+            previewUrl: 'http://box.tunn:5173/dashboard',
+            hmrConnected: true,
+          ),
+        );
+
+        final createdBridges = <_FakeDevPreviewBridge>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: NoNetworkSftpRepository(),
+              onOpenBrowserUrl: (_) {},
+              devPreviewBridgeFactory:
+                  ({
+                    required String initialUrl,
+                    required ValueChanged<String>? onUrlChanged,
+                  }) {
+                    final bridge = _FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                    );
+                    createdBridges.add(bridge);
+                    return bridge;
+                  },
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // No bridge exists yet; expand dock and tap floated Dev Preview card.
+        expect(createdBridges, isEmpty);
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
+        expect(createdBridges, hasLength(1));
+        expect(workspace.floatingWindows.itemsForNode('box'), hasLength(1));
+
+        // Press Back -> floated item must stay in dock and recreated bridge
+        // must remain alive.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(createdBridges.single.disposeCount, 0);
+        expect(workspace.floatingWindows.itemsForNode('box'), hasLength(1));
+        expect(
+          workspace.floatingWindows.itemsForNode('box').single.id,
+          previewId,
+        );
+        expect(workspace.floatingWindows.tucked, isTrue);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }
 

@@ -1310,6 +1310,59 @@ void main() {
         expect(find.textContaining('ok'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'TerminalFileViewerPage recovers on linkReconnecting recovery and in-flight reconnect',
+      (tester) async {
+        final sftp = _FakeSftp(
+          home: '/home/dev',
+          tree: {
+            '/home/dev/docs': [_file('/home/dev/docs/a.txt', 'a.txt')],
+          },
+          files: {
+            '/home/dev/docs/a.txt': Uint8List.fromList(
+              utf8.encode('recovered-file'),
+            ),
+          },
+        );
+        final firstOpenGate = Completer<SftpSession>();
+        final session = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: '/home/dev',
+          linkReconnectingValue: true,
+          openSftpGate: firstOpenGate.future,
+        );
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalFileViewerPage(
+              session: session,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              path: '/home/dev/docs/a.txt',
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Transport link recovers while the initial _init() openSftp is still
+        // in-flight.
+        session.openSftpGate = null;
+        session.setLinkReconnecting(false);
+        await tester.pump();
+
+        // Now the stale openSftp fails; _pendingReinit must retry and load.
+        firstOpenGate.completeError(
+          const AppFailure('Not connected to a node.'),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('Not connected to a node.'), findsNothing);
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('recovered-file'), findsOneWidget);
+      },
+    );
   });
 }
 

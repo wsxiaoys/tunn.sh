@@ -357,7 +357,9 @@ void main() {
         );
         await Future.wait([staleEntriesFuture, staleGitFuture]);
 
-        // Stale results must NOT have populated the cache.
+        // Stale results must NOT have populated the cache, and the orphaned
+        // SftpSession must be closed to avoid leaking it.
+        expect(staleSftp.closeCount, 1);
         expect(cache.peekSftp, isNull);
         expect(cache.peekEntries(_cwd), isNull);
         expect(cache.peekGitStatus(_cwd), isNull);

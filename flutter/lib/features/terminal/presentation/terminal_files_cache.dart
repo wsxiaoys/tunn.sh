@@ -175,6 +175,8 @@ class TerminalFilesCache {
       final sftp = await _openSftp();
       if (_generation == generation) {
         _sftp = sftp;
+      } else {
+        unawaited(sftp.close().catchError((Object _) {}));
       }
       return sftp;
     } finally {

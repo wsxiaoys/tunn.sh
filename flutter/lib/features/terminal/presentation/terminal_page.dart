@@ -553,7 +553,10 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  void _openDevPreview(String resolvedUrl) {
+  void _openDevPreview(
+    String resolvedUrl, {
+    bool preserveFloatingItem = false,
+  }) {
     final activeSession = widget.workspace.activeSession;
     final factory = widget.devPreviewBridgeFactory;
     if (activeSession == null || factory == null || _devPreviewRouteOpen) {
@@ -569,9 +572,13 @@ class _TerminalPageState extends State<TerminalPage>
     }
     final nodeId = activeSession.host.id;
     final fallbackName = activeSession.host.name;
-    for (final item in widget.workspace.floatingWindows.itemsForNode(nodeId)) {
-      if (item.isDevPreview) {
-        widget.workspace.floatingWindows.removeItem(nodeId, item.id);
+    if (!preserveFloatingItem) {
+      for (final item in widget.workspace.floatingWindows.itemsForNode(
+        nodeId,
+      )) {
+        if (item.isDevPreview) {
+          widget.workspace.floatingWindows.removeItem(nodeId, item.id);
+        }
       }
     }
     if (_devPreviewNodeId == nodeId &&
@@ -737,9 +744,17 @@ class _TerminalPageState extends State<TerminalPage>
         return;
       }
       final latest = _devPreviewSession!;
+      final nextId = TerminalFloatingItem.idForDevPreview(latest.hostLabel);
+      for (final item in widget.workspace.floatingWindows.itemsForNode(
+        nodeId,
+      )) {
+        if (item.isDevPreview && item.id != nextId) {
+          widget.workspace.floatingWindows.removeItem(nodeId, item.id);
+        }
+      }
       widget.workspace.floatingWindows.floatItem(
         TerminalFloatingItem(
-          id: TerminalFloatingItem.idForDevPreview(latest.hostLabel),
+          id: nextId,
           nodeId: nodeId,
           path: latest.url,
           title: ':${latest.port} · ${latest.nodeName}',
@@ -1508,7 +1523,7 @@ class _TerminalPageState extends State<TerminalPage>
           _devPreviewNodeId == session.host.id) {
         unawaited(_pushDevPreviewRoute());
       } else if (found.previewUrl != null && found.previewUrl!.isNotEmpty) {
-        _openDevPreview(found.previewUrl!);
+        _openDevPreview(found.previewUrl!, preserveFloatingItem: true);
       }
       return;
     }
