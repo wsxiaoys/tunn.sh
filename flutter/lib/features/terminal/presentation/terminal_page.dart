@@ -18,6 +18,7 @@ import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
@@ -654,11 +655,19 @@ class _TerminalPageState extends State<TerminalPage>
         if (latest != null) {
           final nextId = TerminalFloatingItem.idForDevPreview(latest.hostLabel);
           final nextTitle = ':${latest.port} · ${latest.nodeName}';
+          final nextComments = latest.comments
+              .map((c) => c.toInlineComment())
+              .toList(growable: false);
+          final commentsChanged = !_inlineCommentsEqual(
+            floatedPreview.comments,
+            nextComments,
+          );
           if (floatedPreview.id != nextId ||
               floatedPreview.previewUrl != latest.url ||
               floatedPreview.title != nextTitle ||
               floatedPreview.subtitle != latest.url ||
-              floatedPreview.hmrConnected != latest.hmrConnected) {
+              floatedPreview.hmrConnected != latest.hmrConnected ||
+              commentsChanged) {
             if (floatedPreview.id != nextId) {
               widget.workspace.floatingWindows.removeItem(
                 nodeId!,
@@ -673,6 +682,7 @@ class _TerminalPageState extends State<TerminalPage>
                 subtitle: latest.url,
                 previewUrl: latest.url,
                 hmrConnected: latest.hmrConnected,
+                comments: nextComments,
               ),
             );
           }
@@ -709,6 +719,37 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
+  bool _inlineCommentsEqual(
+    List<TerminalInlineComment> a,
+    List<TerminalInlineComment> b,
+  ) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id || a[i].comment != b[i].comment) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _syncFloatingItemComments(
+    String nodeId,
+    String itemId,
+    List<TerminalInlineComment> comments,
+  ) {
+    final existing = widget.workspace.floatingWindows.findItem(nodeId, itemId);
+    if (existing == null) {
+      return;
+    }
+    widget.workspace.floatingWindows.floatItem(
+      existing.copyWith(
+        comments: List<TerminalInlineComment>.unmodifiable(comments),
+      ),
+    );
+  }
+
   void _handleDevPreviewCommentsChanged(
     List<TerminalDevPreviewComment> comments,
   ) {
@@ -716,9 +757,24 @@ class _TerminalPageState extends State<TerminalPage>
     if (notifier == null) {
       return;
     }
-    notifier.value = notifier.value.copyWith(
-      comments: List<TerminalDevPreviewComment>.unmodifiable(comments),
-    );
+    final nextComments = List<TerminalDevPreviewComment>.unmodifiable(comments);
+    notifier.value = notifier.value.copyWith(comments: nextComments);
+    final nodeId = _devPreviewNodeId;
+    if (nodeId != null) {
+      final floatedPreview = widget.workspace.floatingWindows
+          .itemsForNode(nodeId)
+          .where((item) => item.isDevPreview)
+          .firstOrNull;
+      if (floatedPreview != null) {
+        widget.workspace.floatingWindows.floatItem(
+          floatedPreview.copyWith(
+            comments: nextComments
+                .map((c) => c.toInlineComment())
+                .toList(growable: false),
+          ),
+        );
+      }
+    }
   }
 
   Future<void> _minimizeDevPreview() async {
@@ -1472,6 +1528,8 @@ class _TerminalPageState extends State<TerminalPage>
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
       onSendComments: (prompt, count) =>
           _sendViewerCommentsPrompt(session, prompt, count),
+      onCommentsChanged: (itemId, comments) =>
+          _syncFloatingItemComments(session.host.id, itemId, comments),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
     );
     if (openTabDir != null && mounted) {
@@ -1502,6 +1560,11 @@ class _TerminalPageState extends State<TerminalPage>
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
       onSendComments: (prompt, count) =>
           _sendViewerCommentsPrompt(session, prompt, count),
+      onCommentsChanged: (comments) => _syncFloatingItemComments(
+        session.host.id,
+        TerminalFloatingItem.idFor(path),
+        comments,
+      ),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
     );
     _focusTerminalIfDirect();
@@ -1525,6 +1588,11 @@ class _TerminalPageState extends State<TerminalPage>
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
       onSendComments: (prompt, count) =>
           _sendViewerCommentsPrompt(session, prompt, count),
+      onCommentsChanged: (comments) => _syncFloatingItemComments(
+        session.host.id,
+        TerminalFloatingItem.idForDiff(item.path, staged: item.diffStaged),
+        comments,
+      ),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
     );
     _focusTerminalIfDirect();

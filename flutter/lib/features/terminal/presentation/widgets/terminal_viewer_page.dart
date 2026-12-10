@@ -27,6 +27,7 @@ Future<bool> showTerminalFileViewer({
   ValueChanged<String>? onOpenLink,
   ValueChanged<String>? onInsertPath,
   FutureOr<bool> Function(String prompt, int commentCount)? onSendComments,
+  ValueChanged<List<TerminalInlineComment>>? onCommentsChanged,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
 }) async {
   final result = await Navigator.of(context).push<bool>(
@@ -40,6 +41,7 @@ Future<bool> showTerminalFileViewer({
         onOpenLink: onOpenLink,
         onInsertPath: onInsertPath,
         onSendComments: onSendComments,
+        onCommentsChanged: onCommentsChanged,
         onFloatItem: onFloatItem,
       ),
     ),
@@ -61,6 +63,7 @@ class TerminalFileViewerPage extends StatefulWidget {
     this.onOpenLink,
     this.onInsertPath,
     this.onSendComments,
+    this.onCommentsChanged,
     this.onFloatItem,
     super.key,
   });
@@ -74,6 +77,7 @@ class TerminalFileViewerPage extends StatefulWidget {
   final ValueChanged<String>? onInsertPath;
   final FutureOr<bool> Function(String prompt, int commentCount)?
   onSendComments;
+  final ValueChanged<List<TerminalInlineComment>>? onCommentsChanged;
   final ValueChanged<TerminalFloatingItem>? onFloatItem;
 
   @override
@@ -318,6 +322,7 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
       initialSize: restore?.cachedSize ?? 0,
       initialComments: restore?.comments ?? const <TerminalInlineComment>[],
       onSendComments: _sendComments,
+      onCommentsChanged: widget.onCommentsChanged,
       onMinimize: widget.onFloatItem != null ? _floatFile : null,
     );
   }
@@ -339,6 +344,7 @@ Future<bool> showTerminalDiffViewer({
   TerminalFloatingItem? initialFloatingItem,
   ValueChanged<String>? onInsertPath,
   FutureOr<bool> Function(String prompt, int commentCount)? onSendComments,
+  ValueChanged<List<TerminalInlineComment>>? onCommentsChanged,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
 }) async {
   final resolvedRelative =
@@ -356,6 +362,7 @@ Future<bool> showTerminalDiffViewer({
         initialFloatingItem: initialFloatingItem,
         onInsertPath: onInsertPath,
         onSendComments: onSendComments,
+        onCommentsChanged: onCommentsChanged,
         onFloatItem: onFloatItem,
       ),
     ),
@@ -394,6 +401,7 @@ class TerminalDiffViewerPage extends StatefulWidget {
     this.initialFloatingItem,
     this.onInsertPath,
     this.onSendComments,
+    this.onCommentsChanged,
     this.onFloatItem,
     super.key,
   });
@@ -409,6 +417,7 @@ class TerminalDiffViewerPage extends StatefulWidget {
   final ValueChanged<String>? onInsertPath;
   final FutureOr<bool> Function(String prompt, int commentCount)?
   onSendComments;
+  final ValueChanged<List<TerminalInlineComment>>? onCommentsChanged;
   final ValueChanged<TerminalFloatingItem>? onFloatItem;
 
   @override
@@ -581,6 +590,7 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
       initialScrollOffset: restore?.scrollOffset ?? 0,
       initialComments: restore?.comments ?? const <TerminalInlineComment>[],
       onSendComments: _sendComments,
+      onCommentsChanged: widget.onCommentsChanged,
       onMinimize: widget.onFloatItem != null ? _floatDiff : null,
     );
   }

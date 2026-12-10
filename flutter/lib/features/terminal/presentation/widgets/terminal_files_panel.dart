@@ -6,6 +6,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_panel_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
@@ -38,6 +39,8 @@ Future<void> showTerminalFilesPanel({
   ValueChanged<String>? onOpenNewTabInDirectory,
   ValueChanged<String>? onInsertPath,
   FutureOr<bool> Function(String prompt, int commentCount)? onSendComments,
+  void Function(String itemId, List<TerminalInlineComment> comments)?
+  onCommentsChanged,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
 }) {
   Widget buildPanel({ScrollController? scrollController}) => TerminalFilesPanel(
@@ -50,6 +53,7 @@ Future<void> showTerminalFilesPanel({
     onOpenNewTabInDirectory: onOpenNewTabInDirectory,
     onInsertPath: onInsertPath,
     onSendComments: onSendComments,
+    onCommentsChanged: onCommentsChanged,
     onFloatItem: onFloatItem,
   );
 
@@ -113,6 +117,7 @@ class TerminalFilesPanel extends StatefulWidget {
     this.onOpenNewTabInDirectory,
     this.onInsertPath,
     this.onSendComments,
+    this.onCommentsChanged,
     this.onFloatItem,
     super.key,
   });
@@ -144,6 +149,11 @@ class TerminalFilesPanel extends StatefulWidget {
   /// from a file or diff viewer to the active terminal agent.
   final FutureOr<bool> Function(String prompt, int commentCount)?
   onSendComments;
+
+  /// Invoked whenever inline comments change on a file or diff viewer opened
+  /// from this panel, keyed by its deterministic [TerminalFloatingItem.id].
+  final void Function(String itemId, List<TerminalInlineComment> comments)?
+  onCommentsChanged;
 
   /// Minimizes a standalone file or diff viewer opened from this panel into an
   /// edge-docked floating window.
@@ -203,6 +213,12 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       onOpenLink: widget.onOpenLink,
       onInsertPath: _deliverInsertPath,
       onSendComments: widget.onSendComments,
+      onCommentsChanged: widget.onCommentsChanged == null
+          ? null
+          : (comments) => widget.onCommentsChanged!(
+              TerminalFloatingItem.idFor(path),
+              comments,
+            ),
       onFloatItem: widget.onFloatItem,
     );
     if (inserted && mounted) {
@@ -238,6 +254,12 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       staged: staged,
       onInsertPath: _deliverInsertPath,
       onSendComments: widget.onSendComments,
+      onCommentsChanged: widget.onCommentsChanged == null
+          ? null
+          : (comments) => widget.onCommentsChanged!(
+              TerminalFloatingItem.idForDiff(fullPath, staged: staged),
+              comments,
+            ),
       onFloatItem: widget.onFloatItem,
     );
     if (inserted && mounted) {

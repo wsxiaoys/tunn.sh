@@ -861,7 +861,7 @@ class TerminalInlineCommentPopover extends StatelessWidget {
                   ),
                   InkWell(
                     key: submitKey,
-                    onTap: onSaveComment,
+                    onTap: sending ? null : onSaveComment,
                     borderRadius: BorderRadius.circular(10),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -870,14 +870,20 @@ class TerminalInlineCommentPopover extends StatelessWidget {
                       ),
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: border),
+                        border: Border.all(
+                          color: sending
+                              ? border.withValues(alpha: 0.45)
+                              : border,
+                        ),
                       ),
                       child: Text(
                         saveLabel,
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
-                          color: foreground,
+                          color: sending
+                              ? foreground.withValues(alpha: 0.45)
+                              : foreground,
                         ),
                       ),
                     ),
