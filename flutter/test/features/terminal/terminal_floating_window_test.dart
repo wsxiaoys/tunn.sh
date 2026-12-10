@@ -256,10 +256,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Viewer closed and PiP mini-preview card is visible with miniature text.
+      // Viewer closed and starts tucked into the slim edge handle.
       expect(find.byType(TerminalFileViewer), findsNothing);
-      expect(find.byKey(TerminalFloatingDock.cardKey), findsOneWidget);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      expect(find.byKey(TerminalFloatingDock.cardKey), findsNothing);
       expect(find.byKey(TerminalFloatingDock.bubbleKey), findsOneWidget);
+
+      // Tap edge handle to expand PiP mini-preview card with miniature text.
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(TerminalFloatingDock.cardKey), findsOneWidget);
       expect(
         find.descendant(
           of: find.byKey(TerminalFloatingDock.cardKey),
@@ -342,6 +348,11 @@ void main() {
       env.workspace.floatingWindows.floatItem(itemB);
       await tester.pumpAndSettle();
 
+      // Multi-card float starts tucked; tap the edge handle to expand.
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
+
       // Both cards render side-by-side simultaneously with no overlap.
       final cardAFinder = find.byKey(TerminalFloatingDock.cardKeyFor(itemA.id));
       final cardBFinder = find.byKey(TerminalFloatingDock.cardKeyFor(itemB.id));
@@ -361,10 +372,13 @@ void main() {
       expect(find.text('b.md'), findsOneWidget);
       expect(env.workspace.floatingWindows.itemsForNode('node-a').length, 1);
 
-      // Re-minimize b.md so both a.md and b.md are floated side-by-side again.
+      // Re-minimize b.md -> starts tucked; expand to see both side-by-side.
       await tester.tap(
         find.byKey(const ValueKey('terminal-file-viewer-minimize')),
       );
+      await tester.pumpAndSettle();
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
       await tester.pumpAndSettle();
       expect(cardAFinder, findsOneWidget);
       expect(cardBFinder, findsOneWidget);
@@ -378,8 +392,8 @@ void main() {
       expect(cardBFinder, findsOneWidget);
       expect(env.workspace.floatingWindows.itemsForNode('node-a').length, 1);
 
-      // Float c.md as well, tuck into the edge handle, and long-press the
-      // handle to open the switcher sheet (per-item remove + Clear all).
+      // Float c.md as well (auto-tucks into the edge handle), and long-press
+      // the handle to open the switcher sheet (per-item remove + Clear all).
       env.workspace.floatingWindows.floatItem(
         TerminalFloatingItem(
           id: TerminalFloatingItem.idFor('/home/u/repo/c.md'),
@@ -391,7 +405,6 @@ void main() {
           floatedAt: DateTime(2026),
         ),
       );
-      env.workspace.floatingWindows.setTucked(true);
       await tester.pumpAndSettle();
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
 
@@ -438,6 +451,8 @@ void main() {
         );
       }
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
 
       expect(tester.takeException(), isNull);
       final dockRect = tester.getRect(
@@ -477,6 +492,8 @@ void main() {
           ),
         );
       }
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
       await tester.pumpAndSettle();
 
       // Both cards are visible side-by-side (second.md is primary).
@@ -518,6 +535,14 @@ void main() {
           floatedAt: DateTime(2026),
         ),
       );
+      await tester.pumpAndSettle();
+
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      expect(find.byKey(TerminalFloatingDock.cardKey), findsNothing);
+
+      // Tap slim edge handle -> expands smoothly into PiP card.
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
       await tester.pumpAndSettle();
 
       expect(env.workspace.floatingWindows.tucked, isFalse);
@@ -636,6 +661,8 @@ void main() {
         floatedAt: DateTime(2026),
       ),
     );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
     await tester.pumpAndSettle();
 
     expect(env.workspace.floatingWindows.edge, TerminalFloatingDockEdge.right);
@@ -789,6 +816,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
 
       final dockRect = tester.getRect(find.byType(TerminalFloatingDock));
       final bubbleCenter = tester.getCenter(
@@ -895,14 +924,14 @@ void main() {
   );
 
   testWidgets(
-    'tapping terminal background auto-tucks multi-card strip but keeps a single card visible',
+    'floated items start tucked and tapping anywhere outside auto-tucks single and multi-card strips',
     (tester) async {
       final env = await pumpPage(
         tester,
         sessions: {'node-a': TrackableTerminalSession()},
       );
 
-      // Single card: tapping terminal keeps it visible for quick glancing.
+      // (a) Single floated item starts tucked (edge handle visible, card hidden).
       env.workspace.floatingWindows.floatItem(
         TerminalFloatingItem(
           id: TerminalFloatingItem.idFor('/a.md'),
@@ -914,15 +943,42 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      expect(find.byKey(TerminalFloatingDock.cardKey), findsNothing);
+
+      // (b) Expanding the single item and tapping the terminal background auto-tucks it.
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
+      expect(env.workspace.floatingWindows.tucked, isFalse);
+      expect(find.byKey(TerminalFloatingDock.cardKey), findsOneWidget);
 
       final terminalRect = tester.getRect(find.byType(VtTerminalView));
       await tester.tapAt(Offset(terminalRect.left + 24, terminalRect.top + 24));
       await tester.pump(const Duration(milliseconds: 350));
       await tester.pumpAndSettle();
-      expect(env.workspace.floatingWindows.tucked, isFalse);
-      expect(find.byKey(TerminalFloatingDock.cardKey), findsOneWidget);
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      expect(find.byKey(TerminalFloatingDock.cardKey), findsNothing);
 
-      // Second card: tapping terminal background tucks the multi-card strip.
+      // (c) Expanding the single item and tapping another TUI region (terminal
+      // header button) also auto-tucks it without blocking the tap.
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
+      expect(env.workspace.floatingWindows.tucked, isFalse);
+      expect(find.byType(TerminalComposeInputBar), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Hide input line'));
+      await tester.pumpAndSettle();
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+      expect(
+        find.byType(TerminalComposeInputBar),
+        findsNothing,
+        reason: 'Outside tap must still reach the header button unblocked',
+      );
+
+      // (d) Multi-card strip also starts tucked and auto-tucks on outside tap.
       env.workspace.floatingWindows.floatItem(
         TerminalFloatingItem(
           id: TerminalFloatingItem.idFor('/b.md'),
@@ -933,6 +989,11 @@ void main() {
           floatedAt: DateTime(2026, 1, 2),
         ),
       );
+      await tester.pumpAndSettle();
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
       await tester.pumpAndSettle();
       expect(env.workspace.floatingWindows.tucked, isFalse);
 
@@ -963,6 +1024,9 @@ void main() {
           ),
         );
       }
+      await tester.pumpAndSettle();
+      expect(env.workspace.floatingWindows.tucked, isTrue);
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
       await tester.pumpAndSettle();
       expect(env.workspace.floatingWindows.tucked, isFalse);
 

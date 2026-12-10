@@ -869,8 +869,12 @@ void main() {
         await tester.pump();
         expect(find.text('Counter: 1'), findsOneWidget);
 
-        // Minimize via float button.
+        // Minimize via float button -> starts tucked in edge handle; tap handle to expand.
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
 
         final previewId = TerminalFloatingItem.idForDevPreview(
@@ -912,9 +916,12 @@ void main() {
         );
         expect(find.text('Counter: 1'), findsOneWidget);
 
-        // Float again and dismiss the Dev Preview PiP card -> bridge disposed,
-        // file card preserved.
+        // Float again, expand the edge handle, and dismiss the Dev Preview PiP
+        // card -> bridge disposed, file card preserved.
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(TerminalFloatingDock.cardCloseKeyFor(previewId)),
@@ -1517,6 +1524,10 @@ void main() {
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
         await tester.pumpAndSettle();
 
+        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+
         final previewId = TerminalFloatingItem.idForDevPreview('box.tunn:5173');
         expect(
           find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
@@ -1579,6 +1590,9 @@ void main() {
               .offstage,
           isTrue,
         );
+        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
         expect(
           find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
           findsOneWidget,
