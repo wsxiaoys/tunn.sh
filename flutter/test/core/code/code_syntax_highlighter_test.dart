@@ -339,5 +339,137 @@ final x = 42;
         expect(kwSpan.style?.backgroundColor, isNull);
       },
     );
+
+    test(
+      'computeIntralineDiff preserves UTF-16 surrogate pairs for astral emoji',
+      () {
+        const oldLine = 'const icon = "🔥";';
+        const newLine = 'const icon = "🚀";';
+        final diff = computeIntralineDiff(oldLine, newLine);
+
+        expect(diff.oldRanges, hasLength(1));
+        expect(diff.newRanges, hasLength(1));
+        expect(
+          oldLine.substring(diff.oldRanges.first.start, diff.oldRanges.first.end),
+          '🔥',
+        );
+        expect(
+          newLine.substring(diff.newRanges.first.start, diff.newRanges.first.end),
+          '🚀',
+        );
+
+        final theme = CodeSyntaxTheme.fromPalette(
+          AppPalette.tunn,
+          Brightness.dark,
+        );
+        const base = TextStyle(fontSize: 12);
+        const bg = Color(0x5500FF00);
+        final segments = highlightCodeLines(newLine, 'dart').first;
+        final span = buildHighlightedDiffLineSpan(
+          segments: segments,
+          intralineRanges: diff.newRanges,
+          theme: theme,
+          baseStyle: base,
+          intralineBackground: bg,
+        );
+        expect(span.toPlainText(), newLine);
+        final emojiSpan = span.children!
+            .cast<TextSpan>()
+            .firstWhere((s) => s.style?.backgroundColor == bg);
+        expect(emojiSpan.text, '🚀');
+      },
+    );
+
+    test(
+      'buildHighlightedDiffLineSpan handles empty and overlapping ranges safely',
+      () {
+        final theme = CodeSyntaxTheme.fromPalette(
+          AppPalette.tunn,
+          Brightness.light,
+        );
+        const base = TextStyle(fontSize: 12);
+        const bg = Color(0x55FF0000);
+        const segments = <CodeHighlightSegment>[
+          CodeHighlightSegment('abcdef', CodeHighlightToken.plain),
+        ];
+        final span = buildHighlightedDiffLineSpan(
+          segments: segments,
+          intralineRanges: const <IntralineRange>[
+            IntralineRange(2, 2), // empty
+            IntralineRange(1, 4),
+            IntralineRange(2, 3), // nested / overlapping
+          ],
+          theme: theme,
+          baseStyle: base,
+          intralineBackground: bg,
+        );
+        expect(span.toPlainText(), 'abcdef');
+      },
+    );
+
+    test(
+      'highlightDiffLines handles CRLF, empty lines, no-newline markers, and multi-file diffs',
+      () {
+        const inputs = <DiffHighlightInputLine>[
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.header,
+            rawLine: 'diff --git a/a.go b/a.go',
+          ),
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.hunk,
+            rawLine: '@@ -1,3 +1,3 @@ func main()',
+          ),
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.context,
+            rawLine: ' ',
+          ),
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.removed,
+            rawLine: '-const a = 1\r',
+          ),
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.added,
+            rawLine: '+const a = 2\r',
+          ),
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.header,
+            rawLine: r'\ No newline at end of file',
+          ),
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.header,
+            rawLine: 'diff --git a/b.go b/b.go',
+          ),
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.hunk,
+            rawLine: '@@ -1,1 +1,1 @@',
+          ),
+          DiffHighlightInputLine(
+            kind: DiffHighlightLineKind.added,
+            rawLine: '+return true',
+          ),
+        ];
+
+        final result = highlightDiffLines(inputs, 'go');
+        expect(result.length, inputs.length);
+        // Empty context line stays intact.
+        expect(result[2].segments.map((s) => s.text).join(), '');
+        // Keyword & intraline diff work across CRLF lines.
+        expect(
+          result[3].segments.any(
+            (s) => s.text == 'const' && s.token == CodeHighlightToken.keyword,
+          ),
+          isTrue,
+        );
+        expect(result[3].intralineRanges, isNotEmpty);
+        expect(result[4].intralineRanges, isNotEmpty);
+        // Second file hunk highlights cleanly.
+        expect(
+          result[8].segments.any(
+            (s) => s.text == 'return' && s.token == CodeHighlightToken.keyword,
+          ),
+          isTrue,
+        );
+      },
+    );
   });
 }

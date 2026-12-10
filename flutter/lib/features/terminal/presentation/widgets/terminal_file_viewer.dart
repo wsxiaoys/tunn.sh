@@ -1790,7 +1790,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       _maxNewNum.toString().length * 7.5 * textScale + 4.0,
     );
     final badgeColWidth = hasComments ? 26.0 : 0.0;
-    const signColWidth = 14.0;
+    final signColWidth = math.max(14.0, 14.0 * textScale);
     final gutterWidth =
         badgeColWidth + oldColWidth + 6.0 + newColWidth + 6.0 + signColWidth;
     final maxContentWidth = _maxBaseContentWidth * textScale;

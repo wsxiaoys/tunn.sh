@@ -99,7 +99,7 @@ class _WordToken {
   final int end;
 }
 
-final RegExp _wordTokenPattern = RegExp(r'[A-Za-z0-9_]+|\s+|.');
+final RegExp _wordTokenPattern = RegExp(r'[A-Za-z0-9_]+|\s+|.', unicode: true);
 
 List<_WordToken> _tokenizeForIntraline(String text) {
   if (text.isEmpty) {
@@ -509,6 +509,10 @@ TextSpan buildHighlightedDiffLineSpan({
     var r = rangeIdx;
     while (r < intralineRanges.length && intralineRanges[r].start < segEnd) {
       final range = intralineRanges[r];
+      if (range.isEmpty) {
+        r += 1;
+        continue;
+      }
       final hlStart = math.max(cursor, range.start);
       final hlEnd = math.min(segEnd, range.end);
 
@@ -528,7 +532,7 @@ TextSpan buildHighlightedDiffLineSpan({
           ),
         );
       }
-      cursor = hlEnd;
+      cursor = math.max(cursor, hlEnd);
       if (range.end <= segEnd) {
         r += 1;
       } else {

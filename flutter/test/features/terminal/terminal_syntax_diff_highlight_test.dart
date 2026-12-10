@@ -281,5 +281,72 @@ index 1234567..89abcdef 100644
         expect(changedNumSpan.style?.backgroundColor, isNotNull);
       },
     );
+
+    testWidgets(
+      'large diff (> 300 lines) renders plain text immediately then upgrades asynchronously',
+      (tester) async {
+        const palette = AppPalette.tunn;
+        final syntaxTheme = CodeSyntaxTheme.fromPalette(
+          palette,
+          Brightness.dark,
+        );
+        final buf = StringBuffer()
+          ..writeln('diff --git a/lib/big.dart b/lib/big.dart')
+          ..writeln('--- a/lib/big.dart')
+          ..writeln('+++ b/lib/big.dart')
+          ..writeln('@@ -1,2 +1,321 @@ void main() {')
+          ..writeln('-final int v0 = 0;')
+          ..writeln('+final int v0 = 1;')
+          ..writeln(' ');
+        for (var i = 1; i < 320; i++) {
+          buf.writeln('+final int v$i = $i;');
+        }
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalDiffView(
+              path: '/repo/lib/big.dart',
+              name: 'big.dart',
+              subtitle: 'lib',
+              text: buf.toString(),
+              palette: palette,
+              brightness: Brightness.dark,
+              onBack: () {},
+              onInsert: (_) {},
+            ),
+          ),
+        );
+
+        // Frame 1: plain text renders immediately without blocking.
+        final addedRow = find.byKey(TerminalDiffView.diffLineKeyFor(5));
+        final lineBefore = tester.widget<Text>(
+          find.descendant(
+            of: addedRow,
+            matching: find.text('final int v0 = 1;'),
+          ),
+        );
+        expect(lineBefore.data, 'final int v0 = 1;');
+        expect(lineBefore.textSpan, isNull);
+
+        // Wait for async compute() to finish and repaint with syntax + intraline.
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        });
+        await tester.pumpAndSettle();
+
+        final lineAfter = tester.widget<Text>(
+          find.descendant(
+            of: addedRow,
+            matching: find.text('final int v0 = 1;'),
+          ),
+        );
+        expect(lineAfter.textSpan, isNotNull);
+        final spans = _leafSpansOf(lineAfter);
+        final kwSpan = spans.firstWhere((s) => s.text == 'final');
+        expect(kwSpan.style?.color, syntaxTheme.keyword);
+        final numSpan = spans.firstWhere((s) => s.text == '1');
+        expect(numSpan.style?.backgroundColor, isNotNull);
+      },
+    );
   });
 }
