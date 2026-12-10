@@ -238,18 +238,11 @@ struct TunnLiveActivityWidget: Widget {
             .padding(.trailing, 4)
         }
         DynamicIslandExpandedRegion(.center) {
-          VStack(alignment: .leading, spacing: 2) {
-            Text(display.headline)
-              .font(.system(size: 14.5, weight: .semibold))
-              .monospacedDigit()
-              .foregroundStyle(TunnLivePalette.textDark)
-              .lineLimit(1)
-            Text(display.subtitle)
-              .font(.system(size: 11.5, weight: .regular))
-              .foregroundStyle(TunnLivePalette.subtitleDark)
-              .lineLimit(1)
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
+          Text(display.expandedTitle)
+            .font(.system(size: 14.5, weight: .semibold))
+            .foregroundStyle(TunnLivePalette.textDark)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         DynamicIslandExpandedRegion(.bottom) {
           HStack(spacing: 8) {
@@ -280,6 +273,8 @@ struct TunnLiveActivityWidget: Widget {
             Text("Inbox ›")
               .font(.system(size: 11.5, weight: .semibold))
               .foregroundStyle(islandTint)
+              .lineLimit(1)
+              .fixedSize()
               .padding(.horizontal, 10)
               .padding(.vertical, 4)
               .background(Capsule().fill(islandTint.opacity(0.16)))

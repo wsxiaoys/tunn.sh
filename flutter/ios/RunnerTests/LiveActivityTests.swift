@@ -7,21 +7,25 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertNil(working.pillLabel)
     XCTAssertEqual(working.compactText, "2")
     XCTAssertEqual(working.minimalText, "2")
+    XCTAssertEqual(working.expandedTitle, "Agents running")
 
     let blocked = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 0, done: 0)
     XCTAssertEqual(blocked.pillLabel, "Blocked")
     XCTAssertEqual(blocked.compactText, "1")
     XCTAssertEqual(blocked.minimalText, "1")
+    XCTAssertEqual(blocked.expandedTitle, "Input needed")
 
     let errorAll = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 1, done: 0)
     XCTAssertEqual(errorAll.pillLabel, "Error")
     XCTAssertEqual(errorAll.compactText, "1×")
     XCTAssertEqual(errorAll.minimalText, "!")
+    XCTAssertEqual(errorAll.expandedTitle, "Attention required")
 
     let done = TunnLiveActivityDisplay.from(working: 0, blocked: 0, error: 0, done: 1)
     XCTAssertNil(done.pillLabel)
     XCTAssertEqual(done.compactText, "✓")
     XCTAssertEqual(done.minimalText, "✓")
+    XCTAssertEqual(done.expandedTitle, "All done")
   }
 
   func testDisplayIncludesDoneAcrossUrgenciesWithoutMiddleDots() {
