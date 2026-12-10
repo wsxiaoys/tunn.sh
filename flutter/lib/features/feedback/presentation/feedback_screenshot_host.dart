@@ -63,7 +63,8 @@ class FeedbackScreenshotHost extends StatefulWidget {
   State<FeedbackScreenshotHost> createState() => FeedbackScreenshotHostState();
 }
 
-class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
+class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost>
+    with WidgetsBindingObserver {
   final GlobalKey _boundaryKey = GlobalKey();
   StreamSubscription<void>? _screenshotSub;
   Timer? _pillTimer;
@@ -74,6 +75,7 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _syncSubscription();
   }
 
@@ -91,9 +93,23 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pillTimer?.cancel();
     unawaited(_screenshotSub?.cancel());
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _pillTimer?.cancel();
+      _pillTimer = null;
+      return;
+    }
+    if (_pendingScreenshots.isNotEmpty && widget.enabled && !_sheetOpen) {
+      _pillTimer?.cancel();
+      _pillTimer = Timer(widget.pillDuration, _dismissPill);
+    }
   }
 
   void _syncSubscription() {
@@ -272,6 +288,8 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
     required this.onDismiss,
   });
 
+  static const double _maxWidth = 440;
+
   final AppPalette palette;
   final int screenshotCount;
   final VoidCallback onShare;
@@ -281,74 +299,163 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final b = theme.brightness;
+    final isDark = b == Brightness.dark;
     final panel = palette.panelElevatedFor(b);
     final border = palette.borderFor(b);
     final fg = palette.foregroundFor(b);
     final muted = palette.mutedForegroundFor(b);
     final accent = palette.accentFor(b);
     final onAccent = palette.onAccentFor(b);
+
+    final cardBorder = Color.alphaBlend(
+      accent.withValues(alpha: isDark ? 0.22 : 0.18),
+      border,
+    );
+    final wellFill = Color.alphaBlend(
+      accent.withValues(alpha: isDark ? 0.15 : 0.11),
+      panel,
+    );
+    final dismissFill = Color.alphaBlend(
+      fg.withValues(alpha: isDark ? 0.06 : 0.05),
+      panel,
+    );
+
     final label = screenshotCount <= 1
         ? 'Send feedback?'
         : 'Send $screenshotCount screenshots?';
+    final subtitle = screenshotCount <= 1
+        ? 'Screenshot captured'
+        : 'Redact or add a note';
 
-    return Material(
-      key: const ValueKey('feedback-screenshot-pill'),
-      color: panel,
-      elevation: 6,
-      shadowColor: Colors.black.withValues(alpha: 0.35),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(999),
-        side: BorderSide(color: border),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.feedback_outlined, size: 18, color: accent),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: fg,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            FilledButton(
-              key: const ValueKey('feedback-pill-share'),
-              onPressed: onShare,
-              style: FilledButton.styleFrom(
-                backgroundColor: accent,
-                foregroundColor: onAccent,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                minimumSize: Size.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: const Text('Share'),
-            ),
-            const SizedBox(width: 2),
-            Semantics(
-              label: 'Dismiss',
-              button: true,
-              child: IconButton(
-                key: const ValueKey('feedback-pill-dismiss'),
-                onPressed: onDismiss,
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.all(6),
-                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                icon: Icon(Icons.close_rounded, size: 18, color: muted),
-              ),
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: _maxWidth),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          boxShadow: [
+            BoxShadow(
+              color: palette.canvas.withValues(alpha: isDark ? 0.55 : 0.14),
+              blurRadius: isDark ? 24 : 20,
+              spreadRadius: -4,
+              offset: const Offset(0, 8),
             ),
           ],
+        ),
+        child: Material(
+          key: const ValueKey('feedback-screenshot-pill'),
+          color: panel,
+          surfaceTintColor: panel.withValues(alpha: 0),
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(color: cardBorder),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: wellFill,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        Icons.rate_review_rounded,
+                        size: 22,
+                        color: accent,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              label,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                color: fg,
+                                fontWeight: FontWeight.w600,
+                                height: 1.25,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitle,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: muted,
+                                height: 1.3,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Semantics(
+                      label: 'Dismiss',
+                      button: true,
+                      child: IconButton(
+                        key: const ValueKey('feedback-pill-dismiss'),
+                        onPressed: onDismiss,
+                        style: IconButton.styleFrom(
+                          backgroundColor: dismissFill,
+                          foregroundColor: muted,
+                          fixedSize: const Size.square(44),
+                          minimumSize: const Size.square(44),
+                          padding: EdgeInsets.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        icon: Icon(Icons.close_rounded, size: 20, color: muted),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                FilledButton(
+                  key: const ValueKey('feedback-pill-share'),
+                  onPressed: onShare,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: accent,
+                    foregroundColor: onAccent,
+                    elevation: 0,
+                    minimumSize: const Size.fromHeight(48),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 12,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    textStyle: theme.textTheme.titleSmall?.copyWith(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.1,
+                    ),
+                  ),
+                  child: const Text('Share'),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
