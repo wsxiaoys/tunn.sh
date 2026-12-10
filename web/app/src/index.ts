@@ -9,7 +9,9 @@ const APP_CSP =
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_CONTACT_LENGTH = 200;
 const MAX_META_LENGTH = 4000;
-const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_SCREENSHOT_COUNT = 4;
+const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB per screenshot
+const MAX_TOTAL_SCREENSHOT_BYTES = 6 * 1024 * 1024; // 6 MiB combined
 const MAX_DISCORD_FIELD_LENGTH = 1024;
 const MAX_SHORT_FIELD_LENGTH = 128;
 const MAX_DISCORD_EMBED_TOTAL = 6000;
@@ -156,10 +158,16 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     meta = parseMeta(rawMeta);
   }
 
-  let screenshotBlob: Blob | null = null;
-  let screenshotExt: string | null = null;
-  const rawScreenshot = form.get("screenshot");
-  if (rawScreenshot !== null) {
+  const screenshots: Array<{ blob: Blob; ext: string }> = [];
+  const rawScreenshots = form.getAll("screenshot");
+  if (rawScreenshots.length > MAX_SCREENSHOT_COUNT) {
+    return feedbackJsonResponse(
+      { error: `at most ${MAX_SCREENSHOT_COUNT} screenshots are allowed` },
+      400,
+    );
+  }
+  let totalScreenshotBytes = 0;
+  for (const rawScreenshot of rawScreenshots) {
     if (typeof rawScreenshot === "string") {
       return feedbackJsonResponse({ error: "screenshot must be a file" }, 400);
     }
@@ -167,6 +175,13 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
       return feedbackJsonResponse({ error: "screenshot exceeds 2 MiB limit" }, 413);
     }
     if (rawScreenshot.size > 0) {
+      totalScreenshotBytes += rawScreenshot.size;
+      if (totalScreenshotBytes > MAX_TOTAL_SCREENSHOT_BYTES) {
+        return feedbackJsonResponse(
+          { error: "total screenshots exceed 6 MiB limit" },
+          413,
+        );
+      }
       const mimeType = (rawScreenshot.type || "").split(";")[0].trim().toLowerCase();
       const ext = ALLOWED_IMAGE_EXT[mimeType];
       if (!ext) {
@@ -175,8 +190,7 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
           400,
         );
       }
-      screenshotBlob = rawScreenshot;
-      screenshotExt = ext;
+      screenshots.push({ blob: rawScreenshot, ext });
     }
   }
 
@@ -211,6 +225,9 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     pushField("Diagnostics", meta.diagnostics, MAX_DISCORD_FIELD_LENGTH, false);
   }
 
+  const screenshotFilename = (index: number, ext: string): string =>
+    screenshots.length === 1 ? `screenshot.${ext}` : `screenshot-${index + 1}.${ext}`;
+
   const embed: Record<string, unknown> = {
     title: EMBED_TITLE,
     description: message,
@@ -220,8 +237,8 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
   if (fields.length > 0) {
     embed.fields = fields;
   }
-  if (screenshotBlob && screenshotExt) {
-    embed.image = { url: `attachment://screenshot.${screenshotExt}` };
+  if (screenshots.length > 0) {
+    embed.image = { url: `attachment://${screenshotFilename(0, screenshots[0].ext)}` };
   }
 
   const payload = {
@@ -231,8 +248,9 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
 
   const outbound = new FormData();
   outbound.append("payload_json", JSON.stringify(payload));
-  if (screenshotBlob && screenshotExt) {
-    outbound.append("files[0]", screenshotBlob, `screenshot.${screenshotExt}`);
+  for (let i = 0; i < screenshots.length; i++) {
+    const item = screenshots[i];
+    outbound.append(`files[${i}]`, item.blob, screenshotFilename(i, item.ext));
   }
 
   try {

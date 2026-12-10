@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -47,14 +47,14 @@ class _FakeFeedbackService implements FeedbackService {
   }
 }
 
-/// Generates a real 32x32 solid white PNG using `dart:ui` so `Image.memory`
+/// Generates a real 32x32 solid-color PNG using `dart:ui` so `Image.memory`
 /// and `ScreenshotRedactionPage` can decode and rasterize strokes cleanly.
-Future<Uint8List> _makeSolidWhitePng() async {
+Future<Uint8List> _makeSolidPng(Color color) async {
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, 32, 32));
   canvas.drawRect(
     const Rect.fromLTWH(0, 0, 32, 32),
-    Paint()..color = Colors.white,
+    Paint()..color = color,
   );
   final picture = recorder.endRecording();
   final image = await picture.toImage(32, 32);
@@ -68,8 +68,8 @@ Widget _buildHarness({
   required bool enabled,
   required _FakeFeedbackService feedbackService,
   required _FakeScreenshotSignal signal,
-  required Uint8List fakePng,
-  Duration pillDuration = const Duration(seconds: 5),
+  required Future<Uint8List?> Function() captureOverride,
+  Future<List<Uint8List>> Function()? pickScreenshotsOverride,
 }) {
   return MaterialApp(
     theme: AppTheme.build(brightness: Brightness.dark, palette: AppPalette.tunn),
@@ -79,8 +79,8 @@ Widget _buildHarness({
       feedbackService: feedbackService,
       screenshotSignal: signal,
       diagnosticsBuilder: () => 'room=ready, nodes=1/1 online',
-      pillDuration: pillDuration,
-      captureOverride: () async => fakePng,
+      captureOverride: captureOverride,
+      pickScreenshotsOverride: pickScreenshotsOverride,
       child: const Scaffold(body: Center(child: Text('Terminal content'))),
     ),
   );
@@ -88,16 +88,21 @@ Widget _buildHarness({
 
 void main() {
   late Uint8List whitePng;
+  late Uint8List bluePng;
+  late Uint8List greenPng;
 
   setUpAll(() async {
-    whitePng = await _makeSolidWhitePng();
+    whitePng = await _makeSolidPng(Colors.white);
+    bluePng = await _makeSolidPng(Colors.blue);
+    greenPng = await _makeSolidPng(Colors.green);
   });
 
   testWidgets(
-    'screenshot event -> pill -> Share -> redact -> submit sends redacted PNG and diagnostics',
+    'multi-screenshot pill -> Share -> redact -> add via picker -> remove -> compact diagnostics -> submit',
     (tester) async {
       final signal = _FakeScreenshotSignal();
       final service = _FakeFeedbackService();
+      var captureCount = 0;
       addTearDown(signal.dispose);
 
       await tester.pumpWidget(
@@ -105,27 +110,44 @@ void main() {
           enabled: true,
           feedbackService: service,
           signal: signal,
-          fakePng: whitePng,
+          captureOverride: () async {
+            captureCount++;
+            return captureCount == 1 ? whitePng : bluePng;
+          },
+          pickScreenshotsOverride: () async => <Uint8List>[greenPng],
         ),
       );
 
-      // Emit OS screenshot event.
+      // First screenshot -> pill says "Send feedback?".
       signal.emitScreenshot();
       await tester.pump();
       await tester.pump();
-
       expect(
         find.byKey(const ValueKey('feedback-screenshot-pill')),
         findsOneWidget,
       );
       expect(find.text('Send feedback?'), findsOneWidget);
 
-      // Tap Share to open FeedbackSheet.
+      // Second screenshot while pill is visible -> accumulates and updates label.
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Send 2 screenshots?'), findsOneWidget);
+
+      // Tap Share to open FeedbackSheet with both screenshots.
       await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
       await tester.pumpAndSettle();
 
       expect(
-        find.byKey(const ValueKey('feedback-screenshot-card')),
+        find.byKey(const ValueKey('feedback-screenshot-strip')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-0')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-1')),
         findsOneWidget,
       );
       expect(
@@ -138,8 +160,8 @@ void main() {
         findsNothing,
       );
 
-      // Open Redact editor and wait for real dart:ui PNG decoding.
-      await tester.tap(find.byKey(const ValueKey('feedback-redact-button')));
+      // Tap first screenshot tile to open Redact editor and wait for PNG decode.
+      await tester.tap(find.byKey(const ValueKey('feedback-screenshot-tile-0')));
       await tester.pump();
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
@@ -152,7 +174,7 @@ void main() {
       await tester.dragFrom(center - const Offset(30, 0), const Offset(60, 0));
       await tester.pump();
 
-      // Verify Undo & Clear are enabled after drawing, test Undo, then redraw.
+      // Verify Undo & redraw.
       await tester.tap(find.byKey(const ValueKey('redaction-undo')));
       await tester.pump();
       await tester.dragFrom(center - const Offset(20, 0), const Offset(40, 0));
@@ -165,12 +187,35 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Back in FeedbackSheet: expand diagnostics preview, enter message & contact, submit.
+      // Add a 3rd screenshot via the + Add tile.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('feedback-add-screenshot')),
+      );
+      await tester.tap(find.byKey(const ValueKey('feedback-add-screenshot')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-2')),
+        findsOneWidget,
+      );
+
+      // Remove the 2nd screenshot (bluePng), leaving redacted whitePng + greenPng.
+      await tester.tap(
+        find.byKey(const ValueKey('feedback-remove-screenshot-1')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-2')),
+        findsNothing,
+      );
+
+      // Compact diagnostics row: tap inline Preview button.
       await tester.ensureVisible(
         find.byKey(const ValueKey('feedback-diagnostics-expand')),
       );
+      expect(find.text('Preview'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('feedback-diagnostics-expand')));
       await tester.pumpAndSettle();
+      expect(find.text('Hide'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('feedback-diagnostics-preview')),
         findsOneWidget,
@@ -198,9 +243,11 @@ void main() {
       expect(submitted.contact, '@tester');
       expect(submitted.deviceInfo, _FakeScreenshotSignal.defaultDeviceInfo);
       expect(submitted.diagnostics, 'room=ready, nodes=1/1 online');
-      expect(submitted.screenshotPngBytes, isNotNull);
-      // Rasterized PNG with black stroke should differ from original solid white PNG.
-      expect(submitted.screenshotPngBytes, isNot(equals(whitePng)));
+      expect(submitted.screenshots, hasLength(2));
+      // First screenshot was redacted so it differs from the original whitePng.
+      expect(submitted.screenshots[0], isNot(equals(whitePng)));
+      // Second screenshot is the picked greenPng.
+      expect(submitted.screenshots[1], equals(greenPng));
 
       // Confirmation toast shown.
       expect(find.text('Feedback sent. Thank you!'), findsOneWidget);
@@ -219,7 +266,7 @@ void main() {
         enabled: true,
         feedbackService: service,
         signal: signal,
-        fakePng: whitePng,
+        captureOverride: () async => whitePng,
       ),
     );
 
@@ -230,17 +277,26 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
     await tester.pumpAndSettle();
 
-    // Remove screenshot.
-    await tester.tap(find.byKey(const ValueKey('feedback-remove-screenshot')));
+    // Remove the single screenshot.
+    await tester.tap(
+      find.byKey(const ValueKey('feedback-remove-screenshot-0')),
+    );
     await tester.pumpAndSettle();
     expect(
-      find.byKey(const ValueKey('feedback-screenshot-card')),
+      find.byKey(const ValueKey('feedback-screenshot-tile-0')),
       findsNothing,
     );
 
-    // Toggle diagnostics OFF.
+    // Toggle compact diagnostics Checkbox OFF -> inline Preview disappears.
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('feedback-diagnostics-switch')),
+    );
     await tester.tap(find.byKey(const ValueKey('feedback-diagnostics-switch')));
     await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('feedback-diagnostics-expand')),
+      findsNothing,
+    );
 
     await tester.enterText(
       find.byKey(const ValueKey('feedback-message-field')),
@@ -259,7 +315,7 @@ void main() {
     expect(submitted.message, 'No diagnostics please');
     expect(submitted.deviceInfo, isNull);
     expect(submitted.diagnostics, isNull);
-    expect(submitted.screenshotPngBytes, isNull);
+    expect(submitted.screenshots, isEmpty);
   });
 
   testWidgets('lock screen (enabled: false) suppresses and dismisses pill', (
@@ -274,7 +330,7 @@ void main() {
         enabled: false,
         feedbackService: service,
         signal: signal,
-        fakePng: whitePng,
+        captureOverride: () async => whitePng,
       ),
     );
 
@@ -293,7 +349,7 @@ void main() {
         enabled: true,
         feedbackService: service,
         signal: signal,
-        fakePng: whitePng,
+        captureOverride: () async => whitePng,
       ),
     );
     signal.emitScreenshot();
@@ -309,7 +365,7 @@ void main() {
         enabled: false,
         feedbackService: service,
         signal: signal,
-        fakePng: whitePng,
+        captureOverride: () async => whitePng,
       ),
     );
     await tester.pump();
@@ -329,7 +385,7 @@ void main() {
         enabled: true,
         feedbackService: service,
         signal: signal,
-        fakePng: whitePng,
+        captureOverride: () async => whitePng,
       ),
     );
 
@@ -361,7 +417,7 @@ void main() {
         enabled: true,
         feedbackService: service,
         signal: signal,
-        fakePng: whitePng,
+        captureOverride: () async => whitePng,
       ),
     );
 

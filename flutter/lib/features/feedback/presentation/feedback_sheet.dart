@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data' show BytesBuilder;
 import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -19,7 +22,8 @@ Future<bool?> showFeedbackSheet({
   required FeedbackService feedbackService,
   required DeviceFeedbackInfo deviceInfo,
   String? diagnostics,
-  Uint8List? initialScreenshotPngBytes,
+  List<Uint8List> initialScreenshots = const <Uint8List>[],
+  Future<List<Uint8List>> Function()? pickScreenshotsOverride,
 }) {
   return showModalBottomSheet<bool>(
     context: context,
@@ -33,7 +37,8 @@ Future<bool?> showFeedbackSheet({
         feedbackService: feedbackService,
         deviceInfo: deviceInfo,
         diagnostics: diagnostics,
-        initialScreenshotPngBytes: initialScreenshotPngBytes,
+        initialScreenshots: initialScreenshots,
+        pickScreenshotsOverride: pickScreenshotsOverride,
       ),
     ),
   );
@@ -45,7 +50,8 @@ class FeedbackSheet extends StatefulWidget {
     required this.feedbackService,
     required this.deviceInfo,
     this.diagnostics,
-    this.initialScreenshotPngBytes,
+    this.initialScreenshots = const <Uint8List>[],
+    this.pickScreenshotsOverride,
     super.key,
   });
 
@@ -53,7 +59,8 @@ class FeedbackSheet extends StatefulWidget {
   final FeedbackService feedbackService;
   final DeviceFeedbackInfo deviceInfo;
   final String? diagnostics;
-  final Uint8List? initialScreenshotPngBytes;
+  final List<Uint8List> initialScreenshots;
+  final Future<List<Uint8List>> Function()? pickScreenshotsOverride;
 
   @override
   State<FeedbackSheet> createState() => _FeedbackSheetState();
@@ -63,16 +70,20 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
   final TextEditingController _messageController = TextEditingController();
   final TextEditingController _contactController = TextEditingController();
 
-  Uint8List? _screenshotBytes;
+  late final List<Uint8List> _screenshots;
   bool _includeDiagnostics = true;
   bool _showDiagnosticsPreview = false;
+  bool _pickingImages = false;
   bool _submitting = false;
   String? _errorMessage;
 
   @override
   void initState() {
     super.initState();
-    _screenshotBytes = widget.initialScreenshotPngBytes;
+    _screenshots = widget.initialScreenshots
+        .where((bytes) => bytes.isNotEmpty)
+        .take(maxFeedbackScreenshots)
+        .toList();
     _messageController.addListener(_onMessageChanged);
   }
 
@@ -95,9 +106,9 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
   bool get _canSubmit =>
       !_submitting && _messageController.text.trim().isNotEmpty;
 
-  Future<void> _openRedactionEditor() async {
-    final bytes = _screenshotBytes;
-    if (bytes == null) return;
+  Future<void> _openRedactionEditor(int index) async {
+    if (index < 0 || index >= _screenshots.length) return;
+    final bytes = _screenshots[index];
     final redacted = await Navigator.of(context).push<Uint8List>(
       MaterialPageRoute<Uint8List>(
         fullscreenDialog: true,
@@ -107,10 +118,92 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
         ),
       ),
     );
-    if (!mounted || redacted == null) return;
+    if (!mounted || redacted == null || index >= _screenshots.length) return;
     setState(() {
-      _screenshotBytes = redacted;
+      _screenshots[index] = redacted;
     });
+  }
+
+  Future<void> _pickMoreScreenshots() async {
+    if (_submitting ||
+        _pickingImages ||
+        _screenshots.length >= maxFeedbackScreenshots) {
+      return;
+    }
+    setState(() {
+      _pickingImages = true;
+      _errorMessage = null;
+    });
+    try {
+      final List<Uint8List> pickedBytes;
+      if (widget.pickScreenshotsOverride != null) {
+        pickedBytes = await widget.pickScreenshotsOverride!();
+      } else {
+        pickedBytes = await _pickDeviceImages();
+      }
+      if (!mounted || pickedBytes.isEmpty) return;
+
+      var skippedTooLarge = false;
+      var skippedUnreadable = false;
+      final remainingSlots = maxFeedbackScreenshots - _screenshots.length;
+      final toAdd = <Uint8List>[];
+
+      for (final bytes in pickedBytes) {
+        if (toAdd.length >= remainingSlots) break;
+        if (bytes.isEmpty) {
+          skippedUnreadable = true;
+          continue;
+        }
+        if (bytes.length > maxFeedbackScreenshotBytes) {
+          skippedTooLarge = true;
+          continue;
+        }
+        toAdd.add(bytes);
+      }
+
+      setState(() {
+        _screenshots.addAll(toAdd);
+        if (skippedTooLarge) {
+          _errorMessage = 'Skipped image larger than 2 MiB.';
+        } else if (skippedUnreadable && toAdd.isEmpty) {
+          _errorMessage = 'Could not read selected image.';
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = 'Could not read selected image.';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _pickingImages = false);
+      }
+    }
+  }
+
+  Future<List<Uint8List>> _pickDeviceImages() async {
+    final List<PlatformFile> picked = await FilePicker.pickFiles(
+      type: FileType.image,
+    );
+    if (picked.isEmpty) return const <Uint8List>[];
+    final results = <Uint8List>[];
+    for (final file in picked) {
+      try {
+        final path = file.path;
+        if (path != null) {
+          results.add(await File(path).readAsBytes());
+        } else {
+          final builder = BytesBuilder(copy: false);
+          await for (final chunk in file.readAsByteStream()) {
+            builder.add(chunk);
+          }
+          results.add(builder.takeBytes());
+        }
+      } catch (_) {
+        results.add(Uint8List(0));
+      }
+    }
+    return results;
   }
 
   Future<void> _submit() async {
@@ -126,7 +219,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
       contact: contact.isEmpty ? null : contact,
       deviceInfo: _includeDiagnostics ? widget.deviceInfo : null,
       diagnostics: _includeDiagnostics ? widget.diagnostics : null,
-      screenshotPngBytes: _screenshotBytes,
+      screenshots: List<Uint8List>.unmodifiable(_screenshots),
     );
 
     try {
@@ -219,20 +312,29 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                   ),
                 ),
                 const SizedBox(height: 14),
-                if (_screenshotBytes != null) ...[
-                  _ScreenshotPreviewCard(
-                    bytes: _screenshotBytes!,
-                    panelElevated: panelElevated,
-                    border: border,
-                    fg: fg,
-                    muted: muted,
-                    accent: accent,
-                    disabled: _submitting,
-                    onRedact: _openRedactionEditor,
-                    onRemove: () => setState(() => _screenshotBytes = null),
+                _ScreenshotStrip(
+                  screenshots: _screenshots,
+                  panelElevated: panelElevated,
+                  border: border,
+                  fg: fg,
+                  muted: muted,
+                  accent: accent,
+                  disabled: _submitting || _pickingImages,
+                  onTapRedact: _openRedactionEditor,
+                  onRemove: (index) => setState(() {
+                    _screenshots.removeAt(index);
+                  }),
+                  onAdd: _pickMoreScreenshots,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Tap a screenshot to redact · Take multiple screenshots or tap + to add (up to $maxFeedbackScreenshots)',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: muted,
+                    height: 1.3,
                   ),
-                  const SizedBox(height: 14),
-                ],
+                ),
+                const SizedBox(height: 14),
                 TextField(
                   key: const ValueKey('feedback-message-field'),
                   controller: _messageController,
@@ -301,91 +403,126 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      SwitchListTile.adaptive(
-                        key: const ValueKey('feedback-diagnostics-switch'),
-                        value: _includeDiagnostics,
-                        onChanged: _submitting
-                            ? null
-                            : (value) =>
-                                  setState(() => _includeDiagnostics = value),
-                        title: Text(
-                          'Include diagnostics',
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: fg,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        subtitle: Text(
-                          'App version, OS, device, and connection summary. '
-                          'Never includes terminal output, room IDs, IPs, or keys.',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: muted,
-                          ),
-                        ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 14,
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
                           vertical: 4,
                         ),
-                      ),
-                      if (_includeDiagnostics) ...[
-                        Divider(height: 1, color: border),
-                        InkWell(
-                          key: const ValueKey('feedback-diagnostics-expand'),
-                          onTap: () => setState(
-                            () => _showDiagnosticsPreview =
-                                !_showDiagnosticsPreview,
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 10,
+                        child: Row(
+                          children: [
+                            Checkbox(
+                              key: const ValueKey('feedback-diagnostics-switch'),
+                              value: _includeDiagnostics,
+                              onChanged: _submitting
+                                  ? null
+                                  : (value) => setState(() {
+                                      _includeDiagnostics = value ?? false;
+                                      if (!_includeDiagnostics) {
+                                        _showDiagnosticsPreview = false;
+                                      }
+                                    }),
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
                             ),
-                            child: Row(
-                              children: [
-                                Text(
-                                  _showDiagnosticsPreview
-                                      ? 'Hide diagnostics preview'
-                                      : 'Preview diagnostics',
-                                  style: theme.textTheme.labelMedium?.copyWith(
-                                    color: accent,
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: _submitting
+                                    ? null
+                                    : () => setState(() {
+                                        _includeDiagnostics =
+                                            !_includeDiagnostics;
+                                        if (!_includeDiagnostics) {
+                                          _showDiagnosticsPreview = false;
+                                        }
+                                      }),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 8,
+                                  ),
+                                  child: Text(
+                                    'Include diagnostics',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: fg,
+                                      fontWeight: FontWeight.w500,
+                                    ),
                                   ),
                                 ),
-                                const Spacer(),
-                                Icon(
-                                  _showDiagnosticsPreview
-                                      ? Icons.expand_less_rounded
-                                      : Icons.expand_more_rounded,
-                                  size: 18,
-                                  color: muted,
+                              ),
+                            ),
+                            if (_includeDiagnostics)
+                              TextButton(
+                                key: const ValueKey(
+                                  'feedback-diagnostics-expand',
                                 ),
-                              ],
+                                onPressed: () => setState(
+                                  () => _showDiagnosticsPreview =
+                                      !_showDiagnosticsPreview,
+                                ),
+                                style: TextButton.styleFrom(
+                                  foregroundColor: accent,
+                                  visualDensity: VisualDensity.compact,
+                                  minimumSize: Size.zero,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 6,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _showDiagnosticsPreview
+                                          ? 'Hide'
+                                          : 'Preview',
+                                      style: theme.textTheme.labelMedium
+                                          ?.copyWith(color: accent),
+                                    ),
+                                    const SizedBox(width: 2),
+                                    Icon(
+                                      _showDiagnosticsPreview
+                                          ? Icons.expand_less_rounded
+                                          : Icons.expand_more_rounded,
+                                      size: 16,
+                                      color: accent,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (_includeDiagnostics && _showDiagnosticsPreview) ...[
+                        Divider(height: 1, color: border),
+                        Padding(
+                          padding: const EdgeInsets.all(10),
+                          child: Container(
+                            key: const ValueKey(
+                              'feedback-diagnostics-preview',
+                            ),
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: palette.canvasFor(b),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: border),
+                            ),
+                            child: SelectableText(
+                              widget.deviceInfo.formatDiagnosticsPreview(
+                                diagnostics: widget.diagnostics,
+                              ),
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontFamily: 'monospace',
+                                color: fg,
+                              ),
                             ),
                           ),
                         ),
-                        if (_showDiagnosticsPreview)
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                            child: Container(
-                              key: const ValueKey(
-                                'feedback-diagnostics-preview',
-                              ),
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: palette.canvasFor(b),
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(color: border),
-                              ),
-                              child: SelectableText(
-                                widget.deviceInfo.formatDiagnosticsPreview(
-                                  diagnostics: widget.diagnostics,
-                                ),
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  fontFamily: 'monospace',
-                                  color: fg,
-                                ),
-                              ),
-                            ),
-                          ),
                       ],
                     ],
                   ),
@@ -438,114 +575,268 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
   }
 }
 
-class _ScreenshotPreviewCard extends StatelessWidget {
-  const _ScreenshotPreviewCard({
-    required this.bytes,
+class _ScreenshotStrip extends StatelessWidget {
+  const _ScreenshotStrip({
+    required this.screenshots,
     required this.panelElevated,
     required this.border,
     required this.fg,
     required this.muted,
     required this.accent,
     required this.disabled,
-    required this.onRedact,
+    required this.onTapRedact,
     required this.onRemove,
+    required this.onAdd,
   });
 
-  final Uint8List bytes;
+  final List<Uint8List> screenshots;
   final Color panelElevated;
   final Color border;
   final Color fg;
   final Color muted;
   final Color accent;
   final bool disabled;
-  final VoidCallback onRedact;
+  final ValueChanged<int> onTapRedact;
+  final ValueChanged<int> onRemove;
+  final VoidCallback onAdd;
+
+  static const double _stripHeight = 168;
+  static const double _tileWidth = 112;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final canAddMore = screenshots.length < maxFeedbackScreenshots;
+    final itemCount = screenshots.length + (canAddMore ? 1 : 0);
+
+    return SizedBox(
+      key: const ValueKey('feedback-screenshot-strip'),
+      height: _stripHeight,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: itemCount,
+        separatorBuilder: (_, _) => const SizedBox(width: 10),
+        itemBuilder: (context, index) {
+          if (index < screenshots.length) {
+            return _ScreenshotTile(
+              key: ValueKey('feedback-screenshot-tile-$index'),
+              index: index,
+              bytes: screenshots[index],
+              width: _tileWidth,
+              height: _stripHeight,
+              border: border,
+              muted: muted,
+              disabled: disabled,
+              onTap: () => onTapRedact(index),
+              onRemove: () => onRemove(index),
+            );
+          }
+          return _AddScreenshotTile(
+            width: 96,
+            height: _stripHeight,
+            panelElevated: panelElevated,
+            border: border,
+            fg: fg,
+            muted: muted,
+            accent: accent,
+            disabled: disabled,
+            countLabel: '${screenshots.length}/$maxFeedbackScreenshots',
+            theme: theme,
+            onTap: onAdd,
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _ScreenshotTile extends StatelessWidget {
+  const _ScreenshotTile({
+    required this.index,
+    required this.bytes,
+    required this.width,
+    required this.height,
+    required this.border,
+    required this.muted,
+    required this.disabled,
+    required this.onTap,
+    required this.onRemove,
+    super.key,
+  });
+
+  final int index;
+  final Uint8List bytes;
+  final double width;
+  final double height;
+  final Color border;
+  final Color muted;
+  final bool disabled;
+  final VoidCallback onTap;
   final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Container(
-      key: const ValueKey('feedback-screenshot-card'),
-      padding: const EdgeInsets.all(10),
+      width: width,
+      height: height,
       decoration: BoxDecoration(
-        color: panelElevated,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: border),
       ),
-      child: Row(
-        children: [
-          Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: border),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(7),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(11),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            GestureDetector(
+              onTap: disabled ? null : onTap,
               child: Image.memory(
                 bytes,
-                width: 64,
-                height: 92,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
                 errorBuilder: (_, _, _) => Container(
-                  width: 64,
-                  height: 92,
                   color: border,
                   alignment: Alignment.center,
                   child: Icon(Icons.image_outlined, color: muted),
                 ),
               ),
             ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Screenshot attached',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: fg,
-                    fontWeight: FontWeight.w500,
+            Positioned(
+              left: 6,
+              right: 6,
+              bottom: 6,
+              child: IgnorePointer(
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.brush_rounded,
+                            size: 12,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            'Redact',
+                            maxLines: 1,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  'Draw over sensitive terminal text before sending.',
-                  style: theme.textTheme.bodySmall?.copyWith(color: muted),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
-                  children: [
-                    OutlinedButton.icon(
-                      key: const ValueKey('feedback-redact-button'),
-                      onPressed: disabled ? null : onRedact,
-                      icon: const Icon(Icons.brush_rounded, size: 16),
-                      label: const Text('Redact'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: accent,
-                        side: BorderSide(color: border),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                    ),
-                    TextButton.icon(
-                      key: const ValueKey('feedback-remove-screenshot'),
-                      onPressed: disabled ? null : onRemove,
-                      icon: const Icon(Icons.delete_outline_rounded, size: 16),
-                      label: const Text('Remove'),
-                      style: TextButton.styleFrom(
-                        foregroundColor: muted,
-                        visualDensity: VisualDensity.compact,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
+              ),
             ),
+            Positioned(
+              top: 6,
+              right: 6,
+              child: Semantics(
+                label: 'Remove screenshot',
+                button: true,
+                child: Material(
+                  color: Colors.black.withValues(alpha: 0.68),
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    key: ValueKey('feedback-remove-screenshot-$index'),
+                    onTap: disabled ? null : onRemove,
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 14,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AddScreenshotTile extends StatelessWidget {
+  const _AddScreenshotTile({
+    required this.width,
+    required this.height,
+    required this.panelElevated,
+    required this.border,
+    required this.fg,
+    required this.muted,
+    required this.accent,
+    required this.disabled,
+    required this.countLabel,
+    required this.theme,
+    required this.onTap,
+  });
+
+  final double width;
+  final double height;
+  final Color panelElevated;
+  final Color border;
+  final Color fg;
+  final Color muted;
+  final Color accent;
+  final bool disabled;
+  final String countLabel;
+  final ThemeData theme;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      key: const ValueKey('feedback-add-screenshot'),
+      color: panelElevated,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: disabled ? null : onTap,
+        child: SizedBox(
+          width: width,
+          height: height,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.add_photo_alternate_outlined, size: 24, color: accent),
+              const SizedBox(height: 6),
+              Text(
+                'Add',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: fg,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                countLabel,
+                style: theme.textTheme.labelSmall?.copyWith(color: muted),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

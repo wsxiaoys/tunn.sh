@@ -55,6 +55,12 @@ class DeviceFeedbackInfo {
       Object.hash(platform, appVersion, buildNumber, osVersion, deviceModel);
 }
 
+/// Maximum number of screenshots attached to a single feedback submission.
+const int maxFeedbackScreenshots = 4;
+
+/// Maximum size in bytes for a single feedback screenshot (2 MiB).
+const int maxFeedbackScreenshotBytes = 2 * 1024 * 1024;
+
 /// Payload submitted to the feedback relay.
 @immutable
 class FeedbackSubmission {
@@ -63,12 +69,12 @@ class FeedbackSubmission {
     this.contact,
     this.deviceInfo,
     this.diagnostics,
-    this.screenshotPngBytes,
+    this.screenshots = const <Uint8List>[],
   });
 
   final String message;
   final String? contact;
   final DeviceFeedbackInfo? deviceInfo;
   final String? diagnostics;
-  final Uint8List? screenshotPngBytes;
+  final List<Uint8List> screenshots;
 }

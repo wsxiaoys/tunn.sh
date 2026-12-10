@@ -27,7 +27,15 @@ function makeEnv(webhookUrl = "https://discord.example/api/webhooks/123/secret-t
 function makeFeedbackRequest(fields) {
   const form = new FormData();
   for (const [key, value] of Object.entries(fields)) {
-    if (value instanceof Blob) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item instanceof Blob) {
+          form.append(key, item, item.name || "upload");
+        } else if (item !== undefined) {
+          form.append(key, item);
+        }
+      }
+    } else if (value instanceof Blob) {
       form.append(key, value, value.name || "upload");
     } else if (value !== undefined) {
       form.append(key, value);
@@ -216,5 +224,66 @@ describe("POST /app/feedback", () => {
       embed.description.length +
       (embed.fields || []).reduce((sum, f) => sum + f.name.length + f.value.length, 0);
     assert.ok(totalChars <= 6000, `expected <= 6000, got ${totalChars}`);
+  });
+
+  it("forwards multiple screenshots as files[0], files[1] with numbered filenames", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const png1 = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1])], "a.png", {
+      type: "image/png",
+    });
+    const jpg2 = new File([new Uint8Array([0xff, 0xd8, 0xff, 2, 3])], "b.jpg", {
+      type: "image/jpeg",
+    });
+    const req = makeFeedbackRequest({
+      message: "Two screenshots attached",
+      screenshot: [png1, jpg2],
+    });
+
+    const resp = await worker.fetch(req, makeEnv());
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), { ok: true });
+
+    const payloadJson = JSON.parse(capturedForm.get("payload_json"));
+    assert.deepEqual(payloadJson.embeds[0].image, {
+      url: "attachment://screenshot-1.png",
+    });
+
+    const f0 = capturedForm.get("files[0]");
+    const f1 = capturedForm.get("files[1]");
+    assert.ok(f0 instanceof Blob);
+    assert.ok(f1 instanceof Blob);
+    assert.equal(f0.name, "screenshot-1.png");
+    assert.equal(f0.size, 5);
+    assert.equal(f1.name, "screenshot-2.jpg");
+    assert.equal(f1.size, 5);
+  });
+
+  it("rejects more than 4 screenshots with 400 and > 6 MiB combined with 413", async () => {
+    const fivePngs = Array.from({ length: 5 }, (_, i) =>
+      new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, i])], `s${i}.png`, {
+        type: "image/png",
+      }),
+    );
+    const respCount = await worker.fetch(
+      makeFeedbackRequest({ message: "too many", screenshot: fivePngs }),
+      makeEnv(),
+    );
+    assert.equal(respCount.status, 400);
+
+    // 4 x 1.75 MiB = 7 MiB > 6 MiB combined limit (each under 2 MiB)
+    const bigSize = Math.floor(1.75 * 1024 * 1024);
+    const fourLarge = Array.from({ length: 4 }, (_, i) =>
+      new File([new Uint8Array(bigSize)], `big${i}.png`, { type: "image/png" }),
+    );
+    const respTotal = await worker.fetch(
+      makeFeedbackRequest({ message: "too large total", screenshot: fourLarge }),
+      makeEnv(),
+    );
+    assert.equal(respTotal.status, 413);
   });
 });

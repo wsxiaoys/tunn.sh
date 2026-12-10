@@ -34,7 +34,7 @@ class HttpFeedbackService implements FeedbackService {
       contact: submission.contact?.trim(),
       deviceInfo: submission.deviceInfo,
       diagnostics: submission.diagnostics?.trim(),
-      screenshotPngBytes: submission.screenshotPngBytes,
+      screenshots: submission.screenshots,
     );
 
     final client = HttpClient()..connectionTimeout = timeout;
@@ -87,7 +87,7 @@ class HttpFeedbackService implements FeedbackService {
     String? contact,
     DeviceFeedbackInfo? deviceInfo,
     String? diagnostics,
-    Uint8List? screenshotPngBytes,
+    List<Uint8List> screenshots = const <Uint8List>[],
   }) {
     final builder = BytesBuilder(copy: false);
 
@@ -115,24 +115,54 @@ class HttpFeedbackService implements FeedbackService {
         addTextField('meta', jsonEncode(metaMap));
       }
     } else if (diagnostics != null && diagnostics.isNotEmpty) {
-      addTextField('meta', jsonEncode(<String, Object?>{'diagnostics': diagnostics}));
+      addTextField(
+        'meta',
+        jsonEncode(<String, Object?>{'diagnostics': diagnostics}),
+      );
     }
 
-    if (screenshotPngBytes != null && screenshotPngBytes.isNotEmpty) {
+    var fileIndex = 0;
+    for (final bytes in screenshots) {
+      if (bytes.isEmpty) continue;
+      if (fileIndex >= maxFeedbackScreenshots) break;
+      fileIndex++;
+      final format = _detectImageFormat(bytes);
       builder.add(
         utf8.encode(
           '--$boundary\r\n'
-          'Content-Disposition: form-data; name="screenshot"; filename="screenshot.png"\r\n'
-          'Content-Type: image/png\r\n'
+          'Content-Disposition: form-data; name="screenshot"; '
+          'filename="screenshot-$fileIndex.${format.ext}"\r\n'
+          'Content-Type: ${format.mime}\r\n'
           '\r\n',
         ),
       );
-      builder.add(screenshotPngBytes);
+      builder.add(bytes);
       builder.add(utf8.encode('\r\n'));
     }
 
     builder.add(utf8.encode('--$boundary--\r\n'));
     return builder.takeBytes();
+  }
+
+  static ({String mime, String ext}) _detectImageFormat(Uint8List bytes) {
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return (mime: 'image/jpeg', ext: 'jpg');
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return (mime: 'image/webp', ext: 'webp');
+    }
+    return (mime: 'image/png', ext: 'png');
   }
 
   static String _errorMessageForStatus(int statusCode, String body) {

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_sheet.dart';
 
@@ -23,6 +24,7 @@ class FeedbackScreenshotHost extends StatefulWidget {
     this.navigatorKey,
     this.pillDuration = const Duration(seconds: 5),
     this.captureOverride,
+    this.pickScreenshotsOverride,
     super.key,
   });
 
@@ -50,6 +52,10 @@ class FeedbackScreenshotHost extends StatefulWidget {
   /// Optional override for PNG capture (for deterministic unit/widget tests).
   final Future<Uint8List?> Function()? captureOverride;
 
+  /// Optional override for picking additional screenshots from the device
+  /// photo library (for deterministic unit/widget tests).
+  final Future<List<Uint8List>> Function()? pickScreenshotsOverride;
+
   static FeedbackScreenshotHostState? maybeOf(BuildContext context) =>
       context.findAncestorStateOfType<FeedbackScreenshotHostState>();
 
@@ -61,7 +67,7 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
   final GlobalKey _boundaryKey = GlobalKey();
   StreamSubscription<void>? _screenshotSub;
   Timer? _pillTimer;
-  Uint8List? _pendingScreenshot;
+  final List<Uint8List> _pendingScreenshots = <Uint8List>[];
   bool _sheetOpen = false;
   bool _capturing = false;
 
@@ -112,7 +118,9 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
 
       _pillTimer?.cancel();
       setState(() {
-        _pendingScreenshot = pngBytes;
+        if (_pendingScreenshots.length < maxFeedbackScreenshots) {
+          _pendingScreenshots.add(pngBytes);
+        }
       });
       _pillTimer = Timer(widget.pillDuration, _dismissPill);
     } finally {
@@ -123,12 +131,10 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
   void _dismissPill() {
     _pillTimer?.cancel();
     _pillTimer = null;
-    if (_pendingScreenshot != null && mounted) {
-      setState(() {
-        _pendingScreenshot = null;
-      });
+    if (_pendingScreenshots.isNotEmpty && mounted) {
+      setState(_pendingScreenshots.clear);
     } else {
-      _pendingScreenshot = null;
+      _pendingScreenshots.clear();
     }
   }
 
@@ -176,16 +182,24 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
   /// Opens the feedback sheet, optionally capturing a fresh screenshot of the
   /// current screen (used by Settings' "Send feedback" entry).
   Future<void> openFeedbackSheet({
-    Uint8List? initialScreenshot,
+    List<Uint8List>? initialScreenshots,
     bool captureCurrentScreen = false,
   }) async {
     if (!mounted || _sheetOpen) return;
     _dismissPill();
     _sheetOpen = true;
     try {
-      final screenshot =
-          initialScreenshot ??
-          (captureCurrentScreen ? await _capturePng() : null);
+      final List<Uint8List> screenshots;
+      if (initialScreenshots != null) {
+        screenshots = List<Uint8List>.from(initialScreenshots);
+      } else if (captureCurrentScreen) {
+        final captured = await _capturePng();
+        screenshots = captured != null && captured.isNotEmpty
+            ? <Uint8List>[captured]
+            : const <Uint8List>[];
+      } else {
+        screenshots = const <Uint8List>[];
+      }
       final deviceInfo = await widget.screenshotSignal.getDeviceInfo();
       if (!mounted) return;
       final sheetContext = widget.navigatorKey?.currentContext ?? context;
@@ -197,7 +211,8 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
         feedbackService: widget.feedbackService,
         deviceInfo: deviceInfo,
         diagnostics: diagnostics,
-        initialScreenshotPngBytes: screenshot,
+        initialScreenshots: screenshots,
+        pickScreenshotsOverride: widget.pickScreenshotsOverride,
       );
       if (submitted == true && mounted) {
         final messengerContext = widget.navigatorKey?.currentContext ?? context;
@@ -219,7 +234,8 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
 
   @override
   Widget build(BuildContext context) {
-    final showPill = widget.enabled && _pendingScreenshot != null && !_sheetOpen;
+    final showPill =
+        widget.enabled && _pendingScreenshots.isNotEmpty && !_sheetOpen;
     return Stack(
       children: [
         RepaintBoundary(key: _boundaryKey, child: widget.child),
@@ -233,9 +249,10 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
               child: Center(
                 child: _ScreenshotFeedbackPill(
                   palette: widget.palette,
+                  screenshotCount: _pendingScreenshots.length,
                   onShare: () {
-                    final bytes = _pendingScreenshot;
-                    unawaited(openFeedbackSheet(initialScreenshot: bytes));
+                    final bytes = List<Uint8List>.from(_pendingScreenshots);
+                    unawaited(openFeedbackSheet(initialScreenshots: bytes));
                   },
                   onDismiss: _dismissPill,
                 ),
@@ -250,11 +267,13 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost> {
 class _ScreenshotFeedbackPill extends StatelessWidget {
   const _ScreenshotFeedbackPill({
     required this.palette,
+    required this.screenshotCount,
     required this.onShare,
     required this.onDismiss,
   });
 
   final AppPalette palette;
+  final int screenshotCount;
   final VoidCallback onShare;
   final VoidCallback onDismiss;
 
@@ -268,6 +287,9 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
     final muted = palette.mutedForegroundFor(b);
     final accent = palette.accentFor(b);
     final onAccent = palette.onAccentFor(b);
+    final label = screenshotCount <= 1
+        ? 'Send feedback?'
+        : 'Send $screenshotCount screenshots?';
 
     return Material(
       key: const ValueKey('feedback-screenshot-pill'),
@@ -287,7 +309,7 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
             const SizedBox(width: 8),
             Flexible(
               child: Text(
-                'Send feedback?',
+                label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall?.copyWith(
