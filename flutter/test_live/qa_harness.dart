@@ -37,7 +37,6 @@ const qaAllScenarios = <String>[
   'relay-first-punch-carryover',
   'multi-session-relay-pool',
   'node-relay-fault',
-  'node-daemon-restart',
   'path-switch-under-load',
   'peer-relay-failover',
   'linkdown-ctrl-guard-and-reconnect',

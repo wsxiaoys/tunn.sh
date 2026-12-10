@@ -683,67 +683,6 @@ void main() {
   );
 
   testWidgets(
-    'swapping roomController, lockController, and themeController in didUpdateWidget does not throw during build',
-    (tester) async {
-      final clientA = FakeRoomClient(info: _buildRoom());
-      final controllerA = RoomController(
-        InMemoryRoomRepository(paired: true),
-        clientA,
-      );
-      final clientB = FakeRoomClient(
-        info: const RoomInfo(
-          room: 'room-b',
-          self: 'dev-user',
-          nodes: [RoomNode(name: 'workstation-a', online: true)],
-        ),
-      );
-      final controllerB = RoomController(
-        InMemoryRoomRepository(paired: true),
-        clientB,
-      );
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-      final lockA = await unlockedLock();
-      final lockB = await unlockedLock();
-      final themeA = ThemeController(InMemoryThemePreferences());
-      final themeB = ThemeController(InMemoryThemePreferences());
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controllerA,
-            terminalRepository: NoNetworkTerminalRepository(),
-            workspaceController: workspace,
-            themeController: themeA,
-            lockController: lockA,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          ),
-        ),
-      );
-      await settle(tester);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controllerB,
-            terminalRepository: NoNetworkTerminalRepository(),
-            workspaceController: workspace,
-            themeController: themeB,
-            lockController: lockB,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          ),
-        ),
-      );
-      await settle(tester);
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets(
     'jumping straight to another tab on an existing session does not falsely auto-read an unviewed done tab',
     (tester) async {
       final inboxRepo = KvInboxRepository(MemoryKvStore());

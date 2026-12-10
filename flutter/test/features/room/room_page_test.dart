@@ -78,32 +78,11 @@ void main() {
     );
   }
 
-  testWidgets('renders the room header and every node', (tester) async {
-    final controller = await readyController(const [
-      RoomNode(
-        name: 'laptop',
-        online: true,
-        platform: 'darwin/arm64',
-        note: 'my laptop',
-      ),
-      RoomNode(name: 'gpu', online: false),
-    ]);
-
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
-
-    expect(find.text('ab12'), findsOneWidget);
-    expect(find.textContaining('you are meng'), findsOneWidget);
-    expect(find.text('laptop'), findsOneWidget);
-    expect(find.textContaining('darwin/arm64'), findsOneWidget);
-    expect(find.text('gpu'), findsOneWidget);
-    expect(find.textContaining('offline'), findsOneWidget);
-  });
-
-  testWidgets('tapping an online node opens its terminal', (tester) async {
+  testWidgets('tapping an online node opens its terminal while an offline node is not tappable', (tester) async {
     RoomNode? opened;
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', online: false),
     ]);
 
     await tester.pumpWidget(
@@ -114,30 +93,16 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    await tester.tap(find.text('gpu'));
+    await tester.pump();
+    expect(opened, isNull);
+
     await tester.tap(find.text('laptop'));
     await tester.pump();
-
     expect(opened?.name, 'laptop');
   });
 
-  testWidgets('an offline node is not tappable', (tester) async {
-    var taps = 0;
-    final controller = await readyController(const [
-      RoomNode(name: 'gpu', online: false),
-    ]);
-
-    await tester.pumpWidget(
-      wrap(controller, onTerminal: (_, {String? initialTabId}) => taps += 1),
-    );
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text('gpu'));
-    await tester.pump();
-
-    expect(taps, 0);
-  });
-
-  testWidgets('an online node with a live session shows the session badge', (
+  testWidgets('a live session shows its badge, keeps it on cancel, and ends on confirm', (
     tester,
   ) async {
     const node = RoomNode(name: 'laptop', online: true);
@@ -152,44 +117,6 @@ void main() {
 
     expect(find.byKey(const ValueKey('node-session-badge')), findsOneWidget);
     expect(find.textContaining('session live'), findsOneWidget);
-  });
-
-  testWidgets('long-press ends a live session after confirming', (
-    tester,
-  ) async {
-    const node = RoomNode(name: 'laptop', online: true);
-    final controller = await readyController(const [node]);
-    final workspace = TerminalWorkspaceController(
-      NoNetworkTerminalRepository(),
-    );
-    workspace.open(controller.hostFor(node));
-
-    await tester.pumpWidget(wrap(controller, workspace: workspace));
-    await tester.pumpAndSettle();
-
-    await tester.longPress(find.text('laptop'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('End session?'), findsOneWidget);
-    await tester.tap(find.text('End session'));
-    await tester.pumpAndSettle();
-
-    expect(workspace.sessions, isEmpty);
-    expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
-  });
-
-  testWidgets('cancelling the end-session dialog keeps the session', (
-    tester,
-  ) async {
-    const node = RoomNode(name: 'laptop', online: true);
-    final controller = await readyController(const [node]);
-    final workspace = TerminalWorkspaceController(
-      NoNetworkTerminalRepository(),
-    );
-    workspace.open(controller.hostFor(node));
-
-    await tester.pumpWidget(wrap(controller, workspace: workspace));
-    await tester.pumpAndSettle();
 
     await tester.longPress(find.text('laptop'));
     await tester.pumpAndSettle();
@@ -198,6 +125,15 @@ void main() {
 
     expect(workspace.sessions, hasLength(1));
     expect(find.byKey(const ValueKey('node-session-badge')), findsOneWidget);
+
+    await tester.longPress(find.text('laptop'));
+    await tester.pumpAndSettle();
+    expect(find.text('End session?'), findsOneWidget);
+    await tester.tap(find.text('End session'));
+    await tester.pumpAndSettle();
+
+    expect(workspace.sessions, isEmpty);
+    expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
   });
 
   testWidgets('an empty room shows the add-a-node hint', (tester) async {
@@ -241,7 +177,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
       RoomNode(name: 'nas', online: true),
       RoomNode(name: 'gpu', online: false),
     ]);
@@ -249,6 +185,11 @@ void main() {
     await tester.pumpWidget(wrap(controller));
     // No probe runs on mount, so nothing animates and the tree settles.
     await tester.pumpAndSettle();
+
+    expect(find.text('laptop'), findsOneWidget);
+    expect(find.textContaining('darwin/arm64'), findsOneWidget);
+    expect(find.text('gpu'), findsOneWidget);
+    expect(find.textContaining('offline'), findsOneWidget);
 
     final header = find.byKey(const ValueKey('room-header'));
     expect(

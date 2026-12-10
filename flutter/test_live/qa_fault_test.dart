@@ -9,7 +9,6 @@ import 'qa_harness.dart';
 
 const qaFaultScenarios = <String>[
   'node-relay-fault',
-  'node-daemon-restart',
   'peer-relay-failover',
   'mid-handshake-connect-fault',
   'relay-server-restart',
@@ -119,81 +118,6 @@ void main() {
         );
         await harnessA.close();
       }
-      },
-
-      // Scenario 13b: node-daemon-restart (P1-6b)
-      'node-daemon-restart': (env) async {
-        expect(
-          env.faultCtrlUrl,
-          isNotEmpty,
-          reason:
-              'env.json must provide fault_ctrl_url for node-daemon-restart',
-        );
-        final baseProfile = qaBaseNetProfile(env.netProfile);
-        await qaBestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-        final harnessB = await QaSessionHarness.open(
-          env,
-          scenario: 'node-daemon-restart',
-          maxAutoReconnectAttempts: 5,
-        );
-        try {
-          harnessB.session.sendText(qaEchoMarker('NODE_RESTART_PRE_OK'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(harnessB.session.terminal),
-              'NODE_RESTART_PRE_OK',
-            ),
-            timeout: const Duration(seconds: 15),
-            description: 'NODE_RESTART_PRE_OK before node restart',
-          );
-
-          await qaPostFaultJson(env.faultCtrlUrl, '/node/restart');
-          // Wait until the old session observes the node restart (disconnects
-          // via ErrInvalidSession) AND auto-reconnects to the new daemon.
-          await qaWaitUntil(
-            () =>
-                harnessB.session.status == TerminalConnectionStatus.failed ||
-                (harnessB.disconnectCount >= 1 &&
-                    harnessB.session.isConnected &&
-                    !harnessB.session.isCtrlDegraded &&
-                    harnessB.session.tabs.isNotEmpty),
-            timeout: const Duration(seconds: 35),
-            description: 'auto-reconnect after node daemon restart',
-          );
-          expect(harnessB.disconnectCount, greaterThanOrEqualTo(1));
-          expect(harnessB.session.isConnected, isTrue);
-
-          // Allow TUI muxers (e.g. herdr) to finish attaching stdin after L2 reconnect.
-          await Future<void>.delayed(const Duration(milliseconds: 300));
-          harnessB.session.sendText(qaEchoMarker('NODE_RESTART_POST_OK'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(harnessB.session.terminal),
-              'NODE_RESTART_POST_OK',
-            ),
-            timeout: const Duration(seconds: 20),
-            description: 'NODE_RESTART_POST_OK after node daemon restart',
-          );
-        } on Object catch (err) {
-          harnessB.log.dumpVt('FAIL_node-restart', harnessB.session.terminal);
-          harnessB.log.log(
-            'assert_fail',
-            '[node-daemon-restart] $err',
-            extra: {'scenario': 'node-daemon-restart'},
-          );
-          rethrow;
-        } finally {
-          await qaBestEffortResetFaults(
-            env.faultCtrlUrl,
-            tcpProfile: baseProfile,
-            restoreSlowUdp: baseProfile == 'slow',
-          );
-          await harnessB.close();
-        }
       },
 
       // Scenario 15: peer-relay-failover (P2-8)

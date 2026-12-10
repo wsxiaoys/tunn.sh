@@ -118,13 +118,19 @@ void main() {
 
     expect(find.byIcon(Icons.star_border_rounded), findsOneWidget);
 
+    factory.last.emitFavicon(_onePixelPng);
     await tester.tap(find.byTooltip('Bookmark'));
     await tester.pumpAndSettle();
 
     expect(browserWorkspace.isBookmarked('http://box.tunn:3000'), isTrue);
     expect(find.byTooltip('Remove bookmark'), findsOneWidget);
     expect(find.byIcon(Icons.star_rounded), findsOneWidget);
-    expect((await storage.loadBookmarks()).single.title, 'Box dev');
+    final pinned = browserWorkspace.bookmarks.single;
+    expect(pinned.iconDataUrl, _onePixelPng);
+    expect(pinned.standalone, isFalse);
+    final stored = (await storage.loadBookmarks()).single;
+    expect(stored.title, 'Box dev');
+    expect(stored.iconDataUrl, _onePixelPng);
 
     await tester.tap(find.byTooltip('Remove bookmark'));
     await tester.pumpAndSettle();
@@ -370,49 +376,6 @@ void main() {
     expect(find.byIcon(Icons.language_rounded), findsOneWidget);
   });
 
-  testWidgets('the tab badge shows the count and opens the tab switcher',
-      (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    browserWorkspace.newTab(url: 'http://a.tunn:3000');
-    browserWorkspace.newTab(url: 'http://b.tunn:8080');
-    await tester.pump();
-
-    expect(
-      find.descendant(of: find.byTooltip('Tabs'), matching: find.text('2')),
-      findsOneWidget,
-    );
-
-    await tester.tap(find.byTooltip('Tabs'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('New tab'), findsOneWidget);
-    expect(
-      find.descendant(
-        of: find.byType(TabSwitcherSheet),
-        matching: find.text('a.tunn:3000'),
-      ),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(
-        of: find.byType(TabSwitcherSheet),
-        matching: find.text('b.tunn:8080'),
-      ),
-      findsOneWidget,
-    );
-    expect(find.byTooltip('Close tab'), findsNWidgets(2));
-
-    await tester.tap(find.byTooltip('Close tab').first);
-    await tester.pumpAndSettle();
-    expect(browserWorkspace.tabCount, 1);
-  });
-
   testWidgets('TabSwitcherSheet New tab exits to hub with focusAddress: true',
       (tester) async {
     final exits = <bool>[];
@@ -457,9 +420,29 @@ void main() {
     browserWorkspace.newTab(url: 'http://b.tunn:8080');
     await tester.pump();
 
+    expect(
+      find.descendant(of: find.byTooltip('Tabs'), matching: find.text('2')),
+      findsOneWidget,
+    );
+
     // Swipe left on second tab -> closes and Undo restores in original slot.
     await tester.tap(find.byTooltip('Tabs'));
     await tester.pumpAndSettle();
+    expect(find.text('New tab'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(TabSwitcherSheet),
+        matching: find.text('a.tunn:3000'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(TabSwitcherSheet),
+        matching: find.text('b.tunn:8080'),
+      ),
+      findsOneWidget,
+    );
     final second = browserWorkspace.tabs[1];
     await tester.drag(
       find.byKey(ValueKey('dismiss-${second.id}')),
@@ -576,67 +559,8 @@ void main() {
     expect(exits, [false]);
   });
 
-  testWidgets('the Nodes picker lists the online nodes', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
-      RoomNode(name: 'gpu', online: false),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    // The bottom bar's `Nodes` button is now the unified `Home` button (the
-    // room nodes live on the Home launcher), so the node picker is reached from
-    // the load-error view's `Nodes` escape.
-    browserWorkspace.newTab(url: 'http://example.com:9999');
-    await tester.pump();
-    factory.last.error.value = const BrowserLoadError(
-      url: 'http://example.com:9999',
-      code: browserCannotConnectToHostErrorCode,
-      message: 'Could not connect to the server.',
-    );
-    await tester.pump();
-
-    await tester.tap(find.byKey(const ValueKey('load-error-nodes')));
-    await tester.pumpAndSettle();
-
-    // Only the online node is offered by the picker.
-    expect(find.text('laptop'), findsOneWidget);
-    expect(find.text('gpu'), findsNothing);
-  });
-
-  testWidgets('the port picker offers the quick ports', (tester) async {
-    const node = RoomNode(name: 'laptop', online: true);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => TextButton(
-              onPressed: () => showBrowserPortSheet(
-                context,
-                node: node,
-                ports: defaultBrowserPorts,
-              ),
-              child: const Text('open'),
-            ),
-          ),
-        ),
-      ),
-    );
-
-    await tester.tap(find.text('open'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('3000'), findsOneWidget);
-    expect(find.text('5173'), findsOneWidget);
-    expect(find.text('8000'), findsOneWidget);
-    expect(find.text('8080'), findsOneWidget);
-    expect(find.text('Custom port'), findsOneWidget);
-  });
-
-  testWidgets('the port sheet stays above the soft keyboard', (tester) async {
+  testWidgets('the port sheet offers quick ports and stays above the soft keyboard',
+      (tester) async {
     const node = RoomNode(name: 'laptop', online: true);
     // A keyboard takes the bottom third of the screen (values are physical px).
     tester.view.viewInsets = const FakeViewPadding(bottom: 900);
@@ -668,6 +592,10 @@ void main() {
     // The custom-port field sits fully above the keyboard's top edge.
     final field = tester.getRect(find.byType(TextField));
     expect(field.bottom, lessThanOrEqualTo(keyboardTop));
+    expect(find.text('3000'), findsOneWidget);
+    expect(find.text('5173'), findsOneWidget);
+    expect(find.text('8000'), findsOneWidget);
+    expect(find.text('8080'), findsOneWidget);
     expect(find.text('Custom port'), findsOneWidget);
   });
 
@@ -676,9 +604,12 @@ void main() {
   Future<void> pumpLoadedPage(
     WidgetTester tester,
     BrowserWorkspaceController browserWorkspace,
-    RoomController roomController,
-  ) async {
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    RoomController roomController, {
+    void Function({bool focusAddress})? onExitToHub,
+  }) async {
+    await tester.pumpWidget(
+      wrap(browserWorkspace, roomController, onExitToHub: onExitToHub),
+    );
     await tester.pumpAndSettle();
     browserWorkspace.newTab(url: 'http://box.tunn:3000');
     await tester.pump();
@@ -692,23 +623,6 @@ void main() {
       .data!;
 
   final findBar = find.byKey(const ValueKey('find-in-page-bar'));
-
-  testWidgets('the overflow menu lists the four page actions', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
-
-    expect(find.byTooltip('More'), findsOneWidget);
-    await tester.tap(find.byTooltip('More'));
-    await tester.pumpAndSettle();
-
-    expect(find.text('Copy URL'), findsOneWidget);
-    expect(find.text('Find in page'), findsOneWidget);
-    expect(find.text('Page zoom'), findsOneWidget);
-    expect(find.text('Clear site data'), findsOneWidget);
-  });
 
   testWidgets('the page actions are disabled without a page', (tester) async {
     final browserWorkspace = workspace();
@@ -769,7 +683,7 @@ void main() {
     expect(find.text('URL copied'), findsOneWidget);
   });
 
-  testWidgets('Find in page opens the inline bar and steps the matches',
+  testWidgets('Find in page opens the inline bar, reports 0/0, clears empty query, and steps matches',
       (tester) async {
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
@@ -778,10 +692,6 @@ void main() {
 
     expect(findBar, findsNothing);
 
-    factory.last.findResult = const BrowserFindResult(
-      activeMatch: 2,
-      totalMatches: 5,
-    );
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Find in page'));
@@ -790,6 +700,23 @@ void main() {
     expect(findBar, findsOneWidget);
     final field = find.byKey(const ValueKey('find-in-page-field'));
     expect(field, findsOneWidget);
+    expect(findCounter(tester), '0/0');
+
+    // A query that matches nothing reports 0/0 without panicking.
+    await tester.enterText(field, 'nothing');
+    await tester.pump();
+    expect(findCounter(tester), '0/0');
+
+    // Clearing the field drops the highlights again.
+    await tester.enterText(field, '');
+    await tester.pump();
+    expect(factory.last.findClears, 1);
+
+    factory.last.finds.clear();
+    factory.last.findResult = const BrowserFindResult(
+      activeMatch: 2,
+      totalMatches: 5,
+    );
 
     await tester.enterText(field, 'log');
     await tester.pump();
@@ -807,35 +734,7 @@ void main() {
     await tester.tap(find.byTooltip('Close find'));
     await tester.pumpAndSettle();
     expect(findBar, findsNothing);
-    expect(factory.last.findClears, 1);
-  });
-
-  testWidgets('the find bar reports 0/0 and clears for an empty query',
-      (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
-
-    await tester.tap(find.byTooltip('More'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Find in page'));
-    await tester.pumpAndSettle();
-
-    expect(findCounter(tester), '0/0');
-
-    // A query that matches nothing reports 0/0 without panicking.
-    await tester.enterText(
-      find.byKey(const ValueKey('find-in-page-field')),
-      'nothing',
-    );
-    await tester.pump();
-    expect(findCounter(tester), '0/0');
-
-    // Clearing the field drops the highlights again.
-    await tester.enterText(find.byKey(const ValueKey('find-in-page-field')), '');
-    await tester.pump();
-    expect(factory.last.findClears, 1);
+    expect(factory.last.findClears, 2);
   });
 
   testWidgets('Page zoom steps the active tab with A- / percent / A+',
@@ -933,59 +832,47 @@ void main() {
     expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
   });
 
-  testWidgets('the chrome stays expanded while the address bar is focused',
+  testWidgets(
+      'chrome stays expanded during address focus or find bar and force-expands on tab switch',
       (tester) async {
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const []);
     await pumpLoadedPage(tester, browserWorkspace, roomController);
 
+    // Address bar focus guards against chrome collapse.
     await focusAddress(tester);
-
     factory.last.emitChromeCollapsed(true);
     await tester.pumpAndSettle();
-
-    // The page asked for a collapse, but the bar must stay visible to type.
     expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
     expect(
       tester.getSize(find.byKey(const ValueKey('browser-top-chrome'))).height,
       greaterThan(0),
     );
-  });
+    await tester.tap(find.byKey(const ValueKey('address-cancel')));
+    await tester.pumpAndSettle();
+    factory.last.emitChromeCollapsed(false);
+    await tester.pumpAndSettle();
 
-  testWidgets('the chrome stays expanded while the find bar is open',
-      (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
-
+    // Find bar open also guards against chrome collapse.
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Find in page'));
     await tester.pumpAndSettle();
-
     factory.last.emitChromeCollapsed(true);
     await tester.pumpAndSettle();
-
     expect(find.byKey(const ValueKey('find-in-page-bar')), findsOneWidget);
     expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
-  });
+    await tester.tap(find.byTooltip('Close find'));
+    await tester.pumpAndSettle();
 
-  testWidgets('switching tabs force-expands the chrome', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
-
+    // With both closed, collapse takes effect and switching tabs force-expands.
     factory.last.emitChromeCollapsed(true);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsOneWidget);
 
-    // Opening a second tab activates it, and the chrome comes back.
     browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
     await tester.pumpAndSettle();
-
     expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
     expect(
       tester.getSize(find.byKey(const ValueKey('browser-top-chrome'))).height,
@@ -1195,54 +1082,24 @@ void main() {
     expect(find.text('Box dev'), findsOneWidget);
     expect(find.text('laptop.tunn'), findsOneWidget);
 
-    // Typing filters the list down to the matching bookmark.
-    await tester.enterText(addressField, 'box');
-    await tester.pumpAndSettle();
-    expect(find.text('Box dev'), findsOneWidget);
-    expect(find.text('laptop.tunn'), findsNothing);
-  });
-
-  testWidgets('tapping the scrim dismisses the overlay and restores the host',
-      (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveBookmarks([
-      BrowserBookmark(
-        url: 'http://box.tunn:3000',
-        title: 'Box dev',
-        createdAt: DateTime.utc(2026),
-      ),
-    ]);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-    browserWorkspace.newTab(url: 'http://grafana.tunn:3000/dashboards');
-    await tester.pump();
-    factory.last.navigation.value =
-        navigationState(url: 'http://grafana.tunn:3000/dashboards');
-    await tester.pump();
-
-    await focusAddress(tester);
+    // Tapping low on the scrim dismisses the overlay and restores the host.
     final scrim = find.byKey(const ValueKey('address-suggestions-scrim'));
     expect(scrim, findsOneWidget);
-    expect(find.byKey(const ValueKey('address-suggestions')), findsOneWidget);
-
-    // Tap low on the scrim, below the dropdown, to blur the bar.
     final rect = tester.getRect(scrim);
     await tester.tapAt(Offset(rect.center.dx, rect.bottom - 20));
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
-    // Blurring swaps the editable field back for the read-only display.
     expect(addressField, findsNothing);
     expect(addressDisplay, findsOneWidget);
-    // The unfocused bar is back to the clean host form.
     expect(addressText(tester), 'grafana.tunn:3000/dashboards');
+
+    // Re-focusing and typing filters the list down to the matching bookmark.
+    await focusAddress(tester);
+    await tester.enterText(addressField, 'box');
+    await tester.pumpAndSettle();
+    expect(find.text('Box dev'), findsOneWidget);
+    expect(find.text('laptop.tunn'), findsNothing);
   });
 
   testWidgets('a horizontal swipe on the bottom toolbar switches tabs',
@@ -1390,6 +1247,7 @@ void main() {
     await browserWorkspace.ensureProxy();
     final roomController = await room(const [
       RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', online: false),
     ]);
 
     await tester.pumpWidget(wrap(browserWorkspace, roomController));
@@ -1442,6 +1300,8 @@ void main() {
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('load-error-nodes')));
     await tester.pumpAndSettle();
+    expect(find.text('laptop'), findsOneWidget);
+    expect(find.text('gpu'), findsNothing);
     await tester.tap(find.text('laptop'));
     await tester.pumpAndSettle();
     expect(find.text('Custom port'), findsOneWidget);
@@ -1610,30 +1470,18 @@ void main() {
     expect(find.byKey(const ValueKey('browser-home-surface')), findsNothing);
   });
 
-  testWidgets('pinning captures the page favicon into bookmark storage',
+  testWidgets('Fullscreen hides only the header; the bottom toolbar stays and Home exits to hub',
       (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
-
-    factory.last.emitFavicon(_onePixelPng);
-    await tester.tap(find.byTooltip('Bookmark'));
-    await tester.pumpAndSettle();
-
-    final pinned = browserWorkspace.bookmarks.single;
-    expect(pinned.iconDataUrl, _onePixelPng);
-    expect(pinned.standalone, isFalse);
-    expect((await storage.loadBookmarks()).single.iconDataUrl, _onePixelPng);
-  });
-
-  testWidgets('Fullscreen hides only the header; the bottom toolbar stays',
-      (tester) async {
+    final exits = <bool>[];
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    await pumpLoadedPage(
+      tester,
+      browserWorkspace,
+      roomController,
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+    );
 
     final expandedBottom = tester
         .getSize(find.byKey(const ValueKey('browser-bottom-chrome')))
@@ -1668,6 +1516,12 @@ void main() {
     );
     expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
 
+    // Home button stays functional in fullscreen and exits to hub.
+    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+    await tester.pumpAndSettle();
+    expect(exits, [false]);
+    expect(browserWorkspace.tabCount, 1);
+
     // `Exit fullscreen` in the same sheet brings the header back.
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
@@ -1675,41 +1529,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(browserWorkspace.activeStandalone, isFalse);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
-  });
-
-  testWidgets('fullscreen mode keeps Home button and exits to hub on tap',
-      (tester) async {
-    final exits = <bool>[];
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'workstation-a', online: true),
-    ]);
-    await tester.pumpWidget(
-      wrap(
-        browserWorkspace,
-        roomController,
-        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
-      ),
-    );
-    await tester.pumpAndSettle();
-    browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
-    await tester.pump();
-    factory.last.navigation.value = navigationState(
-      url: 'http://workstation-a.tunn:3000',
-    );
-    await tester.pump();
-
-    browserWorkspace.setStandalone(true);
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
-    expect(find.byKey(const ValueKey('browser-home-button')), findsOneWidget);
-
-    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
-    await tester.pumpAndSettle();
-
-    expect(exits, [false]);
-    expect(browserWorkspace.tabCount, 1);
   });
 
   testWidgets('closing the last tab externally automatically exits to hub',

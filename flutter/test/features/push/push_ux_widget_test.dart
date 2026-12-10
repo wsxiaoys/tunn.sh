@@ -20,9 +20,6 @@ import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -32,52 +29,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import '../../support/test_doubles.dart';
 import 'push_controller_test.dart';
 
-class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
-  _AuxTerminalSession(this.state);
-
-  TermState state;
-  final List<String> selectedTabs = [];
-
-  @override
-  Future<TermState?> fetchState() async => state;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? workspace,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    if (action == TerminalTabAction.select && id != null) {
-      selectedTabs.add(id);
-    }
-    return state;
-  }
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
-
-  @override
-  Future<SftpSession> openSftp() async => throw UnimplementedError();
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-}
-
 class _RecordingTerminalRepo implements SshTerminalRepository {
   final List<RoomTarget> openedHosts = [];
-  final List<_AuxTerminalSession> sessions = [];
+  final List<ControllableAuxSession> sessions = [];
 
   @override
   Future<SshTerminalSession> connect(
@@ -87,8 +41,8 @@ class _RecordingTerminalRepo implements SshTerminalRepository {
     String? initialTabId,
   }) async {
     openedHosts.add(host);
-    final session = _AuxTerminalSession(
-      const TermState(
+    final session = ControllableAuxSession(
+      state: const TermState(
         muxer: 'herdr',
         tabs: [
           TerminalTab(id: 'tab-1', title: 'shell', active: true),
@@ -99,28 +53,6 @@ class _RecordingTerminalRepo implements SshTerminalRepository {
     sessions.add(session);
     return session;
   }
-}
-
-class _StaticRoomClient implements RoomClient {
-  _StaticRoomClient(this.room);
-
-  RoomInfo room;
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) async => room;
-}
-
-class _CompleterRoomClient implements RoomClient {
-  final Completer<RoomInfo> completer = Completer<RoomInfo>();
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) => completer.future;
 }
 
 class _SequencedRoomClient implements RoomClient {
@@ -183,7 +115,7 @@ void main() {
     );
     final roomController = RoomController(
       repo,
-      roomClient ?? _StaticRoomClient(room),
+      roomClient ?? FakeRoomClient(info: room),
     );
     final terminalRepo = _RecordingTerminalRepo();
     final workspaceController = TerminalWorkspaceController(
@@ -215,6 +147,12 @@ void main() {
       relayClient: relayClient,
       roomController: roomController,
     );
+    addTearDown(() {
+      pushController.dispose();
+      roomController.dispose();
+      workspaceController.dispose();
+      pushService.dispose();
+    });
 
     await tester.pumpWidget(
       MaterialApp(
@@ -268,12 +206,6 @@ void main() {
         ),
         pushService: pushService,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       expect(harness.execCmds, isEmpty);
       expect(find.byKey(const ValueKey('inbox-push-denied-hint')), findsOneWidget);
@@ -329,12 +261,6 @@ void main() {
         ),
         pushService: pushService,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       expect(find.byType(TerminalPage), findsOneWidget);
       expect(harness.terminalRepo.openedHosts.map((h) => h.name), ['gpu']);
@@ -368,12 +294,6 @@ void main() {
         ),
         pushService: pushService,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       expect(find.byType(TerminalPage), findsNothing);
       expect(find.text('Inbox'), findsWidgets);
@@ -401,12 +321,6 @@ void main() {
         ),
         pushService: pushService,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       // Switch to Room tab so foreground in-app alert banners are eligible.
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
@@ -475,7 +389,8 @@ void main() {
           ),
         ],
       );
-      final roomClient = _CompleterRoomClient();
+      final gate = Completer<void>();
+      final roomClient = FakeRoomClient(info: liveRoom)..gate = gate;
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
@@ -495,12 +410,6 @@ void main() {
         pushService: pushService,
         settle: false,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       // Stale cached room is loaded while the live fetch is still connecting:
       // the pending tap must wait rather than misrouting against stale state.
@@ -510,7 +419,7 @@ void main() {
       expect(pushService.clearedDeliveries, isEmpty);
 
       // Deliver the live room; the tap now flushes and opens the live terminal.
-      roomClient.completer.complete(liveRoom);
+      gate.complete();
       await tester.pumpAndSettle();
 
       expect(harness.roomController.status, RoomStatus.ready);
@@ -536,7 +445,8 @@ void main() {
         self: 'ios',
         nodes: [RoomNode(name: 'gpu', online: false)],
       );
-      final roomClient = _CompleterRoomClient();
+      final gate = Completer<void>();
+      final roomClient = FakeRoomClient(info: liveRoom)..gate = gate;
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
@@ -556,19 +466,13 @@ void main() {
         pushService: pushService,
         settle: false,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       expect(harness.roomController.status, RoomStatus.connecting);
       expect(harness.roomController.room, isNotNull);
       expect(harness.terminalRepo.openedHosts, isEmpty);
       expect(pushService.clearedDeliveries, isEmpty);
 
-      roomClient.completer.complete(liveRoom);
+      gate.complete();
       await tester.pumpAndSettle();
 
       expect(harness.roomController.status, RoomStatus.ready);
@@ -621,17 +525,11 @@ void main() {
           ),
         ],
       );
-      final harness = await pumpShell(
+      await pumpShell(
         tester,
         room: room,
         pushService: pushService,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       expect(pushService.drainDeliveredAlertsCalls, greaterThanOrEqualTo(1));
       // Node is online and tab-9 already moved on to working -> auto-marked
@@ -694,18 +592,12 @@ void main() {
           status: PushAuthorizationStatus.authorized,
         ),
       );
-      final harness = await pumpShell(
+      await pumpShell(
         tester,
         room: preBackgroundRoom,
         roomClient: roomClient,
         pushService: pushService,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       expect(roomClient.fetchCount, 1);
       expect(find.text('All caught up'), findsOneWidget);
@@ -851,12 +743,6 @@ void main() {
         room: preLockRoom,
         pushService: pushService,
       );
-      addTearDown(() {
-        harness.pushController.dispose();
-        harness.roomController.dispose();
-        harness.workspaceController.dispose();
-        harness.pushService.dispose();
-      });
 
       // Lock the app -> AppShell marks room snapshot stale.
       harness.lockController.lock();

@@ -119,6 +119,42 @@ void main() {
     greenPng = await _makeSolidPng(Colors.green);
   });
 
+  Future<({_FakeScreenshotSignal signal, _FakeFeedbackService service})>
+  pumpFeedback(
+    WidgetTester tester, {
+    bool enabled = true,
+    bool emitScreenshot = true,
+    bool openSheet = false,
+    Object? errorToThrow,
+    MediaQueryData? mediaQuery,
+  }) async {
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService()..errorToThrow = errorToThrow;
+    addTearDown(signal.dispose);
+
+    Widget harness = _buildHarness(
+      enabled: enabled,
+      feedbackService: service,
+      signal: signal,
+      captureOverride: () async => whitePng,
+    );
+    if (mediaQuery != null) {
+      harness = MediaQuery(data: mediaQuery, child: harness);
+    }
+    await tester.pumpWidget(harness);
+
+    if (emitScreenshot) {
+      signal.emitScreenshot();
+      await tester.pump();
+      await tester.pump();
+    }
+    if (openSheet) {
+      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
+      await tester.pumpAndSettle();
+    }
+    return (signal: signal, service: service);
+  }
+
   testWidgets(
     'multi-screenshot pill -> Share -> redact -> add via picker -> remove -> compact diagnostics -> submit',
     (tester) async {
@@ -268,25 +304,7 @@ void main() {
   testWidgets('toggling diagnostics OFF and removing screenshot omits them', (
     tester,
   ) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService();
-    addTearDown(signal.dispose);
-
-    await tester.pumpWidget(
-      _buildHarness(
-        enabled: true,
-        feedbackService: service,
-        signal: signal,
-        captureOverride: () async => whitePng,
-      ),
-    );
-
-    signal.emitScreenshot();
-    await tester.pump();
-    await tester.pump();
-
-    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-    await tester.pumpAndSettle();
+    final (:service, signal: _) = await pumpFeedback(tester, openSheet: true);
 
     // Remove the single screenshot.
     await tester.tap(
@@ -332,22 +350,7 @@ void main() {
   testWidgets('lock screen (enabled: false) suppresses and dismisses pill', (
     tester,
   ) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService();
-    addTearDown(signal.dispose);
-
-    await tester.pumpWidget(
-      _buildHarness(
-        enabled: false,
-        feedbackService: service,
-        signal: signal,
-        captureOverride: () async => whitePng,
-      ),
-    );
-
-    signal.emitScreenshot();
-    await tester.pump();
-    await tester.pump();
+    final (:signal, :service) = await pumpFeedback(tester, enabled: false);
 
     expect(
       find.byKey(const ValueKey('feedback-screenshot-pill')),
@@ -387,22 +390,7 @@ void main() {
   });
 
   testWidgets('floating pill auto-dismisses after pillDuration', (tester) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService();
-    addTearDown(signal.dispose);
-
-    await tester.pumpWidget(
-      _buildHarness(
-        enabled: true,
-        feedbackService: service,
-        signal: signal,
-        captureOverride: () async => whitePng,
-      ),
-    );
-
-    signal.emitScreenshot();
-    await tester.pump();
-    await tester.pump();
+    await pumpFeedback(tester);
     expect(
       find.byKey(const ValueKey('feedback-screenshot-pill')),
       findsOneWidget,
@@ -418,27 +406,12 @@ void main() {
   testWidgets('floating pill pauses countdown when app leaves foreground and restarts on resume', (
     tester,
   ) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService();
-    addTearDown(signal.dispose);
     addTearDown(
       () => tester.binding.handleAppLifecycleStateChanged(
         AppLifecycleState.resumed,
       ),
     );
-
-    await tester.pumpWidget(
-      _buildHarness(
-        enabled: true,
-        feedbackService: service,
-        signal: signal,
-        captureOverride: () async => whitePng,
-      ),
-    );
-
-    signal.emitScreenshot();
-    await tester.pump();
-    await tester.pump();
+    await pumpFeedback(tester);
     expect(
       find.byKey(const ValueKey('feedback-screenshot-pill')),
       findsOneWidget,
@@ -476,25 +449,11 @@ void main() {
   testWidgets('submit failure displays inline error without closing sheet', (
     tester,
   ) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService()
-      ..errorToThrow = const FeedbackException('Upstream unavailable');
-    addTearDown(signal.dispose);
-
-    await tester.pumpWidget(
-      _buildHarness(
-        enabled: true,
-        feedbackService: service,
-        signal: signal,
-        captureOverride: () async => whitePng,
-      ),
+    await pumpFeedback(
+      tester,
+      openSheet: true,
+      errorToThrow: const FeedbackException('Upstream unavailable'),
     );
-
-    signal.emitScreenshot();
-    await tester.pump();
-    await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-    await tester.pumpAndSettle();
 
     await tester.enterText(
       find.byKey(const ValueKey('feedback-message-field')),
@@ -556,24 +515,7 @@ void main() {
   testWidgets('allows submitting screenshot-only feedback without text', (
     tester,
   ) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService();
-    addTearDown(signal.dispose);
-
-    await tester.pumpWidget(
-      _buildHarness(
-        enabled: true,
-        feedbackService: service,
-        signal: signal,
-        captureOverride: () async => whitePng,
-      ),
-    );
-
-    signal.emitScreenshot();
-    await tester.pump();
-    await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-    await tester.pumpAndSettle();
+    final (:service, signal: _) = await pumpFeedback(tester, openSheet: true);
 
     await tester.ensureVisible(
       find.byKey(const ValueKey('feedback-submit-button')),
@@ -589,24 +531,7 @@ void main() {
   testWidgets('tapping outside feedback fields dismisses keyboard', (
     tester,
   ) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService();
-    addTearDown(signal.dispose);
-
-    await tester.pumpWidget(
-      _buildHarness(
-        enabled: true,
-        feedbackService: service,
-        signal: signal,
-        captureOverride: () async => whitePng,
-      ),
-    );
-
-    signal.emitScreenshot();
-    await tester.pump();
-    await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-    await tester.pumpAndSettle();
+    await pumpFeedback(tester, openSheet: true);
 
     final messageField = find.byKey(const ValueKey('feedback-message-field'));
     await tester.ensureVisible(messageField);
@@ -642,24 +567,7 @@ void main() {
   testWidgets(
     'dragging feedback sheet body dismisses keyboard without closing sheet or losing text',
     (tester) async {
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
-      addTearDown(signal.dispose);
-
-      await tester.pumpWidget(
-        _buildHarness(
-          enabled: true,
-          feedbackService: service,
-          signal: signal,
-          captureOverride: () async => whitePng,
-        ),
-      );
-
-      signal.emitScreenshot();
-      await tester.pump();
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-      await tester.pumpAndSettle();
+      await pumpFeedback(tester, openSheet: true);
 
       final messageField = find.byKey(const ValueKey('feedback-message-field'));
       await tester.ensureVisible(messageField);
@@ -686,26 +594,9 @@ void main() {
   );
 
   testWidgets(
-    'explicit hide-keyboard button dismisses keyboard without closing sheet',
+    'explicit hide-keyboard button dismisses keyboard via onPressed and tap without closing sheet',
     (tester) async {
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
-      addTearDown(signal.dispose);
-
-      await tester.pumpWidget(
-        _buildHarness(
-          enabled: true,
-          feedbackService: service,
-          signal: signal,
-          captureOverride: () async => whitePng,
-        ),
-      );
-
-      signal.emitScreenshot();
-      await tester.pump();
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-      await tester.pumpAndSettle();
+      await pumpFeedback(tester, openSheet: true);
 
       final messageField = find.byKey(const ValueKey('feedback-message-field'));
       await tester.ensureVisible(messageField);
@@ -713,50 +604,11 @@ void main() {
       await tester.pump();
       expect(tester.testTextInput.isVisible, isTrue);
 
-      final dismissKeyboardButton = find.byKey(
+      final dismissKeyboardFinder = find.byKey(
         const ValueKey('feedback-dismiss-keyboard-button'),
       );
-      await tester.ensureVisible(dismissKeyboardButton);
-      await tester.tap(dismissKeyboardButton);
-      await tester.pump();
-
-      expect(tester.testTextInput.isVisible, isFalse);
-      expect(messageField, findsOneWidget);
-      final fieldWidget = tester.widget<TextField>(messageField);
-      expect(fieldWidget.controller?.text, 'Draft before explicit dismiss');
-    },
-  );
-
-  testWidgets(
-    'hide-keyboard button onPressed callback alone dismisses keyboard without pointer event',
-    (tester) async {
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
-      addTearDown(signal.dispose);
-
-      await tester.pumpWidget(
-        _buildHarness(
-          enabled: true,
-          feedbackService: service,
-          signal: signal,
-          captureOverride: () async => whitePng,
-        ),
-      );
-
-      signal.emitScreenshot();
-      await tester.pump();
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-      await tester.pumpAndSettle();
-
-      final messageField = find.byKey(const ValueKey('feedback-message-field'));
-      await tester.ensureVisible(messageField);
-      await tester.enterText(messageField, 'Draft before direct callback');
-      await tester.pump();
-      expect(tester.testTextInput.isVisible, isTrue);
-
       final dismissKeyboardButton = tester.widget<IconButton>(
-        find.byKey(const ValueKey('feedback-dismiss-keyboard-button')),
+        dismissKeyboardFinder,
       );
       expect(dismissKeyboardButton.onPressed, isNotNull);
 
@@ -767,8 +619,26 @@ void main() {
 
       expect(tester.testTextInput.isVisible, isFalse);
       expect(messageField, findsOneWidget);
-      final fieldWidget = tester.widget<TextField>(messageField);
-      expect(fieldWidget.controller?.text, 'Draft before direct callback');
+      expect(
+        tester.widget<TextField>(messageField).controller?.text,
+        'Draft before explicit dismiss',
+      );
+
+      // Re-focus and verify tapping the button via pointer event also dismisses.
+      await tester.tap(messageField);
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      await tester.ensureVisible(dismissKeyboardFinder);
+      await tester.tap(dismissKeyboardFinder);
+      await tester.pump();
+
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(messageField, findsOneWidget);
+      expect(
+        tester.widget<TextField>(messageField).controller?.text,
+        'Draft before explicit dismiss',
+      );
     },
   );
 
@@ -779,30 +649,14 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
-      addTearDown(signal.dispose);
-
-      await tester.pumpWidget(
-        MediaQuery(
-          data: const MediaQueryData(
-            size: Size(320, 640),
-            textScaler: TextScaler.linear(2.0),
-          ),
-          child: _buildHarness(
-            enabled: true,
-            feedbackService: service,
-            signal: signal,
-            captureOverride: () async => whitePng,
-          ),
+      await pumpFeedback(
+        tester,
+        openSheet: true,
+        mediaQuery: const MediaQueryData(
+          size: Size(320, 640),
+          textScaler: TextScaler.linear(2.0),
         ),
       );
-
-      signal.emitScreenshot();
-      await tester.pump();
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-      await tester.pumpAndSettle();
 
       expect(tester.takeException(), isNull);
       expect(
@@ -823,24 +677,7 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
-      addTearDown(signal.dispose);
-
-      await tester.pumpWidget(
-        _buildHarness(
-          enabled: true,
-          feedbackService: service,
-          signal: signal,
-          captureOverride: () async => whitePng,
-        ),
-      );
-
-      signal.emitScreenshot();
-      await tester.pump();
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
-      await tester.pumpAndSettle();
+      await pumpFeedback(tester, openSheet: true);
 
       final scrollViewFinder = find.byType(SingleChildScrollView);
       expect(scrollViewFinder, findsOneWidget);

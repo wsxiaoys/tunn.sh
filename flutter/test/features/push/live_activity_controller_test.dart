@@ -131,21 +131,24 @@ void main() {
       identity = _makeIdentity();
     });
 
+    NativePushRelayClient makeClient(List<String> cmds) =>
+        NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String user,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                cmds.add(cmd);
+                return '{"ok":true,"stdout":""}';
+              },
+        );
+
     test('builds push live --enabled=false command', () async {
       final cmds = <String>[];
-      final client = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              cmds.add(cmd);
-              return '{"ok":true,"stdout":""}';
-            },
-      );
+      final client = makeClient(cmds);
 
       await client.registerLiveActivity(
         identity: identity,
@@ -158,19 +161,7 @@ void main() {
 
     test('builds full iOS command with start and update hex tokens', () async {
       final cmds = <String>[];
-      final client = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              cmds.add(cmd);
-              return '{"ok":true,"stdout":""}';
-            },
-      );
+      final client = makeClient(cmds);
 
       await client.registerLiveActivity(
         identity: identity,
@@ -190,19 +181,7 @@ void main() {
 
     test('builds clear-update-token flag and omits update-token', () async {
       final cmds = <String>[];
-      final client = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              cmds.add(cmd);
-              return '{"ok":true,"stdout":""}';
-            },
-      );
+      final client = makeClient(cmds);
 
       await client.registerLiveActivity(
         identity: identity,
@@ -223,19 +202,7 @@ void main() {
 
     test('builds Android command without iOS tokens', () async {
       final cmds = <String>[];
-      final client = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              cmds.add(cmd);
-              return '{"ok":true,"stdout":""}';
-            },
-      );
+      final client = makeClient(cmds);
 
       await client.registerLiveActivity(
         identity: identity,
@@ -249,16 +216,7 @@ void main() {
     });
 
     test('rejects invalid platform, env, or non-hex tokens', () async {
-      final client = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async => '{"ok":true,"stdout":""}',
-      );
+      final client = makeClient(<String>[]);
 
       await expectLater(
         () => client.registerLiveActivity(
@@ -515,15 +473,19 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       relayCmds.clear();
 
-      // 1. iOS non-stale idle with _updateToken == null -> sends --clear-update-token.
+      // 1. iOS non-stale idle with _updateToken == null -> sends --clear-update-token,
+      // and does NOT call endLiveActivity.
+      pushService.endedLiveActivities.clear();
       await controller.handleForegroundResume();
       await Future<void>.delayed(Duration.zero);
       expect(relayCmds, [
         'push live --enabled=true --platform ios --env sandbox '
             '--start-token aa11bb22 --clear-update-token',
       ]);
+      expect(pushService.endedLiveActivities, isEmpty);
 
-      // 2. iOS with _updateToken != null -> sends --update-token (no --clear-update-token).
+      // 2. iOS with _updateToken != null -> sends --update-token (no --clear-update-token),
+      // and calls endLiveActivity(dismissImmediately: false) to clean up orphaned activity.
       pushService.liveActivityTokenController.add(
         const LiveActivityTokenEvent(
           kind: LiveActivityTokenKind.update,
@@ -533,14 +495,17 @@ void main() {
       );
       await Future<void>.delayed(Duration.zero);
       relayCmds.clear();
+      pushService.endedLiveActivities.clear();
 
       await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
       expect(relayCmds, [
         'push live --enabled=true --platform ios --env sandbox '
             '--start-token aa11bb22 --update-token cc33dd44',
       ]);
+      expect(pushService.endedLiveActivities, [false]);
 
-      // 3. Android -> never sends --clear-update-token even with no update token.
+      // 3. Android -> never sends --clear-update-token or calls endLiveActivity when idle.
       final androidPush = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
@@ -561,11 +526,14 @@ void main() {
       await androidController.load();
       await androidController.setEnabled(true);
       relayCmds.clear();
+      androidPush.endedLiveActivities.clear();
 
       await androidController.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
       expect(relayCmds, [
         'push live --enabled=true --platform android --env prod',
       ]);
+      expect(androidPush.endedLiveActivities, isEmpty);
     });
 
     test('handleForegroundResume defers clearUpdateToken when stale and skips it if fresh snapshot is active', () async {
@@ -674,72 +642,6 @@ void main() {
       expect(pushService.syncedLiveActivityCounts, [
         const LiveActivityCounts(working: 1),
       ]);
-    });
-
-    test('handleForegroundResume cleans up orphaned iOS activity when idle with updateToken', () async {
-      // Room is already idle (no active agents) before foreground resume.
-      roomClient.info = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.done)],
-          ),
-        ],
-      );
-      await roomController.init();
-      await controller.load();
-      await controller.setEnabled(true);
-
-      // 1. iOS idle with _updateToken == null -> does NOT call endLiveActivity.
-      pushService.endedLiveActivities.clear();
-      await controller.handleForegroundResume();
-      await Future<void>.delayed(Duration.zero);
-      expect(pushService.endedLiveActivities, isEmpty);
-
-      // 2. iOS idle with _updateToken != null (e.g. background push-to-start) ->
-      // calls endLiveActivity(dismissImmediately: false) on foreground resume.
-      pushService.liveActivityTokenController.add(
-        const LiveActivityTokenEvent(
-          kind: LiveActivityTokenKind.update,
-          token: 'cc33dd44',
-          env: 'sandbox',
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      pushService.endedLiveActivities.clear();
-
-      await controller.handleForegroundResume();
-      await Future<void>.delayed(Duration.zero);
-      expect(pushService.endedLiveActivities, [false]);
-
-      // 3. Android idle -> never calls endLiveActivity on foreground resume when not previously active.
-      final androidPush = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-          platform: 'android',
-        ),
-      );
-      final androidController = LiveActivityController(
-        pushService: androidPush,
-        relayClient: relayClient,
-        roomController: roomController,
-        kvStore: MemoryKvStore(),
-      );
-      addTearDown(() {
-        androidController.dispose();
-        androidPush.dispose();
-      });
-
-      await androidController.load();
-      await androidController.setEnabled(true);
-      androidPush.endedLiveActivities.clear();
-
-      await androidController.handleForegroundResume();
-      await Future<void>.delayed(Duration.zero);
-      expect(androidPush.endedLiveActivities, isEmpty);
     });
 
     test('handleForegroundResume waits for fresh live snapshot after markRoomSnapshotStale before idle cleanup', () async {
