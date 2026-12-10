@@ -5,12 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_blocked_pill.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
@@ -43,6 +45,10 @@ class TerminalPane extends StatefulWidget {
     required this.onDismissKeyboard,
     required this.onUpload,
     this.autoResize = true,
+    this.blockedTargets = const <BlockedAgentTarget>[],
+    this.showNextBlockedPill = false,
+    this.onSelectBlockedTarget,
+    this.onDismissNextBlockedPill,
     super.key,
   });
 
@@ -70,6 +76,10 @@ class TerminalPane extends StatefulWidget {
   final VoidCallback onDismissKeyboard;
   final VoidCallback onUpload;
   final bool autoResize;
+  final List<BlockedAgentTarget> blockedTargets;
+  final bool showNextBlockedPill;
+  final ValueChanged<BlockedAgentTarget>? onSelectBlockedTarget;
+  final VoidCallback? onDismissNextBlockedPill;
 
   @override
   State<TerminalPane> createState() => _TerminalPaneState();
@@ -225,6 +235,31 @@ class _TerminalPaneState extends State<TerminalPane> {
                   ),
                 ),
               ),
+              if (isLive &&
+                  widget.showNextBlockedPill &&
+                  widget.blockedTargets.isNotEmpty &&
+                  widget.onSelectBlockedTarget != null)
+                Positioned(
+                  left: 12,
+                  right: _showScrollToBottom
+                      ? 12 + TerminalScrollToBottomButton.size + 10
+                      : 12,
+                  bottom: 12,
+                  child: Align(
+                    alignment: _showScrollToBottom
+                        ? Alignment.bottomLeft
+                        : Alignment.bottomCenter,
+                    child: TerminalNextBlockedPill(
+                      target: widget.blockedTargets.first,
+                      remainingCount: widget.blockedTargets.length,
+                      currentNodeName: widget.session.host.name,
+                      palette: widget.palette,
+                      brightness: widget.brightness,
+                      onTap: widget.onSelectBlockedTarget!,
+                      onDismiss: widget.onDismissNextBlockedPill ?? () {},
+                    ),
+                  ),
+                ),
               if (isLive)
                 Positioned(
                   right: 12,
