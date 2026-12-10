@@ -101,9 +101,8 @@ const Set<String> _tccFolderSkip = {'Desktop', 'Documents', 'Downloads'};
 /// terminal connection, so opening the panel never pays an SFTP handshake, plus
 /// TTL caches for folder listings, git status, and the docs scan. The terminal
 /// calls [prefetch] as its folder moves and [reset] on disconnect / reconnect /
-/// dispose. Ported from the web client's `prefetchRepo`
-/// (`web/app/src/views/Files.tsx`), which answers a repository with git and
-/// anything else with a bounded walk.
+/// dispose. It answers a repository with git and anything else with a bounded
+/// walk.
 class TerminalFilesCache {
   TerminalFilesCache({
     required this._openSftp,

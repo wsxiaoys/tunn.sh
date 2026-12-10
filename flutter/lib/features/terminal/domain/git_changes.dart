@@ -2,7 +2,7 @@ import 'package:tunn_app/features/terminal/domain/node_status.dart';
 
 /// Git reads for the files panel: the command lines for one node `exec`, and
 /// what `git status --porcelain` prints as records. Pure logic — no widgets,
-/// no session. Ported from the web client (`web/app/src/views/changes.ts`).
+/// no session.
 
 /// One `exec` that reads the repo root and the status together: `rev-parse`
 /// prints the root, a NUL, then `git status`. A NUL cannot appear in a path,

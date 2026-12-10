@@ -69,7 +69,7 @@ class ExecOutput {
 
 /// Quotes one argument as a single POSIX shell word. A plain word passes
 /// through unchanged; anything else is wrapped in single quotes with embedded
-/// quotes escaped, matching the web client (`web/app/src/views/changes.ts`).
+/// quotes escaped.
 String shellQuote(String arg) {
   if (RegExp(r'^[\w@%+=:,./-]+$').hasMatch(arg)) {
     return arg;

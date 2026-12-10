@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 
 /// Flat tunn.sh brand mark: a `#161616` rounded square carrying the `>_`
-/// terminal glyph in `#7dd3a8`, matching `web/app/public/icon.svg`.
+/// terminal glyph in `#7dd3a8`.
 class TunnBrandMark {
   const TunnBrandMark._();
 
