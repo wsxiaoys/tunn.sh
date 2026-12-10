@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tunn.sh/internal/mesh"
@@ -147,106 +148,116 @@ const testSweepInterval = 20 * time.Millisecond
 // the bound, not a reproduction of that interleaving.)
 func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
 	t.Parallel()
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := newCallerSessions(st) // no Mesh, so no room-change notification ever runs
-	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
-	room, err := st.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		st, err := store.Open("")
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	revoked := testCallerSession(c, room.ID, peer, gpu)
-	kept := testCallerSession(c, room.ID, admin, gpu)
-	if _, err := st.RemoveMember(room.ID, "peer"); err != nil {
-		t.Fatal(err)
-	}
-	if revoked.Load() {
-		t.Fatal("closed with no re-check: the test does not isolate the sweep")
-	}
-
-	stop := c.sweep(testSweepInterval)
-	defer stop()
-	start := time.Now()
-	if !revoked.Load() {
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		timer := time.NewTimer(50 * testSweepInterval)
-		defer timer.Stop()
-	waitSweep:
-		for {
-			select {
-			case <-ticker.C:
-				if revoked.Load() {
-					break waitSweep
-				}
-			case <-timer.C:
-				if !revoked.Load() {
-					t.Fatalf("the revoked session outlived %v of sweeps", time.Since(start))
-				}
-				break waitSweep
+		c := newCallerSessions(st) // no Mesh, so no room-change notification ever runs
+		admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+		room, err := st.CreateRoom(admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
+			if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+				t.Fatal(err)
 			}
 		}
-	}
-	t.Logf("closed by the sweep %v after it started (interval %v)", time.Since(start).Round(time.Millisecond), testSweepInterval)
-	time.Sleep(5 * testSweepInterval)
-	if kept.Load() {
-		t.Fatal("the sweep closed an admitted session")
-	}
+		revoked := testCallerSession(c, room.ID, peer, gpu)
+		kept := testCallerSession(c, room.ID, admin, gpu)
+		if _, err := st.RemoveMember(room.ID, "peer"); err != nil {
+			t.Fatal(err)
+		}
+		if revoked.Load() {
+			t.Fatal("closed with no re-check: the test does not isolate the sweep")
+		}
+
+		stop := c.sweep(testSweepInterval)
+		defer func() {
+			stop()
+			synctest.Wait()
+		}()
+		start := time.Now()
+		if !revoked.Load() {
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			timer := time.NewTimer(50 * testSweepInterval)
+			defer timer.Stop()
+		waitSweep:
+			for {
+				select {
+				case <-ticker.C:
+					if revoked.Load() {
+						break waitSweep
+					}
+				case <-timer.C:
+					if !revoked.Load() {
+						t.Fatalf("the revoked session outlived %v of sweeps", time.Since(start))
+					}
+					break waitSweep
+				}
+			}
+		}
+		t.Logf("closed by the sweep %v after it started (interval %v)", time.Since(start).Round(time.Millisecond), testSweepInterval)
+		time.Sleep(5 * testSweepInterval)
+		synctest.Wait()
+		if kept.Load() {
+			t.Fatal("the sweep closed an admitted session")
+		}
+	})
 }
 
 // The event path and the sweep can both reach a session: it is closed, and
 // the close logged, exactly once.
 func TestCallerSessionsEndOnce(t *testing.T) {
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := mesh.New(st)
-	c := newCallerSessions(st)
-	m.OnRoomChanged(c.recheck)
-	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
-	room, err := st.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		st, err := store.Open("")
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	var closes atomic.Int32
-	c.add(room.ID, &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closes.Add(1) }})
-	var buf bytes.Buffer
-	var mu sync.Mutex
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
-	defer slog.SetDefault(prev)
+		m := mesh.New(st)
+		c := newCallerSessions(st)
+		m.OnRoomChanged(c.recheck)
+		admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+		room, err := st.CreateRoom(admin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
+			if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var closes atomic.Int32
+		c.add(room.ID, &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closes.Add(1) }})
+		var buf bytes.Buffer
+		var mu sync.Mutex
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
+		defer slog.SetDefault(prev)
 
-	stop := c.sweep(time.Millisecond)
-	if err := m.RemoveMember(room.ID, "peer"); err != nil {
-		t.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() { defer wg.Done(); c.recheck(room.ID) }()
-	}
-	wg.Wait()
-	time.Sleep(20 * time.Millisecond)
-	stop()
-	mu.Lock()
-	logged := strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
-	mu.Unlock()
-	if n := closes.Load(); n != 1 || logged != 1 {
-		t.Fatalf("closed %d times, logged %d times; want 1 and 1", n, logged)
-	}
+		stop := c.sweep(time.Millisecond)
+		if err := m.RemoveMember(room.ID, "peer"); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() { defer wg.Done(); c.recheck(room.ID) }()
+		}
+		wg.Wait()
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+		stop()
+		synctest.Wait()
+		mu.Lock()
+		logged := strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
+		mu.Unlock()
+		if n := closes.Load(); n != 1 || logged != 1 {
+			t.Fatalf("closed %d times, logged %d times; want 1 and 1", n, logged)
+		}
+	})
 }
 
 // A revocation the event path and the sweep both missed still reaches
@@ -334,12 +345,16 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 // A sweep that cannot read the store closes nothing.
 func TestCallerSessionsSweepKeepsSessionsOnOutage(t *testing.T) {
 	t.Parallel()
-	c := newCallerSessions(unavailableStore{})
-	s := testCallerSession(c, "room", testKey(t), testKey(t))
-	stop := c.sweep(testSweepInterval)
-	time.Sleep(10 * testSweepInterval)
-	stop()
-	if s.Load() {
-		t.Fatal("a sweep during a store outage closed a live session")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		c := newCallerSessions(unavailableStore{})
+		s := testCallerSession(c, "room", testKey(t), testKey(t))
+		stop := c.sweep(testSweepInterval)
+		time.Sleep(10 * testSweepInterval)
+		synctest.Wait()
+		stop()
+		synctest.Wait()
+		if s.Load() {
+			t.Fatal("a sweep during a store outage closed a live session")
+		}
+	})
 }

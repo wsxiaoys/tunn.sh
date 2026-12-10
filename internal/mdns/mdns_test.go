@@ -8,8 +8,10 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -268,71 +270,88 @@ func (c *countingTransport) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func TestAdaptiveRateControlAndQueryFloodSuppression(t *testing.T) {
-	hub := NewHub()
-	ct := &countingTransport{Transport: hub.Join()}
+	synctest.Test(t, func(t *testing.T) {
+		hub := NewHub()
+		ct := &countingTransport{Transport: hub.Join()}
 
-	adv, err := New(Config{
-		Advertise:       true,
-		Transports:      []Transport{ct},
-		InitialInterval: 40 * time.Millisecond,
-		MaxInterval:     320 * time.Millisecond,
-		MinResponseGap:  120 * time.Millisecond,
-		ResponseJitter:  -1,
+		adv, err := New(Config{
+			Advertise:       true,
+			Transports:      []Transport{ct},
+			InitialInterval: 40 * time.Millisecond,
+			MaxInterval:     320 * time.Millisecond,
+			MinResponseGap:  120 * time.Millisecond,
+			ResponseJitter:  -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adv.SetSelf(Peer{
+			RoomToken: RoomToken("room-rate"),
+			PeerTag:   PeerTag("room-rate", "node-r"),
+			HostPub:   testKey(t),
+			Addrs:     []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+			Port:      45100,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		defer func() {
+			cancel()
+			wg.Wait()
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			adv.Run(ctx)
+		}()
+
+		// Wait for initial announce, then flood 20 queries inside MinResponseGap.
+		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
+		querier := hub.Join()
+		defer querier.Close()
+		q := EncodeQuery(ServiceType)
+		for i := 0; i < 20; i++ {
+			_, _ = querier.WriteTo(q, querier.GroupAddr())
+		}
+		time.Sleep(60 * time.Millisecond)
+		synctest.Wait()
+
+		// Within ~75ms (< MinResponseGap=120ms), the initial announce + 20 flooded
+		// queries must have produced at most 1 packet (no amplification).
+		if got := ct.writes.Load(); got > 2 {
+			t.Fatalf("query flood caused %d outbound packets in 75ms (MinResponseGap=120ms); expected <= 2", got)
+		}
+
+		// Passive service must never broadcast unsolicited announcements.
+		pct := &countingTransport{Transport: hub.Join()}
+		passive, err := New(Config{
+			Advertise:       false,
+			Transports:      []Transport{pct},
+			InitialInterval: 10 * time.Millisecond,
+			MaxInterval:     20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		passive.SetSelf(Peer{
+			RoomToken: RoomToken("room-rate"),
+			PeerTag:   PeerTag("room-rate", "passive-client"),
+			HostPub:   testKey(t),
+			Addrs:     []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+			Port:      45101,
+		})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			passive.Run(ctx)
+		}()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if got := pct.writes.Load(); got != 0 {
+			t.Fatalf("passive service sent %d unsolicited packets, want 0", got)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	adv.SetSelf(Peer{
-		RoomToken: RoomToken("room-rate"),
-		PeerTag:   PeerTag("room-rate", "node-r"),
-		HostPub:   testKey(t),
-		Addrs:     []netip.Addr{netip.MustParseAddr("127.0.0.1")},
-		Port:      45100,
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go adv.Run(ctx)
-
-	// Wait for initial announce, then flood 20 queries inside MinResponseGap.
-	time.Sleep(15 * time.Millisecond)
-	querier := hub.Join()
-	defer querier.Close()
-	q := EncodeQuery(ServiceType)
-	for i := 0; i < 20; i++ {
-		_, _ = querier.WriteTo(q, querier.GroupAddr())
-	}
-	time.Sleep(60 * time.Millisecond)
-
-	// Within ~75ms (< MinResponseGap=120ms), the initial announce + 20 flooded
-	// queries must have produced at most 1 packet (no amplification).
-	if got := ct.writes.Load(); got > 2 {
-		t.Fatalf("query flood caused %d outbound packets in 75ms (MinResponseGap=120ms); expected <= 2", got)
-	}
-
-	// Passive service must never broadcast unsolicited announcements.
-	pct := &countingTransport{Transport: hub.Join()}
-	passive, err := New(Config{
-		Advertise:       false,
-		Transports:      []Transport{pct},
-		InitialInterval: 10 * time.Millisecond,
-		MaxInterval:     20 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	passive.SetSelf(Peer{
-		RoomToken: RoomToken("room-rate"),
-		PeerTag:   PeerTag("room-rate", "passive-client"),
-		HostPub:   testKey(t),
-		Addrs:     []netip.Addr{netip.MustParseAddr("127.0.0.1")},
-		Port:      45101,
-	})
-	go passive.Run(ctx)
-	time.Sleep(50 * time.Millisecond)
-	if got := pct.writes.Load(); got != 0 {
-		t.Fatalf("passive service sent %d unsolicited packets, want 0", got)
-	}
 }
 
 // TestLoopbackMulticastRealSocket probes real OS IPv4 multicast on loopback
