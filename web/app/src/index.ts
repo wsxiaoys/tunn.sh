@@ -1,9 +1,254 @@
 interface Env {
   ASSETS: Fetcher;
+  DISCORD_WEBHOOK_URL?: string;
 }
 
 const APP_CSP =
   "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+const MAX_MESSAGE_LENGTH = 4000;
+const MAX_CONTACT_LENGTH = 200;
+const MAX_META_LENGTH = 4000;
+const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_DISCORD_FIELD_LENGTH = 1024;
+
+const ALLOWED_IMAGE_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+};
+
+interface FeedbackMeta {
+  platform?: string;
+  appVersion?: string;
+  buildNumber?: string;
+  osVersion?: string;
+  deviceModel?: string;
+  diagnostics?: string;
+}
+
+interface DiscordEmbedField {
+  name: string;
+  value: string;
+  inline?: boolean;
+}
+
+function feedbackJsonResponse(body: Record<string, unknown>, status: number): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function truncateField(value: string, maxLen: number): string {
+  if (value.length <= maxLen) return value;
+  return `${value.slice(0, maxLen - 1)}…`;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseMeta(raw: string): FeedbackMeta {
+  if (!raw.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const obj = parsed as Record<string, unknown>;
+    let diagnostics: string | undefined;
+    if (typeof obj.diagnostics === "string") {
+      diagnostics = nonEmptyString(obj.diagnostics);
+    } else if (obj.diagnostics && typeof obj.diagnostics === "object") {
+      diagnostics = nonEmptyString(JSON.stringify(obj.diagnostics, null, 2));
+    }
+    return {
+      platform: nonEmptyString(obj.platform),
+      appVersion: nonEmptyString(obj.appVersion),
+      buildNumber: nonEmptyString(obj.buildNumber),
+      osVersion: nonEmptyString(obj.osVersion),
+      deviceModel: nonEmptyString(obj.deviceModel),
+      diagnostics,
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function handleFeedback(request: Request, env: Env): Promise<Response> {
+  const webhookUrl = env.DISCORD_WEBHOOK_URL?.trim();
+  if (!webhookUrl) {
+    return feedbackJsonResponse({ error: "feedback endpoint not configured" }, 503);
+  }
+
+  const contentType = request.headers.get("Content-Type") || "";
+  if (!contentType.toLowerCase().includes("multipart/form-data")) {
+    return feedbackJsonResponse({ error: "expected multipart/form-data" }, 400);
+  }
+
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return feedbackJsonResponse({ error: "invalid multipart form data" }, 400);
+  }
+
+  const rawMessage = form.get("message");
+  if (typeof rawMessage !== "string") {
+    return feedbackJsonResponse({ error: "message is required" }, 400);
+  }
+  const message = rawMessage.trim();
+  if (message.length < 1 || message.length > MAX_MESSAGE_LENGTH) {
+    return feedbackJsonResponse(
+      { error: `message must be between 1 and ${MAX_MESSAGE_LENGTH} characters` },
+      400,
+    );
+  }
+
+  let contact: string | undefined;
+  const rawContact = form.get("contact");
+  if (rawContact !== null) {
+    if (typeof rawContact !== "string") {
+      return feedbackJsonResponse({ error: "contact must be a string" }, 400);
+    }
+    const trimmed = rawContact.trim();
+    if (trimmed.length > MAX_CONTACT_LENGTH) {
+      return feedbackJsonResponse(
+        { error: `contact must be at most ${MAX_CONTACT_LENGTH} characters` },
+        400,
+      );
+    }
+    if (trimmed.length > 0) {
+      contact = trimmed;
+    }
+  }
+
+  let meta: FeedbackMeta = {};
+  const rawMeta = form.get("meta");
+  if (rawMeta !== null) {
+    if (typeof rawMeta !== "string") {
+      return feedbackJsonResponse({ error: "meta must be a JSON string" }, 400);
+    }
+    if (rawMeta.length > MAX_META_LENGTH) {
+      return feedbackJsonResponse(
+        { error: `meta must be at most ${MAX_META_LENGTH} characters` },
+        400,
+      );
+    }
+    meta = parseMeta(rawMeta);
+  }
+
+  let screenshotBlob: Blob | null = null;
+  let screenshotExt: string | null = null;
+  const rawScreenshot = form.get("screenshot");
+  if (rawScreenshot !== null) {
+    if (typeof rawScreenshot === "string") {
+      return feedbackJsonResponse({ error: "screenshot must be a file" }, 400);
+    }
+    if (rawScreenshot.size > MAX_SCREENSHOT_BYTES) {
+      return feedbackJsonResponse({ error: "screenshot exceeds 2 MiB limit" }, 413);
+    }
+    if (rawScreenshot.size > 0) {
+      const mimeType = (rawScreenshot.type || "").split(";")[0].trim().toLowerCase();
+      const ext = ALLOWED_IMAGE_EXT[mimeType];
+      if (!ext) {
+        return feedbackJsonResponse(
+          { error: "screenshot must be image/png, image/jpeg, or image/webp" },
+          400,
+        );
+      }
+      screenshotBlob = rawScreenshot;
+      screenshotExt = ext;
+    }
+  }
+
+  const fields: DiscordEmbedField[] = [];
+  const platformParts = [meta.platform, meta.osVersion].filter(Boolean);
+  if (platformParts.length > 0) {
+    fields.push({
+      name: "Platform",
+      value: truncateField(platformParts.join(" "), MAX_DISCORD_FIELD_LENGTH),
+      inline: true,
+    });
+  }
+  if (meta.appVersion || meta.buildNumber) {
+    const appValue = meta.appVersion && meta.buildNumber
+      ? `${meta.appVersion} (${meta.buildNumber})`
+      : (meta.appVersion || meta.buildNumber || "");
+    fields.push({
+      name: "App",
+      value: truncateField(appValue, MAX_DISCORD_FIELD_LENGTH),
+      inline: true,
+    });
+  }
+  if (meta.deviceModel) {
+    fields.push({
+      name: "Device",
+      value: truncateField(meta.deviceModel, MAX_DISCORD_FIELD_LENGTH),
+      inline: true,
+    });
+  }
+  if (contact) {
+    fields.push({
+      name: "Contact",
+      value: truncateField(contact, MAX_DISCORD_FIELD_LENGTH),
+      inline: false,
+    });
+  }
+  if (meta.diagnostics) {
+    fields.push({
+      name: "Diagnostics",
+      value: truncateField(meta.diagnostics, MAX_DISCORD_FIELD_LENGTH),
+      inline: false,
+    });
+  }
+
+  const embed: Record<string, unknown> = {
+    title: "tunn.sh mobile feedback",
+    description: message,
+    color: 0x161616,
+    timestamp: new Date().toISOString(),
+  };
+  if (fields.length > 0) {
+    embed.fields = fields;
+  }
+  if (screenshotBlob && screenshotExt) {
+    embed.image = { url: `attachment://screenshot.${screenshotExt}` };
+  }
+
+  const payload = {
+    allowed_mentions: { parse: [] },
+    embeds: [embed],
+  };
+
+  const outbound = new FormData();
+  outbound.append("payload_json", JSON.stringify(payload));
+  if (screenshotBlob && screenshotExt) {
+    outbound.append("files[0]", screenshotBlob, `screenshot.${screenshotExt}`);
+  }
+
+  try {
+    const upstream = await fetch(webhookUrl, {
+      method: "POST",
+      body: outbound,
+    });
+    if (!upstream.ok) {
+      return feedbackJsonResponse({ error: "failed to deliver feedback" }, 502);
+    }
+  } catch {
+    return feedbackJsonResponse({ error: "failed to deliver feedback" }, 502);
+  }
+
+  return feedbackJsonResponse({ ok: true }, 200);
+}
 
 function withHeaders(resp: Response, contentType?: string): Response {
   const headers = new Headers(resp.headers);
@@ -25,12 +270,19 @@ function withHeaders(resp: Response, contentType?: string): Response {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (path === "/app/feedback") {
+      if (request.method !== "POST") {
+        return new Response("method not allowed\n", { status: 405 });
+      }
+      return handleFeedback(request, env);
+    }
+
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405 });
     }
-
-    const url = new URL(request.url);
-    const path = url.pathname;
 
     // Serve the same HTML for /app and /pair; client JS reads location.pathname
     // and location.hash (#t=...) to show the pairing banner on /pair without

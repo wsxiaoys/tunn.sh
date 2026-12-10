@@ -19,6 +19,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterFragmentActivity() {
     private val pushBridge: TunnPushBridge by lazy { TunnPushBridge(this) }
     private val networkPathMonitor: TunnNetworkPathMonitor by lazy { TunnNetworkPathMonitor(this) }
+    private val feedbackBridge: TunnFeedbackBridge by lazy { TunnFeedbackBridge(this) }
     private var privacyOverlay: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,9 +39,11 @@ class MainActivity : FlutterFragmentActivity() {
         pushBridge.handleIntent(intent)
         pushBridge.register(flutterEngine)
         networkPathMonitor.register(flutterEngine)
+        feedbackBridge.register(flutterEngine)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        feedbackBridge.detach()
         networkPathMonitor.detach()
         pushBridge.detach()
         super.cleanUpFlutterEngine(flutterEngine)
@@ -66,6 +69,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onStart() {
         super.onStart()
         TunnPushBridge.setAppForeground(true)
+        feedbackBridge.onStart()
     }
 
     override fun onResume() {
@@ -79,6 +83,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onStop() {
+        feedbackBridge.onStop()
         TunnPushBridge.setAppForeground(false)
         super.onStop()
     }

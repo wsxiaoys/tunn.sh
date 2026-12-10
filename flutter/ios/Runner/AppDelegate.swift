@@ -15,6 +15,7 @@ import UserNotifications
 
   private let pushBridge = TunnPushBridge()
   private let networkPathMonitor = TunnNetworkPathMonitor()
+  private let feedbackBridge = TunnFeedbackBridge()
   private var backgroundGraceTask: UIBackgroundTaskIdentifier = .invalid
   private var backgroundGraceEndWorkItem: DispatchWorkItem?
 
@@ -145,6 +146,7 @@ import UserNotifications
     registerExternalUrlChannel(with: engineBridge.pluginRegistry)
     pushBridge.register(with: engineBridge.pluginRegistry)
     networkPathMonitor.register(with: engineBridge.pluginRegistry)
+    feedbackBridge.register(with: engineBridge.pluginRegistry)
   }
 
   /// `sh.tunn/external_url` (`lib/core/platform/external_url_opener.dart`):
@@ -179,5 +181,103 @@ import UserNotifications
         }
       }
     }
+  }
+}
+
+/// Bridges iOS screenshot notifications (`sh.tunn.app/screenshot_events`) and
+/// redacted device metadata (`sh.tunn.app/feedback_device_info`) to Flutter.
+private final class TunnFeedbackBridge: NSObject, FlutterStreamHandler {
+  private var eventChannel: FlutterEventChannel?
+  private var methodChannel: FlutterMethodChannel?
+  private var eventSink: FlutterEventSink?
+  private var screenshotObserver: NSObjectProtocol?
+
+  deinit {
+    stopObservingScreenshots()
+  }
+
+  func register(with registry: FlutterPluginRegistry) {
+    guard let registrar = registry.registrar(forPlugin: "TunnFeedbackBridge") else {
+      return
+    }
+    let messenger = registrar.messenger()
+
+    let events = FlutterEventChannel(
+      name: "sh.tunn.app/screenshot_events",
+      binaryMessenger: messenger
+    )
+    events.setStreamHandler(self)
+    eventChannel = events
+
+    let methods = FlutterMethodChannel(
+      name: "sh.tunn.app/feedback_device_info",
+      binaryMessenger: messenger
+    )
+    methods.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "getDeviceInfo" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      result(self?.deviceInfoDictionary() ?? [:])
+    }
+    methodChannel = methods
+  }
+
+  func onListen(
+    withArguments arguments: Any?,
+    eventSink events: @escaping FlutterEventSink
+  ) -> FlutterError? {
+    stopObservingScreenshots()
+    eventSink = events
+    screenshotObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.userDidTakeScreenshotNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      self?.eventSink?(true)
+    }
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    stopObservingScreenshots()
+    eventSink = nil
+    return nil
+  }
+
+  private func stopObservingScreenshots() {
+    if let observer = screenshotObserver {
+      NotificationCenter.default.removeObserver(observer)
+      screenshotObserver = nil
+    }
+  }
+
+  private func deviceInfoDictionary() -> [String: String] {
+    let info = Bundle.main.infoDictionary
+    let appVersion = (info?["CFBundleShortVersionString"] as? String) ?? ""
+    let buildNumber = (info?["CFBundleVersion"] as? String) ?? ""
+    let osVersion = UIDevice.current.systemVersion
+    let deviceModel = hardwareModelIdentifier() ?? UIDevice.current.model
+    return [
+      "platform": "ios",
+      "appVersion": appVersion,
+      "buildNumber": buildNumber,
+      "osVersion": osVersion,
+      "deviceModel": deviceModel,
+    ]
+  }
+
+  private func hardwareModelIdentifier() -> String? {
+    var systemInfo = utsname()
+    guard uname(&systemInfo) == 0 else {
+      return nil
+    }
+    let identifier = withUnsafePointer(to: &systemInfo.machine) {
+      $0.withMemoryRebound(to: CChar.self, capacity: Int(_SYS_NAMELEN)) {
+        String(cString: $0)
+      }
+    }
+    let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
   }
 }

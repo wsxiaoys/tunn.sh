@@ -30,3 +30,25 @@ Then open `http://127.0.0.1:8787/app` or `http://127.0.0.1:8787/pair#t=demo-secr
 Drop compressed WebP screenshots into `public/app/assets/` (e.g. `screen-terminal.webp`,
 `screen-network.webp`, `screen-room.webp`) and replace the `.mock-screen` blocks in
 `public/app/index.html` with `<img>` tags.
+
+## Mobile feedback relay (`POST /app/feedback`)
+
+The Worker relays in-app mobile feedback submissions (message, optional contact,
+redacted diagnostics metadata, and optional screenshot) to a Discord channel via
+an incoming webhook. Configure the webhook URL as a Wrangler secret before
+deploying:
+
+```sh
+cd web/app
+npx wrangler secret put DISCORD_WEBHOOK_URL
+```
+
+If `DISCORD_WEBHOOK_URL` is not set, `POST /app/feedback` returns `503`.
+
+## Tests
+
+Run the Worker unit tests with Node 22+:
+
+```sh
+node --test web/app/test/feedback.test.mjs
+```
