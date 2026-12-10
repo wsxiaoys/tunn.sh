@@ -2,7 +2,6 @@
   const hash = window.location.hash || "";
   const params = new URLSearchParams(hash.replace(/^#/, ""));
   const hasToken = Boolean(params.get("t"));
-  const isPairPath = window.location.pathname === "/pair" || window.location.pathname === "/pair/";
 
   const ua = navigator.userAgent || "";
   const isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -16,9 +15,9 @@
     androidBtn.classList.add("btn-primary");
   }
 
-  // Show the pairing banner on /pair or whenever a #t= token is present.
+  // Show the pairing banner whenever a #t= token is present in the URL fragment.
   const banner = document.getElementById("pair-banner");
-  if (banner && (isPairPath || hasToken)) {
+  if (banner && hasToken) {
     banner.hidden = false;
 
     const primaryInstall = document.getElementById("pair-install");

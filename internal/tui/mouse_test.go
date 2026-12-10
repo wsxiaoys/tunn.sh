@@ -15,7 +15,7 @@ import (
 func TestMouseOnlyOnTheList(t *testing.T) {
 	t.Parallel()
 	m, _ := newTestModel(t, 100, 40)
-	m = m.WithPairing(pair.New(), func(s string) string { return "https://app.example/pair#t=" + s }).
+	m = m.WithPairing(pair.New(), func(s string) string { return "https://app.example/app#t=" + s }).
 		WithBrowser(true)
 
 	if got := m.View().MouseMode; got != tea.MouseModeCellMotion {

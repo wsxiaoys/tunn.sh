@@ -54,8 +54,7 @@ type Config struct {
 	// (M-ssh-443), e.g. "127.0.0.1:2222"; empty disables the :443 SSH path.
 	SSHAddr string
 	// AppUpstream, when non-nil, is the origin (e.g. a Cloudflare Worker) that
-	// serves /app, /app/*, /pair, and the Universal Links / App Links
-	// /.well-known files on siteHost. Nil disables those routes (404).
+	// serves /app and /app/* on siteHost. Nil disables those routes (404).
 	AppUpstream *url.URL
 	Log         *slog.Logger
 }
@@ -102,9 +101,6 @@ func (s *Server) Handler() http.Handler {
 		appHandler := s.appProxy(s.cfg.AppUpstream)
 		mux.Handle("GET /app", appHandler)
 		mux.Handle("GET /app/{path...}", appHandler)
-		mux.Handle("GET /pair", appHandler)
-		mux.Handle("GET /.well-known/apple-app-site-association", appHandler)
-		mux.Handle("GET /.well-known/assetlinks.json", appHandler)
 	}
 	return mux
 }

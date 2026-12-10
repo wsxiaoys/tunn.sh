@@ -14,9 +14,6 @@ func TestAppProxyDisabledByDefault(t *testing.T) {
 	for _, path := range []string{
 		"/app",
 		"/app/styles.css",
-		"/pair",
-		"/.well-known/apple-app-site-association",
-		"/.well-known/assetlinks.json",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "https://tunn.sh"+path, nil)
 		req.Host = "tunn.sh"
@@ -56,9 +53,6 @@ func TestAppProxyRoutesAndGuards(t *testing.T) {
 		"/app/",
 		"/app/styles.css",
 		"/app/assets/screen-terminal.webp",
-		"/pair",
-		"/.well-known/apple-app-site-association",
-		"/.well-known/assetlinks.json",
 	} {
 		gotHost, gotPath, gotCookie, gotAuth = "", "", "", ""
 		req := httptest.NewRequest(http.MethodGet, "https://tunn.sh"+path, nil)
@@ -88,8 +82,8 @@ func TestAppProxyRoutesAndGuards(t *testing.T) {
 		}
 	}
 
-	// Non-siteHost (e.g. relay.tunn.sh) must not serve /app or /pair.
-	for _, path := range []string{"/app", "/pair", "/.well-known/assetlinks.json"} {
+	// Non-siteHost (e.g. relay.tunn.sh) must not serve /app.
+	for _, path := range []string{"/app", "/app/styles.css"} {
 		req := httptest.NewRequest(http.MethodGet, "https://relay.tunn.sh"+path, nil)
 		req.Host = "relay.tunn.sh"
 		rec := httptest.NewRecorder()
@@ -121,14 +115,23 @@ func TestAppProxyRoutesAndGuards(t *testing.T) {
 		}
 	}
 
-	// Unlisted paths stay 404 and never hit upstream.
-	{
-		req := httptest.NewRequest(http.MethodGet, "https://tunn.sh/other", nil)
+	// Unlisted paths (including removed /pair and /.well-known routes) stay 404 and never hit upstream.
+	for _, path := range []string{
+		"/other",
+		"/pair",
+		"/.well-known/apple-app-site-association",
+		"/.well-known/assetlinks.json",
+	} {
+		gotPath = ""
+		req := httptest.NewRequest(http.MethodGet, "https://tunn.sh"+path, nil)
 		req.Host = "tunn.sh"
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
-			t.Errorf("GET /other = %d, want 404", rec.Code)
+			t.Errorf("GET %s = %d, want 404", path, rec.Code)
+		}
+		if gotPath != "" {
+			t.Errorf("GET %s hit upstream (path=%q), want no upstream request", path, gotPath)
 		}
 	}
 

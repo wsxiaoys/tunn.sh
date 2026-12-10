@@ -14,7 +14,7 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
 
-const _link = 'https://tunn.sh/pair#t=secret123';
+const _link = 'https://tunn.sh/app#t=secret123';
 
 /// A relay pairing socket the test scripts: it answers the hello with what the
 /// test pushes next.
@@ -150,7 +150,7 @@ void main() {
     test("a self-hosted relay's jump becomes the SSH relay", () async {
       final h = await _Harness.create();
       final done = h.controller.pairWithLink(
-        'https://app.example.com/pair#t=x&relay=wss://relay.example.com',
+        'https://app.example.com/app#t=x&relay=wss://relay.example.com',
       );
       await pumpEventQueue();
       h.sockets.single
@@ -172,7 +172,7 @@ void main() {
 
     test('a malformed link fails before any socket opens', () async {
       final h = await _Harness.create();
-      await h.controller.pairWithLink('https://tunn.sh/pair#relay=x');
+      await h.controller.pairWithLink('https://tunn.sh/app#relay=x');
       expect(h.sockets, isEmpty);
       expect(h.controller.pairingError, contains('missing its secret'));
       expect(h.controller.pairingPhase, PairingPhase.idle);

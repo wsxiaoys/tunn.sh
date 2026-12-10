@@ -314,10 +314,10 @@ export default {
       return new Response("method not allowed\n", { status: 405 });
     }
 
-    // Serve the same HTML for /app and /pair; client JS reads location.pathname
-    // and location.hash (#t=...) to show the pairing banner on /pair without
-    // ever sending the pairing secret to the server.
-    if (path === "/" || path === "/app" || path === "/app/" || path === "/pair" || path === "/pair/") {
+    // Serve the app HTML for / and /app; client JS reads location.hash (#t=...)
+    // to show the pairing banner without ever sending the pairing secret to the
+    // server.
+    if (path === "/" || path === "/app" || path === "/app/") {
       const assetReq = new Request(new URL("/app/index.html", url.origin), request);
       const resp = await env.ASSETS.fetch(assetReq);
       return withHeaders(resp, "text/html; charset=utf-8");

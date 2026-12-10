@@ -71,9 +71,8 @@ type Config struct {
 	// ingress preserves the client source IP and port, bind that address so
 	// the mapping survives.
 	STUNAddr string
-	// AppUpstream, when non-empty, is the HTTP(S) origin that serves /app,
-	// /app/*, /pair, and Universal Links / App Links /.well-known files on
-	// tunn.sh via edgehttp's reverse proxy ("" = off).
+	// AppUpstream, when non-empty, is the HTTP(S) origin that serves /app and
+	// /app/* on tunn.sh via edgehttp's reverse proxy ("" = off).
 	AppUpstream string
 }
 
@@ -425,14 +424,14 @@ func contextKey(ctx ssh.Context) string {
 
 // ── sessions ───────────────────────────────────────────────────────────────
 
-// PairLink is the pairing URL for secret: the page's /pair with the secret
+// PairLink is the pairing URL for secret: the page's /app with the secret
 // (and a non-default relay) in the #fragment, so neither reaches a server log.
 func (s *Server) PairLink(secret string) string {
 	frag := url.Values{"t": {secret}}
 	if s.relayURL != "" && s.relayURL != DefaultRelayURL {
 		frag.Set("relay", s.relayURL)
 	}
-	return s.AppURL + "/pair#" + frag.Encode()
+	return s.AppURL + "/app#" + frag.Encode()
 }
 
 // refusedAtDoor refuses any session at the SSH front door while the rooms

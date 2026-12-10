@@ -302,7 +302,7 @@ void main() {
         expect(find.byType(OnboardingPage), findsOneWidget);
 
         final pairDone = controller.pairWithLink(
-          'https://tunn.sh/pair#t=secret123',
+          'https://tunn.sh/app#t=secret123',
         );
         await tester.pump();
         socket.push({

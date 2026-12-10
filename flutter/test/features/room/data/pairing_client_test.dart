@@ -103,7 +103,7 @@ void main() {
     final seed = Uint8List.fromList(List<int>.generate(32, (i) => i));
     final identity = _identityFromSeed(seed);
     final link = PairingLink.parse(
-      'https://tunn.sh/pair#t=secret123&relay=wss%3A%2F%2Frelay.example.com%3A8443',
+      'https://tunn.sh/app#t=secret123&relay=wss%3A%2F%2Frelay.example.com%3A8443',
     );
     final nonce = Uint8List.fromList(List<int>.generate(32, (i) => 255 - i));
 
@@ -316,7 +316,7 @@ void main() {
     });
 
     final link = PairingLink.parse(
-      'http://localhost:5173/pair#t=tok&relay=ws://127.0.0.1:${server.port}',
+      'http://localhost:5173/app#t=tok&relay=ws://127.0.0.1:${server.port}',
     );
     final pending = <String>[];
     final session = SocketPairingClient().start(
