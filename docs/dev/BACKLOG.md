@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-09
+Last updated: 2026-12-11
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -9,54 +9,10 @@ scope and phases, and is removed once shipped (git history keeps the record).
 
 ---
 
-## Transport, NAT traversal & mobile resilience candidates (2026-12-09)
+## Transport, NAT traversal & mobile resilience candidates
 
-High-ROI transport, NAT traversal, and mobile resilience improvements not yet in
-`tunn.sh`, kept with concrete triggers (skipping items already shipped:
-single-socket `quic.Transport` demux, relay-first + zero-drop `SwapTransport`,
-0-RTT `earlyLink`, `natcache`/`peercache`, lateral peer-relay RTT dual-gate
-hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`, native OS
-path monitors, QUIC active connection migration, dual-stack IPv6 direct
-classification + concurrent IPv4/IPv6 STUN, write-triggered active liveness
-probe (#704)):
+Remaining candidate in this layer:
 
-- **Rule-based VPN / split-tunnel STUN resilience + `prflx` / `OBSERVED_ADDRESS` reflection**:
-  today `internal/stun/conn.go` classifies any `m1 != m2` dual-STUN response as
-  `NATSymmetric` and `internal/node/direct.go` discards `srflx` to `nil`. On dev
-  machines running rule-based split-tunnel VPNs (Clash/Mihomo/Surge), one STUN
-  server going `DIRECT` and the other going `PROXY` yields `m1.Addr() != m2.Addr()`
-  (not a true symmetric NAT), or both STUN servers exit via a proxy IP that does
-  not match the direct route to the target node. Distinguish different-IP split
-  exits from same-IP port-changing symmetric NATs (retaining candidate mappings),
-  let nodes dynamically learn and punch back to the observed `pkt.SrcAddr`
-  (`prflx`) on token-authenticated `PunchPing` packets, and optionally echo
-  `OBSERVED_ADDRESS` along live direct/peer-relay paths. *Trigger:* direct WAN
-  punch failures on machines behind rule-based VPNs.
-- **One-sided symmetric NAT port-stride prediction**: today a symmetric caller
-  against a port-restricted cone node fails `direct-wan` because the node's
-  spray misses the caller's newly allocated port. Dual-STUN already yields two
-  mapped ports `(p1, p2)`, so spraying a small window (~8–16 ports) around
-  `p2 + Δ` is nearly free for linear NAT444/CGNAT allocators (distinct from
-  256-port birthday probing). *Trigger:* telemetry showing frequent
-  symmetric-caller → cone-node fallback to relay.
-- **Captive portal + NAT hairpinning detection**: add a plaintext HTTP `:80`
-  `GET /generate_204` handler to `internal/edgehttp` echoing a challenge header
-  (`X-Tunn-Challenge` → `X-Tunn-Response`, exempt from `:80 → :443` force-HTTPS
-  redirects) and probe it in `internal/netcheck` with redirects disabled
-  (`http.ErrUseLastResponse`) so hotel/airport Wi-Fi walls surface an actionable
-  sign-in hint + portal URL instead of opaque TLS/WS timeouts (and resist
-  spoofed `204` middleboxes). Separately, test NAT hairpinning client-side by
-  sending a small nonce from a temp UDP socket to our own STUN `srflx` and
-  caching `hairpin` in `natcache` so same-public-IP dials skip futile WAN
-  punches when AP isolation blocks LAN. *Trigger:* public-Wi-Fi UX complaints
-  or same-NAT hairpin blackholes.
-- **iOS background grace & `NWPathMonitor` noise filtering**: request a short
-  `beginBackgroundTask` (~30 s) on app backgrounding so brief app switches keep
-  the live socket up with zero reconnect before handing off to `resume`'s
-  15-minute grace window; throttle background keepalives; and filter benign
-  interface refreshes (e.g. IPv6 temporary address churn) in `NWPathMonitor`
-  before firing `ProbeNow`/socket rebinds. *Trigger:* unnecessary reconnect
-  jitter on iOS app switches or background wakes.
 - **Speculative local echo in Flutter terminal**: Mosh-style
   lightweight local echo prediction for printable keystrokes on high-RTT links
   (200–400 ms), auto-disabling on no-echo (password) and alt-screen TUI modes
@@ -87,10 +43,8 @@ probe (#704)):
   TLS 1.3 and OpenSSH 9.9+ already negotiate hybrid ML-KEM-768 + X25519
   natively.
 
-Related: `internal/node/direct_stun.go`, `internal/dial/race.go`,
-`internal/dial/resume_runner.go`, `internal/netcheck/netcheck.go`,
-`internal/edgehttp/edgehttp.go`, `internal/netmon/netmon.go`,
-`internal/ssh443/ssh443.go`.
+Related: `flutter/lib/features/terminal/presentation/terminal_session_io_bridge.dart`,
+`flutter/lib/features/terminal/presentation/terminal_session_controller.dart`.
 
 ---
 
@@ -223,17 +177,16 @@ Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
 
 ---
 
-## Technical debt backlog (2026-12-09 status)
+## Technical debt backlog (2026-12-11 status)
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
 
-- **Split remaining large Go packages & Flutter files on demand**: `internal/muxer` (`rex_proto.go` split and `hc_`/`rex_` hub boilerplate collapsed in PR #684; remaining ~1k-LOC files are `rex_stream.go` and `rex_hub.go`), `internal/dial` (per-race `raceRun` extraction and shared `pinger`/`runner` UDP/STUN/QUIC/punch layer landed in PRs #682 and #690; remaining split candidate is `race.go` vs `relayfirst.go` and dual CLI/embedded relay & signal stacks), and remaining ~1k+ LOC Flutter files (`app_shell.dart` ~1.2k LOC after #686 lifecycle convergence; `app_palette.dart` ~1.5k LOC). (`internal/node/session.go` and the 7 large `features/terminal` files were split in PR #622 and `fd471ae`; native path monitor & push-queue dedup landed in #681.)
-- **Dart DL ABI verification / `ffigen` for `cmd/libtunn`**: FFI symbol exports are now derived from `cmd/libtunn/export.go` as the single source of truth (`make ffi-exports` + `TestFFIExportsSSOT` drift tests), and the dylib-loading boilerplate was extracted into `flutter/lib/core/native/tunn_dylib_loader.dart`; remaining deferred work is evaluating `ffigen` / Dart DL ABI verification for `cmd/libtunn/dart_dl.go`.
-- **Move `RoomAgentsBlob` unsealing into `cmd/libtunn`**: Shared Go/Dart golden JSON contract tests shipped in `a84a21f`; remaining optional cleanup is moving `RoomAgentsBlob` unsealing/validation into `cmd/libtunn` (dropping `room_agents_codec.dart` and evaluating alternatives for `pinenacl`'s remaining Ed25519 call sites).
-- **Remaining Go test parallelization & timing tail**: Isolated Go tests across `deps_test.go`, `cmd/tunn`, `cmd/tunn.sh`, `cmd/libtunn`, and `internal/*` now run with `t.Parallel()` (1,066 `t.Parallel()` calls across 1,455 top-level `Test*` functions), and synchronization `time.Sleep` waits have been replaced with deterministic channels or bounded `time.NewTicker` polling (51 `time.Sleep` calls remain, all semantic TTL/debounce/latency/negative-assertion waits, goroutine-leak settles, or opt-in live `rex`/`hc` tests); only process-global/env-mutating tests (`t.Setenv`, `cmd/tunn` `web*`/CLI seams, `cmd/libtunn` global registries/pools) remain sequential unless refactored to injected structs.
-- **Basic server metrics**: Server logging moved to `log/slog` in `aaea7c9`; remaining deferred work is exposing basic runtime/splice/cache metrics via `expvar` or `/metrics`.
+- **Split remaining large Go packages & Flutter files on demand**: `internal/muxer` (`rex_stream.go` ~1.3k LOC, `rex_hub.go` ~1.1k LOC), `internal/dial` (`race.go` vs `relayfirst.go` and dual CLI/embedded relay & signal stacks), and large Flutter files (`app_shell.dart` ~1.3k LOC, `app_palette.dart` ~1.7k LOC).
+- **Dart DL ABI verification / `ffigen` for `cmd/libtunn`**: Evaluate `ffigen` / Dart DL ABI verification for `cmd/libtunn/dart_dl.go`.
+- **Move `RoomAgentsBlob` unsealing into `cmd/libtunn`**: Optional cleanup to move `RoomAgentsBlob` unsealing/validation into `cmd/libtunn` (dropping `room_agents_codec.dart` and evaluating alternatives for `pinenacl`'s remaining Ed25519 call sites).
+- **Basic server metrics**: Expose basic runtime/splice/cache metrics via `expvar` or `/metrics`.
 - **Third-party fork hygiene & build scripts**: Document/upstream `dartssh2_conduit` fork deltas, and remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream.
-- **Theme palette file & Flutter `material_ui` migration**: Split `flutter/lib/core/theme/app_palette.dart` (1.5k LOC) if palette churn grows, and migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
+- **Flutter `material_ui` migration**: Migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
 
 ---
 
