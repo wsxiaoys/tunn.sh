@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
@@ -10,12 +11,15 @@ import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bri
 typedef _ProxyBootstrapState = ({TunnSocksEndpoint? endpoint, bool failed});
 
 /// App-layer [TerminalDevPreviewWebViewBridge] backed by [NativeBrowserView],
-/// [NativeBrowserController], and the room's [BrowserSocksProxy].
+/// [BrowserWorkspaceController] (ephemeral [BrowserTab]s), and the room's
+/// [BrowserSocksProxy].
 class TerminalDevPreviewNativeBridge
     implements TerminalDevPreviewWebViewBridge {
   TerminalDevPreviewNativeBridge({
     required String initialUrl,
     required ValueChanged<String>? onUrlChanged,
+    BrowserWorkspaceController? workspace,
+    BrowserTab? tab,
     BrowserSocksProxy? socksProxy,
     Future<TunnSocksEndpoint> Function()? ensureProxy,
     ValueListenable<TunnSocksEndpoint?>? endpointListenable,
@@ -24,18 +28,23 @@ class TerminalDevPreviewNativeBridge
     bool? isAndroid,
   }) : _currentUrl = initialUrl,
        _onUrlChanged = onUrlChanged,
+       _workspace = workspace,
+       _tab = tab,
        _socksProxy = socksProxy,
        _ensureProxy = ensureProxy,
        _endpointListenable = endpointListenable,
-       _controller = controller ?? NativeBrowserController(),
-       _ownsController = controller == null,
+       _driver = tab?.driver ?? controller ?? NativeBrowserController(),
+       _ownsController = tab == null && controller == null,
        _isIOS = isIOS,
        _isAndroid = isAndroid,
        _proxyState = ValueNotifier<_ProxyBootstrapState>((
-         endpoint: endpointListenable?.value ?? socksProxy?.endpoint,
+         endpoint:
+             endpointListenable?.value ??
+             workspace?.endpoint ??
+             socksProxy?.endpoint,
          failed: false,
        )) {
-    _controller.navigation.addListener(_handleNavigationChanged);
+    _driver.navigation.addListener(_handleNavigationChanged);
     _endpointListenable?.addListener(_handleEndpointListenableChanged);
     if (_proxyState.value.endpoint == null && _ensureProxy != null) {
       unawaited(_bootstrapProxy());
@@ -46,10 +55,12 @@ class TerminalDevPreviewNativeBridge
 
   String _currentUrl;
   final ValueChanged<String>? _onUrlChanged;
+  final BrowserWorkspaceController? _workspace;
+  final BrowserTab? _tab;
   final BrowserSocksProxy? _socksProxy;
   final Future<TunnSocksEndpoint> Function()? _ensureProxy;
   final ValueListenable<TunnSocksEndpoint?>? _endpointListenable;
-  final NativeBrowserController _controller;
+  final BrowserWebViewDriver _driver;
   final bool _ownsController;
   final bool? _isIOS;
   final bool? _isAndroid;
@@ -59,8 +70,14 @@ class TerminalDevPreviewNativeBridge
   String? _pendingUrl;
   bool _disposed = false;
 
-  /// Exposes the underlying controller for diagnostics and tests.
-  NativeBrowserController get controller => _controller;
+  @override
+  String? get tabId => _tab?.id;
+
+  /// Exposes the underlying [NativeBrowserController] for diagnostics and tests.
+  NativeBrowserController get controller => _driver as NativeBrowserController;
+
+  NativeBrowserController? get _nativeController =>
+      _driver is NativeBrowserController ? _driver : null;
 
   Future<void> _bootstrapProxy() async {
     final ensure = _ensureProxy;
@@ -69,8 +86,9 @@ class TerminalDevPreviewNativeBridge
       final endpoint = await ensure();
       if (_disposed) return;
       _proxyState.value = (endpoint: endpoint, failed: false);
-      if (_controller.viewId != null) {
-        await _controller.updateProxy(
+      final native = _nativeController;
+      if (native == null || native.viewId != null) {
+        await _driver.updateProxy(
           host: endpoint.host,
           port: endpoint.port,
           user: endpoint.user,
@@ -79,12 +97,19 @@ class TerminalDevPreviewNativeBridge
         final queued = _pendingUrl;
         if (queued != null && queued.isNotEmpty) {
           _pendingUrl = null;
-          await _controller.loadUrl(queued);
+          if (_tab != null) {
+            await _tab.navigate(queued);
+          } else {
+            await _driver.loadUrl(queued);
+          }
         }
       }
     } catch (_) {
       if (_disposed) return;
-      final fallback = _endpointListenable?.value ?? _socksProxy?.endpoint;
+      final fallback =
+          _endpointListenable?.value ??
+          _workspace?.endpoint ??
+          _socksProxy?.endpoint;
       _proxyState.value = (endpoint: fallback, failed: fallback == null);
     }
   }
@@ -94,9 +119,10 @@ class TerminalDevPreviewNativeBridge
     final endpoint = _endpointListenable?.value;
     if (endpoint == null) return;
     _proxyState.value = (endpoint: endpoint, failed: false);
-    if (_controller.viewId != null) {
+    final native = _nativeController;
+    if (native == null || native.viewId != null) {
       unawaited(
-        _controller.updateProxy(
+        _driver.updateProxy(
           host: endpoint.host,
           port: endpoint.port,
           user: endpoint.user,
@@ -108,7 +134,7 @@ class TerminalDevPreviewNativeBridge
 
   void _handleNavigationChanged() {
     if (_disposed) return;
-    final url = _controller.navigation.value?.url;
+    final url = _driver.navigation.value?.url;
     if (url == null || url.isEmpty || url == _lastReportedUrl) {
       return;
     }
@@ -120,7 +146,7 @@ class TerminalDevPreviewNativeBridge
   @override
   Widget buildView(BuildContext context) {
     if (_ensureProxy == null && _endpointListenable == null) {
-      final endpoint = _socksProxy?.endpoint;
+      final endpoint = _workspace?.endpoint ?? _socksProxy?.endpoint;
       return _buildNativeView(endpoint);
     }
     return ValueListenableBuilder<_ProxyBootstrapState>(
@@ -129,6 +155,7 @@ class TerminalDevPreviewNativeBridge
         final effective =
             state.endpoint ??
             _endpointListenable?.value ??
+            _workspace?.endpoint ??
             _socksProxy?.endpoint;
         if (effective == null && !state.failed && _ensureProxy != null) {
           return const Center(
@@ -157,9 +184,16 @@ class TerminalDevPreviewNativeBridge
   }
 
   Widget _buildNativeView(TunnSocksEndpoint? endpoint) {
+    final native = _nativeController;
+    if (native == null) {
+      return SizedBox.shrink(
+        key: ValueKey('dev-preview-driver-${_tab?.id ?? 'standalone'}'),
+      );
+    }
     final initialUrl = _pendingUrl ?? _currentUrl;
     return NativeBrowserView(
-      controller: _controller,
+      key: _tab == null ? null : ValueKey('dev-preview-tab-${_tab.id}'),
+      controller: native,
       proxyHost: endpoint?.host ?? '',
       proxyPort: endpoint?.port ?? 0,
       proxyUser: endpoint?.user ?? '',
@@ -175,29 +209,34 @@ class TerminalDevPreviewNativeBridge
     if (_disposed) return;
     _currentUrl = url;
     _pendingUrl = url;
-    if (_controller.viewId == null) {
+    final native = _nativeController;
+    if (native != null && native.viewId == null) {
       return;
     }
     _pendingUrl = null;
-    await _controller.loadUrl(url);
+    if (_tab != null) {
+      await _tab.navigate(url);
+    } else {
+      await _driver.loadUrl(url);
+    }
   }
 
   @override
   Future<void> reload() async {
     if (_disposed) return;
-    await _controller.reload();
+    await _driver.reload();
   }
 
   @override
   Future<Uint8List?> takeSnapshot() async {
     if (_disposed) return null;
-    return _controller.takeSnapshot();
+    return _driver.takeSnapshot();
   }
 
   @override
   Future<TerminalDevPreviewSelection?> readTextSelection() async {
     if (_disposed) return null;
-    final raw = await _controller.evaluateJavaScript(devPreviewReadSelectionJs);
+    final raw = await _driver.evaluateJavaScript(devPreviewReadSelectionJs);
     return parseDevPreviewSelectionJson(
       raw,
       defaultKind: TerminalDevPreviewCommentTargetKind.text,
@@ -207,7 +246,7 @@ class TerminalDevPreviewNativeBridge
   @override
   Future<void> setElementPickerEnabled(bool enabled) async {
     if (_disposed) return;
-    await _controller.evaluateJavaScript(
+    await _driver.evaluateJavaScript(
       enabled
           ? devPreviewEnableElementPickerJs
           : devPreviewDisableElementPickerJs,
@@ -217,7 +256,7 @@ class TerminalDevPreviewNativeBridge
   @override
   Future<TerminalDevPreviewSelection?> consumePickedElement() async {
     if (_disposed) return null;
-    final raw = await _controller.evaluateJavaScript(
+    final raw = await _driver.evaluateJavaScript(
       devPreviewConsumePickedElementJs,
     );
     return parseDevPreviewSelectionJson(
@@ -230,18 +269,30 @@ class TerminalDevPreviewNativeBridge
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    _controller.navigation.removeListener(_handleNavigationChanged);
+    _driver.navigation.removeListener(_handleNavigationChanged);
     _endpointListenable?.removeListener(_handleEndpointListenableChanged);
     _proxyState.dispose();
     if (_ownsController) {
-      _controller.dispose();
+      _nativeController?.dispose();
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    await dispose();
+    final workspace = _workspace;
+    final tab = _tab;
+    if (workspace != null && tab != null) {
+      await workspace.closeEphemeralTab(tab.id);
     }
   }
 }
 
 /// Convenience helper for `AppShell` to build a [TerminalDevPreviewBridgeFactory]
-/// bound to the room's [BrowserSocksProxy].
+/// bound to [BrowserWorkspaceController] (ephemeral tabs) and the room's
+/// [BrowserSocksProxy].
 TerminalDevPreviewBridgeFactory createTerminalDevPreviewNativeBridgeFactory({
+  BrowserWorkspaceController? workspace,
   BrowserSocksProxy? socksProxy,
   Future<TunnSocksEndpoint> Function()? ensureProxy,
   ValueListenable<TunnSocksEndpoint?>? endpointListenable,
@@ -249,11 +300,30 @@ TerminalDevPreviewBridgeFactory createTerminalDevPreviewNativeBridgeFactory({
   return ({
     required String initialUrl,
     required ValueChanged<String>? onUrlChanged,
-  }) => TerminalDevPreviewNativeBridge(
-    initialUrl: initialUrl,
-    onUrlChanged: onUrlChanged,
-    socksProxy: socksProxy,
-    ensureProxy: ensureProxy,
-    endpointListenable: endpointListenable,
-  );
+    String? tabId,
+  }) {
+    if (workspace != null) {
+      final existing = tabId == null ? null : workspace.ephemeralTab(tabId);
+      final tab = existing ?? workspace.openEphemeralTab(url: initialUrl);
+      final effectiveUrl = (existing != null && existing.url.isNotEmpty)
+          ? existing.url
+          : initialUrl;
+      return TerminalDevPreviewNativeBridge(
+        initialUrl: effectiveUrl,
+        onUrlChanged: onUrlChanged,
+        workspace: workspace,
+        tab: tab,
+        socksProxy: socksProxy,
+        ensureProxy: ensureProxy,
+        endpointListenable: endpointListenable,
+      );
+    }
+    return TerminalDevPreviewNativeBridge(
+      initialUrl: initialUrl,
+      onUrlChanged: onUrlChanged,
+      socksProxy: socksProxy,
+      ensureProxy: ensureProxy,
+      endpointListenable: endpointListenable,
+    );
+  };
 }

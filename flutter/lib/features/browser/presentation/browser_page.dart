@@ -48,6 +48,7 @@ class BrowserPage extends StatefulWidget {
     this.initialUrl,
     this.quickPorts = defaultBrowserPorts,
     this.onExitToHub,
+    this.tabBodyBuilder,
     super.key,
   });
 
@@ -67,9 +68,13 @@ class BrowserPage extends StatefulWidget {
   /// The one-tap ports offered in the node launcher.
   final List<int> quickPorts;
 
-  /// Returns to the shell's Browser Hub tab. When [focusAddress] is true (e.g.
-  /// from `Tabs -> New tab`), the hub focuses its address input.
+  /// Returns to the shell's Room / Web Hub. When [focusAddress] is true (e.g.
+  /// from `Tabs -> New tab`), the hub sheet opens with its address bar focused.
   final void Function({bool focusAddress})? onExitToHub;
+
+  /// Optional custom body builder for rendering a tab (used in widget tests /
+  /// visual mocks when no platform WebView is mounted).
+  final Widget Function(BuildContext context, BrowserTab tab)? tabBodyBuilder;
 
   @override
   State<BrowserPage> createState() => _BrowserPageState();
@@ -1067,6 +1072,10 @@ class _BrowserPageState extends State<BrowserPage>
   }
 
   Widget _tabView(BrowserTab tab, TunnSocksEndpoint? endpoint) {
+    final customBuilder = widget.tabBodyBuilder;
+    if (customBuilder != null) {
+      return customBuilder(context, tab);
+    }
     final native = tab.nativeController;
     if (native == null || endpoint == null) {
       return const UnsupportedBrowserBody();

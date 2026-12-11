@@ -21,9 +21,10 @@ import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.da
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
-import 'package:tunn_app/features/browser/presentation/browser_hub_page.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
 import 'package:tunn_app/features/demo/presentation/demo_terminal_page.dart';
 import 'package:tunn_app/features/feedback/data/http_feedback_service.dart';
 import 'package:tunn_app/features/feedback/data/platform_feedback_bridge.dart';
@@ -49,6 +50,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
@@ -86,9 +88,9 @@ class AppShellControllers {
 }
 
 /// The top-level app shell. It composes onboarding vs. the room tabs (Inbox,
-/// Room, Browser), pushes the Terminal, Browser, Room Info, and Demo routes,
-/// mounts the floating in-app alert overlay, and wires the single-responsibility
-/// app coordinators.
+/// Room), pushes the Terminal, Browser, Room Info, and Demo routes, mounts the
+/// floating in-app alert overlay, and wires the single-responsibility app
+/// coordinators.
 class AppShell extends StatefulWidget {
   const AppShell({
     required this.roomController,
@@ -203,6 +205,7 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _terminalPageOpen = false;
   bool _browserPageOpen = false;
+  bool _webHubSheetOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
 
@@ -382,6 +385,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     });
     widget.roomController.addListener(_onRoomControllerChanged);
     widget.workspaceController.addListener(_onWorkspaceControllerChanged);
+    widget.workspaceController.floatingWindows.addEvictionListener(
+      _onFloatingItemEvicted,
+    );
     widget.lockController.addListener(_onLockControllerChanged);
     _inboxCoordinator.addListener(_syncBlockedTargets);
     _inboxCoordinator.sync();
@@ -473,7 +479,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       oldWidget.workspaceController.removeListener(
         _onWorkspaceControllerChanged,
       );
+      oldWidget.workspaceController.floatingWindows.removeEvictionListener(
+        _onFloatingItemEvicted,
+      );
       widget.workspaceController.addListener(_onWorkspaceControllerChanged);
+      widget.workspaceController.floatingWindows.addEvictionListener(
+        _onFloatingItemEvicted,
+      );
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _syncBlockedTargets();
@@ -557,6 +569,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _composeDraftSlot.dispose();
     widget.roomController.removeListener(_onRoomControllerChanged);
     widget.workspaceController.removeListener(_onWorkspaceControllerChanged);
+    widget.workspaceController.floatingWindows.removeEvictionListener(
+      _onFloatingItemEvicted,
+    );
     widget.lockController.removeListener(_onLockControllerChanged);
     _socksSyncSlot.dispose();
     _browserWorkspaceSlot.dispose();
@@ -614,6 +629,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _dismissWatchedTargetAlert();
     _inboxCoordinator.maybeAutoReadViewedTab();
     _syncBlockedTargets();
+  }
+
+  void _onFloatingItemEvicted(TerminalFloatingItem item) {
+    final tabId = item.browserTabId;
+    if (tabId != null && tabId.isNotEmpty) {
+      unawaited(_browserWorkspace.closeEphemeralTab(tabId));
+    }
   }
 
   void _onRoomControllerChanged() {
@@ -886,38 +908,37 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   Widget _roomPage(RoomController controller) {
     final selectedTab = _navigationCoordinator.selectedTab;
     final inboxCount = _inboxCoordinator.badgeCount;
+    if (_navigationCoordinator.pendingBrowserHubFocus && !_webHubSheetOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_navigationCoordinator.pendingBrowserHubFocus) {
+          return;
+        }
+        _navigationCoordinator.consumeBrowserHubFocus();
+        unawaited(_openWebHub(focusAddress: true));
+      });
+    }
     return Scaffold(
       body: IndexedStack(
         index: selectedTab,
         children: [
           _buildInboxPage(controller),
-          RoomPage(
-            controller: controller,
-            hasOpenWork: _hasOpenWork,
-            palette: widget.themeController.palette,
-            onOpenTerminal: _openTerminal,
-            onOpenAppearance: _openAppearance,
-            onSendFeedback: _openFeedback,
-            onOpenRoomInfo: () => unawaited(_openRoomInfo()),
-            onLock: _lock,
-            onDisconnect: _disconnect,
-          ),
-          if (selectedTab == 2)
-            BrowserHubPage(
-              workspace: _browserWorkspace,
-              roomController: controller,
+          ListenableBuilder(
+            listenable: _browserWorkspace,
+            builder: (context, _) => RoomPage(
+              controller: controller,
               hasOpenWork: _hasOpenWork,
               palette: widget.themeController.palette,
-              onOpenBrowser: () => unawaited(_openBrowser()),
+              onOpenTerminal: _openTerminal,
               onOpenAppearance: _openAppearance,
               onSendFeedback: _openFeedback,
+              onOpenRoomInfo: () => unawaited(_openRoomInfo()),
               onLock: _lock,
               onDisconnect: _disconnect,
-              focusAddress: _navigationCoordinator.pendingBrowserHubFocus,
-              onAddressFocused: _navigationCoordinator.consumeBrowserHubFocus,
-            )
-          else
-            const SizedBox.shrink(),
+              activeWebTabCount: _browserWorkspace.tabCount,
+              onOpenWebHub: () => unawaited(_openWebHub()),
+              onOpenNodeWeb: (node) => unawaited(_openNodeWeb(node)),
+            ),
+          ),
         ],
       ),
       bottomNavigationBar: ShellBottomNavBar(
@@ -947,15 +968,44 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             selectedIcon: Icon(Icons.dns_rounded),
             label: 'Room',
           ),
-          const ShellBottomNavItem(
-            key: ValueKey('nav-tab-browser'),
-            icon: Icon(Icons.explore_outlined),
-            selectedIcon: Icon(Icons.explore_rounded),
-            label: 'Browser',
-          ),
         ],
       ),
     );
+  }
+
+  String _formatCompactHost(String url) {
+    final display = formatBrowserDisplayUrl(url);
+    return display.replaceFirst('.tunn:', ':').replaceFirst(RegExp(r'\.tunn$'), '');
+  }
+
+  Future<void> _openWebHub({bool focusAddress = false}) async {
+    if (_webHubSheetOpen || !mounted) return;
+    _webHubSheetOpen = true;
+    try {
+      await showBrowserHubSheet(
+        context,
+        workspace: _browserWorkspace,
+        onOpenBrowser: () => unawaited(_openBrowser()),
+        focusAddress: focusAddress,
+      );
+    } finally {
+      _webHubSheetOpen = false;
+    }
+  }
+
+  Future<void> _openNodeWeb(RoomNode node) async {
+    final port = await showBrowserPortSheet(
+      context,
+      node: node,
+      ports: defaultBrowserPorts,
+    );
+    if (!mounted || port == null) {
+      return;
+    }
+    unawaited(
+      _browserWorkspace.openUrl('${node.name}.tunn:$port', inNewTab: true),
+    );
+    unawaited(_openBrowser());
   }
 
   void _onOpenInboxItem(InboxProjectionItem item) {
@@ -998,6 +1048,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
       onOpenAppearance: _openAppearance,
       onSendFeedback: _openFeedback,
+      activeWebTabCount: _browserWorkspace.tabCount,
+      onOpenWebHub: () => unawaited(_openWebHub()),
       onLock: _lock,
       onDisconnect: _disconnect,
       showPushDeniedHint: showDeniedHint,
@@ -1010,12 +1062,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onFilterChanged: _navigationCoordinator.setInboxFilter,
       projectRoom: _inboxCoordinator.project,
     );
-    if (push == null) {
-      return buildPage(showDeniedHint: false);
-    }
     return ListenableBuilder(
-      listenable: push,
-      builder: (context, _) => buildPage(showDeniedHint: push.showDeniedHint),
+      listenable: push == null
+          ? _browserWorkspace
+          : Listenable.merge([push, _browserWorkspace]),
+      builder: (context, _) =>
+          buildPage(showDeniedHint: push?.showDeniedHint ?? false),
     );
   }
 
@@ -1049,7 +1101,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         sftpRepository: widget.sftpRepository,
         draftStore: _composeDraftStore,
         onOpenBrowserUrl: _openTerminalUrl,
+        onBookmarkPreview: _toggleBookmarkPreview,
+        isPreviewBookmarked: _browserWorkspace.isBookmarked,
+        previewBookmarkListenable: _browserWorkspace,
         devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
+          workspace: _browserWorkspace,
           socksProxy: widget.socksProxy,
           ensureProxy: _socksSyncCoordinator.ensureProxy,
           endpointListenable: _socksSyncCoordinator.endpointListenable,
@@ -1075,6 +1131,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void _openTerminalUrl(String url) {
     _browserWorkspace.newTab(url: url);
     unawaited(_openBrowser());
+  }
+
+  void _toggleBookmarkPreview(String url, {String? title}) {
+    unawaited(
+      _browserWorkspace.toggleBookmark(
+        url: url,
+        title: title ?? _formatCompactHost(url),
+      ),
+    );
   }
 
   /// Opens the in-app demo: the ordinary terminal screen running the bundled,
@@ -1196,7 +1261,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _socksSyncCoordinator.stopProxy();
     _composeDraftStore.clear().ignore();
     unawaited(widget.workspaceController.closeAll());
-    unawaited(_browserWorkspace.closeAllTabs());
+    unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
     await widget.roomController.disconnect();
   }
 }

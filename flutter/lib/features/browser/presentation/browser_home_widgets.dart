@@ -184,6 +184,7 @@ class BrowserBookmarkTile extends StatelessWidget {
     required this.onTap,
     required this.onEdit,
     required this.onRemove,
+    this.subtitleOverride,
     super.key,
   });
 
@@ -191,6 +192,7 @@ class BrowserBookmarkTile extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onEdit;
   final VoidCallback onRemove;
+  final String? subtitleOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -211,7 +213,7 @@ class BrowserBookmarkTile extends StatelessWidget {
           size: 36,
         ),
         title: bookmark.title,
-        subtitle: formatBrowserDisplayUrl(bookmark.url),
+        subtitle: subtitleOverride ?? formatBrowserDisplayUrl(bookmark.url),
         accessory: bookmark.standalone
             ? Tooltip(
                 message: 'Opens fullscreen',
@@ -555,12 +557,14 @@ class BrowserRecentTile extends StatelessWidget {
     required this.url,
     required this.onTap,
     required this.onRemove,
+    this.titleOverride,
     super.key,
   });
 
   final String url;
   final VoidCallback onTap;
   final VoidCallback onRemove;
+  final String? titleOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -575,7 +579,7 @@ class BrowserRecentTile extends StatelessWidget {
         onTap: onTap,
         leading: TunnIconWell.icon(Icons.history_rounded),
         // The clean host form, so the list is not cluttered with schemes.
-        title: formatBrowserDisplayUrl(url),
+        title: titleOverride ?? formatBrowserDisplayUrl(url),
         trailing: [
           TunnRowAction(
             tooltip: 'Remove recent',

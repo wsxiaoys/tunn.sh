@@ -267,5 +267,100 @@ void main() {
         expect(notifications, 4);
       },
     );
+
+    test(
+      'TerminalFloatingItem browserTabId supports copyWith, ==, and hashCode',
+      () {
+        final now = DateTime.utc(2026, 12, 11);
+        final a = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForDevPreview('box.tunn:5173'),
+          nodeId: 'box',
+          path: 'http://box.tunn:5173',
+          title: ':5173 · box',
+          subtitle: 'http://box.tunn:5173',
+          kind: TerminalFloatingItemKind.devPreview,
+          previewUrl: 'http://box.tunn:5173',
+          browserTabId: 'ephemeral-1',
+          floatedAt: now,
+        );
+        final b = a.copyWith();
+        final c = a.copyWith(browserTabId: 'ephemeral-2');
+
+        expect(a, equals(b));
+        expect(a.hashCode, equals(b.hashCode));
+        expect(a, isNot(equals(c)));
+        expect(c.browserTabId, 'ephemeral-2');
+      },
+    );
+
+    test(
+      'notifies eviction callbacks on removeItem, overflow, clearNode, and browserTabId replacement',
+      () {
+        final evicted = <TerminalFloatingItem>[];
+        final listenerEvicted = <String?>[];
+        final ctrl = TerminalFloatingController(onItemEvicted: evicted.add);
+        void listener(TerminalFloatingItem item) {
+          listenerEvicted.add(item.browserTabId);
+        }
+
+        ctrl.addEvictionListener(listener);
+        addTearDown(() {
+          ctrl.removeEvictionListener(listener);
+          ctrl.dispose();
+        });
+
+        final now = DateTime.utc(2026, 12, 11);
+        TerminalFloatingItem preview(int port, String tabId) =>
+            TerminalFloatingItem(
+              id: TerminalFloatingItem.idForDevPreview('box.tunn:$port'),
+              nodeId: 'box',
+              path: 'http://box.tunn:$port',
+              title: ':$port · box',
+              subtitle: 'http://box.tunn:$port',
+              kind: TerminalFloatingItemKind.devPreview,
+              previewUrl: 'http://box.tunn:$port',
+              browserTabId: tabId,
+              floatedAt: now,
+            );
+
+        // Same browserTabId update does NOT evict.
+        final p1 = preview(5173, 'ephemeral-1');
+        ctrl.floatItem(p1);
+        ctrl.floatItem(p1.copyWith(hmrConnected: true));
+        expect(evicted, isEmpty);
+
+        // Replacing same item id with a different browserTabId evicts the old one.
+        ctrl.floatItem(p1.copyWith(browserTabId: 'ephemeral-1b'));
+        expect(evicted.map((e) => e.browserTabId), ['ephemeral-1']);
+
+        // Overflow past maxItemsPerNode evicts the oldest entry.
+        for (var i = 0; i < TerminalFloatingController.maxItemsPerNode; i++) {
+          ctrl.floatItem(preview(3000 + i, 'ephemeral-extra-$i'));
+        }
+        expect(evicted.last.browserTabId, 'ephemeral-1b');
+
+        // removeItem with notifyEviction: false does NOT evict.
+        final beforeSilent = evicted.length;
+        ctrl.removeItem(
+          'box',
+          TerminalFloatingItem.idForDevPreview('box.tunn:3000'),
+          notifyEviction: false,
+        );
+        expect(evicted.length, beforeSilent);
+
+        // removeItem (default notifyEviction: true) evicts.
+        ctrl.removeItem(
+          'box',
+          TerminalFloatingItem.idForDevPreview('box.tunn:3001'),
+        );
+        expect(evicted.last.browserTabId, 'ephemeral-extra-1');
+
+        // clearNode evicts all remaining items on the node.
+        final beforeClear = evicted.length;
+        ctrl.clearNode('box');
+        expect(evicted.length, beforeClear + 3);
+        expect(listenerEvicted.length, evicted.length);
+      },
+    );
   });
 }

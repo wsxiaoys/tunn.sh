@@ -39,6 +39,10 @@ class TerminalDevPreviewSelection {
 /// room's SOCKS5 proxy, keeping `features/terminal` decoupled from
 /// `features/browser` and `app`.
 abstract interface class TerminalDevPreviewWebViewBridge {
+  /// Stable identifier of the workspace-owned ephemeral browser tab backing
+  /// this bridge, or null when the bridge is standalone/untracked.
+  String? get tabId;
+
   /// Builds the embedded WebView widget for the preview pane.
   Widget buildView(BuildContext context);
 
@@ -61,15 +65,24 @@ abstract interface class TerminalDevPreviewWebViewBridge {
   /// the user has not tapped an element yet.
   Future<TerminalDevPreviewSelection?> consumePickedElement();
 
-  /// Releases native/controller resources owned by this bridge.
+  /// Detaches listeners and view-local state owned by this bridge without
+  /// disposing a workspace-owned ephemeral tab (so floated previews stay alive
+  /// when leaving `TerminalPage`).
   Future<void> dispose();
+
+  /// Closes and disposes this bridge AND its underlying workspace-owned
+  /// ephemeral tab (used when the user closes a non-floated Dev Preview).
+  Future<void> close();
 }
 
-/// Factory supplied by `app/` (or tests) to construct a preview WebView bridge.
+/// Factory supplied by `app/` (or tests) to construct or reattach a preview
+/// WebView bridge. When [tabId] is provided and still alive in the workspace,
+/// the factory reattaches to that existing ephemeral tab without reloading.
 typedef TerminalDevPreviewBridgeFactory =
     TerminalDevPreviewWebViewBridge Function({
       required String initialUrl,
       required ValueChanged<String>? onUrlChanged,
+      String? tabId,
     });
 
 /// JavaScript snippet that reads the current `window.getSelection()` and

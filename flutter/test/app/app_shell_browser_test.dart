@@ -11,11 +11,12 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
-import 'package:tunn_app/features/browser/presentation/browser_hub_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -148,8 +149,11 @@ void main() {
     await settle(tester);
   }
 
-  Future<void> openBrowserTab(WidgetTester tester) async {
-    await tester.tap(find.byKey(const ValueKey('nav-tab-browser')));
+  Future<void> openWebHubSheet(WidgetTester tester) async {
+    if (find.byKey(const ValueKey('room-appbar-web-hub')).evaluate().isEmpty) {
+      await openRoomTab(tester);
+    }
+    await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
     await settle(tester);
   }
 
@@ -157,11 +161,14 @@ void main() {
     WidgetTester tester, {
     String address = 'laptop:3000',
   }) async {
-    if (find.byKey(const ValueKey('browser-hub-address-input')).evaluate().isEmpty) {
-      await openBrowserTab(tester);
+    if (find
+        .byKey(const ValueKey('browser-hub-sheet-address-input'))
+        .evaluate()
+        .isEmpty) {
+      await openWebHubSheet(tester);
     }
     await tester.enterText(
-      find.byKey(const ValueKey('browser-hub-address-input')),
+      find.byKey(const ValueKey('browser-hub-sheet-address-input')),
       address,
     );
     await tester.testTextInput.receiveAction(TextInputAction.go);
@@ -201,8 +208,8 @@ void main() {
     await settle(tester);
     expect(backend.starts, isEmpty);
 
-    // Switching to the Browser tab does NOT start the proxy.
-    await openBrowserTab(tester);
+    // Opening the Web Hub sheet does NOT start the proxy.
+    await openWebHubSheet(tester);
     expect(backend.starts, isEmpty);
     expect(proxy.isRunning, isFalse);
 
@@ -339,13 +346,14 @@ void main() {
 
     await tester.pumpWidget(shell(controller, browserStorage: storage));
     await settle(tester);
-    await openBrowserTab(tester);
+    await openWebHubSheet(tester);
 
     expect(backend.starts, isEmpty);
     expect(find.text('BOOKMARKS'), findsOneWidget);
-    expect(find.text('Box dev'), findsOneWidget);
-    // The Recent list shows the clean host form, without the scheme.
-    expect(find.text('grafana.tunn:8080'), findsOneWidget);
+    expect(find.text('Box dev'), findsWidgets);
+    // The Recent list shows the compact <node>:<port> form, matching Open Tabs
+    // and Bookmarks.
+    expect(find.text('grafana:8080'), findsOneWidget);
   });
 
   testWidgets('open tabs survive leaving and re-opening the Browser',
@@ -364,12 +372,17 @@ void main() {
     await tester.binding.handlePopRoute();
     await settle(tester);
 
-    // Back on BrowserHubPage: the Open tabs section shows the open tab.
+    // Back on RoomPage: AppBar 🌐 badge shows 1, and Web Hub sheet shows the open tab.
+    expect(find.byType(RoomPage), findsOneWidget);
+    await openWebHubSheet(tester);
     expect(find.text('OPEN TABS'), findsOneWidget);
-    expect(find.byKey(const ValueKey('browser-hub-tab:tab-0')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('browser-hub-sheet-tab:tab-0')),
+      findsOneWidget,
+    );
 
     // Tap the open tab row to resume BrowserPage with the same tab.
-    await tester.tap(find.byKey(const ValueKey('browser-hub-tab:tab-0')));
+    await tester.tap(find.byKey(const ValueKey('browser-hub-sheet-tab:tab-0')));
     await settle(tester);
     expect(find.byType(BrowserPage), findsOneWidget);
     expect(tabBadge('1'), findsOneWidget);
@@ -541,7 +554,7 @@ void main() {
 
   group('BrowserPage Home-to-Hub flows', () {
     testWidgets(
-      'tapping Home in BrowserPage returns to BrowserHubPage keeping the tab alive',
+      'tapping Home in BrowserPage returns to RoomPage keeping the tab alive',
       (tester) async {
         final controller = await readyController();
 
@@ -555,17 +568,18 @@ void main() {
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(BrowserHubPage), findsOneWidget);
+        expect(find.byType(RoomPage), findsOneWidget);
+        await openWebHubSheet(tester);
         expect(find.text('OPEN TABS'), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('browser-hub-tab:tab-0')),
+          find.byKey(const ValueKey('browser-hub-sheet-tab:tab-0')),
           findsOneWidget,
         );
       },
     );
 
     testWidgets(
-      'tapping Home in BrowserPage opened from TerminalPage returns to BrowserHubPage while system back returns to TerminalPage',
+      'tapping Home in BrowserPage opened from TerminalPage returns to RoomPage while system back returns to TerminalPage',
       (tester) async {
         final controller = await readyController();
 
@@ -588,7 +602,7 @@ void main() {
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsOneWidget);
 
-        // Open again and tap Home: returns to AppShell on the Browser tab.
+        // Open again and tap Home: returns to AppShell on the Room tab.
         terminal.onOpenBrowserUrl!('http://build-node.tunn:8080');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
@@ -598,13 +612,14 @@ void main() {
 
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsNothing);
-        expect(find.byType(BrowserHubPage), findsOneWidget);
+        expect(find.byType(RoomPage), findsOneWidget);
+        await openWebHubSheet(tester);
         expect(find.text('OPEN TABS'), findsOneWidget);
       },
     );
 
     testWidgets(
-      'tapping Tabs -> New tab returns to BrowserHubPage with address focused and opens a 2nd tab on submit',
+      'tapping Tabs -> New tab opens BrowserHubSheet with address focused and opens a 2nd tab on submit',
       (tester) async {
         final controller = await readyController();
 
@@ -620,9 +635,9 @@ void main() {
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(BrowserHubPage), findsOneWidget);
+        expect(find.byType(BrowserHubSheet), findsOneWidget);
         final inputFinder = find.byKey(
-          const ValueKey('browser-hub-address-input'),
+          const ValueKey('browser-hub-sheet-address-input'),
         );
         expect(
           tester.widget<TextField>(inputFinder).focusNode!.hasFocus,
@@ -645,7 +660,7 @@ void main() {
     );
 
     testWidgets(
-      'closing the last tab and Close all automatically return to BrowserHubPage',
+      'closing the last tab and Close all automatically return to RoomPage',
       (tester) async {
         final controller = await readyController();
 
@@ -654,18 +669,17 @@ void main() {
         await openBrowser(tester, address: 'workstation-a.tunn:3000');
         expect(find.byType(BrowserPage), findsOneWidget);
 
-        // Close the single open tab via TabSwitcherSheet -> returns to Hub with Undo.
+        // Close the single open tab via TabSwitcherSheet -> returns to Room with Undo.
         await tester.tap(find.byTooltip('Tabs'));
         await settle(tester);
         await tester.tap(find.byTooltip('Close tab'));
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(BrowserHubPage), findsOneWidget);
-        expect(find.text('OPEN TABS'), findsNothing);
+        expect(find.byType(RoomPage), findsOneWidget);
         expect(find.text('Undo'), findsOneWidget);
 
-        // Open two tabs, then tap Close all -> returns to Hub with no tabs.
+        // Open two tabs, then tap Close all -> returns to Room with no tabs.
         await openBrowser(tester, address: 'workstation-a.tunn:3000');
         await tester.tap(find.byTooltip('Tabs'));
         await settle(tester);
@@ -682,8 +696,7 @@ void main() {
         await settle(tester);
 
         expect(find.byType(BrowserPage), findsNothing);
-        expect(find.byType(BrowserHubPage), findsOneWidget);
-        expect(find.text('OPEN TABS'), findsNothing);
+        expect(find.byType(RoomPage), findsOneWidget);
       },
     );
 

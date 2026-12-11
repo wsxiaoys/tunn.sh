@@ -59,8 +59,10 @@ Future<bool> showTerminalDevPreview({
   TerminalDevPreviewWebViewBridge? bridge,
   Widget? previewBody,
   VoidCallback? onReload,
+  VoidCallback? onBookmark,
+  bool Function(String url)? isBookmarked,
+  Listenable? bookmarkStateListenable,
   VoidCallback? onFloat,
-  VoidCallback? onOpenInBrowser,
   FutureOr<bool> Function(
     List<TerminalDevPreviewComment> comments, {
     String? summary,
@@ -68,6 +70,7 @@ Future<bool> showTerminalDevPreview({
   onSendComments,
   Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot,
   ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
+  ValueChanged<String>? onNavigateUrl,
   ValueChanged<MaterialPageRoute<bool>>? onRouteCreated,
 }) async {
   final route = MaterialPageRoute<bool>(
@@ -78,11 +81,14 @@ Future<bool> showTerminalDevPreview({
       bridge: bridge,
       previewBody: previewBody,
       onReload: onReload,
+      onBookmark: onBookmark,
+      isBookmarked: isBookmarked,
+      bookmarkStateListenable: bookmarkStateListenable,
       onFloat: onFloat,
-      onOpenInBrowser: onOpenInBrowser,
       onSendComments: onSendComments,
       onCaptureScreenshot: onCaptureScreenshot,
       onCommentsChanged: onCommentsChanged,
+      onNavigateUrl: onNavigateUrl,
     ),
   );
   onRouteCreated?.call(route);
@@ -91,7 +97,8 @@ Future<bool> showTerminalDevPreview({
 }
 
 /// Full-screen route hosting [TerminalDevPreviewOverlay] and reactively
-/// rebuilding its top-bar session state from [sessionListenable].
+/// rebuilding its top-bar session state from [sessionListenable] and optional
+/// [bookmarkStateListenable].
 class TerminalDevPreviewPage extends StatelessWidget {
   const TerminalDevPreviewPage({
     required this.sessionListenable,
@@ -100,11 +107,14 @@ class TerminalDevPreviewPage extends StatelessWidget {
     this.bridge,
     this.previewBody,
     this.onReload,
+    this.onBookmark,
+    this.isBookmarked,
+    this.bookmarkStateListenable,
     this.onFloat,
-    this.onOpenInBrowser,
     this.onSendComments,
     this.onCaptureScreenshot,
     this.onCommentsChanged,
+    this.onNavigateUrl,
     super.key,
   });
 
@@ -114,8 +124,10 @@ class TerminalDevPreviewPage extends StatelessWidget {
   final TerminalDevPreviewWebViewBridge? bridge;
   final Widget? previewBody;
   final VoidCallback? onReload;
+  final VoidCallback? onBookmark;
+  final bool Function(String url)? isBookmarked;
+  final Listenable? bookmarkStateListenable;
   final VoidCallback? onFloat;
-  final VoidCallback? onOpenInBrowser;
   final FutureOr<bool> Function(
     List<TerminalDevPreviewComment> comments, {
     String? summary,
@@ -123,14 +135,19 @@ class TerminalDevPreviewPage extends StatelessWidget {
   onSendComments;
   final Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot;
   final ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged;
+  final ValueChanged<String>? onNavigateUrl;
 
   @override
   Widget build(BuildContext context) {
+    final listenable = bookmarkStateListenable == null
+        ? sessionListenable
+        : Listenable.merge([sessionListenable, bookmarkStateListenable!]);
     return Scaffold(
       backgroundColor: palette.canvasFor(brightness),
-      body: ValueListenableBuilder<TerminalDevPreviewSession>(
-        valueListenable: sessionListenable,
-        builder: (context, session, _) {
+      body: ListenableBuilder(
+        listenable: listenable,
+        builder: (context, _) {
+          final session = sessionListenable.value;
           return TerminalDevPreviewOverlay(
             session: session,
             palette: palette,
@@ -138,12 +155,14 @@ class TerminalDevPreviewPage extends StatelessWidget {
             bridge: bridge,
             previewBody: previewBody,
             onReload: onReload,
+            onBookmark: onBookmark,
+            isBookmarked: isBookmarked?.call(session.url) ?? false,
             onFloat: onFloat,
-            onOpenInBrowser: onOpenInBrowser,
             onClose: () => unawaited(Navigator.of(context).maybePop(false)),
             onSendComments: onSendComments,
             onCaptureScreenshot: onCaptureScreenshot,
             onCommentsChanged: onCommentsChanged,
+            onNavigateUrl: onNavigateUrl,
           );
         },
       ),
@@ -176,23 +195,26 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
     this.initialElementPickerActive = false,
     this.initialCommentsTrayOpen = false,
     this.initialHighlightedElementSelector,
+    this.initialUrlEditing = false,
     this.onReload,
+    this.onBookmark,
+    this.isBookmarked = false,
     this.onFloat,
-    this.onOpenInBrowser,
     this.onClose,
     this.onSendComments,
     this.onCaptureScreenshot,
     this.onCommentsChanged,
+    this.onNavigateUrl,
     super.key,
   });
 
   static const Key backButtonKey = Key('terminal_dev_preview_back');
   static const Key pillKey = Key('terminal_dev_preview_pill');
+  static const Key urlInputKey = Key('terminal_dev_preview_url_input');
+  static const Key urlCancelKey = Key('terminal_dev_preview_url_cancel');
   static const Key reloadButtonKey = Key('terminal_dev_preview_reload');
+  static const Key bookmarkButtonKey = Key('terminal_dev_preview_bookmark');
   static const Key floatButtonKey = Key('terminal_dev_preview_float');
-  static const Key openInBrowserButtonKey = Key(
-    'terminal_dev_preview_open_in_browser',
-  );
   static const Key commentButtonKey = Key('terminal_dev_preview_comment');
   static const Key elementPickerButtonKey = Key(
     'terminal_dev_preview_element_picker',
@@ -255,13 +277,23 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   /// `'section.latency-chart'`) to show an inspected element outline cleanly.
   final String? initialHighlightedElementSelector;
 
+  /// Optional initial state for inline URL editing in the top bar (useful for
+  /// tests and visual previews).
+  final bool initialUrlEditing;
+
   final VoidCallback? onReload;
+
+  /// Bookmarks (or unbookmarks) this dev preview URL in the unified Browser
+  /// bookmarks list.
+  final VoidCallback? onBookmark;
+
+  /// Whether this dev preview URL is currently bookmarked.
+  final bool isBookmarked;
 
   /// Minimizes the preview into the edge-docked floating window (#756
   /// `TerminalFloatingDock`) while keeping the live WebView bridge alive.
   final VoidCallback? onFloat;
 
-  final VoidCallback? onOpenInBrowser;
   final VoidCallback? onClose;
 
   /// Invoked when the user sends queued inline comments to the terminal agent.
@@ -282,6 +314,60 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   /// a hosting route can preserve comments across float/restore.
   final ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged;
 
+  /// Optional callback invoked after the user submits a normalized URL from
+  /// the inline URL editor in the top bar.
+  final ValueChanged<String>? onNavigateUrl;
+
+  /// Normalizes user input from the inline Dev Preview URL editor into a full
+  /// room URL (supporting `<node>.tunn:<port>`, `localhost:<port>`,
+  /// `<node>:<port>`, `:<port>`, and relative `/path` entries).
+  static String? normalizeUrlInput(
+    String raw, {
+    required TerminalDevPreviewSession currentSession,
+  }) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    if (trimmed.startsWith('/')) {
+      final candidate =
+          '${currentSession.scheme}://${currentSession.nodeName}.tunn:${currentSession.port}$trimmed';
+      final uri = Uri.tryParse(candidate);
+      if (uri == null || uri.host.isEmpty || uri.port <= 0 || uri.port > 65535) {
+        return null;
+      }
+      return uri.toString();
+    }
+    if (trimmed.startsWith(':')) {
+      final candidate =
+          '${currentSession.scheme}://${currentSession.nodeName}.tunn$trimmed';
+      final uri = Uri.tryParse(candidate);
+      if (uri == null || !uri.hasPort || uri.port <= 0 || uri.port > 65535) {
+        return null;
+      }
+      return uri.toString();
+    }
+    final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
+    final candidate = hasScheme ? trimmed : '${currentSession.scheme}://$trimmed';
+    final uri = Uri.tryParse(candidate);
+    if (uri == null || uri.host.isEmpty) {
+      return null;
+    }
+    final scheme = (uri.scheme == 'http' || uri.scheme == 'https')
+        ? uri.scheme
+        : currentSession.scheme;
+    final lowerHost = uri.host.toLowerCase();
+    final isLoopback =
+        lowerHost == 'localhost' ||
+        lowerHost == '127.0.0.1' ||
+        lowerHost == '0.0.0.0' ||
+        lowerHost == '::1';
+    final normalizedHost = isLoopback
+        ? '${currentSession.nodeName}.tunn'
+        : (!lowerHost.contains('.') ? '$lowerHost.tunn' : uri.host);
+    return uri.replace(scheme: scheme, host: normalizedHost).toString();
+  }
+
   @override
   State<TerminalDevPreviewOverlay> createState() =>
       _TerminalDevPreviewOverlayState();
@@ -301,6 +387,9 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   String? _highlightedElementSelector;
   late final TextEditingController _commentController;
   final TextEditingController _summaryController = TextEditingController();
+  late final TextEditingController _urlController;
+  final FocusNode _urlFocusNode = FocusNode();
+  bool _editingUrl = false;
   int _nextCommentSeq = 1;
   Timer? _elementPickerTimer;
   bool _pollingPickedElement = false;
@@ -320,6 +409,9 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     _commentController = TextEditingController(
       text: widget.initialInlineDraft?.initialText ?? '',
     );
+    _urlController = TextEditingController(text: widget.session.url);
+    _editingUrl = widget.initialUrlEditing;
+    _urlFocusNode.addListener(_handleUrlFocusChanged);
     if (_elementPickerActive && widget.bridge != null) {
       unawaited(widget.bridge!.setElementPickerEnabled(true));
       _startElementPickerPolling();
@@ -350,9 +442,68 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     if (_elementPickerActive && widget.bridge != null) {
       unawaited(widget.bridge!.setElementPickerEnabled(false));
     }
+    _urlFocusNode.removeListener(_handleUrlFocusChanged);
+    _urlFocusNode.dispose();
+    _urlController.dispose();
     _commentController.dispose();
     _summaryController.dispose();
     super.dispose();
+  }
+
+  void _handleUrlFocusChanged() {
+    if (!_urlFocusNode.hasFocus && _editingUrl && mounted) {
+      setState(() {
+        _editingUrl = false;
+      });
+    }
+  }
+
+  void _beginUrlEditing() {
+    if (_editingUrl) return;
+    final currentUrl = widget.session.url;
+    _urlController
+      ..text = currentUrl
+      ..selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: currentUrl.length,
+      );
+    setState(() {
+      _editingUrl = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _editingUrl) {
+        _urlFocusNode.requestFocus();
+      }
+    });
+  }
+
+  void _cancelUrlEditing() {
+    if (!_editingUrl) return;
+    setState(() {
+      _editingUrl = false;
+    });
+    _urlFocusNode.unfocus();
+  }
+
+  void _submitUrlEdit(String value) {
+    final normalized = TerminalDevPreviewOverlay.normalizeUrlInput(
+      value,
+      currentSession: widget.session,
+    );
+    if (_editingUrl) {
+      setState(() {
+        _editingUrl = false;
+      });
+    }
+    _urlFocusNode.unfocus();
+    if (normalized == null || normalized.isEmpty) {
+      return;
+    }
+    final bridge = widget.bridge;
+    if (bridge != null) {
+      unawaited(bridge.loadUrl(normalized));
+    }
+    widget.onNavigateUrl?.call(normalized);
   }
 
   void _stopElementPickerPolling({bool disableInBridge = false}) {
@@ -722,12 +873,19 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
             session: widget.session,
             palette: widget.palette,
             brightness: widget.brightness,
+            editingUrl: _editingUrl,
+            urlController: _urlController,
+            urlFocusNode: _urlFocusNode,
+            onTapPill: _beginUrlEditing,
+            onSubmitUrl: _submitUrlEdit,
+            onCancelUrlEdit: _cancelUrlEditing,
             onBack: widget.onClose,
             onReload: widget.bridge != null || widget.onReload != null
                 ? _handleReload
                 : null,
+            onBookmark: widget.onBookmark,
+            isBookmarked: widget.isBookmarked,
             onFloat: widget.onFloat == null ? null : _handleFloat,
-            onOpenInBrowser: widget.onOpenInBrowser,
           ),
           Expanded(
             child: Stack(
@@ -892,19 +1050,33 @@ class _DevPreviewTopBar extends StatelessWidget {
     required this.session,
     required this.palette,
     required this.brightness,
+    required this.editingUrl,
+    required this.urlController,
+    required this.urlFocusNode,
+    required this.onTapPill,
+    required this.onSubmitUrl,
+    required this.onCancelUrlEdit,
     required this.onBack,
     required this.onReload,
+    required this.onBookmark,
+    required this.isBookmarked,
     required this.onFloat,
-    required this.onOpenInBrowser,
   });
 
   final TerminalDevPreviewSession session;
   final AppPalette palette;
   final Brightness brightness;
+  final bool editingUrl;
+  final TextEditingController urlController;
+  final FocusNode urlFocusNode;
+  final VoidCallback onTapPill;
+  final ValueChanged<String> onSubmitUrl;
+  final VoidCallback onCancelUrlEdit;
   final VoidCallback? onBack;
   final VoidCallback? onReload;
+  final VoidCallback? onBookmark;
+  final bool isBookmarked;
   final VoidCallback? onFloat;
-  final VoidCallback? onOpenInBrowser;
 
   @override
   Widget build(BuildContext context) {
@@ -912,6 +1084,7 @@ class _DevPreviewTopBar extends StatelessWidget {
     final panelElevated = palette.panelElevatedFor(brightness);
     final hairline = palette.hairlineFor(brightness);
     final border = palette.borderFor(brightness);
+    final accent = palette.accentFor(brightness);
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
 
@@ -937,50 +1110,112 @@ class _DevPreviewTopBar extends StatelessWidget {
                 ),
                 const SizedBox(width: 4),
                 Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Container(
-                      key: TerminalDevPreviewOverlay.pillKey,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: panelElevated,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: border),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              color: session.hmrConnected
-                                  ? palette.success
-                                  : palette.warningFor(brightness),
-                              shape: BoxShape.circle,
-                            ),
+                  child: editingUrl
+                      ? Container(
+                          height: 30,
+                          padding: const EdgeInsets.only(left: 10, right: 4),
+                          decoration: BoxDecoration(
+                            color: panelElevated,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: accent),
                           ),
-                          const SizedBox(width: 7),
-                          Flexible(
-                            child: Text(
-                              session.hostLabel,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontFamily: _monoFontFamily,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: foreground,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  key: TerminalDevPreviewOverlay.urlInputKey,
+                                  controller: urlController,
+                                  focusNode: urlFocusNode,
+                                  keyboardType: TextInputType.url,
+                                  textInputAction: TextInputAction.go,
+                                  autocorrect: false,
+                                  enableSuggestions: false,
+                                  maxLines: 1,
+                                  onSubmitted: onSubmitUrl,
+                                  style: TextStyle(
+                                    fontFamily: _monoFontFamily,
+                                    fontSize: 12,
+                                    color: foreground,
+                                  ),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    border: InputBorder.none,
+                                    enabledBorder: InputBorder.none,
+                                    focusedBorder: InputBorder.none,
+                                    contentPadding: EdgeInsets.zero,
+                                    hintText: '${session.nodeName}:<port>',
+                                    hintStyle: TextStyle(
+                                      fontFamily: _monoFontFamily,
+                                      fontSize: 12,
+                                      color: muted,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              InkResponse(
+                                key: TerminalDevPreviewOverlay.urlCancelKey,
+                                onTap: onCancelUrlEdit,
+                                radius: 14,
+                                child: SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 15,
+                                    color: muted,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : Align(
+                          alignment: Alignment.centerLeft,
+                          child: GestureDetector(
+                            onTap: onTapPill,
+                            child: Container(
+                              key: TerminalDevPreviewOverlay.pillKey,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: panelElevated,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: border),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      color: session.hmrConnected
+                                          ? palette.success
+                                          : palette.warningFor(brightness),
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 7),
+                                  Flexible(
+                                    child: Text(
+                                      '${session.nodeName}:${session.port}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: _monoFontFamily,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: foreground,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                  ),
+                        ),
                 ),
                 const SizedBox(width: 6),
                 _TopBarIconButton(
@@ -990,6 +1225,17 @@ class _DevPreviewTopBar extends StatelessWidget {
                   color: muted,
                   onPressed: onReload,
                 ),
+                _TopBarIconButton(
+                  buttonKey: TerminalDevPreviewOverlay.bookmarkButtonKey,
+                  icon: isBookmarked
+                      ? Icons.star_rounded
+                      : Icons.star_outline_rounded,
+                  tooltip: isBookmarked ? 'Bookmarked' : 'Bookmark',
+                  color: isBookmarked
+                      ? palette.accentFor(brightness)
+                      : muted,
+                  onPressed: onBookmark,
+                ),
                 // Plugs into #756 `TerminalFloatingDock` and preserves the
                 // WebView bridge and session state across float/restore.
                 _TopBarIconButton(
@@ -998,13 +1244,6 @@ class _DevPreviewTopBar extends StatelessWidget {
                   tooltip: 'Minimize to floating window',
                   color: muted,
                   onPressed: onFloat,
-                ),
-                _TopBarIconButton(
-                  buttonKey: TerminalDevPreviewOverlay.openInBrowserButtonKey,
-                  icon: Icons.open_in_new_rounded,
-                  tooltip: 'Open in Browser tab',
-                  color: muted,
-                  onPressed: onOpenInBrowser,
                 ),
               ],
             ),

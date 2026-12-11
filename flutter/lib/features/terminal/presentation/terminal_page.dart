@@ -89,6 +89,9 @@ class TerminalPage extends StatefulWidget {
     this.draftStore,
     this.uploadFilePicker,
     this.onOpenBrowserUrl,
+    this.onBookmarkPreview,
+    this.isPreviewBookmarked,
+    this.previewBookmarkListenable,
     this.devPreviewBridgeFactory,
     this.blockedTargets,
     this.onSelectBlockedTarget,
@@ -108,6 +111,16 @@ class TerminalPage extends StatefulWidget {
   /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
   /// tap on a printed URL does nothing.
   final ValueChanged<String>? onOpenBrowserUrl;
+
+  /// Bookmarks or unbookmarks a Dev Preview URL in the unified Browser list.
+  final void Function(String url, {String? title})? onBookmarkPreview;
+
+  /// Returns whether a Dev Preview URL is currently bookmarked.
+  final bool Function(String url)? isPreviewBookmarked;
+
+  /// Notifies when bookmark state changes so an open Dev Preview updates its
+  /// star icon reactively.
+  final Listenable? previewBookmarkListenable;
 
   /// Optional factory that creates a live WebView bridge for the in-terminal
   /// Dev Preview overlay. When null, loopback links open in [onOpenBrowserUrl].
@@ -210,6 +223,7 @@ class _TerminalPageState extends State<TerminalPage>
   String _lastComposeText = '';
   late Listenable _paneListenable;
   String? _devPreviewNodeId;
+  String? _devPreviewFloatingItemId;
   ValueNotifier<TerminalDevPreviewSession>? _devPreviewSessionNotifier;
   TerminalDevPreviewWebViewBridge? _devPreviewBridge;
   bool _devPreviewRouteOpen = false;
@@ -333,9 +347,11 @@ class _TerminalPageState extends State<TerminalPage>
 
   @override
   void dispose() {
-    _disposeDevPreviewBridge();
+    _releaseDevPreviewBridge();
     _devPreviewSessionNotifier?.dispose();
     _devPreviewSessionNotifier = null;
+    _devPreviewNodeId = null;
+    _devPreviewFloatingItemId = null;
     _recentScreenshotTimer?.cancel();
     unawaited(_screenshotSub?.cancel());
     WidgetsBinding.instance.removeObserver(this);
@@ -592,17 +608,89 @@ class _TerminalPageState extends State<TerminalPage>
     _tapResolutionGeneration += 1;
   }
 
-  void _disposeDevPreviewBridge() {
+  bool _isBridgeFloated(
+    TerminalDevPreviewWebViewBridge bridge,
+    String? nodeId,
+  ) {
+    if (nodeId == null) {
+      return false;
+    }
+    final items = widget.workspace.floatingWindows.itemsForNode(nodeId);
+    final tabId = bridge.tabId;
+    if (tabId != null) {
+      return items.any(
+        (item) => item.isDevPreview && item.browserTabId == tabId,
+      );
+    }
+    final itemId = _devPreviewFloatingItemId;
+    return itemId != null && items.any((item) => item.id == itemId);
+  }
+
+  TerminalFloatingItem? _activeFloatedPreview(String nodeId) {
+    final items = widget.workspace.floatingWindows.itemsForNode(nodeId);
+    final tabId = _devPreviewBridge?.tabId;
+    if (tabId != null) {
+      for (final item in items) {
+        if (item.isDevPreview && item.browserTabId == tabId) {
+          return item;
+        }
+      }
+    }
+    final itemId = _devPreviewFloatingItemId;
+    if (itemId != null) {
+      for (final item in items) {
+        if (item.isDevPreview && item.id == itemId) {
+          return item;
+        }
+      }
+    }
+    return null;
+  }
+
+  List<TerminalDevPreviewComment> _previewCommentsFromFloating(
+    List<TerminalInlineComment> comments,
+  ) {
+    return comments
+        .map(
+          (comment) => TerminalDevPreviewComment(
+            id: comment.id,
+            selectedText: comment.targetLabel,
+            selector: comment.anchor,
+            comment: comment.comment,
+            targetKind: switch (comment.kind) {
+              TerminalInlineCommentKind.text =>
+                TerminalDevPreviewCommentTargetKind.text,
+              TerminalInlineCommentKind.element =>
+                TerminalDevPreviewCommentTargetKind.element,
+              TerminalInlineCommentKind.screenshot =>
+                TerminalDevPreviewCommentTargetKind.screenshot,
+              TerminalInlineCommentKind.line ||
+              TerminalInlineCommentKind.hunk ||
+              TerminalInlineCommentKind.quote =>
+                TerminalDevPreviewCommentTargetKind.text,
+            },
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  void _releaseDevPreviewBridge({bool forceClose = false}) {
     final bridge = _devPreviewBridge;
     _devPreviewBridge = null;
-    if (bridge != null) {
+    if (bridge == null) {
+      return;
+    }
+    if (!forceClose && _isBridgeFloated(bridge, _devPreviewNodeId)) {
       unawaited(bridge.dispose());
+    } else {
+      unawaited(bridge.close());
     }
   }
 
   void _openDevPreview(
     String resolvedUrl, {
-    bool preserveFloatingItem = false,
+    String? floatingItemId,
+    String? browserTabId,
   }) {
     final activeSession = widget.workspace.activeSession;
     final factory = widget.devPreviewBridgeFactory;
@@ -619,19 +707,22 @@ class _TerminalPageState extends State<TerminalPage>
     }
     final nodeId = activeSession.host.id;
     final fallbackName = activeSession.host.name;
-    if (!preserveFloatingItem) {
-      for (final item in widget.workspace.floatingWindows.itemsForNode(
-        nodeId,
-      )) {
-        if (item.isDevPreview) {
-          widget.workspace.floatingWindows.removeItem(nodeId, item.id);
-        }
-      }
-    }
-    if (_devPreviewNodeId == nodeId &&
+    final existingFloating = floatingItemId != null
+        ? widget.workspace.floatingWindows.findItem(nodeId, floatingItemId)
+        : widget.workspace.floatingWindows.findItem(
+            nodeId,
+            TerminalFloatingItem.idForDevPreview(parsed.hostLabel),
+          );
+    final targetTabId = browserTabId ?? existingFloating?.browserTabId;
+    final matchesCurrent =
+        _devPreviewNodeId == nodeId &&
         _devPreviewBridge != null &&
         _devPreviewSessionNotifier != null &&
-        _devPreviewSession?.url == parsed.url) {
+        (targetTabId != null
+            ? _devPreviewBridge!.tabId == targetTabId
+            : (_devPreviewFloatingItemId == null &&
+                  _devPreviewSession?.url == parsed.url));
+    if (matchesCurrent) {
       _devPreviewSessionNotifier!.value = _devPreviewSession!.copyWith(
         nodeName: parsed.nodeName,
         port: parsed.port,
@@ -641,15 +732,24 @@ class _TerminalPageState extends State<TerminalPage>
       unawaited(_pushDevPreviewRoute());
       return;
     }
-    _disposeDevPreviewBridge();
+    _releaseDevPreviewBridge();
+    _devPreviewSessionNotifier?.dispose();
     final bridge = factory(
       initialUrl: resolvedUrl,
       onUrlChanged: (nextUrl) =>
           _handleDevPreviewUrlChanged(nodeId, fallbackName, nextUrl),
+      tabId: targetTabId,
     );
+    final initialSession = existingFloating == null
+        ? parsed
+        : parsed.copyWith(
+            hmrConnected: existingFloating.hmrConnected,
+            comments: _previewCommentsFromFloating(existingFloating.comments),
+          );
     _devPreviewNodeId = nodeId;
+    _devPreviewFloatingItemId = existingFloating?.id;
     _devPreviewSessionNotifier = ValueNotifier<TerminalDevPreviewSession>(
-      parsed,
+      initialSession,
     );
     _devPreviewBridge = bridge;
     unawaited(_pushDevPreviewRoute());
@@ -667,18 +767,33 @@ class _TerminalPageState extends State<TerminalPage>
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
       bridge: _devPreviewBridge,
-      onFloat: () => unawaited(_minimizeDevPreview()),
-      onOpenInBrowser: widget.onOpenBrowserUrl == null
+      onBookmark: widget.onBookmarkPreview == null
           ? null
           : () {
-              final url = _devPreviewSession?.url;
-              if (url != null) {
-                widget.onOpenBrowserUrl!(url);
+              final session = _devPreviewSession;
+              if (session != null) {
+                widget.onBookmarkPreview!(
+                  session.url,
+                  title: '${session.nodeName}:${session.port}',
+                );
               }
             },
+      isBookmarked: widget.isPreviewBookmarked,
+      bookmarkStateListenable: widget.previewBookmarkListenable,
+      onFloat: () => unawaited(_minimizeDevPreview()),
       onCaptureScreenshot: _captureDevPreviewScreenshot,
       onSendComments: _sendDevPreviewComments,
       onCommentsChanged: _handleDevPreviewCommentsChanged,
+      onNavigateUrl: (nextUrl) {
+        final nodeId = _devPreviewNodeId;
+        final fallbackName =
+            widget.workspace.activeSession?.host.name ??
+            _devPreviewSession?.nodeName ??
+            '';
+        if (nodeId != null) {
+          _handleDevPreviewUrlChanged(nodeId, fallbackName, nextUrl);
+        }
+      },
       onRouteCreated: (route) => _devPreviewRoute = route,
     );
     _devPreviewRoute = null;
@@ -692,10 +807,7 @@ class _TerminalPageState extends State<TerminalPage>
       final nodeId = _devPreviewNodeId;
       final floatedPreview = nodeId == null
           ? null
-          : widget.workspace.floatingWindows
-                .itemsForNode(nodeId)
-                .where((item) => item.isDevPreview)
-                .firstOrNull;
+          : _activeFloatedPreview(nodeId);
       if (floatedPreview != null) {
         final latest = _devPreviewSession;
         if (latest != null) {
@@ -704,12 +816,15 @@ class _TerminalPageState extends State<TerminalPage>
           final nextComments = latest.comments
               .map((c) => c.toInlineComment())
               .toList(growable: false);
+          final nextTabId =
+              _devPreviewBridge?.tabId ?? floatedPreview.browserTabId;
           final commentsChanged = !_inlineCommentsEqual(
             floatedPreview.comments,
             nextComments,
           );
           if (floatedPreview.id != nextId ||
               floatedPreview.previewUrl != latest.url ||
+              floatedPreview.browserTabId != nextTabId ||
               floatedPreview.title != nextTitle ||
               floatedPreview.subtitle != latest.url ||
               floatedPreview.hmrConnected != latest.hmrConnected ||
@@ -718,6 +833,7 @@ class _TerminalPageState extends State<TerminalPage>
               widget.workspace.floatingWindows.removeItem(
                 nodeId!,
                 floatedPreview.id,
+                notifyEviction: false,
               );
             }
             widget.workspace.floatingWindows.floatItem(
@@ -727,16 +843,18 @@ class _TerminalPageState extends State<TerminalPage>
                 title: nextTitle,
                 subtitle: latest.url,
                 previewUrl: latest.url,
+                browserTabId: nextTabId,
                 hmrConnected: latest.hmrConnected,
                 comments: nextComments,
               ),
             );
+            _devPreviewFloatingItemId = nextId;
           }
         }
         widget.workspace.floatingWindows.setTucked(true);
         _focusTerminalIfDirect();
       } else {
-        _closeDevPreview();
+        _closeDevPreview(removeFloatingItem: false);
       }
     }
   }
@@ -807,10 +925,7 @@ class _TerminalPageState extends State<TerminalPage>
     notifier.value = notifier.value.copyWith(comments: nextComments);
     final nodeId = _devPreviewNodeId;
     if (nodeId != null) {
-      final floatedPreview = widget.workspace.floatingWindows
-          .itemsForNode(nodeId)
-          .where((item) => item.isDevPreview)
-          .firstOrNull;
+      final floatedPreview = _activeFloatedPreview(nodeId);
       if (floatedPreview != null) {
         widget.workspace.floatingWindows.floatItem(
           floatedPreview.copyWith(
@@ -847,12 +962,13 @@ class _TerminalPageState extends State<TerminalPage>
       }
       final latest = _devPreviewSession!;
       final nextId = TerminalFloatingItem.idForDevPreview(latest.hostLabel);
-      for (final item in widget.workspace.floatingWindows.itemsForNode(
-        nodeId,
-      )) {
-        if (item.isDevPreview && item.id != nextId) {
-          widget.workspace.floatingWindows.removeItem(nodeId, item.id);
-        }
+      final previousFloatingId = _devPreviewFloatingItemId;
+      if (previousFloatingId != null && previousFloatingId != nextId) {
+        widget.workspace.floatingWindows.removeItem(
+          nodeId,
+          previousFloatingId,
+          notifyEviction: false,
+        );
       }
       widget.workspace.floatingWindows.floatItem(
         TerminalFloatingItem(
@@ -864,6 +980,7 @@ class _TerminalPageState extends State<TerminalPage>
           floatedAt: DateTime.now(),
           kind: TerminalFloatingItemKind.devPreview,
           previewUrl: latest.url,
+          browserTabId: _devPreviewBridge?.tabId,
           hmrConnected: latest.hmrConnected,
           cachedImageBytes: snapshot,
           comments: latest.comments
@@ -871,6 +988,7 @@ class _TerminalPageState extends State<TerminalPage>
               .toList(growable: false),
         ),
       );
+      _devPreviewFloatingItemId = nextId;
       final route = _devPreviewRoute;
       if (_devPreviewRouteOpen && route != null && route.isCurrent && mounted) {
         Navigator.of(context).pop(true);
@@ -885,16 +1003,15 @@ class _TerminalPageState extends State<TerminalPage>
   void _closeDevPreview({bool removeFloatingItem = true}) {
     final nodeId = _devPreviewNodeId;
     if (removeFloatingItem && nodeId != null) {
-      for (final item in widget.workspace.floatingWindows.itemsForNode(
-        nodeId,
-      )) {
-        if (item.isDevPreview) {
-          widget.workspace.floatingWindows.removeItem(nodeId, item.id);
-        }
+      final floated = _activeFloatedPreview(nodeId);
+      if (floated != null) {
+        widget.workspace.floatingWindows.removeItem(nodeId, floated.id);
       }
     }
-    _disposeDevPreviewBridge();
+    _releaseDevPreviewBridge(forceClose: true);
+    _devPreviewSessionNotifier?.dispose();
     _devPreviewNodeId = null;
+    _devPreviewFloatingItemId = null;
     _devPreviewSessionNotifier = null;
     if (mounted) {
       _focusTerminalIfDirect();
@@ -1868,12 +1985,21 @@ class _TerminalPageState extends State<TerminalPage>
     }
     widget.workspace.floatingWindows.setTucked(true);
     if (found.isDevPreview) {
-      if (_devPreviewSessionNotifier != null &&
+      final matchesCurrent =
+          _devPreviewSessionNotifier != null &&
           _devPreviewBridge != null &&
-          _devPreviewNodeId == session.host.id) {
+          _devPreviewNodeId == session.host.id &&
+          (found.browserTabId != null
+              ? _devPreviewBridge!.tabId == found.browserTabId
+              : _devPreviewFloatingItemId == found.id);
+      if (matchesCurrent) {
         unawaited(_pushDevPreviewRoute());
       } else if (found.previewUrl != null && found.previewUrl!.isNotEmpty) {
-        _openDevPreview(found.previewUrl!, preserveFloatingItem: true);
+        _openDevPreview(
+          found.previewUrl!,
+          floatingItemId: found.id,
+          browserTabId: found.browserTabId,
+        );
       }
       return;
     }
@@ -1901,9 +2027,7 @@ class _TerminalPageState extends State<TerminalPage>
         _devPreviewSession != null &&
         !_devPreviewRouteOpen &&
         _devPreviewNodeId == session.host.id &&
-        !widget.workspace.floatingWindows
-            .itemsForNode(session.host.id)
-            .any((item) => item.isDevPreview)) {
+        _activeFloatedPreview(session.host.id) == null) {
       _closeDevPreview(removeFloatingItem: false);
     }
     _focusTerminalIfDirect();
@@ -2144,28 +2268,28 @@ class _TerminalPageState extends State<TerminalPage>
                                 _openFloatingSwitcher(activeSession),
                               ),
                               onDismissFloatingItem: (item) {
+                                final matchesActive =
+                                    item.isDevPreview &&
+                                    _devPreviewNodeId ==
+                                        activeSession.host.id &&
+                                    (item.browserTabId != null
+                                        ? _devPreviewBridge?.tabId ==
+                                              item.browserTabId
+                                        : _devPreviewFloatingItemId == item.id);
                                 widget.workspace.floatingWindows.removeItem(
                                   activeSession.host.id,
                                   item.id,
                                 );
-                                if (item.isDevPreview &&
-                                    _devPreviewNodeId ==
-                                        activeSession.host.id) {
+                                if (matchesActive) {
                                   _closeDevPreview(removeFloatingItem: false);
                                 }
                               },
                               onDismissFloatingItems: () {
                                 final nodeId = activeSession.host.id;
-                                final hadDevPreview = widget
-                                    .workspace
-                                    .floatingWindows
-                                    .itemsForNode(nodeId)
-                                    .any((item) => item.isDevPreview);
                                 widget.workspace.floatingWindows.clearNode(
                                   nodeId,
                                 );
-                                if (hadDevPreview &&
-                                    _devPreviewNodeId == nodeId) {
+                                if (_devPreviewNodeId == nodeId) {
                                   _closeDevPreview(removeFloatingItem: false);
                                 }
                               },
