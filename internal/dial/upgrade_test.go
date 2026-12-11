@@ -1,13 +1,17 @@
 package dial
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
 	"io"
 	"net"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -151,27 +155,30 @@ func TestProbeUpgradeNoPath(t *testing.T) {
 // when the session ends, before it has found anything to swap to.
 func TestUpgradeLoopStopsOnContext(t *testing.T) {
 	t.Parallel()
-	cl, err := resume.NewClient(func() (net.Conn, error) {
-		return nil, errors.New("no transport")
-	}, resume.ClientDefaults())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &runner{cfg: Config{UpgradeDelay: time.Millisecond, Log: io.Discard, UpgradeCooldown: time.Millisecond}}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { r.upgradeLoop(ctx, cl); close(done) }()
-	select {
-	case <-done:
-		t.Fatal("upgradeLoop exited before context cancellation")
-	case <-time.After(30 * time.Millisecond):
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("upgradeLoop did not stop on context cancellation")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cl, err := resume.NewClient(func() (net.Conn, error) {
+			return nil, errors.New("no transport")
+		}, resume.ClientDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		r := &runner{cfg: Config{UpgradeDelay: time.Millisecond, Log: io.Discard, UpgradeCooldown: time.Millisecond}}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { r.upgradeLoop(ctx, cl); close(done) }()
+		select {
+		case <-done:
+			t.Fatal("upgradeLoop exited before context cancellation")
+		case <-time.After(30 * time.Millisecond):
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("upgradeLoop did not stop on context cancellation")
+		}
+	})
 }
 
 // TestTierForKind pins the path-kind → tier mapping the loop uses to decide what
@@ -211,14 +218,19 @@ func loopbackResumeClient(t *testing.T) (*resume.Client, *resume.Manager) {
 func TestUpgradeLoopIdlesOnDirect(t *testing.T) {
 	t.Parallel()
 	cl, _ := loopbackResumeClient(t)
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 
 	var probes atomic.Int32
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: time.Second,
-		UpgradeCooldown: 20 * time.Millisecond,
+		UpgradeCooldown:      20 * time.Millisecond,
+		UpgradeBackoff:       []time.Duration{20 * time.Millisecond},
+		DegradeCheckInterval: 20 * time.Millisecond,
 	}, tr)
+	r.now = clock.Now
+	r.newTimer = clock.NewTimer
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		probes.Add(1)
 		return peer{}, nil
@@ -229,8 +241,17 @@ func TestUpgradeLoopIdlesOnDirect(t *testing.T) {
 	defer cancel()
 	go r.upgradeLoop(ctx, cl)
 
-	// Several cooldown cycles: a direct-riding session must stay silent.
-	<-time.After(150 * time.Millisecond)
+	// Several cooldown / degrade-check cycles: a direct-riding session must stay silent.
+	clock.WaitForDuration(t, 10*time.Millisecond)
+	clock.Advance(10 * time.Millisecond)
+	for range 3 {
+		clock.WaitForDuration(t, 20*time.Millisecond)
+		if n := probes.Load(); n != 0 {
+			t.Fatalf("upgradeLoop sent %d probes while riding direct; want 0", n)
+		}
+		clock.Advance(20 * time.Millisecond)
+	}
+	clock.WaitForDuration(t, 20*time.Millisecond)
 	if n := probes.Load(); n != 0 {
 		t.Fatalf("upgradeLoop sent %d probes while riding direct; want 0", n)
 	}
@@ -245,16 +266,20 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 	key := testHostKey(t)
 	cl, mgr := loopbackResumeClient(t)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
 	routes := make(chan Route, 8)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
-		UpgradeCooldown: 20 * time.Millisecond,
-		UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
-		OnRoute:         func(rt Route) { routes <- rt },
+		UpgradeCooldown:      20 * time.Millisecond,
+		UpgradeBackoff:       []time.Duration{20 * time.Millisecond},
+		DegradeCheckInterval: 20 * time.Millisecond,
+		OnRoute:              func(rt Route) { routes <- rt },
 	}, tr)
+	r.now = clock.Now
+	r.newTimer = clock.NewTimer
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
@@ -268,10 +293,22 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 	defer cancel()
 	go r.upgradeLoop(ctx, cl)
 
+	clock.WaitForDuration(t, 10*time.Millisecond)
+	clock.Advance(10 * time.Millisecond)
+	for range 3 {
+		clock.WaitForDuration(t, 20*time.Millisecond)
+		select {
+		case rt := <-routes:
+			t.Fatalf("upgrade fired while the session rode direct: %+v", rt)
+		default:
+		}
+		clock.Advance(20 * time.Millisecond)
+	}
+	clock.WaitForDuration(t, 20*time.Millisecond)
 	select {
 	case rt := <-routes:
 		t.Fatalf("upgrade fired while the session rode direct: %+v", rt)
-	case <-time.After(150 * time.Millisecond):
+	default:
 	}
 
 	// The transport drops and redial falls back to the central relay: that is
@@ -310,6 +347,7 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	key := testHostKey(t)
 	cl, mgr := loopbackResumeClient(t)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
 	// A peer-relay offer with no reachable candidate: the stage runs but cannot
 	// win, so the direct path is what lands.
@@ -325,10 +363,13 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
 		UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
-		UpgradeCooldown: 20 * time.Millisecond,
-		UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
-		OnRoute:         func(rt Route) { routes <- rt },
+		UpgradeCooldown:      20 * time.Millisecond,
+		UpgradeBackoff:       []time.Duration{20 * time.Millisecond},
+		DegradeCheckInterval: 20 * time.Millisecond,
+		OnRoute:              func(rt Route) { routes <- rt },
 	}, tr)
+	r.now = clock.Now
+	r.newTimer = clock.NewTimer
 
 	var probes atomic.Int32
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
@@ -344,6 +385,9 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	defer cancel()
 	go r.upgradeLoop(ctx, cl)
 
+	clock.WaitForDuration(t, 10*time.Millisecond)
+	clock.Advance(10 * time.Millisecond)
+
 	deadline := time.After(6 * time.Second)
 	for {
 		select {
@@ -356,7 +400,11 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 			}
 			// Now on direct: the loop must idle, sending no further probes.
 			before := probes.Load()
-			<-time.After(150 * time.Millisecond)
+			for range 3 {
+				clock.WaitForDuration(t, 20*time.Millisecond)
+				clock.Advance(20 * time.Millisecond)
+			}
+			clock.WaitForDuration(t, 20*time.Millisecond)
 			if n := probes.Load(); n != before {
 				t.Fatalf("loop kept probing after reaching direct: %d → %d", before, n)
 			}
@@ -567,10 +615,26 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 //   - when the peer relay is still faster end-to-end than the live relay,
 //     the swap MUST report the real end-to-end RTT (including R ↔ target),
 //     not the ~1ms caller ↔ R DirectAck time.
+type syncLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuf) Contains(sub string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.Contains(b.buf.String(), sub)
+}
+
 func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
-	t.Parallel()
 	t.Run("rejects-near-relay-with-slow-target-hop", func(t *testing.T) {
-		t.Parallel()
+		t.Setenv("TUNN_DEBUG", "1")
 		// Fast live relay (~1ms); peer relay answers DirectAck immediately on
 		// loopback, but its R ↔ target leg adds 60ms per read/write (~120ms RTT).
 		cl, mgr := loopbackResumeClientDelayed(t, 0)
@@ -585,11 +649,13 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 		}
 		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
 		routes := make(chan Route, 8)
+		var logBuf syncLogBuf
 		r := newPeerRelayRunner(t, Config{
 			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
 			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
 			UpgradeCooldown: 20 * time.Millisecond,
 			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
+			Log:             &logBuf,
 			OnRoute:         func(rt Route) { routes <- rt },
 		}, tr)
 		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
@@ -599,10 +665,26 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 		defer cancel()
 		go r.upgradeLoop(ctx, cl)
 
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		deadline := time.After(6 * time.Second)
+	waitReject:
+		for {
+			select {
+			case rt := <-routes:
+				t.Fatalf("upgraded to a near peer relay with a slow target hop: %+v", rt)
+			case <-ticker.C:
+				if logBuf.Contains("upgrade: rejected peer-relay") {
+					break waitReject
+				}
+			case <-deadline:
+				t.Fatal("upgradeLoop never logged peer-relay rejection")
+			}
+		}
 		select {
 		case rt := <-routes:
 			t.Fatalf("upgraded to a near peer relay with a slow target hop: %+v", rt)
-		case <-time.After(600 * time.Millisecond):
+		default:
 		}
 		if tr.calls.Load() == 0 {
 			t.Fatal("the peer-relay stage never ran; the negative case proved nothing")
@@ -613,7 +695,6 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 	})
 
 	t.Run("reports-end-to-end-rtt-including-target-hop", func(t *testing.T) {
-		t.Parallel()
 		// Slow live relay (~240ms RTT); peer relay answers DirectAck immediately
 		// on loopback, and its R ↔ target leg adds 40ms per read/write (~80ms RTT).
 		cl, mgr := loopbackResumeClientDelayed(t, 120*time.Millisecond)
@@ -916,7 +997,7 @@ func TestUpgradeLoopDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 		c, srv := net.Pipe()
 		go func() { _ = mgr.Serve(softClose{srv}) }()
 		select {
-		case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+		case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
 		case <-rctx.Done():
 			_ = c.Close()
 		}
@@ -1055,7 +1136,7 @@ func TestUpgradeLoopDirectSoftDegradePrefersPeerRelayAndFallsBackToRelayOnReject
 			c, srv := net.Pipe()
 			go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 10 * time.Millisecond}}) }()
 			select {
-			case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+			case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
 			case <-rctx.Done():
 				_ = c.Close()
 			}
@@ -1119,7 +1200,7 @@ func TestUpgradeLoopDirectSoftDegradePrefersPeerRelayAndFallsBackToRelayOnReject
 			c, srv := net.Pipe()
 			go func() { _ = mgr.Serve(softClose{srv}) }()
 			select {
-			case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+			case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
 			case <-rctx.Done():
 				_ = c.Close()
 			}

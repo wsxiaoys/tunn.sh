@@ -347,11 +347,6 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 	<-done
 }
 
-// pipeDuplex adapts a net.Pipe conn to the duplex interface (no half-close).
-type pipeDuplex struct{ net.Conn }
-
-func (pipeDuplex) CloseWrite() error { return nil }
-
 // TestUpgradeToDirectOverWAN proves the background path upgrade over the virtual
 // WAN: the session first lands on the relay (a resume-capable leg), then the
 // upgrade probe races the node's direct candidate — a real QUIC handshake over
@@ -415,7 +410,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				c, srv := net.Pipe()
 				go func() { _ = mgr.Serve(softClose{srv}) }()
-				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
+				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
 		})
 	}()
@@ -792,7 +787,7 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				c, srv := net.Pipe()
 				go func() { _ = mgr.Serve(softClose{srv}) }()
-				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
+				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
 		})
 	}()
@@ -1244,7 +1239,7 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				c, srv := net.Pipe()
 				go func() { _ = mgr.Serve(softClose{srv}) }()
-				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
+				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
 		})
 	}()
@@ -1369,7 +1364,7 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				c, srv := net.Pipe()
 				go func() { _ = mgr.Serve(softClose{srv}) }()
-				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
+				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
 		})
 	}()
@@ -1521,7 +1516,7 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 						c, srv := net.Pipe()
 						go func() { _ = mgr.Serve(softClose{srv}) }()
 						select {
-						case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+						case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
 						case <-rctx.Done():
 							_ = c.Close()
 						}
@@ -1835,75 +1830,128 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	}
 }
 
-// TestNatlabWriteTriggeredProbeSilentBlackhole verifies that when a live
-// direct-wan QUIC resume session hits a silent blackhole (no OS network-change
-// event, no netmon/Probe signal), writing interactive data triggers an active
-// liveness probe and fails over to the relay far faster than DeadTimeout (15s)
-// with zero byte loss, zero duplication, and the same server session reattached.
-func TestNatlabWriteTriggeredProbeSilentBlackhole(t *testing.T) {
-	t.Setenv("TUNN_PEER_RELAY", "0")
-	w := natlab.New(57)
+type directFallbackOpts struct {
+	seed                 int64
+	relay                string
+	impairment           natlab.Impairment
+	wanWindow            time.Duration
+	activeMigrateTimeout time.Duration
+	withProbe            bool
+	relayDelay           time.Duration
+	countRelayCallsOnly  bool
+	trackFirstEPClose    bool
+}
+
+type directFallbackHarness struct {
+	t      *testing.T
+	nodeEP *natlab.Endpoint
+	mgr    *resume.Manager
+	sim    *nodeSim
+
+	epMu          sync.Mutex
+	eps           []*natlab.Endpoint
+	firstEPClosed atomic.Bool
+
+	relayReady atomic.Bool
+	probeArmed atomic.Bool
+	relayCalls atomic.Int32
+	probeCh    chan struct{}
+
+	rtMu       sync.Mutex
+	routes     []string
+	relayWonCh chan struct{}
+
+	pw     *io.PipeWriter
+	out    *bufWriter
+	cancel context.CancelFunc
+	done   chan error
+
+	stopOnce sync.Once
+}
+
+func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFallbackHarness {
+	t.Helper()
+	w := natlab.New(opts.seed)
 	primary, secondary := natStunServers(w)
 	key := testHostKey(t)
 
 	nodeEP := w.Add("node", natlab.Public)
-	defer nodeEP.Close()
+	if opts.impairment != (natlab.Impairment{}) {
+		nodeEP.SetImpairment(opts.impairment)
+	}
 
 	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+	go func() {
+		for {
+			vc, err := mgr.Accept()
+			if err != nil {
+				return
+			}
+			go echoBackend(vc)
+		}
+	}()
+	sim := startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
 		_ = mgr.Serve(softClose{c})
 	})
 
-	var (
-		epMu       sync.Mutex
-		eps        []*natlab.Endpoint
-		relayReady atomic.Bool
-		rtMu       sync.Mutex
-		routes     []string
-		relayWonCh = make(chan struct{}, 1)
-	)
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &directFallbackHarness{
+		t:          t,
+		nodeEP:     nodeEP,
+		mgr:        mgr,
+		sim:        sim,
+		relayWonCh: make(chan struct{}, 1),
+		pw:         pw,
+		out:        &bufWriter{},
+		cancel:     cancel,
+		done:       make(chan error, 1),
+	}
+	if opts.withProbe {
+		h.probeCh = make(chan struct{}, 1)
+	}
+
 	newEP := func() (net.PacketConn, error) {
-		epMu.Lock()
-		defer epMu.Unlock()
-		ep := w.Add(fmt.Sprintf("caller-%d", len(eps)), natlab.Cone)
-		eps = append(eps, ep)
+		h.epMu.Lock()
+		defer h.epMu.Unlock()
+		idx := len(h.eps)
+		ep := w.Add(fmt.Sprintf("caller-%d", idx), natlab.Cone)
+		if opts.impairment != (natlab.Impairment{}) {
+			ep.SetImpairment(opts.impairment)
+		}
+		h.eps = append(h.eps, ep)
+		if opts.trackFirstEPClose && idx == 0 {
+			return &closeTrackPacketConn{PacketConn: ep, closed: &h.firstEPClosed}, nil
+		}
 		return ep, nil
 	}
-	t.Cleanup(func() {
-		epMu.Lock()
-		defer epMu.Unlock()
-		for _, ep := range eps {
-			_ = ep.Close()
-		}
-	})
 
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
+	relay := opts.relay
+	if relay == "" {
+		relay = "127.0.0.1"
+	}
+
 	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		h.done <- Run(ctx, Config{
+			Relay: relay, Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir:             t.TempDir(),
 			StunPrimary:          primary,
 			StunSecondary:        secondary,
 			HeadStart:            150 * time.Millisecond,
+			WanWindow:            opts.wanWindow,
 			UpgradeDelay:         30 * time.Second,
-			ActiveMigrateTimeout: 200 * time.Millisecond,
-			Probe:                nil, // NO external netmon/Probe signal
+			ActiveMigrateTimeout: opts.activeMigrateTimeout,
+			Probe:                h.probeCh,
 			Stdin:                pr,
-			Stdout:               out,
+			Stdout:               h.out,
 			Log:                  io.Discard,
 			OnRoute: func(rt Route) {
-				rtMu.Lock()
-				routes = append(routes, rt.Kind)
-				rtMu.Unlock()
+				h.rtMu.Lock()
+				h.routes = append(h.routes, rt.Kind)
+				h.rtMu.Unlock()
 				if rt.Kind == "relay" {
 					select {
-					case relayWonCh <- struct{}{}:
+					case h.relayWonCh <- struct{}{}:
 					default:
 					}
 				}
@@ -1918,13 +1966,23 @@ func TestNatlabWriteTriggeredProbeSilentBlackhole(t *testing.T) {
 				}, nil
 			},
 			startRelayFn: func(rctx context.Context, ch chan<- *winner) {
-				if !relayReady.Load() {
+				if opts.countRelayCallsOnly {
+					if h.probeArmed.Load() {
+						h.relayCalls.Add(1)
+					}
+					return
+				}
+				if !h.relayReady.Load() {
 					return
 				}
 				c, srv := net.Pipe()
-				go func() { _ = mgr.Serve(softClose{srv}) }()
+				var srvConn net.Conn = srv
+				if opts.relayDelay > 0 {
+					srvConn = &slowConn{Conn: srv, d: opts.relayDelay}
+				}
+				go func() { _ = mgr.Serve(softClose{srvConn}) }()
 				select {
-				case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+				case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
 				case <-rctx.Done():
 					_ = c.Close()
 				}
@@ -1932,46 +1990,87 @@ func TestNatlabWriteTriggeredProbeSilentBlackhole(t *testing.T) {
 		})
 	}()
 
-	// Establish baseline on direct-wan QUIC.
-	if _, err := pw.Write([]byte("before-blackhole\n")); err != nil {
-		t.Fatal(err)
+	return h
+}
+
+func (h *directFallbackHarness) establishBaseline(msg string) {
+	h.t.Helper()
+	if _, err := h.pw.Write([]byte(msg)); err != nil {
+		h.t.Fatal(err)
 	}
-	if !out.waitFor(len("before-blackhole\n"), 10*time.Second) {
-		t.Fatalf("no baseline echo on direct-wan path; got %q", out.String())
+	if !h.out.waitFor(len(msg), 15*time.Second) {
+		h.t.Fatalf("no baseline echo on direct-wan path; got %q", h.out.String())
 	}
-	rtMu.Lock()
+	h.rtMu.Lock()
 	firstKind := ""
-	if len(routes) > 0 {
-		firstKind = routes[0]
+	if len(h.routes) > 0 {
+		firstKind = h.routes[0]
 	}
-	rtMu.Unlock()
+	h.rtMu.Unlock()
 	if firstKind != "direct-wan" {
-		t.Fatalf("initial route = %q, want %q", firstKind, "direct-wan")
+		h.t.Fatalf("initial route = %q, want %q", firstKind, "direct-wan")
 	}
+}
+
+func (h *directFallbackHarness) seenRoutes() []string {
+	h.rtMu.Lock()
+	defer h.rtMu.Unlock()
+	return append([]string(nil), h.routes...)
+}
+
+func (h *directFallbackHarness) stop() {
+	h.stopOnce.Do(func() {
+		_ = h.pw.Close()
+		h.cancel()
+		<-h.done
+		h.sim.close()
+		h.mgr.Close()
+		_ = h.nodeEP.Close()
+		h.epMu.Lock()
+		for _, ep := range h.eps {
+			_ = ep.Close()
+		}
+		h.epMu.Unlock()
+	})
+}
+
+// TestNatlabWriteTriggeredProbeSilentBlackhole verifies that when a live
+// direct-wan QUIC resume session hits a silent blackhole (no OS network-change
+// event, no netmon/Probe signal), writing interactive data triggers an active
+// liveness probe and fails over to the relay far faster than DeadTimeout (15s)
+// with zero byte loss, zero duplication, and the same server session reattached.
+func TestNatlabWriteTriggeredProbeSilentBlackhole(t *testing.T) {
+	t.Setenv("TUNN_PEER_RELAY", "0")
+	h := newDirectFallbackHarness(t, directFallbackOpts{
+		seed:                 57,
+		relay:                "relay",
+		activeMigrateTimeout: 200 * time.Millisecond,
+	})
+	defer h.stop()
+
+	// Establish baseline on direct-wan QUIC.
+	h.establishBaseline("before-blackhole\n")
 
 	// Enable relay fallback and create a silent blackhole on the active direct path.
-	relayReady.Store(true)
-	nodeEP.Blackhole(true)
+	h.relayReady.Store(true)
+	h.nodeEP.Blackhole(true)
 
 	// Immediately write interactive data without triggering Probe/netmon.
 	start := time.Now()
-	if _, err := pw.Write([]byte("after-blackhole\n")); err != nil {
+	if _, err := h.pw.Write([]byte("after-blackhole\n")); err != nil {
 		t.Fatal(err)
 	}
 
 	// Wait for failover recovery (route switches to relay and echoed bytes arrive).
 	select {
-	case <-relayWonCh:
+	case <-h.relayWonCh:
 	case <-time.After(25 * time.Second):
-		rtMu.Lock()
-		seen := append([]string(nil), routes...)
-		rtMu.Unlock()
-		t.Fatalf("did not fail over to relay under silent blackhole; routes: %v", seen)
+		t.Fatalf("did not fail over to relay under silent blackhole; routes: %v", h.seenRoutes())
 	}
 
 	want := "before-blackhole\nafter-blackhole\n"
-	if !out.waitFor(len(want), 10*time.Second) {
-		t.Fatalf("timed out waiting for post-blackhole echo; got %q, want %q", out.String(), want)
+	if !h.out.waitFor(len(want), 10*time.Second) {
+		t.Fatalf("timed out waiting for post-blackhole echo; got %q, want %q", h.out.String(), want)
 	}
 	elapsed := time.Since(start)
 	t.Logf("silent blackhole recovery elapsed: %s", elapsed)
@@ -1979,14 +2078,13 @@ func TestNatlabWriteTriggeredProbeSilentBlackhole(t *testing.T) {
 	if elapsed >= 7*time.Second {
 		t.Fatalf("silent blackhole recovery took %s, want < 7s (DeadTimeout is 15s)", elapsed)
 	}
-	if got := out.String(); got != want {
+	if got := h.out.String(); got != want {
 		t.Fatalf("byte stream mismatch after failover: got %q, want %q", got, want)
 	}
-	if n := mgr.SessionCount(); n != 1 {
+	if n := h.mgr.SessionCount(); n != 1 {
 		t.Fatalf("node holds %d sessions, want 1 (same session reattached)", n)
 	}
-	cancel()
-	<-done
+	h.stop()
 }
 
 // ── Soft direct degradation downgrade tests ────────────────────────────────
@@ -2220,7 +2318,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 				srvConn := &slowConn{Conn: srv, d: relayDelay}
 				go func() { _ = mgr.Serve(softClose{srvConn}) }()
 				select {
-				case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+				case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
 				case <-rctx.Done():
 					_ = c.Close()
 				}
@@ -3129,158 +3227,45 @@ func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
 // ProbeTimeout (2s) expires.
 func TestNatlabProbeNowHedgedDialBeatsProbeTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		w := natlab.New(72)
-		primary, secondary := natStunServers(w)
-		key := testHostKey(t)
-
-		nodeEP := w.Add("node", natlab.Public)
-		nodeEP.SetImpairment(degradeCleanImpairment)
-		defer nodeEP.Close()
-
-		mgr := resume.NewManager(resume.ServerDefaults())
-		defer mgr.Close()
-		go func() {
-			for {
-				vc, err := mgr.Accept()
-				if err != nil {
-					return
-				}
-				go echoBackend(vc)
-			}
-		}()
-		sim := startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
-			_ = mgr.Serve(softClose{c})
+		h := newDirectFallbackHarness(t, directFallbackOpts{
+			seed:                 72,
+			impairment:           degradeCleanImpairment,
+			activeMigrateTimeout: 50 * time.Millisecond,
+			withProbe:            true,
+			relayDelay:           degradeDefaultRelayDelay,
 		})
-		defer sim.close()
-
-		var (
-			epMu       sync.Mutex
-			eps        []*natlab.Endpoint
-			relayReady atomic.Bool
-			rtMu       sync.Mutex
-			routes     []string
-			relayWonCh = make(chan struct{}, 1)
-		)
-		newEP := func() (net.PacketConn, error) {
-			epMu.Lock()
-			defer epMu.Unlock()
-			ep := w.Add(fmt.Sprintf("caller-%d", len(eps)), natlab.Cone)
-			ep.SetImpairment(degradeCleanImpairment)
-			eps = append(eps, ep)
-			return ep, nil
-		}
-		defer func() {
-			epMu.Lock()
-			for _, ep := range eps {
-				_ = ep.Close()
-			}
-			epMu.Unlock()
-		}()
-
-		probeCh := make(chan struct{}, 1)
-		pr, pw := io.Pipe()
-		out := &bufWriter{}
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() {
-			done <- Run(ctx, Config{
-				Relay: "127.0.0.1", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-				CacheDir:             t.TempDir(),
-				StunPrimary:          primary,
-				StunSecondary:        secondary,
-				HeadStart:            150 * time.Millisecond,
-				UpgradeDelay:         30 * time.Second,
-				ActiveMigrateTimeout: 50 * time.Millisecond,
-				Probe:                probeCh,
-				Stdin:                pr,
-				Stdout:               out,
-				Log:                  io.Discard,
-				OnRoute: func(rt Route) {
-					rtMu.Lock()
-					routes = append(routes, rt.Kind)
-					rtMu.Unlock()
-					if rt.Kind == "relay" {
-						select {
-						case relayWonCh <- struct{}{}:
-						default:
-						}
-					}
-				},
-				newSocket: newEP,
-				learnPeer: func(context.Context) (peer, error) {
-					return peer{
-						wan:     true,
-						resume:  true,
-						hostPub: key.Public().(ed25519.PublicKey),
-						cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
-					}, nil
-				},
-				startRelayFn: func(rctx context.Context, ch chan<- *winner) {
-					if !relayReady.Load() {
-						return
-					}
-					c, srv := net.Pipe()
-					srvConn := &slowConn{Conn: srv, d: degradeDefaultRelayDelay}
-					go func() { _ = mgr.Serve(softClose{srvConn}) }()
-					select {
-					case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
-					case <-rctx.Done():
-						_ = c.Close()
-					}
-				},
-			})
-		}()
+		defer h.stop()
 
 		// Establish baseline on direct-wan QUIC.
-		if _, err := pw.Write([]byte("before-blackhole\n")); err != nil {
-			t.Fatal(err)
-		}
-		if !out.waitFor(len("before-blackhole\n"), 10*time.Second) {
-			t.Fatalf("no baseline echo on direct-wan path; got %q", out.String())
-		}
-		rtMu.Lock()
-		firstKind := ""
-		if len(routes) > 0 {
-			firstKind = routes[0]
-		}
-		rtMu.Unlock()
-		if firstKind != "direct-wan" {
-			t.Fatalf("initial route = %q, want %q", firstKind, "direct-wan")
-		}
+		h.establishBaseline("before-blackhole\n")
 
 		// Enable relay fallback, blackhole the active direct transport, and
 		// immediately trigger ProbeNow() (simulating network change / wake).
-		relayReady.Store(true)
-		nodeEP.Blackhole(true)
+		h.relayReady.Store(true)
+		h.nodeEP.Blackhole(true)
 
 		start := time.Now()
-		probeCh <- struct{}{}
-		if _, err := pw.Write([]byte("after-probe\n")); err != nil {
+		h.probeCh <- struct{}{}
+		if _, err := h.pw.Write([]byte("after-probe\n")); err != nil {
 			t.Fatal(err)
 		}
 
 		select {
-		case <-relayWonCh:
+		case <-h.relayWonCh:
 		case <-time.After(15 * time.Second):
-			rtMu.Lock()
-			seen := append([]string(nil), routes...)
-			rtMu.Unlock()
-			t.Fatalf("did not recover onto relay after ProbeNow; routes: %v", seen)
+			t.Fatalf("did not recover onto relay after ProbeNow; routes: %v", h.seenRoutes())
 		}
 
 		want := "before-blackhole\nafter-probe\n"
-		if !out.waitFor(len(want), 10*time.Second) {
-			t.Fatalf("timed out waiting for post-probe echo; got %q, want %q", out.String(), want)
+		if !h.out.waitFor(len(want), 10*time.Second) {
+			t.Fatalf("timed out waiting for post-probe echo; got %q, want %q", h.out.String(), want)
 		}
 		elapsed := time.Since(start)
 		t.Logf("ProbeNow blackhole recovery elapsed: %s (ProbeTimeout=%s)", elapsed, resume.ClientDefaults().ProbeTimeout)
 
-		got := out.String()
-		sessions := mgr.SessionCount()
-
-		_ = pw.Close()
-		cancel()
-		<-done
+		got := h.out.String()
+		sessions := h.mgr.SessionCount()
+		h.stop()
 
 		if got != want {
 			t.Fatalf("byte stream mismatch after recovery: got %q, want %q", got, want)
@@ -3301,145 +3286,42 @@ func TestNatlabProbeNowHedgedDialBeatsProbeTimeout(t *testing.T) {
 // rebound, and traffic continues on direct-wan.
 func TestNatlabProbeNowHealthyHighRTTDirectNotKilled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		w := natlab.New(73)
-		primary, secondary := natStunServers(w)
-		key := testHostKey(t)
-
-		highRTTImp := natlab.Impairment{Latency: 250 * time.Millisecond} // 500ms RTT > 400ms base HedgeDelay
-		nodeEP := w.Add("node", natlab.Public)
-		nodeEP.SetImpairment(highRTTImp)
-		defer nodeEP.Close()
-
-		mgr := resume.NewManager(resume.ServerDefaults())
-		defer mgr.Close()
-		go func() {
-			for {
-				vc, err := mgr.Accept()
-				if err != nil {
-					return
-				}
-				go echoBackend(vc)
-			}
-		}()
-		sim := startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
-			_ = mgr.Serve(softClose{c})
+		h := newDirectFallbackHarness(t, directFallbackOpts{
+			seed:                 73,
+			impairment:           natlab.Impairment{Latency: 250 * time.Millisecond}, // 500ms RTT > 400ms base HedgeDelay
+			wanWindow:            3 * time.Second,
+			activeMigrateTimeout: 50 * time.Millisecond,
+			withProbe:            true,
+			countRelayCallsOnly:  true,
+			trackFirstEPClose:    true,
 		})
-		defer sim.close()
-
-		var (
-			epMu          sync.Mutex
-			eps           []*natlab.Endpoint
-			firstEPClosed atomic.Bool
-			probeArmed    atomic.Bool
-			relayCalls    atomic.Int32
-			rtMu          sync.Mutex
-			routes        []string
-		)
-		newEP := func() (net.PacketConn, error) {
-			epMu.Lock()
-			defer epMu.Unlock()
-			idx := len(eps)
-			ep := w.Add(fmt.Sprintf("caller-%d", idx), natlab.Cone)
-			ep.SetImpairment(highRTTImp)
-			eps = append(eps, ep)
-			if idx == 0 {
-				return &closeTrackPacketConn{PacketConn: ep, closed: &firstEPClosed}, nil
-			}
-			return ep, nil
-		}
-		defer func() {
-			epMu.Lock()
-			for _, ep := range eps {
-				_ = ep.Close()
-			}
-			epMu.Unlock()
-		}()
-
-		probeCh := make(chan struct{}, 1)
-		pr, pw := io.Pipe()
-		out := &bufWriter{}
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() {
-			done <- Run(ctx, Config{
-				Relay: "127.0.0.1", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-				CacheDir:             t.TempDir(),
-				StunPrimary:          primary,
-				StunSecondary:        secondary,
-				HeadStart:            150 * time.Millisecond,
-				WanWindow:            3 * time.Second,
-				UpgradeDelay:         30 * time.Second,
-				ActiveMigrateTimeout: 50 * time.Millisecond,
-				Probe:                probeCh,
-				Stdin:                pr,
-				Stdout:               out,
-				Log:                  io.Discard,
-				OnRoute: func(rt Route) {
-					rtMu.Lock()
-					routes = append(routes, rt.Kind)
-					rtMu.Unlock()
-				},
-				newSocket: newEP,
-				learnPeer: func(context.Context) (peer, error) {
-					return peer{
-						wan:     true,
-						resume:  true,
-						hostPub: key.Public().(ed25519.PublicKey),
-						cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
-					}, nil
-				},
-				startRelayFn: func(rctx context.Context, ch chan<- *winner) {
-					if probeArmed.Load() {
-						relayCalls.Add(1)
-					}
-				},
-			})
-		}()
+		defer h.stop()
 
 		// Establish baseline on direct-wan QUIC (500ms RTT).
-		if _, err := pw.Write([]byte("before-probe\n")); err != nil {
-			t.Fatal(err)
-		}
-		if !out.waitFor(len("before-probe\n"), 15*time.Second) {
-			t.Fatalf("no baseline echo on high-RTT direct-wan path; got %q", out.String())
-		}
-		rtMu.Lock()
-		firstKind := ""
-		if len(routes) > 0 {
-			firstKind = routes[0]
-		}
-		rtMu.Unlock()
-		if firstKind != "direct-wan" {
-			t.Fatalf("initial route = %q, want %q", firstKind, "direct-wan")
-		}
+		h.establishBaseline("before-probe\n")
 
 		// Trigger ProbeNow on the healthy 500ms-RTT direct-wan link.
 		// Because effectiveHedgeDelay adapts to 1.5*RTT (~750ms), the PONG
 		// returns at ~500ms before hedging fires, so the live direct link is
 		// neither hedged nor rebound.
-		probeArmed.Store(true)
-		probeCh <- struct{}{}
+		h.probeArmed.Store(true)
+		h.probeCh <- struct{}{}
 		time.Sleep(1200 * time.Millisecond)
 
-		if _, err := pw.Write([]byte("after-probe\n")); err != nil {
+		if _, err := h.pw.Write([]byte("after-probe\n")); err != nil {
 			t.Fatal(err)
 		}
 		want := "before-probe\nafter-probe\n"
-		if !out.waitFor(len(want), 10*time.Second) {
-			t.Fatalf("timed out waiting for post-probe echo; got %q, want %q", out.String(), want)
+		if !h.out.waitFor(len(want), 10*time.Second) {
+			t.Fatalf("timed out waiting for post-probe echo; got %q, want %q", h.out.String(), want)
 		}
 
-		got := out.String()
-		sessions := mgr.SessionCount()
-		firstClosedBeforeTeardown := firstEPClosed.Load()
-		rtMu.Lock()
-		seenRoutes := append([]string(nil), routes...)
-		rtMu.Unlock()
-		relays := relayCalls.Load()
-
-		_ = pw.Close()
-		cancel()
-		<-done
+		got := h.out.String()
+		sessions := h.mgr.SessionCount()
+		firstClosedBeforeTeardown := h.firstEPClosed.Load()
+		seenRoutes := h.seenRoutes()
+		relays := h.relayCalls.Load()
+		h.stop()
 
 		if got != want {
 			t.Fatalf("byte stream mismatch: got %q, want %q", got, want)
