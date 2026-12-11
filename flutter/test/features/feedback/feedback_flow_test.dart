@@ -48,7 +48,7 @@ class _FakeFeedbackService implements FeedbackService {
 }
 
 /// Generates a real 32x32 solid-color PNG using `dart:ui` so `Image.memory`
-/// and `ScreenshotRedactionPage` can decode and rasterize strokes cleanly.
+/// and `TerminalImageMarkupPage` can decode and rasterize strokes cleanly.
 Future<Uint8List> _makeSolidPng(Color color) async {
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, 32, 32));
@@ -156,7 +156,7 @@ void main() {
   }
 
   testWidgets(
-    'multi-screenshot pill -> Share -> redact -> add via picker -> remove -> compact diagnostics -> submit',
+    'multi-screenshot pill -> Share -> edit -> add via picker -> remove -> compact diagnostics -> submit',
     (tester) async {
       final signal = _FakeScreenshotSignal();
       final service = _FakeFeedbackService();
@@ -191,6 +191,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(find.text('Send 2 screenshots?'), findsOneWidget);
+      expect(find.text('Edit or add a note'), findsOneWidget);
 
       // Tap Share to open FeedbackSheet with both screenshots.
       await tester.tap(find.byKey(const ValueKey('feedback-pill-share')));
@@ -208,6 +209,8 @@ void main() {
         find.byKey(const ValueKey('feedback-screenshot-tile-1')),
         findsOneWidget,
       );
+      expect(find.text('Redact'), findsNothing);
+      expect(find.byIcon(Icons.brush_rounded), findsNothing);
       expect(
         find.textContaining('Triaged automatically by a coding agent'),
         findsOneWidget,
@@ -218,21 +221,21 @@ void main() {
         findsNothing,
       );
 
-      // Tap first screenshot tile to open Redact editor and wait for PNG decode.
+      // Tap first screenshot tile to open markup editor and wait for PNG decode.
       await tester.tap(find.byKey(const ValueKey('feedback-screenshot-tile-0')));
-      final canvasFinder = find.byKey(const ValueKey('redaction-canvas'));
+      final canvasFinder = find.byKey(const ValueKey('markup-canvas'));
       await _pumpUntilFound(tester, canvasFinder);
       final center = tester.getCenter(canvasFinder);
       await tester.dragFrom(center - const Offset(30, 0), const Offset(60, 0));
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       // Verify Undo & redraw.
-      await tester.tap(find.byKey(const ValueKey('redaction-undo')));
-      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('markup-undo')));
+      await tester.pumpAndSettle();
       await tester.dragFrom(center - const Offset(20, 0), const Offset(40, 0));
-      await tester.pump();
+      await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const ValueKey('redaction-done')));
+      await tester.tap(find.byKey(const ValueKey('markup-confirm')));
       final addTileFinder = find.byKey(const ValueKey('feedback-add-screenshot'));
       await _pumpUntilFound(tester, addTileFinder);
 
@@ -245,7 +248,7 @@ void main() {
         findsOneWidget,
       );
 
-      // Remove the 2nd screenshot (bluePng), leaving redacted whitePng + greenPng.
+      // Remove the 2nd screenshot (bluePng), leaving edited whitePng + greenPng.
       await tester.tap(
         find.byKey(const ValueKey('feedback-remove-screenshot-1')),
       );
@@ -291,7 +294,7 @@ void main() {
       expect(submitted.deviceInfo, _FakeScreenshotSignal.defaultDeviceInfo);
       expect(submitted.diagnostics, 'room=ready, nodes=1/1 online');
       expect(submitted.screenshots, hasLength(2));
-      // First screenshot was redacted so it differs from the original whitePng.
+      // First screenshot was edited so it differs from the original whitePng.
       expect(submitted.screenshots[0], isNot(equals(whitePng)));
       // Second screenshot is the picked greenPng.
       expect(submitted.screenshots[1], equals(greenPng));
@@ -300,6 +303,32 @@ void main() {
       expect(find.text('Feedback sent. Thank you!'), findsOneWidget);
     },
   );
+
+  testWidgets('cancelling image markup editor keeps original screenshot bytes', (
+    tester,
+  ) async {
+    final (:service, signal: _) = await pumpFeedback(tester, openSheet: true);
+
+    await tester.tap(find.byKey(const ValueKey('feedback-screenshot-tile-0')));
+    final canvasFinder = find.byKey(const ValueKey('markup-canvas'));
+    await _pumpUntilFound(tester, canvasFinder);
+    final center = tester.getCenter(canvasFinder);
+    await tester.dragFrom(center - const Offset(30, 0), const Offset(60, 0));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('markup-cancel')));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('feedback-submit-button')),
+    );
+    await tester.tap(find.byKey(const ValueKey('feedback-submit-button')));
+    await tester.pumpAndSettle();
+
+    expect(service.submissions, hasLength(1));
+    expect(service.submissions.single.screenshots, hasLength(1));
+    expect(service.submissions.single.screenshots.single, equals(whitePng));
+  });
 
   testWidgets('toggling diagnostics OFF and removing screenshot omits them', (
     tester,

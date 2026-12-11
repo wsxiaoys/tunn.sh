@@ -1,8 +1,5 @@
-import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:typed_data' show BytesBuilder;
-import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +9,7 @@ import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 
 /// Opens the unified in-app feedback modal bottom sheet.
 ///
@@ -108,21 +106,26 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
       !_submitting &&
       (_messageController.text.trim().isNotEmpty || _screenshots.isNotEmpty);
 
-  Future<void> _openRedactionEditor(int index) async {
+  Future<void> _openImageEditor(int index) async {
     if (index < 0 || index >= _screenshots.length) return;
     final bytes = _screenshots[index];
-    final redacted = await Navigator.of(context).push<Uint8List>(
-      MaterialPageRoute<Uint8List>(
-        fullscreenDialog: true,
-        builder: (_) => ScreenshotRedactionPage(
-          pngBytes: bytes,
-          palette: widget.palette,
-        ),
-      ),
+    final result = await showTerminalImageMarkupPage(
+      context: context,
+      imageBytes: bytes,
+      palette: widget.palette,
     );
-    if (!mounted || redacted == null || index >= _screenshots.length) return;
+    if (!mounted || index >= _screenshots.length) return;
+    final edited = result?.pngBytes;
+    if (edited == null || edited.isEmpty) return;
+    if (edited.length > maxFeedbackScreenshotBytes) {
+      setState(() {
+        _errorMessage = 'Edited image exceeds 2 MiB limit.';
+      });
+      return;
+    }
     setState(() {
-      _screenshots[index] = redacted;
+      _screenshots[index] = edited;
+      _errorMessage = null;
     });
   }
 
@@ -333,7 +336,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                   muted: muted,
                   accent: accent,
                   disabled: _submitting || _pickingImages,
-                  onTapRedact: _openRedactionEditor,
+                  onTapEdit: _openImageEditor,
                   onRemove: (index) => setState(() {
                     _screenshots.removeAt(index);
                   }),
@@ -341,7 +344,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Tap a screenshot to redact · Take multiple screenshots or tap + to add (up to $maxFeedbackScreenshots)',
+                  'Tap a screenshot to edit · Take multiple screenshots or tap + to add (up to $maxFeedbackScreenshots)',
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: muted,
                     height: 1.3,
@@ -602,7 +605,7 @@ class _ScreenshotStrip extends StatelessWidget {
     required this.muted,
     required this.accent,
     required this.disabled,
-    required this.onTapRedact,
+    required this.onTapEdit,
     required this.onRemove,
     required this.onAdd,
   });
@@ -614,7 +617,7 @@ class _ScreenshotStrip extends StatelessWidget {
   final Color muted;
   final Color accent;
   final bool disabled;
-  final ValueChanged<int> onTapRedact;
+  final ValueChanged<int> onTapEdit;
   final ValueChanged<int> onRemove;
   final VoidCallback onAdd;
 
@@ -645,7 +648,7 @@ class _ScreenshotStrip extends StatelessWidget {
               border: border,
               muted: muted,
               disabled: disabled,
-              onTap: () => onTapRedact(index),
+              onTap: () => onTapEdit(index),
               onRemove: () => onRemove(index),
             );
           }
@@ -694,7 +697,6 @@ class _ScreenshotTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return Container(
       width: width,
       height: height,
@@ -717,47 +719,6 @@ class _ScreenshotTile extends StatelessWidget {
                   color: border,
                   alignment: Alignment.center,
                   child: Icon(Icons.image_outlined, color: muted),
-                ),
-              ),
-            ),
-            Positioned(
-              left: 6,
-              right: 6,
-              bottom: 6,
-              child: IgnorePointer(
-                child: Center(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.72),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.brush_rounded,
-                            size: 12,
-                            color: Colors.white,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            'Redact',
-                            maxLines: 1,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
                 ),
               ),
             ),
@@ -858,279 +819,4 @@ class _AddScreenshotTile extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Full-screen lightweight redaction editor that lets the user draw opaque
-/// black strokes over sensitive screenshot regions and rasterizes them onto
-/// the PNG via [ui.PictureRecorder].
-class ScreenshotRedactionPage extends StatefulWidget {
-  const ScreenshotRedactionPage({
-    required this.pngBytes,
-    required this.palette,
-    super.key,
-  });
-
-  final Uint8List pngBytes;
-  final AppPalette palette;
-
-  @override
-  State<ScreenshotRedactionPage> createState() =>
-      _ScreenshotRedactionPageState();
-}
-
-class _ScreenshotRedactionPageState extends State<ScreenshotRedactionPage> {
-  ui.Image? _image;
-  final List<List<Offset>> _strokes = <List<Offset>>[];
-  List<Offset>? _activeStroke;
-  bool _saving = false;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_decodeImage());
-  }
-
-  @override
-  void dispose() {
-    _image?.dispose();
-    super.dispose();
-  }
-
-  Future<void> _decodeImage() async {
-    try {
-      final codec = await ui.instantiateImageCodec(widget.pngBytes);
-      final frame = await codec.getNextFrame();
-      codec.dispose();
-      if (!mounted) {
-        frame.image.dispose();
-        return;
-      }
-      setState(() {
-        _image = frame.image;
-      });
-    } catch (_) {
-      if (mounted) {
-        Navigator.of(context).pop();
-      }
-    }
-  }
-
-  Rect _fittedImageRect(Size canvasSize, ui.Image image) {
-    final imageSize = Size(image.width.toDouble(), image.height.toDouble());
-    final fitted = applyBoxFit(BoxFit.contain, imageSize, canvasSize);
-    return Alignment.center.inscribe(fitted.destination, Offset.zero & canvasSize);
-  }
-
-  Offset? _toImagePoint(Offset localPos, Size canvasSize, ui.Image image) {
-    final rect = _fittedImageRect(canvasSize, image);
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    final dx = ((localPos.dx - rect.left) / rect.width).clamp(0.0, 1.0);
-    final dy = ((localPos.dy - rect.top) / rect.height).clamp(0.0, 1.0);
-    return Offset(dx * image.width, dy * image.height);
-  }
-
-  double _imageStrokeWidth(ui.Image image) =>
-      math.max(image.width, image.height) * 0.035;
-
-  void _clearStrokes() {
-    setState(_strokes.clear);
-  }
-
-  Future<void> _saveAndClose() async {
-    final image = _image;
-    if (image == null || _saving) return;
-    if (_strokes.isEmpty) {
-      Navigator.of(context).pop(widget.pngBytes);
-      return;
-    }
-
-    setState(() => _saving = true);
-    try {
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(
-        recorder,
-        Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
-      );
-      canvas.drawImage(image, Offset.zero, Paint());
-
-      final strokeWidth = _imageStrokeWidth(image);
-      _paintImageStrokes(canvas, _strokes, strokeWidth);
-
-      final picture = recorder.endRecording();
-      final rendered = await picture.toImage(image.width, image.height);
-      picture.dispose();
-      final byteData = await rendered.toByteData(
-        format: ui.ImageByteFormat.png,
-      );
-      rendered.dispose();
-
-      if (!mounted) return;
-      Navigator.of(
-        context,
-      ).pop(byteData?.buffer.asUint8List() ?? widget.pngBytes);
-    } finally {
-      if (mounted) {
-        setState(() => _saving = false);
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final b = Theme.of(context).brightness;
-    final palette = widget.palette;
-    final canvasBg = palette.canvasFor(b);
-    final fg = palette.foregroundFor(b);
-    final accent = palette.accentFor(b);
-
-    return Scaffold(
-      backgroundColor: canvasBg,
-      appBar: AppBar(
-        backgroundColor: palette.panelFor(b),
-        foregroundColor: fg,
-        title: const Text('Redact screenshot'),
-        actions: [
-          IconButton(
-            key: const ValueKey('redaction-undo'),
-            tooltip: 'Undo',
-            onPressed: _strokes.isEmpty || _saving
-                ? null
-                : () => setState(_strokes.removeLast),
-            icon: const Icon(Icons.undo_rounded),
-          ),
-          IconButton(
-            key: const ValueKey('redaction-clear'),
-            tooltip: 'Clear',
-            onPressed: _strokes.isEmpty || _saving ? null : _clearStrokes,
-            icon: const Icon(Icons.delete_sweep_rounded),
-          ),
-          TextButton(
-            key: const ValueKey('redaction-done'),
-            onPressed: _image == null || _saving ? null : _saveAndClose,
-            child: Text(
-              'Done',
-              style: TextStyle(color: accent, fontWeight: FontWeight.w600),
-            ),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: _image == null
-            ? const Center(child: CircularProgressIndicator())
-            : Padding(
-                padding: const EdgeInsets.all(16),
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final canvasSize = constraints.biggest;
-                    final image = _image!;
-                    return GestureDetector(
-                      key: const ValueKey('redaction-canvas'),
-                      onPanStart: (details) {
-                        final point = _toImagePoint(
-                          details.localPosition,
-                          canvasSize,
-                          image,
-                        );
-                        if (point == null) return;
-                        setState(() {
-                          final stroke = <Offset>[point];
-                          _activeStroke = stroke;
-                          _strokes.add(stroke);
-                        });
-                      },
-                      onPanUpdate: (details) {
-                        final stroke = _activeStroke;
-                        if (stroke == null) return;
-                        final point = _toImagePoint(
-                          details.localPosition,
-                          canvasSize,
-                          image,
-                        );
-                        if (point == null) return;
-                        setState(() {
-                          stroke.add(point);
-                        });
-                      },
-                      onPanEnd: (_) {
-                        _activeStroke = null;
-                      },
-                      child: CustomPaint(
-                        size: canvasSize,
-                        painter: _RedactionPainter(
-                          image: image,
-                          strokes: _strokes,
-                          imageStrokeWidth: _imageStrokeWidth(image),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-      ),
-    );
-  }
-}
-
-void _paintImageStrokes(
-  Canvas canvas,
-  List<List<Offset>> strokes,
-  double strokeWidth,
-) {
-  final strokePaint = Paint()
-    ..color = Colors.black
-    ..style = PaintingStyle.stroke
-    ..strokeWidth = strokeWidth
-    ..strokeCap = StrokeCap.round
-    ..strokeJoin = StrokeJoin.round;
-
-  final dotPaint = Paint()
-    ..color = Colors.black
-    ..style = PaintingStyle.fill;
-
-  for (final stroke in strokes) {
-    if (stroke.isEmpty) continue;
-    if (stroke.length == 1) {
-      canvas.drawCircle(stroke.first, strokeWidth / 2, dotPaint);
-      continue;
-    }
-    final path = Path()..moveTo(stroke.first.dx, stroke.first.dy);
-    for (var i = 1; i < stroke.length; i++) {
-      path.lineTo(stroke[i].dx, stroke[i].dy);
-    }
-    canvas.drawPath(path, strokePaint);
-  }
-}
-
-class _RedactionPainter extends CustomPainter {
-  const _RedactionPainter({
-    required this.image,
-    required this.strokes,
-    required this.imageStrokeWidth,
-  });
-
-  final ui.Image image;
-  final List<List<Offset>> strokes;
-  final double imageStrokeWidth;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final imageSize = Size(image.width.toDouble(), image.height.toDouble());
-    final fitted = applyBoxFit(BoxFit.contain, imageSize, size);
-    final dst = Alignment.center.inscribe(fitted.destination, Offset.zero & size);
-    final src = Offset.zero & imageSize;
-
-    canvas.drawImageRect(image, src, dst, Paint());
-
-    if (strokes.isEmpty) return;
-
-    canvas.save();
-    canvas.clipRect(dst);
-    canvas.translate(dst.left, dst.top);
-    canvas.scale(dst.width / image.width, dst.height / image.height);
-    _paintImageStrokes(canvas, strokes, imageStrokeWidth);
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(covariant _RedactionPainter oldDelegate) => true;
 }

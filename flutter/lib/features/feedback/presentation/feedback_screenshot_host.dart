@@ -325,7 +325,7 @@ class _ScreenshotFeedbackPill extends StatelessWidget {
         : 'Send $screenshotCount screenshots?';
     final subtitle = screenshotCount <= 1
         ? 'Screenshot captured'
-        : 'Redact or add a note';
+        : 'Edit or add a note';
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: _maxWidth),
