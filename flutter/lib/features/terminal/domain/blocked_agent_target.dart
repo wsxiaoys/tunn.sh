@@ -229,19 +229,18 @@ List<BlockedAgentTarget> resolveBlockedAgentTargets({
     };
 
     // Drop stale room/inbox blocked entries for this node if live TermState
-    // reports the tab is no longer blocked or was closed.
-    if (liveByTab.isNotEmpty) {
-      final staleKeys = <String>[];
-      for (final entry in byKey.entries) {
-        if (entry.value.nodeName != session.nodeName) continue;
-        final liveTab = liveByTab[entry.value.tab];
-        if (liveTab == null || !(liveTab.status?.isBlocked ?? false)) {
-          staleKeys.add(entry.key);
-        }
+    // reports the tab is no longer blocked or was closed (including when the
+    // last tab on the node was closed and `liveByTab` is empty).
+    final staleKeys = <String>[];
+    for (final entry in byKey.entries) {
+      if (entry.value.nodeName != session.nodeName) continue;
+      final liveTab = liveByTab[entry.value.tab];
+      if (liveTab == null || !(liveTab.status?.isBlocked ?? false)) {
+        staleKeys.add(entry.key);
       }
-      for (final key in staleKeys) {
-        byKey.remove(key);
-      }
+    }
+    for (final key in staleKeys) {
+      byKey.remove(key);
     }
 
     // Add or refresh any live-blocked tabs reported by this session.

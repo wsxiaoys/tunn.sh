@@ -37,6 +37,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
   bool _autoResize = false;
   bool _disposed = false;
+  void Function(String nodeName, String tabId)? _onTabCloseStarted;
+  void Function(String nodeName, String tabId)? _onTabCloseRolledBack;
 
   List<TerminalSessionController> get sessions => List.unmodifiable(_sessions);
 
@@ -71,6 +73,17 @@ class TerminalWorkspaceController extends ChangeNotifier {
     for (final session in _sessions) {
       session.autoResize = enabled;
     }
+  }
+
+  /// Registers callbacks invoked whenever any session starts or rolls back an
+  /// optimistic tab close, so callers (e.g. `AppShell`) can arm or clear
+  /// room-level closed-tab tombstones.
+  void setTabCloseHooks({
+    void Function(String nodeName, String tabId)? onStarted,
+    void Function(String nodeName, String tabId)? onRolledBack,
+  }) {
+    _onTabCloseStarted = onStarted;
+    _onTabCloseRolledBack = onRolledBack;
   }
 
   /// Syncs the room's already-decrypted [RoomNode.agents] snapshots into open
@@ -197,6 +210,9 @@ class TerminalWorkspaceController extends ChangeNotifier {
       enterSequence: _enterSequence,
       autoResize: _autoResize,
       snapshotAgents: resolvedAgents,
+      onTabCloseStarted: (tabId) => _onTabCloseStarted?.call(host.name, tabId),
+      onTabCloseRolledBack: (tabId) =>
+          _onTabCloseRolledBack?.call(host.name, tabId),
       eventSink: _eventSink,
       latencyTracker: _latencyTracker,
     );
@@ -279,6 +295,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _onTabCloseStarted = null;
+    _onTabCloseRolledBack = null;
     for (final cancelGate in List<VoidCallback>.of(_cancelResumeGates)) {
       cancelGate();
     }

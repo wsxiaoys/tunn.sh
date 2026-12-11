@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/inbox_coordinator.dart';
@@ -52,7 +53,48 @@ import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+
+/// Builds the live per-node [RoomAgent] map from open connected terminal
+/// sessions backed by a live multiplexer control channel (`tunn.ctrl:0`).
+///
+/// Every qualifying session produces an entry in the returned map—even when its
+/// agent list is empty (e.g. after closing the last tab)—so
+/// [RoomController.applyLiveNodeAgents] can clear stale relay-reported agents
+/// for that node immediately.
+Map<String, List<RoomAgent>> buildLiveNodeAgentsMap(
+  Iterable<TerminalSessionController> sessions,
+) {
+  final result = <String, List<RoomAgent>>{};
+  for (final session in sessions) {
+    if (!session.isConnected ||
+        session.isUsingSnapshotTabs ||
+        !session.hasMuxer) {
+      continue;
+    }
+    final nodeName = session.host.name;
+    if (nodeName.isEmpty) continue;
+    final agents = <RoomAgent>[
+      for (final tab in session.tabs)
+        if (tab.status != null &&
+            !TerminalSessionController.isPendingTabId(tab.id))
+          RoomAgent(
+            tab: tab.id,
+            status: tab.status!,
+            title: tab.title,
+            app: tab.app,
+            workspace: tab.workspace,
+            workspaceLabel: tab.workspaceLabel,
+            cwd: tab.cwd,
+            cwdLabel: tab.cwdLabel,
+            since: tab.status!.since,
+          ),
+    ];
+    result[nodeName] = List<RoomAgent>.unmodifiable(agents);
+  }
+  return result;
+}
 
 /// Optional pre-constructed controllers that [AppShell] borrows from its parent
 /// (typically [TunnApp] in `main.dart`). Any omitted slot is created, owned,
@@ -287,6 +329,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   AppResumeCoordinator get _resumeCoordinator => _resumeSlot.value;
 
   late RoomStatus _lastRoomStatus;
+  late int _lastLiveSnapshotVersion;
+  Map<String, List<RoomAgent>> _lastLiveNodeAgentsMap = const {};
 
   late final RoomWatchCoordinator _watchCoordinator;
   late final InboxCoordinator _inboxCoordinator;
@@ -311,6 +355,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _alertSlot.init(widget.controllers.alertController);
     _composeDraftSlot.init(widget.controllers.composeDraftStore);
     _lastRoomStatus = widget.roomController.status;
+    _lastLiveSnapshotVersion = widget.roomController.liveSnapshotVersion;
     _browserWorkspaceSlot.init(widget.controllers.browserWorkspace);
     _socksSyncSlot.init(widget.controllers.socksSyncCoordinator);
     _resumeSlot.init(widget.controllers.resumeCoordinator);
@@ -375,6 +420,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
     _syncBrowserNodes();
     _syncTerminalSnapshots();
+    _attachWorkspaceTabCloseHooks(widget.workspaceController);
+    _syncLiveNodeAgents();
     unawaited(_browserWorkspace.loadPersisted());
     widget.pushController?.attachTapHandler(_navigationCoordinator.handlePushTap);
     widget.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
@@ -466,8 +513,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       oldWidget.roomController.removeListener(_onRoomControllerChanged);
       widget.roomController.addListener(_onRoomControllerChanged);
       _lastRoomStatus = widget.roomController.status;
+      _lastLiveSnapshotVersion = widget.roomController.liveSnapshotVersion;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
+          _syncLiveNodeAgents(force: true);
           _syncBrowserNodes();
           _syncTerminalSnapshots();
           _syncBlockedTargets();
@@ -478,18 +527,21 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       resyncWatch = true;
     }
     if (oldWidget.workspaceController != widget.workspaceController) {
+      oldWidget.workspaceController.setTabCloseHooks();
       oldWidget.workspaceController.removeListener(
         _onWorkspaceControllerChanged,
       );
       oldWidget.workspaceController.floatingWindows.removeEvictionListener(
         _onFloatingItemEvicted,
       );
+      _attachWorkspaceTabCloseHooks(widget.workspaceController);
       widget.workspaceController.addListener(_onWorkspaceControllerChanged);
       widget.workspaceController.floatingWindows.addEvictionListener(
         _onFloatingItemEvicted,
       );
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
+          _syncLiveNodeAgents(force: true);
           _syncBlockedTargets();
         }
       });
@@ -570,6 +622,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _alertSlot.dispose();
     _composeDraftSlot.dispose();
     widget.roomController.removeListener(_onRoomControllerChanged);
+    widget.workspaceController.setTabCloseHooks();
     widget.workspaceController.removeListener(_onWorkspaceControllerChanged);
     widget.workspaceController.floatingWindows.removeEvictionListener(
       _onFloatingItemEvicted,
@@ -634,8 +687,42 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
   }
 
+  void _attachWorkspaceTabCloseHooks(TerminalWorkspaceController workspace) {
+    workspace.setTabCloseHooks(
+      onStarted: (nodeName, tabId) =>
+          widget.roomController.markTabClosedOptimistically(nodeName, tabId),
+      onRolledBack: (nodeName, tabId) =>
+          widget.roomController.rollbackClosedTab(nodeName, tabId),
+    );
+  }
+
+  void _syncLiveNodeAgents({bool force = false}) {
+    final next = buildLiveNodeAgentsMap(widget.workspaceController.sessions);
+    if (!force && _sameLiveNodeAgentsMap(_lastLiveNodeAgentsMap, next)) {
+      return;
+    }
+    _lastLiveNodeAgentsMap = next;
+    widget.roomController.applyLiveNodeAgents(next);
+  }
+
+  static bool _sameLiveNodeAgentsMap(
+    Map<String, List<RoomAgent>> a,
+    Map<String, List<RoomAgent>> b,
+  ) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      final other = b[entry.key];
+      if (other == null || !listEquals(entry.value, other)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void _onWorkspaceControllerChanged() {
     if (_navigationCoordinator.isPreparingTerminalSession) return;
+    _syncLiveNodeAgents();
     _dismissWatchedTargetAlert();
     _inboxCoordinator.maybeAutoReadViewedTab();
     _syncBlockedTargets();
@@ -650,6 +737,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _onRoomControllerChanged() {
     final status = widget.roomController.status;
+    final liveSnapshotChanged =
+        widget.roomController.liveSnapshotVersion != _lastLiveSnapshotVersion;
+    _lastLiveSnapshotVersion = widget.roomController.liveSnapshotVersion;
     if (_lastRoomStatus != RoomStatus.loading &&
         _lastRoomStatus != RoomStatus.needsSetup &&
         status == RoomStatus.needsSetup) {
@@ -666,7 +756,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _inboxCoordinator.maybeAutoReadViewedTab();
     _navigationCoordinator.flushPendingPushTap();
     _watchCoordinator.sync(
-      allowBypassBackoff: widget.roomController.status == RoomStatus.ready,
+      allowBypassBackoff:
+          widget.roomController.status == RoomStatus.ready &&
+          liveSnapshotChanged,
     );
     final pendingPairingUrl = _pendingPairingDeepLink;
     if (pendingPairingUrl != null && widget.roomController.identity != null) {

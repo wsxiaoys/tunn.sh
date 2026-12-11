@@ -52,6 +52,8 @@ class TerminalSessionController extends ChangeNotifier {
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
     bool autoResize = true,
     List<RoomAgent> snapshotAgents = const [],
+    void Function(String tabId)? onTabCloseStarted,
+    void Function(String tabId)? onTabCloseRolledBack,
     this.eventSink,
     this.latencyTracker,
   }) : terminal = VtTerminal(
@@ -85,6 +87,8 @@ class TerminalSessionController extends ChangeNotifier {
           _transport.rehome();
         }
       },
+      onTabCloseStarted: onTabCloseStarted,
+      onTabCloseRolledBack: onTabCloseRolledBack,
       snapshotAgents: snapshotAgents,
     );
     _focus = TerminalSessionFocusTracker(

@@ -608,6 +608,277 @@ void main() {
       },
     );
   });
+
+  group('live node agents override and closed-tab tombstones', () {
+    const blockedAgent = RoomAgent(
+      tab: 'p-1',
+      title: 'approve-pr',
+      status: AgentStatus(
+        state: AgentState.blocked,
+        kind: AgentBlockedKind.permission,
+        since: '2026-12-10T10:00:00Z',
+      ),
+      since: '2026-12-10T10:00:00Z',
+    );
+    const workingAgent = RoomAgent(
+      tab: 'p-2',
+      title: 'build',
+      status: AgentStatus(
+        state: AgentState.working,
+        since: '2026-12-10T10:01:00Z',
+      ),
+      since: '2026-12-10T10:01:00Z',
+    );
+    const offlineAgent = RoomAgent(
+      tab: 'p-off',
+      title: 'offline-task',
+      status: AgentStatus(state: AgentState.blocked),
+    );
+    const roomWithAgents = RoomInfo(
+      room: 'ab12',
+      self: 'meng',
+      nodes: [
+        RoomNode(
+          name: 'laptop',
+          online: true,
+          agents: [blockedAgent, workingAgent],
+        ),
+        RoomNode(name: 'server', online: false, agents: [offlineAgent]),
+      ],
+    );
+
+    test(
+      'applyLiveNodeAgents overrides online nodes (including empty list), ignores offline nodes, preserves since, and avoids duplicate notifications',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: roomWithAgents);
+        final controller = RoomController(repository, client);
+        addTearDown(controller.dispose);
+        await controller.init();
+
+        var notifications = 0;
+        controller.addListener(() => notifications += 1);
+
+        // Live override updates laptop with empty `since` on p-1 (should
+        // preserve raw `since` because (tab, state, kind) matches), drops p-2,
+        // and attempts to override offline server (must be ignored).
+        controller.applyLiveNodeAgents(const {
+          'laptop': [
+            RoomAgent(
+              tab: 'p-1',
+              title: 'approve-pr-live',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+            ),
+          ],
+          'server': [],
+        });
+
+        expect(notifications, 1);
+        final laptop = controller.room!.nodes.firstWhere(
+          (n) => n.name == 'laptop',
+        );
+        final server = controller.room!.nodes.firstWhere(
+          (n) => n.name == 'server',
+        );
+        expect(laptop.hasVerifiedAgentsSnapshot, isTrue);
+        expect(laptop.agents, hasLength(1));
+        expect(laptop.agents.single.tab, 'p-1');
+        expect(laptop.agents.single.title, 'approve-pr-live');
+        expect(laptop.agents.single.effectiveSince, '2026-12-10T10:00:00Z');
+        expect(server.agents, [offlineAgent]);
+
+        // Structural no-op does not notify again.
+        controller.applyLiveNodeAgents(const {
+          'laptop': [
+            RoomAgent(
+              tab: 'p-1',
+              title: 'approve-pr-live',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+            ),
+          ],
+          'server': [],
+        });
+        expect(notifications, 1);
+
+        // Closing the last tab yields an empty live list, clearing laptop's
+        // agents immediately while marking it verified.
+        controller.applyLiveNodeAgents(const {'laptop': []});
+        expect(notifications, 2);
+        final updatedLaptop = controller.room!.nodes.firstWhere(
+          (n) => n.name == 'laptop',
+        );
+        expect(updatedLaptop.agents, isEmpty);
+        expect(updatedLaptop.hasVerifiedAgentsSnapshot, isTrue);
+
+        // Cached room persisted by refresh stays the raw relay RoomInfo.
+        expect(repository.cachedRoom, roomWithAgents);
+      },
+    );
+
+    test(
+      'closed-tab tombstone hides agent immediately, suppresses stale watch flicker, auto-prunes when confirmed absent, and restores on rollback',
+      () async {
+        final now = DateTime.utc(2026, 12, 11, 12);
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: roomWithAgents);
+        final controller = RoomController(
+          repository,
+          client,
+          clock: () => now,
+        );
+        addTearDown(controller.dispose);
+        await controller.init();
+
+        controller.markTabClosedOptimistically('laptop', 'p-1');
+        expect(
+          controller.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab),
+          ['p-2'],
+        );
+
+        // Stale room_watch snapshot still listing p-1 stays suppressed.
+        controller.applyWatchedRoom(roomWithAgents);
+        expect(
+          controller.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab),
+          ['p-2'],
+        );
+
+        // Rollback restores p-1 immediately.
+        controller.rollbackClosedTab('laptop', 'p-1');
+        expect(
+          controller.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab),
+          ['p-1', 'p-2'],
+        );
+
+        // Arm tombstone again, then deliver a fresh live watch omitting p-1.
+        // That auto-prunes the tombstone so a future tab reusing id p-1 is
+        // NOT suppressed.
+        controller.markTabClosedOptimistically('laptop', 'p-1');
+        controller.applyWatchedRoom(
+          const RoomInfo(
+            room: 'ab12',
+            self: 'meng',
+            nodes: [
+              RoomNode(name: 'laptop', online: true, agents: [workingAgent]),
+            ],
+          ),
+        );
+        expect(
+          controller.room!.nodes.single.agents.map((a) => a.tab),
+          ['p-2'],
+        );
+
+        // Now p-1 reappears in a subsequent snapshot -> shown immediately.
+        controller.applyWatchedRoom(roomWithAgents);
+        expect(
+          controller.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab),
+          ['p-1', 'p-2'],
+        );
+      },
+    );
+
+    test(
+      'closed-tab tombstone expires after TTL and restores agent if still present',
+      () async {
+        var now = DateTime.utc(2026, 12, 11, 12);
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: roomWithAgents);
+        final controller = RoomController(
+          repository,
+          client,
+          clock: () => now,
+          closedTabTombstoneTtl: const Duration(milliseconds: 40),
+        );
+        addTearDown(controller.dispose);
+        await controller.init();
+
+        controller.markTabClosedOptimistically('laptop', 'p-1');
+        expect(
+          controller.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab),
+          ['p-2'],
+        );
+
+        // Advance clock past TTL and let expiry timer fire.
+        now = now.add(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+
+        expect(
+          controller.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab),
+          ['p-1', 'p-2'],
+        );
+      },
+    );
+
+    test(
+      'disconnect and room switch clear live overrides and tombstones',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: roomWithAgents);
+        final controller = RoomController(repository, client);
+        addTearDown(controller.dispose);
+        await controller.init();
+
+        controller.applyLiveNodeAgents(const {'laptop': []});
+        controller.markTabClosedOptimistically('laptop', 'p-1');
+        expect(
+          controller.room!.nodes.firstWhere((n) => n.name == 'laptop').agents,
+          isEmpty,
+        );
+
+        // Switching to a different room ID clears both overrides and tombstones.
+        controller.applyWatchedRoom(
+          const RoomInfo(
+            room: 'cd34',
+            self: 'meng',
+            nodes: [
+              RoomNode(name: 'laptop', online: true, agents: [blockedAgent]),
+            ],
+          ),
+        );
+        expect(
+          controller.room!.nodes.single.agents.map((a) => a.tab),
+          ['p-1'],
+        );
+
+        // Re-apply override and tombstone, then disconnect and reconnect to
+        // verify clean slate.
+        controller.applyLiveNodeAgents(const {'laptop': []});
+        controller.markTabClosedOptimistically('laptop', 'p-1');
+        await controller.disconnect();
+        await controller.connect();
+        expect(
+          controller.room!.nodes
+              .firstWhere((n) => n.name == 'laptop')
+              .agents
+              .map((a) => a.tab),
+          ['p-1', 'p-2'],
+        );
+      },
+    );
+  });
 }
 
 const _cachedRoom = RoomInfo(

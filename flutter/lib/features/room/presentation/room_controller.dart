@@ -45,12 +45,16 @@ class RoomController extends ChangeNotifier {
     this._client, {
     this._pairingClient,
     this._onUnpair,
+    this._clock = DateTime.now,
+    this._closedTabTombstoneTtl = const Duration(seconds: 10),
   });
 
   final RoomRepository _repository;
   final RoomClient _client;
   final PairingClient? _pairingClient;
   Future<void> Function(RoomIdentity? identity, RelayConfig relay)? _onUnpair;
+  final DateTime Function() _clock;
+  final Duration _closedTabTombstoneTtl;
 
   /// Registers a callback invoked on unpair (`disconnect` / `regenerateIdentity`)
   /// with the outgoing identity and relay before local state is cleared.
@@ -62,7 +66,11 @@ class RoomController extends ChangeNotifier {
 
   RelayConfig _relay = const RelayConfig();
   RoomIdentity? _identity;
+  RoomInfo? _rawRoom;
   RoomInfo? _room;
+  Map<String, List<RoomAgent>> _liveNodeAgents = const {};
+  final Map<({String node, String tab}), DateTime> _closedTabTombstones = {};
+  Timer? _tombstoneExpiryTimer;
   int _liveSnapshotVersion = 0;
   RoomStatus _status = RoomStatus.loading;
   RefreshTrigger _refreshTrigger = RefreshTrigger.none;
@@ -178,7 +186,7 @@ class RoomController extends ChangeNotifier {
     // Stale-while-revalidate: render the last-known room straight away (the
     // AppBar refresh button shows its spinner while connecting) and let the
     // relay fetch below replace it.
-    _room = await _repository.loadCachedRoom();
+    _setRawRoom(await _repository.loadCachedRoom(), isLiveSnapshot: false);
     await _refresh(trigger: RefreshTrigger.initial);
   }
 
@@ -194,7 +202,7 @@ class RoomController extends ChangeNotifier {
     _identity = await _repository.createIdentity();
     await _repository.savePaired(false);
     await _repository.saveCachedRoom(null);
-    _room = null;
+    _clearRoomState();
     _status = RoomStatus.needsSetup;
     notifyListeners();
   }
@@ -210,7 +218,7 @@ class RoomController extends ChangeNotifier {
     if (onUnpair != null) {
       unawaited(onUnpair(outgoingIdentity, outgoingRelay));
     }
-    _room = null;
+    _clearRoomState();
     _errorMessage = null;
     _status = RoomStatus.needsSetup;
     notifyListeners();
@@ -352,6 +360,7 @@ class RoomController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _clearLiveOverridesAndTombstones();
     _pairing?.cancel();
     _pairing = null;
     super.dispose();
@@ -379,11 +388,259 @@ class RoomController extends ChangeNotifier {
   /// the room to [RoomStatus.ready].
   void applyWatchedRoom(RoomInfo room) {
     if (_status == RoomStatus.needsSetup) return;
-    _room = _decodeAgents(room);
+    _setRawRoom(_decodeAgents(room), isLiveSnapshot: true);
     _liveSnapshotVersion += 1;
     _errorMessage = null;
     _status = RoomStatus.ready;
     notifyListeners();
+  }
+
+  /// Replaces the live per-node agent overrides sourced from open connected
+  /// terminal sessions (`tunn.ctrl:0`) and recomputes [room]. Notifies
+  /// listeners only when the effective [room] structurally changes.
+  void applyLiveNodeAgents(Map<String, List<RoomAgent>> liveAgentsByNode) {
+    if (_disposed) return;
+    _liveNodeAgents = Map<String, List<RoomAgent>>.unmodifiable({
+      for (final entry in liveAgentsByNode.entries)
+        entry.key: List<RoomAgent>.unmodifiable(entry.value),
+    });
+    final now = _clock();
+    _pruneExpiredTombstones(now);
+    _scheduleTombstoneExpiryTimer(now);
+    _recomputeAndNotifyIfChanged();
+  }
+
+  /// Records a short-lived tombstone for a tab whose optimistic close just
+  /// started, immediately hiding that agent from [room] and suppressing stale
+  /// `room_watch` snapshots until the relay confirms it absent or the TTL
+  /// expires.
+  void markTabClosedOptimistically(String nodeName, String tabId) {
+    if (_disposed || nodeName.isEmpty || tabId.isEmpty) return;
+    final now = _clock();
+    _pruneExpiredTombstones(now);
+    _closedTabTombstones[(node: nodeName, tab: tabId)] = now;
+    _scheduleTombstoneExpiryTimer(now);
+    _recomputeAndNotifyIfChanged();
+  }
+
+  /// Removes the optimistic closed-tab tombstone for `(nodeName, tabId)` when
+  /// a tab close fails and rolls back, restoring the agent in [room].
+  void rollbackClosedTab(String nodeName, String tabId) {
+    if (_disposed || nodeName.isEmpty || tabId.isEmpty) return;
+    final removed =
+        _closedTabTombstones.remove((node: nodeName, tab: tabId)) != null;
+    if (!removed) return;
+    _scheduleTombstoneExpiryTimer(_clock());
+    _recomputeAndNotifyIfChanged();
+  }
+
+  void _clearRoomState() {
+    _rawRoom = null;
+    _room = null;
+    _clearLiveOverridesAndTombstones();
+  }
+
+  void _clearLiveOverridesAndTombstones() {
+    _liveNodeAgents = const {};
+    _closedTabTombstones.clear();
+    _tombstoneExpiryTimer?.cancel();
+    _tombstoneExpiryTimer = null;
+  }
+
+  void _setRawRoom(RoomInfo? nextRaw, {required bool isLiveSnapshot}) {
+    final prevRoomId = _rawRoom?.room;
+    final nextRoomId = nextRaw?.room;
+    if (nextRaw == null ||
+        (prevRoomId != null && nextRoomId != null && prevRoomId != nextRoomId)) {
+      _clearLiveOverridesAndTombstones();
+    } else if (isLiveSnapshot) {
+      // A fresh live relay snapshot supersedes earlier live TermState overrides
+      // so newer room_watch alerts are never masked by an older ctrl poll.
+      // Active closed-tab tombstones remain in effect to suppress stale watch
+      // flicker until the relay confirms the tab absent or the TTL expires.
+      _liveNodeAgents = const {};
+    }
+    _rawRoom = nextRaw;
+    final now = _clock();
+    if (isLiveSnapshot && nextRaw != null && _closedTabTombstones.isNotEmpty) {
+      _pruneConfirmedAbsentTombstones(nextRaw);
+    }
+    _pruneExpiredTombstones(now);
+    _scheduleTombstoneExpiryTimer(now);
+    _room = _computeEffectiveRoom(now);
+  }
+
+  void _pruneConfirmedAbsentTombstones(RoomInfo liveRawRoom) {
+    final nodesByName = <String, RoomNode>{
+      for (final node in liveRawRoom.nodes) node.name: node,
+    };
+    _closedTabTombstones.removeWhere((key, _) {
+      final node = nodesByName[key.node];
+      if (node == null || !node.online) return false;
+      return !node.agents.any((agent) => agent.tab == key.tab);
+    });
+  }
+
+  bool _isTombstoneExpired(DateTime recordedAt, DateTime now) =>
+      !now.isBefore(recordedAt.add(_closedTabTombstoneTtl));
+
+  bool _pruneExpiredTombstones(DateTime now) {
+    if (_closedTabTombstones.isEmpty) return false;
+    final before = _closedTabTombstones.length;
+    _closedTabTombstones.removeWhere(
+      (_, recordedAt) => _isTombstoneExpired(recordedAt, now),
+    );
+    return _closedTabTombstones.length != before;
+  }
+
+  void _scheduleTombstoneExpiryTimer(DateTime now) {
+    _tombstoneExpiryTimer?.cancel();
+    _tombstoneExpiryTimer = null;
+    if (_disposed || _closedTabTombstones.isEmpty) return;
+    DateTime? earliestExpiry;
+    for (final recordedAt in _closedTabTombstones.values) {
+      final expiry = recordedAt.add(_closedTabTombstoneTtl);
+      if (earliestExpiry == null || expiry.isBefore(earliestExpiry)) {
+        earliestExpiry = expiry;
+      }
+    }
+    if (earliestExpiry == null) return;
+    var delay = earliestExpiry.difference(now);
+    if (delay.isNegative) {
+      delay = Duration.zero;
+    }
+    _tombstoneExpiryTimer = Timer(delay, _onTombstoneExpiryTimer);
+  }
+
+  void _onTombstoneExpiryTimer() {
+    _tombstoneExpiryTimer = null;
+    if (_disposed) return;
+    final now = _clock();
+    final removed = _pruneExpiredTombstones(now);
+    _scheduleTombstoneExpiryTimer(now);
+    if (removed) {
+      _recomputeAndNotifyIfChanged();
+    }
+  }
+
+  void _recomputeAndNotifyIfChanged() {
+    final next = _computeEffectiveRoom(_clock());
+    if (_sameRoomInfo(_room, next)) return;
+    _room = next;
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  RoomInfo? _computeEffectiveRoom(DateTime now) {
+    final raw = _rawRoom;
+    if (raw == null) return null;
+    if (_liveNodeAgents.isEmpty && _closedTabTombstones.isEmpty) {
+      return raw;
+    }
+    final nextNodes = <RoomNode>[];
+    var anyNodeChanged = false;
+    for (final node in raw.nodes) {
+      if (!node.online) {
+        nextNodes.add(node);
+        continue;
+      }
+      final hasLiveOverride = _liveNodeAgents.containsKey(node.name);
+      final List<RoomAgent> baseAgents;
+      final bool? verified;
+      if (hasLiveOverride) {
+        final liveAgents = _liveNodeAgents[node.name]!;
+        baseAgents = [
+          for (final agent in liveAgents)
+            _mergeLiveAgentSince(agent, node.agents),
+        ];
+        verified = true;
+      } else {
+        baseAgents = node.agents;
+        verified = null;
+      }
+      final filteredAgents = _closedTabTombstones.isEmpty
+          ? baseAgents
+          : [
+              for (final agent in baseAgents)
+                if (!_hasActiveTombstone(node.name, agent.tab, now)) agent,
+            ];
+      if (hasLiveOverride || filteredAgents.length != node.agents.length) {
+        nextNodes.add(node.withAgents(filteredAgents, verified: verified));
+        anyNodeChanged = true;
+      } else {
+        nextNodes.add(node);
+      }
+    }
+    if (!anyNodeChanged) return raw;
+    return RoomInfo(
+      room: raw.room,
+      self: raw.self,
+      nodes: List<RoomNode>.unmodifiable(nextNodes),
+      relayHostKey: raw.relayHostKey,
+    );
+  }
+
+  bool _hasActiveTombstone(String nodeName, String tabId, DateTime now) {
+    final recordedAt = _closedTabTombstones[(node: nodeName, tab: tabId)];
+    if (recordedAt == null) return false;
+    return !_isTombstoneExpired(recordedAt, now);
+  }
+
+  RoomAgent _mergeLiveAgentSince(
+    RoomAgent liveAgent,
+    List<RoomAgent> rawAgents,
+  ) {
+    if (liveAgent.effectiveSince.trim().isNotEmpty) {
+      return liveAgent;
+    }
+    for (final rawAgent in rawAgents) {
+      if (rawAgent.tab == liveAgent.tab &&
+          rawAgent.state == liveAgent.state &&
+          rawAgent.kind == liveAgent.kind) {
+        final preserved = rawAgent.effectiveSince.trim();
+        if (preserved.isNotEmpty) {
+          return RoomAgent(
+            tab: liveAgent.tab,
+            status: liveAgent.status,
+            title: liveAgent.title,
+            app: liveAgent.app,
+            workspace: liveAgent.workspace,
+            workspaceLabel: liveAgent.workspaceLabel,
+            cwd: liveAgent.cwd,
+            cwdLabel: liveAgent.cwdLabel,
+            since: preserved,
+          );
+        }
+      }
+    }
+    return liveAgent;
+  }
+
+  static bool _sameRoomInfo(RoomInfo? a, RoomInfo? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    if (a.room != b.room ||
+        a.self != b.self ||
+        a.relayHostKey != b.relayHostKey ||
+        a.nodes.length != b.nodes.length) {
+      return false;
+    }
+    for (var i = 0; i < a.nodes.length; i++) {
+      final na = a.nodes[i];
+      final nb = b.nodes[i];
+      if (na.name != nb.name ||
+          na.online != nb.online ||
+          na.platform != nb.platform ||
+          na.note != nb.note ||
+          na.hostKey != nb.hostKey ||
+          na.shell != nb.shell ||
+          na.hasVerifiedAgentsSnapshot != nb.hasVerifiedAgentsSnapshot ||
+          !listEquals(na.agents, nb.agents)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   RoomInfo _decodeAgents(RoomInfo room) {
@@ -408,7 +665,7 @@ class RoomController extends ChangeNotifier {
     try {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
       await _pinRelayHostKeyIfNeeded(room);
-      _room = _decodeAgents(room);
+      _setRawRoom(_decodeAgents(room), isLiveSnapshot: true);
       _liveSnapshotVersion += 1;
       _errorMessage = null;
       _status = RoomStatus.ready;
@@ -459,7 +716,7 @@ class RoomController extends ChangeNotifier {
     try {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
       await _pinRelayHostKeyIfNeeded(room);
-      _room = _decodeAgents(room);
+      _setRawRoom(_decodeAgents(room), isLiveSnapshot: true);
       _liveSnapshotVersion += 1;
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
@@ -489,7 +746,7 @@ class RoomController extends ChangeNotifier {
   /// The reinstall probe was refused: show onboarding and drop any cached room
   /// so re-enrolling never flashes a stale one.
   Future<void> _fallBackToOnboarding() async {
-    _room = null;
+    _clearRoomState();
     _status = RoomStatus.needsSetup;
     await _repository.saveCachedRoom(null);
   }

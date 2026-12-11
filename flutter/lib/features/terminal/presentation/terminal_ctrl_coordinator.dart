@@ -28,6 +28,8 @@ class TerminalCtrlCoordinator {
     this._onRemoteGeometry,
     this._onTabSwitchReady,
     this._onCtrlDegraded,
+    this._onTabCloseStarted,
+    this._onTabCloseRolledBack,
     List<RoomAgent> snapshotAgents = const [],
   }) {
     _snapshotTabs = snapshotTabsFromRoomAgents(snapshotAgents);
@@ -67,6 +69,8 @@ class TerminalCtrlCoordinator {
       onReconcileTabs: _reconcileTabs,
       onNotifyStatus: _onNotifyStatus,
       emitEvent: _emitEvent,
+      onTabCloseStarted: _onTabCloseStarted,
+      onTabCloseRolledBack: _onTabCloseRolledBack,
     );
   }
 
@@ -84,6 +88,8 @@ class TerminalCtrlCoordinator {
   final void Function(String tabId, String reason, int elapsedMs)?
   _onTabSwitchReady;
   final VoidCallback? _onCtrlDegraded;
+  final void Function(String tabId)? _onTabCloseStarted;
+  final void Function(String tabId)? _onTabCloseRolledBack;
 
   late final TerminalOptimisticCwdTracker _cwdTracker;
   late final TerminalTabSwitchTracker _switchTracker;

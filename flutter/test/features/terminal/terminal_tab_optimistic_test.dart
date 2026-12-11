@@ -94,6 +94,39 @@ void main() {
         reason: 'no frame may show the second closed tab again',
       );
     });
+
+    test(
+      'invokes onTabCloseStarted immediately and onTabCloseRolledBack only on failure',
+      () async {
+        final started = <String>[];
+        final rolledBack = <String>[];
+        final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+        final controller = await _connected(
+          session,
+          onTabCloseStarted: started.add,
+          onTabCloseRolledBack: rolledBack.add,
+        );
+        session.holdTabs = true;
+
+        // 1. Successful close fires onTabCloseStarted, never onTabCloseRolledBack.
+        final okFuture = controller.closeTab('@2');
+        expect(started, ['@2']);
+        expect(rolledBack, isEmpty);
+
+        session.releaseTab();
+        expect(await okFuture, isTrue);
+        expect(rolledBack, isEmpty);
+
+        // 2. Refused close fires onTabCloseStarted then onTabCloseRolledBack.
+        final failFuture = controller.closeTab('@3');
+        expect(started, ['@2', '@3']);
+        expect(rolledBack, isEmpty);
+
+        session.releaseTab(refuse: true);
+        expect(await failFuture, isFalse);
+        expect(rolledBack, ['@3']);
+      },
+    );
   });
 
   group('optimistic newTab', () {
@@ -920,12 +953,16 @@ List<TerminalTab> _threeTabs({String active = '@1'}) => [
 Future<TerminalSessionController> _connected(
   _GatedAuxSession session, {
   Duration cpuWarmupDelay = const Duration(hours: 1),
+  void Function(String tabId)? onTabCloseStarted,
+  void Function(String tabId)? onTabCloseRolledBack,
 }) async {
   final controller = TerminalSessionController(
     host: buildHost('optimistic'),
     repository: ImmediateTerminalRepository(session),
     statePollInterval: const Duration(hours: 1),
     cpuWarmupDelay: cpuWarmupDelay,
+    onTabCloseStarted: onTabCloseStarted,
+    onTabCloseRolledBack: onTabCloseRolledBack,
   );
   addTearDown(controller.dispose);
   await controller.connect();

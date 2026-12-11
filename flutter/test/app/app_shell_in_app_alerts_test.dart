@@ -501,8 +501,26 @@ void main() {
         state: const TermState(
           muxer: 'herdr',
           tabs: [
-            TerminalTab(id: 'pane-done', title: 'build-green', active: true),
-            TerminalTab(id: 'pane-err', title: 'broken-step'),
+            TerminalTab(
+              id: 'pane-done',
+              title: 'build-green',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.done,
+                since: '2026-12-06T09:01:00Z',
+              ),
+              active: true,
+            ),
+            TerminalTab(
+              id: 'pane-err',
+              title: 'broken-step',
+              app: 'codex',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Failed',
+                since: '2026-12-06T09:02:00Z',
+              ),
+            ),
           ],
         ),
       );
