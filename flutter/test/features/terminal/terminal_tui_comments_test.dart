@@ -31,7 +31,9 @@ TermState _twoTabState({String activeId = 'tab-1'}) {
 void main() {
   final palette = AppPalette.values.first;
 
-  Future<({TerminalWorkspaceController workspace, ControllableAuxSession session})>
+  Future<
+    ({TerminalWorkspaceController workspace, ControllableAuxSession session})
+  >
   pumpTerminalPage(
     WidgetTester tester, {
     TermState? initialState,
@@ -320,115 +322,168 @@ void main() {
 
   group('File Viewer, Diff Viewer, and Dev Preview summary wiring', () {
     testWidgets(
-      'File Viewer includes summary on send and clears it on send and Clear All',
+      'ReviewTray does not overflow with soft keyboard viewInsets on phone',
       (tester) async {
-        String? lastPrompt;
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final summaryController = TextEditingController(
+          text: 'Keep existing tests green',
+        );
+        addTearDown(summaryController.dispose);
+
         await tester.pumpWidget(
           MaterialApp(
-            home: TerminalFileViewer(
-              sftp: null,
-              path: '/repo/main.dart',
-              displayPath: 'main.dart',
-              name: 'main.dart',
-              subtitle: '/repo',
-              palette: palette,
-              brightness: Brightness.dark,
-              initialText: 'void main() {}\n',
-              initialComments: const <TerminalInlineComment>[
-                TerminalInlineComment(
-                  id: 'comment-1',
-                  kind: TerminalInlineCommentKind.line,
-                  targetLabel: 'main.dart:L1',
-                  anchor: 'main.dart:L1',
-                  lineNumber: 1,
-                  snippet: 'void main() {}',
-                  comment: 'Add args',
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(390, 844),
+                viewInsets: EdgeInsets.only(bottom: 336),
+                padding: EdgeInsets.only(bottom: 34),
+              ),
+              child: Material(
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: TerminalInlineCommentsReviewTray(
+                    comments: const <TerminalInlineComment>[
+                      TerminalInlineComment(
+                        id: 'comment-1',
+                        kind: TerminalInlineCommentKind.quote,
+                        targetLabel: 'retry backoff starts at 200ms',
+                        anchor: 'Terminal output',
+                        comment: 'Start at 500ms instead.',
+                        snippet: 'retry backoff starts at 200ms',
+                      ),
+                    ],
+                    palette: palette,
+                    brightness: Brightness.dark,
+                    sending: false,
+                    onCollapse: () {},
+                    onRemoveComment: (_) {},
+                    onSendComments: () {},
+                    summaryController: summaryController,
+                    summaryFieldKey: const Key('review-summary-field'),
+                    sendButtonKey: const Key('review-send-button'),
+                  ),
                 ),
-              ],
-              initialCommentsTrayOpen: true,
-              onBack: () {},
-              onInsert: (_) {},
-              onSendComments: (prompt, count) {
-                lastPrompt = prompt;
-                return true;
-              },
+              ),
             ),
           ),
         );
         await tester.pumpAndSettle();
 
-        await tester.enterText(
-          find.byKey(TerminalFileViewer.commentsSummaryFieldKey),
-          'Ship this today',
-        );
-        await tester.pump();
-
-        await tester.tap(find.byKey(TerminalFileViewer.sendCommentsButtonKey));
-        await tester.pumpAndSettle();
-
-        expect(
-          lastPrompt,
-          'Inline comments on main.dart:\n'
-          '1. [Line 1] "void main() {}": Add args\n\n'
-          'Ship this today',
-        );
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const Key('review-summary-field')), findsOneWidget);
+        expect(find.byKey(const Key('review-send-button')), findsOneWidget);
       },
     );
 
-    testWidgets(
-      'Diff Viewer includes summary on send and clears it on send',
-      (tester) async {
-        String? lastPrompt;
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalDiffView(
-              path: '/repo/app.dart',
-              displayPath: 'app.dart',
-              name: 'app.dart',
-              subtitle: 'Unstaged',
-              text: '@@ -1,1 +1,1 @@\n-old\n+new\n',
-              palette: palette,
-              brightness: Brightness.dark,
-              initialComments: const <TerminalInlineComment>[
-                TerminalInlineComment(
-                  id: 'comment-1',
-                  kind: TerminalInlineCommentKind.line,
-                  targetLabel: 'app.dart:L1',
-                  anchor: 'app.dart:L1',
-                  lineNumber: 1,
-                  snippet: '+ new',
-                  comment: 'Check nullability',
-                ),
-              ],
-              initialCommentsTrayOpen: true,
-              onBack: () {},
-              onInsert: (_) {},
-              onSendComments: (prompt, count) {
-                lastPrompt = prompt;
-                return true;
-              },
-            ),
+    testWidgets('File Viewer includes summary on send', (tester) async {
+      String? lastPrompt;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalFileViewer(
+            sftp: null,
+            path: '/repo/main.dart',
+            displayPath: 'main.dart',
+            name: 'main.dart',
+            subtitle: '/repo',
+            palette: palette,
+            brightness: Brightness.dark,
+            initialText: 'void main() {}\n',
+            initialComments: const <TerminalInlineComment>[
+              TerminalInlineComment(
+                id: 'comment-1',
+                kind: TerminalInlineCommentKind.line,
+                targetLabel: 'main.dart:L1',
+                anchor: 'main.dart:L1',
+                lineNumber: 1,
+                snippet: 'void main() {}',
+                comment: 'Add args',
+              ),
+            ],
+            initialCommentsTrayOpen: true,
+            onBack: () {},
+            onInsert: (_) {},
+            onSendComments: (prompt, count) {
+              lastPrompt = prompt;
+              return true;
+            },
           ),
-        );
-        await tester.pumpAndSettle();
+        ),
+      );
+      await tester.pumpAndSettle();
 
-        await tester.enterText(
-          find.byKey(TerminalDiffView.commentsSummaryFieldKey),
-          'Needs unit tests',
-        );
-        await tester.pump();
+      await tester.enterText(
+        find.byKey(TerminalFileViewer.commentsSummaryFieldKey),
+        'Ship this today',
+      );
+      await tester.pump();
 
-        await tester.tap(find.byKey(TerminalDiffView.sendCommentsButtonKey));
-        await tester.pumpAndSettle();
+      await tester.tap(find.byKey(TerminalFileViewer.sendCommentsButtonKey));
+      await tester.pumpAndSettle();
 
-        expect(
-          lastPrompt,
-          'Inline comments on app.dart (diff):\n'
-          '1. [Line 1] "+ new": Check nullability\n\n'
-          'Needs unit tests',
-        );
-      },
-    );
+      expect(
+        lastPrompt,
+        'Inline comments on main.dart:\n'
+        '1. [Line 1] "void main() {}": Add args\n\n'
+        'Ship this today',
+      );
+    });
+
+    testWidgets('Diff Viewer includes summary on send and clears it on send', (
+      tester,
+    ) async {
+      String? lastPrompt;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalDiffView(
+            path: '/repo/app.dart',
+            displayPath: 'app.dart',
+            name: 'app.dart',
+            subtitle: 'Unstaged',
+            text: '@@ -1,1 +1,1 @@\n-old\n+new\n',
+            palette: palette,
+            brightness: Brightness.dark,
+            initialComments: const <TerminalInlineComment>[
+              TerminalInlineComment(
+                id: 'comment-1',
+                kind: TerminalInlineCommentKind.line,
+                targetLabel: 'app.dart:L1',
+                anchor: 'app.dart:L1',
+                lineNumber: 1,
+                snippet: '+ new',
+                comment: 'Check nullability',
+              ),
+            ],
+            initialCommentsTrayOpen: true,
+            onBack: () {},
+            onInsert: (_) {},
+            onSendComments: (prompt, count) {
+              lastPrompt = prompt;
+              return true;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(TerminalDiffView.commentsSummaryFieldKey),
+        'Needs unit tests',
+      );
+      await tester.pump();
+
+      await tester.tap(find.byKey(TerminalDiffView.sendCommentsButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(
+        lastPrompt,
+        'Inline comments on app.dart (diff):\n'
+        '1. [Line 1] "+ new": Check nullability\n\n'
+        'Needs unit tests',
+      );
+    });
 
     testWidgets('Dev Preview passes summary to onSendComments', (tester) async {
       String? capturedSummary;

@@ -520,6 +520,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _comments = _comments.where((item) => item.id != id).toList();
       if (_comments.isEmpty) {
         _commentsTrayOpen = false;
+        _summaryController.clear();
       }
     });
     _notifyCommentsChanged();
@@ -1396,6 +1397,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       _comments = _comments.where((item) => item.id != id).toList();
       if (_comments.isEmpty) {
         _commentsTrayOpen = false;
+        _summaryController.clear();
       }
     });
     _notifyCommentsChanged();
@@ -2024,12 +2026,14 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       DiffLineKind.added => widget.palette.success.withValues(
         alpha: dark ? 0.14 : 0.12,
       ),
-      DiffLineKind.removed => widget.palette
-          .dangerFor(widget.brightness)
-          .withValues(alpha: dark ? 0.14 : 0.12),
-      DiffLineKind.hunk => widget.palette
-          .accentFor(widget.brightness)
-          .withValues(alpha: dark ? 0.12 : 0.10),
+      DiffLineKind.removed =>
+        widget.palette
+            .dangerFor(widget.brightness)
+            .withValues(alpha: dark ? 0.14 : 0.12),
+      DiffLineKind.hunk =>
+        widget.palette
+            .accentFor(widget.brightness)
+            .withValues(alpha: dark ? 0.12 : 0.10),
       DiffLineKind.header || DiffLineKind.context => null,
     };
   }
@@ -2306,7 +2310,8 @@ class _CodeViewState extends State<_CodeView> {
                           ),
                         ),
                         Expanded(
-                          child: highlighted != null && index < highlighted.length
+                          child:
+                              highlighted != null && index < highlighted.length
                               ? Text.rich(
                                   buildHighlightedCodeSpan(
                                     segments: highlighted[index],

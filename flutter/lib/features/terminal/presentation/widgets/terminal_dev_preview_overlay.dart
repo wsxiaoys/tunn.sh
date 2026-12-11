@@ -589,6 +589,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       _comments = _comments.where((item) => item.id != id).toList();
       if (_comments.isEmpty) {
         _commentsTrayOpen = false;
+        _summaryController.clear();
       }
     });
     _notifyCommentsChanged();

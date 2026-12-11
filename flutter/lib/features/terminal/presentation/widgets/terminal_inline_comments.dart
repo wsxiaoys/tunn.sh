@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -243,406 +244,416 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
     final muted = palette.mutedForegroundFor(brightness);
     final accent = palette.accentFor(brightness);
     final onAccent = palette.onAccentFor(brightness);
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.52;
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final availableHeight = math.max(0.0, screenHeight - bottomInset);
+    final maxHeight = bottomInset > 0
+        ? math.min(screenHeight * 0.52, availableHeight * 0.85)
+        : screenHeight * 0.52;
     final headerTitle = comments.length == 1
         ? '1 inline comment'
         : '${comments.length} inline comments';
     final sendLabel = 'Send ${comments.length} to agent';
 
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: maxHeight),
-      child: Container(
-        key: trayKey,
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: surface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-          border: Border(
-            top: BorderSide(color: accent.withValues(alpha: 0.45)),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: dark ? 0.55 : 0.20),
-              blurRadius: 24,
-              offset: const Offset(0, -6),
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: Container(
+          key: trayKey,
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+            border: Border(
+              top: BorderSide(color: accent.withValues(alpha: 0.45)),
             ),
-          ],
-        ),
-        child: SafeArea(
-          top: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
-                child: Row(
-                  children: [
-                    Icon(Icons.forum_outlined, size: 16, color: accent),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        headerTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          color: foreground,
-                        ),
-                      ),
-                    ),
-                    if (onClearAll != null) ...[
-                      InkWell(
-                        key: clearAllKey,
-                        onTap: sending ? null : onClearAll,
-                        borderRadius: BorderRadius.circular(8),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 5,
-                          ),
-                          child: Text(
-                            'Clear',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: sending
-                                  ? muted.withValues(alpha: 0.45)
-                                  : palette.dangerFor(brightness),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                    ],
-                    Tooltip(
-                      message: 'Collapse comments',
-                      child: InkResponse(
-                        onTap: onCollapse,
-                        radius: 18,
-                        child: SizedBox(
-                          width: 32,
-                          height: 32,
-                          child: Icon(
-                            Icons.keyboard_arrow_down_rounded,
-                            size: 20,
-                            color: muted,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? 0.55 : 0.20),
+                blurRadius: 24,
+                offset: const Offset(0, -6),
               ),
-              Divider(height: 1, thickness: 1, color: hairline),
-              Flexible(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-                  itemCount: comments.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 8),
-                  itemBuilder: (context, index) {
-                    final item = comments[index];
-                    final kindLabel = _kindBadgeLabel(item);
-                    final targetDisplay = _targetDisplay(item);
-                    final subtitle = _subtitleFor(item);
-                    final canEdit = onEditComment != null && !sending;
+            ],
+          ),
+          child: SafeArea(
+            top: false,
+            bottom: bottomInset == 0,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
+                  child: Row(
+                    children: [
+                      Icon(Icons.forum_outlined, size: 16, color: accent),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          headerTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: foreground,
+                          ),
+                        ),
+                      ),
+                      if (onClearAll != null) ...[
+                        InkWell(
+                          key: clearAllKey,
+                          onTap: sending ? null : onClearAll,
+                          borderRadius: BorderRadius.circular(8),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 5,
+                            ),
+                            child: Text(
+                              'Clear',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: sending
+                                    ? muted.withValues(alpha: 0.45)
+                                    : palette.dangerFor(brightness),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                      ],
+                      Tooltip(
+                        message: 'Collapse comments',
+                        child: InkResponse(
+                          onTap: onCollapse,
+                          radius: 18,
+                          child: SizedBox(
+                            width: 32,
+                            height: 32,
+                            child: Icon(
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 20,
+                              color: muted,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, thickness: 1, color: hairline),
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                    itemCount: comments.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
+                    itemBuilder: (context, index) {
+                      final item = comments[index];
+                      final kindLabel = _kindBadgeLabel(item);
+                      final targetDisplay = _targetDisplay(item);
+                      final subtitle = _subtitleFor(item);
+                      final canEdit = onEditComment != null && !sending;
 
-                    final cardContent = Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: accent,
-                                borderRadius: BorderRadius.circular(7),
-                              ),
-                              child: Text(
-                                '#${index + 1}',
-                                style: TextStyle(
-                                  fontFamily: _monoFontFamily,
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w800,
-                                  color: onAccent,
+                      final cardContent = Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
                                 ),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: accent.withValues(
-                                  alpha: dark ? 0.18 : 0.12,
-                                ),
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(
-                                  color: accent.withValues(alpha: 0.4),
-                                ),
-                              ),
-                              child: Text(
-                                kindLabel,
-                                style: TextStyle(
-                                  fontFamily: _monoFontFamily,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w700,
+                                decoration: BoxDecoration(
                                   color: accent,
+                                  borderRadius: BorderRadius.circular(7),
+                                ),
+                                child: Text(
+                                  '#${index + 1}',
+                                  style: TextStyle(
+                                    fontFamily: _monoFontFamily,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                    color: onAccent,
+                                  ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                targetDisplay,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontFamily: _monoFontFamily,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
-                                  color: foreground,
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: accent.withValues(
+                                    alpha: dark ? 0.18 : 0.12,
+                                  ),
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: accent.withValues(alpha: 0.4),
+                                  ),
+                                ),
+                                child: Text(
+                                  kindLabel,
+                                  style: TextStyle(
+                                    fontFamily: _monoFontFamily,
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w700,
+                                    color: accent,
+                                  ),
                                 ),
                               ),
-                            ),
-                            if (onEditComment != null)
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  targetDisplay,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontFamily: _monoFontFamily,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: foreground,
+                                  ),
+                                ),
+                              ),
+                              if (onEditComment != null)
+                                Tooltip(
+                                  message: 'Edit comment',
+                                  child: InkResponse(
+                                    key: editKeyFor?.call(item.id),
+                                    onTap: canEdit
+                                        ? () => onEditComment!(item)
+                                        : null,
+                                    radius: 16,
+                                    child: SizedBox(
+                                      width: 26,
+                                      height: 26,
+                                      child: Icon(
+                                        Icons.edit_outlined,
+                                        size: 14,
+                                        color: muted,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               Tooltip(
-                                message: 'Edit comment',
+                                message: 'Remove comment',
                                 child: InkResponse(
-                                  key: editKeyFor?.call(item.id),
-                                  onTap: canEdit
-                                      ? () => onEditComment!(item)
-                                      : null,
+                                  key: removeKeyFor?.call(item.id),
+                                  onTap: sending
+                                      ? null
+                                      : () => onRemoveComment(item.id),
                                   radius: 16,
                                   child: SizedBox(
                                     width: 26,
                                     height: 26,
                                     child: Icon(
-                                      Icons.edit_outlined,
-                                      size: 14,
+                                      Icons.close_rounded,
+                                      size: 16,
                                       color: muted,
                                     ),
                                   ),
                                 ),
                               ),
-                            Tooltip(
-                              message: 'Remove comment',
-                              child: InkResponse(
-                                key: removeKeyFor?.call(item.id),
-                                onTap: sending
-                                    ? null
-                                    : () => onRemoveComment(item.id),
-                                radius: 16,
-                                child: SizedBox(
-                                  width: 26,
-                                  height: 26,
-                                  child: Icon(
-                                    Icons.close_rounded,
-                                    size: 16,
-                                    color: muted,
-                                  ),
+                            ],
+                          ),
+                          const SizedBox(height: 5),
+                          if (item.kind == TerminalInlineCommentKind.screenshot)
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _ScreenshotThumbnail(
+                                  bytes: item.screenshotBytes,
+                                  palette: palette,
+                                  brightness: brightness,
                                 ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 5),
-                        if (item.kind == TerminalInlineCommentKind.screenshot)
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              _ScreenshotThumbnail(
-                                bytes: item.screenshotBytes,
-                                palette: palette,
-                                brightness: brightness,
-                              ),
-                              const SizedBox(width: 9),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    if (subtitle.isNotEmpty) ...[
+                                const SizedBox(width: 9),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      if (subtitle.isNotEmpty) ...[
+                                        Text(
+                                          subtitle,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontFamily: _monoFontFamily,
+                                            fontSize: 10,
+                                            color: muted,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 3),
+                                      ],
                                       Text(
-                                        subtitle,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
+                                        item.comment,
                                         style: TextStyle(
-                                          fontFamily: _monoFontFamily,
-                                          fontSize: 10,
-                                          color: muted,
+                                          fontSize: 12,
+                                          color: foreground,
+                                          height: 1.32,
                                         ),
                                       ),
-                                      const SizedBox(height: 3),
                                     ],
-                                    Text(
-                                      item.comment,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: foreground,
-                                        height: 1.32,
-                                      ),
-                                    ),
-                                  ],
+                                  ),
+                                ),
+                              ],
+                            )
+                          else ...[
+                            if (subtitle.isNotEmpty) ...[
+                              Text(
+                                subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: _monoFontFamily,
+                                  fontSize: 10,
+                                  color: muted,
                                 ),
                               ),
+                              const SizedBox(height: 4),
                             ],
-                          )
-                        else ...[
-                          if (subtitle.isNotEmpty) ...[
                             Text(
-                              subtitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                              item.comment,
                               style: TextStyle(
-                                fontFamily: _monoFontFamily,
-                                fontSize: 10,
-                                color: muted,
+                                fontSize: 12,
+                                color: foreground,
+                                height: 1.32,
                               ),
                             ),
-                            const SizedBox(height: 4),
                           ],
-                          Text(
-                            item.comment,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: foreground,
-                              height: 1.32,
-                            ),
-                          ),
                         ],
-                      ],
-                    );
+                      );
 
-                    return Material(
-                      color: itemBg,
-                      borderRadius: BorderRadius.circular(12),
-                      child: InkWell(
-                        onTap: canEdit ? () => onEditComment!(item) : null,
+                      return Material(
+                        color: itemBg,
                         borderRadius: BorderRadius.circular(12),
-                        child: Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: border),
-                          ),
-                          child: cardContent,
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-              if (summaryController != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
-                  child: ValueListenableBuilder<TextEditingValue>(
-                    valueListenable: summaryController!,
-                    builder: (context, value, _) {
-                      return TextField(
-                        key: summaryFieldKey,
-                        controller: summaryController,
-                        enabled: !sending,
-                        minLines: 1,
-                        maxLines: 3,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: foreground,
-                          height: 1.32,
-                        ),
-                        decoration: InputDecoration(
-                          hintText: summaryHintText,
-                          hintStyle: TextStyle(fontSize: 12, color: muted),
-                          filled: true,
-                          fillColor: itemBg,
-                          isDense: true,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 9,
-                          ),
-                          suffixIcon: value.text.isEmpty
-                              ? null
-                              : IconButton(
-                                  tooltip: 'Clear summary',
-                                  onPressed: sending
-                                      ? null
-                                      : summaryController!.clear,
-                                  visualDensity: VisualDensity.compact,
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 28,
-                                    minHeight: 28,
-                                  ),
-                                  icon: Icon(
-                                    Icons.close_rounded,
-                                    size: 15,
-                                    color: muted,
-                                  ),
-                                ),
-                          suffixIconConstraints: const BoxConstraints(
-                            minWidth: 28,
-                            minHeight: 28,
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            borderSide: BorderSide(color: border),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            borderSide: BorderSide(color: accent, width: 1.3),
+                        child: InkWell(
+                          onTap: canEdit ? () => onEditComment!(item) : null,
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: border),
+                            ),
+                            child: cardContent,
                           ),
                         ),
                       );
                     },
                   ),
                 ),
-              Padding(
-                padding: EdgeInsets.fromLTRB(
-                  14,
-                  4,
-                  14,
-                  12 + MediaQuery.viewInsetsOf(context).bottom,
-                ),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: Material(
-                    color: sending ? accent.withValues(alpha: 0.55) : accent,
-                    borderRadius: BorderRadius.circular(12),
-                    child: InkWell(
-                      key: sendButtonKey,
-                      onTap: sending ? null : onSendComments,
+                if (summaryController != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+                    child: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: summaryController!,
+                      builder: (context, value, _) {
+                        return TextField(
+                          key: summaryFieldKey,
+                          controller: summaryController,
+                          enabled: !sending,
+                          textInputAction: TextInputAction.done,
+                          minLines: 1,
+                          maxLines: 3,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: foreground,
+                            height: 1.32,
+                          ),
+                          decoration: InputDecoration(
+                            hintText: summaryHintText,
+                            hintStyle: TextStyle(fontSize: 12, color: muted),
+                            filled: true,
+                            fillColor: itemBg,
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 9,
+                            ),
+                            suffixIcon: value.text.isEmpty
+                                ? null
+                                : IconButton(
+                                    tooltip: 'Clear summary',
+                                    onPressed: sending
+                                        ? null
+                                        : summaryController!.clear,
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 28,
+                                      minHeight: 28,
+                                    ),
+                                    icon: Icon(
+                                      Icons.close_rounded,
+                                      size: 15,
+                                      color: muted,
+                                    ),
+                                  ),
+                            suffixIconConstraints: const BoxConstraints(
+                              minWidth: 28,
+                              minHeight: 28,
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide(color: border),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide(color: accent, width: 1.3),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: Material(
+                      color: sending ? accent.withValues(alpha: 0.55) : accent,
                       borderRadius: BorderRadius.circular(12),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 11,
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.send_rounded, size: 15, color: onAccent),
-                            const SizedBox(width: 8),
-                            Text(
-                              sendLabel,
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
+                      child: InkWell(
+                        key: sendButtonKey,
+                        onTap: sending ? null : onSendComments,
+                        borderRadius: BorderRadius.circular(12),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 11,
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.send_rounded,
+                                size: 15,
                                 color: onAccent,
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: 8),
+                              Text(
+                                sendLabel,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: onAccent,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
