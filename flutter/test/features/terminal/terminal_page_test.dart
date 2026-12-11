@@ -820,4 +820,38 @@ void main() {
       expect(tester.testTextInput.isVisible, isFalse);
     },
   );
+
+  testWidgets(
+    'keyboardInset compensates for bottom safe-area viewPadding when keyboard is up',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.viewPadding = const FakeViewPadding(bottom: 34);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetViewPadding);
+      addTearDown(tester.view.resetViewInsets);
+
+      await pumpInputLineTerminal(tester);
+
+      final vt = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+      expect(vt.keyboardInset, 266.0);
+    },
+  );
+
+  testWidgets(
+    'keyboardInset passes full viewInsets when bottom safe-area viewPadding is 0',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.viewPadding = const FakeViewPadding(bottom: 0);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetViewPadding);
+      addTearDown(tester.view.resetViewInsets);
+
+      await pumpInputLineTerminal(tester);
+
+      final vt = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+      expect(vt.keyboardInset, 300.0);
+    },
+  );
 }

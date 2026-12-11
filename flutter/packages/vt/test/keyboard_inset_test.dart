@@ -1,5 +1,8 @@
 // ignore_for_file: avoid_print
 
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vt/vt.dart';
@@ -11,6 +14,10 @@ typedef _ResizeEvent = ({
   int pixelHeight,
 });
 
+void _write(VtTerminal terminal, String text) {
+  terminal.write(Uint8List.fromList(utf8.encode(text)));
+}
+
 Widget _buildApp({
   required VtTerminal terminal,
   required void Function(int cols, int rows, int pxW, int pxH) onResize,
@@ -19,6 +26,7 @@ Widget _buildApp({
   required bool autoResize,
   required bool lockMainBufferHeight,
   GlobalKey<VtTerminalViewState>? viewKey,
+  Listenable? repaint,
 }) {
   return WidgetsApp(
     color: const Color(0xFF000000),
@@ -36,6 +44,7 @@ Widget _buildApp({
             autoResize: autoResize,
             lockMainBufferHeight: lockMainBufferHeight,
             keyboardInset: keyboardInset,
+            repaint: repaint,
             onResize: onResize,
           ),
         ),
@@ -141,6 +150,79 @@ void main() {
 
       expect(terminal.rows, rRef);
       expect(resizes, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'keyboardInset is not compensated on the alternate screen so shrink resizes immediately',
+    (tester) async {
+      const paneWidth = 400.0;
+      const fullHeight = 300.0;
+      const keyboardHeight = 120.0;
+      const shrunkHeight = fullHeight - keyboardHeight;
+
+      final resizes = <_ResizeEvent>[];
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final layoutNotifier = ValueNotifier<({double height, double inset})>((
+        height: fullHeight,
+        inset: 0.0,
+      ));
+      final repaint = ValueNotifier<int>(0);
+      addTearDown(() {
+        layoutNotifier.dispose();
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<({double height, double inset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
+            terminal: terminal,
+            size: Size(paneWidth, layout.height),
+            keyboardInset: layout.inset,
+            autoResize: true,
+            lockMainBufferHeight: true,
+            repaint: repaint,
+            onResize: (c, r, pw, ph) => resizes.add((
+              columns: c,
+              rows: r,
+              pixelWidth: pw,
+              pixelHeight: ph,
+            )),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final initialRows = terminal.rows;
+      expect(resizes.length, 1);
+      resizes.clear();
+
+      // Switch to the alternate screen (e.g. vim/htop/tmux).
+      _write(terminal, '\x1b[?1049h');
+      repaint.value++;
+      await tester.pump();
+      expect(terminal.activeScreen, TerminalScreen.alternate);
+
+      // Apply the shrunk pane height together with a non-zero keyboardInset.
+      // Because the alt buffer does not lock height, the inset must NOT be
+      // added back and the PTY must resize immediately to fewer rows.
+      layoutNotifier.value = (height: shrunkHeight, inset: keyboardHeight);
+      await tester.pump();
+
+      final altResizeRows = resizes.map((e) => e.rows).toList();
+      print(
+        'keyboardInset alt-buffer test: initialRows=$initialRows '
+        'H=$fullHeight H\'=$shrunkHeight K=$keyboardHeight '
+        'altResizeRows=$altResizeRows '
+        'finalRows=${terminal.rows}',
+      );
+
+      expect(resizes, isNotEmpty);
+      expect(resizes.last.rows, lessThan(initialRows));
+      expect(terminal.rows, resizes.last.rows);
+      expect(terminal.rows, lessThan(initialRows));
     },
   );
 }
