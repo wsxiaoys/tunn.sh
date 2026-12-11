@@ -646,84 +646,22 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 	}
 }
 
-// TestRoomWatchSetupTimeoutRetiresStalledConn verifies that when NewSession
-// stalls past watchSetupTimeout with a live ctx, RoomWatch retires the
-// stalled connection via pool.retire (never leaving a closed entry poisoned in
-// pool.entries) and retries once on a fresh connection.
-func TestRoomWatchSetupTimeoutRetiresStalledConn(t *testing.T) {
-	t.Parallel()
-	testDone := t.Context().Done()
-	srv := startTestSSHRelay(t, testSSHRelayOpts{
-		onSession: func(n int32, _ ssh.NewChannel) bool {
-			// Connections 1, 3, 4 stall NewSession forever.
-			return n != 2
-		},
-		onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
-			_ = r.Reply(true, nil)
-			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
-			<-testDone
-		},
-	})
-
-	pool := &RelayPool{watchSetupTimeout: 80 * time.Millisecond}
-	t.Cleanup(func() { _ = pool.Close() })
-	cfg := srv.cfg(t, pool)
-	key := relayPoolKey(cfg)
-
-	// Sub-case 1: connection 1 stalls, retires via pool.retire, retry dials
-	// connection 2 and succeeds.
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	got := make(chan string, 1)
-	done := make(chan error, 1)
-	go func() {
-		done <- RoomWatch(ctx, cfg, func(line []byte) {
-			got <- string(line)
-		})
-	}()
-	select {
-	case l := <-got:
-		if l != `{"room":"r1","self":"a","nodes":[]}` {
-			t.Fatalf("line = %q, want snapshot", l)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for retry to succeed after stalled setup")
-	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
-	}
-	if srv.connNum.Load() != 2 {
-		t.Fatalf("connections = %d, want 2 (stalled conn retired and retried)", srv.connNum.Load())
-	}
-
-	// Sub-case 2: retire the good connection and stall both attempts (conns 3 & 4):
-	// pool.cached(key) must be nil afterwards (no stalled connection left in
-	// the pool).
-	pool.Reset()
-	err := RoomWatch(t.Context(), cfg, nil)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("RoomWatch err = %v, want context.DeadlineExceeded", err)
-	}
-	if rc := pool.cached(key); rc != nil {
-		t.Fatalf("pool.cached(key) = %p after setup timeouts, want nil", rc)
-	}
-}
-
 // TestRoomWatchSetupTimeoutRetiresAndKeepsActiveStream verifies that when
 // RoomWatch's NewSession stalls past watchSetupTimeout with a live ctx on a
 // pooled connection that also carries an active DialRelay stream
 // (activeRefs > 0), the connection is retired from the pool rather than
 // hard-dropped: the live DialRelay stream keeps echoing data on the retired
-// connection until its pin releases, while the retry dials a fresh connection.
+// connection until its pin releases, while the retry dials a fresh connection;
+// and when both attempts stall with activeRefs == 0, RoomWatch returns
+// context.DeadlineExceeded without leaving a stalled connection cached.
 func TestRoomWatchSetupTimeoutRetiresAndKeepsActiveStream(t *testing.T) {
 	t.Parallel()
 	testDone := t.Context().Done()
 	srv := startTestSSHRelay(t, testSSHRelayOpts{
 		echoDirectTCPIP: true,
 		onSession: func(n int32, _ ssh.NewChannel) bool {
-			// Connection 1 stalls NewSession forever; connection 2 accepts normally.
-			return n == 1
+			// Connections 1, 3, 4 stall NewSession forever; connection 2 accepts normally.
+			return n != 2
 		},
 		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
 			if cmd != "info --json --watch" {
@@ -820,6 +758,17 @@ func TestRoomWatchSetupTimeoutRetiresAndKeepsActiveStream(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("RoomWatch did not stop on cancel")
+	}
+
+	// Retire the good connection and stall both attempts (conns 3 & 4):
+	// pool.cached(key) must be nil afterwards (no stalled connection left in
+	// the pool).
+	pool.Reset()
+	if err := RoomWatch(t.Context(), cfg, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RoomWatch err = %v, want context.DeadlineExceeded", err)
+	}
+	if rc := pool.cached(key); rc != nil {
+		t.Fatalf("pool.cached(key) = %p after setup timeouts, want nil", rc)
 	}
 }
 
