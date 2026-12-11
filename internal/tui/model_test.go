@@ -495,10 +495,34 @@ func TestRevokeIsPerTab(t *testing.T) {
 	if _, ok := room.Member("both"); ok {
 		t.Fatalf("both should be gone: %+v", room.Members)
 	}
-	// The last device can't be revoked.
-	m = send(m, keyPress("d"), keyPress("y"))
+	// The last ssh device can't be revoked, even when a paired app exists.
+	ms.AddDevice(m.roomID, newKey(t, ""), "iphone")
+	m.refresh()
+	m = send(m, keyPress("d"), keyPress("y")) // cursor is on self (first row)
 	if !strings.Contains(m.flash, "last device") || !strings.Contains(m.flash, "close the room (x)") {
 		t.Errorf("flash = %q", m.flash)
+	}
+	// The paired app can still be revoked while the ssh device remains.
+	m = send(m, keyPress("j"), keyPress("d"), keyPress("y"))
+	room, _, _ = ms.Store.Room(m.roomID)
+	if _, ok := room.Member("iphone"); ok {
+		t.Fatalf("iphone should be gone: %+v", room.Members)
+	}
+}
+
+func TestRefreshClosesWhenDemotedToApp(t *testing.T) {
+	t.Parallel()
+	m, ms := newTestModel(t, 100, 30)
+	// Add a second ssh key so the first can be demoted to KindApp.
+	if _, err := ms.AddMember(m.roomID, newKey(t, ""), "backup", sshDevice); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.UpdateMember(m.roomID, m.self, m.self, store.Access{Kind: store.KindApp}); err != nil {
+		t.Fatal(err)
+	}
+	m.refresh()
+	if m.mode != modeClosed || !strings.Contains(m.closed, "no longer manages") {
+		t.Fatalf("after demotion to KindApp: mode=%v closed=%q", m.mode, m.closed)
 	}
 }
 

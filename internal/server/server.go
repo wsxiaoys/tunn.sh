@@ -3,10 +3,11 @@
 // `ssh -J` (direct-tcpip) blind relay. It also builds the tunn.sh HTTP
 // server (internal/edgehttp) sharing the same mesh.
 //
-// Device keys may use the client surface of this SSH front door — the TUI,
-// `info`, `resolve`, `punch`, `relay`, `signal`, `diag`, `push` and `ssh -J`
-// (direct-tcpip) — but not the node and onboarding commands (connect,
-// download, install, skill, sync).
+// Paired app keys (KindApp) are access-only: they may use the client surface
+// of this SSH front door — `info`, `resolve`, `punch`, `relay`, `signal`,
+// `diag`, `push` and `ssh -J` (direct-tcpip) — but not the room TUI or the
+// node and onboarding commands (connect, download, install, skill, sync).
+// Only ssh device keys (KindSSH) may open the room TUI and administer a room.
 package server
 
 import (
@@ -451,24 +452,32 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (mem store.Member, ok, refused 
 }
 
 // appCommands are the commands a paired app (the pairing link's client) may
-// run besides the TUI: the client discovery, dial, and push registration
-// surface, plus help. The node and onboarding commands (connect, download,
-// install, skill, sync) are refused; an app may also open the TUI, and
-// `ssh -J` to a node is handleDirectTCPIP's. An ssh device (a key added from
-// the TUI, kind "ssh") is not limited here: it is the room owner's key, and
-// it may also be a node.
+// run: the client discovery, dial, and push registration surface, plus help.
+// A paired app is access-only: it cannot open the room TUI or administer the
+// room, and the node and onboarding commands (connect, download, install,
+// skill, sync) are refused. `ssh -J` to a node is handleDirectTCPIP's. An ssh
+// device (a key added from the TUI, kind "ssh") is not limited here: it is the
+// room owner's key, manages the room, and may also be a node.
 var appCommands = map[string]bool{
 	"info": true, "resolve": true, "punch": true, "relay": true, "signal": true, "diag": true, "push": true,
 	"help": true, "--help": true, "-h": true,
 }
 
-// refusedApp refuses a paired app's session that is not one of appCommands,
-// with exit code 1.
+// refusedApp refuses a paired app's session that is not one of appCommands
+// (including empty args, i.e. opening the room TUI), with exit code 1.
 func refusedApp(sess ssh.Session, mem store.Member, args []string) bool {
-	if len(args) == 0 || appCommands[args[0]] {
+	if len(args) > 0 && appCommands[args[0]] {
 		return false
 	}
-	fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app may open the TUI, run info, resolve, punch, relay, signal, diag, push, and ssh -J to a node)\n", mem.Name, args[0])
+	nl := "\n"
+	if _, _, isPty := sess.Pty(); isPty {
+		nl = "\r\n"
+	}
+	if len(args) == 0 {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot open the room TUI or administer the room (use an ssh device key instead)%s", mem.Name, nl)
+	} else {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app is access-only: it may run info, resolve, punch, relay, signal, diag, push, and ssh -J to a node)%s", mem.Name, args[0], nl)
+	}
 	_ = sess.Exit(1)
 	return true
 }
@@ -547,13 +556,18 @@ func (s *Server) shell(sess ssh.Session) {
 		slog.Info("room created", "room", room.ID, "fp", fingerprint(sess.PublicKey()))
 		mem = room.Members[0]
 	}
-	if mem.Kind == "" {
+	if mem.Kind != store.KindSSH {
 		nl := "\n"
 		if isPty {
 			nl = "\r\n"
 		}
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only a device key manages the room. Try: %s connect | sh  or  %s info%s",
-			mem.Name, s.Public.SSH(), s.Public.SSH(), nl)
+		if mem.Kind == store.KindApp {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot open the room TUI or administer the room (use an ssh device key instead)%s",
+				mem.Name, nl)
+		} else {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only a device key manages the room. Try: %s connect | sh  or  %s info%s",
+				mem.Name, s.Public.SSH(), s.Public.SSH(), nl)
+		}
 		_ = sess.Exit(1)
 		return
 	}

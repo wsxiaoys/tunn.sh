@@ -6,9 +6,9 @@
 //     one's end-to-end encrypted `ssh <name>.tunn` command (copied via
 //     OSC 52).
 //   - [2] devices:  what may use this room — ssh keys (which open this TUI
-//     and reach every node) and paired devices (the web or mobile app,
-//     enrolled by a pairing link or QR code), added with `a`.
-//     A device's type is `ssh` or `paired`.
+//     and reach every node) and paired apps (the mobile/desktop app,
+//     access-only, enrolled by a pairing link or QR code), added with `a`.
+//     A device's type is `ssh` or `app`.
 //
 // Being a node and having ssh access are independent; one key may appear in
 // both tabs (your laptop as a node and as an ssh key). Each tab only changes
@@ -257,7 +257,7 @@ func (m *Model) refresh() {
 		m.mode, m.closed = modeClosed, "Your key was revoked from this room."
 		return
 	}
-	if me.Kind == "" {
+	if me.Kind != store.KindSSH {
 		m.mode, m.closed = modeClosed, "Your key no longer manages this room."
 		return
 	}

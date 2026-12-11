@@ -66,9 +66,11 @@ flowchart LR
 - **SSH keys only:** There are no user accounts, emails, or passwords. A room is
   a set of authorized SSH public keys stored in the room directory.
 - **Least-privilege roles:** Each member key carries an explicit `Access` role:
-  - `ssh` — a CLI/TUI device key that can manage the room and reach every node.
-  - `app` — a paired mobile/desktop app key that can reach nodes, manage the
-    room, and manage its own push registration (cannot enroll as a node).
+  - `ssh` — a CLI/TUI device key that can manage the room (open the room TUI)
+    and reach every node.
+  - `app` — an access-only paired mobile/desktop app key that can reach every
+    node and manage its own push registration, but cannot open the room TUI,
+    administer room membership, or enroll as a node.
   - `node` — a machine running `tunn connect`; can reach other nodes in the room
     but cannot use device/admin TUI commands or manage room membership.
   - A key may hold both `ssh` and `node` when appropriate.
@@ -138,8 +140,8 @@ flowchart LR
 
 - **Node invite codes (`KindNode`):** Single-use, 10-minute TTL, 10-character
   Crockford base32 code (50 bits of entropy, formatted `XXXXX-XXXXX`). The
-  joining node submits its public key; an authorized device in the room must
-  explicitly approve or deny the SHA-256 fingerprint in the TUI.
+  joining node submits its public key; an authorized `ssh` device in the room
+  must explicitly approve or deny the SHA-256 fingerprint in the TUI.
 - **App/device pairing (`KindDevice`):** Single-use, 5-minute TTL, 128-bit
   random URL-safe secret placed in the URL `#fragment` so browsers never send
   the secret in HTTP requests to the web origin. The app connects to `/v1/pair`

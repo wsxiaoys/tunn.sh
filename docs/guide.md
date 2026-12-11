@@ -246,10 +246,15 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
 
 ## 8. Manage access
 
-- **Devices** manage the room and can reach every node. Use **[2] devices → a**
-  to add a public key or pair the app. An SSH device key can also be a node—it
-  manages the room and serves as a node (the TUI shows it as `ssh, node`), and
-  revoking one side leaves the other. The app is a device only, not a node.
+- **Devices** can reach every node. Use **[2] devices → a** to add an SSH
+  public key or pair the app:
+  - **SSH keys (`ssh`)** manage the room (open the `ssh tunn.sh` TUI, add or
+    revoke keys, pair apps, or close the room) and can reach every node. An SSH
+    device key can also be a node—it manages the room and serves as a node (the
+    TUI shows it as `ssh, node`), and revoking one side leaves the other.
+  - **Paired apps (`app`)** are access-only: they can reach every node and
+    receive push alerts, but cannot open the room TUI, administer the room, or
+    serve as a node.
 - **Nodes** that aren't also devices can't manage the room. They can reach
   every other node in the room. During `connect`, nodes also receive the
   managed `~/.ssh/config`, so nodes can reach each other directly via
@@ -261,7 +266,7 @@ SSH username.
 In a large room, press `/` in the TUI to filter nodes or devices live by name,
 note, or platform. Press **d** on a device or node to revoke its access. If
 the same key appears in both tabs, removing it from one leaves its access in
-the other. A room must keep at least one device. Press **x** only if you
+the other. A room must keep at least one SSH device key. Press **x** only if you
 intend to close the entire room. To take a node offline without revoking
 access, run `tunn disconnect` on the node.
 

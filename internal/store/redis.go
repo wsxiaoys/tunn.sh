@@ -491,7 +491,7 @@ func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 
 // UpdateMember renames a member and sets its access. A member that is neither
 // a node nor a device is refused (use RemoveMember); the room must keep at
-// least one device. A changed name is no longer automatic.
+// least one ssh device. A changed name is no longer automatic.
 func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
 	in, err := prepareUpdateMember(newName, a)
 	if err != nil {
@@ -513,7 +513,7 @@ func (s *Redis) SetNote(roomID, name, note string) (Member, error) {
 	}, redisRoomKey(roomID))
 }
 
-// RemoveMember revokes the member called name. The last device cannot be
+// RemoveMember revokes the member called name. The last ssh device cannot be
 // removed (close the room instead).
 func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 	ctx, cancel := redisCtx()

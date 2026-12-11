@@ -1,10 +1,11 @@
 // Package store persists rooms and their authorized public keys.
 //
 // Invariants: one public key belongs to at most one room. Within a room a key
-// is a device (kind "ssh", a key added from the TUI, or "app", a paired app
-// — the pairing link's client), which manages the room and reaches every
-// node; or a node (a machine running `connect`), which reaches every other
-// node in the room; or both. Member names are unique within a room and are the
+// is an ssh device (kind "ssh", a key added from the TUI), which manages the
+// room and reaches every node; a paired app (kind "app", the pairing link's
+// client), which is access-only and reaches every node; or a node (a machine
+// running `connect`), which reaches every other node in the room. An ssh
+// device may also be a node. Member names are unique within a room and are the
 // nodes' addresses (`ssh -J tunn.sh <name>`).
 package store
 
@@ -51,10 +52,11 @@ const (
 )
 
 // Access is what a key may do in its room. Kind names the device ("ssh" or
-// "app"); a node-only key has none. A device manages the room and reaches
-// every node — through tunn.sh, or through the SSH front door's client
-// commands and ssh -J. Node means the key runs `connect` and reaches every
-// other node in the room; an app is not a machine, so it is never a node.
+// "app"); a node-only key has none. Only an ssh device manages the room (opens
+// the room TUI); both ssh and app devices reach every node through the SSH
+// front door's client commands and ssh -J. A paired app is access-only. Node
+// means the key runs `connect` and reaches every other node in the room; an
+// app is not a machine, so it is never a node.
 type Access struct {
 	Kind string `json:"kind,omitempty"` // "ssh" (a TUI ssh key) or "app" (a paired app); "" for a node-only key
 	Node bool   `json:"node,omitempty"` // runs `connect`
@@ -154,8 +156,7 @@ func (r Room) MemberByKey(key string) (Member, bool) {
 	return Member{}, false
 }
 
-// DeviceKeys returns the keys of the room's devices: the members that may
-// manage it.
+// DeviceKeys returns the keys of the room's devices (ssh and app).
 func (r Room) DeviceKeys() []string {
 	var out []string
 	for _, m := range r.Members {
@@ -310,7 +311,14 @@ func Open(dir string) (Store, error) {
 			members = append(members, m)
 		}
 		r.Members = members
-		if len(r.DeviceKeys()) == 0 {
+		hasSSH := false
+		for _, m := range r.Members {
+			if m.Kind == KindSSH {
+				hasSSH = true
+				break
+			}
+		}
+		if !hasSSH {
 			s.warnings = append(s.warnings, fmt.Sprintf(
 				"%s: room has no device; nobody can manage it (delete the file to free its keys)", filepath.Base(path)))
 		}
@@ -465,7 +473,7 @@ func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
 
 // UpdateMember renames a member and sets its access. A member that is neither
 // a node nor a device is refused (use RemoveMember); the room must keep at
-// least one device. A changed name is no longer automatic.
+// least one ssh device. A changed name is no longer automatic.
 func (s *Local) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
 	in, err := prepareUpdateMember(newName, a)
 	if err != nil {
@@ -483,7 +491,7 @@ func (s *Local) SetNote(roomID, name, note string) (Member, error) {
 	})
 }
 
-// RemoveMember revokes the member called name. The last device cannot be
+// RemoveMember revokes the member called name. The last ssh device cannot be
 // removed (close the room instead).
 func (s *Local) RemoveMember(roomID, name string) (Member, error) {
 	return s.mutate(roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
