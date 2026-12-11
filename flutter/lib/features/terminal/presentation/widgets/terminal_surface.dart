@@ -112,7 +112,18 @@ class TerminalSurface extends StatefulWidget {
 }
 
 class _TerminalSurfaceState extends State<TerminalSurface> {
-  static const _wheelNotchRows = 3;
+  /// Rows of finger travel per wheel report.
+  ///
+  /// 1 = one report per cell height of drag (≈17 logical px at the default
+  /// font size), which is the pace of the DEC 1007 arrow route (one arrow per
+  /// row) and of other clients (t3code: one wheel event per cell). Herdr turns
+  /// each report into 3 scrolled rows, so a full-screen swipe moves about two
+  /// pane-heights. Calibrated on device: a coarser pace (3 rows per report)
+  /// read as "scrolls slowly" on a phone.
+  ///
+  /// The carried `_wheelRowRemainder` below is what a coarser pace would use;
+  /// at 1 it is always 0.
+  static const _wheelNotchRows = 1;
 
   GlobalKey<VtTerminalViewState> _terminalViewKey =
       GlobalKey<VtTerminalViewState>();
