@@ -682,14 +682,6 @@ class _NodePingCard extends StatelessWidget {
                     ),
                 ],
               ),
-              if (ping.phase == _PingPhase.failed)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    onPressed: onPing,
-                    child: const Text('Retry'),
-                  ),
-                ),
               if (result != null && ping.phase == _PingPhase.done) ...[
                 if (result.verdict.isNotEmpty) ...[
                   const SizedBox(height: TunnSpace.xs),

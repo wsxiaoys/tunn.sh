@@ -499,9 +499,10 @@ void main() {
       inCard('laptop', find.textContaining('Ping failed')),
       findsOneWidget,
     );
+    expect(inCard('laptop', find.text('Retry')), findsNothing);
+    expect(find.byKey(const ValueKey('room-info-ping-laptop')), findsOneWidget);
 
-    await tester.tap(inCard('laptop', find.text('Retry')));
-    await tester.pump();
+    await tapPing(tester, 'laptop');
 
     expect(ping.targets, ['laptop', 'nas', 'laptop']);
     expect(inCard('laptop', find.text('Pinging…')), findsOneWidget);
