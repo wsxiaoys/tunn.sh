@@ -2045,10 +2045,14 @@ class _TerminalPageState extends State<TerminalPage>
     // submitting — so a wrapping compose line silently fails to send.
     // Delivering Enter in its own read makes it an isolated keypress that
     // submits regardless of line length.
+    final wasBlocked = session.isActiveTabBlocked;
     session.sendText(line);
     Future.delayed(const Duration(milliseconds: 120), () {
       session.sendKey(VtKey.enter);
     });
+    if (wasBlocked) {
+      session.markActiveTabOptimisticallyUnblocked();
+    }
   }
 
   void _handleComposeInsert(TerminalSessionController session, String text) {
