@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -138,6 +139,115 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	}
 	r.kickUpgrade()
 	return newTransportConn(w.rw), nil
+}
+
+// hedgeDial opens a fresh central-relay transport for ProbeNow's speculative
+// hedged dial without touching the live UDP socket, active direct link, pooled
+// relay connections, or runner route state. The returned commit closure updates
+// runner tier/route state and kicks the upgrade loop only once the resume
+// engine has actually installed the hedged transport.
+func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if start := r.cfg.startRelayFn; start != nil {
+		ch := make(chan *winner, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			start(ctx, ch)
+		}()
+		var w *winner
+		select {
+		case w = <-ch:
+		case <-done:
+			select {
+			case w = <-ch:
+			default:
+				return nil, nil, errors.New("relay unavailable")
+			}
+		case <-ctx.Done():
+			go func() {
+				<-done
+				select {
+				case stale := <-ch:
+					if stale != nil && stale.rw != nil {
+						_ = stale.rw.Close()
+					}
+				default:
+				}
+			}()
+			return nil, nil, ctx.Err()
+		}
+		if w == nil || w.rw == nil {
+			return nil, nil, errors.New("relay unavailable")
+		}
+		if ctx.Err() != nil {
+			_ = w.rw.Close()
+			return nil, nil, ctx.Err()
+		}
+		commit := func() {
+			r.dbg("resume: hedged reattach over %s", w.kind)
+			r.setPathTier(pathRelay)
+			r.clearActiveDirect()
+			r.reportRoute(w)
+			r.kickUpgrade()
+		}
+		return newTransportConn(w.rw), commit, nil
+	}
+	if r.transport == nil {
+		return nil, nil, errors.New("no relay transport")
+	}
+	if rt, ok := r.transport.(resumeFallbackTransport); ok {
+		rt.SetResumeFallback(r.resumeMode)
+	}
+	// Dial on a detached context so cancelling ctx after hedgeDial returns
+	// cannot kill an ssh -W child process that the session is actively using;
+	// forward ctx cancellation only while DialRelay is in flight, and cancel
+	// dctx when the returned conn is closed.
+	dctx, dcancel := context.WithCancel(context.Background())
+	dialDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			dcancel()
+		case <-dialDone:
+		}
+	}()
+	rw, err := r.transport.DialRelay(dctx)
+	close(dialDone)
+	<-watchDone
+	if err != nil {
+		dcancel()
+		return nil, nil, err
+	}
+	if dctx.Err() != nil {
+		_ = rw.Close()
+		dcancel()
+		return nil, nil, ctx.Err()
+	}
+	w := &winner{kind: "relay", rw: rw}
+	commit := func() {
+		r.dbg("resume: hedged reattach over relay")
+		r.setPathTier(pathRelay)
+		r.clearActiveDirect()
+		r.reportRoute(w)
+		r.kickUpgrade()
+	}
+	return &cancelOnCloseConn{Conn: newTransportConn(rw), cancel: dcancel}, commit, nil
+}
+
+type cancelOnCloseConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseConn) Close() error {
+	err := c.Conn.Close()
+	c.cancel()
+	return err
 }
 
 // takeEarlyWinner returns and clears any winner learnPeer established from the

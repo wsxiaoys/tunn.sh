@@ -1,6 +1,7 @@
 package resume
 
 import (
+	"context"
 	"crypto/hmac"
 	"errors"
 	"net"
@@ -66,10 +67,22 @@ type Config struct {
 	// HedgeDelay is how long ProbeNow waits without seeing any peer frame before
 	// speculatively starting a single parallel dial for that transport
 	// generation, so blackholed links recover via SwapTransport (or handoff to
-	// Run) without waiting the full ProbeTimeout. It is active only when
-	// 0 < HedgeDelay < effectiveProbeTimeout; a negative value disables hedging
-	// while 0 inherits ClientDefaults().HedgeDelay.
+	// Run) without waiting the full ProbeTimeout. It is adapted upward to at
+	// least 1.5× measured RTT so healthy high-RTT links answer PING before
+	// hedging fires. It is active only when 0 < effectiveHedgeDelay <
+	// effectiveProbeTimeout; a negative value disables hedging while 0 inherits
+	// ClientDefaults().HedgeDelay.
 	HedgeDelay time.Duration
+	// HedgeDial, when set, is called by ProbeNow's speculative hedged dial
+	// instead of the client's primary DialFunc. It must be non-destructive to
+	// the currently active transport (e.g. dialing a fallback relay without
+	// rebinding or closing the live UDP socket). commit, if non-nil, is invoked
+	// only after the hedged transport has been installed as the session's active
+	// transport (via live swap or Run's reattach); if the hedged transport is
+	// discarded (because the old transport recovered or the session closed),
+	// tr is closed and commit is never called. ctx is cancelled if the session
+	// closes or the probe resolves while the dial is in flight.
+	HedgeDial func(ctx context.Context) (tr net.Conn, commit func(), err error)
 	// WriteProbeDelay is how long after sending a DATA frame with no peer
 	// frame received in response the client triggers an active liveness probe
 	// (ProbeNow) to detect silent blackholes without waiting for DeadTimeout.
@@ -825,11 +838,23 @@ func (s *session) effectiveProbeTimeout() time.Duration {
 }
 
 // effectiveHedgeDelay returns the delay before ProbeNow starts a speculative
-// parallel dial, or 0 when hedging is disabled (HedgeDelay <= 0 or
-// HedgeDelay >= probeTimeout).
+// parallel dial, adapted upward to at least 1.5× measured RTT so a healthy
+// high-RTT link's PONG returns before hedging triggers. Returns 0 when hedging
+// is disabled (HedgeDelay <= 0 or effective delay >= probeTimeout).
 func (s *session) effectiveHedgeDelay(probeTimeout time.Duration) time.Duration {
 	d := s.cfg.HedgeDelay
-	if d <= 0 || d >= probeTimeout {
+	if d <= 0 {
+		return 0
+	}
+	s.mu.Lock()
+	rtt, haveRTT := s.rtt, s.haveRTT
+	s.mu.Unlock()
+	if haveRTT && rtt > 0 {
+		if rttBound := rtt + rtt/2; rttBound > d {
+			d = rttBound
+		}
+	}
+	if d >= probeTimeout {
 		return 0
 	}
 	return d
@@ -859,18 +884,26 @@ const (
 // hedgeState classifies what a completed hedged dial for generation gen should
 // do with its freshly dialed transport.
 func (s *session) hedgeState(gen uint64, since time.Time, sinceSeq uint64) hedgeAction {
+	act, _ := s.hedgeStateWait(gen, since, sinceSeq)
+	return act
+}
+
+// hedgeStateWait classifies the current hedge action for generation gen and
+// returns the current recvWake channel to wait on when the action is still
+// pending (hedgeSwap or hedgeDetached).
+func (s *session) hedgeStateWait(gen uint64, since time.Time, sinceSeq uint64) (hedgeAction, <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return hedgeClosed
+		return hedgeClosed, nil
 	}
 	if !s.connected {
-		return hedgeDetached
+		return hedgeDetached, s.recvWake
 	}
 	if s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) {
-		return hedgeResolved
+		return hedgeResolved, nil
 	}
-	return hedgeSwap
+	return hedgeSwap, s.recvWake
 }
 
 // effectiveWriteProbeTimingLocked returns the RTT-adapted write-probe delay

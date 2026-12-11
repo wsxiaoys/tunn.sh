@@ -60,11 +60,18 @@ type Client struct {
 
 	// hedgedCh hands a speculatively dialed transport from ProbeNow's hedged
 	// dial to Run() if the old transport detaches before SwapTransport runs.
-	hedgedCh chan net.Conn
+	hedgedCh chan hedgedResult
 
 	// wakeRetry wakes Run's backoff timer immediately when ProbeNow is called
 	// on an already-detached session (e.g. foreground wake or user tap).
 	wakeRetry chan struct{}
+}
+
+// hedgedResult bundles a speculatively dialed transport with its optional
+// post-commit callback from Config.HedgeDial.
+type hedgedResult struct {
+	tr     net.Conn
+	commit func()
 }
 
 // swapConn is a freshly reattached transport handed by SwapTransport to the Run
@@ -93,7 +100,7 @@ func NewClient(dial DialFunc, cfg Config) (*Client, error) {
 		dial:      dial,
 		ready:     make(chan struct{}),
 		swapCh:    make(chan *swapConn, 1),
-		hedgedCh:  make(chan net.Conn, 1),
+		hedgedCh:  make(chan hedgedResult, 1),
 		wakeRetry: make(chan struct{}, 1),
 	}, nil
 }
@@ -165,8 +172,9 @@ func (c *Client) Run(ctx context.Context) error {
 			})
 		}
 		var (
-			tr   net.Conn
-			derr error
+			tr     net.Conn
+			commit func()
+			derr   error
 		)
 		if hd := c.activeHedgedDial(); hd != nil {
 			select {
@@ -179,7 +187,8 @@ func (c *Client) Run(ctx context.Context) error {
 			}
 		}
 		select {
-		case tr = <-c.hedgedCh:
+		case hr := <-c.hedgedCh:
+			tr, commit = hr.tr, hr.commit
 		default:
 			tr, derr = c.dial()
 		}
@@ -192,9 +201,15 @@ func (c *Client) Run(ctx context.Context) error {
 				})
 			}
 			c.swapMu.Lock()
-			br, openStart, herr := c.handshake(tr)
+			br, openStart, rtt, herr := c.handshake(tr, commit == nil)
 			c.swapMu.Unlock()
 			if herr == nil {
+				if commit != nil {
+					commit()
+					if c.cfg.OnRTT != nil && openStart.IsZero() {
+						c.cfg.OnRTT(rtt)
+					}
+				}
 				c.drainHedged()
 				if reattaching {
 					attempt = 0
@@ -312,12 +327,13 @@ func isFatal(err error) bool {
 // installs the transport generation. On success it returns the buffered reader
 // (shared with the read loop so no bytes are lost), a non-zero openStart when
 // OPEN was sent optimistically and still awaits frameOK, and a nil error.
-func (c *Client) handshake(tr net.Conn) (*bufio.Reader, time.Time, error) {
+func (c *Client) handshake(tr net.Conn, notifyRTT bool) (*bufio.Reader, time.Time, time.Duration, error) {
 	if !c.opened {
-		return c.open(tr)
+		br, openStart, err := c.open(tr)
+		return br, openStart, 0, err
 	}
-	br, err := c.reattach(tr)
-	return br, time.Time{}, err
+	br, rtt, err := c.reattachLocked(tr, nil, 0, notifyRTT)
+	return br, time.Time{}, rtt, err
 }
 
 // setHandshakeDeadline bounds a handshake's I/O when configured.
@@ -530,6 +546,21 @@ func (c *Client) readLoopOpen(tr net.Conn, br *bufio.Reader, gen uint64, openSta
 	return true, nil
 }
 
+// enqueueSwapLocked drains and closes any unread superseded swapConn sitting in
+// swapCh before enqueuing sc, preventing an AB-BA deadlock between a second
+// swap holding swapMu and serveTransport's takeSwap waiting on swapMu. Caller
+// must hold swapMu.
+func (c *Client) enqueueSwapLocked(sc *swapConn) {
+	select {
+	case prev := <-c.swapCh:
+		if prev != nil && prev.tr != nil {
+			_ = prev.tr.Close()
+		}
+	default:
+	}
+	c.swapCh <- sc
+}
+
 // takeSwap returns a transport handed over by SwapTransport, if one is pending.
 // It takes swapMu so it cannot observe a swap's generation bump before its
 // handoff is queued.
@@ -664,7 +695,7 @@ func (c *Client) ProbeNow() {
 				}
 				hedgeC = nil
 				if c.s.shouldHedge(gen, start, recvSeq) {
-					c.startHedgedDial(gen, start, recvSeq)
+					c.startHedgedDial(gen, start, recvSeq, timeout)
 				}
 			case <-t.C:
 				if rem := deadline.Sub(c.s.clockNow()); rem > 0 {
@@ -692,7 +723,7 @@ func (c *Client) activeHedgedDial() <-chan struct{} {
 
 // startHedgedDial launches at most one speculative dial per transport
 // generation after HedgeDelay has elapsed without a peer frame during ProbeNow.
-func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64) {
+func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, timeout time.Duration) {
 	if c.s.isClosed() {
 		return
 	}
@@ -715,8 +746,36 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64) {
 			c.probeMu.Unlock()
 			close(hd)
 		}()
-		tr, err := c.dial()
-		if err != nil {
+		var (
+			tr     net.Conn
+			commit func()
+			err    error
+		)
+		if c.cfg.HedgeDial != nil {
+			hctx, hcancel := context.WithCancel(context.Background())
+			dialDone := make(chan struct{})
+			go func() {
+				defer hcancel()
+				for {
+					st, recvWake := c.s.hedgeStateWait(gen, start, recvSeq)
+					if st == hedgeClosed || st == hedgeResolved {
+						return
+					}
+					select {
+					case <-dialDone:
+						return
+					case <-c.s.done:
+						return
+					case <-recvWake:
+					}
+				}
+			}()
+			tr, commit, err = c.cfg.HedgeDial(hctx)
+			close(dialDone)
+		} else {
+			tr, err = c.dial()
+		}
+		if err != nil || tr == nil {
 			if tr != nil {
 				_ = tr.Close()
 			}
@@ -726,7 +785,7 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64) {
 			_ = tr.Close()
 			return
 		}
-		c.trySwapOrHandoff(gen, start, recvSeq, tr)
+		c.trySwapOrHandoff(gen, start, recvSeq, timeout, hedgedResult{tr: tr, commit: commit})
 	}()
 }
 
@@ -734,16 +793,16 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64) {
 // REATTACH if gen is still connected and unresolved, hands it off to Run() if
 // gen has already detached, or discards it if the session already recovered or
 // closed.
-func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, tr net.Conn) {
+func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, timeout time.Duration, hr hedgedResult) {
 	c.swapMu.Lock()
 	switch c.s.hedgeState(gen, start, recvSeq) {
 	case hedgeClosed, hedgeResolved:
 		c.swapMu.Unlock()
-		_ = tr.Close()
+		_ = hr.tr.Close()
 		return
 	case hedgeDetached:
 		c.swapMu.Unlock()
-		c.handoffHedged(tr)
+		c.handoffHedged(hr)
 		return
 	case hedgeSwap:
 		prevLastRecv, ok := c.s.freezeReturningLastRecv(gen)
@@ -751,9 +810,9 @@ func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, t
 			next := c.s.hedgeState(gen, start, recvSeq)
 			c.swapMu.Unlock()
 			if next == hedgeDetached {
-				c.handoffHedged(tr)
+				c.handoffHedged(hr)
 			} else {
-				_ = tr.Close()
+				_ = hr.tr.Close()
 			}
 			return
 		}
@@ -761,38 +820,47 @@ func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, t
 		go func() {
 			select {
 			case <-c.s.done:
-				_ = tr.Close()
+				_ = hr.tr.Close()
 			case <-stopCancel:
 			}
 		}()
-		br, _, err := c.reattachLocked(tr, nil, 0, true)
+		br, rtt, err := c.reattachLocked(hr.tr, nil, 0, hr.commit == nil)
 		close(stopCancel)
 		if err != nil {
 			c.s.unfreezeRestoreLastRecv(gen, recvSeq, prevLastRecv)
 			c.swapMu.Unlock()
+			if c.s.clockNow().Sub(start) >= timeout {
+				c.s.severIfStale(gen, start, recvSeq)
+			}
 			return
 		}
 		c.s.unfreeze()
-		c.swapCh <- &swapConn{tr: tr, br: br}
+		c.enqueueSwapLocked(&swapConn{tr: hr.tr, br: br})
 		c.swapMu.Unlock()
+		if hr.commit != nil {
+			hr.commit()
+			if c.cfg.OnRTT != nil {
+				c.cfg.OnRTT(rtt)
+			}
+		}
 	}
 }
 
 // handoffHedged passes a freshly dialed transport to Run() (waking its retry
 // backoff) or closes it if the slot is already full or the session closed.
-func (c *Client) handoffHedged(tr net.Conn) {
+func (c *Client) handoffHedged(hr hedgedResult) {
 	if c.s.isClosed() {
-		_ = tr.Close()
+		_ = hr.tr.Close()
 		return
 	}
 	select {
-	case c.hedgedCh <- tr:
+	case c.hedgedCh <- hr:
 		select {
 		case c.wakeRetry <- struct{}{}:
 		default:
 		}
 	default:
-		_ = tr.Close()
+		_ = hr.tr.Close()
 	}
 	if c.s.isClosed() {
 		c.drainHedged()
@@ -803,9 +871,9 @@ func (c *Client) handoffHedged(tr net.Conn) {
 func (c *Client) drainHedged() {
 	for {
 		select {
-		case tr := <-c.hedgedCh:
-			if tr != nil {
-				_ = tr.Close()
+		case hr := <-c.hedgedCh:
+			if hr.tr != nil {
+				_ = hr.tr.Close()
 			}
 		default:
 			return
@@ -906,7 +974,8 @@ func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept fun
 		_ = newTr.Close()
 		return probeRTT, ErrClosed
 	}
-	if !c.s.freeze(c.s.genOf()) {
+	gen, recvSeq, prevLastRecv, ok := c.s.freezeCurrent()
+	if !ok {
 		// No live transport to hand off from (already detached or superseded):
 		// let the reconnect loop own recovery instead of swapping.
 		_ = newTr.Close()
@@ -914,14 +983,14 @@ func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept fun
 	}
 	br, rtt, err := c.reattachLocked(newTr, br, probeRTT, false)
 	if err != nil {
-		c.s.unfreeze()
+		c.s.unfreezeRestoreLastRecv(gen, recvSeq, prevLastRecv)
 		return rtt, err
 	}
 	// reattach installed newTr and scheduled the old transport's close. Wake the
 	// frozen read loop (it returns because its generation is now stale); the Run
 	// loop starts serving the new transport.
 	c.s.unfreeze()
-	c.swapCh <- &swapConn{tr: newTr, br: br}
+	c.enqueueSwapLocked(&swapConn{tr: newTr, br: br})
 	return rtt, nil
 }
 

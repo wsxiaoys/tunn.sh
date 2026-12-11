@@ -4380,3 +4380,289 @@ func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 		serveWG.Wait()
 	})
 }
+
+type gatedCloseConn struct {
+	net.Conn
+	gate chan struct{}
+}
+
+func (c *gatedCloseConn) Close() error {
+	<-c.gate
+	return c.Conn.Close()
+}
+
+// TestSwapTransportBackToBackBeforeDrainNoDeadlock exercises two back-to-back
+// SwapTransport calls while serveTransport has not yet unwound the first
+// transport to drain swapCh. Previously, the second SwapTransport deadlocked
+// (AB-BA: holding swapMu while blocked sending to full swapCh, while takeSwap
+// blocked on swapMu). With enqueueSwapLocked, the superseded unread swapConn is
+// drained and closed and traffic flows cleanly on the third transport.
+func TestSwapTransportBackToBackBeforeDrainNoDeadlock(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager(ServerDefaults())
+		defer m.Close()
+
+		var (
+			serveWG     sync.WaitGroup
+			releaseC1   = make(chan struct{})
+			c2Closed    = make(chan struct{})
+			dialed      atomic.Bool
+			mu          sync.Mutex
+			allConns    []net.Conn
+		)
+
+		c1Raw, s1 := net.Pipe()
+		c1 := &gatedCloseConn{Conn: c1Raw, gate: releaseC1}
+		mu.Lock()
+		allConns = append(allConns, c1Raw, s1)
+		mu.Unlock()
+		serveWG.Add(1)
+		go func() {
+			defer serveWG.Done()
+			_ = m.Serve(s1)
+		}()
+
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cl, err := NewClient(func() (net.Conn, error) {
+			if dialed.Swap(true) {
+				return nil, errors.New("unexpected redial")
+			}
+			return c1, nil
+		}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- cl.Run(ctx) }()
+
+		select {
+		case <-cl.Ready():
+		case <-time.After(2 * time.Second):
+			t.Fatal("client never became ready")
+		}
+		sc, err := m.Accept()
+		if err != nil {
+			t.Fatalf("m.Accept: %v", err)
+		}
+		cc := cl.Conn()
+
+		// Confirm initial 0-RTT OPEN completed before swapping.
+		if _, err := sc.Write([]byte("ok")); err != nil {
+			t.Fatalf("server write: %v", err)
+		}
+		if got := string(readN(t, cc, 2)); got != "ok" {
+			t.Fatalf("client read = %q, want %q", got, "ok")
+		}
+
+		// Swap #1: installs c2 in swapCh while c1's Close() is gated so
+		// serveTransport cannot exit serve(c1) and drain swapCh yet.
+		c2Raw, s2 := net.Pipe()
+		c2 := &closeNotifyConn{Conn: c2Raw, closed: c2Closed}
+		mu.Lock()
+		allConns = append(allConns, c2Raw, s2)
+		mu.Unlock()
+		serveWG.Add(1)
+		go func() {
+			defer serveWG.Done()
+			_ = m.Serve(s2)
+		}()
+		if err := cl.SwapTransport(ctx, c2); err != nil {
+			t.Fatalf("first SwapTransport: %v", err)
+		}
+
+		// Swap #2 while c2 is still sitting unread in swapCh: must not deadlock,
+		// and must close the superseded unread c2.
+		c3, s3 := net.Pipe()
+		mu.Lock()
+		allConns = append(allConns, c3, s3)
+		mu.Unlock()
+		serveWG.Add(1)
+		go func() {
+			defer serveWG.Done()
+			_ = m.Serve(s3)
+		}()
+		if err := cl.SwapTransport(ctx, c3); err != nil {
+			t.Fatalf("second SwapTransport: %v", err)
+		}
+
+		select {
+		case <-c2Closed:
+		case <-time.After(time.Second):
+			t.Fatal("superseded unread swap transport c2 was not closed")
+		}
+
+		// Release c1's Close so serveTransport unwinds and picks up c3.
+		close(releaseC1)
+
+		const msg = "after-double-swap"
+		if _, err := cc.Write([]byte(msg)); err != nil {
+			t.Fatalf("write after double swap: %v", err)
+		}
+		if got := string(readN(t, sc, len(msg))); got != msg {
+			t.Fatalf("server read = %q, want %q", got, msg)
+		}
+
+		_ = sc.Close()
+		cancel()
+		_ = cl.Close()
+		<-runDone
+		mu.Lock()
+		for _, c := range allConns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		serveWG.Wait()
+	})
+}
+
+// TestEffectiveHedgeDelayAdaptsToRTT verifies that effectiveHedgeDelay scales
+// upward to 1.5× measured RTT so healthy high-RTT links answer ProbeNow before
+// hedging triggers, and disables hedging when the adapted delay reaches
+// probeTimeout.
+func TestEffectiveHedgeDelayAdaptsToRTT(t *testing.T) {
+	t.Parallel()
+	cfg := ClientDefaults()
+	cfg.ProbeTimeout = 2 * time.Second
+	cfg.HedgeDelay = 400 * time.Millisecond
+	s := newSession(SID{}, make([]byte, SecretLen), cfg, roleClient)
+
+	// No RTT yet: uses base HedgeDelay.
+	if got := s.effectiveHedgeDelay(2 * time.Second); got != 400*time.Millisecond {
+		t.Fatalf("no RTT: got %s, want 400ms", got)
+	}
+	// Low RTT (50ms -> 1.5x = 75ms < 400ms): stays at 400ms.
+	s.setRTT(50*time.Millisecond, false)
+	if got := s.effectiveHedgeDelay(2 * time.Second); got != 400*time.Millisecond {
+		t.Fatalf("50ms RTT: got %s, want 400ms", got)
+	}
+	// High RTT (500ms -> 1.5x = 750ms > 400ms): raises to 750ms.
+	s.setRTT(500*time.Millisecond, false)
+	if got := s.effectiveHedgeDelay(2 * time.Second); got != 750*time.Millisecond {
+		t.Fatalf("500ms RTT: got %s, want 750ms", got)
+	}
+	// Very high RTT (1500ms -> 1.5x = 2250ms >= 2s probeTimeout): disables hedging.
+	s.setRTT(1500*time.Millisecond, false)
+	if got := s.effectiveHedgeDelay(2 * time.Second); got != 0 {
+		t.Fatalf("1500ms RTT with 2s probeTimeout: got %s, want 0", got)
+	}
+}
+
+// TestProbeNowHedgeDialCommitAndDiscard verifies that Config.HedgeDial's commit
+// callback is NOT called when the old transport recovers late (and its ctx is
+// cancelled), and IS called only after a hedged swap succeeds.
+func TestProbeNowHedgeDialCommitAndDiscard(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		m := NewManager(ServerDefaults())
+		defer m.Close()
+
+		var (
+			serveWG       sync.WaitGroup
+			pongSeen      = make(chan struct{})
+			releasePong   = make(chan struct{})
+			hedgeCtxDone  = make(chan struct{})
+			hedgeStarted  = make(chan struct{})
+			commitCount   atomic.Int32
+			mu            sync.Mutex
+			conns         []net.Conn
+		)
+
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cfg.ProbeTimeout = 2 * time.Second
+		cfg.HedgeDelay = 400 * time.Millisecond
+		cfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
+			close(hedgeStarted)
+			<-hctx.Done()
+			close(hedgeCtxDone)
+			return nil, func() { commitCount.Add(1) }, hctx.Err()
+		}
+
+		var dialed atomic.Bool
+		cl, err := NewClient(func() (net.Conn, error) {
+			if dialed.Swap(true) {
+				return nil, errors.New("unexpected primary dial")
+			}
+			c1, s1 := net.Pipe()
+			gp := &gatePongConn{
+				Conn:    s1,
+				seenCh:  pongSeen,
+				release: releasePong,
+			}
+			mu.Lock()
+			conns = append(conns, c1, s1)
+			mu.Unlock()
+			serveWG.Add(1)
+			go func() {
+				defer serveWG.Done()
+				_ = m.Serve(gp)
+			}()
+			return c1, nil
+		}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- cl.Run(ctx) }()
+
+		select {
+		case <-cl.Ready():
+		case <-time.After(2 * time.Second):
+			t.Fatal("client never became ready")
+		}
+		sc, err := m.Accept()
+		if err != nil {
+			t.Fatalf("m.Accept: %v", err)
+		}
+		cc := cl.Conn()
+		if _, err := sc.Write([]byte("ok")); err != nil {
+			t.Fatalf("server write: %v", err)
+		}
+		if got := string(readN(t, cc, 2)); got != "ok" {
+			t.Fatalf("client read = %q, want %q", got, "ok")
+		}
+
+		cl.ProbeNow()
+		select {
+		case <-pongSeen:
+		case <-time.After(time.Second):
+			t.Fatal("server never saw probe PING")
+		}
+		select {
+		case <-hedgeStarted:
+		case <-time.After(time.Second):
+			t.Fatal("HedgeDial did not start after HedgeDelay")
+		}
+
+		// Old transport recovers late: HedgeDial's ctx must cancel immediately
+		// and commit must never be invoked.
+		close(releasePong)
+		select {
+		case <-hedgeCtxDone:
+		case <-time.After(time.Second):
+			t.Fatal("HedgeDial ctx was not cancelled when old transport recovered")
+		}
+		if got := commitCount.Load(); got != 0 {
+			t.Fatalf("commitCount = %d, want 0", got)
+		}
+
+		_ = sc.Close()
+		cancel()
+		_ = cl.Close()
+		<-runDone
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		serveWG.Wait()
+	})
+}

@@ -148,6 +148,22 @@ func (s *session) freezeReturningLastRecv(gen uint64) (time.Time, bool) {
 	return prev, true
 }
 
+func (s *session) freezeCurrent() (gen, recvSeq uint64, prevLastRecv time.Time, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.connected || s.openPending {
+		return 0, 0, time.Time{}, false
+	}
+	gen = s.gen
+	recvSeq = s.recvSeq
+	prevLastRecv = s.lastRecv
+	s.frozen = true
+	s.detachPendingGen = 0
+	s.lastRecv = s.clockNow() // keep the watchdog from severing the frozen transport
+	s.broadcastLocked()
+	return gen, recvSeq, prevLastRecv, true
+}
+
 func (s *session) unfreezeRestoreLastRecv(gen, recvSeq uint64, prevLastRecv time.Time) {
 	s.mu.Lock()
 	if s.gen == gen && s.recvSeq == recvSeq {

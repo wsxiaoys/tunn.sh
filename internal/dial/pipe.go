@@ -83,6 +83,13 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 		rcfg.PingInterval = r.cfg.PingInterval
 	}
 	rcfg.OnRTT = r.reportLiveRTT
+	rcfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
+		dctx, hcancel := context.WithCancel(rctx)
+		defer hcancel()
+		stop := context.AfterFunc(hctx, hcancel)
+		defer stop()
+		return r.hedgeDial(dctx)
+	}
 	if onReconnect := r.cfg.OnReconnect; onReconnect != nil {
 		rcfg.OnReconnect = func(st resume.ReconnectState) {
 			if rctx.Err() != nil {

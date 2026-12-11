@@ -2973,7 +2973,6 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 // resume OPEN pipelining, the first echo completes in ~1 RTT (100ms), not 2 RTT
 // (200ms).
 func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const oneWay = 50 * time.Millisecond
 		imp := natlab.Impairment{Latency: oneWay}
@@ -3129,7 +3128,6 @@ func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
 // network change / wake), recovery onto a fresh transport completes well before
 // ProbeTimeout (2s) expires.
 func TestNatlabProbeNowHedgedDialBeatsProbeTimeout(t *testing.T) {
-	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		w := natlab.New(72)
 		primary, secondary := natStunServers(w)
@@ -3186,7 +3184,7 @@ func TestNatlabProbeNowHedgedDialBeatsProbeTimeout(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
 			done <- Run(ctx, Config{
-				Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+				Relay: "127.0.0.1", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 				CacheDir:             t.TempDir(),
 				StunPrimary:          primary,
 				StunSecondary:        secondary,
@@ -3294,4 +3292,181 @@ func TestNatlabProbeNowHedgedDialBeatsProbeTimeout(t *testing.T) {
 			t.Fatalf("ProbeNow recovery took %s, want < 1200ms (well below ProbeTimeout = %s)", elapsed, resume.ClientDefaults().ProbeTimeout)
 		}
 	})
+}
+
+// TestNatlabProbeNowHealthyHighRTTDirectNotKilled verifies that on a healthy
+// direct-wan link whose RTT (500ms = 250ms one-way) exceeds the base 400ms
+// HedgeDelay, ProbeNow adapts HedgeDelay upward to measured RTT so the PONG
+// returns before hedging triggers, the live direct transport is NOT killed or
+// rebound, and traffic continues on direct-wan.
+func TestNatlabProbeNowHealthyHighRTTDirectNotKilled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(73)
+		primary, secondary := natStunServers(w)
+		key := testHostKey(t)
+
+		highRTTImp := natlab.Impairment{Latency: 250 * time.Millisecond} // 500ms RTT > 400ms base HedgeDelay
+		nodeEP := w.Add("node", natlab.Public)
+		nodeEP.SetImpairment(highRTTImp)
+		defer nodeEP.Close()
+
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		go func() {
+			for {
+				vc, err := mgr.Accept()
+				if err != nil {
+					return
+				}
+				go echoBackend(vc)
+			}
+		}()
+		sim := startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		})
+		defer sim.close()
+
+		var (
+			epMu          sync.Mutex
+			eps           []*natlab.Endpoint
+			firstEPClosed atomic.Bool
+			probeArmed    atomic.Bool
+			relayCalls    atomic.Int32
+			rtMu          sync.Mutex
+			routes        []string
+		)
+		newEP := func() (net.PacketConn, error) {
+			epMu.Lock()
+			defer epMu.Unlock()
+			idx := len(eps)
+			ep := w.Add(fmt.Sprintf("caller-%d", idx), natlab.Cone)
+			ep.SetImpairment(highRTTImp)
+			eps = append(eps, ep)
+			if idx == 0 {
+				return &closeTrackPacketConn{PacketConn: ep, closed: &firstEPClosed}, nil
+			}
+			return ep, nil
+		}
+		defer func() {
+			epMu.Lock()
+			for _, ep := range eps {
+				_ = ep.Close()
+			}
+			epMu.Unlock()
+		}()
+
+		probeCh := make(chan struct{}, 1)
+		pr, pw := io.Pipe()
+		out := &bufWriter{}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(ctx, Config{
+				Relay: "127.0.0.1", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+				CacheDir:             t.TempDir(),
+				StunPrimary:          primary,
+				StunSecondary:        secondary,
+				HeadStart:            150 * time.Millisecond,
+				WanWindow:            3 * time.Second,
+				UpgradeDelay:         30 * time.Second,
+				ActiveMigrateTimeout: 50 * time.Millisecond,
+				Probe:                probeCh,
+				Stdin:                pr,
+				Stdout:               out,
+				Log:                  io.Discard,
+				OnRoute: func(rt Route) {
+					rtMu.Lock()
+					routes = append(routes, rt.Kind)
+					rtMu.Unlock()
+				},
+				newSocket: newEP,
+				learnPeer: func(context.Context) (peer, error) {
+					return peer{
+						wan:     true,
+						resume:  true,
+						hostPub: key.Public().(ed25519.PublicKey),
+						cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+					}, nil
+				},
+				startRelayFn: func(rctx context.Context, ch chan<- *winner) {
+					if probeArmed.Load() {
+						relayCalls.Add(1)
+					}
+				},
+			})
+		}()
+
+		// Establish baseline on direct-wan QUIC (500ms RTT).
+		if _, err := pw.Write([]byte("before-probe\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("before-probe\n"), 15*time.Second) {
+			t.Fatalf("no baseline echo on high-RTT direct-wan path; got %q", out.String())
+		}
+		rtMu.Lock()
+		firstKind := ""
+		if len(routes) > 0 {
+			firstKind = routes[0]
+		}
+		rtMu.Unlock()
+		if firstKind != "direct-wan" {
+			t.Fatalf("initial route = %q, want %q", firstKind, "direct-wan")
+		}
+
+		// Trigger ProbeNow on the healthy 500ms-RTT direct-wan link.
+		// Because effectiveHedgeDelay adapts to 1.5*RTT (~750ms), the PONG
+		// returns at ~500ms before hedging fires, so the live direct link is
+		// neither hedged nor rebound.
+		probeArmed.Store(true)
+		probeCh <- struct{}{}
+		time.Sleep(1200 * time.Millisecond)
+
+		if _, err := pw.Write([]byte("after-probe\n")); err != nil {
+			t.Fatal(err)
+		}
+		want := "before-probe\nafter-probe\n"
+		if !out.waitFor(len(want), 10*time.Second) {
+			t.Fatalf("timed out waiting for post-probe echo; got %q, want %q", out.String(), want)
+		}
+
+		got := out.String()
+		sessions := mgr.SessionCount()
+		firstClosedBeforeTeardown := firstEPClosed.Load()
+		rtMu.Lock()
+		seenRoutes := append([]string(nil), routes...)
+		rtMu.Unlock()
+		relays := relayCalls.Load()
+
+		_ = pw.Close()
+		cancel()
+		<-done
+
+		if got != want {
+			t.Fatalf("byte stream mismatch: got %q, want %q", got, want)
+		}
+		if sessions != 1 {
+			t.Fatalf("node holds %d sessions, want 1", sessions)
+		}
+		if relays != 0 {
+			t.Fatalf("startRelayFn called %d times, want 0 (hedged dial must not fire on healthy 500ms-RTT link)", relays)
+		}
+		if firstClosedBeforeTeardown {
+			t.Fatal("initial direct-wan UDP socket was closed/rebound during ProbeNow on healthy high-RTT link")
+		}
+		for _, rk := range seenRoutes {
+			if rk != "direct-wan" {
+				t.Fatalf("unexpected route transition in %v, want only direct-wan", seenRoutes)
+			}
+		}
+	})
+}
+
+type closeTrackPacketConn struct {
+	net.PacketConn
+	closed *atomic.Bool
+}
+
+func (c *closeTrackPacketConn) Close() error {
+	c.closed.Store(true)
+	return c.PacketConn.Close()
 }
