@@ -221,7 +221,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			}
 			connCmd := exec.Command(installedBin, "connect")
 			connOut, err := connCmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(connOut), "not yet supported on windows (caller-only build)") {
+			if err == nil || !strings.Contains(string(connOut), "not yet supported on windows (device-only build)") {
 				t.Fatalf("tunn.exe connect: err=%v out=%q", err, connOut)
 			}
 

@@ -8,11 +8,16 @@ firewall rule. On a computer, the tools you already use — `ssh`, `scp`,
 
 ## 1. Create a room and add a node
 
-A **room** groups the devices and nodes you authorize. A **device** is what
-you use to access the room, whether through SSH on your computer or the
-tunn.sh app on your phone. A **node** is a machine, container, or sandbox
-you want to reach; it runs the tunn daemon under a local OS user. Your SSH
-key selects your room. There's no separate account or password.
+A **room** groups the SSH public keys you authorize. Your SSH key is your
+identity—there is no separate account or password. Every key in a room is a
+**device**, a **node**, or both:
+
+- **Device** — what you use to access the room, whether through SSH on your
+  computer (`ssh`) or the paired tunn.sh app (`app`).
+- **Node (`node`)** — a machine, container, or sandbox you want to reach,
+  running the `tunn` daemon under a local OS user.
+
+See [Manage access](#8-manage-access) for what each role can do.
 
 If you don't have an SSH key yet, create one first: `ssh-keygen -t ed25519`. A
 node runs unattended and can't ask for a key passphrase, so press Enter for an
@@ -76,7 +81,7 @@ The installer writes a managed block to `~/.ssh/config`; it does not enroll
 this computer as a node.
 
 **Windows (PowerShell):** Windows Terminal is recommended (Windows support is
-caller-only — connecting a Windows machine as a target node is not yet
+device-only — connecting a Windows machine as a target node is not yet
 supported):
 
 ```powershell
@@ -250,7 +255,7 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   OSC 8 links, and the live **AI Chat** view in the tunn.sh app for **Claude
   Code**, **Codex**, **OpenCode**, and **Pi**.
 - **Hosted cloud agents & mobile agent apps:** to connect a cloud coding agent
-  (such as Codex, Grok Bot, or Duet) to your own machines as a caller over
+  (such as Codex, Grok Bot, or Duet) to your own machines as a device over
   `:443`, see [Connect cloud agents to your room](cloud-agents.md).
 
 ## 8. Manage access

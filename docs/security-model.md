@@ -12,8 +12,9 @@ at the end for exact file paths.
 **Core invariant:** `tunn.sh` carries encrypted bytes end-to-end and never
 terminates the inner SSH session or inspects plaintext traffic.
 
-Every connection between a caller (OpenSSH, `tunn dial`, or the native app) and
-a target node runs an **end-to-end encrypted inner SSH session** directly
+Every connection between a caller (a device or another node using OpenSSH,
+`tunn dial`, or the native app) and a target node runs an **end-to-end
+encrypted inner SSH session** directly
 between the caller's SSH client and the target node's embedded SSH server
 (`innerServer`). The outer transport—whether direct QUIC over LAN/WAN, an
 in-room peer relay, or the central `tunn.sh` relay—only carries opaque bytes.

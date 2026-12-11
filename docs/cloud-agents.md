@@ -1,9 +1,9 @@
 # Connect cloud agents to your room
 
 Use this flow to give a hosted coding agent or cloud sandbox (such as Codex,
-Grok Bot, Duet, or their mobile apps) SSH access to your own machines in a
-`tunn.sh` room as a **caller only**—without setting up an OAuth app, opening
-inbound firewall ports, or exposing private services to the public internet.
+Grok Bot, Duet, or their mobile apps) outbound SSH access to your own machines
+in a `tunn.sh` room—without setting up an OAuth app, opening inbound firewall
+ports, or exposing private services to the public internet.
 
 ## 1. Prompt the agent
 

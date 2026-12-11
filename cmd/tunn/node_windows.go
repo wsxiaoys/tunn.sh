@@ -9,7 +9,7 @@ import (
 )
 
 func unsupportedNodeCmd(cmd string, stderr io.Writer) int {
-	fmt.Fprintf(stderr, "tunn.sh: %s is not yet supported on windows (caller-only build)\n", cmd)
+	fmt.Fprintf(stderr, "tunn.sh: %s is not yet supported on windows (device-only build)\n", cmd)
 	return exitErr
 }
 
