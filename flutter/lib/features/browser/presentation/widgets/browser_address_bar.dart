@@ -3,6 +3,10 @@ import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/features/browser/presentation/browser_address_suggestions.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 
+/// Shared height for both the read-only display and the focused editing field,
+/// so the bar does not jump when it gains focus, gains text, or is cleared.
+const double _addressBarHeight = 40;
+
 /// The editable address bar.
 ///
 /// While it is blurred it renders as a read-only, input-styled display of the
@@ -81,50 +85,69 @@ class BrowserAddressBar extends StatelessWidget {
   /// enough that the iOS selection handles stay clear of the border.
   Widget _editableField(BuildContext context) {
     final theme = Theme.of(context);
-    return TextField(
-      key: const ValueKey('address-field'),
-      controller: controller,
-      focusNode: focusNode,
-      // The field is only built once the user asks to edit, so it takes focus
-      // itself; the page's focus listener then selects the whole URL.
-      autofocus: true,
-      keyboardType: TextInputType.url,
-      textInputAction: TextInputAction.go,
-      autocorrect: false,
-      enableSuggestions: false,
-      onChanged: onChanged,
-      onSubmitted: onSubmitted,
-      style: _addressTextStyle(theme),
-      decoration: InputDecoration(
-        isDense: true,
-        filled: true,
-        fillColor: theme.colorScheme.surfaceContainerHighest,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: TunnSpace.md,
-          vertical: 10,
+    return SizedBox(
+      height: _addressBarHeight,
+      child: TextField(
+        key: const ValueKey('address-field'),
+        controller: controller,
+        focusNode: focusNode,
+        // The field is only built once the user asks to edit, so it takes focus
+        // itself; the page's focus listener then selects the whole URL.
+        autofocus: true,
+        keyboardType: TextInputType.url,
+        textInputAction: TextInputAction.go,
+        textAlignVertical: TextAlignVertical.center,
+        autocorrect: false,
+        enableSuggestions: false,
+        onChanged: onChanged,
+        onSubmitted: onSubmitted,
+        style: _addressTextStyle(theme),
+        decoration: InputDecoration(
+          isDense: true,
+          filled: true,
+          fillColor: theme.colorScheme.surfaceContainerHighest,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: TunnSpace.md,
+            vertical: 8,
+          ),
+          hintText: 'laptop:8080',
+          prefixIcon: Icon(
+            _prefixIcon,
+            size: 18,
+            color: _isTunnel ? accent : null,
+          ),
+          prefixIconConstraints: const BoxConstraints(
+            minWidth: 38,
+            maxHeight: _addressBarHeight,
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(TunnRadius.control),
+            borderSide: BorderSide.none,
+          ),
+          suffixIcon: controller.text.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: 'Clear',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 38,
+                    minHeight: 38,
+                    maxHeight: _addressBarHeight,
+                  ),
+                  style: const ButtonStyle(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: const Icon(Icons.cancel_rounded, size: 18),
+                  onPressed: () {
+                    controller.clear();
+                    focusNode.requestFocus();
+                  },
+                ),
+          suffixIconConstraints: const BoxConstraints(
+            minWidth: 38,
+            maxHeight: _addressBarHeight,
+          ),
         ),
-        hintText: 'laptop:8080',
-        prefixIcon: Icon(
-          _prefixIcon,
-          size: 18,
-          color: _isTunnel ? accent : null,
-        ),
-        prefixIconConstraints: const BoxConstraints(minWidth: 38),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(TunnRadius.control),
-          borderSide: BorderSide.none,
-        ),
-        suffixIcon: controller.text.isEmpty
-            ? null
-            : IconButton(
-                tooltip: 'Clear',
-                icon: const Icon(Icons.cancel_rounded, size: 18),
-                onPressed: () {
-                  controller.clear();
-                  focusNode.requestFocus();
-                },
-              ),
-        suffixIconConstraints: const BoxConstraints(minWidth: 38),
       ),
     );
   }
@@ -151,7 +174,7 @@ class BrowserAddressBar extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Container(
-          height: 40,
+          height: _addressBarHeight,
           padding: const EdgeInsets.symmetric(horizontal: TunnSpace.md),
           child: Row(
             children: [

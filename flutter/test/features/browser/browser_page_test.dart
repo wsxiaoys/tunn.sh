@@ -1539,6 +1539,31 @@ void main() {
     expect(browserWorkspace.activeStandalone, isFalse);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
   });
+
+  testWidgets(
+      'the address bar keeps the same height across blurred, empty, and non-empty states',
+      (tester) async {
+    await pumpLoadedPage(tester);
+
+    // Blurred display with a loaded URL.
+    expect(addressDisplay, findsOneWidget);
+    final blurredHeight = tester.getSize(addressDisplay).height;
+
+    // Focused with text (clear button visible).
+    await focusAddress(tester);
+    expect(addressField, findsOneWidget);
+    final editingNonEmptyHeight = tester.getSize(addressField).height;
+
+    // Focused and empty (clear button gone).
+    await tester.tap(find.byTooltip('Clear'));
+    await tester.pumpAndSettle();
+    expect(addressField, findsOneWidget);
+    expect(addressText(tester), isEmpty);
+    final editingEmptyHeight = tester.getSize(addressField).height;
+
+    expect(editingNonEmptyHeight, blurredHeight);
+    expect(editingEmptyHeight, blurredHeight);
+  });
 }
 
 /// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.
