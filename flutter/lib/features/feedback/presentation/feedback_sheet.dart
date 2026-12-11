@@ -24,11 +24,12 @@ Future<bool?> showFeedbackSheet({
   List<Uint8List> initialScreenshots = const <Uint8List>[],
   Future<List<Uint8List>> Function()? pickScreenshotsOverride,
 }) {
+  final brightness = Theme.of(context).brightness;
   return showModalBottomSheet<bool>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    backgroundColor: Colors.transparent,
+    backgroundColor: palette.panelFor(brightness),
     builder: (sheetContext) => AnnotatedRegion<SystemUiOverlayStyle>(
       value: AppTheme.systemUiOverlayStyle(Theme.of(sheetContext).brightness),
       child: FeedbackSheet(
@@ -283,6 +284,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: Container(
+        key: const ValueKey('feedback-sheet-panel'),
         decoration: BoxDecoration(
           color: panel,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
@@ -298,17 +300,6 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: border,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
                 Row(
                   children: [
                     Expanded(
