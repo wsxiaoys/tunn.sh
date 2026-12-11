@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
@@ -259,19 +260,33 @@ void main() {
       expect(await future, isNull);
     });
 
-    test('a stalled request times out and the next one is answered', () async {
-      final stalled = client.fetchState();
-      await pumpEventQueue();
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-      expect(await stalled, isNull);
+    test('a stalled request times out and the next one is answered', () {
+      fakeAsync((async) {
+        var stalledCompleted = false;
+        TermState? stalled;
+        unawaited(
+          client.fetchState().then((value) {
+            stalledCompleted = true;
+            stalled = value;
+          }),
+        );
+        async.flushMicrotasks();
 
-      final next = client.fetchState();
-      await pumpEventQueue();
-      // The late reply is dropped, so it cannot answer the next request.
-      transport.respond('{"cwd":"/stale"}\n');
-      transport.respond('{"cwd":"/tmp"}\n');
+        async.elapse(const Duration(milliseconds: 200));
+        async.flushMicrotasks();
+        expect(stalledCompleted, isTrue);
+        expect(stalled, isNull);
 
-      expect((await next)!.cwd, '/tmp');
+        TermState? next;
+        unawaited(client.fetchState().then((value) => next = value));
+        async.flushMicrotasks();
+        // The late reply is dropped, so it cannot answer the next request.
+        transport.respond('{"cwd":"/stale"}\n');
+        transport.respond('{"cwd":"/tmp"}\n');
+        async.flushMicrotasks();
+
+        expect(next?.cwd, '/tmp');
+      });
     });
 
     test('a request after close resolves with null', () async {

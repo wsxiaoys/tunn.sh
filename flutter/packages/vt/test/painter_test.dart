@@ -1267,8 +1267,7 @@ void main() {
         );
 
         // Prime async image decoding so all 3 placements paint synchronously.
-        imageLayer.sync(frame);
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await imageLayer.prime(frame);
 
         final recorder = PictureRecorder();
         final canvas = _RecordingCanvas(Canvas(recorder));
