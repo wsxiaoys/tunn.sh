@@ -296,6 +296,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
+  Route<void>? _browserRoute;
   String? _pendingPairingDeepLink;
   String? _transientPreviousActiveTabId;
   final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
@@ -575,8 +576,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     );
     widget.lockController.removeListener(_onLockControllerChanged);
     final workspace = _browserWorkspace;
+    final browserRoute = _browserRoute;
     if (_browserPageOpen) {
-      scheduleMicrotask(() => unawaited(_cleanupTransientBrowserTabs(workspace)));
+      scheduleMicrotask(() {
+        if (browserRoute != null && browserRoute.isActive) return;
+        unawaited(_cleanupTransientBrowserTabs(workspace));
+      });
     }
     _socksSyncSlot.dispose();
     _browserWorkspaceSlot.dispose();
@@ -1205,16 +1210,19 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_browserPageOpen) return;
     _browserPageOpen = true;
     unawaited(_browserWorkspace.ensureProxy());
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => BrowserPage(
-          workspace: _browserWorkspace,
-          roomController: widget.roomController,
-          palette: widget.themeController.palette,
-          onExitToHub: _navigationCoordinator.exitBrowserToHub,
-        ),
+    final route = MaterialPageRoute<void>(
+      builder: (_) => BrowserPage(
+        workspace: _browserWorkspace,
+        roomController: widget.roomController,
+        palette: widget.themeController.palette,
+        onExitToHub: _navigationCoordinator.exitBrowserToHub,
       ),
     );
+    _browserRoute = route;
+    await Navigator.of(context).push(route);
+    if (identical(_browserRoute, route)) {
+      _browserRoute = null;
+    }
     _browserPageOpen = false;
     if (mounted) {
       _dismissWatchedTargetAlert();
