@@ -8,21 +8,11 @@ import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  WakelockPlusPlatformInterface.instance = _NoopWakelock();
+  installNoopWakelock();
 
   Future<ThemeController> loadedThemeController() async {
     final controller = ThemeController(InMemoryThemePreferences());

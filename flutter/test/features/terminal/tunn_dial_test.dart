@@ -19,167 +19,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import '../../support/native_test_helpers.dart';
 import '../../support/test_doubles.dart';
 
-class FakeTunnDialBackend implements TunnDialBackend {
-  FakeTunnDialBackend(
-    this.reply, {
-    this.writeResult = 0,
-    this.onWrite,
-    this.netcheckReply = '{}',
-    this.pingReply = '{}',
-    this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
-    this.relayExecReply = '{"ok":true,"stdout":""}',
-    this.roomWatchStartReply = '{"id":"w1"}',
-  });
-
-  final String reply;
-  int writeResult;
-  final int Function(String id, Uint8List data)? onWrite;
-  final String netcheckReply;
-  String pingReply;
-  String roomInfoReply;
-  String relayExecReply;
-  String roomWatchStartReply;
-  final starts = <Map<String, Object?>>[];
-  final writes = <({String id, Uint8List data})>[];
-  final stops = <String>[];
-  final probes = <String>[];
-  final netchecks = <String>[];
-  final roomInfos = <Map<String, String>>[];
-  final relayExecs = <Map<String, String>>[];
-  final pings = <Map<String, String>>[];
-  final resets = <int>[];
-  final roomWatchStarts = <Map<String, Object?>>[];
-  final roomWatchStops = <String>[];
-
-  @override
-  String start({
-    required String relay,
-    required String target,
-    required String port,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required int dartPort,
-    required Pointer<Void> dartApi,
-  }) {
-    starts.add({
-      'relay': relay,
-      'target': target,
-      'port': port,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-      'dartPort': dartPort,
-      'dartApi': dartApi,
-    });
-    return reply;
-  }
-
-  @override
-  int write(String id, Uint8List data) {
-    writes.add((id: id, data: Uint8List.fromList(data)));
-    if (onWrite != null) {
-      return onWrite!(id, data);
-    }
-    return writeResult;
-  }
-
-  @override
-  void stop(String id) => stops.add(id);
-
-  @override
-  void probe(String id) => probes.add(id);
-
-  @override
-  String netcheck(String relay) {
-    netchecks.add(relay);
-    return netcheckReply;
-  }
-
-  @override
-  String roomInfo({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) {
-    roomInfos.add({
-      'relay': relay,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-    });
-    return roomInfoReply;
-  }
-
-  @override
-  String ping({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) {
-    pings.add({
-      'relay': relay,
-      'target': target,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-    });
-    return pingReply;
-  }
-
-  @override
-  String relayExec({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String cmd,
-  }) {
-    relayExecs.add({
-      'relay': relay,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-      'cmd': cmd,
-    });
-    return relayExecReply;
-  }
-
-  @override
-  String resetRelay() {
-    resets.add(resets.length);
-    return '{"ok":true}';
-  }
-
-  @override
-  String roomWatchStart({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required int port,
-    required Pointer<Void> dartApi,
-  }) {
-    roomWatchStarts.add({
-      'relay': relay,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-      'port': port,
-      'dartApi': dartApi,
-    });
-    return roomWatchStartReply;
-  }
-
-  @override
-  void roomWatchStop(String id) {
-    roomWatchStops.add(id);
-  }
-}
-
 class FakeTunnDial implements TunnDial {
   FakeTunnDial({this.fail = false});
 
@@ -219,6 +58,79 @@ class FakeSocket implements SSHSocket {
 
   @override
   void destroy() {}
+}
+
+Future<TunnelRoute?> waitForRouteUpdate(
+  ValueListenable<TunnelRoute?> route, {
+  Duration timeout = const Duration(seconds: 2),
+}) {
+  final completer = Completer<TunnelRoute?>();
+  void listener() {
+    if (!completer.isCompleted) {
+      completer.complete(route.value);
+    }
+  }
+
+  route.addListener(listener);
+  return completer.future.timeout(timeout).whenComplete(() {
+    route.removeListener(listener);
+  });
+}
+
+Future<List<int>> waitForBytes(
+  Stream<Uint8List> stream,
+  int expectedLen, {
+  Duration timeout = const Duration(seconds: 2),
+}) {
+  final completer = Completer<List<int>>();
+  final received = <int>[];
+  late final StreamSubscription<Uint8List> sub;
+  sub = stream.listen(
+    (chunk) {
+      received.addAll(chunk);
+      if (received.length >= expectedLen && !completer.isCompleted) {
+        completer.complete(received);
+      }
+    },
+    onDone: () {
+      if (!completer.isCompleted) {
+        completer.complete(received);
+      }
+    },
+    onError: (Object error, StackTrace stackTrace) {
+      if (!completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    },
+  );
+  return completer.future.timeout(timeout).whenComplete(() {
+    unawaited(sub.cancel());
+  });
+}
+
+Future<List<int>> waitForStreamDone(
+  Stream<Uint8List> stream, {
+  Duration timeout = const Duration(seconds: 2),
+}) {
+  final completer = Completer<List<int>>();
+  final received = <int>[];
+  late final StreamSubscription<Uint8List> sub;
+  sub = stream.listen(
+    received.addAll,
+    onDone: () {
+      if (!completer.isCompleted) {
+        completer.complete(received);
+      }
+    },
+    onError: (Object error, StackTrace stackTrace) {
+      if (!completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    },
+  );
+  return completer.future.timeout(timeout).whenComplete(() {
+    unawaited(sub.cancel());
+  });
 }
 
 void main() {
@@ -506,10 +418,10 @@ void main() {
         // Push early SSH banner BEFORE dartssh2 attaches a stream listener:
         // single-subscription StreamController must buffer it cleanly.
         port.sendPort.send(Uint8List.fromList(utf8.encode('SSH-2.0-tunn\r\n')));
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await pumpEventQueue();
 
-        final received = <int>[];
-        final sub = socket.stream.listen(received.addAll);
+        const expected = 'SSH-2.0-tunn\r\nhi there!\n';
+        final receivedFuture = waitForBytes(socket.stream, expected.length);
 
         // Bidirectional write via sink.add (List<int> and Uint8List) and addStream.
         socket.sink.add(utf8.encode('hi '));
@@ -521,15 +433,14 @@ void main() {
           ]),
         );
 
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-        expect(utf8.decode(received), 'SSH-2.0-tunn\r\nhi there!\n');
+        final received = await receivedFuture;
+        expect(utf8.decode(received), expected);
         expect(backend.writes.map((w) => w.id).toSet(), {'d42'});
         expect(
           utf8.decode(backend.writes.expand((w) => w.data).toList()),
           'hi there!\n',
         );
 
-        await sub.cancel();
         await socket.close();
         expect(backend.stops, ['d42']);
       },
@@ -566,41 +477,45 @@ void main() {
 
         // Pending status leaves route null.
         port.sendPort.send('{"event":"status","state":"pending","link":"up"}');
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await pumpEventQueue();
         expect(socket.route.value, isNull);
         expect(updates, isEmpty);
 
         // Initial relay route with link up.
+        var nextRoute = waitForRouteUpdate(socket.route);
         port.sendPort.send(
           '{"event":"status","state":"ready","route":"relay","rtt_ms":0,"link":"up"}',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await nextRoute;
         expect(socket.route.value?.kind, TunnelRouteKind.relay);
         expect(socket.route.value?.link, TunnelLink.up);
 
         // Background upgrade to direct.
+        nextRoute = waitForRouteUpdate(socket.route);
         port.sendPort.send(
           '{"event":"status","state":"ready","route":"direct","rtt_ms":7,"link":"up"}',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await nextRoute;
         expect(socket.route.value?.kind, TunnelRouteKind.direct);
         expect(socket.route.value?.rtt, const Duration(milliseconds: 7));
         expect(socket.route.value?.link, TunnelLink.up);
 
         // Link drops (same route, same RTT): must notify immediately.
+        nextRoute = waitForRouteUpdate(socket.route);
         port.sendPort.send(
           '{"event":"status","state":"ready","route":"direct","rtt_ms":7,"link":"down"}',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await nextRoute;
         expect(socket.route.value?.linkDown, isTrue);
         expect(socket.route.value?.kind, TunnelRouteKind.direct);
         expect(socket.route.value?.rtt, const Duration(milliseconds: 7));
 
         // Link reattaches: back to up without socket closing.
+        nextRoute = waitForRouteUpdate(socket.route);
         port.sendPort.send(
           '{"event":"status","state":"ready","route":"direct","rtt_ms":7,"link":"up"}',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await nextRoute;
         expect(socket.route.value?.link, TunnelLink.up);
         expect(socket.route.value?.linkDown, isFalse);
         expect(updates.length, 4);
@@ -636,21 +551,15 @@ void main() {
                 )
                 as TunnDialSocket;
 
-        var streamDone = false;
-        final chunks = <int>[];
-        socket.stream.listen(
-          chunks.addAll,
-          onDone: () => streamDone = true,
-        );
+        final streamDoneFuture = waitForStreamDone(socket.stream);
 
         port.sendPort.send(Uint8List.fromList(utf8.encode('bye')));
         port.sendPort.send('{"event":"closed","error":"node offline"}');
 
         await socket.done.timeout(const Duration(seconds: 2));
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        final chunks = await streamDoneFuture;
 
         expect(utf8.decode(chunks), 'bye');
-        expect(streamDone, isTrue);
         expect(socket.closeError, 'node offline');
 
         // Route notifier remains safely removable/readable until local close().
@@ -680,11 +589,14 @@ void main() {
           route: route,
         );
 
-        final received = <int>[];
+        final stream = socket.stream.asBroadcastStream();
+        final tailBytes = waitForBytes(stream, 'tail-bytes'.length);
         var streamDone = false;
+        final streamDoneFuture = waitForStreamDone(stream).then((_) {
+          streamDone = true;
+        });
         var socketDone = false;
         unawaited(socket.done.then((_) => socketDone = true));
-        socket.stream.listen(received.addAll, onDone: () => streamDone = true);
 
         // Queue tail bytes on the ReceivePort before write returns -1.
         port.sendPort.send(Uint8List.fromList(utf8.encode('tail-bytes')));
@@ -692,7 +604,7 @@ void main() {
         // Subsequent writes after sink closed are dropped without calling write.
         socket.sink.add([6, 7]);
         await socket.sink.done.timeout(const Duration(seconds: 1));
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        final received = await tailBytes;
 
         expect(writeCalls, 1);
         expect(utf8.decode(received), 'tail-bytes');
@@ -703,7 +615,7 @@ void main() {
         // Go's {"event":"closed"} arrives next and completes socket.done cleanly.
         port.sendPort.send('{"event":"closed","error":"peer closed"}');
         await socket.done.timeout(const Duration(seconds: 1));
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await streamDoneFuture;
 
         expect(streamDone, isTrue);
         expect(socket.closeError, 'peer closed');

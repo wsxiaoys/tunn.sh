@@ -4,8 +4,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -15,23 +13,6 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_
 import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
-
-class _PerHostTerminalRepository implements SshTerminalRepository {
-  _PerHostTerminalRepository(this.sessionsByHostName);
-
-  final Map<String, SshTerminalSession> sessionsByHostName;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    return sessionsByHostName[host.name] ?? FakeTerminalSession();
-  }
-}
 
 RoomTarget _namedHost(String name) => RoomTarget(
   id: 'room-node-$name',
@@ -126,10 +107,10 @@ void main() {
       ),
     );
 
-    final repo = _PerHostTerminalRepository({
-      'laptop': laptopAux,
-      'server': serverAux,
-    });
+    final repo = MapTerminalRepository(
+      {'laptop': laptopAux, 'server': serverAux},
+      byName: true,
+    );
     final workspace = TerminalWorkspaceController(repo);
     addTearDown(workspace.dispose);
     workspace.open(_namedHost('laptop'));

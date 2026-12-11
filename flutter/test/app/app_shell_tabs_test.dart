@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,12 +11,10 @@ import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
-import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
-import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -27,36 +23,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 
 import '../features/push/push_controller_test.dart';
 import '../support/test_doubles.dart';
-
-class _NoopPushRelayClient implements PushRelayClient {
-  @override
-  Future<void> registerToken({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-    String platform = 'ios',
-    required String env,
-    required String token,
-  }) async {}
-
-  @override
-  Future<void> unregister({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) async {}
-
-  @override
-  Future<void> registerLiveActivity({
-    required RoomIdentity identity,
-    required RelayConfig relay,
-    required bool enabled,
-    String? platform,
-    String? env,
-    String? startToken,
-    String? updateToken,
-    bool clearUpdateToken = false,
-    bool armed = false,
-  }) async {}
-}
 
 void main() {
   Future<void> settle(WidgetTester tester) async {
@@ -905,7 +871,7 @@ void main() {
         addTearDown(pushService.dispose);
         final liveActivityController = LiveActivityController(
           pushService: pushService,
-          relayClient: _NoopPushRelayClient(),
+          relayClient: NoopPushRelayClient(),
           roomController: seeded.controller,
           kvStore: MemoryKvStore(),
         );

@@ -4,7 +4,6 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
@@ -15,6 +14,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart';
 import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
@@ -28,17 +28,7 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
 
 class _TabbedAuxSession extends TrackableTerminalSession
     implements SshSessionAux {
@@ -124,23 +114,6 @@ class _TabbedAuxSession extends TrackableTerminalSession
       sftp ?? FakeSftpSession(home: '/home/u', tree: {'/home/u': <SftpEntry>[]});
 }
 
-class _PerHostTerminalRepository implements SshTerminalRepository {
-  _PerHostTerminalRepository(this._sessionsByHostId);
-
-  final Map<String, SshTerminalSession> _sessionsByHostId;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    return _sessionsByHostId[host.id] ?? TrackableTerminalSession();
-  }
-}
-
 class _DelayedLoadDraftRepository implements ComposeDraftRepository {
   _DelayedLoadDraftRepository(this._inner, this.loadGate);
 
@@ -181,7 +154,7 @@ TermState _twoTabState({String activeId = 'tab-1'}) {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  WakelockPlusPlatformInterface.instance = _NoopWakelock();
+  installNoopWakelock();
 
   TextField composeField(WidgetTester tester) =>
       tester.widget<TextField>(find.byType(TextField));
@@ -189,38 +162,91 @@ void main() {
   TextEditingController composeController(WidgetTester tester) =>
       composeField(tester).controller!;
 
+  Future<
+    ({MemoryKvStore kv, KvComposeDraftRepository repo, ComposeDraftStore store})
+  >
+  createDraftStore({
+    MemoryKvStore? kv,
+    Map<String, String>? initial,
+    Completer<void>? loadGate,
+    Duration? debounceDuration,
+    bool preload = true,
+  }) async {
+    final storeKv = kv ?? MemoryKvStore();
+    final repo = KvComposeDraftRepository(storeKv);
+    if (initial != null) {
+      await repo.save(initial);
+    }
+    final ComposeDraftRepository effectiveRepo = loadGate == null
+        ? repo
+        : _DelayedLoadDraftRepository(repo, loadGate);
+    final store = debounceDuration != null
+        ? ComposeDraftStore(
+            repository: effectiveRepo,
+            debounceDuration: debounceDuration,
+          )
+        : ComposeDraftStore(repository: effectiveRepo);
+    addTearDown(store.dispose);
+    if (preload && loadGate == null) {
+      await store.load();
+    }
+    return (kv: storeKv, repo: repo, store: store);
+  }
+
+  TerminalWorkspaceController createWorkspace(
+    SshTerminalRepository repository,
+  ) {
+    final workspace = TerminalWorkspaceController(repository);
+    addTearDown(workspace.dispose);
+    return workspace;
+  }
+
+  Future<ThemeController> pumpDraftTerminal(
+    WidgetTester tester, {
+    required TerminalWorkspaceController workspace,
+    required ComposeDraftStore draftStore,
+    ThemeController? themeController,
+    SftpRepository? sftpRepository,
+    Future<List<SftpUploadFile>> Function()? uploadFilePicker,
+    Duration? settle = const Duration(milliseconds: 100),
+  }) async {
+    final theme =
+        themeController ?? ThemeController(InMemoryThemePreferences());
+    if (themeController == null) {
+      await theme.load();
+    }
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(
+          workspace: workspace,
+          themeController: theme,
+          sftpRepository: sftpRepository ?? NoNetworkSftpRepository(),
+          draftStore: draftStore,
+          uploadFilePicker: uploadFilePicker,
+        ),
+      ),
+    );
+    await tester.pump();
+    if (settle != null) {
+      await tester.pump(settle);
+    }
+    return theme;
+  }
+
   testWidgets(
     'switching tabs on the same node isolates drafts and restores cursor at end',
     (tester) async {
-      final kv = MemoryKvStore();
-      final draftStore = ComposeDraftStore(
-        repository: KvComposeDraftRepository(kv),
-      );
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
-      final workspace = TerminalWorkspaceController(
+      final drafts = await createDraftStore();
+      final workspace = createWorkspace(
         CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
-      addTearDown(workspace.dispose);
-      final host = buildHost('workstation-a');
-      final controller = workspace.open(host);
+      final controller = workspace.open(buildHost('workstation-a'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       expect(controller.effectiveActiveTabId, 'tab-1');
 
@@ -261,43 +287,26 @@ void main() {
   testWidgets(
     'switching nodes isolates drafts and restores cursor at end',
     (tester) async {
-      final kv = MemoryKvStore();
-      final draftStore = ComposeDraftStore(
-        repository: KvComposeDraftRepository(kv),
-      );
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
+      final drafts = await createDraftStore();
       final hostA = buildHost('box-a');
       final hostB = buildHost('box-b');
       final sessionA = _TabbedAuxSession(state: _twoTabState());
       final sessionB = _TabbedAuxSession(state: _twoTabState());
-      final workspace = TerminalWorkspaceController(
-        _PerHostTerminalRepository(<String, SshTerminalSession>{
-          hostA.id: sessionA,
-          hostB.id: sessionB,
-        }),
+      final workspace = createWorkspace(
+        MapTerminalRepository(
+          <String, SshTerminalSession>{hostA.id: sessionA, hostB.id: sessionB},
+          fallback: (_) => TrackableTerminalSession(),
+        ),
       );
-      addTearDown(workspace.dispose);
       final ctrlA = workspace.open(hostA);
       final ctrlB = workspace.open(hostB);
       workspace.activate(ctrlA);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'draft on box-a');
       await tester.pump();
@@ -323,41 +332,23 @@ void main() {
   testWidgets(
     'initial hydration migrates live typed text seamlessly and removes hostId: key',
     (tester) async {
-      final kv = MemoryKvStore();
-      final draftStore = ComposeDraftStore(
-        repository: KvComposeDraftRepository(kv),
-      );
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
+      final drafts = await createDraftStore();
       final fetchGate = Completer<TermState?>();
       final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(ImmediateTerminalRepository(session));
       workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
+        settle: const Duration(milliseconds: 50),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
 
       // Type before tab state arrives (`host-1:`).
       await tester.enterText(find.byType(TextField), 'typed early');
       await tester.pump();
-      expect(draftStore.draftFor('host-1:'), 'typed early');
+      expect(drafts.store.draftFor('host-1:'), 'typed early');
 
       // Now tab hydration lands (`host-1:tab-1`).
       fetchGate.complete(_twoTabState());
@@ -365,46 +356,28 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
 
       expect(composeController(tester).text, 'typed early');
-      expect(draftStore.draftFor('host-1:'), isNull);
-      expect(draftStore.draftFor('host-1:tab-1'), 'typed early');
+      expect(drafts.store.draftFor('host-1:'), isNull);
+      expect(drafts.store.draftFor('host-1:tab-1'), 'typed early');
     },
   );
 
   testWidgets(
     'initial hydration preserves existing saved draft for target tab',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      await repo.save(<String, String>{
-        'host-1:tab-1': 'saved tab draft',
-      });
-      final draftStore = ComposeDraftStore(repository: repo);
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
+      final drafts = await createDraftStore(
+        initial: <String, String>{'host-1:tab-1': 'saved tab draft'},
+      );
       final fetchGate = Completer<TermState?>();
       final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(ImmediateTerminalRepository(session));
       workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
+        settle: const Duration(milliseconds: 50),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
 
       // Even if the user types briefly before hydration, target's saved draft wins.
       await tester.enterText(find.byType(TextField), 'brief note');
@@ -415,49 +388,31 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
 
       expect(composeController(tester).text, 'saved tab draft');
-      expect(draftStore.draftFor('host-1:tab-1'), 'saved tab draft');
+      expect(drafts.store.draftFor('host-1:tab-1'), 'saved tab draft');
       // Transient hostId: scope must be dropped so it cannot linger as a zombie.
-      expect(draftStore.draftFor('host-1:'), isNull);
+      expect(drafts.store.draftFor('host-1:'), isNull);
     },
   );
 
   testWidgets(
     'pre-load hydration yields to existing disk draft once cold load finishes',
     (tester) async {
-      final kv = MemoryKvStore();
-      final baseRepo = KvComposeDraftRepository(kv);
-      await baseRepo.save(<String, String>{
-        'host-1:tab-1': 'saved tab draft',
-      });
       final loadGate = Completer<void>();
-      final draftStore = ComposeDraftStore(
-        repository: _DelayedLoadDraftRepository(baseRepo, loadGate),
+      final drafts = await createDraftStore(
+        initial: <String, String>{'host-1:tab-1': 'saved tab draft'},
+        loadGate: loadGate,
       );
-      addTearDown(draftStore.dispose);
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
       final fetchGate = Completer<TermState?>();
       final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(ImmediateTerminalRepository(session));
       workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
+        settle: const Duration(milliseconds: 50),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
 
       // Type while both TermState and disk load are still pending.
       await tester.enterText(find.byType(TextField), 'brief');
@@ -475,48 +430,32 @@ void main() {
       await tester.pump();
 
       expect(composeController(tester).text, 'saved tab draft');
-      expect(draftStore.draftFor('host-1:tab-1'), 'saved tab draft');
-      expect(draftStore.draftFor('host-1:'), isNull);
+      expect(drafts.store.draftFor('host-1:tab-1'), 'saved tab draft');
+      expect(drafts.store.draftFor('host-1:'), isNull);
     },
   );
 
   testWidgets(
     'switching tabs before cold load finishes preserves untouched disk drafts',
     (tester) async {
-      final kv = MemoryKvStore();
-      final baseRepo = KvComposeDraftRepository(kv);
-      await baseRepo.save(<String, String>{
-        'host-1:tab-1': 'important draft 1',
-        'host-1:tab-2': 'important draft 2',
-      });
       final loadGate = Completer<void>();
-      final draftStore = ComposeDraftStore(
-        repository: _DelayedLoadDraftRepository(baseRepo, loadGate),
+      final drafts = await createDraftStore(
+        initial: <String, String>{
+          'host-1:tab-1': 'important draft 1',
+          'host-1:tab-2': 'important draft 2',
+        },
+        loadGate: loadGate,
       );
-      addTearDown(draftStore.dispose);
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
       final session = _TabbedAuxSession(state: _twoTabState());
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(ImmediateTerminalRepository(session));
       final ctrl = workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
+        settle: const Duration(milliseconds: 50),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
       expect(ctrl.effectiveActiveTabId, 'tab-1');
       expect(composeController(tester).text, '');
 
@@ -531,8 +470,8 @@ void main() {
       await tester.pump();
 
       expect(composeController(tester).text, 'important draft 2');
-      expect(draftStore.draftFor('host-1:tab-1'), 'important draft 1');
-      expect(draftStore.draftFor('host-1:tab-2'), 'important draft 2');
+      expect(drafts.store.draftFor('host-1:tab-1'), 'important draft 1');
+      expect(drafts.store.draftFor('host-1:tab-2'), 'important draft 2');
 
       await ctrl.selectTab('tab-1');
       await tester.pump();
@@ -543,41 +482,25 @@ void main() {
   testWidgets(
     'switching away after pre-load hydration before load finishes does not clobber disk draft',
     (tester) async {
-      final kv = MemoryKvStore();
-      final baseRepo = KvComposeDraftRepository(kv);
-      await baseRepo.save(<String, String>{
-        'host-1:tab-1': 'saved disk draft',
-        'host-1:tab-2': 'tab 2 disk draft',
-      });
       final loadGate = Completer<void>();
-      final draftStore = ComposeDraftStore(
-        repository: _DelayedLoadDraftRepository(baseRepo, loadGate),
+      final drafts = await createDraftStore(
+        initial: <String, String>{
+          'host-1:tab-1': 'saved disk draft',
+          'host-1:tab-2': 'tab 2 disk draft',
+        },
+        loadGate: loadGate,
       );
-      addTearDown(draftStore.dispose);
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
       final fetchGate = Completer<TermState?>();
       final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(ImmediateTerminalRepository(session));
       final ctrl = workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
+        settle: const Duration(milliseconds: 50),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
 
       // Type on host-1: before TermState and before disk load complete.
       await tester.enterText(find.byType(TextField), 'brief');
@@ -599,7 +522,7 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      expect(draftStore.draftFor('host-1:tab-1'), 'saved disk draft');
+      expect(drafts.store.draftFor('host-1:tab-1'), 'saved disk draft');
       expect(composeController(tester).text, 'tab 2 disk draft');
     },
   );
@@ -607,39 +530,20 @@ void main() {
   testWidgets(
     'optimistic newTab placeholder migrates live text when real tab ID lands',
     (tester) async {
-      final kv = MemoryKvStore();
-      final draftStore = ComposeDraftStore(
-        repository: KvComposeDraftRepository(kv),
-      );
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
+      final drafts = await createDraftStore();
       final newTabGate = Completer<TermState?>();
       final session = _TabbedAuxSession(
         state: _twoTabState(),
         newTabGate: newTabGate,
       );
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(ImmediateTerminalRepository(session));
       final ctrl = workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'tab 1 draft');
       await tester.pump();
@@ -670,10 +574,10 @@ void main() {
       await tester.pump();
 
       expect(composeController(tester).text, 'npm test');
-      expect(draftStore.draftFor('host-1:tab-3'), 'npm test');
-      expect(draftStore.draftFor('host-1:tab-1'), 'tab 1 draft');
+      expect(drafts.store.draftFor('host-1:tab-3'), 'npm test');
+      expect(drafts.store.draftFor('host-1:tab-1'), 'tab 1 draft');
       expect(
-        draftStore.drafts.keys.where((k) => k.contains('tunn-pending-tab:')),
+        drafts.store.drafts.keys.where((k) => k.contains('tunn-pending-tab:')),
         isEmpty,
       );
     },
@@ -682,38 +586,22 @@ void main() {
   testWidgets(
     'disconnect and reconnect preserve compose text without wiping or losing edits',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      final draftStore = ComposeDraftStore(repository: repo);
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
+      final drafts = await createDraftStore();
       final reconnectFetchGate = Completer<TermState?>();
-      final workspace = TerminalWorkspaceController(
+      final workspace = createWorkspace(
         CountingTerminalRepository(
           (count) => count == 0
               ? _TabbedAuxSession(state: _twoTabState())
               : _TabbedAuxSession(state: null, fetchGate: reconnectFetchGate),
         ),
       );
-      addTearDown(workspace.dispose);
       final ctrl = workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'git commit -m "wip"');
       await tester.pump();
@@ -728,8 +616,8 @@ void main() {
       // Typing while disconnected updates the anchored tab-1 draft directly.
       await tester.enterText(find.byType(TextField), 'git commit -m "wip2"');
       await tester.pump();
-      expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip2"');
-      expect(draftStore.draftFor('host-1:'), isNull);
+      expect(drafts.store.draftFor('host-1:tab-1'), 'git commit -m "wip2"');
+      expect(drafts.store.draftFor('host-1:'), isNull);
 
       // Reconnect completes SSH handshake while fetchState() is still in flight
       // (isConnected == true, isReconnecting == false, effectiveActiveTabId == null):
@@ -743,8 +631,8 @@ void main() {
 
       await tester.enterText(find.byType(TextField), 'git commit -m "wip3"');
       await tester.pump();
-      expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip3"');
-      expect(draftStore.draftFor('host-1:'), isNull);
+      expect(drafts.store.draftFor('host-1:tab-1'), 'git commit -m "wip3"');
+      expect(drafts.store.draftFor('host-1:'), isNull);
 
       // Live TermState arrives: tab-1 is confirmed with the latest in-flight edit.
       reconnectFetchGate.complete(_twoTabState());
@@ -752,52 +640,39 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect(ctrl.effectiveActiveTabId, 'tab-1');
       expect(composeController(tester).text, 'git commit -m "wip3"');
-      expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip3"');
+      expect(drafts.store.draftFor('host-1:tab-1'), 'git commit -m "wip3"');
     },
   );
 
   testWidgets(
     'clear while TerminalPage is open immediately clears field and never resurrects draft',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      final draftStore = ComposeDraftStore(repository: repo);
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
+      final drafts = await createDraftStore();
       final sessionA = _TabbedAuxSession(state: _twoTabState());
       final sessionB = _TabbedAuxSession(state: _twoTabState());
-      final workspace = TerminalWorkspaceController(
-        _PerHostTerminalRepository({'box-a': sessionA, 'box-b': sessionB}),
+      final workspace = createWorkspace(
+        MapTerminalRepository(
+          {'box-a': sessionA, 'box-b': sessionB},
+          fallback: (_) => TrackableTerminalSession(),
+        ),
       );
-      addTearDown(workspace.dispose);
       final ctrlA = workspace.open(buildHost('box-a'));
       final ctrlB = workspace.open(buildHost('box-b'));
       workspace.activate(ctrlA);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'top secret token');
       await tester.pump();
-      await draftStore.flush();
-      expect(await repo.load(), isNotEmpty);
+      await drafts.store.flush();
+      expect(await drafts.repo.load(), isNotEmpty);
 
       // Clear while TerminalPage is still mounted (e.g. room disconnect).
-      await draftStore.clear();
+      await drafts.store.clear();
       await tester.pump();
       expect(composeController(tester).text, '');
 
@@ -807,67 +682,42 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
       await tester.pump();
 
-      expect(draftStore.drafts, isEmpty);
-      expect(await kv.read(KvComposeDraftRepository.storageKey), isNull);
+      expect(drafts.store.drafts, isEmpty);
+      expect(await drafts.kv.read(KvComposeDraftRepository.storageKey), isNull);
     },
   );
 
   testWidgets(
     'non-muxer host persists and restores draft under hostId: scope across reopen',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      final firstStore = ComposeDraftStore(repository: repo);
-      addTearDown(firstStore.dispose);
-      await firstStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
+      final first = await createDraftStore();
       final session = TrackableTerminalSession();
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(ImmediateTerminalRepository(session));
       workspace.open(buildHost('plain-host'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: firstStore,
-          ),
-        ),
+      final theme = await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: first.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'ls -la /var/log');
       await tester.pump();
 
       await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
       await tester.pump();
-      expect(await repo.load(), <String, String>{
+      expect(await first.repo.load(), <String, String>{
         'plain-host:': 'ls -la /var/log',
       });
 
-      final secondStore = ComposeDraftStore(repository: repo);
-      addTearDown(secondStore.dispose);
-      await secondStore.load();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: secondStore,
-          ),
-        ),
+      final second = await createDraftStore(kv: first.kv);
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: second.store,
+        themeController: theme,
+        settle: null,
       );
-      await tester.pump();
       expect(composeController(tester).text, 'ls -la /var/log');
     },
   );
@@ -875,109 +725,75 @@ void main() {
   testWidgets(
     'Send and Insert without Enter immediately delete persisted draft from KvStore',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      final draftStore = ComposeDraftStore(repository: repo);
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
-      final workspace = TerminalWorkspaceController(
+      final drafts = await createDraftStore();
+      final workspace = createWorkspace(
         CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
-      addTearDown(workspace.dispose);
       workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'echo one');
       await tester.pump(const Duration(milliseconds: 350));
-      expect(await repo.load(), <String, String>{'host-1:tab-1': 'echo one'});
+      expect(await drafts.repo.load(), <String, String>{
+        'host-1:tab-1': 'echo one',
+      });
 
       // Tap Send: must delete immediately without waiting for debounce.
       await tester.tap(find.byTooltip('Send'));
       await tester.pump();
-      expect(await kv.read(KvComposeDraftRepository.storageKey), isNull);
+      expect(await drafts.kv.read(KvComposeDraftRepository.storageKey), isNull);
       await tester.pump(const Duration(milliseconds: 200));
 
       // Now test Insert without Enter.
       await tester.enterText(find.byType(TextField), 'echo two');
       await tester.pump(const Duration(milliseconds: 350));
-      expect(await repo.load(), <String, String>{'host-1:tab-1': 'echo two'});
+      expect(await drafts.repo.load(), <String, String>{
+        'host-1:tab-1': 'echo two',
+      });
 
       await tester.tap(find.byTooltip('Insert without Enter'));
       await tester.pump();
-      expect(await kv.read(KvComposeDraftRepository.storageKey), isNull);
+      expect(await drafts.kv.read(KvComposeDraftRepository.storageKey), isNull);
     },
   );
 
   testWidgets(
     'clearing compose field to empty or whitespace deletes persisted draft',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      final draftStore = ComposeDraftStore(repository: repo);
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
-      final workspace = TerminalWorkspaceController(
+      final drafts = await createDraftStore();
+      final workspace = createWorkspace(
         CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
-      addTearDown(workspace.dispose);
       workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'ls -la');
       await tester.pump(const Duration(milliseconds: 350));
-      expect(await repo.load(), <String, String>{'host-1:tab-1': 'ls -la'});
+      expect(await drafts.repo.load(), <String, String>{
+        'host-1:tab-1': 'ls -la',
+      });
 
       await tester.enterText(find.byType(TextField), '   ');
       await tester.pump(const Duration(milliseconds: 350));
-      expect(draftStore.draftFor('host-1:tab-1'), isNull);
-      expect(await kv.read(KvComposeDraftRepository.storageKey), isNull);
+      expect(drafts.store.draftFor('host-1:tab-1'), isNull);
+      expect(await drafts.kv.read(KvComposeDraftRepository.storageKey), isNull);
     },
   );
 
   testWidgets(
     'upload path insertion saves draft and survives tab switch and reopen',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      final draftStore = ComposeDraftStore(repository: repo);
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
+      final drafts = await createDraftStore();
       final sftpSession = FakeSftpSession(
         home: '/home/u',
         tree: {'/home/u': <SftpEntry>[]},
@@ -986,31 +802,22 @@ void main() {
         state: _twoTabState(),
         sftp: sftpSession,
       );
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(ImmediateTerminalRepository(session));
       final controller = workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: FakeSftpRepository(sftpSession),
-            draftStore: draftStore,
-            uploadFilePicker: () async => [
-              SftpUploadFile(
-                source: () => Stream.value(Uint8List.fromList([1, 2, 3])),
-                name: 'notes.txt',
-                size: 3,
-              ),
-            ],
+      final theme = await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
+        sftpRepository: FakeSftpRepository(sftpSession),
+        uploadFilePicker: () async => [
+          SftpUploadFile(
+            source: () => Stream.value(Uint8List.fromList([1, 2, 3])),
+            name: 'notes.txt',
+            size: 3,
           ),
-        ),
+        ],
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.scrollUntilVisible(
         find.byIcon(Icons.upload_file_rounded),
@@ -1046,21 +853,15 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
       await tester.pump();
 
-      final reloadedStore = ComposeDraftStore(repository: repo);
-      addTearDown(reloadedStore.dispose);
-      await reloadedStore.load();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: FakeSftpRepository(sftpSession),
-            draftStore: reloadedStore,
-          ),
-        ),
+      final reloaded = await createDraftStore(kv: drafts.kv);
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: reloaded.store,
+        themeController: theme,
+        sftpRepository: FakeSftpRepository(sftpSession),
+        settle: null,
       );
-      await tester.pump();
       expect(composeController(tester).text, inserted);
     },
   );
@@ -1068,46 +869,29 @@ void main() {
   testWidgets(
     'app background immediately flushes pending debounced draft to KvStore',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      final draftStore = ComposeDraftStore(
-        repository: repo,
+      final drafts = await createDraftStore(
         debounceDuration: const Duration(seconds: 5),
       );
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
-      final workspace = TerminalWorkspaceController(
+      final workspace = createWorkspace(
         CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
-      addTearDown(workspace.dispose);
       workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: draftStore,
-          ),
-        ),
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: drafts.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'pending background save');
       await tester.pump();
       // Still within the 5s debounce window, so KvStore has not been written.
-      expect(await kv.read(KvComposeDraftRepository.storageKey), isNull);
+      expect(await drafts.kv.read(KvComposeDraftRepository.storageKey), isNull);
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
 
-      expect(await repo.load(), <String, String>{
+      expect(await drafts.repo.load(), <String, String>{
         'host-1:tab-1': 'pending background save',
       });
     },
@@ -1116,36 +900,19 @@ void main() {
   testWidgets(
     'dispose and restart restores draft with cursor at end for both pre-loaded and cold async load',
     (tester) async {
-      final kv = MemoryKvStore();
-      final repo = KvComposeDraftRepository(kv);
-      final firstStore = ComposeDraftStore(
-        repository: repo,
+      final first = await createDraftStore(
         debounceDuration: const Duration(seconds: 5),
       );
-      addTearDown(firstStore.dispose);
-      await firstStore.load();
-
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-
-      final workspace = TerminalWorkspaceController(
+      final workspace = createWorkspace(
         CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
-      addTearDown(workspace.dispose);
       workspace.open(buildHost('host-1'));
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: firstStore,
-          ),
-        ),
+      final theme = await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: first.store,
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.enterText(find.byType(TextField), 'survives restart');
       await tester.pump();
@@ -1153,26 +920,19 @@ void main() {
       // Disposing TerminalPage flushes even though debounce hasn't fired.
       await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
       await tester.pump();
-      expect(await repo.load(), <String, String>{
+      expect(await first.repo.load(), <String, String>{
         'host-1:tab-1': 'survives restart',
       });
 
       // 1) Pre-loaded restart.
-      final preloadedStore = ComposeDraftStore(repository: repo);
-      addTearDown(preloadedStore.dispose);
-      await preloadedStore.load();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: preloadedStore,
-          ),
-        ),
+      final preloaded = await createDraftStore(kv: first.kv);
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: preloaded.store,
+        themeController: theme,
+        settle: null,
       );
-      await tester.pump();
 
       expect(composeController(tester).text, 'survives restart');
       expect(
@@ -1185,22 +945,14 @@ void main() {
       await tester.pump();
 
       final loadGate = Completer<void>();
-      final coldStore = ComposeDraftStore(
-        repository: _DelayedLoadDraftRepository(repo, loadGate),
+      final cold = await createDraftStore(kv: first.kv, loadGate: loadGate);
+      await pumpDraftTerminal(
+        tester,
+        workspace: workspace,
+        draftStore: cold.store,
+        themeController: theme,
+        settle: null,
       );
-      addTearDown(coldStore.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            draftStore: coldStore,
-          ),
-        ),
-      );
-      await tester.pump();
       expect(composeController(tester).text, '');
 
       loadGate.complete();
@@ -1218,15 +970,10 @@ void main() {
   testWidgets(
     'AppShell disconnect and SecureRoomRepository clearIdentity wipe persisted drafts',
     (tester) async {
-      final kv = MemoryKvStore();
-      final draftRepo = KvComposeDraftRepository(kv);
-      final draftStore = ComposeDraftStore(repository: draftRepo);
-      addTearDown(draftStore.dispose);
-      await draftStore.load();
-
-      draftStore.setDraft('workstation-a:tab-1', 'sensitive draft');
-      await draftStore.flush();
-      expect(await draftRepo.load(), isNotEmpty);
+      final drafts = await createDraftStore();
+      drafts.store.setDraft('workstation-a:tab-1', 'sensitive draft');
+      await drafts.store.flush();
+      expect(await drafts.repo.load(), isNotEmpty);
 
       final identity = const Dartssh2SshKeyService().generateEd25519(
         comment: 'test',
@@ -1256,10 +1003,7 @@ void main() {
       final roomController = RoomController(roomRepo, roomClient);
       addTearDown(roomController.dispose);
 
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
+      final workspace = createWorkspace(NoNetworkTerminalRepository());
       final lockController = AppLockController(AlwaysAuthenticates());
       await lockController.unlock();
 
@@ -1273,7 +1017,7 @@ void main() {
             lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            controllers: AppShellControllers(composeDraftStore: draftStore),
+            controllers: AppShellControllers(composeDraftStore: drafts.store),
           ),
         ),
       );
@@ -1288,24 +1032,24 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      expect(draftStore.drafts, isEmpty);
-      expect(await kv.read(KvComposeDraftRepository.storageKey), isNull);
+      expect(drafts.store.drafts, isEmpty);
+      expect(await drafts.kv.read(KvComposeDraftRepository.storageKey), isNull);
 
       // Also verify SecureRoomRepository.clearIdentity callback wiring pattern.
-      draftStore.setDraft('workstation-a:tab-2', 'another draft');
-      await draftStore.flush();
-      expect(await draftRepo.load(), isNotEmpty);
+      drafts.store.setDraft('workstation-a:tab-2', 'another draft');
+      await drafts.store.flush();
+      expect(await drafts.repo.load(), isNotEmpty);
 
       final secureRepo = SecureRoomRepository(
         InMemorySecureStorage(),
-        kv,
+        drafts.kv,
         const Dartssh2SshKeyService(),
-        onClearIdentity: (_, _) => draftStore.clear(),
+        onClearIdentity: (_, _) => drafts.store.clear(),
       );
       await secureRepo.clearIdentity();
 
-      expect(draftStore.drafts, isEmpty);
-      expect(await kv.read(KvComposeDraftRepository.storageKey), isNull);
+      expect(drafts.store.drafts, isEmpty);
+      expect(await drafts.kv.read(KvComposeDraftRepository.storageKey), isNull);
     },
   );
 }

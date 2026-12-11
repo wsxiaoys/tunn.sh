@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
@@ -600,102 +601,132 @@ void main() {
           ),
         );
 
-    test('a cwd change triggers a debounced prefetch', () async {
-      final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
-      final session = auxSession(sftp, '/repo');
-      session.execResults[statusCmd('/repo')] = const ExecOutput(
-        stdout: '/repo\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
-      );
-      final controller = _controllerFor(
-        session,
-        debounce: const Duration(milliseconds: 30),
-      );
-      addTearDown(controller.dispose);
-
-      await controller.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-
-      expect(controller.cwd, '/repo');
-      expect(
-        session.commands.where((c) => c == statusCmd('/repo')),
-        hasLength(1),
-      );
-      expect(sftp.listCalls['/repo'], isNotNull);
-    });
-
-    test('rapid cwd changes debounce to the final folder', () async {
-      final sftp = _FakeSftp(home: '/home/u', tree: {'/a': [], '/b': []});
-      final session = auxSession(sftp, '/a');
-      for (final dir in ['/a', '/b']) {
-        session.execResults[statusCmd(dir)] = ExecOutput(
-          stdout: '$dir\u0000## main\u0000',
+    test('a cwd change triggers a debounced prefetch', () {
+      fakeAsync((async) {
+        final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
+        final session = auxSession(sftp, '/repo');
+        session.execResults[statusCmd('/repo')] = const ExecOutput(
+          stdout: '/repo\u0000## main\u0000',
           stderr: '',
           exitCode: 0,
         );
-      }
-      final controller = _controllerFor(
-        session,
-        debounce: const Duration(milliseconds: 40),
-      );
-      addTearDown(controller.dispose);
+        final controller = _controllerFor(
+          session,
+          debounce: const Duration(milliseconds: 30),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 120));
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      session.state = const TermState(cwd: '/b');
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      await Future<void>.delayed(const Duration(milliseconds: 140));
-
-      expect(session.commands.contains(statusCmd('/a')), isFalse);
-      expect(session.commands.contains(statusCmd('/b')), isTrue);
+          expect(controller.cwd, '/repo');
+          expect(
+            session.commands.where((c) => c == statusCmd('/repo')),
+            hasLength(1),
+          );
+          expect(sftp.listCalls['/repo'], isNotNull);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('disconnect closes the shared sftp and clears the cache', () async {
-      final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
-      final session = auxSession(sftp, '/repo');
-      session.execResults[statusCmd('/repo')] = const ExecOutput(
-        stdout: '/repo\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
-      );
-      final controller = _controllerFor(
-        session,
-        debounce: const Duration(milliseconds: 20),
-      );
-      addTearDown(controller.dispose);
+    test('rapid cwd changes debounce to the final folder', () {
+      fakeAsync((async) {
+        final sftp = _FakeSftp(home: '/home/u', tree: {'/a': [], '/b': []});
+        final session = auxSession(sftp, '/a');
+        for (final dir in ['/a', '/b']) {
+          session.execResults[statusCmd(dir)] = ExecOutput(
+            stdout: '$dir\u0000## main\u0000',
+            stderr: '',
+            exitCode: 0,
+          );
+        }
+        final controller = _controllerFor(
+          session,
+          debounce: const Duration(milliseconds: 40),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 20));
+          session.state = const TermState(cwd: '/b');
+          async.elapse(const Duration(milliseconds: 20));
+          async.elapse(const Duration(milliseconds: 140));
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(controller.filesCache.peekGitStatus('/repo'), isNotNull);
-      expect(sftp.closeCount, 0);
-
-      await controller.disconnect();
-      expect(sftp.closeCount, 1);
-      expect(controller.filesCache.peekGitStatus('/repo'), isNull);
-      expect(controller.filesCache.peekEntries('/repo'), isNull);
+          expect(session.commands.contains(statusCmd('/a')), isFalse);
+          expect(session.commands.contains(statusCmd('/b')), isTrue);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('a pending prefetch is dropped on disconnect', () async {
-      final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
-      final session = auxSession(sftp, '/repo');
-      session.execResults[statusCmd('/repo')] = const ExecOutput(
-        stdout: '/repo\u0000## main\u0000',
-        stderr: '',
-        exitCode: 0,
-      );
-      final controller = _controllerFor(
-        session,
-        debounce: const Duration(milliseconds: 60),
-      );
-      addTearDown(controller.dispose);
+    test('disconnect closes the shared sftp and clears the cache', () {
+      fakeAsync((async) {
+        final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
+        final session = auxSession(sftp, '/repo');
+        session.execResults[statusCmd('/repo')] = const ExecOutput(
+          stdout: '/repo\u0000## main\u0000',
+          stderr: '',
+          exitCode: 0,
+        );
+        final controller = _controllerFor(
+          session,
+          debounce: const Duration(milliseconds: 20),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 80));
+          async.flushMicrotasks();
+          expect(controller.filesCache.peekGitStatus('/repo'), isNotNull);
+          expect(sftp.closeCount, 0);
 
-      await controller.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      await controller.disconnect();
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+          unawaited(controller.disconnect());
+          async.flushMicrotasks();
+          expect(sftp.closeCount, 1);
+          expect(controller.filesCache.peekGitStatus('/repo'), isNull);
+          expect(controller.filesCache.peekEntries('/repo'), isNull);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
+    });
 
-      expect(session.commands.contains(statusCmd('/repo')), isFalse);
+    test('a pending prefetch is dropped on disconnect', () {
+      fakeAsync((async) {
+        final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});
+        final session = auxSession(sftp, '/repo');
+        session.execResults[statusCmd('/repo')] = const ExecOutput(
+          stdout: '/repo\u0000## main\u0000',
+          stderr: '',
+          exitCode: 0,
+        );
+        final controller = _controllerFor(
+          session,
+          debounce: const Duration(milliseconds: 60),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 20));
+          unawaited(controller.disconnect());
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 120));
+          async.flushMicrotasks();
+
+          expect(session.commands.contains(statusCmd('/repo')), isFalse);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
   });
 }

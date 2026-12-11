@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/native/tunn_socks_library.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
+import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -28,6 +31,7 @@ import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 SftpEntry entry(SftpEntryKind kind) =>
     SftpEntry(name: 'x', path: '/x', kind: kind);
@@ -159,6 +163,30 @@ class PendingTerminalRepository implements SshTerminalRepository {
 
   void complete(SshTerminalSession session) {
     _completer.complete(session);
+  }
+}
+
+class MapTerminalRepository implements SshTerminalRepository {
+  MapTerminalRepository(
+    this.sessions, {
+    this.byName = false,
+    this.fallback,
+  });
+
+  final Map<String, SshTerminalSession> sessions;
+  final bool byName;
+  final SshTerminalSession Function(RoomTarget host)? fallback;
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+    String? initialTabId,
+    bool keepSize = false,
+  }) async {
+    final key = byName ? host.name : host.id;
+    return sessions[key] ?? fallback?.call(host) ?? FakeTerminalSession();
   }
 }
 
@@ -372,10 +400,12 @@ class FakeSftpSession implements SftpSession {
     this.writeError,
     this.failWriteAtIndex,
     this.listGate,
+    this.readGate,
     this.hangRead = false,
     this.hangWrite = false,
     this.hangWriteProgressFraction,
     this.listMissingAsEmpty = false,
+    this.throwOnMissingFile = false,
     this.addCreatedDirsToParent = false,
   }) : tree = tree == null
            ? <String, List<SftpEntry>>{}
@@ -396,13 +426,16 @@ class FakeSftpSession implements SftpSession {
   })?
   onReadToFile;
   final Completer<List<SftpEntry>>? listGate;
+  Completer<Uint8List>? readGate;
   final bool hangRead;
   final bool hangWrite;
   final double? hangWriteProgressFraction;
   final bool listMissingAsEmpty;
+  final bool throwOnMissingFile;
   final bool addCreatedDirsToParent;
   final List<String> madeDirectories = [];
   final Map<String, List<int>> writtenFiles = {};
+  final List<String> listed = [];
   final Map<String, int> listCalls = {};
   final List<String> statCalls = [];
   final List<String> deletedPaths = [];
@@ -417,6 +450,7 @@ class FakeSftpSession implements SftpSession {
 
   @override
   Future<List<SftpEntry>> list(String path) async {
+    listed.add(path);
     listCalls[path] = (listCalls[path] ?? 0) + 1;
     final gate = listGate;
     if (gate != null && !gate.isCompleted) {
@@ -473,10 +507,23 @@ class FakeSftpSession implements SftpSession {
     String path, {
     void Function(int bytesRead, int? total)? onProgress,
   }) async {
+    final gate = readGate;
+    if (gate != null) {
+      readGate = null;
+      return gate.future;
+    }
     if (hangRead) {
       return Completer<Uint8List>().future;
     }
-    final bytes = files[path] ?? Uint8List.fromList([1, 2, 3]);
+    final bytes = files[path];
+    if (bytes == null) {
+      if (throwOnMissingFile) {
+        throw StateError('No such file: $path');
+      }
+      final fallback = Uint8List.fromList([1, 2, 3]);
+      onProgress?.call(fallback.length, fallback.length);
+      return fallback;
+    }
     onProgress?.call(bytes.length, bytes.length);
     return bytes;
   }
@@ -505,7 +552,10 @@ class FakeSftpSession implements SftpSession {
     if (isCancelled?.call() == true) {
       throw const SftpDownloadCancelledException();
     }
-    final bytes = files[path] ?? Uint8List.fromList([1, 2, 3]);
+    final bytes = files[path] ??
+        (throwOnMissingFile
+            ? throw StateError('No such file: $path')
+            : Uint8List.fromList([1, 2, 3]));
     if (maxBytes != null && bytes.length > maxBytes) {
       throw SftpFileTooLargeException(
         bytesRead: bytes.length,
@@ -748,7 +798,10 @@ class ControllableAuxSession
       stdout: '',
       stderr: '',
     ),
-  });
+    Map<String, ExecOutput>? execResults,
+  }) : execResults = execResults != null
+           ? Map<String, ExecOutput>.of(execResults)
+           : <String, ExecOutput>{};
 
   TermState? state;
   final ValueListenable<TunnelRoute?>? route;
@@ -767,11 +820,18 @@ class ControllableAuxSession
   final ExecOutput defaultExecOutput;
 
   final List<String> selectedTabs = <String>[];
+  final List<(TerminalTabAction, String?, String?, String?)> tabCalls =
+      <(TerminalTabAction, String?, String?, String?)>[];
   final List<Completer<TermState?>> pendingTabActions = <Completer<TermState?>>[];
   final List<List<int>> sent = <List<int>>[];
-  final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
+  final List<(int, int, int, int)> resizes = <(int, int, int, int)>[];
+  final Map<String, ExecOutput> execResults;
   final List<String> commands = <String>[];
   int fetchStateCalls = 0;
+  int resetBackoffCalls = 0;
+  int focusCalls = 0;
+  int blurCalls = 0;
+  int releaseSizeCount = 0;
   int closeCount = 0;
   bool alive = true;
 
@@ -824,7 +884,14 @@ class ControllableAuxSession
   }
 
   @override
-  void resize(int columns, int rows, [int pixelWidth = 0, int pixelHeight = 0]) {}
+  void resize(
+    int columns,
+    int rows, [
+    int pixelWidth = 0,
+    int pixelHeight = 0,
+  ]) {
+    resizes.add((columns, rows, pixelWidth, pixelHeight));
+  }
 
   @override
   Future<void> close() async {
@@ -863,6 +930,7 @@ class ControllableAuxSession
     String? harness,
     String? prompt,
   }) async {
+    tabCalls.add((action, id, cwd, harness));
     if (action == TerminalTabAction.select && id != null) {
       selectedTabs.add(id);
     }
@@ -897,16 +965,24 @@ class ControllableAuxSession
   }
 
   @override
-  Future<void> focus() async {}
+  Future<void> focus() async {
+    focusCalls += 1;
+  }
 
   @override
-  Future<void> blur() async {}
+  Future<void> blur() async {
+    blurCalls += 1;
+  }
 
   @override
-  Future<void> releaseSize() async {}
+  Future<void> releaseSize() async {
+    releaseSizeCount += 1;
+  }
 
   @override
-  void resetCtrlBackoff() {}
+  void resetCtrlBackoff() {
+    resetBackoffCalls += 1;
+  }
 
   @override
   Future<ExecOutput> exec(
@@ -932,6 +1008,7 @@ class ControllableAuxSession
 class FakeWatchHandle implements RoomWatchHandle {
   final StreamController<String> controller = StreamController<String>();
   int stopCount = 0;
+  bool get stopped => stopCount > 0;
 
   @override
   Stream<String> get lines => controller.stream;
@@ -950,6 +1027,7 @@ class FakeRoomWatchSource implements RoomWatchSource {
 
   final void Function()? onStart;
   final List<FakeWatchHandle> handles = <FakeWatchHandle>[];
+  final List<String> relayHostKeys = <String>[];
 
   @override
   RoomWatchHandle start({
@@ -957,6 +1035,7 @@ class FakeRoomWatchSource implements RoomWatchSource {
     required RoomIdentity identity,
     String relayHostKey = '',
   }) {
+    relayHostKeys.add(relayHostKey);
     onStart?.call();
     final handle = FakeWatchHandle();
     handles.add(handle);
@@ -965,9 +1044,16 @@ class FakeRoomWatchSource implements RoomWatchSource {
 }
 
 class FakeSocksBackend implements TunnSocksBackend {
-  FakeSocksBackend({this.addr = '127.0.0.1:54321'});
+  FakeSocksBackend({
+    this.addr = '127.0.0.1:54321',
+    this.startReply,
+    this.resetReply = '{"ok":true}',
+  });
 
   final String addr;
+  String? startReply;
+  String resetReply;
+  final List<Map<String, String>> starts = <Map<String, String>>[];
   final List<String> resets = <String>[];
   final List<String> stoppedAddrs = <String>[];
   final List<String> updatedNodes = <String>[];
@@ -979,7 +1065,16 @@ class FakeSocksBackend implements TunnSocksBackend {
     required String keyPem,
     required String relayHostKey,
     required String nodesJson,
-  }) => '{"addr":"$addr","user":"u","pass":"p"}';
+  }) {
+    starts.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+      'nodesJson': nodesJson,
+    });
+    return startReply ?? '{"addr":"$addr","user":"u","pass":"p"}';
+  }
 
   @override
   String updateNodes(String addr, String nodesJson) {
@@ -990,12 +1085,227 @@ class FakeSocksBackend implements TunnSocksBackend {
   @override
   String reset(String addr) {
     resets.add(addr);
-    return '{"ok":true}';
+    return resetReply;
   }
 
   @override
   void stop(String addr) {
     stoppedAddrs.add(addr);
   }
+}
+
+class FakeTunnDialBackend implements TunnDialBackend {
+  FakeTunnDialBackend(
+    this.reply, {
+    this.writeResult = 0,
+    this.onWrite,
+    this.onProbe,
+    this.onResetRelay,
+    this.netcheckReply = '{}',
+    this.pingReply = '{}',
+    this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
+    this.relayExecReply = '{"ok":true,"stdout":""}',
+    this.roomWatchStartReply = '{"id":"w1"}',
+  });
+
+  final String reply;
+  int writeResult;
+  final int Function(String id, Uint8List data)? onWrite;
+  final void Function(String id)? onProbe;
+  final void Function()? onResetRelay;
+  final String netcheckReply;
+  String pingReply;
+  String roomInfoReply;
+  String relayExecReply;
+  String roomWatchStartReply;
+  final starts = <Map<String, Object?>>[];
+  final writes = <({String id, Uint8List data})>[];
+  final stops = <String>[];
+  final probes = <String>[];
+  final netchecks = <String>[];
+  final roomInfos = <Map<String, String>>[];
+  final relayExecs = <Map<String, String>>[];
+  final pings = <Map<String, String>>[];
+  final resets = <int>[];
+  final roomWatchStarts = <Map<String, Object?>>[];
+  final roomWatchStops = <String>[];
+
+  @override
+  String start({
+    required String relay,
+    required String target,
+    required String port,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int dartPort,
+    required Pointer<Void> dartApi,
+  }) {
+    starts.add({
+      'relay': relay,
+      'target': target,
+      'port': port,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+      'dartPort': dartPort,
+      'dartApi': dartApi,
+    });
+    return reply;
+  }
+
+  @override
+  int write(String id, Uint8List data) {
+    writes.add((id: id, data: Uint8List.fromList(data)));
+    if (onWrite != null) {
+      return onWrite!(id, data);
+    }
+    return writeResult;
+  }
+
+  @override
+  void stop(String id) => stops.add(id);
+
+  @override
+  void probe(String id) {
+    probes.add(id);
+    onProbe?.call(id);
+  }
+
+  @override
+  String netcheck(String relay) {
+    netchecks.add(relay);
+    return netcheckReply;
+  }
+
+  @override
+  String roomInfo({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) {
+    roomInfos.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+    });
+    return roomInfoReply;
+  }
+
+  @override
+  String ping({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) {
+    pings.add({
+      'relay': relay,
+      'target': target,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+    });
+    return pingReply;
+  }
+
+  @override
+  String relayExec({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String cmd,
+  }) {
+    relayExecs.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+      'cmd': cmd,
+    });
+    return relayExecReply;
+  }
+
+  @override
+  String resetRelay() {
+    resets.add(resets.length);
+    onResetRelay?.call();
+    return '{"ok":true}';
+  }
+
+  @override
+  String roomWatchStart({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) {
+    roomWatchStarts.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+      'port': port,
+      'dartApi': dartApi,
+    });
+    return roomWatchStartReply;
+  }
+
+  @override
+  void roomWatchStop(String id) {
+    roomWatchStops.add(id);
+  }
+}
+
+class NoopWakelock extends WakelockPlusPlatformInterface {
+  @override
+  Future<void> toggle({required bool enable}) async {}
+
+  @override
+  Future<bool> get enabled async => false;
+}
+
+/// Replaces [WakelockPlusPlatformInterface.instance] with [NoopWakelock] and
+/// returns a callback that restores the previous instance.
+VoidCallback installNoopWakelock() {
+  final previous = WakelockPlusPlatformInterface.instance;
+  WakelockPlusPlatformInterface.instance = NoopWakelock();
+  return () => WakelockPlusPlatformInterface.instance = previous;
+}
+
+class NoopPushRelayClient implements PushRelayClient {
+  @override
+  Future<void> registerToken({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    String platform = 'ios',
+    required String env,
+    required String token,
+  }) async {}
+
+  @override
+  Future<void> unregister({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) async {}
+
+  @override
+  Future<void> registerLiveActivity({
+    required RoomIdentity identity,
+    required RelayConfig relay,
+    required bool enabled,
+    String? platform,
+    String? env,
+    String? startToken,
+    String? updateToken,
+    bool clearUpdateToken = false,
+    bool armed = false,
+  }) async {}
 }
 

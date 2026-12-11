@@ -9,17 +9,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
 
 
 class _VtBox {
@@ -81,173 +71,172 @@ void main() {
     session.writeTerminal(buf.toString());
   }
 
+  void expectAtBottom(ScrollController scrollController) {
+    expect(
+      scrollController.offset,
+      closeTo(scrollController.position.maxScrollExtent, 0.5),
+    );
+  }
+
+  Future<
+    ({
+      _VtBox box,
+      VtTerminal terminal,
+      ScrollController scrollController,
+      ValueNotifier<double> heightNotifier,
+    })
+  >
+  pumpVtSurface(
+    WidgetTester tester, {
+    int lines = 0,
+    String prefix = 'line',
+    double height = 500,
+    bool resizable = false,
+    bool lockMainBufferHeight = false,
+    void Function(int, int, int, int)? onResize,
+    TerminalStyle Function()? textStyleBuilder,
+    Listenable? rebuildOn,
+  }) async {
+    final box = _VtBox();
+    addTearDown(box.dispose);
+    if (lines > 0) {
+      box.writeLines(lines, prefix: prefix);
+    }
+    final scrollController = ScrollController();
+    addTearDown(scrollController.dispose);
+    final heightNotifier = ValueNotifier<double>(height);
+    addTearDown(heightNotifier.dispose);
+
+    Widget buildView(double h) {
+      final style = textStyleBuilder?.call();
+      return wrapIos(
+        style != null
+            ? VtTerminalView(
+                box.terminal,
+                repaint: box.repaint,
+                scrollController: scrollController,
+                lockMainBufferHeight: lockMainBufferHeight,
+                onResize: onResize,
+                textStyle: style,
+                readOnly: true,
+              )
+            : VtTerminalView(
+                box.terminal,
+                repaint: box.repaint,
+                scrollController: scrollController,
+                lockMainBufferHeight: lockMainBufferHeight,
+                onResize: onResize,
+                readOnly: true,
+              ),
+        height: h,
+      );
+    }
+
+    final listenable = resizable && rebuildOn != null
+        ? Listenable.merge([heightNotifier, rebuildOn])
+        : resizable
+        ? heightNotifier
+        : rebuildOn;
+
+    await tester.pumpWidget(
+      listenable != null
+          ? ListenableBuilder(
+              listenable: listenable,
+              builder: (_, _) => buildView(heightNotifier.value),
+            )
+          : buildView(height),
+    );
+    await tester.pump();
+    return (
+      box: box,
+      terminal: box.terminal,
+      scrollController: scrollController,
+      heightNotifier: heightNotifier,
+    );
+  }
+
   testWidgets(
     'iOS: stays stuck to bottom when buffer clears and new output streams in',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 100, prefix: 'old');
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
+      final surface = await pumpVtSurface(tester, lines: 100, prefix: 'old');
 
-      await tester.pumpWidget(
-        wrapIos(
-          VtTerminalView(
-            terminal,
-            repaint: box.repaint,
-            scrollController: scrollController,
-            readOnly: true,
-          ),
-        ),
-      );
-      await tester.pump();
-
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
-      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expectAtBottom(surface.scrollController);
+      expect(surface.scrollController.position.maxScrollExtent, greaterThan(0));
 
       // Simulate reconnect / tab switch clearing scrollback via VT sequences,
       // then new tab output streaming in across subsequent frames.
-      box.write('\x1b[2J\x1b[3J\x1b[H');
+      surface.box.write('\x1b[2J\x1b[3J\x1b[H');
       await tester.pump();
 
-      box.writeLines( 80, prefix: 'agent');
+      surface.box.writeLines(80, prefix: 'agent');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 200));
 
-      expect(scrollController.position.maxScrollExtent, greaterThan(0));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expect(surface.scrollController.position.maxScrollExtent, greaterThan(0));
+      expectAtBottom(surface.scrollController);
     },
   );
 
   testWidgets(
     'iOS: stays stuck to bottom when viewport grows (e.g. bottom bar shrinks) and new output arrives',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 100, prefix: 'old');
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-
-      final heightNotifier = ValueNotifier<double>(500);
-      addTearDown(heightNotifier.dispose);
-
-      await tester.pumpWidget(
-        ValueListenableBuilder<double>(
-          valueListenable: heightNotifier,
-          builder: (_, height, _) => wrapIos(
-            VtTerminalView(
-              terminal,
-              repaint: box.repaint,
-              scrollController: scrollController,
-              readOnly: true,
-            ),
-            height: height,
-          ),
-        ),
+      final surface = await pumpVtSurface(
+        tester,
+        lines: 100,
+        prefix: 'old',
+        resizable: true,
       );
-      await tester.pump();
 
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
 
       // Viewport grows (e.g. compose bar hides as blocked keypad appears).
-      heightNotifier.value = 560;
+      surface.heightNotifier.value = 560;
       await tester.pump();
 
       // Agent prints new output (e.g. permission prompt at the bottom).
-      box.writeLines( 25, prefix: 'prompt');
+      surface.box.writeLines(25, prefix: 'prompt');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 200));
 
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
     },
   );
 
   testWidgets(
     'iOS: stays stuck to bottom when viewport shrinks then grows (AnimatedSize)',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 100, prefix: 'old');
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-
-      final heightNotifier = ValueNotifier<double>(540);
-      addTearDown(heightNotifier.dispose);
-
-      await tester.pumpWidget(
-        ValueListenableBuilder<double>(
-          valueListenable: heightNotifier,
-          builder: (_, height, _) => wrapIos(
-            VtTerminalView(
-              terminal,
-              repaint: box.repaint,
-              scrollController: scrollController,
-              readOnly: true,
-            ),
-            height: height,
-          ),
-        ),
+      final surface = await pumpVtSurface(
+        tester,
+        lines: 100,
+        prefix: 'old',
+        height: 540,
+        resizable: true,
       );
-      await tester.pump();
 
       // Simulate AnimatedSize stepping over several frames.
       for (final h in [525.0, 510.0, 520.0, 535.0, 550.0]) {
-        heightNotifier.value = h;
+        surface.heightNotifier.value = h;
         await tester.pump(const Duration(milliseconds: 16));
       }
 
-      box.writeLines( 20, prefix: 'blocked');
+      surface.box.writeLines(20, prefix: 'blocked');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 150));
 
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
     },
   );
 
   testWidgets(
     'user scroll up disengages stick-to-bottom until scrolled back to bottom',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 100);
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-
-      await tester.pumpWidget(
-        wrapIos(
-          VtTerminalView(
-            terminal,
-            repaint: box.repaint,
-            scrollController: scrollController,
-            readOnly: true,
-          ),
-        ),
-      );
-      await tester.pump();
+      final surface = await pumpVtSurface(tester, lines: 100);
+      final scrollController = surface.scrollController;
 
       final initialMax = scrollController.position.maxScrollExtent;
       expect(scrollController.offset, closeTo(initialMax, 0.5));
@@ -260,7 +249,7 @@ void main() {
       expect(scrolledUpOffset, lessThan(initialMax - 50));
 
       // New output arrives — should NOT jump back to bottom.
-      box.writeLines( 10, prefix: 'more');
+      surface.box.writeLines(10, prefix: 'more');
       await tester.pump();
       expect(scrollController.offset, closeTo(scrolledUpOffset, 0.5));
 
@@ -269,36 +258,16 @@ void main() {
       await tester.pump();
 
       // New output arrives — should stick to bottom again.
-      box.writeLines( 10, prefix: 'tail');
+      surface.box.writeLines(10, prefix: 'tail');
       await tester.pump();
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
     },
   );
 
   testWidgets(
     'jumpTo stale maxScrollExtent after pending output preserves stick-to-bottom',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 100);
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-
-      await tester.pumpWidget(
-        wrapIos(
-          VtTerminalView(
-            terminal,
-            repaint: box.repaint,
-            scrollController: scrollController,
-            readOnly: true,
-          ),
-        ),
-      );
-      await tester.pump();
+      final surface = await pumpVtSurface(tester, lines: 100);
 
       // Scroll up, then write new output BEFORE layout runs, then jump to the
       // ScrollPosition's (not-yet-updated) maxScrollExtent — the exact sequence
@@ -306,14 +275,13 @@ void main() {
       await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
 
-      box.writeLines( 20, prefix: 'pending');
-      scrollController.jumpTo(scrollController.position.maxScrollExtent);
+      surface.box.writeLines(20, prefix: 'pending');
+      surface.scrollController.jumpTo(
+        surface.scrollController.position.maxScrollExtent,
+      );
       await tester.pump();
 
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
     },
   );
 
@@ -367,47 +335,21 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
 
       // Follow-bottom is re-armed: subsequent output keeps tracking bottom.
       writeSessionLines(session, 40, prefix: 'after-entry');
       await tester.pump();
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
     },
   );
 
   testWidgets(
     'iOS: bottom-edge fling outward settles at maxScrollExtent and keeps following new output',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 155);
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
+      final surface = await pumpVtSurface(tester, lines: 155);
 
-      await tester.pumpWidget(
-        wrapIos(
-          VtTerminalView(
-            terminal,
-            repaint: box.repaint,
-            scrollController: scrollController,
-            readOnly: true,
-          ),
-        ),
-      );
-      await tester.pump();
-
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
 
       // Fling outward past the bottom edge (pointer moves up = Offset(0, -200)).
       await tester.fling(
@@ -419,17 +361,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 16));
       }
 
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
 
-      box.writeLines( 40, prefix: 'tail');
+      surface.box.writeLines(40, prefix: 'tail');
       await tester.pump();
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
     },
   );
 
@@ -442,24 +378,8 @@ void main() {
       // while the bottom-edge outward fling is `Offset(0, -200)`. This test
       // pins the user-scroll-up direction so the pin can never silently
       // re-arm a deliberate scroll into scrollback.
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 155);
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-
-      await tester.pumpWidget(
-        wrapIos(
-          VtTerminalView(
-            terminal,
-            repaint: box.repaint,
-            scrollController: scrollController,
-            readOnly: true,
-          ),
-        ),
-      );
-      await tester.pump();
+      final surface = await pumpVtSurface(tester, lines: 155);
+      final scrollController = surface.scrollController;
 
       final max = scrollController.position.maxScrollExtent;
       expect(scrollController.offset, closeTo(max, 0.5));
@@ -477,7 +397,7 @@ void main() {
       expect(scrolledUp, lessThan(max - 50));
 
       // New output must NOT drag the user back to the bottom.
-      box.writeLines( 40, prefix: 'up-tail');
+      surface.box.writeLines(40, prefix: 'up-tail');
       await tester.pump();
       await tester.pump();
       expect(scrollController.offset, closeTo(scrolledUp, 0.5));
@@ -487,58 +407,30 @@ void main() {
   testWidgets(
     'iOS: in-flight ballistic without user scroll cannot clear follow or drag off bottom',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 155);
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
+      final surface = await pumpVtSurface(tester, lines: 155);
 
-      await tester.pumpWidget(
-        wrapIos(
-          VtTerminalView(
-            terminal,
-            repaint: box.repaint,
-            scrollController: scrollController,
-            readOnly: true,
-          ),
-        ),
-      );
-      await tester.pump();
-
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
 
       // Start a non-user ballistic simulation pulling away from the bottom edge
       // (as an iOS BouncingScrollPhysics ballistic does when it calls setPixels).
-      (scrollController.position as ScrollPositionWithSingleContext)
+      (surface.scrollController.position as ScrollPositionWithSingleContext)
           .goBallistic(-800);
       for (var i = 0; i < 60; i++) {
         await tester.pump(const Duration(milliseconds: 16));
       }
 
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
 
-      box.writeLines( 40, prefix: 'ballistic-tail');
+      surface.box.writeLines(40, prefix: 'ballistic-tail');
       await tester.pump();
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(surface.scrollController);
     },
   );
 
   testWidgets(
     'iOS: compose open + keyboard resize + CSI 2J/3J/H redraw across frames while scrolled slightly up lands at bottom',
     (tester) async {
-      final prevWakelock = WakelockPlusPlatformInterface.instance;
-      WakelockPlusPlatformInterface.instance = _NoopWakelock();
-      addTearDown(() => WakelockPlusPlatformInterface.instance = prevWakelock);
+      addTearDown(installNoopWakelock());
 
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
@@ -586,10 +478,7 @@ void main() {
           .widget<VtTerminalView>(find.byType(VtTerminalView))
           .scrollController!;
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
 
       // Case A: scrolled slightly up, tap compose & open keyboard, TUI emits
       // empty chunk 1 (`CSI 2 J` + `CSI 3 J` + `CSI H`), then chunk 2 redraw.
@@ -615,10 +504,7 @@ void main() {
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
 
       // Case B: scrolled well up into scrollback (`pixels < chunk1 maxScrollExtent`,
       // so neither `maxScrollExtent == 0` nor dimension clamping triggers), TUI
@@ -633,87 +519,45 @@ void main() {
       writeSessionLines(session, 40, prefix: 'partial');
       await tester.pump();
       expect(scrollController.position.maxScrollExtent, greaterThan(100));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
 
       writeSessionLines(session, 80, prefix: 'redrawB');
       session.writeTerminal('prompt > ');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
     },
   );
 
   testWidgets(
     'iOS: scrolled up + terminal.fullReset() + replay lands at bottom',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 120, prefix: 'old');
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-
-      await tester.pumpWidget(
-        wrapIos(
-          VtTerminalView(
-            terminal,
-            repaint: box.repaint,
-            scrollController: scrollController,
-            readOnly: true,
-          ),
-        ),
-      );
-      await tester.pump();
+      final surface = await pumpVtSurface(tester, lines: 120, prefix: 'old');
 
       await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(
-        scrollController.offset,
-        lessThan(scrollController.position.maxScrollExtent - 50),
+        surface.scrollController.offset,
+        lessThan(surface.scrollController.position.maxScrollExtent - 50),
       );
 
-      box.fullReset();
+      surface.box.fullReset();
       await tester.pump();
 
-      box.writeLines( 120, prefix: 'replay');
+      surface.box.writeLines(120, prefix: 'replay');
       await tester.pump();
 
-      expect(scrollController.position.maxScrollExtent, greaterThan(0));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expect(surface.scrollController.position.maxScrollExtent, greaterThan(0));
+      expectAtBottom(surface.scrollController);
     },
   );
 
   testWidgets(
     'iOS: scrolled up + alt-screen enter and exit lands at bottom of main buffer',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 120, prefix: 'main');
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-
-      await tester.pumpWidget(
-        wrapIos(
-          VtTerminalView(
-            terminal,
-            repaint: box.repaint,
-            scrollController: scrollController,
-            readOnly: true,
-          ),
-        ),
-      );
-      await tester.pump();
+      final surface = await pumpVtSurface(tester, lines: 120, prefix: 'main');
+      final scrollController = surface.scrollController;
 
       await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
@@ -723,61 +567,37 @@ void main() {
       );
 
       // Enter alternate screen buffer (CSI ? 1049 h).
-      box.write('\x1b[?1049h');
-      box.write('alt screen content\r\n');
+      surface.box.write('\x1b[?1049h');
+      surface.box.write('alt screen content\r\n');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, 0.0);
       expect(scrollController.offset, 0.0);
 
       // Exit alternate screen buffer back to main buffer (CSI ? 1049 l).
-      box.write('\x1b[?1049l');
+      surface.box.write('\x1b[?1049l');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
 
       // Subsequent main-buffer output continues tracking the bottom.
-      box.writeLines( 20, prefix: 'after-alt');
+      surface.box.writeLines(20, prefix: 'after-alt');
       await tester.pump();
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
     },
   );
 
   testWidgets(
     'iOS: viewport growth clamping to bottom re-arms follow; far-up scroll without clamping stays scrolled up',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      box.writeLines( 120);
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-
-      final heightNotifier = ValueNotifier<double>(400);
-      addTearDown(heightNotifier.dispose);
-
-      await tester.pumpWidget(
-        ValueListenableBuilder<double>(
-          valueListenable: heightNotifier,
-          builder: (_, height, _) => wrapIos(
-            VtTerminalView(
-              terminal,
-              repaint: box.repaint,
-              scrollController: scrollController,
-              readOnly: true,
-            ),
-            height: height,
-          ),
-        ),
+      final surface = await pumpVtSurface(
+        tester,
+        lines: 120,
+        height: 400,
+        resizable: true,
       );
-      await tester.pump();
+      final scrollController = surface.scrollController;
 
       final viewState = tester.state<VtTerminalViewState>(
         find.byType(VtTerminalView),
@@ -788,22 +608,25 @@ void main() {
       await tester.drag(find.byType(VtTerminalView), const Offset(0, 300));
       await tester.pumpAndSettle();
       final farUpOffset = scrollController.offset;
-      expect(farUpOffset, lessThan(scrollController.position.maxScrollExtent - 150));
+      expect(
+        farUpOffset,
+        lessThan(scrollController.position.maxScrollExtent - 150),
+      );
       expect(viewState.isStickingToBottom, isFalse);
 
-      heightNotifier.value = 460;
+      surface.heightNotifier.value = 460;
       await tester.pump();
       expect(viewState.isStickingToBottom, isFalse);
       expect(scrollController.offset, closeTo(farUpOffset, 0.5));
 
-      box.writeLines( 15, prefix: 'while-far-up');
+      surface.box.writeLines(15, prefix: 'while-far-up');
       await tester.pump();
       expect(scrollController.offset, closeTo(farUpOffset, 0.5));
 
       // Jump back to bottom, then scroll up only slightly (~40px). Growing the
       // viewport by 140px shrinks maxScrollExtent past pixels and clamps it to
       // the bottom edge, which must re-arm follow-bottom.
-      heightNotifier.value = 400;
+      surface.heightNotifier.value = 400;
       await tester.pump();
       viewState.scrollToBottom();
       await tester.pump();
@@ -816,29 +639,21 @@ void main() {
       );
       expect(viewState.isStickingToBottom, isFalse);
 
-      heightNotifier.value = 540;
+      surface.heightNotifier.value = 540;
       await tester.pump();
       expect(viewState.isStickingToBottom, isTrue);
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
 
-      box.writeLines( 20, prefix: 'after-clamp');
+      surface.box.writeLines(20, prefix: 'after-clamp');
       await tester.pump();
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
     },
   );
 
   testWidgets(
     'iOS: TerminalPage requestSnapToBottom when pixels == maxScrollExtent == 0 re-arms follow for subsequent replay',
     (tester) async {
-      final prevWakelock = WakelockPlusPlatformInterface.instance;
-      WakelockPlusPlatformInterface.instance = _NoopWakelock();
-      addTearDown(() => WakelockPlusPlatformInterface.instance = prevWakelock);
+      addTearDown(installNoopWakelock());
 
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
@@ -888,10 +703,7 @@ void main() {
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
     },
   );
 
@@ -901,7 +713,7 @@ void main() {
       final box = _VtBox();
       addTearDown(box.dispose);
       final terminal = box.terminal;
-      box.writeLines( 120, prefix: 'prelayout');
+      box.writeLines(120, prefix: 'prelayout');
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
       final viewKey = GlobalKey<VtTerminalViewState>();
@@ -948,41 +760,21 @@ void main() {
       expect(hadContentDimensions, isFalse);
       expect(scrollController.position.hasContentDimensions, isTrue);
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
     },
   );
 
   testWidgets(
     'iOS: chunked ?2026h CSI 3 J + 2 J redraw during keyboard resize never flashes top of buffer',
     (tester) async {
-      final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-      
-      box.writeLines( 120, prefix: 'before');
-      final scrollController = ScrollController();
-      addTearDown(scrollController.dispose);
-      final heightNotifier = ValueNotifier<double>(600);
-      addTearDown(heightNotifier.dispose);
-
-      await tester.pumpWidget(
-        ValueListenableBuilder<double>(
-          valueListenable: heightNotifier,
-          builder: (_, height, _) => wrapIos(
-            VtTerminalView(
-              terminal,
-              repaint: box.repaint,
-              scrollController: scrollController,
-              readOnly: true,
-            ),
-            height: height,
-          ),
-        ),
+      final surface = await pumpVtSurface(
+        tester,
+        lines: 120,
+        prefix: 'before',
+        height: 600,
+        resizable: true,
       );
-      await tester.pump();
+      final scrollController = surface.scrollController;
 
       final initialMax = scrollController.position.maxScrollExtent;
       expect(initialMax, greaterThan(0));
@@ -994,18 +786,15 @@ void main() {
       for (var i = 0; i < 15; i++) {
         topChunk.write('after-$i\r\n');
       }
-      box.write(topChunk.toString());
+      surface.box.write(topChunk.toString());
       await tester.pump();
 
       // Viewport shrinks mid-sync (soft keyboard animating up). Buffer must
       // stay on the previous complete frame, never dropping scroll to 0.0.
-      heightNotifier.value = 320;
+      surface.heightNotifier.value = 320;
       await tester.pump();
       expect(scrollController.offset, greaterThan(initialMax));
-      expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
-      );
+      expectAtBottom(scrollController);
 
       // Chunk 2: remaining lines + ?2026l close the synchronized frame.
       final bottomChunk = StringBuffer();
@@ -1013,16 +802,16 @@ void main() {
         bottomChunk.write('after-$i\r\n');
       }
       bottomChunk.write('\x1b[?2026l');
-      box.write(bottomChunk.toString());
+      surface.box.write(bottomChunk.toString());
       await tester.pump();
 
-      expect(terminal.isModeEnabled(TerminalMode.synchronizedOutput), isFalse);
-      expect(scrollController.position.maxScrollExtent, greaterThan(0));
       expect(
-        scrollController.offset,
-        closeTo(scrollController.position.maxScrollExtent, 0.5),
+        surface.terminal.isModeEnabled(TerminalMode.synchronizedOutput),
+        isFalse,
       );
-      final vp = VtViewport(terminal: terminal);
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expectAtBottom(scrollController);
+      final vp = VtViewport(terminal: surface.terminal);
       addTearDown(vp.dispose);
       final visible = vp.update().viewportRows.map((r) => r.text.trim()).toList();
       expect(visible, contains('after-119'));
@@ -1033,44 +822,26 @@ void main() {
     testWidgets(
       'sparse main buffer does not scroll past content into trailing blank rows when keyboard shrinks viewport',
       (tester) async {
-        final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-        final scrollController = ScrollController();
-        addTearDown(scrollController.dispose);
-        final heightNotifier = ValueNotifier<double>(600);
-        addTearDown(heightNotifier.dispose);
-
-        await tester.pumpWidget(
-          ValueListenableBuilder<double>(
-            valueListenable: heightNotifier,
-            builder: (_, height, _) => wrapIos(
-              VtTerminalView(
-                terminal,
-                repaint: box.repaint,
-                scrollController: scrollController,
-                lockMainBufferHeight: true,
-                readOnly: true,
-              ),
-              height: height,
-            ),
-          ),
+        final surface = await pumpVtSurface(
+          tester,
+          height: 600,
+          resizable: true,
+          lockMainBufferHeight: true,
         );
-        await tester.pump();
 
         // Only 4 lines written at the top of a tall screen; rows below are blank.
-        box.writeLines( 4, prefix: 'prompt');
+        surface.box.writeLines(4, prefix: 'prompt');
         await tester.pump();
-        final fullRows = terminal.rows;
+        final fullRows = surface.terminal.rows;
         expect(fullRows, greaterThan(15));
 
         // Keyboard pops up (height shrinks to ~10 rows). Rows stay locked, and
         // scrollOffset stays at 0.0 so the prompt at the top remains visible.
-        heightNotifier.value = 260;
+        surface.heightNotifier.value = 260;
         await tester.pump();
-        expect(terminal.rows, fullRows);
-        expect(scrollController.offset, 0.0);
-        expect(scrollController.position.maxScrollExtent, 0.0);
+        expect(surface.terminal.rows, fullRows);
+        expect(surface.scrollController.offset, 0.0);
+        expect(surface.scrollController.position.maxScrollExtent, 0.0);
       },
     );
 
@@ -1146,99 +917,66 @@ void main() {
     testWidgets(
       'increasing textStyle line height with unchanged cols still shrinks rows',
       (tester) async {
-        final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-        final scrollController = ScrollController();
-        addTearDown(scrollController.dispose);
         final lineHeightNotifier = ValueNotifier<double>(1.0);
         addTearDown(lineHeightNotifier.dispose);
 
-        await tester.pumpWidget(
-          ValueListenableBuilder<double>(
-            valueListenable: lineHeightNotifier,
-            builder: (_, lineHeight, _) => wrapIos(
-              VtTerminalView(
-                terminal,
-                repaint: box.repaint,
-                scrollController: scrollController,
-                lockMainBufferHeight: true,
-                textStyle: TerminalStyle(fontSize: 13, height: lineHeight),
-                readOnly: true,
-              ),
-              height: 600,
-            ),
-          ),
+        final surface = await pumpVtSurface(
+          tester,
+          height: 600,
+          lockMainBufferHeight: true,
+          rebuildOn: lineHeightNotifier,
+          textStyleBuilder: () =>
+              TerminalStyle(fontSize: 13, height: lineHeightNotifier.value),
         );
-        await tester.pump();
 
-        final initialCols = terminal.cols;
-        final initialRows = terminal.rows;
+        final initialCols = surface.terminal.cols;
+        final initialRows = surface.terminal.rows;
 
         // Doubling line height leaves cols identical but halves visible rows.
         lineHeightNotifier.value = 2.0;
         await tester.pump();
-        expect(terminal.cols, initialCols);
-        expect(terminal.rows, lessThan(initialRows));
+        expect(surface.terminal.cols, initialCols);
+        expect(surface.terminal.rows, lessThan(initialRows));
       },
     );
 
     testWidgets(
       'scrollback with cleared viewport stays reachable without scrolling into blank trailing rows',
       (tester) async {
-        final box = _VtBox();
-      addTearDown(box.dispose);
-      final terminal = box.terminal;
-        final scrollController = ScrollController();
-        addTearDown(scrollController.dispose);
-        final heightNotifier = ValueNotifier<double>(600);
-        addTearDown(heightNotifier.dispose);
-
-        await tester.pumpWidget(
-          ValueListenableBuilder<double>(
-            valueListenable: heightNotifier,
-            builder: (_, height, _) => wrapIos(
-              VtTerminalView(
-                terminal,
-                repaint: box.repaint,
-                scrollController: scrollController,
-                lockMainBufferHeight: true,
-                readOnly: true,
-              ),
-              height: height,
-            ),
-          ),
+        final surface = await pumpVtSurface(
+          tester,
+          height: 600,
+          resizable: true,
+          lockMainBufferHeight: true,
         );
-        await tester.pump();
 
-        box.writeLines( 100, prefix: 'hist');
+        surface.box.writeLines(100, prefix: 'hist');
         // Clear visible viewport and home cursor while keeping scrollback intact.
-        box.write('\x1b[2J\x1b[Hprompt> ');
+        surface.box.write('\x1b[2J\x1b[Hprompt> ');
         await tester.pump();
 
-        final fullRows = terminal.rows;
-        final scrollBackLines = terminal.scrollbackRows;
+        final fullRows = surface.terminal.rows;
+        final scrollBackLines = surface.terminal.scrollbackRows;
         expect(scrollBackLines, greaterThan(0));
 
         // Keyboard shrinks viewport: rows stay locked, scrollback stays
         // reachable, and maxScrollExtent stops at the prompt line instead of
         // including trailing blank viewport rows.
-        heightNotifier.value = 300;
+        surface.heightNotifier.value = 300;
         await tester.pump();
-        expect(terminal.rows, fullRows);
-        expect(scrollController.position.maxScrollExtent, greaterThan(0));
+        expect(surface.terminal.rows, fullRows);
         expect(
-          scrollController.offset,
-          closeTo(scrollController.position.maxScrollExtent, 0.5),
+          surface.scrollController.position.maxScrollExtent,
+          greaterThan(0),
         );
+        expectAtBottom(surface.scrollController);
         final viewState = tester.state<VtTerminalViewState>(
           find.byType(VtTerminalView),
         );
         final fullTerminalExtent =
-            terminal.totalRows * viewState.cellSize.height -
-            300;
+            surface.terminal.totalRows * viewState.cellSize.height - 300;
         expect(
-          scrollController.position.maxScrollExtent,
+          surface.scrollController.position.maxScrollExtent,
           lessThan(fullTerminalExtent - viewState.cellSize.height),
         );
       },
@@ -1248,65 +986,40 @@ void main() {
       'fresh non-const TerminalStyle on every keyboard rebuild does not reset locked rows, while real fontSize change still resizes',
       (tester) async {
         final resizes = <(int, int)>[];
-        final box = _VtBox();
-        addTearDown(box.dispose);
-        final terminal = box.terminal;
-        
-        box.writeLines( 120);
-        final scrollController = ScrollController();
-        addTearDown(scrollController.dispose);
-        final heightNotifier = ValueNotifier<double>(600);
-        addTearDown(heightNotifier.dispose);
         final fontSizeNotifier = ValueNotifier<double>(13.0);
         addTearDown(fontSizeNotifier.dispose);
 
-        await tester.pumpWidget(
-          ValueListenableBuilder<double>(
-            valueListenable: heightNotifier,
-            builder: (_, height, _) => ValueListenableBuilder<double>(
-              valueListenable: fontSizeNotifier,
-              builder: (_, fontSize, _) => wrapIos(
-                VtTerminalView(
-                  terminal,
-                  repaint: box.repaint,
-                  scrollController: scrollController,
-                  lockMainBufferHeight: true,
-                  onResize: (w, h, _, _) => resizes.add((w, h)),
-                  // Intentionally non-const, matching TerminalSurface.build():
-                  // each keyboard animation frame allocates a fresh instance.
-                  textStyle: TerminalStyle(
-                    fontSize: fontSize,
-                  ),
-                  readOnly: true,
-                ),
-                height: height,
-              ),
-            ),
-          ),
+        final surface = await pumpVtSurface(
+          tester,
+          lines: 120,
+          height: 600,
+          resizable: true,
+          lockMainBufferHeight: true,
+          onResize: (w, h, _, _) => resizes.add((w, h)),
+          rebuildOn: fontSizeNotifier,
+          // Intentionally non-const, matching TerminalSurface.build():
+          // each keyboard animation frame allocates a fresh instance.
+          textStyleBuilder: () => TerminalStyle(fontSize: fontSizeNotifier.value),
         );
-        await tester.pump();
 
         expect(resizes.length, 1);
         final (initialCols, initialRows) = resizes.single;
 
         // Simulate multi-frame iOS keyboard animation and compose shrink up and down.
         for (final h in [520.0, 420.0, 320.0, 260.0, 320.0, 420.0, 520.0, 600.0]) {
-          heightNotifier.value = h;
+          surface.heightNotifier.value = h;
           await tester.pump();
           expect(resizes, [(initialCols, initialRows)]);
-          expect(terminal.rows, initialRows);
-          expect(
-            scrollController.offset,
-            closeTo(scrollController.position.maxScrollExtent, 0.5),
-          );
+          expect(surface.terminal.rows, initialRows);
+          expectAtBottom(surface.scrollController);
         }
 
         // A real fontSize change must still invalidate the lock and resize.
         fontSizeNotifier.value = 16.0;
         await tester.pump();
         expect(resizes.length, 2);
-        expect(terminal.cols, lessThan(initialCols));
-        expect(terminal.rows, lessThan(initialRows));
+        expect(surface.terminal.cols, lessThan(initialCols));
+        expect(surface.terminal.rows, lessThan(initialRows));
       },
     );
   });

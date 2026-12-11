@@ -5,12 +5,10 @@ import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/core/domain/alert_id.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
-import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
-import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -66,36 +64,6 @@ class _GatedPushService extends FakePushService {
     }
     return super.drainDeliveredAlerts();
   }
-}
-
-class _NoopPushRelayClient implements PushRelayClient {
-  @override
-  Future<void> registerToken({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-    String platform = 'ios',
-    required String env,
-    required String token,
-  }) async {}
-
-  @override
-  Future<void> unregister({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) async {}
-
-  @override
-  Future<void> registerLiveActivity({
-    required RoomIdentity identity,
-    required RelayConfig relay,
-    required bool enabled,
-    String? platform,
-    String? env,
-    String? startToken,
-    String? updateToken,
-    bool clearUpdateToken = false,
-    bool armed = false,
-  }) async {}
 }
 
 final _baseNow = DateTime.utc(2026, 12, 6, 12);
@@ -235,7 +203,7 @@ void main() {
       if (pushService != null) {
         pushController = PushController(
           pushService: pushService,
-          relayClient: _NoopPushRelayClient(),
+          relayClient: NoopPushRelayClient(),
           roomController: roomController,
         );
         addTearDown(() {

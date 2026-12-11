@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:ffi';
-import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,85 +16,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/main.dart';
 
 import 'support/test_doubles.dart';
-
-class _RecordingDialProbeBackend implements TunnDialBackend {
-  _RecordingDialProbeBackend(this.events);
-
-  final List<String> events;
-  final List<String> probedIds = <String>[];
-
-  @override
-  void probe(String id) {
-    probedIds.add(id);
-    events.add('dial_probe:$id');
-  }
-
-  @override
-  String resetRelay() {
-    events.add('relay_reset');
-    return '{"ok":true}';
-  }
-
-  @override
-  String start({
-    required String relay,
-    required String target,
-    required String port,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required int dartPort,
-    required Pointer<Void> dartApi,
-  }) => throw UnimplementedError();
-
-  @override
-  int write(String id, Uint8List data) => throw UnimplementedError();
-
-  @override
-  void stop(String id) => throw UnimplementedError();
-
-  @override
-  String netcheck(String relay) => throw UnimplementedError();
-
-  @override
-  String roomInfo({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) => throw UnimplementedError();
-
-  @override
-  String ping({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) => throw UnimplementedError();
-
-  @override
-  String relayExec({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String cmd,
-  }) => throw UnimplementedError();
-
-  @override
-  String roomWatchStart({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required int port,
-    required Pointer<Void> dartApi,
-  }) => throw UnimplementedError();
-
-  @override
-  void roomWatchStop(String id) => throw UnimplementedError();
-}
 
 void main() {
   const testRoom = RoomInfo(
@@ -435,11 +354,15 @@ void main() {
     'foreground resume invokes dialLibrary.probe("") after resetRelay, while transient inactive -> resumed does not',
     (tester) async {
       final dialEvents = <String>[];
-      final dialBackend = _RecordingDialProbeBackend(dialEvents);
+      final dialBackend = FakeTunnDialBackend(
+        '{}',
+        onProbe: (id) => dialEvents.add('dial_probe:$id'),
+        onResetRelay: () => dialEvents.add('relay_reset'),
+      );
       final h = await pumpTunnApp(tester, dialLibrary: dialBackend);
       h.events.clear();
       dialEvents.clear();
-      dialBackend.probedIds.clear();
+      dialBackend.probes.clear();
 
       // Transient inactive -> resumed must NOT probe dial sessions.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
@@ -447,7 +370,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await settle(tester);
 
-      expect(dialBackend.probedIds, isEmpty);
+      expect(dialBackend.probes, isEmpty);
       expect(h.events, isEmpty);
       expect(dialEvents, isEmpty);
 
@@ -460,7 +383,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await settle(tester);
 
-      expect(dialBackend.probedIds, ['']);
+      expect(dialBackend.probes, ['']);
       final resetIdx = dialEvents.indexOf('relay_reset');
       final probeIdx = dialEvents.indexOf('dial_probe:');
       expect(resetIdx, greaterThanOrEqualTo(0));

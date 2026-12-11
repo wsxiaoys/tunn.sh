@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
@@ -9,8 +8,6 @@ import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -18,23 +15,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_blocked_pill.dart';
 
 import '../support/test_doubles.dart';
-
-class _NamedHostTerminalRepository implements SshTerminalRepository {
-  _NamedHostTerminalRepository(this.sessionsByNode);
-
-  final Map<String, ControllableAuxSession> sessionsByNode;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    return sessionsByNode[host.name] ?? FakeTerminalSession();
-  }
-}
 
 void main() {
   Future<void> settle(WidgetTester tester) async {
@@ -157,10 +137,10 @@ void main() {
       );
       addTearDown(roomController.dispose);
 
-      final terminalRepo = _NamedHostTerminalRepository({
-        'laptop': laptopAux,
-        'server': serverAux,
-      });
+      final terminalRepo = MapTerminalRepository(
+        {'laptop': laptopAux, 'server': serverAux},
+        byName: true,
+      );
       final workspace = TerminalWorkspaceController(terminalRepo);
       addTearDown(workspace.dispose);
 

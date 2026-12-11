@@ -21,10 +21,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
-import 'tunn_dial_test.dart';
 
 /// The embedded dial bridge detaches its transport on a drop but holds the
 /// session in the resume engine, so the terminal must show a non-destructive
@@ -34,9 +32,7 @@ void main() {
   const routeKind = TunnelRouteKind.peerRelay;
   const rtt = Duration(milliseconds: 7);
 
-  setUpAll(() {
-    WakelockPlusPlatformInterface.instance = _NoopWakelock();
-  });
+  setUpAll(installNoopWakelock);
 
   Future<
     ({
@@ -711,12 +707,4 @@ class _HungShellSshClient implements SSHClient {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
 }

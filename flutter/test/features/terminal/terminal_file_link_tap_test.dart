@@ -4,15 +4,9 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -23,68 +17,6 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface
 import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
-
-class _AuxTerminalSession extends TrackableTerminalSession
-    implements SshSessionAux {
-  _AuxTerminalSession(this._sftp, {this.initialCwd});
-
-  final SftpSession _sftp;
-  final String? initialCwd;
-
-  @override
-  Future<TermState?> fetchState() async {
-    final cwd = initialCwd;
-    if (cwd == null) {
-      return null;
-    }
-    return TermState(
-      cwd: cwd,
-      muxer: 'herdr',
-      tabs: [TerminalTab(id: '1', title: 'shell', cwd: cwd, active: true)],
-    );
-  }
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async => null;
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-
-  @override
-  Future<SftpSession> openSftp() async => _sftp;
-}
-
-class _HangingTerminalRepository implements SshTerminalRepository {
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) => Completer<SshTerminalSession>().future;
-}
 
 SftpEntry _dir(String path, String name) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.directory);
@@ -101,7 +33,7 @@ void main() {
   Future<({
     TerminalWorkspaceController workspace,
     TerminalSessionController controller,
-    _AuxTerminalSession wire,
+    ControllableAuxSession wire,
   })> pumpPage(
     WidgetTester tester, {
     required FakeSftpSession sftp,
@@ -115,7 +47,19 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
     }
-    final wire = _AuxTerminalSession(sftp, initialCwd: cwd);
+    final wire = ControllableAuxSession(
+      sftpSession: sftp,
+      state: cwd == null
+          ? null
+          : TermState(
+              cwd: cwd,
+              muxer: 'herdr',
+              tabs: [
+                TerminalTab(id: '1', title: 'shell', cwd: cwd, active: true),
+              ],
+            ),
+      refuseTabActions: true,
+    );
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
@@ -377,7 +321,7 @@ void main() {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
-      _HangingTerminalRepository(),
+      PendingTerminalRepository(),
     );
     addTearDown(workspace.dispose);
     final controller = workspace.open(

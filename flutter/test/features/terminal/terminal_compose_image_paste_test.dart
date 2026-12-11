@@ -8,17 +8,7 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
 
 Future<Uint8List> _createTinyPng() async {
   final recorder = ui.PictureRecorder();
@@ -60,7 +50,7 @@ Future<void> _pumpUntilFound(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  WakelockPlusPlatformInterface.instance = _NoopWakelock();
+  installNoopWakelock();
 
   late Uint8List tinyPng;
 
