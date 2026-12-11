@@ -16,10 +16,10 @@ class TerminalUrlSheet extends StatelessWidget {
 
   final String url;
 
-  /// True for non-loopback links, which offer Copy, Browser (in-app), and
-  /// External (system browser, primary) on a single row; false for loopback
-  /// links, which only open in the in-app Browser or Dev Preview through the
-  /// room's SOCKS5 proxy.
+  /// True for non-loopback links, which offer Copy, External (system browser),
+  /// and Open (in-app Browser, primary when [canOpenInApp] is true) on a
+  /// single row; false for loopback links, which only open in the in-app
+  /// Browser or Dev Preview through the room's SOCKS5 proxy.
   final bool external;
 
   /// True when an in-app loopback URL should open in the in-terminal Dev
@@ -39,7 +39,7 @@ class TerminalUrlSheet extends StatelessWidget {
     final inAppIcon = preferDevPreview
         ? Icons.web_asset_rounded
         : Icons.language_rounded;
-    final inAppLabel = preferDevPreview ? 'Preview' : 'Open in Browser';
+    final inAppLabel = preferDevPreview ? 'Preview' : 'Open';
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
@@ -87,9 +87,9 @@ class TerminalUrlSheet extends StatelessWidget {
                       ),
                       onPressed: () => Navigator.of(
                         context,
-                      ).pop(TerminalUrlAction.openInApp),
-                      icon: const Icon(Icons.language_rounded, size: 18),
-                      label: const Text('Browser'),
+                      ).pop(TerminalUrlAction.openExternal),
+                      icon: const Icon(Icons.launch, size: 18),
+                      label: const Text('External'),
                     ),
                   ],
                   const SizedBox(width: 8),
@@ -99,12 +99,17 @@ class TerminalUrlSheet extends StatelessWidget {
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         minimumSize: const Size(0, 40),
                       ),
-                      onPressed: () => Navigator.of(
-                        context,
-                      ).pop(TerminalUrlAction.openExternal),
-                      icon: const Icon(Icons.launch, size: 18),
-                      label: const Text(
-                        'External',
+                      onPressed: () => Navigator.of(context).pop(
+                        canOpenInApp
+                            ? TerminalUrlAction.openInApp
+                            : TerminalUrlAction.openExternal,
+                      ),
+                      icon: Icon(
+                        canOpenInApp ? Icons.language_rounded : Icons.launch,
+                        size: 18,
+                      ),
+                      label: Text(
+                        canOpenInApp ? 'Open' : 'External',
                         maxLines: 1,
                         softWrap: false,
                         overflow: TextOverflow.ellipsis,
@@ -117,8 +122,8 @@ class TerminalUrlSheet extends StatelessWidget {
               Row(
                 children: [
                   // `Copy` is sized to its own content, so the primary
-                  // `Open in Browser` / `Preview` action keeps the rest of the
-                  // row and stays on one line at a phone width.
+                  // `Open` / `Preview` action keeps the rest of the row and
+                  // stays on one line at a phone width.
                   OutlinedButton.icon(
                     onPressed: () =>
                         Navigator.of(context).pop(TerminalUrlAction.copy),
