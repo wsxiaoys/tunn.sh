@@ -201,7 +201,8 @@ class TerminalCtrlCoordinator {
 
   TerminalTab? get activeTab => activeTabIn(tabs);
 
-  bool get hasMuxer => muxer.isNotEmpty || isUsingSnapshotTabs;
+  bool get hasMuxer =>
+      muxer.isNotEmpty || isUsingSnapshotTabs || _optimisticSnapshotTabs != null;
 
   /// Whether this session is known to be backed by a multiplexer, preserved
   /// across disconnect/reconnect cycles. Prefers the latest live [TermState]
@@ -797,6 +798,12 @@ class TerminalCtrlCoordinator {
       if (!listEquals(previousTabs, tabs)) {
         changed = true;
       }
+    } else if (_optimisticSnapshotTabs != null) {
+      // Seed `_tabs` behind the in-flight snapshot overlay so that if a stale
+      // poll or earlier pipelined reply flips `isUsingSnapshotTabs` to false
+      // and the last action subsequently rolls back (`_optimisticSnapshotTabs`
+      // cleared), `tabs` falls back to live `_tabs` instead of `[]`.
+      _tabs = state.tabs;
     }
     if (wasUsingSnapshot != isUsingSnapshotTabs) {
       changed = true;

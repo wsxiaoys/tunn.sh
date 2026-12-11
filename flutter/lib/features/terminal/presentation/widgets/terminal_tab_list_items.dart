@@ -122,7 +122,8 @@ class TerminalTabListView extends StatelessWidget {
                                     ? group.label
                                     : group.workspace)
                               : '',
-                          confirmCloseBeforeDismiss: session.isCtrlDegraded,
+                          confirmCloseBeforeDismiss:
+                              session.isCtrlDegraded || !session.isConnected,
                           onSelect: () => onSelectTab(tab),
                           onClose: () => onCloseTab(tab.id),
                         ),

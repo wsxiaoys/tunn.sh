@@ -1228,6 +1228,109 @@ void main() {
         expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
       },
     );
+
+    test(
+      'stale initial poll landing before refused snapshot closeTab rolls back to live tabs instead of empty',
+      () async {
+        final session = _GatedAuxSession(muxer: 'herdr', tabs: _threeTabs())
+          ..holdState = true
+          ..holdTabs = true;
+        final controller = await _connectedPreLive(session);
+
+        final closeFuture = controller.closeTab('@2');
+        expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
+
+        // Initial poll lands while closeTab is still in flight (applyTabs == false),
+        // flipping isUsingSnapshotTabs to false.
+        session.releaseState();
+        await _settle();
+        expect(controller.isUsingSnapshotTabs, isFalse);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
+
+        // Now closeTab is refused and rolls back: live tabs must remain visible,
+        // never dropping to [].
+        session.releaseTab(refuse: true);
+        expect(await closeFuture, isFalse);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
+      },
+    );
+
+    test(
+      'closing the last snapshot tab empties tabs immediately and restores on refusal',
+      () async {
+        final session = _GatedAuxSession(
+          muxer: 'herdr',
+          tabs: const [TerminalTab(id: '@1', title: 'tab @1', active: true)],
+        )
+          ..holdState = true
+          ..holdTabs = true;
+        final controller = TerminalSessionController(
+          host: buildHost('optimistic-last-snapshot'),
+          repository: ImmediateTerminalRepository(session),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+          snapshotAgents: const [
+            RoomAgent(
+              tab: '@1',
+              title: 'tab @1',
+              status: AgentStatus(state: AgentState.working),
+            ),
+          ],
+        );
+        addTearDown(controller.dispose);
+        await controller.connect();
+        await _settle();
+        expect(controller.isUsingSnapshotTabs, isTrue);
+
+        final closeFuture = controller.closeTab('@1');
+        expect(controller.tabs, isEmpty);
+
+        session.releaseTab(refuse: true);
+        expect(await closeFuture, isFalse);
+        expect(controller.tabs.map((t) => t.id), ['@1']);
+      },
+    );
+
+    testWidgets(
+      'swiping a snapshot tab row while disconnected does not crash Dismissible',
+      (tester) async {
+        final session = _GatedAuxSession(muxer: 'herdr', tabs: _threeTabs());
+        final controller = TerminalSessionController(
+          host: buildHost('disconnected-snapshot'),
+          repository: ImmediateTerminalRepository(session),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+          snapshotAgents: _snapshotAgents(),
+        );
+        addTearDown(controller.dispose);
+        // Never connected: isConnected == false, isCtrlDegraded == false,
+        // isUsingSnapshotTabs == true.
+        expect(controller.isConnected, isFalse);
+        expect(controller.isCtrlDegraded, isFalse);
+        expect(controller.isUsingSnapshotTabs, isTrue);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalTabSelectorSheet(
+                session: controller,
+                palette: AppPalette.catppuccin,
+                brightness: Brightness.dark,
+              ),
+            ),
+          ),
+        );
+
+        await tester.drag(
+          find.byKey(terminalTabRowKey('@2')),
+          const Offset(-500, 0),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(terminalTabRowKey('@2')), findsOneWidget);
+      },
+    );
   });
 }
 
