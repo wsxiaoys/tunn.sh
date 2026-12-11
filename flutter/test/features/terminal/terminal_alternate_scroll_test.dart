@@ -484,13 +484,96 @@ void main() {
       expect(harness.wire.sent, isEmpty);
 
       // Three rows of the opposite direction: the carried +2 must not absorb
-      // one of them, so a wheel-down goes out immediately (button 65) at the
-      // cell the pointer ends on (down 2 rows, up 3: row 8 -> 7, 1-based 8).
+      // two of them, leaving only a sub-notch -1 and no report. A wheel-down
+      // goes out immediately (button 65) at the cell the pointer ends on
+      // (down 2 rows, up 3: row 8 -> 7, 1-based 8).
       await gesture.moveBy(Offset(0, -cellHeight * 3));
       await tester.pump();
       expect(sentStrings(harness.wire), ['\x1b[<65;5;8M']);
 
       await gesture.up();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'an undecided sub-slop drag sends no arrow before the axis is locked',
+    (tester) async {
+      final harness = await pumpSurface(
+        tester,
+        hostId: 'alt-scroll-subslog-arrows',
+      );
+      harness.controller.writeTerminal(enterAltScreen);
+      await tester.pump();
+
+      final cellHeight = harness.cellSize.height;
+      // The case only exists because a cell (13pt font) is shorter than the
+      // touch slop: a drag can carry a full row of vertical travel while its
+      // total travel is still inside the slop.
+      expect(cellHeight, lessThan(kTouchSlop));
+      final start = globalCenterOfCell(
+        harness.viewBox,
+        harness.padding,
+        harness.cellSize,
+        4,
+        2,
+      );
+
+      final gesture = await tester.startGesture(start);
+      await gesture.moveBy(Offset(2, (cellHeight + kTouchSlop) / 2));
+      await tester.pump();
+      expect(harness.wire.sent, isEmpty);
+
+      // Then horizontal, past the slop: abandoned for good, still silent.
+      await gesture.moveBy(const Offset(40, 0));
+      await tester.pump();
+      await gesture.moveBy(Offset(0, cellHeight * 6));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(harness.wire.sent, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'an abandoned drag leaves no row behind for the next gesture',
+    (tester) async {
+      final harness = await pumpSurface(
+        tester,
+        hostId: 'alt-scroll-subslog-mouse',
+      );
+      harness.controller.writeTerminal(
+        '$enterAltScreen$enableMouseTracking$enableSgrMouse',
+      );
+      await tester.pump();
+
+      final cellHeight = harness.cellSize.height;
+      final start = globalCenterOfCell(
+        harness.viewBox,
+        harness.padding,
+        harness.cellSize,
+        4,
+        2,
+      );
+
+      // A sub-slop drag with a full row of vertical travel, abandoned sideways.
+      final abandoned = await tester.startGesture(start);
+      await abandoned.moveBy(Offset(2, (cellHeight + kTouchSlop) / 2));
+      await tester.pump();
+      await abandoned.moveBy(const Offset(40, 0));
+      await tester.pump();
+      await abandoned.up();
+      await tester.pumpAndSettle();
+      expect(harness.wire.sent, isEmpty);
+
+      // Two rows afterwards are still below a notch, so nothing goes out: had
+      // the abandoned drag left its row behind, this would already report a
+      // wheel-up.
+      final next = await tester.startGesture(start);
+      await next.moveBy(Offset(0, cellHeight * 2));
+      await tester.pump();
+      expect(harness.wire.sent, isEmpty);
+      await next.up();
       await tester.pumpAndSettle();
     },
   );

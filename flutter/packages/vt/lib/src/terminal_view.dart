@@ -1766,8 +1766,8 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
   /// Drops the in-flight alternate-screen scroll: a second pointer (pinch), a
   /// long-press or selection-handle drag, or a gesture whose travel turned out
-  /// horizontal. The gesture's remaining travel is then not reported as wheel
-  /// rows, and its accumulated sub-notch remainder does not leak into the next
+  /// horizontal. The gesture's remaining travel is then not reported as rows,
+  /// and its accumulated sub-row pixel remainder does not leak into the next
   /// gesture.
   void _abandonAltScroll() {
     _altScrollPointer = null;
@@ -1799,18 +1799,28 @@ class VtTerminalViewState extends State<VtTerminalView> {
     }
     // Lock the axis once the travel passes the touch slop: a drag that is
     // mostly horizontal belongs to the pane (a horizontal pan, a selection),
-    // not to the remote program's scroll. Below the slop the axis is still
-    // undecided and the travel keeps accumulating, so a genuine drag keeps
-    // every pixel it travelled.
+    // not to the remote program's scroll.
+    //
+    // While the axis is still undecided the travel is only accumulated, never
+    // reported: the cell height (~16 logical px at the default font size) is
+    // smaller than kTouchSlop (18), so a mostly-horizontal drag can put more
+    // than a full row of travel on the wire before its travel crosses the slop
+    // — the row would be sent and only then abandoned. Accumulating instead
+    // keeps every pixel: a vertical lock falls through and flushes the lot in
+    // one go, a horizontal lock throws it away in _abandonAltScroll().
     if (!_altScrollAxisDecided) {
       final start = _altScrollStart;
       final travel = start == null ? Offset.zero : event.localPosition - start;
-      if (travel.distance >= kTouchSlop) {
-        _altScrollAxisDecided = true;
-        if (travel.dx.abs() > travel.dy.abs()) {
-          _abandonAltScroll();
-          return;
+      if (travel.distance < kTouchSlop) {
+        if (widget.onAlternateScroll != null && _isUsingAltBuffer) {
+          _altScrollPixelRemainder += event.delta.dy;
         }
+        return;
+      }
+      _altScrollAxisDecided = true;
+      if (travel.dx.abs() > travel.dy.abs()) {
+        _abandonAltScroll();
+        return;
       }
     }
     _emitAlternateScrollDelta(event.delta.dy, event.localPosition);
