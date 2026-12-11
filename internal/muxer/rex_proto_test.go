@@ -906,6 +906,41 @@ func TestRexControlLargeResponseConcurrentAndPing(t *testing.T) {
 	}
 }
 
+func rexWelcomeFrame(nonce uint64) []byte {
+	welcome := make([]byte, 32)
+	welcome[0] = 0x81
+	binary.LittleEndian.PutUint64(welcome[24:32], nonce)
+	return welcome
+}
+
+func rexFinishSnapshot(trailing ...byte) []byte {
+	snap := make([]byte, 20, 20+len(trailing))
+	copy(snap[:8], rexSnapshotMagic)
+	binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
+	binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
+	return append(snap, trailing...)
+}
+
+func setRexAPCDataHandler(t *testing.T, fs *muxertest.FakeRexServer, nonce uint64, initialPayload string) chan<- string {
+	t.Helper()
+	apcCh := make(chan string, 4)
+	fs.SetDataHandler(func(c *websocket.Conn) {
+		ctx := context.Background()
+		if _, _, err := c.Read(ctx); err != nil {
+			return
+		}
+		_ = c.Write(ctx, websocket.MessageBinary, rexWelcomeFrame(nonce))
+		_ = c.Write(ctx, websocket.MessageBinary, rexFinishSnapshot([]byte(initialPayload)...))
+		for msg := range apcCh {
+			if err := c.Write(ctx, websocket.MessageBinary, []byte(msg)); err != nil {
+				return
+			}
+		}
+	})
+	t.Cleanup(func() { close(apcCh) })
+	return apcCh
+}
+
 // TestRexStreamDynamicOwnership verifies request-mode attach, dynamic owning
 // updates from resize APCs, bare focus-out (\x1b[O) not stealing ownership,
 // real input taking ownership, Focus/Blur, and Close disowning before detach.
@@ -920,32 +955,8 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 	})
 
 	const testNonce uint64 = 1234567890
-	apcCh := make(chan string, 4)
-	fs.SetDataHandler(func(c *websocket.Conn) {
-		ctx := context.Background()
-		_, _, err := c.Read(ctx)
-		if err != nil {
-			return
-		}
-		welcome := make([]byte, 32)
-		welcome[0] = 0x81
-		binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
-		_ = c.Write(ctx, websocket.MessageBinary, welcome)
-
-		snap := make([]byte, 20)
-		copy(snap[:8], rexSnapshotMagic)
-		binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
-		binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
-		initAPC := "\x1b_rex1;1234567890;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
-		_ = c.Write(ctx, websocket.MessageBinary, append(snap, initAPC...))
-
-		for msg := range apcCh {
-			if err := c.Write(ctx, websocket.MessageBinary, []byte(msg)); err != nil {
-				return
-			}
-		}
-	})
-	defer close(apcCh)
+	initAPC := "\x1b_rex1;1234567890;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
+	apcCh := setRexAPCDataHandler(t, fs, testNonce, initAPC)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1123,31 +1134,8 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 	})
 
 	const testNonce uint64 = 42424242
-	apcCh := make(chan string, 4)
-	fs.SetDataHandler(func(c *websocket.Conn) {
-		ctx := context.Background()
-		if _, _, err := c.Read(ctx); err != nil {
-			return
-		}
-		welcome := make([]byte, 32)
-		welcome[0] = 0x81
-		binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
-		_ = c.Write(ctx, websocket.MessageBinary, welcome)
-
-		snap := make([]byte, 20)
-		copy(snap[:8], rexSnapshotMagic)
-		binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
-		binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
-		initAPC := "\x1b_rex1;42424242;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
-		_ = c.Write(ctx, websocket.MessageBinary, append(snap, initAPC...))
-
-		for msg := range apcCh {
-			if err := c.Write(ctx, websocket.MessageBinary, []byte(msg)); err != nil {
-				return
-			}
-		}
-	})
-	defer close(apcCh)
+	initAPC := "\x1b_rex1;42424242;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
+	apcCh := setRexAPCDataHandler(t, fs, testNonce, initAPC)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1353,18 +1341,11 @@ func TestRexStreamReplayDeduplication(t *testing.T) {
 		if err != nil {
 			return
 		}
-		welcome := make([]byte, 32)
-		welcome[0] = 0x81
-		binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
-		_ = c.Write(ctx, websocket.MessageBinary, welcome)
+		_ = c.Write(ctx, websocket.MessageBinary, rexWelcomeFrame(testNonce))
 
-		snap := make([]byte, 20)
-		copy(snap[:8], rexSnapshotMagic)
-		binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
-		binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
 		initAPC := "\x1b_rex1;987654321;{\"type\":\"resize\",\"cols\":80,\"rows\":24,\"owner\":null}\x1b\\"
 		// Send snapshot + initial resize APC + pre-format duplicate live bytes.
-		_ = c.Write(ctx, websocket.MessageBinary, append(append(snap, initAPC...), "PRE_FORMAT_DUP\r\n"...))
+		_ = c.Write(ctx, websocket.MessageBinary, rexFinishSnapshot([]byte(initAPC+"PRE_FORMAT_DUP\r\n")...))
 
 		<-postFormatCh
 		_ = c.Write(ctx, websocket.MessageBinary, []byte("POST_FORMAT_LIVE\r\n"))
@@ -1464,10 +1445,7 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 			if err != nil {
 				return
 			}
-			welcome := make([]byte, 32)
-			welcome[0] = 0x81
-			binary.LittleEndian.PutUint64(welcome[24:32], 42)
-			_ = c.Write(ctx, websocket.MessageBinary, welcome)
+			_ = c.Write(ctx, websocket.MessageBinary, rexWelcomeFrame(42))
 			_ = c.Close(rexDataCloseBlockClosed, "block closed")
 		})
 
@@ -1504,11 +1482,7 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 		}
 		const testNonce uint64 = 777777
 
-		snap := make([]byte, 20)
-		copy(snap[:8], rexSnapshotMagic)
-		binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
-		binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
-		firstPayload := append(snap, "BEFORE_DROP"...)
+		firstPayload := rexFinishSnapshot([]byte("BEFORE_DROP")...)
 
 		var mu sync.Mutex
 		var sawResumeFrame []byte
@@ -1523,10 +1497,8 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 			if err != nil {
 				return
 			}
-			welcome := make([]byte, 32)
-			welcome[0] = 0x81
+			welcome := rexWelcomeFrame(testNonce)
 			copy(welcome[1:17], wantToken[:])
-			binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
 			_ = c.Write(ctx, websocket.MessageBinary, welcome)
 
 			if num == 1 {
@@ -1586,30 +1558,8 @@ func TestRexStreamKeepSizeReleaseSizeAndCurrentSize(t *testing.T) {
 	})
 
 	const testNonce uint64 = 987654321
-	snap := make([]byte, 20)
-	copy(snap[:8], rexSnapshotMagic)
-	binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
-	binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
 	initAPC := "\x1b_rex1;987654321;{\"type\":\"resize\",\"cols\":180,\"rows\":48,\"owner\":\"client:desktop\"}\x1b\\"
-
-	fs.SetDataHandler(func(c *websocket.Conn) {
-		ctx := context.Background()
-		_, _, err := c.Read(ctx)
-		if err != nil {
-			return
-		}
-		welcome := make([]byte, 32)
-		welcome[0] = 0x81
-		binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
-		_ = c.Write(ctx, websocket.MessageBinary, welcome)
-		_ = c.Write(ctx, websocket.MessageBinary, append(snap, []byte(initAPC+"ready")...))
-		// Keep connection open until client closes.
-		for {
-			if _, _, err := c.Read(ctx); err != nil {
-				return
-			}
-		}
-	})
+	setRexAPCDataHandler(t, fs, testNonce, initAPC+"ready")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

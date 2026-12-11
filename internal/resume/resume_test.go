@@ -3406,6 +3406,127 @@ func (c *delayedPipeConn) SetReadDeadline(t time.Time) error {
 }
 func (c *delayedPipeConn) SetWriteDeadline(time.Time) error { return nil }
 
+type synctestHarness struct {
+	t       *testing.T
+	m       *Manager
+	cl      *Client
+	sc      net.Conn
+	ctx     context.Context
+	cancel  context.CancelFunc
+	runDone chan error
+	serveWG sync.WaitGroup
+	mu      sync.Mutex
+	conns   []net.Conn
+}
+
+func newSynctestHarness(t *testing.T) *synctestHarness {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	return &synctestHarness{
+		t:       t,
+		m:       NewManager(ServerDefaults()),
+		ctx:     ctx,
+		cancel:  cancel,
+		runDone: make(chan error, 1),
+	}
+}
+
+func (h *synctestHarness) track(conns ...net.Conn) {
+	h.mu.Lock()
+	h.conns = append(h.conns, conns...)
+	h.mu.Unlock()
+}
+
+func (h *synctestHarness) serve(s net.Conn) {
+	h.track(s)
+	h.serveWG.Add(1)
+	go func() {
+		defer h.serveWG.Done()
+		_ = h.m.Serve(s)
+	}()
+}
+
+func (h *synctestHarness) newClient(dial DialFunc, cfg Config) *Client {
+	h.t.Helper()
+	cl, err := NewClient(dial, cfg)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.cl = cl
+	return cl
+}
+
+func (h *synctestHarness) run() {
+	go func() { h.runDone <- h.cl.Run(h.ctx) }()
+}
+
+func (h *synctestHarness) waitReady() {
+	h.t.Helper()
+	select {
+	case <-h.cl.Ready():
+	case <-time.After(2 * time.Second):
+		h.t.Fatal("client never became ready")
+	}
+}
+
+func (h *synctestHarness) accept() net.Conn {
+	h.t.Helper()
+	sc, err := h.m.Accept()
+	if err != nil {
+		h.t.Fatalf("m.Accept: %v", err)
+	}
+	h.sc = sc
+	return sc
+}
+
+func (h *synctestHarness) start(dial DialFunc, cfg Config) {
+	h.t.Helper()
+	h.newClient(dial, cfg)
+	h.run()
+	h.waitReady()
+	h.accept()
+}
+
+func (h *synctestHarness) confirmOpen() {
+	h.t.Helper()
+	if _, err := h.sc.Write([]byte("ok")); err != nil {
+		h.t.Fatalf("server write: %v", err)
+	}
+	if got := string(readN(h.t, h.cl.Conn(), 2)); got != "ok" {
+		h.t.Fatalf("client read = %q, want %q", got, "ok")
+	}
+}
+
+func (h *synctestHarness) close() {
+	if h.sc != nil {
+		_ = h.sc.Close()
+	}
+	h.cancel()
+	if h.cl != nil {
+		_ = h.cl.Close()
+		<-h.runDone
+	}
+	h.mu.Lock()
+	conns := h.conns
+	h.conns = nil
+	h.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	h.serveWG.Wait()
+	_ = h.m.Close()
+}
+
+func oneShotDial(c net.Conn) DialFunc {
+	var dialed atomic.Bool
+	return func() (net.Conn, error) {
+		if dialed.Swap(true) {
+			return nil, errors.New("unexpected redial")
+		}
+		return c, nil
+	}
+}
+
 func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 	t.Parallel()
 
@@ -3413,48 +3534,14 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			const oneWay = 50 * time.Millisecond
-			m := NewManager(ServerDefaults())
-			defer m.Close()
-
+			h := newSynctestHarness(t)
 			c, s := newDelayedPipe(oneWay)
-			serveDone := make(chan struct{})
-			go func() {
-				defer close(serveDone)
-				_ = m.Serve(s)
-			}()
-
-			var dialed atomic.Bool
-			cl, err := NewClient(func() (net.Conn, error) {
-				if dialed.Swap(true) {
-					return nil, errors.New("unexpected redial")
-				}
-				return c, nil
-			}, ClientDefaults())
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			runDone := make(chan error, 1)
-			go func() { runDone <- cl.Run(ctx) }()
-
-			select {
-			case <-cl.Ready():
-			case <-time.After(2 * time.Second):
-				t.Fatal("client never became ready")
-			}
-			sc, err := m.Accept()
-			if err != nil {
-				t.Fatalf("m.Accept: %v", err)
-			}
+			h.track(c)
+			h.serve(s)
+			h.start(oneShotDial(c), ClientDefaults())
 
 			writes := c.writesBeforeRead.Load()
-			_ = sc.Close()
-			cancel()
-			<-runDone
-			_ = c.Close()
-			_ = s.Close()
-			<-serveDone
+			h.close()
 
 			if writes != 1 {
 				t.Fatalf("open() issued %d Write calls before first Read, want 1 (coalesced magic+frameOpen)", writes)
@@ -3466,49 +3553,29 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			const oneWay = 50 * time.Millisecond
-			m := NewManager(ServerDefaults())
-			defer m.Close()
-
+			h := newSynctestHarness(t)
 			c, s := newDelayedPipe(oneWay)
-			serveDone := make(chan struct{})
-			go func() {
-				defer close(serveDone)
-				_ = m.Serve(s)
-			}()
+			h.track(c)
+			h.serve(s)
 
-			var dialed atomic.Bool
-			cl, err := NewClient(func() (net.Conn, error) {
-				if dialed.Swap(true) {
-					return nil, errors.New("unexpected redial")
-				}
-				return c, nil
-			}, ClientDefaults())
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			runDone := make(chan error, 1)
+			h.newClient(oneShotDial(c), ClientDefaults())
 			t0 := time.Now()
-			go func() { runDone <- cl.Run(ctx) }()
+			h.run()
 
 			const payload = "hello-0rtt"
 			writeErr := make(chan error, 1)
 			go func() {
 				select {
-				case <-cl.Ready():
-				case <-ctx.Done():
-					writeErr <- ctx.Err()
+				case <-h.cl.Ready():
+				case <-h.ctx.Done():
+					writeErr <- h.ctx.Err()
 					return
 				}
-				_, werr := cl.Conn().Write([]byte(payload))
+				_, werr := h.cl.Conn().Write([]byte(payload))
 				writeErr <- werr
 			}()
 
-			sc, err := m.Accept()
-			if err != nil {
-				t.Fatalf("m.Accept: %v", err)
-			}
+			sc := h.accept()
 			buf := make([]byte, len(payload))
 			if _, err := io.ReadFull(sc, buf); err != nil {
 				t.Fatalf("server read: %v", err)
@@ -3522,12 +3589,7 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 				t.Fatalf("server got %q, want %q", string(buf), payload)
 			}
 
-			_ = sc.Close()
-			cancel()
-			<-runDone
-			_ = c.Close()
-			_ = s.Close()
-			<-serveDone
+			h.close()
 
 			t.Logf("0-RTT pipelined payload arrived at server in %s (oneWay=%s)", elapsed, oneWay)
 			if elapsed >= 100*time.Millisecond {
@@ -3540,8 +3602,7 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			const oneWay = 50 * time.Millisecond
-			m := NewManager(ServerDefaults())
-			defer m.Close()
+			h := newSynctestHarness(t)
 
 			// Payload deliberately exceeds MaxBackup so this also proves
 			// sendBuf is NOT trimmed below offset 0 while awaiting frameOK.
@@ -3551,47 +3612,27 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 			ccfg.DisconnectBuf = 4096
 			ccfg.Backoff = []time.Duration{10 * time.Millisecond}
 
-			var (
-				attempt atomic.Int32
-				c1      *delayedPipeConn
-				s1      *delayedPipeConn
-				c2      *delayedPipeConn
-				s2      *delayedPipeConn
-			)
-			c1, s1 = newDelayedPipe(oneWay)
-			c2, s2 = newDelayedPipe(oneWay)
+			var attempt atomic.Int32
+			c1, s1 := newDelayedPipe(oneWay)
+			c2, s2 := newDelayedPipe(oneWay)
+			h.track(c1, s1, c2)
 
-			serve2Done := make(chan struct{})
-			cl, err := NewClient(func() (net.Conn, error) {
+			cl := h.newClient(func() (net.Conn, error) {
 				switch attempt.Add(1) {
 				case 1:
 					// Never send frameOK on transport 1; we will close c1 once
 					// the pipelined bytes have been written onto c1.
 					return c1, nil
 				case 2:
-					go func() {
-						defer close(serve2Done)
-						_ = m.Serve(s2)
-					}()
+					h.serve(s2)
 					return c2, nil
 				default:
 					return nil, errors.New("unexpected redial")
 				}
 			}, ccfg)
-			if err != nil {
-				t.Fatal(err)
-			}
 			firstSID := cl.SID()
-
-			ctx, cancel := context.WithCancel(context.Background())
-			runDone := make(chan error, 1)
-			go func() { runDone <- cl.Run(ctx) }()
-
-			select {
-			case <-cl.Ready():
-			case <-time.After(2 * time.Second):
-				t.Fatal("client never became ready")
-			}
+			h.run()
+			h.waitReady()
 
 			// Pipeline payload right behind frameOpen before frameOK arrives.
 			if _, err := cl.Conn().Write(payload); err != nil {
@@ -3621,10 +3662,7 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 			_ = s1.Close()
 
 			// Attempt 2 must rotate SID and replay all pipelined bytes from offset 0.
-			sc, err := m.Accept()
-			if err != nil {
-				t.Fatalf("m.Accept: %v", err)
-			}
+			sc := h.accept()
 			got := make([]byte, len(payload))
 			if _, err := io.ReadFull(sc, got); err != nil {
 				t.Fatalf("server read: %v", err)
@@ -3649,12 +3687,7 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 				t.Fatalf("client got %q, want %q", gotTail, tail)
 			}
 
-			_ = sc.Close()
-			cancel()
-			<-runDone
-			_ = c2.Close()
-			_ = s2.Close()
-			<-serve2Done
+			h.close()
 		})
 	})
 
@@ -3662,61 +3695,33 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			const oneWay = 50 * time.Millisecond
-			m := NewManager(ServerDefaults())
-			defer m.Close()
+			h := newSynctestHarness(t)
 
 			c1, s1 := newDelayedPipe(oneWay)
-			serve1Done := make(chan struct{})
-			go func() {
-				defer close(serve1Done)
-				_ = m.Serve(s1)
-			}()
-
-			var dialed atomic.Bool
-			cl, err := NewClient(func() (net.Conn, error) {
-				if dialed.Swap(true) {
-					return nil, errors.New("unexpected redial")
-				}
-				return c1, nil
-			}, ClientDefaults())
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			runDone := make(chan error, 1)
-			go func() { runDone <- cl.Run(ctx) }()
-
-			select {
-			case <-cl.Ready():
-			case <-time.After(2 * time.Second):
-				t.Fatal("client never became ready")
-			}
+			h.track(c1)
+			h.serve(s1)
+			h.newClient(oneShotDial(c1), ClientDefaults())
+			h.run()
+			h.waitReady()
 
 			// Immediately invoke SwapTransport before frameOK has arrived:
 			// it must wait for OPEN confirmation rather than sending REATTACH early.
 			c2, s2 := newDelayedPipe(oneWay)
-			serve2Done := make(chan struct{})
-			go func() {
-				defer close(serve2Done)
-				_ = m.Serve(s2)
-			}()
+			h.track(c2)
+			h.serve(s2)
 
 			swapDone := make(chan error, 1)
 			go func() {
-				swapDone <- cl.SwapTransport(ctx, c2)
+				swapDone <- h.cl.SwapTransport(h.ctx, c2)
 			}()
 
-			sc, err := m.Accept()
-			if err != nil {
-				t.Fatalf("m.Accept: %v", err)
-			}
+			sc := h.accept()
 			if err := <-swapDone; err != nil {
 				t.Fatalf("SwapTransport immediately after Ready: %v", err)
 			}
 
 			const msg = "after-serialized-swap"
-			if _, err := cl.Conn().Write([]byte(msg)); err != nil {
+			if _, err := h.cl.Conn().Write([]byte(msg)); err != nil {
 				t.Fatalf("client write: %v", err)
 			}
 			buf := make([]byte, len(msg))
@@ -3727,15 +3732,7 @@ func TestOpenSingleWriteAndZeroRTTPipeline(t *testing.T) {
 				t.Fatalf("server got %q, want %q", buf, msg)
 			}
 
-			_ = sc.Close()
-			cancel()
-			<-runDone
-			_ = c1.Close()
-			_ = s1.Close()
-			_ = c2.Close()
-			_ = s2.Close()
-			<-serve1Done
-			<-serve2Done
+			h.close()
 		})
 	})
 }
@@ -3748,40 +3745,11 @@ func TestSwapTransportIfRejectedDoesNotFreezeOldTransport(t *testing.T) {
 			slowOneWay = 100 * time.Millisecond
 			sendEvery  = 20 * time.Millisecond
 		)
-		m := NewManager(ServerDefaults())
-		defer m.Close()
-
+		h := newSynctestHarness(t)
 		c1, s1 := newDelayedPipe(fastOneWay)
-		s1Done := make(chan struct{})
-		go func() {
-			defer close(s1Done)
-			_ = m.Serve(s1)
-		}()
-
-		var dialed atomic.Bool
-		cl, err := NewClient(func() (net.Conn, error) {
-			if dialed.Swap(true) {
-				return nil, errors.New("unexpected redial")
-			}
-			return c1, nil
-		}, ClientDefaults())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-
-		select {
-		case <-cl.Ready():
-		case <-time.After(2 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
+		h.track(c1)
+		h.serve(s1)
+		h.start(oneShotDial(c1), ClientDefaults())
 
 		// Continuously stream 1-byte frames server -> client every 20ms.
 		stopStream := make(chan struct{})
@@ -3796,7 +3764,7 @@ func TestSwapTransportIfRejectedDoesNotFreezeOldTransport(t *testing.T) {
 				case <-stopStream:
 					return
 				case <-tk.C:
-					if _, err := sc.Write(b); err != nil {
+					if _, err := h.sc.Write(b); err != nil {
 						return
 					}
 				}
@@ -3811,7 +3779,7 @@ func TestSwapTransportIfRejectedDoesNotFreezeOldTransport(t *testing.T) {
 		readerDone := make(chan struct{})
 		go func() {
 			defer close(readerDone)
-			conn := cl.Conn()
+			conn := h.cl.Conn()
 			buf := make([]byte, 1)
 			var lastRead time.Time
 			reads := 0
@@ -3840,14 +3808,11 @@ func TestSwapTransportIfRejectedDoesNotFreezeOldTransport(t *testing.T) {
 		<-warmed
 
 		slowC, slowS := newDelayedPipe(slowOneWay)
-		s2Done := make(chan struct{})
-		go func() {
-			defer close(s2Done)
-			_ = m.Serve(slowS)
-		}()
+		h.track(slowC)
+		h.serve(slowS)
 
-		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
-		_, swapErr := cl.SwapTransportIf(sctx, slowC, func(rtt time.Duration) bool {
+		sctx, scancel := context.WithTimeout(h.ctx, 5*time.Second)
+		_, swapErr := h.cl.SwapTransportIf(sctx, slowC, func(rtt time.Duration) bool {
 			return false
 		})
 		scancel()
@@ -3857,16 +3822,8 @@ func TestSwapTransportIfRejectedDoesNotFreezeOldTransport(t *testing.T) {
 
 		close(stopStream)
 		<-writerDone
-		_ = sc.Close()
-		cancel()
-		<-runDone
+		h.close()
 		<-readerDone
-		_ = c1.Close()
-		_ = s1.Close()
-		_ = slowC.Close()
-		_ = slowS.Close()
-		<-s1Done
-		<-s2Done
 
 		if !errors.Is(swapErr, ErrSwapRejected) {
 			t.Fatalf("SwapTransportIf err = %v, want ErrSwapRejected", swapErr)
@@ -3885,16 +3842,13 @@ func TestReattachCompletesInOneRTT(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const oneWay = 50 * time.Millisecond
-		m := NewManager(ServerDefaults())
-		defer m.Close()
+		h := newSynctestHarness(t)
 
 		var (
 			dialN        atomic.Int32
 			mu           sync.Mutex
 			firstClient  *delayedPipeConn
 			dialReturnAt time.Time
-			pipes        []*delayedPipeConn
-			serveWG      sync.WaitGroup
 		)
 
 		reattachedAt := make(chan time.Time, 1)
@@ -3909,11 +3863,11 @@ func TestReattachCompletesInOneRTT(t *testing.T) {
 			}
 		}
 
-		cl, err := NewClient(func() (net.Conn, error) {
+		h.start(func() (net.Conn, error) {
 			n := dialN.Add(1)
 			c, s := newDelayedPipe(oneWay)
+			h.track(c)
 			mu.Lock()
-			pipes = append(pipes, c, s)
 			if n == 1 {
 				firstClient = c
 			}
@@ -3921,39 +3875,10 @@ func TestReattachCompletesInOneRTT(t *testing.T) {
 				dialReturnAt = time.Now()
 			}
 			mu.Unlock()
-			serveWG.Add(1)
-			go func() {
-				defer serveWG.Done()
-				_ = m.Serve(s)
-			}()
+			h.serve(s)
 			return c, nil
 		}, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-
-		select {
-		case <-cl.Ready():
-		case <-time.After(2 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
-
-		// Confirm initial 0-RTT OPEN has completed (frameOK received) before
-		// severing the first transport so the next dial runs REATTACH, not OPEN.
-		if _, err := sc.Write([]byte("ready")); err != nil {
-			t.Fatalf("server write: %v", err)
-		}
-		if got := string(readN(t, cl.Conn(), 5)); got != "ready" {
-			t.Fatalf("client read = %q, want %q", got, "ready")
-		}
+		h.confirmOpen()
 
 		// Sever the first transport to trigger a reattach over a 50ms one-way pipe.
 		mu.Lock()
@@ -3974,22 +3899,14 @@ func TestReattachCompletesInOneRTT(t *testing.T) {
 		elapsed := doneAt.Sub(startAt)
 
 		// Verify the reattached session carries data cleanly.
-		if _, err := cl.Conn().Write([]byte("ok")); err != nil {
+		if _, err := h.cl.Conn().Write([]byte("ok")); err != nil {
 			t.Fatalf("write after reattach: %v", err)
 		}
-		if got := string(readN(t, sc, 2)); got != "ok" {
+		if got := string(readN(t, h.sc, 2)); got != "ok" {
 			t.Fatalf("read after reattach = %q, want %q", got, "ok")
 		}
 
-		_ = sc.Close()
-		cancel()
-		<-runDone
-		mu.Lock()
-		for _, p := range pipes {
-			_ = p.Close()
-		}
-		mu.Unlock()
-		serveWG.Wait()
+		h.close()
 
 		t.Logf("reattach elapsed from dial() return: %s (oneWay=%s, 1 RTT=%s)", elapsed, oneWay, 2*oneWay)
 		if elapsed >= 150*time.Millisecond {
@@ -4016,84 +3933,37 @@ func TestProbeNowHedgedDialSkipsWhenPongArrivesBeforeHedgeDelay(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const oneWay = 25 * time.Millisecond // 50ms RTT < 400ms HedgeDelay
-		m := NewManager(ServerDefaults())
-		defer m.Close()
+		h := newSynctestHarness(t)
 
-		var (
-			dialN   atomic.Int32
-			mu      sync.Mutex
-			pipes   []*delayedPipeConn
-			serveWG sync.WaitGroup
-		)
-
+		var dialN atomic.Int32
 		cfg := ClientDefaults()
 		cfg.PingInterval = time.Hour
 		cfg.DeadTimeout = time.Hour
 		cfg.ProbeTimeout = 2 * time.Second
 		cfg.HedgeDelay = 400 * time.Millisecond
 
-		cl, err := NewClient(func() (net.Conn, error) {
+		h.start(func() (net.Conn, error) {
 			dialN.Add(1)
 			c, s := newDelayedPipe(oneWay)
-			mu.Lock()
-			pipes = append(pipes, c, s)
-			mu.Unlock()
-			serveWG.Add(1)
-			go func() {
-				defer serveWG.Done()
-				_ = m.Serve(s)
-			}()
+			h.track(c)
+			h.serve(s)
 			return c, nil
 		}, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		h.confirmOpen()
+		gen0 := h.cl.s.genOf()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-
-		select {
-		case <-cl.Ready():
-		case <-time.After(2 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
-		cc := cl.Conn()
-
-		// Confirm initial 0-RTT OPEN has completed (frameOK received).
-		if _, err := sc.Write([]byte("ready")); err != nil {
-			t.Fatalf("server write: %v", err)
-		}
-		if got := string(readN(t, cc, 5)); got != "ready" {
-			t.Fatalf("client read = %q, want %q", got, "ready")
-		}
-		gen0 := cl.s.genOf()
-
-		cl.ProbeNow()
+		h.cl.ProbeNow()
 		// Wait past HedgeDelay; PONG arrives at ~50ms so no hedge should fire.
 		time.Sleep(600 * time.Millisecond)
 
 		if got := dialN.Load(); got != 1 {
 			t.Fatalf("dial count = %d, want 1 (PONG arrived before HedgeDelay)", got)
 		}
-		if g := cl.s.genOf(); g != gen0 {
+		if g := h.cl.s.genOf(); g != gen0 {
 			t.Fatalf("gen changed from %d to %d", gen0, g)
 		}
 
-		_ = sc.Close()
-		cancel()
-		_ = cl.Close()
-		<-runDone
-		mu.Lock()
-		for _, p := range pipes {
-			_ = p.Close()
-		}
-		mu.Unlock()
-		serveWG.Wait()
+		h.close()
 	})
 }
 
@@ -4104,19 +3974,15 @@ func TestProbeNowHedgedDialSkipsWhenPongArrivesBeforeHedgeDelay(t *testing.T) {
 func TestProbeNowHedgedDialDiscardsWhenOldTransportRecoversLate(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		m := NewManager(ServerDefaults())
-		defer m.Close()
+		h := newSynctestHarness(t)
 
 		var (
 			dialN         atomic.Int32
-			serveWG       sync.WaitGroup
 			pongSeen      = make(chan struct{})
 			releasePong   = make(chan struct{})
 			hedgedStarted = make(chan struct{})
 			releaseHedge  = make(chan struct{})
 			hedgedClosed  = make(chan struct{})
-			mu            sync.Mutex
-			conns         []net.Conn
 		)
 
 		cfg := ClientDefaults()
@@ -4125,68 +3991,24 @@ func TestProbeNowHedgedDialDiscardsWhenOldTransportRecoversLate(t *testing.T) {
 		cfg.ProbeTimeout = 2 * time.Second
 		cfg.HedgeDelay = 400 * time.Millisecond
 
-		cl, err := NewClient(func() (net.Conn, error) {
-			n := dialN.Add(1)
-			if n == 1 {
+		h.start(func() (net.Conn, error) {
+			if dialN.Add(1) == 1 {
 				c1, s1 := net.Pipe()
-				gp := &gatePongConn{
-					Conn:    s1,
-					seenCh:  pongSeen,
-					release: releasePong,
-				}
-				mu.Lock()
-				conns = append(conns, c1, s1)
-				mu.Unlock()
-				serveWG.Add(1)
-				go func() {
-					defer serveWG.Done()
-					_ = m.Serve(gp)
-				}()
+				h.track(c1, s1)
+				h.serve(&gatePongConn{Conn: s1, seenCh: pongSeen, release: releasePong})
 				return c1, nil
 			}
 			close(hedgedStarted)
 			<-releaseHedge
 			c2, s2 := net.Pipe()
-			tracked := &closeNotifyConn{Conn: c2, closed: hedgedClosed}
-			mu.Lock()
-			conns = append(conns, c2, s2)
-			mu.Unlock()
-			serveWG.Add(1)
-			go func() {
-				defer serveWG.Done()
-				_ = m.Serve(s2)
-			}()
-			return tracked, nil
+			h.track(c2)
+			h.serve(s2)
+			return &closeNotifyConn{Conn: c2, closed: hedgedClosed}, nil
 		}, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		h.confirmOpen()
+		gen0 := h.cl.s.genOf()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-
-		select {
-		case <-cl.Ready():
-		case <-time.After(2 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
-		cc := cl.Conn()
-
-		// Confirm initial 0-RTT OPEN has completed before probing.
-		if _, err := sc.Write([]byte("ok")); err != nil {
-			t.Fatalf("server write: %v", err)
-		}
-		if got := string(readN(t, cc, 2)); got != "ok" {
-			t.Fatalf("client read = %q, want %q", got, "ok")
-		}
-		gen0 := cl.s.genOf()
-
-		cl.ProbeNow()
+		h.cl.ProbeNow()
 
 		// Server receives PING and gates PONG; HedgeDelay (400ms) fires and
 		// launches the hedged dial.
@@ -4213,7 +4035,7 @@ func TestProbeNowHedgedDialDiscardsWhenOldTransportRecoversLate(t *testing.T) {
 			t.Fatal("hedged net.Conn was not closed after old transport recovered")
 		}
 
-		if g := cl.s.genOf(); g != gen0 {
+		if g := h.cl.s.genOf(); g != gen0 {
 			t.Fatalf("gen changed from %d to %d, want old transport to stay active", gen0, g)
 		}
 		if got := dialN.Load(); got != 2 {
@@ -4221,23 +4043,14 @@ func TestProbeNowHedgedDialDiscardsWhenOldTransportRecoversLate(t *testing.T) {
 		}
 
 		// Verify old transport still carries traffic cleanly.
-		if _, err := cc.Write([]byte("still-gen0")); err != nil {
+		if _, err := h.cl.Conn().Write([]byte("still-gen0")); err != nil {
 			t.Fatalf("write on gen0: %v", err)
 		}
-		if got := string(readN(t, sc, len("still-gen0"))); got != "still-gen0" {
+		if got := string(readN(t, h.sc, len("still-gen0"))); got != "still-gen0" {
 			t.Fatalf("read on gen0 = %q, want %q", got, "still-gen0")
 		}
 
-		_ = sc.Close()
-		cancel()
-		_ = cl.Close()
-		<-runDone
-		mu.Lock()
-		for _, c := range conns {
-			_ = c.Close()
-		}
-		mu.Unlock()
-		serveWG.Wait()
+		h.close()
 	})
 }
 
@@ -4247,12 +4060,10 @@ func TestProbeNowHedgedDialDiscardsWhenOldTransportRecoversLate(t *testing.T) {
 func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		m := NewManager(ServerDefaults())
-		defer m.Close()
+		h := newSynctestHarness(t)
 
 		var (
 			dialN         atomic.Int32
-			serveWG       sync.WaitGroup
 			pongSeen      = make(chan struct{})
 			releasePong   = make(chan struct{})
 			hedgedStarted = make(chan struct{})
@@ -4260,7 +4071,6 @@ func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 			mu            sync.Mutex
 			firstC        net.Conn
 			firstS        net.Conn
-			conns         []net.Conn
 		)
 
 		cfg := ClientDefaults()
@@ -4270,24 +4080,15 @@ func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 		cfg.HedgeDelay = 400 * time.Millisecond
 		cfg.Backoff = []time.Duration{50 * time.Millisecond}
 
-		cl, err := NewClient(func() (net.Conn, error) {
+		h.start(func() (net.Conn, error) {
 			n := dialN.Add(1)
 			if n == 1 {
 				c1, s1 := net.Pipe()
-				gp := &gatePongConn{
-					Conn:    s1,
-					seenCh:  pongSeen,
-					release: releasePong,
-				}
 				mu.Lock()
 				firstC, firstS = c1, s1
-				conns = append(conns, c1, s1)
 				mu.Unlock()
-				serveWG.Add(1)
-				go func() {
-					defer serveWG.Done()
-					_ = m.Serve(gp)
-				}()
+				h.track(c1, s1)
+				h.serve(&gatePongConn{Conn: s1, seenCh: pongSeen, release: releasePong})
 				return c1, nil
 			}
 			if n == 2 {
@@ -4295,44 +4096,13 @@ func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 				<-releaseHedge
 			}
 			c2, s2 := net.Pipe()
-			mu.Lock()
-			conns = append(conns, c2, s2)
-			mu.Unlock()
-			serveWG.Add(1)
-			go func() {
-				defer serveWG.Done()
-				_ = m.Serve(s2)
-			}()
+			h.track(c2)
+			h.serve(s2)
 			return c2, nil
 		}, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		h.confirmOpen()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-
-		select {
-		case <-cl.Ready():
-		case <-time.After(2 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
-		cc := cl.Conn()
-
-		// Confirm initial 0-RTT OPEN has completed before probing.
-		if _, err := sc.Write([]byte("ok")); err != nil {
-			t.Fatalf("server write: %v", err)
-		}
-		if got := string(readN(t, cc, 2)); got != "ok" {
-			t.Fatalf("client read = %q, want %q", got, "ok")
-		}
-
-		cl.ProbeNow()
+		h.cl.ProbeNow()
 
 		select {
 		case <-pongSeen:
@@ -4358,26 +4128,17 @@ func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 		// Release the hedged dial; Run() must reuse it without a 3rd dial().
 		close(releaseHedge)
 
-		if _, err := cc.Write([]byte("after-handoff")); err != nil {
+		if _, err := h.cl.Conn().Write([]byte("after-handoff")); err != nil {
 			t.Fatalf("write after handoff: %v", err)
 		}
-		if got := string(readN(t, sc, len("after-handoff"))); got != "after-handoff" {
+		if got := string(readN(t, h.sc, len("after-handoff"))); got != "after-handoff" {
 			t.Fatalf("read after handoff = %q, want %q", got, "after-handoff")
 		}
 		if got := dialN.Load(); got != 2 {
 			t.Fatalf("dial count = %d, want 2 (Run must reuse hedged net.Conn)", got)
 		}
 
-		_ = sc.Close()
-		cancel()
-		_ = cl.Close()
-		<-runDone
-		mu.Lock()
-		for _, c := range conns {
-			_ = c.Close()
-		}
-		mu.Unlock()
-		serveWG.Wait()
+		h.close()
 	})
 }
 
@@ -4400,93 +4161,37 @@ func (c *gatedCloseConn) Close() error {
 func TestSwapTransportBackToBackBeforeDrainNoDeadlock(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		m := NewManager(ServerDefaults())
-		defer m.Close()
-
-		var (
-			serveWG   sync.WaitGroup
-			releaseC1 = make(chan struct{})
-			c2Closed  = make(chan struct{})
-			dialed    atomic.Bool
-			mu        sync.Mutex
-			allConns  []net.Conn
-		)
+		h := newSynctestHarness(t)
+		releaseC1 := make(chan struct{})
+		c2Closed := make(chan struct{})
 
 		c1Raw, s1 := net.Pipe()
 		c1 := &gatedCloseConn{Conn: c1Raw, gate: releaseC1}
-		mu.Lock()
-		allConns = append(allConns, c1Raw, s1)
-		mu.Unlock()
-		serveWG.Add(1)
-		go func() {
-			defer serveWG.Done()
-			_ = m.Serve(s1)
-		}()
+		h.track(c1Raw)
+		h.serve(s1)
 
 		cfg := ClientDefaults()
 		cfg.PingInterval = time.Hour
 		cfg.DeadTimeout = time.Hour
-		cl, err := NewClient(func() (net.Conn, error) {
-			if dialed.Swap(true) {
-				return nil, errors.New("unexpected redial")
-			}
-			return c1, nil
-		}, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-
-		select {
-		case <-cl.Ready():
-		case <-time.After(2 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
-		cc := cl.Conn()
-
-		// Confirm initial 0-RTT OPEN completed before swapping.
-		if _, err := sc.Write([]byte("ok")); err != nil {
-			t.Fatalf("server write: %v", err)
-		}
-		if got := string(readN(t, cc, 2)); got != "ok" {
-			t.Fatalf("client read = %q, want %q", got, "ok")
-		}
+		h.start(oneShotDial(c1), cfg)
+		h.confirmOpen()
 
 		// Swap #1: installs c2 in swapCh while c1's Close() is gated so
 		// serveTransport cannot exit serve(c1) and drain swapCh yet.
 		c2Raw, s2 := net.Pipe()
 		c2 := &closeNotifyConn{Conn: c2Raw, closed: c2Closed}
-		mu.Lock()
-		allConns = append(allConns, c2Raw, s2)
-		mu.Unlock()
-		serveWG.Add(1)
-		go func() {
-			defer serveWG.Done()
-			_ = m.Serve(s2)
-		}()
-		if err := cl.SwapTransport(ctx, c2); err != nil {
+		h.track(c2Raw)
+		h.serve(s2)
+		if err := h.cl.SwapTransport(h.ctx, c2); err != nil {
 			t.Fatalf("first SwapTransport: %v", err)
 		}
 
 		// Swap #2 while c2 is still sitting unread in swapCh: must not deadlock,
 		// and must close the superseded unread c2.
 		c3, s3 := net.Pipe()
-		mu.Lock()
-		allConns = append(allConns, c3, s3)
-		mu.Unlock()
-		serveWG.Add(1)
-		go func() {
-			defer serveWG.Done()
-			_ = m.Serve(s3)
-		}()
-		if err := cl.SwapTransport(ctx, c3); err != nil {
+		h.track(c3)
+		h.serve(s3)
+		if err := h.cl.SwapTransport(h.ctx, c3); err != nil {
 			t.Fatalf("second SwapTransport: %v", err)
 		}
 
@@ -4500,23 +4205,14 @@ func TestSwapTransportBackToBackBeforeDrainNoDeadlock(t *testing.T) {
 		close(releaseC1)
 
 		const msg = "after-double-swap"
-		if _, err := cc.Write([]byte(msg)); err != nil {
+		if _, err := h.cl.Conn().Write([]byte(msg)); err != nil {
 			t.Fatalf("write after double swap: %v", err)
 		}
-		if got := string(readN(t, sc, len(msg))); got != msg {
+		if got := string(readN(t, h.sc, len(msg))); got != msg {
 			t.Fatalf("server read = %q, want %q", got, msg)
 		}
 
-		_ = sc.Close()
-		cancel()
-		_ = cl.Close()
-		<-runDone
-		mu.Lock()
-		for _, c := range allConns {
-			_ = c.Close()
-		}
-		mu.Unlock()
-		serveWG.Wait()
+		h.close()
 	})
 }
 
@@ -4558,18 +4254,14 @@ func TestEffectiveHedgeDelayAdaptsToRTT(t *testing.T) {
 func TestProbeNowHedgeDialCommitAndDiscard(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		m := NewManager(ServerDefaults())
-		defer m.Close()
+		h := newSynctestHarness(t)
 
 		var (
-			serveWG      sync.WaitGroup
 			pongSeen     = make(chan struct{})
 			releasePong  = make(chan struct{})
 			hedgeCtxDone = make(chan struct{})
 			hedgeStarted = make(chan struct{})
 			commitCount  atomic.Int32
-			mu           sync.Mutex
-			conns        []net.Conn
 		)
 
 		cfg := ClientDefaults()
@@ -4585,52 +4277,18 @@ func TestProbeNowHedgeDialCommitAndDiscard(t *testing.T) {
 		}
 
 		var dialed atomic.Bool
-		cl, err := NewClient(func() (net.Conn, error) {
+		h.start(func() (net.Conn, error) {
 			if dialed.Swap(true) {
 				return nil, errors.New("unexpected primary dial")
 			}
 			c1, s1 := net.Pipe()
-			gp := &gatePongConn{
-				Conn:    s1,
-				seenCh:  pongSeen,
-				release: releasePong,
-			}
-			mu.Lock()
-			conns = append(conns, c1, s1)
-			mu.Unlock()
-			serveWG.Add(1)
-			go func() {
-				defer serveWG.Done()
-				_ = m.Serve(gp)
-			}()
+			h.track(c1, s1)
+			h.serve(&gatePongConn{Conn: s1, seenCh: pongSeen, release: releasePong})
 			return c1, nil
 		}, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
+		h.confirmOpen()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		runDone := make(chan error, 1)
-		go func() { runDone <- cl.Run(ctx) }()
-
-		select {
-		case <-cl.Ready():
-		case <-time.After(2 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
-		cc := cl.Conn()
-		if _, err := sc.Write([]byte("ok")); err != nil {
-			t.Fatalf("server write: %v", err)
-		}
-		if got := string(readN(t, cc, 2)); got != "ok" {
-			t.Fatalf("client read = %q, want %q", got, "ok")
-		}
-
-		cl.ProbeNow()
+		h.cl.ProbeNow()
 		select {
 		case <-pongSeen:
 		case <-time.After(time.Second):
@@ -4654,15 +4312,6 @@ func TestProbeNowHedgeDialCommitAndDiscard(t *testing.T) {
 			t.Fatalf("commitCount = %d, want 0", got)
 		}
 
-		_ = sc.Close()
-		cancel()
-		_ = cl.Close()
-		<-runDone
-		mu.Lock()
-		for _, c := range conns {
-			_ = c.Close()
-		}
-		mu.Unlock()
-		serveWG.Wait()
+		h.close()
 	})
 }
