@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -66,6 +67,34 @@ class _MutableSftp implements SftpSession {
       throw StateError('Missing file: $path');
     }
     return bytes;
+  }
+
+  @override
+  Future<int> readToFile(
+    String path,
+    String localPath, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    if (isCancelled?.call() == true) {
+      throw const SftpDownloadCancelledException();
+    }
+    final bytes = files[path];
+    if (bytes == null) {
+      throw StateError('Missing file: $path');
+    }
+    if (maxBytes != null && bytes.length > maxBytes) {
+      throw SftpFileTooLargeException(
+        bytesRead: bytes.length,
+        maxBytes: maxBytes,
+      );
+    }
+    final localFile = File(localPath);
+    await localFile.parent.create(recursive: true);
+    await localFile.writeAsBytes(bytes, flush: true);
+    onProgress?.call(bytes.length, bytes.length);
+    return bytes.length;
   }
 
   @override

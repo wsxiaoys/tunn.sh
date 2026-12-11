@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -113,6 +114,74 @@ class DartSshSftpSession implements SftpSession {
       return builder.takeBytes();
     } finally {
       await file.close();
+    }
+  }
+
+  @override
+  Future<int> readToFile(
+    String path,
+    String localPath, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    if (isCancelled?.call() == true) {
+      throw const SftpDownloadCancelledException();
+    }
+    final remoteFile = await sftp.open(path);
+    final localFile = File(localPath);
+    RandomAccessFile? raf;
+    var written = 0;
+    var completed = false;
+    try {
+      int? total;
+      try {
+        total = (await remoteFile.stat()).size;
+      } catch (_) {
+        total = null;
+      }
+      if (isCancelled?.call() == true) {
+        throw const SftpDownloadCancelledException();
+      }
+      if (maxBytes != null && total != null && total > maxBytes) {
+        throw SftpFileTooLargeException(bytesRead: total, maxBytes: maxBytes);
+      }
+      await localFile.parent.create(recursive: true);
+      raf = await localFile.open(mode: FileMode.write);
+      await for (final chunk in remoteFile.read()) {
+        if (isCancelled?.call() == true) {
+          throw const SftpDownloadCancelledException();
+        }
+        written += chunk.length;
+        if (maxBytes != null && written > maxBytes) {
+          throw SftpFileTooLargeException(
+            bytesRead: written,
+            maxBytes: maxBytes,
+          );
+        }
+        await raf.writeFrom(chunk);
+        onProgress?.call(written, total);
+      }
+      await raf.close();
+      raf = null;
+      completed = true;
+      return written;
+    } finally {
+      if (raf != null) {
+        try {
+          await raf.close();
+        } catch (_) {}
+      }
+      try {
+        await remoteFile.close();
+      } catch (_) {}
+      if (!completed) {
+        try {
+          if (localFile.existsSync()) {
+            localFile.deleteSync();
+          }
+        } catch (_) {}
+      }
     }
   }
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -14,9 +15,16 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_video_player.dart';
 
-/// Files larger than this are not previewed at all.
+/// Files larger than this are not previewed at all (for text and images).
 const int previewMaxBytes = 16 << 20;
+
+/// Videos up to this size auto-download immediately when opened.
+const int videoAutoPreviewMaxBytes = 16 << 20;
+
+/// Videos up to this size can be manually downloaded and previewed.
+const int videoManualPreviewMaxBytes = 100 << 20;
 
 /// Head bytes sniffed to tell text from binary.
 const int binarySniffBytes = 8192;
@@ -24,12 +32,13 @@ const int binarySniffBytes = 8192;
 /// Text past this is cut; a bigger file would crawl the renderer.
 const int textMaxBytes = 1 << 20;
 
-/// What a file's name says it is: a document to render, an image to show, or
-/// plain text.
-enum TerminalFileKind { markdown, image, text }
+/// What a file's name says it is: a document to render, an image to show, a
+/// video to play, or plain text.
+enum TerminalFileKind { markdown, image, video, text }
 
 const Set<String> _markdownExtensions = {'md', 'markdown', 'mdx'};
 const Set<String> _imageExtensions = {'png', 'jpg', 'jpeg', 'gif', 'webp'};
+const Set<String> _videoExtensions = {'mp4', 'mov', 'm4v', 'webm'};
 
 String _extensionOf(String name) {
   final dot = name.lastIndexOf('.');
@@ -43,6 +52,9 @@ TerminalFileKind terminalFileKind(String name) {
   }
   if (_imageExtensions.contains(ext)) {
     return TerminalFileKind.image;
+  }
+  if (_videoExtensions.contains(ext)) {
+    return TerminalFileKind.video;
   }
   return TerminalFileKind.text;
 }
@@ -99,6 +111,7 @@ class TerminalFileViewerSnapshot {
     required this.showSource,
     this.cachedText,
     this.cachedImageBytes,
+    this.cachedVideoPath,
     this.cachedTruncated = false,
     this.cachedSize = 0,
     this.comments = const <TerminalInlineComment>[],
@@ -108,14 +121,25 @@ class TerminalFileViewerSnapshot {
   final bool showSource;
   final String? cachedText;
   final Uint8List? cachedImageBytes;
+  final String? cachedVideoPath;
   final bool cachedTruncated;
   final int cachedSize;
   final List<TerminalInlineComment> comments;
 }
 
+/// Builder override for rendering a downloaded video file in
+/// [TerminalFileViewer], primarily for tests and golden checks.
+typedef TerminalVideoPlayerBuilder =
+    Widget Function(
+      BuildContext context,
+      String filePath,
+      AppPalette palette,
+      Brightness brightness,
+    );
+
 /// One file from the node: Markdown rendered with a source toggle, images in
-/// a pinch-zoom viewer, code and text with line numbers, and inline comments
-/// that batch-send to the active terminal agent.
+/// a pinch-zoom viewer, videos with a playback bar, code and text with line
+/// numbers, and inline comments that batch-send to the active terminal agent.
 class TerminalFileViewer extends StatefulWidget {
   const TerminalFileViewer({
     required this.sftp,
@@ -133,6 +157,7 @@ class TerminalFileViewer extends StatefulWidget {
     this.initialShowSource = false,
     this.initialText,
     this.initialImageBytes,
+    this.initialVideoPath,
     this.initialTruncated = false,
     this.initialSize = 0,
     this.initialComments = const <TerminalInlineComment>[],
@@ -141,6 +166,7 @@ class TerminalFileViewer extends StatefulWidget {
     this.onSendComments,
     this.onCommentsChanged,
     this.onMinimize,
+    this.videoPlayerBuilder,
     super.key,
   });
 
@@ -216,10 +242,14 @@ class TerminalFileViewer extends StatefulWidget {
   /// Cached image bytes for instant restore while refreshing in background.
   final Uint8List? initialImageBytes;
 
+  /// Cached local video file path for instant restore from a floating window.
+  final String? initialVideoPath;
+
   /// Whether [initialText] was truncated at [textMaxBytes].
   final bool initialTruncated;
 
-  /// Byte size associated with [initialText] or [initialImageBytes].
+  /// Byte size associated with [initialText], [initialImageBytes], or
+  /// [initialVideoPath].
   final int initialSize;
 
   /// Initial queued inline comments (e.g. restored from a floating window).
@@ -244,19 +274,41 @@ class TerminalFileViewer extends StatefulWidget {
   /// current scroll position, mode, loaded content, and queued comments.
   final ValueChanged<TerminalFileViewerSnapshot>? onMinimize;
 
+  /// Optional builder for the video player body; defaults to
+  /// [TerminalVideoPlayer].
+  final TerminalVideoPlayerBuilder? videoPlayerBuilder;
+
   @override
   State<TerminalFileViewer> createState() => _TerminalFileViewerState();
 }
 
-enum _ViewerPhase { loading, error, large, binary, image, text }
+enum _ViewerPhase {
+  loading,
+  error,
+  large,
+  binary,
+  image,
+  videoConfirm,
+  videoDownloading,
+  video,
+  text,
+}
 
 class _TerminalFileViewerState extends State<TerminalFileViewer> {
+  static int _videoTempFileSeq = 0;
+
   late final ScrollController _scrollController = ScrollController(
     initialScrollOffset: widget.initialScrollOffset,
   );
   _ViewerPhase _phase = _ViewerPhase.loading;
   String? _error;
   Uint8List? _imageBytes;
+  String? _videoPath;
+  bool _ownsVideoFile = false;
+  int _videoBytesRead = 0;
+  int? _videoTotalBytes;
+  bool _videoWasCancelled = false;
+  bool _minimizedToFloat = false;
   String? _text;
   bool _truncated = false;
   int _size = 0;
@@ -291,7 +343,15 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       text: widget.initialInlineDraft?.initialText ?? '',
     );
 
-    if (_kind == TerminalFileKind.image && widget.initialImageBytes != null) {
+    if (_kind == TerminalFileKind.video &&
+        widget.initialVideoPath != null &&
+        File(widget.initialVideoPath!).existsSync()) {
+      _phase = _ViewerPhase.video;
+      _videoPath = widget.initialVideoPath;
+      _ownsVideoFile = false;
+      _size = widget.initialSize;
+    } else if (_kind == TerminalFileKind.image &&
+        widget.initialImageBytes != null) {
       _phase = _ViewerPhase.image;
       _imageBytes = widget.initialImageBytes;
       _size = widget.initialSize;
@@ -315,6 +375,16 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   void didUpdateWidget(TerminalFileViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path) {
+      _loadGeneration++;
+      if (_ownsVideoFile && !_minimizedToFloat) {
+        _deleteTempVideoFile(_videoPath);
+      }
+      _videoPath = null;
+      _ownsVideoFile = false;
+      _videoBytesRead = 0;
+      _videoTotalBytes = null;
+      _videoWasCancelled = false;
+      _minimizedToFloat = false;
       _showSource = widget.initialShowSource;
       _comments = List<TerminalInlineComment>.of(widget.initialComments);
       _nextCommentSeq = nextTerminalInlineCommentSeq(
@@ -333,6 +403,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         unawaited(_load(silent: false));
       }
     } else if (oldWidget.sftp != widget.sftp && widget.sftp != null) {
+      if (_phase == _ViewerPhase.video) {
+        return;
+      }
       final hasCached =
           _phase == _ViewerPhase.text || _phase == _ViewerPhase.image;
       unawaited(_load(silent: hasCached));
@@ -341,10 +414,37 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
 
   @override
   void dispose() {
+    _loadGeneration++;
+    if (_ownsVideoFile && !_minimizedToFloat) {
+      _deleteTempVideoFile(_videoPath);
+    }
     _scrollController.dispose();
     _commentController.dispose();
     _summaryController.dispose();
     super.dispose();
+  }
+
+  String _createVideoTempPath(String fileName) {
+    final ext = _extensionOf(fileName);
+    final suffix = ext.isNotEmpty ? '.$ext' : '';
+    final dir = '${Directory.systemTemp.path}/tunn_video_preview';
+    final id =
+        '${DateTime.now().microsecondsSinceEpoch}_${++_videoTempFileSeq}';
+    return '$dir/preview_$id$suffix';
+  }
+
+  void _deleteTempVideoFile(String? path) {
+    if (path == null || path.isEmpty) {
+      return;
+    }
+    try {
+      final file = File(path);
+      if (file.existsSync()) {
+        file.deleteSync();
+      }
+    } catch (_) {
+      // Best-effort temp cleanup.
+    }
   }
 
   void _clampScrollAfterRefresh() {
@@ -384,6 +484,38 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     try {
       final size = await _remoteSize(sftp, path);
       if (!mounted || generation != _loadGeneration || widget.path != path) {
+        return;
+      }
+      if (_kind == TerminalFileKind.video) {
+        if (size != null && size > videoManualPreviewMaxBytes) {
+          setState(() {
+            _phase = _ViewerPhase.large;
+            _text = null;
+            _imageBytes = null;
+            _truncated = false;
+            _size = size;
+          });
+          return;
+        }
+        if (size != null && size > videoAutoPreviewMaxBytes) {
+          setState(() {
+            _phase = _ViewerPhase.videoConfirm;
+            _text = null;
+            _imageBytes = null;
+            _truncated = false;
+            _size = size;
+            _videoTotalBytes = size;
+            _videoBytesRead = 0;
+            _videoWasCancelled = false;
+          });
+          return;
+        }
+        await _downloadVideo(
+          sftp: sftp,
+          path: path,
+          expectedSize: size,
+          generation: generation,
+        );
         return;
       }
       if (size != null && size > previewMaxBytes) {
@@ -455,6 +587,125 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       if (silent) {
         // Keep the already-rendered cached content visible on silent refresh
         // failure.
+        return;
+      }
+      setState(() {
+        _phase = _ViewerPhase.error;
+        _error = '$error';
+      });
+    }
+  }
+
+  void _startManualVideoDownload() {
+    final sftp = widget.sftp;
+    if (sftp == null) {
+      return;
+    }
+    final generation = ++_loadGeneration;
+    final expectedSize = _size > 0 ? _size : _videoTotalBytes;
+    unawaited(
+      _downloadVideo(
+        sftp: sftp,
+        path: widget.path,
+        expectedSize: expectedSize,
+        generation: generation,
+      ),
+    );
+  }
+
+  void _cancelVideoDownload() {
+    _loadGeneration++;
+    setState(() {
+      _phase = _ViewerPhase.videoConfirm;
+      _videoWasCancelled = true;
+      _videoBytesRead = 0;
+    });
+  }
+
+  Future<void> _downloadVideo({
+    required SftpSession sftp,
+    required String path,
+    required int? expectedSize,
+    required int generation,
+  }) async {
+    final localPath = _createVideoTempPath(widget.name);
+    setState(() {
+      _phase = _ViewerPhase.videoDownloading;
+      _error = null;
+      _videoBytesRead = 0;
+      _videoTotalBytes = expectedSize;
+      _videoWasCancelled = false;
+    });
+    try {
+      final progressWatch = Stopwatch()..start();
+      var reportedFirst = false;
+      var lastProgressMs = 0;
+      final bytesWritten = await sftp.readToFile(
+        path,
+        localPath,
+        maxBytes: videoManualPreviewMaxBytes,
+        onProgress: (bytesRead, total) {
+          if (!mounted || generation != _loadGeneration || widget.path != path) {
+            return;
+          }
+          final nowMs = progressWatch.elapsedMilliseconds;
+          final isDone = total != null && total > 0 && bytesRead >= total;
+          if (reportedFirst && !isDone && nowMs - lastProgressMs < 80) {
+            return;
+          }
+          reportedFirst = true;
+          lastProgressMs = nowMs;
+          setState(() {
+            _videoBytesRead = bytesRead;
+            if (total != null && total > 0) {
+              _videoTotalBytes = total;
+            }
+          });
+        },
+        isCancelled: () =>
+            !mounted || generation != _loadGeneration || widget.path != path,
+      );
+      if (!mounted || generation != _loadGeneration || widget.path != path) {
+        _deleteTempVideoFile(localPath);
+        return;
+      }
+      final previousPath = _videoPath;
+      if (_ownsVideoFile && previousPath != null && previousPath != localPath) {
+        _deleteTempVideoFile(previousPath);
+      }
+      setState(() {
+        _phase = _ViewerPhase.video;
+        _videoPath = localPath;
+        _ownsVideoFile = true;
+        _size = bytesWritten;
+        _videoBytesRead = bytesWritten;
+        _videoTotalBytes = bytesWritten;
+      });
+    } on SftpDownloadCancelledException {
+      _deleteTempVideoFile(localPath);
+      if (!mounted || generation != _loadGeneration || widget.path != path) {
+        return;
+      }
+      setState(() {
+        _phase = _ViewerPhase.videoConfirm;
+        _videoWasCancelled = true;
+        _videoBytesRead = 0;
+      });
+    } on SftpFileTooLargeException catch (error) {
+      _deleteTempVideoFile(localPath);
+      if (!mounted || generation != _loadGeneration || widget.path != path) {
+        return;
+      }
+      setState(() {
+        _phase = _ViewerPhase.large;
+        _text = null;
+        _imageBytes = null;
+        _truncated = false;
+        _size = error.bytesRead;
+      });
+    } catch (error) {
+      _deleteTempVideoFile(localPath);
+      if (!mounted || generation != _loadGeneration || widget.path != path) {
         return;
       }
       setState(() {
@@ -808,6 +1059,28 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                             isMarkdown: false,
                           ),
                     )
+                  else if (_phase == _ViewerPhase.video && _videoPath != null)
+                    widget.videoPlayerBuilder != null
+                        ? widget.videoPlayerBuilder!(
+                            context,
+                            _videoPath!,
+                            palette,
+                            brightness,
+                          )
+                        : TerminalVideoPlayer(
+                            filePath: _videoPath!,
+                            title: widget.name,
+                            palette: palette,
+                            brightness: brightness,
+                          )
+                  else if (_phase == _ViewerPhase.videoConfirm ||
+                      _phase == _ViewerPhase.videoDownloading)
+                    Center(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.all(24),
+                        child: _viewerBody(context, rendered: rendered),
+                      ),
+                    )
                   else
                     SingleChildScrollView(
                       controller: _scrollController,
@@ -982,6 +1255,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
               visualDensity: VisualDensity.compact,
               icon: const Icon(Icons.picture_in_picture_alt_rounded),
               onPressed: () {
+                _minimizedToFloat = true;
                 final offset = _scrollController.hasClients
                     ? _scrollController.offset
                     : widget.initialScrollOffset;
@@ -991,6 +1265,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                     showSource: _showSource,
                     cachedText: _text,
                     cachedImageBytes: _imageBytes,
+                    cachedVideoPath: _videoPath,
                     cachedTruncated: _truncated,
                     cachedSize: _size,
                     comments: List<TerminalInlineComment>.unmodifiable(
@@ -1054,6 +1329,24 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
             ),
           ),
         );
+      case _ViewerPhase.videoConfirm:
+        return _VideoConfirmCard(
+          palette: palette,
+          brightness: brightness,
+          sizeBytes: _size > 0 ? _size : _videoTotalBytes,
+          wasCancelled: _videoWasCancelled,
+          onDownload: _startManualVideoDownload,
+        );
+      case _ViewerPhase.videoDownloading:
+        return _VideoDownloadingCard(
+          palette: palette,
+          brightness: brightness,
+          bytesRead: _videoBytesRead,
+          totalBytes: _videoTotalBytes,
+          onCancel: _cancelVideoDownload,
+        );
+      case _ViewerPhase.video:
+        return const SizedBox.shrink();
       case _ViewerPhase.text:
         final text = _text ?? '';
         return Column(
@@ -2339,6 +2632,188 @@ class _CodeViewState extends State<_CodeView> {
   }
 }
 
+class _VideoConfirmCard extends StatelessWidget {
+  const _VideoConfirmCard({
+    required this.palette,
+    required this.brightness,
+    required this.sizeBytes,
+    required this.wasCancelled,
+    required this.onDownload,
+  });
+
+  final AppPalette palette;
+  final Brightness brightness;
+  final int? sizeBytes;
+  final bool wasCancelled;
+  final VoidCallback onDownload;
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+    final onAccent = palette.onAccentFor(brightness);
+    final formattedSize = sizeBytes != null && sizeBytes! > 0
+        ? _humanSize(sizeBytes!)
+        : null;
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 340),
+      child: Container(
+        padding: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          color: palette.panelElevatedFor(brightness),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: palette.hairlineFor(brightness)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.movie_outlined, size: 40, color: accent),
+            const SizedBox(height: 12),
+            Text(
+              wasCancelled
+                  ? 'Download cancelled'
+                  : (formattedSize ?? 'Video preview'),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: foreground,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              wasCancelled
+                  ? (formattedSize != null
+                        ? '$formattedSize · Download to preview this video'
+                        : 'Download to preview this video')
+                  : 'Video exceeds 16 MB auto-preview limit',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: muted, fontSize: 12.5, height: 1.35),
+            ),
+            const SizedBox(height: 18),
+            FilledButton.icon(
+              key: const ValueKey('terminal-file-viewer-video-download'),
+              style: FilledButton.styleFrom(
+                backgroundColor: accent,
+                foregroundColor: onAccent,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 11,
+                ),
+              ),
+              onPressed: onDownload,
+              icon: const Icon(Icons.download_rounded, size: 18),
+              label: const Text('Download & preview'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _VideoDownloadingCard extends StatelessWidget {
+  const _VideoDownloadingCard({
+    required this.palette,
+    required this.brightness,
+    required this.bytesRead,
+    required this.totalBytes,
+    required this.onCancel,
+  });
+
+  final AppPalette palette;
+  final Brightness brightness;
+  final int bytesRead;
+  final int? totalBytes;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+    final hairline = palette.hairlineFor(brightness);
+    final total = totalBytes;
+    final hasTotal = total != null && total > 0;
+    final fraction = hasTotal ? (bytesRead / total).clamp(0.0, 1.0) : null;
+
+    final String progressLabel;
+    if (hasTotal) {
+      final percent = (fraction! * 100).round();
+      progressLabel =
+          '${_humanSize(bytesRead)} / ${_humanSize(total)} · $percent%';
+    } else if (bytesRead > 0) {
+      progressLabel = '${_humanSize(bytesRead)} downloaded';
+    } else {
+      progressLabel = 'Starting download…';
+    }
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 340),
+      child: Container(
+        padding: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          color: palette.panelElevatedFor(brightness),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: hairline),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.movie_outlined, size: 36, color: accent),
+            const SizedBox(height: 12),
+            Text(
+              'Downloading video…',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: foreground,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 14),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                value: fraction,
+                minHeight: 6,
+                color: accent,
+                backgroundColor: hairline,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              progressLabel,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: muted,
+                fontSize: 12.5,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            const SizedBox(height: 16),
+            OutlinedButton(
+              key: const ValueKey('terminal-file-viewer-video-cancel'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: foreground,
+                side: BorderSide(color: hairline),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 9,
+                ),
+              ),
+              onPressed: onCancel,
+              child: const Text('Cancel'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _Notice extends StatelessWidget {
   const _Notice({
     required this.palette,
@@ -2391,26 +2866,30 @@ class _Notice extends StatelessWidget {
   }
 }
 
-/// Looks up one file's size from its parent listing, so an oversized file is
-/// refused before it is downloaded. Null when the size cannot be read.
+/// Looks up one file's size from its parent listing (falling back to `stat`),
+/// so an oversized file is refused or confirmed before it is downloaded. Null
+/// when the size cannot be read.
 Future<int?> _remoteSize(SftpSession sftp, String path) async {
   final slash = path.lastIndexOf('/');
-  if (slash < 0) {
+  if (slash >= 0) {
+    final parent = slash == 0 ? '/' : path.substring(0, slash);
+    final name = path.substring(slash + 1);
+    try {
+      final entries = await sftp.list(parent);
+      for (final entry in entries) {
+        if (entry.name == name && entry.size != null) {
+          return entry.size;
+        }
+      }
+    } catch (_) {
+      // The parent may not be listable; fall back to stat.
+    }
+  }
+  try {
+    return (await sftp.stat(path))?.size;
+  } catch (_) {
     return null;
   }
-  final parent = slash == 0 ? '/' : path.substring(0, slash);
-  final name = path.substring(slash + 1);
-  try {
-    final entries = await sftp.list(parent);
-    for (final entry in entries) {
-      if (entry.name == name) {
-        return entry.size;
-      }
-    }
-  } catch (_) {
-    // The parent may not be listable; fall back to reading the file.
-  }
-  return null;
 }
 
 String _humanSize(int bytes) {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -98,7 +99,9 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
     if (item == null) {
       return false;
     }
-    return item.cachedText != null || item.cachedImageBytes != null;
+    return item.cachedText != null ||
+        item.cachedImageBytes != null ||
+        (item.cachedVideoPath != null && File(item.cachedVideoPath!).existsSync());
   }
 
   @override
@@ -221,6 +224,7 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
         showSource: snapshot.showSource,
         cachedText: snapshot.cachedText,
         cachedImageBytes: snapshot.cachedImageBytes,
+        cachedVideoPath: snapshot.cachedVideoPath,
         cachedTruncated: snapshot.cachedTruncated,
         cachedSize: snapshot.cachedSize,
         comments: snapshot.comments,
@@ -318,6 +322,7 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
       initialShowSource: restore?.showSource ?? false,
       initialText: restore?.cachedText,
       initialImageBytes: restore?.cachedImageBytes,
+      initialVideoPath: restore?.cachedVideoPath,
       initialTruncated: restore?.cachedTruncated ?? false,
       initialSize: restore?.cachedSize ?? 0,
       initialComments: restore?.comments ?? const <TerminalInlineComment>[],

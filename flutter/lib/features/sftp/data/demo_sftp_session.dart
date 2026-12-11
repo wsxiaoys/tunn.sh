@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:tunn_app/core/app_failure.dart';
@@ -110,6 +111,35 @@ class DemoSftpSession implements SftpSession {
     }
     onProgress?.call(bytes.length, bytes.length);
     return Uint8List.fromList(bytes);
+  }
+
+  @override
+  Future<int> readToFile(
+    String path,
+    String localPath, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    if (isCancelled?.call() == true) {
+      throw const SftpDownloadCancelledException();
+    }
+    final target = _normalize(path);
+    final bytes = _nodes[target]?.bytes;
+    if (bytes == null) {
+      throw AppFailure('The demo has no file at $path.');
+    }
+    if (maxBytes != null && bytes.length > maxBytes) {
+      throw SftpFileTooLargeException(
+        bytesRead: bytes.length,
+        maxBytes: maxBytes,
+      );
+    }
+    final localFile = File(localPath);
+    await localFile.parent.create(recursive: true);
+    await localFile.writeAsBytes(bytes, flush: true);
+    onProgress?.call(bytes.length, bytes.length);
+    return bytes.length;
   }
 
   @override

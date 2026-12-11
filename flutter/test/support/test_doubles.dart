@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -367,6 +368,7 @@ class FakeSftpSession implements SftpSession {
     Map<String, List<SftpEntry>>? tree,
     this.files = const {},
     this.onStat,
+    this.onReadToFile,
     this.writeError,
     this.failWriteAtIndex,
     this.listGate,
@@ -385,6 +387,14 @@ class FakeSftpSession implements SftpSession {
   final Map<String, List<SftpEntry>> tree;
   final Map<String, Uint8List> files;
   final Future<SftpEntry?> Function(String path)? onStat;
+  final Future<int> Function(
+    String path,
+    String localPath, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+    bool Function()? isCancelled,
+  })?
+  onReadToFile;
   final Completer<List<SftpEntry>>? listGate;
   final bool hangRead;
   final bool hangWrite;
@@ -469,6 +479,44 @@ class FakeSftpSession implements SftpSession {
     final bytes = files[path] ?? Uint8List.fromList([1, 2, 3]);
     onProgress?.call(bytes.length, bytes.length);
     return bytes;
+  }
+
+  @override
+  Future<int> readToFile(
+    String path,
+    String localPath, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final custom = onReadToFile;
+    if (custom != null) {
+      return custom(
+        path,
+        localPath,
+        maxBytes: maxBytes,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
+    }
+    if (hangRead) {
+      return Completer<int>().future;
+    }
+    if (isCancelled?.call() == true) {
+      throw const SftpDownloadCancelledException();
+    }
+    final bytes = files[path] ?? Uint8List.fromList([1, 2, 3]);
+    if (maxBytes != null && bytes.length > maxBytes) {
+      throw SftpFileTooLargeException(
+        bytesRead: bytes.length,
+        maxBytes: maxBytes,
+      );
+    }
+    final localFile = File(localPath);
+    localFile.parent.createSync(recursive: true);
+    localFile.writeAsBytesSync(bytes, flush: true);
+    onProgress?.call(bytes.length, bytes.length);
+    return bytes.length;
   }
 
   @override

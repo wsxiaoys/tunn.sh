@@ -20,6 +20,7 @@ IconData terminalFloatingItemIcon(TerminalFloatingItem item) {
   }
   return switch (terminalFileKind(item.title)) {
     TerminalFileKind.image => Icons.image_outlined,
+    TerminalFileKind.video => Icons.movie_outlined,
     TerminalFileKind.markdown => Icons.description_outlined,
     TerminalFileKind.text => Icons.code_rounded,
   };
@@ -863,6 +864,14 @@ class _PipPreviewBody extends StatelessWidget {
       );
     }
 
+    if (item.cachedVideoPath != null ||
+        terminalFileKind(item.title) == TerminalFileKind.video) {
+      return _VideoPipThumbnail(
+        palette: palette,
+        brightness: brightness,
+      );
+    }
+
     final text = item.cachedText;
     if (text == null || text.trim().isEmpty) {
       return _placeholder(terminalFloatingItemIcon(item));
@@ -903,6 +912,76 @@ class _PipPreviewBody extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _VideoPipThumbnail extends StatelessWidget {
+  const _VideoPipThumbnail({
+    required this.palette,
+    required this.brightness,
+  });
+
+  final AppPalette palette;
+  final Brightness brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = brightness == Brightness.dark;
+    final accent = palette.accentFor(brightness);
+    return ColoredBox(
+      color: palette.canvasFor(brightness),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Center(
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: dark ? 0.24 : 0.16),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: accent.withValues(alpha: 0.55),
+                  width: 1.2,
+                ),
+              ),
+              alignment: Alignment.center,
+              child: Icon(
+                Icons.play_arrow_rounded,
+                size: 22,
+                color: accent,
+              ),
+            ),
+          ),
+          Positioned(
+            top: 6,
+            right: 6,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1.5),
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: dark ? 0.28 : 0.16),
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: accent.withValues(alpha: 0.55),
+                  width: 0.75,
+                ),
+              ),
+              child: Text(
+                'VIDEO',
+                style: TextStyle(
+                  color: accent,
+                  fontSize: 6.5,
+                  fontWeight: FontWeight.w700,
+                  height: 1.0,
+                  letterSpacing: 0.3,
+                  decoration: TextDecoration.none,
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
