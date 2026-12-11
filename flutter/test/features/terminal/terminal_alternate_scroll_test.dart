@@ -99,7 +99,7 @@ void main() {
       wire.sent.map(utf8.decode).toList();
 
   testWidgets(
-    'alternate screen + mouse tracking + SGR emits wheel up (64) and wheel down (65) per 3-row notch',
+    'alternate screen + mouse tracking + SGR emits wheel up (64) and wheel down (65) per row of travel',
     (tester) async {
       final harness = await pumpSurface(tester, hostId: 'alt-scroll-sgr');
       harness.controller.writeTerminal(
@@ -116,9 +116,10 @@ void main() {
         2,
       );
 
-      // Drag downward 3 cell heights in 1-row steps (older content -> wheel up).
-      // Sub-notch moves emit nothing; completing the 3rd row emits one report
-      // at 1-based cell (col=5, row=6).
+      // Drag downward one cell height at a time (older content -> wheel up).
+      // The first move is inside the touch slop, so it is only accumulated;
+      // from then on each row of travel is one report, at the cell the pointer
+      // has reached.
       final upGesture = await tester.startGesture(start);
       await upGesture.moveBy(Offset(0, cellHeight));
       await tester.pump();
@@ -126,20 +127,19 @@ void main() {
 
       await upGesture.moveBy(Offset(0, cellHeight));
       await tester.pump();
-      expect(harness.wire.sent, isEmpty);
+      expect(sentStrings(harness.wire), ['\x1b[<64;5;5M', '\x1b[<64;5;5M']);
 
       await upGesture.moveBy(Offset(0, cellHeight));
       await tester.pump();
-      expect(sentStrings(harness.wire), ['\x1b[<64;5;6M']);
-
-      // Continue 3 more cell heights -> second notch at 1-based cell (5, 9).
-      await upGesture.moveBy(Offset(0, cellHeight * 3));
-      await tester.pump();
-      expect(sentStrings(harness.wire), ['\x1b[<64;5;6M', '\x1b[<64;5;9M']);
+      expect(sentStrings(harness.wire), [
+        '\x1b[<64;5;5M',
+        '\x1b[<64;5;5M',
+        '\x1b[<64;5;6M',
+      ]);
       await upGesture.up();
       await tester.pump();
 
-      // Drag upward 3 cell heights from cell (4, 8) -> wheel down at (5, 6).
+      // Drag upward 2 cell heights from cell (4, 8) -> 2 wheel downs.
       harness.wire.sent.clear();
       final downStart = globalCenterOfCell(
         harness.viewBox,
@@ -149,12 +149,12 @@ void main() {
         8,
       );
       final downGesture = await tester.startGesture(downStart);
-      await downGesture.moveBy(Offset(0, -cellHeight * 3));
+      await downGesture.moveBy(Offset(0, -cellHeight * 2));
       await tester.pump();
       await downGesture.up();
       await tester.pumpAndSettle();
 
-      expect(sentStrings(harness.wire), ['\x1b[<65;5;6M']);
+      expect(sentStrings(harness.wire), ['\x1b[<65;5;7M', '\x1b[<65;5;7M']);
     },
   );
 
@@ -174,7 +174,7 @@ void main() {
         2,
       );
 
-      // 3 rows downward -> wheel up (button 64) at 1-based (5, 6).
+      // 3 rows downward -> 3 wheel-up reports (button 64) at 1-based (5, 6).
       final upGesture = await tester.startGesture(start);
       await upGesture.moveBy(Offset(0, cellHeight * 3));
       await tester.pump();
@@ -183,9 +183,11 @@ void main() {
 
       expect(harness.wire.sent, [
         Uint8List.fromList([0x1B, 0x5B, 0x4D, 32 + 64, 32 + 5, 32 + 6]),
+        Uint8List.fromList([0x1B, 0x5B, 0x4D, 32 + 64, 32 + 5, 32 + 6]),
+        Uint8List.fromList([0x1B, 0x5B, 0x4D, 32 + 64, 32 + 5, 32 + 6]),
       ]);
 
-      // 3 rows upward from (4, 8) -> wheel down (button 65) at 1-based (5, 6).
+      // 3 rows upward from (4, 8) -> 3 wheel-down reports at 1-based (5, 6).
       harness.wire.sent.clear();
       final downStart = globalCenterOfCell(
         harness.viewBox,
@@ -201,6 +203,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(harness.wire.sent, [
+        Uint8List.fromList([0x1B, 0x5B, 0x4D, 32 + 65, 32 + 5, 32 + 6]),
+        Uint8List.fromList([0x1B, 0x5B, 0x4D, 32 + 65, 32 + 5, 32 + 6]),
         Uint8List.fromList([0x1B, 0x5B, 0x4D, 32 + 65, 32 + 5, 32 + 6]),
       ]);
     },
@@ -382,7 +386,7 @@ void main() {
       );
 
       // PointerScrollEvent with negative scrollDelta.dy = scroll up (older
-      // content -> button 64) at 1-based cell (4, 5).
+      // content -> button 64), one report per row, at 1-based cell (4, 5).
       tester.binding.handlePointerEvent(
         PointerScrollEvent(
           position: target,
@@ -390,7 +394,11 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(sentStrings(harness.wire), ['\x1b[<64;4;5M']);
+      expect(sentStrings(harness.wire), [
+        '\x1b[<64;4;5M',
+        '\x1b[<64;4;5M',
+        '\x1b[<64;4;5M',
+      ]);
 
       // Positive scrollDelta.dy = scroll down (newer content -> button 65).
       harness.wire.sent.clear();
@@ -401,7 +409,11 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(sentStrings(harness.wire), ['\x1b[<65;4;5M']);
+      expect(sentStrings(harness.wire), [
+        '\x1b[<65;4;5M',
+        '\x1b[<65;4;5M',
+        '\x1b[<65;4;5M',
+      ]);
 
       // Multi-touch (pinch-to-zoom) abandons alternate-screen scroll.
       harness.wire.sent.clear();
@@ -450,50 +462,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(harness.wire.sent, isEmpty);
 
-      // The lock is per gesture: the next vertical drag still scrolls.
+      // The lock is per gesture: the next vertical drag still scrolls, one
+      // report per row.
       final vertical = await tester.startGesture(start);
       await vertical.moveBy(Offset(0, cellHeight * 3));
       await tester.pump();
       await vertical.up();
       await tester.pumpAndSettle();
-      expect(sentStrings(harness.wire), ['\x1b[<64;5;6M']);
-    },
-  );
-
-  testWidgets(
-    'reversing direction inside one gesture does not swallow the first rows of the new direction',
-    (tester) async {
-      final harness = await pumpSurface(tester, hostId: 'alt-scroll-reversal');
-      harness.controller.writeTerminal(
-        '$enterAltScreen$enableMouseTracking$enableSgrMouse',
-      );
-      await tester.pump();
-
-      final cellHeight = harness.cellSize.height;
-      final start = globalCenterOfCell(
-        harness.viewBox,
-        harness.padding,
-        harness.cellSize,
-        4,
-        8,
-      );
-
-      // Two rows down-travel: a sub-notch remainder, nothing sent yet.
-      final gesture = await tester.startGesture(start);
-      await gesture.moveBy(Offset(0, cellHeight * 2));
-      await tester.pump();
-      expect(harness.wire.sent, isEmpty);
-
-      // Three rows of the opposite direction: the carried +2 must not absorb
-      // two of them, leaving only a sub-notch -1 and no report. A wheel-down
-      // goes out immediately (button 65) at the cell the pointer ends on
-      // (down 2 rows, up 3: row 8 -> 7, 1-based 8).
-      await gesture.moveBy(Offset(0, -cellHeight * 3));
-      await tester.pump();
-      expect(sentStrings(harness.wire), ['\x1b[<65;5;8M']);
-
-      await gesture.up();
-      await tester.pumpAndSettle();
+      expect(sentStrings(harness.wire), [
+        '\x1b[<64;5;6M',
+        '\x1b[<64;5;6M',
+        '\x1b[<64;5;6M',
+      ]);
     },
   );
 
@@ -567,13 +547,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(harness.wire.sent, isEmpty);
 
-      // Two rows afterwards are still below a notch, so nothing goes out: had
-      // the abandoned drag left its row behind, this would already report a
-      // wheel-up.
+      // A two-row drag afterwards must send exactly its own two rows: had the
+      // abandoned drag left a row behind, this would send three.
       final next = await tester.startGesture(start);
       await next.moveBy(Offset(0, cellHeight * 2));
       await tester.pump();
-      expect(harness.wire.sent, isEmpty);
+      expect(sentStrings(harness.wire), ['\x1b[<64;5;5M', '\x1b[<64;5;5M']);
       await next.up();
       await tester.pumpAndSettle();
     },
