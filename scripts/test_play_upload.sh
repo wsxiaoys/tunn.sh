@@ -215,11 +215,16 @@ calls=$(cat "$log")
 	cat "$log" >&2
 }
 base=https://androidpublisher.googleapis.com/androidpublisher/v3/applications/sh.tunn.app/edits
+ubase=https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/sh.tunn.app/edits
 contains "the token request uses the jwt-bearer grant" "$calls" "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer"
 contains "the edit is created before anything is uploaded" "$calls" \
 	"-H Authorization: Bearer stub-token -H Content-Type: application/json --data {} $base"
 contains "the bundle is uploaded as a media body" "$calls" \
-	"--data-binary @$dir/app-release.aab $base/edit-1/bundles?uploadType=media"
+	"--data-binary @$dir/app-release.aab $ubase/edit-1/bundles?uploadType=media"
+# Google serves media uploads only under /upload/: without the prefix the API
+# answers "Invalid JSON payload received. Unexpected token. PK..." because it
+# parses the ZIP as JSON metadata (this was a real 400 before the fix).
+contains "the media upload goes to the /upload/ endpoint" "$calls" "/upload/androidpublisher/v3/"
 contains "the track is read before it is updated" "$calls" \
 	"curl -X GET -H Authorization: Bearer stub-token $base/edit-1/tracks/production"
 contains "the track PUT carries a body file" "$calls" \
