@@ -661,11 +661,11 @@ void main() {
         await tester.pageBack();
         await tester.pumpAndSettle();
 
-        // 3. Switch to Browser tab and open a page -> TunnSocksProxy.start receives pinned key.
-        await tester.tap(find.byKey(const ValueKey('nav-tab-browser')));
+        // 3. Open the Web Hub sheet from Room and open a page -> TunnSocksProxy.start receives pinned key.
+        await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
         await tester.pumpAndSettle();
         await tester.enterText(
-          find.byKey(const ValueKey('browser-hub-address-input')),
+          find.byKey(const ValueKey('browser-hub-sheet-address-input')),
           'gpu:3000',
         );
         await tester.testTextInput.receiveAction(TextInputAction.go);

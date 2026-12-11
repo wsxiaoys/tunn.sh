@@ -31,6 +31,9 @@ class RoomPage extends StatelessWidget {
     required this.onLock,
     required this.onDisconnect,
     this.onSendFeedback,
+    this.activeWebTabCount = 0,
+    this.onOpenWebHub,
+    this.onOpenNodeWeb,
     this.clock = DateTime.now,
     super.key,
   });
@@ -50,6 +53,16 @@ class RoomPage extends StatelessWidget {
   final VoidCallback onOpenRoomInfo;
   final VoidCallback onLock;
   final VoidCallback? onSendFeedback;
+
+  /// Number of open web/browser tabs surfaced as a badge on the AppBar 🌐
+  /// button when greater than zero.
+  final int activeWebTabCount;
+
+  /// Opens the modal Web & Browser hub sheet from the Room AppBar.
+  final VoidCallback? onOpenWebHub;
+
+  /// Opens the node's HTTP port picker directly without entering Terminal.
+  final ValueChanged<RoomNode>? onOpenNodeWeb;
 
   /// Disconnects from the room, returning to the pre-connection onboarding
   /// screen. The shell tears down live sessions and browser tabs first.
@@ -71,6 +84,8 @@ class RoomPage extends StatelessWidget {
           onSendFeedback: onSendFeedback,
           onLock: onLock,
           onDisconnect: onDisconnect,
+          activeWebTabCount: activeWebTabCount,
+          onOpenWebHub: onOpenWebHub,
           bodyOwnsInitialLoading: true,
         ),
       ),
@@ -90,6 +105,7 @@ class RoomPage extends StatelessWidget {
     return _NodeCard(
       node: node,
       onOpenTerminal: () => onOpenTerminal(node),
+      onOpenNodeWeb: onOpenNodeWeb == null ? null : () => onOpenNodeWeb!(node),
     );
   }
 
@@ -257,10 +273,15 @@ class _RoomHeader extends StatelessWidget {
 }
 
 class _NodeCard extends StatelessWidget {
-  const _NodeCard({required this.node, required this.onOpenTerminal});
+  const _NodeCard({
+    required this.node,
+    required this.onOpenTerminal,
+    this.onOpenNodeWeb,
+  });
 
   final RoomNode node;
   final VoidCallback onOpenTerminal;
+  final VoidCallback? onOpenNodeWeb;
 
   @override
   Widget build(BuildContext context) {
@@ -278,9 +299,17 @@ class _NodeCard extends StatelessWidget {
           if (node.note.isNotEmpty) node.note,
         ].join(' · '),
         subtitleMaxLines: 2,
-        // A tappable node reads as a disclosure row, matching the Browser
-        // entry above; an offline node opens nothing, so it gets no chevron.
+        // A tappable node reads as a disclosure row; online nodes also expose a
+        // direct 🌐 port launcher so HTTP services are 1 tap away without
+        // opening a terminal first.
         trailing: [
+          if (online && onOpenNodeWeb != null)
+            TunnRowAction(
+              key: ValueKey('room-node-web:${node.name}'),
+              tooltip: 'Open web service on ${node.name}',
+              icon: Icons.public_rounded,
+              onPressed: onOpenNodeWeb!,
+            ),
           if (online)
             Icon(
               Icons.chevron_right_rounded,

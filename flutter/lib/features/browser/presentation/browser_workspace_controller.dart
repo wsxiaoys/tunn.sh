@@ -388,6 +388,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
   BrowserTabSession? _persistedTabs;
 
   final List<BrowserTab> _tabs = <BrowserTab>[];
+  final Map<String, BrowserTab> _ephemeralTabs = <String, BrowserTab>{};
   int _activeIndex = 0;
   int _tabSeq = 0;
   List<RoomNode> _nodes = const <RoomNode>[];
@@ -400,8 +401,13 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// The open tabs, in order.
   List<BrowserTab> get tabs => List<BrowserTab>.unmodifiable(_tabs);
 
-  /// How many tabs are open.
+  /// How many persistent tabs are open.
   int get tabCount => _tabs.length;
+
+  /// How many ephemeral tabs (e.g. in-terminal Dev Previews) are currently
+  /// alive in this workspace. Ephemeral tabs never appear in [tabs],
+  /// [tabCount], or persisted sessions.
+  int get ephemeralTabCount => _ephemeralTabs.length;
 
   bool get hasTabs => _tabs.isNotEmpty;
 
@@ -792,6 +798,48 @@ class BrowserWorkspaceController extends ChangeNotifier {
         // The tab keeps dialing the old address; nothing else to do.
       }
     }
+    final ephemeralTabs = List<BrowserTab>.of(_ephemeralTabs.values);
+    for (final tab in ephemeralTabs) {
+      if (_disposed) break;
+      if (_ephemeralTabs[tab.id] != tab) continue;
+      try {
+        await tab.updateProxy(endpoint);
+      } catch (_) {
+        // The tab keeps dialing the old address; nothing else to do.
+      }
+    }
+  }
+
+  /// Opens an ephemeral tab (e.g. for an in-terminal Dev Preview) owned by this
+  /// workspace so its WebView survives leaving `TerminalPage`. Ephemeral tabs
+  /// are excluded from [tabs], [tabCount], and persisted sessions, and are
+  /// closed explicitly via [closeEphemeralTab] (or [closeAllTabs] / [dispose]).
+  BrowserTab openEphemeralTab({required String url}) {
+    final trimmed = url.trim();
+    final resolved = trimmed.isEmpty
+        ? ''
+        : normalizeBrowserUrl(trimmed, knownNodes: _knownNodeNames);
+    final tab = BrowserTab(
+      id: 'ephemeral-${_tabSeq++}',
+      driver: _createDriver(),
+      initialUrl: resolved,
+    );
+    _ephemeralTabs[tab.id] = tab;
+    unawaited(ensureProxy());
+    return tab;
+  }
+
+  /// Returns the live ephemeral tab with [id], or null if it has been closed
+  /// or does not exist.
+  BrowserTab? ephemeralTab(String id) => _ephemeralTabs[id];
+
+  /// Closes and disposes the ephemeral tab with [id]. An unknown id is a no-op.
+  Future<void> closeEphemeralTab(String id) async {
+    final tab = _ephemeralTabs.remove(id);
+    if (tab == null) {
+      return;
+    }
+    tab.dispose();
   }
 
   /// Opens a new tab. When [url] is given it is normalized (bare room node
@@ -885,16 +933,21 @@ class BrowserWorkspaceController extends ChangeNotifier {
     tab.dispose();
   }
 
-  /// Closes every tab (used when the room is re-enrolled / reset, so no web
-  /// view keeps a stale proxy route).
+  /// Closes every tab — both persistent and ephemeral — (used when the room is
+  /// re-enrolled / reset, so no web view keeps a stale proxy route).
   Future<void> closeAllTabs() async {
     final tabs = List<BrowserTab>.of(_tabs);
+    final ephemeralTabs = List<BrowserTab>.of(_ephemeralTabs.values);
     _tabs.clear();
+    _ephemeralTabs.clear();
     _activeIndex = 0;
     notifyListeners();
     _persistTabsIfChanged();
     for (final tab in tabs) {
       tab.removeListener(_onTabChanged);
+      tab.dispose();
+    }
+    for (final tab in ephemeralTabs) {
       tab.dispose();
     }
   }
@@ -1024,6 +1077,10 @@ class BrowserWorkspaceController extends ChangeNotifier {
       tab.dispose();
     }
     _tabs.clear();
+    for (final tab in _ephemeralTabs.values) {
+      tab.dispose();
+    }
+    _ephemeralTabs.clear();
     _idleProgress.dispose();
     super.dispose();
   }

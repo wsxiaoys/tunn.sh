@@ -337,9 +337,25 @@ List<Widget> buildRoomAppBarActions({
   required VoidCallback onLock,
   required VoidCallback onDisconnect,
   VoidCallback? onSendFeedback,
+  int activeWebTabCount = 0,
+  VoidCallback? onOpenWebHub,
+  Key webHubButtonKey = const ValueKey('room-appbar-web-hub'),
+  Key webHubBadgeKey = const ValueKey('room-web-hub-badge'),
   bool bodyOwnsInitialLoading = false,
 }) {
   return [
+    if (onOpenWebHub != null)
+      IconButton(
+        key: webHubButtonKey,
+        tooltip: 'Web & browser',
+        onPressed: onOpenWebHub,
+        icon: Badge.count(
+          key: webHubBadgeKey,
+          count: activeWebTabCount,
+          isLabelVisible: activeWebTabCount > 0,
+          child: const Icon(Icons.public_rounded),
+        ),
+      ),
     ListenableBuilder(
       listenable: controller,
       builder: (context, _) => TunnRefreshButton(

@@ -7,12 +7,47 @@ import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 /// [maxItemsPerNode]), while the dock edge and vertical anchor fraction are
 /// shared across the terminal pane so the bubble stays where the user put it.
 class TerminalFloatingController extends ChangeNotifier {
+  TerminalFloatingController({
+    void Function(TerminalFloatingItem evicted)? onItemEvicted,
+  }) : _onItemEvicted = onItemEvicted;
+
   static const int maxItemsPerNode = 5;
+
+  final void Function(TerminalFloatingItem evicted)? _onItemEvicted;
+  final List<void Function(TerminalFloatingItem evicted)> _evictionListeners =
+      <void Function(TerminalFloatingItem evicted)>[];
 
   final Map<String, List<TerminalFloatingItem>> _itemsByNode = {};
   TerminalFloatingDockEdge _edge = TerminalFloatingDockEdge.right;
   double _verticalFraction = 0.38;
   bool _tucked = true;
+
+  /// Registers [listener] to be notified whenever a floated item is dismissed,
+  /// evicted past [maxItemsPerNode], replaced with a different `browserTabId`,
+  /// or cleared on node close.
+  void addEvictionListener(
+    void Function(TerminalFloatingItem evicted) listener,
+  ) {
+    if (!_evictionListeners.contains(listener)) {
+      _evictionListeners.add(listener);
+    }
+  }
+
+  /// Unregisters a previously registered eviction [listener].
+  void removeEvictionListener(
+    void Function(TerminalFloatingItem evicted) listener,
+  ) {
+    _evictionListeners.remove(listener);
+  }
+
+  void _notifyEvicted(TerminalFloatingItem item) {
+    _onItemEvicted?.call(item);
+    for (final listener in List<void Function(TerminalFloatingItem)>.of(
+      _evictionListeners,
+    )) {
+      listener(item);
+    }
+  }
 
   TerminalFloatingDockEdge get edge => _edge;
   double get verticalFraction => _verticalFraction;
@@ -40,13 +75,27 @@ class TerminalFloatingController extends ChangeNotifier {
       item.nodeId,
       () => <TerminalFloatingItem>[],
     );
-    list.removeWhere((existing) => existing.id == item.id);
+    final evicted = <TerminalFloatingItem>[];
+    for (var i = list.length - 1; i >= 0; i--) {
+      final existing = list[i];
+      if (existing.id == item.id) {
+        list.removeAt(i);
+        if (existing.browserTabId != null &&
+            existing.browserTabId != item.browserTabId) {
+          evicted.add(existing);
+        }
+      }
+    }
     list.insert(0, item);
     if (list.length > maxItemsPerNode) {
+      evicted.addAll(list.sublist(maxItemsPerNode));
       list.removeRange(maxItemsPerNode, list.length);
     }
     _tucked = true;
     notifyListeners();
+    for (final dropped in evicted) {
+      _notifyEvicted(dropped);
+    }
   }
 
   /// Returns the floated item matching [itemId] for [nodeId] without removing
@@ -64,21 +113,36 @@ class TerminalFloatingController extends ChangeNotifier {
     return null;
   }
 
-  /// Dismisses a single floated item for [nodeId].
-  void removeItem(String nodeId, String itemId) {
+  /// Dismisses a single floated item for [nodeId]. Set [notifyEviction] to
+  /// `false` when renaming an item in-place that keeps ownership of the same
+  /// underlying resource (e.g. `browserTabId`).
+  void removeItem(
+    String nodeId,
+    String itemId, {
+    bool notifyEviction = true,
+  }) {
     final list = _itemsByNode[nodeId];
     if (list == null) {
       return;
     }
-    final before = list.length;
-    list.removeWhere((item) => item.id == itemId);
-    if (list.length == before) {
+    final removed = <TerminalFloatingItem>[];
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i].id == itemId) {
+        removed.add(list.removeAt(i));
+      }
+    }
+    if (removed.isEmpty) {
       return;
     }
     if (list.isEmpty) {
       _itemsByNode.remove(nodeId);
     }
     notifyListeners();
+    if (notifyEviction) {
+      for (final item in removed) {
+        _notifyEvicted(item);
+      }
+    }
   }
 
   /// Clears all floated items for [nodeId].
@@ -88,6 +152,9 @@ class TerminalFloatingController extends ChangeNotifier {
       return;
     }
     notifyListeners();
+    for (final item in removed) {
+      _notifyEvicted(item);
+    }
   }
 
   /// Updates the shared dock edge and clamped `[0.0, 1.0]` vertical fraction.
@@ -112,5 +179,11 @@ class TerminalFloatingController extends ChangeNotifier {
     }
     _tucked = value;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _evictionListeners.clear();
+    super.dispose();
   }
 }

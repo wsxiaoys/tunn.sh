@@ -186,18 +186,17 @@ void main() {
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
-      // Switch to Browser tab: BrowserHubPage shows address input + live nodes,
+      // Open the Web & Browser Hub sheet from Room AppBar: shows address input,
       // and the watch stream is still NOT restarted or stopped.
-      await tester.tap(find.byKey(const ValueKey('nav-tab-browser')));
+      await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
       await settle(tester);
       expect(
-        find.byKey(const ValueKey('browser-hub-address-input')),
+        find.byKey(const ValueKey('browser-hub-sheet-address-input')),
         findsOneWidget,
       );
-      expect(
-        find.byKey(const ValueKey('node-trailing-laptop')),
-        findsOneWidget,
-      );
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      expect(find.byKey(const ValueKey('room-node-web:laptop')), findsOneWidget);
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
@@ -629,17 +628,14 @@ void main() {
       expect(find.byType(NavigationBar), findsNothing);
       expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
       expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
-      expect(find.byKey(const ValueKey('nav-tab-browser')), findsOneWidget);
+      expect(find.byKey(const ValueKey('nav-tab-browser')), findsNothing);
       expect(find.byKey(const ValueKey('nav-inbox-badge')), findsOneWidget);
 
       final navBar = tester.widget<ShellBottomNavBar>(navBarFinder);
-      expect(navBar.items, hasLength(3));
+      expect(navBar.items, hasLength(2));
       final roomItem = navBar.items[1];
-      final browserItem = navBar.items[2];
       expect((roomItem.icon as Icon).icon, Icons.dns_outlined);
       expect((roomItem.selectedIcon as Icon).icon, Icons.dns_rounded);
-      expect((browserItem.icon as Icon).icon, Icons.explore_outlined);
-      expect((browserItem.selectedIcon as Icon).icon, Icons.explore_rounded);
 
       final borderBox = tester.widget<DecoratedBox>(
         find
@@ -714,30 +710,30 @@ void main() {
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
 
       // Press down then cancel -> resets to 1.0 without switching tabs.
-      final browserTabFinder = find.byKey(const ValueKey('nav-tab-browser'));
-      final browserOpacityFinder = find.descendant(
-        of: browserTabFinder,
+      final inboxTabFinder = find.byKey(const ValueKey('nav-tab-inbox'));
+      final inboxOpacityFinder = find.descendant(
+        of: inboxTabFinder,
         matching: find.byType(AnimatedOpacity),
       );
-      final browserScaleFinder = find.descendant(
-        of: browserTabFinder,
+      final inboxScaleFinder = find.descendant(
+        of: inboxTabFinder,
         matching: find.byType(AnimatedScale),
       );
 
       final cancelGesture = await tester.startGesture(
-        tester.getCenter(browserTabFinder),
+        tester.getCenter(inboxTabFinder),
       );
       await tester.pump();
       expect(
-        tester.widget<AnimatedOpacity>(browserOpacityFinder).opacity,
+        tester.widget<AnimatedOpacity>(inboxOpacityFinder).opacity,
         0.55,
       );
-      expect(tester.widget<AnimatedScale>(browserScaleFinder).scale, 0.95);
+      expect(tester.widget<AnimatedScale>(inboxScaleFinder).scale, 0.95);
 
       await cancelGesture.cancel();
       await tester.pump();
-      expect(tester.widget<AnimatedOpacity>(browserOpacityFinder).opacity, 1.0);
-      expect(tester.widget<AnimatedScale>(browserScaleFinder).scale, 1.0);
+      expect(tester.widget<AnimatedOpacity>(inboxOpacityFinder).opacity, 1.0);
+      expect(tester.widget<AnimatedScale>(inboxScaleFinder).scale, 1.0);
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
     },
   );

@@ -134,9 +134,12 @@ Future<void> closeFilesPanel(WidgetTester tester) async {
 }
 
 class _TestDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
-  _TestDevPreviewBridge({required this.initialUrl});
+  _TestDevPreviewBridge({required this.initialUrl, this.tabId});
 
   final String initialUrl;
+
+  @override
+  final String? tabId;
 
   @override
   Widget buildView(BuildContext context) {
@@ -166,6 +169,9 @@ class _TestDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
 
   @override
   Future<void> dispose() async {}
+
+  @override
+  Future<void> close() async {}
 }
 
 const String _sampleDiff = '''diff --git a/lib/app.dart b/lib/app.dart
@@ -1158,8 +1164,8 @@ Specific detail sentence here.
           tester,
           session: aux,
           devPreviewBridgeFactory:
-              ({required initialUrl, required onUrlChanged}) =>
-                  _TestDevPreviewBridge(initialUrl: initialUrl),
+              ({required initialUrl, required onUrlChanged, String? tabId}) =>
+                  _TestDevPreviewBridge(initialUrl: initialUrl, tabId: tabId),
         );
 
         // Float a Dev Preview item directly (simulating a minimized preview) and restore it.

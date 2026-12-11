@@ -1,5 +1,4 @@
-import 'dart:typed_data';
-
+import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 
 /// Which horizontal edge of the terminal viewport the floating bubble docks to.
@@ -24,6 +23,7 @@ class TerminalFloatingItem {
     required this.floatedAt,
     this.kind = TerminalFloatingItemKind.file,
     this.previewUrl,
+    this.browserTabId,
     this.hmrConnected = false,
     this.diffRepo,
     this.diffStaged = false,
@@ -53,6 +53,7 @@ class TerminalFloatingItem {
   final String subtitle;
   final TerminalFloatingItemKind kind;
   final String? previewUrl;
+  final String? browserTabId;
   final bool hmrConnected;
   final String? diffRepo;
   final bool diffStaged;
@@ -78,6 +79,7 @@ class TerminalFloatingItem {
     String? subtitle,
     TerminalFloatingItemKind? kind,
     String? previewUrl,
+    String? browserTabId,
     bool? hmrConnected,
     String? diffRepo,
     bool? diffStaged,
@@ -98,6 +100,7 @@ class TerminalFloatingItem {
       subtitle: subtitle ?? this.subtitle,
       kind: kind ?? this.kind,
       previewUrl: previewUrl ?? this.previewUrl,
+      browserTabId: browserTabId ?? this.browserTabId,
       hmrConnected: hmrConnected ?? this.hmrConnected,
       diffRepo: diffRepo ?? this.diffRepo,
       diffStaged: diffStaged ?? this.diffStaged,
@@ -111,4 +114,51 @@ class TerminalFloatingItem {
       floatedAt: floatedAt ?? this.floatedAt,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TerminalFloatingItem &&
+          other.id == id &&
+          other.nodeId == nodeId &&
+          other.path == path &&
+          other.title == title &&
+          other.subtitle == subtitle &&
+          other.kind == kind &&
+          other.previewUrl == previewUrl &&
+          other.browserTabId == browserTabId &&
+          other.hmrConnected == hmrConnected &&
+          other.diffRepo == diffRepo &&
+          other.diffStaged == diffStaged &&
+          other.scrollOffset == scrollOffset &&
+          other.showSource == showSource &&
+          other.cachedText == cachedText &&
+          listEquals(other.cachedImageBytes, cachedImageBytes) &&
+          other.cachedTruncated == cachedTruncated &&
+          other.cachedSize == cachedSize &&
+          listEquals(other.comments, comments) &&
+          other.floatedAt == floatedAt;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    nodeId,
+    path,
+    title,
+    subtitle,
+    kind,
+    previewUrl,
+    browserTabId,
+    hmrConnected,
+    diffRepo,
+    diffStaged,
+    scrollOffset,
+    showSource,
+    cachedText,
+    cachedImageBytes == null ? null : Object.hashAll(cachedImageBytes!),
+    cachedTruncated,
+    cachedSize,
+    Object.hashAll(comments),
+    floatedAt,
+  );
 }

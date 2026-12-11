@@ -118,7 +118,7 @@ void main() {
   }
 
   testWidgets(
-    'shows floating banner over RoomPage and BrowserHubPage, suppresses on InboxPage without retroactive firing',
+    'shows floating banner over RoomPage, suppresses on InboxPage without retroactive firing',
     (tester) async {
       final client = FakeRoomClient(info: _buildRoom());
       final controller = RoomController(
@@ -203,12 +203,10 @@ void main() {
         findsOneWidget,
       );
 
-      // Switch to Browser tab -> banner stays/shows on BrowserHubPage too.
-      await tester.tap(find.byKey(const ValueKey('nav-tab-browser')));
-      await settle(tester);
+      // Banner remains visible on RoomPage, and another alert coalesces with +1 pill.
       expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
 
-      // Another alert arrives on BrowserHubPage -> coalesces with +1 pill.
+      // Another alert arrives on RoomPage -> coalesces with +1 pill.
       controller.applyWatchedRoom(
         _buildRoom(
           workstationAgents: const [
@@ -239,7 +237,13 @@ void main() {
         ),
       );
       await settle(tester);
-      expect(find.text('Unit test failure'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('in-app-alert-card')),
+          matching: find.text('Unit test failure'),
+        ),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('in-app-alert-overflow')), findsOneWidget);
       expect(find.text('+1'), findsOneWidget);
 

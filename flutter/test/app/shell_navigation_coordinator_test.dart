@@ -55,7 +55,7 @@ void main() {
     expect(coordinator.selectedTab, 1);
 
     coordinator.exitBrowserToHub(focusAddress: true);
-    expect(coordinator.selectedTab, 2);
+    expect(coordinator.selectedTab, 1);
     expect(coordinator.pendingBrowserHubFocus, isTrue);
     expect(popToRootCalls, 1);
 
@@ -447,13 +447,6 @@ void main() {
       expect(coordinator.inboxFilter, InboxFilter.unread);
       expect(notifications, 4);
 
-      // Switching from Inbox(All) to Browser(2) resets to Unread.
-      coordinator.selectTab(0);
-      coordinator.setInboxFilter(InboxFilter.all);
-      coordinator.selectTab(2);
-      expect(coordinator.selectedTab, 2);
-      expect(coordinator.inboxFilter, InboxFilter.unread);
-
       // Even if filter were set while on another tab, entering Inbox resets it.
       coordinator.setInboxFilter(InboxFilter.all);
       coordinator.selectTab(0);
@@ -467,7 +460,7 @@ void main() {
 
       coordinator.setInboxFilter(InboxFilter.all);
       coordinator.exitBrowserToHub();
-      expect(coordinator.selectedTab, 2);
+      expect(coordinator.selectedTab, 1);
       expect(coordinator.inboxFilter, InboxFilter.unread);
       expect(harness.popToRootCalls(), 1);
 

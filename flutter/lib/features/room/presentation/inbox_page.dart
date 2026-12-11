@@ -31,6 +31,8 @@ class InboxPage extends StatefulWidget {
     required this.onLock,
     required this.onDisconnect,
     this.onSendFeedback,
+    this.activeWebTabCount = 0,
+    this.onOpenWebHub,
     this.showPushDeniedHint = false,
     this.onOpenPushSettings,
     this.onDismissPushDeniedHint,
@@ -58,6 +60,8 @@ class InboxPage extends StatefulWidget {
   final VoidCallback onLock;
   final VoidCallback onDisconnect;
   final VoidCallback? onSendFeedback;
+  final int activeWebTabCount;
+  final VoidCallback? onOpenWebHub;
 
   /// True when iOS push authorization is denied and the passive hint has not
   /// been dismissed.
@@ -141,6 +145,10 @@ class _InboxPageState extends State<InboxPage> {
                 onSendFeedback: widget.onSendFeedback,
                 onLock: widget.onLock,
                 onDisconnect: widget.onDisconnect,
+                activeWebTabCount: widget.activeWebTabCount,
+                onOpenWebHub: widget.onOpenWebHub,
+                webHubButtonKey: const ValueKey('inbox-appbar-web-hub'),
+                webHubBadgeKey: const ValueKey('inbox-web-hub-badge'),
                 bodyOwnsInitialLoading: true,
               ),
             ],

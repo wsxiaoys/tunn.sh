@@ -10,6 +10,7 @@ import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
@@ -244,15 +245,15 @@ void main() {
       'renders at 390x844 in dark mode and fires top-bar action callbacks',
       (tester) async {
         var reloadCount = 0;
+        var bookmarkCount = 0;
         var floatCount = 0;
-        var openInBrowserCount = 0;
         var closeCount = 0;
 
         await pumpDevPreviewOverlay(
           tester,
           onReload: () => reloadCount++,
+          onBookmark: () => bookmarkCount++,
           onFloat: () => floatCount++,
-          onOpenInBrowser: () => openInBrowserCount++,
           onClose: () => closeCount++,
         );
 
@@ -269,7 +270,13 @@ void main() {
             tester.getTopLeft(find.byKey(TerminalDevPreviewOverlay.pillKey)).dx,
           ),
         );
-        expect(find.text('workstation-a.tunn:5173'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(TerminalDevPreviewOverlay.pillKey),
+            matching: find.text('workstation-a:5173'),
+          ),
+          findsOneWidget,
+        );
         expect(find.text('tunn.sh · Node Telemetry'), findsOneWidget);
         expect(find.text('14 ms'), findsOneWidget);
         expect(
@@ -280,16 +287,16 @@ void main() {
         expect(find.text('Annotate'), findsNothing);
 
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.reloadButtonKey));
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
         await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.openInBrowserButtonKey),
+          find.byKey(TerminalDevPreviewOverlay.bookmarkButtonKey),
         );
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
         await tester.pump();
 
         expect(reloadCount, 1);
+        expect(bookmarkCount, 1);
         expect(floatCount, 1);
-        expect(openInBrowserCount, 1);
         expect(closeCount, 1);
         expect(tester.takeException(), isNull);
       },
@@ -720,7 +727,7 @@ void main() {
           'http://workstation-a.tunn:5174/settings',
         );
         await tester.pump();
-        expect(find.text('workstation-a.tunn:5174'), findsOneWidget);
+        expect(find.text('workstation-a:5174'), findsOneWidget);
 
         // Queue a comment before floating to verify comments survive float/restore.
         await tester.tap(
@@ -1384,7 +1391,7 @@ void main() {
           'http://box.tunn:5173/dashboard',
         );
         expect(find.byKey(_FakeDevPreviewBridge.viewKey), findsOneWidget);
-        expect(find.text('box.tunn:5173'), findsOneWidget);
+        expect(find.text('box:5173'), findsOneWidget);
 
         // Minimize into #756 TerminalFloatingDock with snapshot + bridge alive.
         await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
@@ -1738,6 +1745,242 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'in-place URL pill editing normalizes and calls bridge.loadUrl on submit and cancels cleanly',
+      (tester) async {
+        final bridge = _FakeDevPreviewBridge(
+          initialUrl: 'http://workstation-a.tunn:5173/dashboard',
+        );
+        String? navigatedUrl;
+
+        await pumpDevPreviewOverlay(
+          tester,
+          bridge: bridge,
+          onNavigateUrl: (url) => navigatedUrl = url,
+        );
+
+        // Tap pill -> inline URL field appears seeded with current URL.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.pillKey));
+        await tester.pumpAndSettle();
+
+        final urlField = find.byKey(TerminalDevPreviewOverlay.urlInputKey);
+        expect(urlField, findsOneWidget);
+        expect(find.byKey(TerminalDevPreviewOverlay.pillKey), findsNothing);
+        // Right-side 3 actions stay untouched.
+        expect(
+          find.byKey(TerminalDevPreviewOverlay.reloadButtonKey),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(TerminalDevPreviewOverlay.bookmarkButtonKey),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(TerminalDevPreviewOverlay.floatButtonKey),
+          findsOneWidget,
+        );
+
+        // Cancel returns to pill without calling loadUrl.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.urlCancelKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(TerminalDevPreviewOverlay.pillKey), findsOneWidget);
+        expect(bridge.loadedUrls, isEmpty);
+
+        // Tap pill again, type localhost:3000/metrics and submit.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.pillKey));
+        await tester.pumpAndSettle();
+        await tester.enterText(urlField, 'localhost:3000/metrics');
+        await tester.testTextInput.receiveAction(TextInputAction.go);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(TerminalDevPreviewOverlay.pillKey), findsOneWidget);
+        expect(bridge.loadedUrls, ['http://workstation-a.tunn:3000/metrics']);
+        expect(navigatedUrl, 'http://workstation-a.tunn:3000/metrics');
+
+        // Relative path normalization.
+        expect(
+          TerminalDevPreviewOverlay.normalizeUrlInput(
+            '/settings?tab=env',
+            currentSession: mockTerminalDevPreviewSession(),
+          ),
+          'http://workstation-a.tunn:5173/settings?tab=env',
+        );
+      },
+    );
+
+    testWidgets(
+      'multi-preview floating keeps :5173 and :3000 alive with distinct browserTabIds across TerminalPage re-mount and closes ephemeral tabs on dismiss or non-floated close',
+      (tester) async {
+        _usePhoneViewport(tester);
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        final terminalSession = TrackableTerminalSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(terminalSession),
+        );
+        addTearDown(workspace.dispose);
+        final sessionController = workspace.open(
+          buildHost('workstation-a').copyWith(name: 'workstation-a'),
+        );
+
+        const endpoint = TunnSocksEndpoint(
+          addr: '127.0.0.1:43210',
+          user: 'u',
+          password: 'p',
+        );
+        final browserWorkspace = BrowserWorkspaceController(
+          startProxy: () async => endpoint,
+          createDriver: NativeBrowserController.new,
+        );
+        addTearDown(browserWorkspace.dispose);
+
+        // Wire eviction cleanup just like AppShell does.
+        void onEvicted(TerminalFloatingItem item) {
+          final id = item.browserTabId;
+          if (id != null && id.isNotEmpty) {
+            unawaited(browserWorkspace.closeEphemeralTab(id));
+          }
+        }
+
+        workspace.floatingWindows.addEvictionListener(onEvicted);
+        addTearDown(
+          () => workspace.floatingWindows.removeEvictionListener(onEvicted),
+        );
+
+        Widget buildTerminalPage({Key? key}) => MaterialApp(
+          home: TerminalPage(
+            key: key,
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            onOpenBrowserUrl: (_) {},
+            devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
+              workspace: browserWorkspace,
+              ensureProxy: () async => endpoint,
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(buildTerminalPage(key: const ValueKey('tp-1')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // 1. Open :5173 and float it.
+        sessionController.writeTerminal('Ready at http://localhost:5173/app\r\n');
+        await tester.pump();
+        var view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(14, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(browserWorkspace.tabCount, 0);
+        expect(browserWorkspace.ephemeralTabCount, 1);
+
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
+        await tester.pumpAndSettle();
+
+        final floatedAfterFirst = workspace.floatingWindows.itemsForNode(
+          'workstation-a',
+        );
+        expect(floatedAfterFirst, hasLength(1));
+        final tabId5173 = floatedAfterFirst.single.browserTabId;
+        expect(tabId5173, isNotNull);
+        expect(browserWorkspace.ephemeralTab(tabId5173!), isNotNull);
+
+        // 2. Open :3000 on the same node and float it -> BOTH stay alive!
+        sessionController.writeTerminal('API at http://localhost:3000/docs\r\n');
+        await tester.pump();
+        view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(12, 1),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
+        await tester.pumpAndSettle();
+
+        final floatedBoth = workspace.floatingWindows.itemsForNode(
+          'workstation-a',
+        );
+        expect(floatedBoth, hasLength(2));
+        final tabId3000 = floatedBoth.first.browserTabId;
+        expect(tabId3000, isNotNull);
+        expect(tabId3000, isNot(tabId5173));
+        expect(browserWorkspace.ephemeralTabCount, 2);
+        expect(browserWorkspace.ephemeralTab(tabId5173), isNotNull);
+        expect(browserWorkspace.ephemeralTab(tabId3000!), isNotNull);
+
+        // 3. Unmount TerminalPage (pop back to Room) -> floated ephemeral tabs survive!
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pumpAndSettle();
+        expect(browserWorkspace.ephemeralTabCount, 2);
+        expect(browserWorkspace.ephemeralTab(tabId5173), isNotNull);
+        expect(browserWorkspace.ephemeralTab(tabId3000), isNotNull);
+
+        // 4. Re-mount TerminalPage and tap floated :3000 card -> reattaches without creating a 3rd tab!
+        await tester.pumpWidget(buildTerminalPage(key: const ValueKey('tp-2')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(
+            TerminalFloatingDock.cardKeyFor(
+              TerminalFloatingItem.idForDevPreview('workstation-a.tunn:3000'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
+        expect(browserWorkspace.ephemeralTabCount, 2);
+
+        // Press Back -> returns to TerminalPage keeping both floated tabs alive.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
+        await tester.pumpAndSettle();
+        expect(browserWorkspace.ephemeralTabCount, 2);
+
+        // 5. Dismiss :3000 from floating dock -> closes its ephemeral tab, keeps :5173 alive.
+        workspace.floatingWindows.removeItem(
+          'workstation-a',
+          TerminalFloatingItem.idForDevPreview('workstation-a.tunn:3000'),
+        );
+        await tester.pumpAndSettle();
+        expect(browserWorkspace.ephemeralTabCount, 1);
+        expect(browserWorkspace.ephemeralTab(tabId3000), isNull);
+        expect(browserWorkspace.ephemeralTab(tabId5173), isNotNull);
+
+        // 6. Open a non-floated preview (:8080) and press Back -> closes its ephemeral tab!
+        sessionController.writeTerminal(
+          'Admin at http://localhost:8080/panel\r\n',
+        );
+        await tester.pump();
+        view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(14, 2),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+        expect(browserWorkspace.ephemeralTabCount, 2);
+
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
+        await tester.pumpAndSettle();
+        expect(browserWorkspace.ephemeralTabCount, 1);
+        expect(browserWorkspace.ephemeralTab(tabId5173), isNotNull);
+      },
+    );
   });
 }
 
@@ -1779,8 +2022,8 @@ Future<void> pumpDevPreviewOverlay(
   bool initialCommentsTrayOpen = false,
   TerminalDevPreviewInlineDraft? initialInlineDraft,
   VoidCallback? onReload,
+  VoidCallback? onBookmark,
   VoidCallback? onFloat,
-  VoidCallback? onOpenInBrowser,
   VoidCallback? onClose,
   FutureOr<bool> Function(
     List<TerminalDevPreviewComment> comments, {
@@ -1788,6 +2031,7 @@ Future<void> pumpDevPreviewOverlay(
   })?
   onSendComments,
   ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
+  ValueChanged<String>? onNavigateUrl,
   bool setPhoneViewport = true,
 }) async {
   if (setPhoneViewport) {
@@ -1807,11 +2051,12 @@ Future<void> pumpDevPreviewOverlay(
         initialCommentsTrayOpen: initialCommentsTrayOpen,
         initialInlineDraft: initialInlineDraft,
         onReload: onReload,
+        onBookmark: onBookmark,
         onFloat: onFloat,
-        onOpenInBrowser: onOpenInBrowser,
         onClose: onClose,
         onSendComments: onSendComments,
         onCommentsChanged: onCommentsChanged,
+        onNavigateUrl: onNavigateUrl,
       ),
     ),
   );
@@ -1865,11 +2110,13 @@ pumpTerminalPageAndOpenDevPreview(
             ({
               required String initialUrl,
               required ValueChanged<String>? onUrlChanged,
+              String? tabId,
             }) {
               final bridge = _FakeDevPreviewBridge(
                 initialUrl: initialUrl,
                 onUrlChanged: onUrlChanged,
                 snapshotBytes: snapshotBytes,
+                tabId: tabId,
               );
               createdBridges.add(bridge);
               return bridge;
@@ -1908,6 +2155,7 @@ class _FakeDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
     required this.initialUrl,
     this.onUrlChanged,
     this.snapshotBytes,
+    this.tabId,
   });
 
   static const Key viewKey = Key('fake_dev_preview_bridge_view');
@@ -1916,10 +2164,14 @@ class _FakeDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
   final ValueChanged<String>? onUrlChanged;
   final Uint8List? snapshotBytes;
 
+  @override
+  final String? tabId;
+
   final List<String> loadedUrls = <String>[];
   final List<bool> pickerHistory = <bool>[];
   int reloadCount = 0;
   int disposeCount = 0;
+  int closeCount = 0;
   int consumePickedCount = 0;
   int takeSnapshotCount = 0;
   TerminalDevPreviewSelection? nextTextSelection;
@@ -1970,5 +2222,11 @@ class _FakeDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
   @override
   Future<void> dispose() async {
     disposeCount++;
+  }
+
+  @override
+  Future<void> close() async {
+    closeCount++;
+    await dispose();
   }
 }
