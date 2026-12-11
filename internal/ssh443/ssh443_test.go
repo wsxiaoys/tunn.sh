@@ -323,3 +323,25 @@ func TestCheckIdentity(t *testing.T) {
 		}
 	})
 }
+
+func TestUpgradeHost(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		scheme, host, port string
+		want               string
+	}{
+		{"wss", "tunn.sh", "443", "tunn.sh"},
+		{"wss", "tunn.sh", "8443", "tunn.sh:8443"},
+		{"ws", "tunn.sh", "80", "tunn.sh"},
+		{"ws", "tunn.sh", "8080", "tunn.sh:8080"},
+		{"wss", "::1", "443", "[::1]"},
+		{"wss", "::1", "8443", "[::1]:8443"},
+		{"ws", "127.0.0.1", "80", "127.0.0.1"},
+		{"ws", "127.0.0.1", "18080", "127.0.0.1:18080"},
+	}
+	for _, tc := range cases {
+		if got := upgradeHost(tc.scheme, tc.host, tc.port); got != tc.want {
+			t.Errorf("upgradeHost(%q, %q, %q) = %q, want %q", tc.scheme, tc.host, tc.port, got, tc.want)
+		}
+	}
+}
