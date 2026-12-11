@@ -393,9 +393,13 @@ class TerminalSessionController extends ChangeNotifier {
   void markActiveTabOptimisticallyUnblocked() =>
       _ctrl.markActiveTabOptimisticallyUnblocked();
 
-  /// Whether a tab switch is in progress (in-flight `selectTab` or awaiting
-  /// the target tab's redraw bytes).
+  /// Whether a tab switch or new-tab creation is in progress (in-flight
+  /// `selectTab`/`newTab` or awaiting the target tab's redraw bytes).
   bool get isSwitchingTab => _ctrl.isSwitchingTab;
+
+  /// Whether the active switching overlay is covering an in-flight `newTab`
+  /// creation rather than switching to an existing tab.
+  bool get isCreatingTab => _ctrl.isCreatingTab;
 
   /// Whether the controller is currently waiting on target-tab redraw bytes to
   /// lift the switching scrim (either after `selectTab` or after an accepted

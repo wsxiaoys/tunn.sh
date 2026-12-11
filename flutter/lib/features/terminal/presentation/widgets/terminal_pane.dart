@@ -345,6 +345,7 @@ class _TerminalPaneState extends State<TerminalPane> {
                 TerminalOverlaySwitching(
                   :final tabTitle,
                   :final blocker,
+                  :final isCreating,
                   :final previewSnippet,
                   :final previewTimestamp,
                   :final previewAlertState,
@@ -355,6 +356,7 @@ class _TerminalPaneState extends State<TerminalPane> {
                       brightness: widget.brightness,
                       tabTitle: tabTitle,
                       blocker: blocker,
+                      isCreating: isCreating,
                       previewSnippet: previewSnippet,
                       previewTimestamp: previewTimestamp,
                       previewAlertState: previewAlertState,

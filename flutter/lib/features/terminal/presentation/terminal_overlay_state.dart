@@ -33,6 +33,7 @@ final class TerminalOverlaySwitching extends TerminalOverlayState {
   const TerminalOverlaySwitching({
     required this.tabTitle,
     required this.blocker,
+    this.isCreating = false,
     this.previewSnippet,
     this.previewTimestamp,
     this.previewAlertState,
@@ -40,6 +41,7 @@ final class TerminalOverlaySwitching extends TerminalOverlayState {
 
   final String? tabTitle;
   final TerminalSwitchBlocker blocker;
+  final bool isCreating;
   final String? previewSnippet;
   final String? previewTimestamp;
   final AgentState? previewAlertState;
@@ -89,6 +91,7 @@ TerminalOverlayState resolveTerminalOverlayState(
     return TerminalOverlaySwitching(
       tabTitle: session.switchingTabTitle,
       blocker: blocker,
+      isCreating: session.isCreatingTab,
       previewSnippet: session.switchingPreviewSnippet,
       previewTimestamp: session.switchingPreviewTimestamp,
       previewAlertState: session.switchingPreviewAlertState,

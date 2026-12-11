@@ -209,10 +209,15 @@ class TerminalTabActionRunner {
     }
     _setExpectedBlockedTabId(null);
     _cwdTracker.capturePreOptimisticCwd();
-    final hadSwitch = _switchTracker.clear(notify: false);
-    final dirChanged = _cwdTracker.applyOptimisticNewTabCwd(cwd);
+    _cwdTracker.applyOptimisticNewTabCwd(cwd);
+    _pendingTabSeq += 1;
+    final pendingId = '$pendingTabIdPrefix$_pendingTabSeq';
+    final trimmedHarness = harness?.trim() ?? '';
+    _switchTracker.startNewTab(
+      pendingId,
+      tabTitle: trimmedHarness.isEmpty ? null : trimmedHarness,
+    );
     if (_getMuxer().isNotEmpty || _isUsingSnapshotTabs()) {
-      _pendingTabSeq += 1;
       _setOptimisticTabs(
         buildOptimisticNewTabList(
           _getMutableTabs(),
@@ -223,12 +228,11 @@ class TerminalTabActionRunner {
       );
     } else {
       _tabMutationEpoch += 1;
-      if (dirChanged || hadSwitch) {
-        _onNotifyStatus();
-      }
+      _onNotifyStatus();
     }
     return _runTabAction(
       TerminalTabAction.newTab,
+      id: pendingId,
       cwd: cwd,
       harness: harness,
       prompt: prompt,
@@ -296,9 +300,10 @@ class TerminalTabActionRunner {
     String? prompt,
     bool silentFailure = false,
   }) async {
+    final wireId = action == TerminalTabAction.newTab ? null : id;
     final aux = _getAux();
     if (aux == null || !_isConnected()) {
-      _emitTabAction(action, id: id, ok: false);
+      _emitTabAction(action, id: wireId, ok: false);
       return false;
     }
     if (_isCtrlDegraded() || _isUsingSnapshotTabs()) {
@@ -313,7 +318,7 @@ class TerminalTabActionRunner {
     try {
       state = await aux.tabAction(
         action,
-        id: id,
+        id: wireId,
         cwd: cwd,
         harness: harness,
         prompt: prompt,
@@ -323,7 +328,7 @@ class TerminalTabActionRunner {
       threw = true;
     }
     if (_isDisposed() || !_isConnected() || epoch != _getStatusEpoch()) {
-      _emitTabAction(action, id: id, ok: false);
+      _emitTabAction(action, id: wireId, ok: false);
       return false;
     }
     _inFlightTabActions -= 1;
@@ -333,7 +338,8 @@ class TerminalTabActionRunner {
     final last = _inFlightTabActions == 0;
     if (state == null) {
       if (last) {
-        if (action == TerminalTabAction.select &&
+        if ((action == TerminalTabAction.select ||
+                action == TerminalTabAction.newTab) &&
             _switchTracker.switchingTabId == id) {
           _switchTracker.clear(notify: false);
         }
@@ -368,7 +374,7 @@ class TerminalTabActionRunner {
         }
         _onReconcileTabs();
       }
-      _emitTabAction(action, id: id, ok: false);
+      _emitTabAction(action, id: wireId, ok: false);
       return false;
     }
     if (last) {
@@ -387,6 +393,18 @@ class TerminalTabActionRunner {
       }
       _cwdTracker.clearOptimisticSnapshots();
     }
+    if (last &&
+        action == TerminalTabAction.newTab &&
+        id != null &&
+        _switchTracker.switchingTabId == id) {
+      // Resolve the placeholder switchingTabId to the real created tab ID
+      // BEFORE _applyState so _applyState does not treat the reply as a
+      // mismatched tab and skip applying the new tab's live cwd.
+      _switchTracker.armPostNewTabRedraw(
+        pendingTabId: id,
+        resolvedTabId: activeTabIn(state.tabs)?.id,
+      );
+    }
     _applyState(state, applyTabs: last);
     if (last &&
         action == TerminalTabAction.select &&
@@ -397,7 +415,7 @@ class TerminalTabActionRunner {
       // grace timer expires for quiet/already-drawn tabs).
       _switchTracker.armPostSelectRedraw(id);
     }
-    _emitTabAction(action, id: id, ok: true);
+    _emitTabAction(action, id: wireId, ok: true);
     return true;
   }
 
