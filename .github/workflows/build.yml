@@ -40,6 +40,7 @@ jobs:
       flutter: ${{ steps.filter.outputs.flutter }}
       pbxproj: ${{ steps.filter.outputs.pbxproj }}
       release_ios: ${{ steps.filter.outputs.release_ios }}
+      play_upload: ${{ steps.filter.outputs.play_upload }}
       web_app: ${{ steps.filter.outputs.web_app }}
     steps:
       - uses: actions/checkout@v7
@@ -50,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           emit_all_true() {
-            for out in go flutter pbxproj release_ios web_app; do
+            for out in go flutter pbxproj release_ios play_upload web_app; do
               echo "$out=true" >> "$GITHUB_OUTPUT"
             done
           }
@@ -80,6 +81,7 @@ jobs:
           flutter_changed=false
           pbxproj_changed=false
           release_ios_changed=false
+          play_upload_changed=false
           web_app_changed=false
 
           if grep -qEv '^(flutter|web/app)/' <<< "$files"; then
@@ -94,6 +96,9 @@ jobs:
           if grep -qE '^(scripts/release-ios\.sh|flutter/tool/test_release_ios\.sh|flutter/pubspec\.yaml|flutter/ios/ExportOptions\.plist|flutter/ios/Runner\.xcodeproj/project\.pbxproj|flutter/ios/Flutter/.*\.xcconfig(\.example)?|flutter/ios/Runner/tunn-exports\.txt|cmd/libtunn/export\.go|\.github/workflows/(build|ios)\.yml)$' <<< "$files"; then
             release_ios_changed=true
           fi
+          if grep -qE '^(scripts/play-upload\.sh|scripts/test_play_upload\.sh|\.github/workflows/(build|android)\.yml)$' <<< "$files"; then
+            play_upload_changed=true
+          fi
           if grep -qE '^(web/app/|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_app_changed=true
           fi
@@ -102,6 +107,7 @@ jobs:
           echo "flutter=$flutter_changed" >> "$GITHUB_OUTPUT"
           echo "pbxproj=$pbxproj_changed" >> "$GITHUB_OUTPUT"
           echo "release_ios=$release_ios_changed" >> "$GITHUB_OUTPUT"
+          echo "play_upload=$play_upload_changed" >> "$GITHUB_OUTPUT"
           echo "web_app=$web_app_changed" >> "$GITHUB_OUTPUT"
 
   # PR gate: formatting and vet only, so a pull request gets a verdict in about
@@ -246,6 +252,21 @@ jobs:
       - uses: actions/checkout@v7
       - name: release-ios script tests
         run: sh flutter/tool/test_release_ios.sh
+
+  # The Play upload runs on an ubuntu runner with python3 and openssl but no
+  # Play account, so its real proof is a stub: the service-account parsing and
+  # the RS256 signature are exercised for real against a generated key, and the
+  # four API calls are asserted on the arguments the script produces.
+  play_upload:
+    name: play-upload script test
+    needs: changes
+    if: needs.changes.outputs.play_upload == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: play-upload script tests
+        run: sh scripts/test_play_upload.sh
 
   web_app:
     name: web app check
