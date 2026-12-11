@@ -11,6 +11,9 @@ on:
       - 'CONTRIBUTING.md'
       - 'scripts/rec-tmux.sh'
       - 'scripts/cast-to-gif.sh'
+  # Pull requests run the `lint` gate only (go vet + gofmt); the platform
+  # matrix and the Flutter/web jobs stay on master pushes.
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -27,6 +30,9 @@ jobs:
   # Windows together.
   changes:
     name: detect changes
+    # Master pushes only: the path filter needs the push's `before` sha, which a
+    # pull_request event does not carry, and nothing on a PR consumes its outputs.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -98,6 +104,24 @@ jobs:
           echo "release_ios=$release_ios_changed" >> "$GITHUB_OUTPUT"
           echo "web_app=$web_app_changed" >> "$GITHUB_OUTPUT"
 
+  # PR gate: formatting and vet only, so a pull request gets a verdict in about
+  # a minute instead of the full platform matrix.
+  lint:
+    name: lint (go vet + gofmt)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: gofmt
+        run: sh scripts/check-gofmt.sh
+      - name: go vet
+        run: go vet ./...
+
   test:
     name: go test (linux)
     needs: changes
@@ -113,13 +137,7 @@ jobs:
       - name: go vet
         run: go vet ./...
       - name: gofmt
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "::error::gofmt found unformatted Go files:"
-            echo "$unformatted"
-            exit 1
-          fi
+        run: sh scripts/check-gofmt.sh
       - name: windows client vet & build
         run: |
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./cmd/tunn
