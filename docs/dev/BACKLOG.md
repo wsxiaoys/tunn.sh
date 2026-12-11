@@ -35,6 +35,12 @@ Remaining candidate in this layer:
 - **Central relay QUIC:443 race** — central relay is a last-resort fallback
   behind direct + peer-relay; maintaining a separate server-side `443/udp`
   stack across L7 proxies/PaaS adds disproportionate ops cost.
+- **Multipath QUIC (iroh-style)** — requires end-to-end QUIC across every path
+  (including central-relay datagram forwarding) plus a multipath QUIC stack not
+  available out of the box in `quic-go`; `resume` + `SwapTransport` already
+  covers make-before-break path switching across heterogeneous transports
+  (TCP/SSH central relay, QUIC direct, peer-relay) without packet-level
+  striping complexity.
 - **Lazy peer-mesh connections** — solves $O(N^2)$ idle mesh keepalives;
   `tunn dial` is already on-demand.
 - **Custom UDP GSO/GRO batching** — handing the raw `*net.UDPConn` straight to
