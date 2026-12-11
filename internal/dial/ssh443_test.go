@@ -269,3 +269,22 @@ func TestDialRelayHost(t *testing.T) {
 		t.Fatalf("custom port without URL succeeded (out=%q), want error", got)
 	}
 }
+
+func TestIsRelayTargetWithHostNameOverride(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "ssh_config")
+	if err := os.WriteFile(cfgFile, []byte("Host tunn.sh\n  HostName 203.0.113.42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Relay:  "tunn.sh",
+		Target: "203.0.113.42",
+		SSH:    []string{"ssh", "-F", cfgFile},
+	}
+	if !isRelayTarget(cfg) {
+		t.Fatal("expected isRelayTarget=true when Target matches ssh -G HostName override")
+	}
+	cfg.Target = "box.tunn"
+	if isRelayTarget(cfg) {
+		t.Fatal("expected isRelayTarget=false for *.tunn target")
+	}
+}

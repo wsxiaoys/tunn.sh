@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -61,13 +62,61 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request) {
 
 // requestBaseURL returns the public scheme+host base URL for installer download
 // links (e.g. "https://tunn.sh" behind a TLS-terminating proxy, or
-// "http://127.0.0.1:<port>" in local dev/tests).
+// "http://127.0.0.1:<port>" in local dev/tests). Untrusted or malformed Host
+// headers fall back to siteHost so shell/PowerShell metacharacters can never
+// be reflected into installer scripts.
 func requestBaseURL(r *http.Request) string {
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = siteHost
-	}
+	host := sanitizeRequestHost(r.Host)
 	return requestScheme(r, host) + "://" + host
+}
+
+// sanitizeRequestHost validates raw as a strict host[:port] (DNS name, IPv4,
+// or bracketed IPv6, with an optional numeric port) and falls back to siteHost
+// if raw is empty or contains anything unexpected.
+func sanitizeRequestHost(raw string) string {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return siteHost
+	}
+	h, port := host, ""
+	if sh, sp, err := net.SplitHostPort(host); err == nil {
+		h, port = sh, sp
+		p, perr := strconv.Atoi(port)
+		if perr != nil || p < 1 || p > 65535 {
+			return siteHost
+		}
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		h = host[1 : len(host)-1]
+	}
+	if !isValidHostLiteral(h) {
+		return siteHost
+	}
+	if port != "" {
+		return net.JoinHostPort(h, port)
+	}
+	if strings.Contains(h, ":") {
+		return "[" + h + "]"
+	}
+	return h
+}
+
+func isValidHostLiteral(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return true
+	}
+	// Strict DNS hostname: ASCII letters, digits, hyphens, and dots only.
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return h[0] != '.' && h[0] != '-'
 }
 
 func requestScheme(r *http.Request, host string) string {
@@ -93,6 +142,8 @@ func isLoopbackHost(host string) bool {
 	h := host
 	if sh, _, err := net.SplitHostPort(host); err == nil {
 		h = sh
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		h = host[1 : len(host)-1]
 	}
 	h = strings.TrimSuffix(strings.ToLower(h), ".")
 	if h == "localhost" {

@@ -175,3 +175,30 @@ func TestDownloadRoute(t *testing.T) {
 		t.Errorf("GET /dl/darwin/arm64 (missing) = %d, want 404", resp.StatusCode)
 	}
 }
+
+func TestRequestBaseURLSanitization(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		host string
+		want string
+	}{
+		{"empty falls back to siteHost", "", "https://tunn.sh"},
+		{"shell metacharacters rejected", "evil';id;'", "https://tunn.sh"},
+		{"whitespace rejected", "bad host", "https://tunn.sh"},
+		{"sub-delims rejected", "tunn.sh$(id)", "https://tunn.sh"},
+		{"invalid port rejected", "tunn.sh:99999", "https://tunn.sh"},
+		{"bracketed IPv6 loopback uses http", "[::1]", "http://[::1]"},
+		{"bracketed IPv6 loopback with port uses http", "[::1]:8080", "http://[::1]:8080"},
+		{"valid custom host", "relay.example.com:8443", "https://relay.example.com:8443"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://tunn.sh/install.sh", nil)
+			req.Host = tc.host
+			if got := requestBaseURL(req); got != tc.want {
+				t.Errorf("requestBaseURL(Host=%q) = %q, want %q", tc.host, got, tc.want)
+			}
+		})
+	}
+}

@@ -208,6 +208,7 @@ func TestHTTPInstallEndpointsAndE2E(t *testing.T) {
 		"irm " + ts.URL + "/install.ps1 | iex",
 		"\n& {\n",
 		"$ErrorActionPreference = 'Stop'",
+		"$ProgressPreference = 'SilentlyContinue'",
 		"'windows/amd64' = '" + sha256Hex(winBytes) + "'",
 		"[Net.SecurityProtocolType]::Tls12",
 		"Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp",
@@ -267,5 +268,18 @@ func TestHTTPInstallSHFallbackWhenNoClient(t *testing.T) {
 	}
 	if !strings.Contains(string(cfg), "ProxyJump tunn.sh") {
 		t.Errorf("fallback ssh config missing ProxyJump:\n%s", cfg)
+	}
+}
+
+func TestInstallSnippetHTTPSanitizesNewlines(t *testing.T) {
+	t.Parallel()
+	pub := ParsePublic("tunn.sh")
+	sh := installSnippetHTTP(pub, nil, "https://tunn.sh\nrm -rf /")
+	if strings.Contains(sh, "\nrm -rf /") {
+		t.Errorf("newline injected into installSnippetHTTP:\n%s", sh)
+	}
+	ps1 := installSnippetHTTPPS1(pub, nil, "https://tunn.sh\r\nWrite-Host pwned")
+	if strings.Contains(ps1, "\nWrite-Host pwned") {
+		t.Errorf("newline injected into installSnippetHTTPPS1:\n%s", ps1)
 	}
 }

@@ -106,13 +106,18 @@ $ErrorActionPreference = 'Stop'
 `
 }
 
+func sanitizeBaseURL(baseURL string) string {
+	baseURL = strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(baseURL))
+	return strings.TrimRight(baseURL, "/")
+}
+
 // installSnippetHTTP is the HTTPS Unix device installer served at
 // `GET /install.sh` (`curl -fsSL https://tunn.sh/install.sh | sh`): downloads
 // the tunn client over HTTPS (no ssh required), verifies SHA-256, links
 // ~/.local/bin/tunn, and execs `tunn install --relay <relay>`. Falls back to
 // writing the ProxyJump ssh config block if the download fails.
 func installSnippetHTTP(pub Public, clients *clientSet, baseURL string) string {
-	baseURL = strings.TrimRight(baseURL, "/")
+	baseURL = sanitizeBaseURL(baseURL)
 	fetch := clientInstallScriptHTTP(clients, baseURL)
 	return `#!/bin/sh
 # tunn.sh installer — pipe me to sh:  curl -fsSL ` + baseURL + `/install.sh | sh
@@ -129,11 +134,12 @@ fi
 // installSnippetHTTPPS1 is the HTTPS Windows PowerShell (5.1 and 7+) device
 // installer served at `GET /install.ps1` (`irm https://tunn.sh/install.ps1 | iex`).
 func installSnippetHTTPPS1(pub Public, clients *clientSet, baseURL string) string {
-	baseURL = strings.TrimRight(baseURL, "/")
+	baseURL = sanitizeBaseURL(baseURL)
 	fetch := clientInstallScriptHTTPPS1(clients, baseURL)
 	return `# tunn.sh installer (PowerShell) — run:  irm ` + baseURL + `/install.ps1 | iex
 & {
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 ` + fetch + `if (Test-Path -LiteralPath $bin) {
   $prevCache = $env:TUNN_CACHE
   $prevSSH = $env:TUNN_SSH
