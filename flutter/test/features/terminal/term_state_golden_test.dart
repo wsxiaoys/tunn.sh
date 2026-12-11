@@ -54,6 +54,8 @@ void main() {
       expect(state.cwd, '/home/dev/workspace/app');
       expect(state.stats, const NodeStats(cpu: 24, mem: 61, disk: 48));
       expect(state.muxer, 'herdr');
+      expect(state.cols, 180);
+      expect(state.rows, 48);
       expect(state.tabs, hasLength(2));
 
       final t0 = state.tabs[0];
@@ -104,6 +106,8 @@ void main() {
       expect(state.stats, const NodeStats(cpu: -1, mem: -1, disk: -1));
       expect(state.stats!.hasAny, isFalse);
       expect(state.muxer, isEmpty);
+      expect(state.cols, isNull);
+      expect(state.rows, isNull);
       expect(state.tabs, isEmpty);
       expect(state.harnesses, isEmpty);
     });
@@ -261,6 +265,8 @@ void main() {
       expect(state.stats, const NodeStats(cpu: 0, mem: 0, disk: 0));
       expect(state.stats!.hasAny, isTrue);
       expect(state.muxer, isEmpty);
+      expect(state.cols, isNull);
+      expect(state.rows, isNull);
       expect(state.tabs, isEmpty);
       expect(state.harnesses, isEmpty);
     });

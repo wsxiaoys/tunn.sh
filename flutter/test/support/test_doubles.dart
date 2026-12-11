@@ -122,6 +122,7 @@ class NoNetworkTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) {
     throw StateError('This test does not open network connections.');
   }
@@ -134,6 +135,7 @@ class CompletingTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     return FakeTerminalSession();
   }
@@ -149,6 +151,7 @@ class PendingTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) {
     return _completer.future;
   }
@@ -260,6 +263,7 @@ class ImmediateTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     return _session;
   }
@@ -279,6 +283,7 @@ class CountingTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     final session = _sessionForCount(connectCount);
     connectCount += 1;
@@ -848,6 +853,9 @@ class ControllableAuxSession
 
   @override
   Future<void> blur() async {}
+
+  @override
+  Future<void> releaseSize() async {}
 
   @override
   void resetCtrlBackoff() {}

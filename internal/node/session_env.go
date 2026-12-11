@@ -16,6 +16,23 @@ import (
 // and never exported to child shells.
 const initialTabEnvName = "TUNN_INITIAL_TAB"
 
+// keepSizeEnvName is the SSH "env" request variable a client may send before
+// starting a shell to attach in non-fit (keep-size) mode so the remote muxer's
+// terminal geometry is preserved without resizing. Consumed by the session and
+// never exported to child shells.
+const keepSizeEnvName = "TUNN_KEEP_SIZE"
+
+func parseKeepSize(v string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true":
+		return true, true
+	case "0", "false", "":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func validInitialTab(v string) (string, bool) {
 	v = strings.TrimSpace(v)
 	if len(v) == 0 || len(v) > 256 {

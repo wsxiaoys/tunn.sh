@@ -86,6 +86,19 @@ func (c *connState) blur() error {
 	return s.blur()
 }
 
+// releaseSize switches the active shell into keep-size (non-fit) mode and
+// releases geometry control on its protoStream (if any). No-op when no shell
+// is active.
+func (c *connState) releaseSize() error {
+	c.mu.Lock()
+	s := c.shell
+	c.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return s.releaseSize()
+}
+
 // ctrlProvider is the terminal backing a JSON-lines control stream: either an
 // SSH connection's connState or a web session's webCtrl.
 type ctrlProvider interface {
@@ -97,6 +110,12 @@ type ctrlProvider interface {
 type ctrlFocuser interface {
 	focus() error
 	blur() error
+}
+
+// ctrlSizeReleaser is an optional capability on ctrlProvider to enter keep-size
+// mode and release geometry control on the active terminal stream.
+type ctrlSizeReleaser interface {
+	releaseSize() error
 }
 
 // ctrlMaxLine bounds one control request line (64 KiB).
@@ -157,6 +176,18 @@ func serveCtrl(rw io.ReadWriteCloser, p ctrlProvider) {
 		case "blur":
 			if f, ok := p.(ctrlFocuser); ok {
 				if err := f.blur(); err != nil {
+					if !writeCtrl(rw, map[string]string{"error": err.Error()}) {
+						return
+					}
+					continue
+				}
+			}
+			if !writeCtrl(rw, struct{}{}) {
+				return
+			}
+		case "release_size":
+			if r, ok := p.(ctrlSizeReleaser); ok {
+				if err := r.releaseSize(); err != nil {
 					if !writeCtrl(rw, map[string]string{"error": err.Error()}) {
 						return
 					}

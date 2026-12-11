@@ -103,6 +103,11 @@ type session struct {
 	// Guarded by mu.
 	selectedUnit string
 
+	// keepSize is set when the client requests non-fit mode via TUNN_KEEP_SIZE
+	// or the ctrl "release_size" op, and cleared on an explicit window-change.
+	// Guarded by mu.
+	keepSize bool
+
 	// lastMuxer and lastTabs retain the most recent successful muxer tab list
 	// so a transient muxerTabs error during state() does not flash 0 tabs.
 	// Guarded by mu.
@@ -158,6 +163,23 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 					continue
 				}
 				s.selectedUnit = tab
+				s.mu.Unlock()
+				_ = req.Reply(true, nil)
+				continue
+			}
+			if kv.Name == keepSizeEnvName {
+				enabled, ok := parseKeepSize(kv.Value)
+				if !ok {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				s.mu.Lock()
+				if s.started {
+					s.mu.Unlock()
+					_ = req.Reply(false, nil)
+					continue
+				}
+				s.keepSize = enabled
 				s.mu.Unlock()
 				_ = req.Reply(true, nil)
 				continue

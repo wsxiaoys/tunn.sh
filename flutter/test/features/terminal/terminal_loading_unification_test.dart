@@ -54,6 +54,7 @@ class _FnTerminalRepo implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) => _fn(host);
 }
 

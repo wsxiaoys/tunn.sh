@@ -25,6 +25,7 @@ class TerminalCtrlCoordinator {
     required this._onNotifyStatus,
     required this._onCwdChanged,
     required this._emitEvent,
+    this._onRemoteGeometry,
     this._onTabSwitchReady,
     this._onCtrlDegraded,
     List<RoomAgent> snapshotAgents = const [],
@@ -79,6 +80,7 @@ class TerminalCtrlCoordinator {
   final VoidCallback _onNotifyStatus;
   final void Function(String cwd) _onCwdChanged;
   final void Function(String kind, Map<String, Object?> fields) _emitEvent;
+  final void Function(int cols, int rows)? _onRemoteGeometry;
   final void Function(String tabId, String reason, int elapsedMs)?
   _onTabSwitchReady;
   final VoidCallback? _onCtrlDegraded;
@@ -594,6 +596,14 @@ class TerminalCtrlCoordinator {
     if (!listEquals(state.harnesses, _harnesses)) {
       _harnesses = state.harnesses;
       changed = true;
+    }
+    final remoteCols = state.cols;
+    final remoteRows = state.rows;
+    if (remoteCols != null &&
+        remoteRows != null &&
+        remoteCols > 0 &&
+        remoteRows > 0) {
+      _onRemoteGeometry?.call(remoteCols, remoteRows);
     }
     _emitStateApplied();
     if (changed) {

@@ -41,6 +41,7 @@ class DartSshTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     SSHClient? client;
     try {
@@ -53,7 +54,36 @@ class DartSshTerminalRepository implements SshTerminalRepository {
 
       SSHSession shell;
       var initialTabAccepted = false;
-      if (hasInitialTab) {
+      if (hasInitialTab && keepSize) {
+        try {
+          shell = await client
+              .shell(
+                pty: ptyConfig,
+                environment: {
+                  'TUNN_INITIAL_TAB': trimmedTab,
+                  'TUNN_KEEP_SIZE': '1',
+                },
+              )
+              .timeout(timeout);
+          initialTabAccepted = true;
+        } on SSHChannelRequestError {
+          // Older node may reject TUNN_KEEP_SIZE while still accepting
+          // TUNN_INITIAL_TAB; retry with TUNN_INITIAL_TAB alone before falling
+          // back to no env.
+          try {
+            shell = await client
+                .shell(
+                  pty: ptyConfig,
+                  environment: {'TUNN_INITIAL_TAB': trimmedTab},
+                )
+                .timeout(timeout);
+            initialTabAccepted = true;
+          } on SSHChannelRequestError {
+            shell = await client.shell(pty: ptyConfig).timeout(timeout);
+            initialTabAccepted = false;
+          }
+        }
+      } else if (hasInitialTab) {
         try {
           shell = await client
               .shell(
@@ -65,6 +95,17 @@ class DartSshTerminalRepository implements SshTerminalRepository {
         } on SSHChannelRequestError {
           shell = await client.shell(pty: ptyConfig).timeout(timeout);
           initialTabAccepted = false;
+        }
+      } else if (keepSize) {
+        try {
+          shell = await client
+              .shell(
+                pty: ptyConfig,
+                environment: const {'TUNN_KEEP_SIZE': '1'},
+              )
+              .timeout(timeout);
+        } on SSHChannelRequestError {
+          shell = await client.shell(pty: ptyConfig).timeout(timeout);
         }
       } else {
         shell = await client.shell(pty: ptyConfig).timeout(timeout);
@@ -197,6 +238,14 @@ class DartSshTerminalSession
       return;
     }
     await _ctrlChannel.blur();
+  }
+
+  @override
+  Future<void> releaseSize() async {
+    if (_closed) {
+      return;
+    }
+    await _ctrlChannel.releaseSize();
   }
 
   @override

@@ -45,6 +45,9 @@ class _FakeCtrlAux implements SshSessionAux {
   Future<void> blur({Duration timeout = const Duration(seconds: 2)}) async {}
 
   @override
+  Future<void> releaseSize() async {}
+
+  @override
   void resetCtrlBackoff() => resetBackoffCalls += 1;
 
   @override

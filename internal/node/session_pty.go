@@ -38,10 +38,22 @@ func (s *session) serveCmd(cmd *exec.Cmd, readInput bool) error {
 		p = &cp
 	}
 	agentSock := s.agentSock
+	keepSize := s.keepSize
 	cmd.Env = buildEnv(s.env, p, agentSock, s.addrConn())
 	s.mu.Unlock()
-	if m := muxer.Active(context.Background(), muxer.Query{Shell: s.srv.shell}); m != nil {
+	q := s.term().muxQuery(false)
+	if m := muxer.Active(context.Background(), q); m != nil {
 		cmd.Env = append(cmd.Env, m.ChildEnv()...)
+		if p != nil && keepSize {
+			if sq, ok := m.(muxer.SizeQuerier); ok {
+				szCtx, szCancel := context.WithTimeout(context.Background(), stateTimeout)
+				cols, rows := sq.CurrentSize(szCtx, q)
+				szCancel()
+				if cols > 0 && rows > 0 {
+					p.Cols, p.Rows = uint32(cols), uint32(rows)
+				}
+			}
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
@@ -190,6 +202,7 @@ func (s *session) resizePixels(cols, rows, width, height uint32) {
 	}
 	s.ptmxMu.RLock()
 	s.mu.Lock()
+	s.keepSize = false
 	if s.pty != nil {
 		s.pty.Cols, s.pty.Rows = cols, rows
 		s.pty.Width, s.pty.H = width, height

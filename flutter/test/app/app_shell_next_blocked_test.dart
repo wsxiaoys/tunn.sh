@@ -30,6 +30,7 @@ class _NamedHostTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     return sessionsByNode[host.name] ?? FakeTerminalSession();
   }

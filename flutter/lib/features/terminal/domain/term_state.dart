@@ -178,6 +178,8 @@ class TermState {
     this.muxer = '',
     this.tabs = const [],
     this.harnesses = const [],
+    this.cols,
+    this.rows,
   });
 
   /// The active working directory; empty when unknown.
@@ -195,6 +197,14 @@ class TermState {
   /// The coding-agent harnesses installed on this node, in display order;
   /// empty on plain shells or older nodes that omit `harnesses`.
   final List<TermHarness> harnesses;
+
+  /// The remote terminal's current column count, or null when omitted/unknown.
+  final int? cols;
+
+  /// The remote terminal's current row count, or null when omitted/unknown.
+  final int? rows;
+
+  static int? _positiveInt(Object? v) => v is int && v > 0 ? v : null;
 
   factory TermState.fromJson(Map<String, Object?> json) {
     final cwd = json['cwd'];
@@ -214,6 +224,8 @@ class TermState {
       harnesses: harnesses is List
           ? List.unmodifiable(harnesses.map(TermHarness.fromJson).nonNulls)
           : const [],
+      cols: _positiveInt(json['cols']),
+      rows: _positiveInt(json['rows']),
     );
   }
 
@@ -223,6 +235,8 @@ class TermState {
         other.cwd != cwd ||
         other.stats != stats ||
         other.muxer != muxer ||
+        other.cols != cols ||
+        other.rows != rows ||
         other.tabs.length != tabs.length ||
         other.harnesses.length != harnesses.length) {
       return false;
@@ -245,14 +259,16 @@ class TermState {
     cwd,
     stats,
     muxer,
+    cols,
+    rows,
     Object.hashAll(tabs),
     Object.hashAll(harnesses),
   );
 
   @override
   String toString() =>
-      'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, tabs: $tabs, '
-      'harnesses: $harnesses)';
+      'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, cols: $cols, '
+      'rows: $rows, tabs: $tabs, harnesses: $harnesses)';
 }
 
 /// A tab mutation the node runs on the attached muxer.

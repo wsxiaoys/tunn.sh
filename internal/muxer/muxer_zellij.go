@@ -122,6 +122,10 @@ type zellijPane struct {
 	PID           int                   `json:"pid"`
 	PanePID       int                   `json:"pane_pid"`
 	PaneCommand   string                `json:"pane_command"`
+	PaneX         int                   `json:"pane_x"`
+	PaneY         int                   `json:"pane_y"`
+	PaneColumns   int                   `json:"pane_columns"`
+	PaneRows      int                   `json:"pane_rows"`
 	ProgramStatus []zellijProgramStatus `json:"program_status"`
 	rawStatus
 }
@@ -443,4 +447,48 @@ func (zellijMuxer) CaptureScreen(ctx context.Context, q Query, id string) (strin
 		return "", err
 	}
 	return string(screen), nil
+}
+
+// CurrentSize implements SizeQuerier by computing the bounding box of
+// non-plugin panes on the focused tab via `zellij action list-panes --json`.
+func (zellijMuxer) CurrentSize(ctx context.Context, q Query) (int, int) {
+	out, err := runContext(ctx, "zellij", zellijArgs(q.Shell, "list-panes", "--json")...)
+	if err != nil {
+		return 0, 0
+	}
+	panes, err := zellijPanesErr(out)
+	if err != nil || len(panes) == 0 {
+		return 0, 0
+	}
+	focusedTab := -1
+	for _, p := range panes {
+		if !p.IsPlugin && p.Focused {
+			focusedTab = p.TabID
+			break
+		}
+	}
+	if focusedTab < 0 {
+		for _, p := range panes {
+			if !p.IsPlugin {
+				focusedTab = p.TabID
+				break
+			}
+		}
+	}
+	if focusedTab < 0 {
+		return 0, 0
+	}
+	maxCols, maxRows := 0, 0
+	for _, p := range panes {
+		if p.IsPlugin || p.TabID != focusedTab || p.PaneColumns <= 0 || p.PaneRows <= 0 {
+			continue
+		}
+		if right := p.PaneX + p.PaneColumns; right > maxCols {
+			maxCols = right
+		}
+		if bottom := p.PaneY + p.PaneRows; bottom > maxRows {
+			maxRows = bottom
+		}
+	}
+	return maxCols, maxRows
 }

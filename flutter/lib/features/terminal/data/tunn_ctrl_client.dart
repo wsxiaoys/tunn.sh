@@ -128,6 +128,13 @@ class TunnCtrlClient {
     await _request(const {'op': 'blur'});
   }
 
+  /// Releases remote size control (`{"op":"release_size"}`). Best-effort:
+  /// swallows errors and `"unknown op"` replies from older nodes without
+  /// closing the control channel.
+  Future<void> releaseSize() async {
+    await _request(const {'op': 'release_size'});
+  }
+
   TermState? _stateOf(Map<String, dynamic>? response) {
     if (response == null || response.containsKey('error')) {
       return null;
@@ -460,6 +467,19 @@ class TunnCtrlChannel {
       await client.blur();
     } catch (error) {
       _emit('ctrl_error', {'op': 'blur', 'error': error.toString()});
+      // Best-effort.
+    }
+  }
+
+  Future<void> releaseSize() async {
+    final client = await _acquireClient('release_size');
+    if (client == null) {
+      return;
+    }
+    try {
+      await client.releaseSize();
+    } catch (error) {
+      _emit('ctrl_error', {'op': 'release_size', 'error': error.toString()});
       // Best-effort.
     }
   }

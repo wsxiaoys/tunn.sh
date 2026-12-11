@@ -36,6 +36,7 @@ class DemoSshTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) {
     if (host.id == demoRoomTarget.id) {
       return Future<SshTerminalSession>.value(DemoTerminalSession());
@@ -49,6 +50,7 @@ class DemoSshTerminalRepository implements SshTerminalRepository {
       columns: columns,
       rows: rows,
       initialTabId: initialTabId,
+      keepSize: keepSize,
     );
   }
 }

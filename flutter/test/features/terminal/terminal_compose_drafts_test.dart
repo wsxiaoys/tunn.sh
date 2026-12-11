@@ -108,6 +108,9 @@ class _TabbedAuxSession extends TrackableTerminalSession
   Future<void> blur() async {}
 
   @override
+  Future<void> releaseSize() async {}
+
+  @override
   void resetCtrlBackoff() {}
 
   @override
@@ -132,6 +135,7 @@ class _PerHostTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     return _sessionsByHostId[host.id] ?? TrackableTerminalSession();
   }

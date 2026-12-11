@@ -166,6 +166,8 @@ type tuiosWindow struct {
 	Title        string `json:"title"`
 	Workspace    int    `json:"workspace"`
 	Focused      bool   `json:"focused"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
 	Cwd          string `json:"cwd"`
 	AgentState   string `json:"agent_state"`
 	AgentMessage string `json:"agent_message"`
@@ -573,4 +575,42 @@ func (tuiosMuxer) CaptureScreen(ctx context.Context, q Query, id string) (string
 		return "", err
 	}
 	return string(out), nil
+}
+
+// CurrentSize implements SizeQuerier by reading the target (q.Unit) or focused
+// window's width x height from `tuios list-windows --json`.
+func (tuiosMuxer) CurrentSize(ctx context.Context, q Query) (int, int) {
+	args := []string{"list-windows"}
+	if sess := tuiosSessionFlag(q.Shell); sess != "" {
+		args = append(args, "-s", sess)
+	}
+	args = append(args, "--json")
+	out, err := runContext(ctx, "tuios", args...)
+	if err != nil {
+		return 0, 0
+	}
+	var got struct {
+		Windows []tuiosWindow `json:"windows"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return 0, 0
+	}
+	if q.Unit != "" {
+		for _, w := range got.Windows {
+			if w.WindowID == q.Unit && w.Width > 0 && w.Height > 0 {
+				return w.Width, w.Height
+			}
+		}
+	}
+	for _, w := range got.Windows {
+		if w.Focused && w.Width > 0 && w.Height > 0 {
+			return w.Width, w.Height
+		}
+	}
+	for _, w := range got.Windows {
+		if w.Width > 0 && w.Height > 0 {
+			return w.Width, w.Height
+		}
+	}
+	return 0, 0
 }

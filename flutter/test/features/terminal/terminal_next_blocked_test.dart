@@ -27,6 +27,7 @@ class _PerHostTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     return sessionsByHostName[host.name] ?? FakeTerminalSession();
   }

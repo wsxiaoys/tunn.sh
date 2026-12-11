@@ -5,6 +5,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/creack/pty"
+
 	"tunn.sh/internal/muxer"
 )
 
@@ -45,7 +47,17 @@ func (s *session) state() TermState {
 		}
 		st.Tabs = cached
 	}
+	ps := s.proto
 	s.mu.Unlock()
+	if sizer, ok := ps.(muxer.ProtoSizer); ok {
+		if cols, rows := sizer.CurrentSize(); cols > 0 && rows > 0 {
+			st.Cols, st.Rows = int(cols), int(rows)
+		}
+	} else if t.ptmx != nil {
+		if ws, err := pty.GetsizeFull(t.ptmx); err == nil && ws.Cols > 0 && ws.Rows > 0 {
+			st.Cols, st.Rows = int(ws.Cols), int(ws.Rows)
+		}
+	}
 	return st
 }
 
@@ -100,6 +112,19 @@ func (s *session) blur() error {
 	}
 	if f, ok := ps.(muxer.ProtoFocuser); ok {
 		return f.Blur()
+	}
+	return nil
+}
+
+func (s *session) releaseSize() error {
+	s.focusMu.Lock()
+	defer s.focusMu.Unlock()
+	s.mu.Lock()
+	s.keepSize = true
+	ps := s.proto
+	s.mu.Unlock()
+	if r, ok := ps.(muxer.ProtoSizeReleaser); ok {
+		return r.ReleaseSize()
 	}
 	return nil
 }

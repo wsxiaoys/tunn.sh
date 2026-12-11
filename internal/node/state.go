@@ -30,6 +30,8 @@ type TermState struct {
 	Muxer     string        `json:"muxer,omitempty"`
 	Tabs      []Tab         `json:"tabs,omitempty"`
 	Harnesses []HarnessInfo `json:"harnesses,omitempty"`
+	Cols      int           `json:"cols,omitempty"`
+	Rows      int           `json:"rows,omitempty"`
 }
 
 // termState samples one terminal for a client's poll. The folder comes from

@@ -1572,3 +1572,118 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 		}
 	})
 }
+
+func TestRexStreamKeepSizeReleaseSizeAndCurrentSize(t *testing.T) {
+	t.Parallel()
+	fs := newFakeRexServer(t)
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:1",
+		Blocks: []*muxertest.FakeRexBlock{{
+			BlockID: "block:1",
+			Label:   "shell",
+			Owner:   "client:desktop",
+		}},
+	})
+
+	const testNonce uint64 = 987654321
+	snap := make([]byte, 20)
+	copy(snap[:8], rexSnapshotMagic)
+	binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
+	binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
+	initAPC := "\x1b_rex1;987654321;{\"type\":\"resize\",\"cols\":180,\"rows\":48,\"owner\":\"client:desktop\"}\x1b\\"
+
+	fs.SetDataHandler(func(c *websocket.Conn) {
+		ctx := context.Background()
+		_, _, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		welcome := make([]byte, 32)
+		welcome[0] = 0x81
+		binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
+		_ = c.Write(ctx, websocket.MessageBinary, welcome)
+		_ = c.Write(ctx, websocket.MessageBinary, append(snap, []byte(initAPC+"ready")...))
+		// Keep connection open until client closes.
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
+	if err != nil {
+		t.Fatalf("openRexStream: %v", err)
+	}
+	defer stream.Close()
+
+	sizer, ok := ProtoStream(stream).(ProtoSizer)
+	if !ok {
+		t.Fatal("rexStream does not implement ProtoSizer")
+	}
+	eventually(t, 2*time.Second, "CurrentSize to reflect resize APC 180x48", func() bool {
+		c, r := sizer.CurrentSize()
+		return c == 180 && r == 48
+	})
+
+	// Without any Resize call (keep-size mode), Focus and Write must NOT send
+	// com.superlogical.terminal.resize.
+	fs.ClearCalls()
+	if err := stream.Focus(); err != nil {
+		t.Fatalf("Focus: %v", err)
+	}
+	if _, err := stream.Write([]byte("echo hi\r")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	for _, c := range fs.RecordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			t.Fatalf("unexpected terminal.resize in keep-size mode: %+v", c)
+		}
+	}
+
+	// Explicit ResizePixels sends com.superlogical.terminal.resize.
+	if err := stream.ResizePixels(80, 24, 9, 18); err != nil {
+		t.Fatalf("ResizePixels: %v", err)
+	}
+	sawResize := false
+	for _, c := range fs.RecordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			sawResize = true
+		}
+	}
+	if !sawResize {
+		t.Fatal("ResizePixels did not send com.superlogical.terminal.resize")
+	}
+
+	// ReleaseSize clears recorded client dims and disowns the block; a later
+	// Focus must not resize the block back to 80x24.
+	releaser, ok := ProtoStream(stream).(ProtoSizeReleaser)
+	if !ok {
+		t.Fatal("rexStream does not implement ProtoSizeReleaser")
+	}
+	fs.ClearCalls()
+	if err := releaser.ReleaseSize(); err != nil {
+		t.Fatalf("ReleaseSize: %v", err)
+	}
+	sawDisown := false
+	for _, c := range fs.RecordedCalls() {
+		if c.Method == "session.disown_block" {
+			sawDisown = true
+		}
+	}
+	if !sawDisown {
+		t.Fatal("ReleaseSize did not call session.disown_block")
+	}
+
+	fs.ClearCalls()
+	if err := stream.Focus(); err != nil {
+		t.Fatalf("Focus after ReleaseSize: %v", err)
+	}
+	for _, c := range fs.RecordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			t.Fatalf("Focus after ReleaseSize unexpectedly sent resize: %+v", c)
+		}
+	}
+}

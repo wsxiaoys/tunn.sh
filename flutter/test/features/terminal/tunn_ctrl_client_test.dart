@@ -295,6 +295,13 @@ void main() {
       await blurDone;
       expect(client.isClosed, isFalse);
 
+      final releaseDone = client.releaseSize();
+      await pumpEventQueue();
+      expect(transport.sentLines.last, jsonEncode({'op': 'release_size'}));
+      transport.respond('{"error":"unknown op"}\n');
+      await releaseDone;
+      expect(client.isClosed, isFalse);
+
       // The channel remains open for subsequent state requests.
       final stateFuture = client.fetchState();
       await pumpEventQueue();
@@ -602,6 +609,24 @@ void main() {
       expect(state.stats, isNull);
       expect(state.muxer, 'zellij');
       expect(state.tabs, const [TerminalTab(id: '0', title: '')]);
+      expect(state.cols, isNull);
+      expect(state.rows, isNull);
+    });
+
+    test('parses positive cols and rows and ignores non-positive or mistyped values', () {
+      final valid = TermState.fromJson({'cols': 180, 'rows': 48});
+      expect(valid.cols, 180);
+      expect(valid.rows, 48);
+      expect(valid, const TermState(cols: 180, rows: 48));
+      expect(valid, isNot(const TermState(cols: 120, rows: 48)));
+
+      final invalid = TermState.fromJson({'cols': 0, 'rows': -5});
+      expect(invalid.cols, isNull);
+      expect(invalid.rows, isNull);
+
+      final mistyped = TermState.fromJson({'cols': '180', 'rows': true});
+      expect(mistyped.cols, isNull);
+      expect(mistyped.rows, isNull);
     });
 
     test('parses the pinned PRD #333 wire contract', () {

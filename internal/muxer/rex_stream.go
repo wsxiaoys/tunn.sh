@@ -72,6 +72,8 @@ type rexStream struct {
 	lastRows  uint16
 	lastCellW uint16
 	lastCellH uint16
+	coreCols  uint16
+	coreRows  uint16
 
 	initOnce      sync.Once
 	initDone      chan struct{}
@@ -384,14 +386,21 @@ func (s *rexStream) handleAPC(payload []byte) {
 	var msg struct {
 		Type  string `json:"type"`
 		Owner string `json:"owner"`
+		Cols  uint16 `json:"cols"`
+		Rows  uint16 `json:"rows"`
 	}
 	if err := json.Unmarshal(payload, &msg); err != nil {
 		return
 	}
 	if msg.Type == "resize" {
+		s.ownMu.Lock()
 		if s.clientID != "" {
-			s.setOwning(msg.Owner != "" && msg.Owner == s.clientID)
+			s.owning = msg.Owner != "" && msg.Owner == s.clientID
 		}
+		if msg.Cols > 0 && msg.Rows > 0 {
+			s.coreCols, s.coreRows = msg.Cols, msg.Rows
+		}
+		s.ownMu.Unlock()
 		if s.skipper.Done() {
 			s.sawInitResize = true
 		}
@@ -1070,6 +1079,28 @@ func (s *rexStream) Blur() error {
 	return s.BlurContext(ctx)
 }
 
+// ReleaseSize implements ProtoSizeReleaser: clears recorded client geometry so
+// subsequent Focus/Write calls never resize the block, then releases block
+// ownership via Blur.
+func (s *rexStream) ReleaseSize() error {
+	s.ownMu.Lock()
+	s.lastCols, s.lastRows = 0, 0
+	s.lastCellW, s.lastCellH = 0, 0
+	s.ownMu.Unlock()
+	return s.Blur()
+}
+
+// CurrentSize implements ProtoSizer, returning the block's current grid
+// dimensions from resize APCs (or the last applied resize as fallback).
+func (s *rexStream) CurrentSize() (uint16, uint16) {
+	s.ownMu.Lock()
+	defer s.ownMu.Unlock()
+	if s.coreCols > 0 && s.coreRows > 0 {
+		return s.coreCols, s.coreRows
+	}
+	return s.lastCols, s.lastRows
+}
+
 // Write forwards raw terminal input bytes through com.superlogical.terminal.write.
 // On real user input (non-empty and not a bare terminal report — see
 // isBareTerminalReport) while not owning the block, it dynamically claims
@@ -1192,6 +1223,11 @@ func (s *rexStream) sendResize(ctx context.Context, cols, rows, cellW, cellH uin
 		"block_id":   s.blockID,
 		"args":       args,
 	})
+	if err == nil {
+		s.ownMu.Lock()
+		s.coreCols, s.coreRows = cols, rows
+		s.ownMu.Unlock()
+	}
 	return err
 }
 

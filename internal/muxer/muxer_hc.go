@@ -79,12 +79,22 @@ func (hcMuxer) Source(ctx context.Context, q Query, id string) (ProtoStream, err
 		}
 		usedDefault = true
 	}
-	stream, err := openHCStream(ctx, sock, want, q.Cols, q.Rows, q.CellW, q.CellH)
+	openFor := func(target string) (*hcStream, error) {
+		cols, rows, cellW, cellH := q.Cols, q.Rows, q.CellW, q.CellH
+		if q.KeepSize {
+			if c, r := hub.TerminalSize(ctx, target); c > 0 && r > 0 {
+				cols, rows = c, r
+			}
+			cellW, cellH = 0, 0
+		}
+		return openHCStreamWithKeepSize(ctx, sock, target, cols, rows, cellW, cellH, q.KeepSize)
+	}
+	stream, err := openFor(want)
 	if err != nil && usedDefault {
 		fallback, ferr := hub.FirstLiveID(ctx)
 		if ferr == nil && fallback != "" && fallback != want {
 			want = fallback
-			stream, err = openHCStream(ctx, sock, want, q.Cols, q.Rows, q.CellW, q.CellH)
+			stream, err = openFor(want)
 		}
 	}
 	if err != nil {
