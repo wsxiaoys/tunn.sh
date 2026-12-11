@@ -154,10 +154,14 @@ void main() {
     await tapCell(tester, const VtCellOffset(2, 0));
 
     expect(find.text('http://box.tunn:5173/app?a=1'), findsOneWidget);
-    expect(find.text('Open in Browser'), findsOneWidget);
+    expect(find.text('Open'), findsOneWidget);
+    expect(
+      find.ancestor(of: find.text('Open'), matching: find.byType(FilledButton)),
+      findsOneWidget,
+    );
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('External'), findsNothing);
-    await tester.tap(find.text('Open in Browser'));
+    await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
 
     expect(opened, ['http://box.tunn:5173/app?a=1']);
@@ -172,8 +176,19 @@ void main() {
     await tapCell(tester, const VtCellOffset(0, 0));
 
     expect(find.text(pr), findsOneWidget);
+    expect(find.text('Open'), findsOneWidget);
+    expect(
+      find.ancestor(of: find.text('Open'), matching: find.byType(FilledButton)),
+      findsOneWidget,
+    );
     expect(find.text('External'), findsOneWidget);
-    expect(find.text('Browser'), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.text('External'),
+        matching: find.byType(OutlinedButton),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Copy'), findsOneWidget);
     await tester.tap(find.text('External'));
     await tester.pumpAndSettle();
@@ -182,7 +197,7 @@ void main() {
     expect(opened, isEmpty);
   });
 
-  testWidgets('a public OSC 8 target can also open in the in-app Browser', (
+  testWidgets('a public OSC 8 target opens in the in-app Browser by default', (
     tester,
   ) async {
     await pumpTerminal(tester, '${osc8(pr, '#376')}\r\n');
@@ -190,10 +205,21 @@ void main() {
     await tapCell(tester, const VtCellOffset(0, 0));
 
     expect(find.text(pr), findsOneWidget);
+    expect(find.text('Open'), findsOneWidget);
+    expect(
+      find.ancestor(of: find.text('Open'), matching: find.byType(FilledButton)),
+      findsOneWidget,
+    );
     expect(find.text('External'), findsOneWidget);
-    expect(find.text('Browser'), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.text('External'),
+        matching: find.byType(OutlinedButton),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Copy'), findsOneWidget);
-    await tester.tap(find.text('Browser'));
+    await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
 
     expect(opened, [pr]);

@@ -1369,9 +1369,9 @@ void main() {
           sftpRepository: FakeSftpRepository(fakeSftp),
           snapshotBytes: fakePng,
           onLinkSheetOpen: () {
-            // Sheet shows "Preview" instead of "Open in Browser".
+            // Sheet shows "Preview" instead of "Open".
             expect(find.text('Preview'), findsOneWidget);
-            expect(find.text('Open in Browser'), findsNothing);
+            expect(find.text('Open'), findsNothing);
           },
         );
         final workspace = env.workspace;

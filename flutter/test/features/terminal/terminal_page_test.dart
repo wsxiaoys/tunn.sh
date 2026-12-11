@@ -437,7 +437,7 @@ void main() {
 
     testWidgets(
       'a tap on a printed URL opens the confirmation sheet with the rewritten '
-      'URL and Open in Browser hands it to the shell',
+      'URL and Open hands it to the shell',
       (tester) async {
         final opened = <String>[];
         await pumpUrlTerminal(
@@ -448,14 +448,21 @@ void main() {
 
         await tapCell(tester, const VtCellOffset(20, 0));
 
-        expect(find.text('Open in Browser'), findsOneWidget);
+        expect(find.text('Open'), findsOneWidget);
+        expect(
+          find.ancestor(
+            of: find.text('Open'),
+            matching: find.byType(FilledButton),
+          ),
+          findsOneWidget,
+        );
         expect(find.text('External'), findsNothing);
         expect(find.text('Copy'), findsOneWidget);
         expect(find.text('http://box.tunn:5173'), findsOneWidget);
         expect(find.text('Rewritten from http://localhost:5173'), findsOneWidget);
         expect(opened, isEmpty);
 
-        await tester.tap(find.text('Open in Browser'));
+        await tester.tap(find.text('Open'));
         await tester.pumpAndSettle();
 
         expect(opened, ['http://box.tunn:5173']);
@@ -524,8 +531,22 @@ void main() {
 
         expect(find.text('https://example.com/guide'), findsOneWidget);
         expect(find.textContaining('Rewritten from'), findsNothing);
+        expect(find.text('Open'), findsOneWidget);
+        expect(
+          find.ancestor(
+            of: find.text('Open'),
+            matching: find.byType(FilledButton),
+          ),
+          findsOneWidget,
+        );
         expect(find.text('External'), findsOneWidget);
-        expect(find.text('Browser'), findsOneWidget);
+        expect(
+          find.ancestor(
+            of: find.text('External'),
+            matching: find.byType(OutlinedButton),
+          ),
+          findsOneWidget,
+        );
         expect(find.text('Copy'), findsOneWidget);
 
         await tester.tap(find.text('External'));
@@ -537,11 +558,11 @@ void main() {
         await tapCell(tester, const VtCellOffset(12, 0));
 
         expect(find.text('https://example.com/guide'), findsOneWidget);
+        expect(find.text('Open'), findsOneWidget);
         expect(find.text('External'), findsOneWidget);
-        expect(find.text('Browser'), findsOneWidget);
         expect(find.text('Copy'), findsOneWidget);
 
-        await tester.tap(find.text('Browser'));
+        await tester.tap(find.text('Open'));
         await tester.pumpAndSettle();
 
         expect(opened, ['https://example.com/guide']);
@@ -561,7 +582,7 @@ void main() {
 
       await tapCell(tester, const VtCellOffset(0, 0));
 
-      expect(find.text('Open in Browser'), findsNothing);
+      expect(find.text('Open'), findsNothing);
       expect(opened, isEmpty);
     });
   });

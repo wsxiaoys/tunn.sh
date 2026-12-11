@@ -49,10 +49,11 @@ String bestEffortInitialTerminalPath(
 /// Routing by target: a loopback host (`localhost`, `127.0.0.1`, …) is the
 /// node's own dev server, so it is rewritten to the node's room name and
 /// only offers the in-app Browser (the system browser cannot route through
-/// the room's SOCKS5 proxy). Every other link offers both opening in the
-/// system browser on this device and opening in the in-app Browser, alongside
-/// Copy. Either way the user confirms first — a tap in Input line mode is
-/// usually meant to dismiss the keyboard, not to navigate.
+/// the room's SOCKS5 proxy). Every other link defaults to opening in the
+/// in-app Browser (`Open`), with `External` (system browser on this device)
+/// and `Copy` as secondary actions. Either way the user confirms first — a
+/// tap in Input line mode is usually meant to dismiss the keyboard, not to
+/// navigate.
 Future<void> handleTerminalUrlTap({
   required BuildContext context,
   required String rawUrl,
