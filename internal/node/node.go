@@ -562,12 +562,12 @@ func splitServer(server string) (host, port string) {
 // `tunn netcheck` share. A loopback relay (a test or a local run) disables WAN
 // STUN: the relay host is not a STUN server and no public mapping exists.
 func stunConfigFor(cfg Config) StunConfig {
-	primary, secondary := stun.ResolvePair(stun.PairConfig{
+	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
 		Primary:   cfg.StunPrimary,
 		Secondary: cfg.StunSecondary,
 		RelayHost: RelayHost(cfg.Server),
 	})
-	return StunConfig{Primary: primary, Secondary: secondary}
+	return StunConfig{Primary: primary, Secondaries: secondaries}
 }
 
 // pipeConn joins an ssh subprocess's stdout/stdin into one stream.

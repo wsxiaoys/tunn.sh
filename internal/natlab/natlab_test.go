@@ -15,10 +15,13 @@ import (
 func udpAddr(ap netip.AddrPort) *net.UDPAddr { return net.UDPAddrFromAddrPort(ap) }
 
 // stunServers registers two public STUN responders on the WAN.
-func stunServers(w *natlab.WAN) (primary, secondary *net.UDPAddr) {
+func stunServers(w *natlab.WAN) []stun.Leg {
 	a := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
 	b := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
-	return udpAddr(a), udpAddr(b)
+	return []stun.Leg{
+		{Server: a.String(), Addr: udpAddr(a)},
+		{Server: b.String(), Addr: udpAddr(b)},
+	}
 }
 
 // TestDetectNATCone drives the real dual-STUN classifier against a Cone NAT: the
@@ -27,13 +30,13 @@ func stunServers(w *natlab.WAN) (primary, secondary *net.UDPAddr) {
 func TestDetectNATCone(t *testing.T) {
 	t.Parallel()
 	w := natlab.New(1)
-	primary, secondary := stunServers(w)
+	legs := stunServers(w)
 	ep := w.Add("cone", natlab.Cone)
 	defer ep.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	res, err := stun.DetectNAT(ctx, ep, primary, secondary)
+	res, err := stun.DetectNAT(ctx, ep, legs)
 	if err != nil {
 		t.Fatalf("DetectNAT: %v", err)
 	}
@@ -51,13 +54,13 @@ func TestDetectNATCone(t *testing.T) {
 func TestDetectNATSymmetric(t *testing.T) {
 	t.Parallel()
 	w := natlab.New(1)
-	primary, secondary := stunServers(w)
+	legs := stunServers(w)
 	ep := w.Add("sym", natlab.Symmetric)
 	defer ep.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	res, err := stun.DetectNAT(ctx, ep, primary, secondary)
+	res, err := stun.DetectNAT(ctx, ep, legs)
 	if err != nil {
 		t.Fatalf("DetectNAT: %v", err)
 	}
@@ -88,7 +91,11 @@ func TestDetectNATSplitExit(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	res, err := stun.DetectNAT(ctx, ep, udpAddr(primaryAP), udpAddr(secondaryAP))
+	legs := []stun.Leg{
+		{Server: primaryAP.String(), Addr: udpAddr(primaryAP)},
+		{Server: secondaryAP.String(), Addr: udpAddr(secondaryAP)},
+	}
+	res, err := stun.DetectNAT(ctx, ep, legs)
 	if err != nil {
 		t.Fatalf("DetectNAT: %v", err)
 	}
@@ -101,7 +108,7 @@ func TestDetectNATSplitExit(t *testing.T) {
 	if !res.Mapped2.IsValid() || res.Mapped2.Addr() == res.Mapped.Addr() {
 		t.Fatalf("mapped2 = %v, want a distinct proxy external IP from %v", res.Mapped2, res.Mapped)
 	}
-	mapped, symmetric, err := stun.DetectSymmetric(ctx, ep, udpAddr(primaryAP), udpAddr(secondaryAP))
+	mapped, symmetric, err := stun.DetectSymmetric(ctx, ep, legs)
 	if err != nil {
 		t.Fatalf("DetectSymmetric: %v", err)
 	}
@@ -127,7 +134,7 @@ func TestDetectNATStunTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	res, err := stun.DetectNAT(ctx, ep, primary, nil)
+	res, err := stun.DetectNAT(ctx, ep, []stun.Leg{{Server: primary.String(), Addr: primary}})
 	if err != nil {
 		t.Fatalf("DetectNAT: %v", err)
 	}

@@ -394,25 +394,16 @@ func (u *udpTransport) hasPublicIPv6() bool {
 	return netiface.HasPublicIPv6(netiface.List())
 }
 
-// stunServer resolves one STUN server: the explicit value, else the environment
-// variable env, else the derived default — a relay-host default for the primary,
-// a public fallback for the secondary. It delegates to internal/stun so the
-// node, `tunn dial`, `tunn ping`, and `tunn netcheck` share one derivation.
-func (u *udpTransport) stunServer(relay, explicit, env string) string {
-	host, _ := splitRelay(relay)
-	return stun.Server(explicit, env, host)
-}
-
 func disabledStun(s string) bool { return s == "" || s == "off" }
 
-// detectSTUNDual resolves primary/secondary (plus optional IPv6 when the host
+// detectSTUNDual resolves primary/secondaries (plus optional IPv6 when the host
 // has a global IPv6 address) and runs a bounded dual-stack STUN probe on the
 // transport's STUN ChanConn. It returns the raw DualNATResult along with the
 // derived IPv4 and IPv6 srflx candidates, and retains any symmetric secondary
 // mapping on u so callerCandidates can advertise the stride pair.
-func (u *udpTransport) detectSTUNDual(ctx context.Context, primary, secondary string, timeout, v6Grace time.Duration) (stun.DualNATResult, *proto.Candidate, *proto.Candidate, error) {
+func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secondaries []string, timeout, v6Grace time.Duration) (stun.DualNATResult, *proto.Candidate, *proto.Candidate, error) {
 	u.setSrflxAlt(nil)
-	v4p, v4s, v6s, err := stun.ResolveDual(primary, secondary, u.hasPublicIPv6())
+	v4Legs, v6s, err := stun.ResolveDual(primary, secondaries, u.hasPublicIPv6())
 	if err != nil {
 		return stun.DualNATResult{}, nil, nil, fmt.Errorf("%w: %w", errStunResolve, err)
 	}
@@ -422,7 +413,7 @@ func (u *udpTransport) detectSTUNDual(ctx context.Context, primary, secondary st
 	}
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	dual, err := stun.DetectNATDual(sctx, stunPC, v4p, v4s, v6s, v6Grace)
+	dual, err := stun.DetectNATDual(sctx, stunPC, v4Legs, v6s, v6Grace)
 	if err != nil {
 		return stun.DualNATResult{}, nil, nil, err
 	}
@@ -433,18 +424,18 @@ func (u *udpTransport) detectSTUNDual(ctx context.Context, primary, secondary st
 // detectSTUNV6 runs an IPv6-only STUN probe (used on warm natcache hits where
 // IPv4 STUN is skipped). Returns nil when IPv6 is unavailable, resolution
 // fails, or the probe times out.
-func (u *udpTransport) detectSTUNV6(ctx context.Context, primary, secondary string, timeout time.Duration) *proto.Candidate {
+func (u *udpTransport) detectSTUNV6(ctx context.Context, primary string, secondaries []string, timeout time.Duration) *proto.Candidate {
 	stunPC := u.stunChanConn()
 	if !u.hasPublicIPv6() || stunPC == nil {
 		return nil
 	}
-	v6addr := stun.ResolveV6(primary, secondary)
+	v6addr := stun.ResolveV6(primary, secondaries)
 	if v6addr == nil {
 		return nil
 	}
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	res, err := stun.DetectNATDual(sctx, stunPC, nil, nil, v6addr, 0)
+	res, err := stun.DetectNATDual(sctx, stunPC, nil, v6addr, 0)
 	if err != nil {
 		return nil
 	}

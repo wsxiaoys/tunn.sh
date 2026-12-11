@@ -32,7 +32,11 @@ func TestSplitExitRetainsSrflxAndSymmetricDropsIt(t *testing.T) {
 		defer ep.Close()
 		ep.ProxyRoute(secondary)
 
-		res, err := stun.DetectNATDual(ctx, ep, net.UDPAddrFromAddrPort(primary), net.UDPAddrFromAddrPort(secondary), nil, 0)
+		legs := []stun.Leg{
+			{Server: primary.String(), Addr: net.UDPAddrFromAddrPort(primary)},
+			{Server: secondary.String(), Addr: net.UDPAddrFromAddrPort(secondary)},
+		}
+		res, err := stun.DetectNATDual(ctx, ep, legs, nil, 0)
 		if err != nil {
 			t.Fatalf("DetectNATDual: %v", err)
 		}
@@ -56,7 +60,11 @@ func TestSplitExitRetainsSrflxAndSymmetricDropsIt(t *testing.T) {
 		ep := w.Add("sym-node", natlab.Symmetric)
 		defer ep.Close()
 
-		res, err := stun.DetectNATDual(ctx, ep, net.UDPAddrFromAddrPort(primary), net.UDPAddrFromAddrPort(secondary), nil, 0)
+		legs := []stun.Leg{
+			{Server: primary.String(), Addr: net.UDPAddrFromAddrPort(primary)},
+			{Server: secondary.String(), Addr: net.UDPAddrFromAddrPort(secondary)},
+		}
+		res, err := stun.DetectNATDual(ctx, ep, legs, nil, 0)
 		if err != nil {
 			t.Fatalf("DetectNATDual: %v", err)
 		}

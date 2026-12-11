@@ -349,35 +349,141 @@ func (c client) bindOne(ctx context.Context, pc PacketConn, server *net.UDPAddr,
 	return bindOutcome{err: lastErr}
 }
 
-// bindPair runs the primary and secondary Binding exchanges concurrently over
-// pc. A single reader (stunReader) demultiplexes the two replies by transaction
-// ID, so both requests are in flight at once and the exchange costs
-// max(RTT_primary, RTT_secondary) instead of their sum. primary and secondary
-// must be distinct; a nil or equal secondary is handled by bindRTT.
-func (c client) bindPair(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (bindOutcome, bindOutcome) {
-	ptx, err := NewTransactionID()
-	if err != nil {
-		return bindOutcome{err: err}, bindOutcome{err: err}
+// Leg is one STUN vantage: the configured server address and its resolved UDP
+// address (nil when it did not resolve).
+type Leg struct {
+	Server string       // configured, e.g. "stun.cloudflare.com:3478"
+	Addr   *net.UDPAddr // resolved udp4/udp6 address; nil when unresolvable
+}
+
+// LegOutcome is one leg's result. Server is the configured address so a
+// consumer (netcheck notes) needs no index zip. Err is nil when the leg
+// answered.
+type LegOutcome struct {
+	Server string
+	Mapped netip.AddrPort // invalid when the leg did not answer
+	RTT    time.Duration
+	Err    error
+}
+
+// bindLegs runs Binding exchanges concurrently over pc for all IPv4 legs (leg 0
+// first) plus an optional IPv6 server. A single reader (stunReader) demultiplexes
+// replies by transaction ID, so all legs are in flight at once and the exchange
+// costs one round trip rather than their sum. When v6Grace > 0 and both IPv4
+// legs and v6Server are probed, any still-pending IPv6 query is bounded to at
+// most v6Grace after all IPv4 legs finish.
+func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Server *net.UDPAddr, v6Grace time.Duration) ([]LegOutcome, bindOutcome, error) {
+	if len(legs) == 0 && v6Server == nil {
+		return nil, bindOutcome{}, nil
 	}
-	stx, err := NewTransactionID()
-	if err != nil {
-		return bindOutcome{err: err}, bindOutcome{err: err}
+	if len(legs) == 1 && v6Server == nil {
+		leg := legs[0]
+		if leg.Addr == nil {
+			return []LegOutcome{{Server: leg.Server, Err: ErrNoResponse}}, bindOutcome{}, nil
+		}
+		mapped, rtt, err := c.bindRTT(ctx, pc, leg.Addr)
+		return []LegOutcome{{Server: leg.Server, Mapped: mapped, RTT: rtt, Err: err}}, bindOutcome{}, nil
 	}
-	preplies := make(chan []byte, 1)
-	sreplies := make(chan []byte, 1)
+	if len(legs) == 0 && v6Server != nil {
+		mapped, rtt, err := c.bindRTT(ctx, pc, v6Server)
+		return nil, bindOutcome{mapped: mapped, rtt: rtt, err: err}, nil
+	}
+
+	type legRoute struct {
+		txID    [12]byte
+		replies chan []byte
+		active  bool
+	}
+	outcomes := make([]LegOutcome, len(legs))
+	legRoutes := make([]legRoute, len(legs))
+	routes := make(map[[12]byte]chan []byte, len(legs)+1)
+
+	for i, leg := range legs {
+		outcomes[i].Server = leg.Server
+		if leg.Addr == nil {
+			outcomes[i].Err = ErrNoResponse
+			continue
+		}
+		tx, err := NewTransactionID()
+		if err != nil {
+			return nil, bindOutcome{}, err
+		}
+		ch := make(chan []byte, 1)
+		routes[tx] = ch
+		legRoutes[i] = legRoute{txID: tx, replies: ch, active: true}
+	}
+
+	var (
+		v6tx      [12]byte
+		v6replies chan []byte
+	)
+	if v6Server != nil {
+		var err error
+		v6tx, err = NewTransactionID()
+		if err != nil {
+			return nil, bindOutcome{}, err
+		}
+		v6replies = make(chan []byte, 1)
+		routes[v6tx] = v6replies
+	}
+
 	rd := &stunReader{
 		pc:     pc,
-		routes: map[[12]byte]chan []byte{ptx: preplies, stx: sreplies},
+		routes: routes,
 		done:   make(chan struct{}),
 	}
 	go rd.run()
 
-	var wg sync.WaitGroup
-	var first, second bindOutcome
-	wg.Add(2)
-	go func() { defer wg.Done(); first = c.bindOne(ctx, pc, primary, ptx, preplies) }()
-	go func() { defer wg.Done(); second = c.bindOne(ctx, pc, secondary, stx, sreplies) }()
-	wg.Wait()
+	var v4WG sync.WaitGroup
+	for i, leg := range legs {
+		if !legRoutes[i].active {
+			continue
+		}
+		v4WG.Add(1)
+		go func(idx int, addr *net.UDPAddr, lr legRoute) {
+			defer v4WG.Done()
+			res := c.bindOne(ctx, pc, addr, lr.txID, lr.replies)
+			outcomes[idx].Mapped = res.mapped
+			outcomes[idx].RTT = res.rtt
+			outcomes[idx].Err = res.err
+		}(i, leg.Addr, legRoutes[i])
+	}
+
+	var (
+		v6Res    bindOutcome
+		v6Ch     chan bindOutcome
+		v6Cancel context.CancelFunc
+	)
+	if v6Server != nil {
+		var v6Ctx context.Context
+		v6Ctx, v6Cancel = context.WithCancel(ctx)
+		defer v6Cancel()
+		v6Ch = make(chan bindOutcome, 1)
+		go func() {
+			v6Ch <- c.bindOne(v6Ctx, pc, v6Server, v6tx, v6replies)
+		}()
+	}
+
+	v4WG.Wait()
+
+	if v6Server != nil {
+		if v6Grace > 0 {
+			timer := time.NewTimer(v6Grace)
+			select {
+			case v6Res = <-v6Ch:
+				timer.Stop()
+			case <-timer.C:
+				v6Cancel()
+				v6Res = <-v6Ch
+			case <-ctx.Done():
+				timer.Stop()
+				v6Cancel()
+				v6Res = <-v6Ch
+			}
+		} else {
+			v6Res = <-v6Ch
+		}
+	}
 
 	// Stop the reader: it observes stop between its bounded read-deadline polls,
 	// then the deadline is cleared so a later read (QUIC after the punch) is not
@@ -385,34 +491,34 @@ func (c client) bindPair(ctx context.Context, pc PacketConn, primary, secondary 
 	rd.stop.Store(true)
 	<-rd.done
 	_ = pc.SetReadDeadline(time.Time{})
-	return first, second
+
+	return outcomes, v6Res, nil
 }
 
-// DetectSymmetric queries primary and secondary STUN servers over the same
-// socket pc and reports the socket's server-reflexive mapping. symmetric is
-// true only when the two servers observe different ports on the same external
-// IP (NATSymmetric), meaning the NAT assigns a mapping per destination —
-// punching cannot work and the caller falls back to the relay (PRD §6e). Two
-// different external IPs (NATSplitExit, e.g. a rule-based split-tunnel VPN)
-// report symmetric == false so the primary mapping is retained. The two servers
-// are queried concurrently (see DetectNAT). When only one server answers, the
-// check degrades to non-symmetric with that server's mapping rather than
-// failing hard: a missing second server must not block the common case.
-//
-// A nil secondary (or one equal to primary) skips the comparison and reports
-// non-symmetric. An error is returned only when no server reports a mapping —
-// the mapping the caller needs besides.
-func DetectSymmetric(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (mapped netip.AddrPort, symmetric bool, err error) {
-	return defaultClient.detectSymmetric(ctx, pc, primary, secondary)
+// DetectSymmetric queries the ordered STUN legs over the same socket pc and
+// reports leg 0's server-reflexive mapping. symmetric is true only when the
+// answered legs vote NATSymmetric, meaning the NAT assigns a mapping per
+// destination — punching cannot work and the caller falls back to the relay
+// (PRD §6e). NATSplitExit reports symmetric == false so the primary mapping is
+// retained. Legs are queried concurrently (see DetectNAT). An error is returned
+// when leg 0 did not report a mapping (no substitution from other legs).
+func DetectSymmetric(ctx context.Context, pc PacketConn, legs []Leg) (mapped netip.AddrPort, symmetric bool, err error) {
+	return defaultClient.detectSymmetric(ctx, pc, legs)
 }
 
-func (c client) detectSymmetric(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (netip.AddrPort, bool, error) {
-	res, err := c.detectNAT(ctx, pc, primary, secondary)
+func (c client) detectSymmetric(ctx context.Context, pc PacketConn, legs []Leg) (netip.AddrPort, bool, error) {
+	res, err := c.detectNAT(ctx, pc, legs)
 	if err != nil {
 		return netip.AddrPort{}, false, err
 	}
 	if !res.Mapped.IsValid() {
-		// Neither server reported a mapping; the caller needs one to proceed.
+		primary := ""
+		if len(legs) > 0 {
+			primary = legs[0].Server
+			if primary == "" && legs[0].Addr != nil {
+				primary = legs[0].Addr.String()
+			}
+		}
 		if res.Class == NATUDPBlocked {
 			return netip.AddrPort{}, false, fmt.Errorf("%w to %s", ErrWrite, primary)
 		}
@@ -427,25 +533,25 @@ func (c client) detectSymmetric(ctx context.Context, pc PacketConn, primary, sec
 // the socket actually saw; none is inferred from a failure the client could not
 // observe:
 //
-//   - NATCone: primary and a distinct secondary both answered with the SAME
+//   - NATCone: at least two answering legs reported the SAME (ip, port)
 //     mapping — the NAT is endpoint-independent (a "cone"), so WAN punching can
 //     work. This is the only positive, proven-cone result.
-//   - NATSymmetric: both answered with DIFFERENT ports on the SAME external IP
-//     — the NAT assigns a mapping per destination, so WAN punching cannot work;
-//     the caller skips the punch window and falls back to the relay.
-//   - NATSplitExit: both answered with DIFFERENT external IPs (for example, a
-//     rule-based split-tunnel VPN routing one STUN server direct and the other
-//     through a proxy). Not symmetric: the primary mapping is retained and
-//     punching stays usable.
+//   - NATSymmetric: no two legs agreed on (ip, port), and at least two reported
+//     DIFFERENT ports on the SAME external IP — the NAT assigns a mapping per
+//     destination, so WAN punching cannot work; the caller skips the punch
+//     window and falls back to the relay.
+//   - NATSplitExit: exactly two legs answered and reported DIFFERENT external
+//     IPs (for example, a rule-based split-tunnel VPN routing one STUN server
+//     direct and the other through a proxy). Not symmetric: the primary mapping
+//     is retained and punching stays usable.
 //   - NATUDPBlocked: the Binding Request could not even be sent (no route, a
 //     socket error) — UDP egress is blocked outright.
 //   - NATStunTimeout: the request was sent but no reply came within the timeout
 //     and retries — a silent server, or a firewall dropping the replies.
 //   - NATDisabled: STUN is turned off in configuration ("off"/empty primary);
 //     no mapping was attempted.
-//   - NATUnknown: primary answered but the symmetric test was inconclusive —
-//     the secondary is unconfigured, its address equals the primary, or it did
-//     not answer. The mapping is real but cannot be called a cone.
+//   - NATUnknown: fewer than two legs answered, or three or more legs answered
+//     with no majority agreement.
 const (
 	NATCone        = "cone"
 	NATSymmetric   = "symmetric"
@@ -467,160 +573,216 @@ func ValidNAT(s string) bool {
 	return false
 }
 
-// NATResult is the outcome of DetectNAT: the socket's NAT classification, the
-// primary server-reflexive mapping (Mapped), the secondary server's mapping
-// (Mapped2, populated whenever both primary and secondary answered — cone,
-// symmetric, or split-exit), and the primary round-trip. Mapped is the zero
-// AddrPort (invalid) when no mapping was learned.
+// NATResult is the outcome of DetectNAT: the socket's NAT classification, leg
+// 0's server-reflexive mapping (Mapped, invalid when leg 0 did not answer), the
+// first answering non-leg-0 mapping (Mapped2, used as external_alt on
+// split-exit and for symmetric stride prediction), leg 0's round-trip (RTT),
+// and the per-leg outcomes in leg order.
 type NATResult struct {
 	Class   string
 	Mapped  netip.AddrPort
 	Mapped2 netip.AddrPort
 	RTT     time.Duration
+	Legs    []LegOutcome // one per resolved IPv4 leg, leg order; omitted from any JSON
 }
 
 func unmapAP(ap netip.AddrPort) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
-// classifyPair classifies a dual-STUN answer pair: identical mappings prove a
-// cone; distinct external IPs indicate a split-tunnel exit (not symmetric);
-// same IP with different ports is a true symmetric NAT. Both operands are
-// unmapped before comparison so an IPv4-in-IPv6 mapping equals its plain IPv4
-// counterpart.
-func classifyPair(first, second netip.AddrPort) string {
-	a, b := unmapAP(first), unmapAP(second)
-	switch {
-	case a == b:
-		return NATCone
-	case a.Addr() != b.Addr():
-		return NATSplitExit
-	default:
-		return NATSymmetric
+// classifyLegs votes the NAT class over the answered leg mappings (in leg
+// order). All mappings are unmapped before comparison so IPv4-in-IPv6 equals
+// plain IPv4:
+//   - >=2 legs with an identical (ip, port) -> NATCone
+//   - else >=2 legs on the same ip with different ports -> NATSymmetric
+//   - else exactly 2 answered legs (with different IPs) -> NATSplitExit
+//   - otherwise -> NATUnknown
+func classifyLegs(mapped []netip.AddrPort) string {
+	if len(mapped) < 2 {
+		return NATUnknown
 	}
-}
-
-// DetectNAT classifies the socket's NAT with the dual-STUN test and reports the
-// primary RTT, distinguishing the failure modes DetectSymmetric folds into a
-// bare error. The two servers are queried concurrently on pc, so the exchange
-// costs one round trip rather than their sum. It returns an error only when it
-// cannot classify at all — a canceled context; a blocked or silent server is
-// itself a classification (NATUDPBlocked / NATStunTimeout) and comes back with
-// a nil error so a caller (tunn netcheck, the node's hello) can report it.
-//
-// secondary may be nil (or equal to primary), in which case the cone/symmetric
-// comparison is skipped and the class is NATUnknown when the primary answered.
-// When only the secondary answers, its mapping is reported (NATUnknown) rather
-// than dropped.
-func DetectNAT(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (NATResult, error) {
-	return defaultClient.detectNAT(ctx, pc, primary, secondary)
-}
-
-func (c client) detectNAT(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (NATResult, error) {
-	if secondary == nil || secondary.String() == primary.String() {
-		first, rtt, err := c.bindRTT(ctx, pc, primary)
-		if err != nil {
-			return classifySingleFailure(err)
+	aps := make([]netip.AddrPort, len(mapped))
+	apCounts := make(map[netip.AddrPort]int, len(mapped))
+	for i, m := range mapped {
+		u := unmapAP(m)
+		aps[i] = u
+		apCounts[u]++
+		if apCounts[u] >= 2 {
+			return NATCone
 		}
-		return NATResult{Class: NATUnknown, Mapped: first, RTT: rtt}, nil
+	}
+	ipCounts := make(map[netip.Addr]int, len(aps))
+	for _, u := range aps {
+		ipCounts[u.Addr()]++
+		if ipCounts[u.Addr()] >= 2 {
+			return NATSymmetric
+		}
+	}
+	if len(aps) == 2 {
+		return NATSplitExit
+	}
+	return NATUnknown
+}
+
+// summarizeOutcomes folds per-leg outcomes into a NATResult. Mapped is always
+// leg 0's mapping when leg 0 answered and invalid otherwise (no substitution).
+// Mapped2 is the first answering non-leg-0 leg's mapping. When no leg answered,
+// context cancellation returns an error; context deadline returns an error
+// unless hasV6 is true (preserving a learned IPv6 mapping).
+func summarizeOutcomes(outcomes []LegOutcome, hasV6 bool) (NATResult, error) {
+	if len(outcomes) == 0 {
+		return NATResult{}, nil
+	}
+	var (
+		answered        []netip.AddrPort
+		mapped, mapped2 netip.AddrPort
+		rtt             time.Duration
+	)
+	for i, o := range outcomes {
+		if o.Err != nil || !o.Mapped.IsValid() {
+			continue
+		}
+		answered = append(answered, o.Mapped)
+		if i == 0 {
+			mapped = o.Mapped
+			rtt = o.RTT
+		} else if !mapped2.IsValid() {
+			mapped2 = o.Mapped
+		}
+	}
+	if len(answered) > 0 {
+		return NATResult{
+			Class:   classifyLegs(answered),
+			Mapped:  mapped,
+			Mapped2: mapped2,
+			RTT:     rtt,
+			Legs:    outcomes,
+		}, nil
 	}
 
-	first, second := c.bindPair(ctx, pc, primary, secondary)
-	switch {
-	case first.err == nil && second.err == nil:
-		class := classifyPair(first.mapped, second.mapped)
-		return NATResult{Class: class, Mapped: first.mapped, Mapped2: second.mapped, RTT: first.rtt}, nil
-	case first.err == nil:
-		// The primary answered but the second vantage did not: the mapping is
-		// real, but without a second answer the comparison is inconclusive.
-		return NATResult{Class: NATUnknown, Mapped: first.mapped, RTT: first.rtt}, nil
-	case second.err == nil:
-		// The primary failed or timed out but the secondary answered: keep the
-		// mapping and degrade to unknown rather than losing the srflx entirely.
-		return NATResult{Class: NATUnknown, Mapped: second.mapped, RTT: second.rtt}, nil
+	// No leg answered. A canceled context is not a NAT verdict the caller can
+	// act on; a deadline is likewise an error unless IPv6 already succeeded.
+	for _, o := range outcomes {
+		if errors.Is(o.Err, context.Canceled) {
+			return NATResult{}, o.Err
+		}
 	}
-	// Neither server answered. A canceled context is the one failure that is
-	// not a NAT verdict the caller can act on.
-	if errors.Is(first.err, context.Canceled) || errors.Is(first.err, context.DeadlineExceeded) {
-		return NATResult{}, first.err
-	}
-	if errors.Is(second.err, context.Canceled) || errors.Is(second.err, context.DeadlineExceeded) {
-		return NATResult{}, second.err
+	if !hasV6 {
+		for _, o := range outcomes {
+			if errors.Is(o.Err, context.DeadlineExceeded) {
+				return NATResult{}, o.Err
+			}
+		}
 	}
 	class := NATStunTimeout
-	if errors.Is(first.err, ErrWrite) || errors.Is(second.err, ErrWrite) {
-		class = NATUDPBlocked
+	for _, o := range outcomes {
+		if errors.Is(o.Err, ErrWrite) {
+			class = NATUDPBlocked
+			break
+		}
 	}
-	return NATResult{Class: class}, nil
+	return NATResult{Class: class, Legs: outcomes}, nil
 }
 
-// classifySingleFailure maps a single-server failure to a NAT verdict. A
-// canceled context is the one failure that is not a verdict the caller can act
-// on; every other error names a class.
-func classifySingleFailure(err error) (NATResult, error) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+// DetectNAT classifies the socket's NAT across the ordered IPv4 legs and
+// reports leg 0's mapping and RTT, distinguishing the failure modes
+// DetectSymmetric folds into a bare error. All legs are queried concurrently on
+// pc, so the exchange costs one round trip rather than their sum. It returns an
+// error only when it cannot classify at all — a canceled context; a blocked or
+// silent server is itself a classification (NATUDPBlocked / NATStunTimeout) and
+// comes back with a nil error so a caller (tunn netcheck, the node's hello) can
+// report it.
+func DetectNAT(ctx context.Context, pc PacketConn, legs []Leg) (NATResult, error) {
+	return defaultClient.detectNAT(ctx, pc, legs)
+}
+
+func (c client) detectNAT(ctx context.Context, pc PacketConn, legs []Leg) (NATResult, error) {
+	if len(legs) == 0 {
+		return NATResult{}, nil
+	}
+	outcomes, _, err := c.bindLegs(ctx, pc, legs, nil, 0)
+	if err != nil {
 		return NATResult{}, err
 	}
-	class := NATStunTimeout
-	if errors.Is(err, ErrWrite) {
-		class = NATUDPBlocked
-	}
-	return NATResult{Class: class}, nil
+	return summarizeOutcomes(outcomes, false)
 }
 
 // ResolveV6 resolves an IPv6 ("udp6") STUN server address from primary,
-// falling back to secondary when primary has no AAAA record. Returns nil when
-// neither resolves to an IPv6 address.
-func ResolveV6(primary, secondary string) *net.UDPAddr {
+// falling back to secondaries in order when primary has no AAAA record.
+// Returns nil when none resolves to an IPv6 address.
+func ResolveV6(primary string, secondaries []string) *net.UDPAddr {
 	if a, err := net.ResolveUDPAddr("udp6", primary); err == nil && a != nil {
 		return a
 	}
-	if secondary != "" && secondary != "off" {
-		if a, err := net.ResolveUDPAddr("udp6", secondary); err == nil && a != nil {
+	for _, s := range secondaries {
+		if s == "" || s == "off" {
+			continue
+		}
+		if a, err := net.ResolveUDPAddr("udp6", s); err == nil && a != nil {
 			return a
 		}
 	}
 	return nil
 }
 
-// ResolveDual resolves STUN server addresses by address family concurrently:
-// v4Primary and (when configured) v4Secondary over "udp4", and — only when
-// wantV6 is true — v6Server over "udp6" (trying primary first and falling back
-// to secondary when primary has no AAAA record). Returns an error only when
-// neither v4Primary nor v6Server resolves.
-func ResolveDual(primary, secondary string, wantV6 bool) (v4Primary, v4Secondary, v6Server *net.UDPAddr, err error) {
-	hasSec := secondary != "" && secondary != "off"
+// ResolveDual resolves the ordered IPv4 legs (leg 0 = primary) and the optional
+// IPv6 server concurrently. Secondaries that do not resolve, or that duplicate
+// an earlier leg's address, are dropped (order preserved). Returns an error
+// only when neither the primary nor the v6 server resolves.
+func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v6Server *net.UDPAddr, err error) {
 	var (
-		wg   sync.WaitGroup
-		err4 error
+		wg        sync.WaitGroup
+		v4Primary *net.UDPAddr
+		err4      error
+		secAddrs  = make([]*net.UDPAddr, len(secondaries))
 	)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		v4Primary, err4 = net.ResolveUDPAddr("udp4", primary)
 	}()
-	if hasSec {
+	for i, s := range secondaries {
+		if s == "" || s == "off" {
+			continue
+		}
 		wg.Add(1)
-		go func() {
+		go func(idx int, server string) {
 			defer wg.Done()
-			v4Secondary, _ = net.ResolveUDPAddr("udp4", secondary)
-		}()
+			secAddrs[idx], _ = net.ResolveUDPAddr("udp4", server)
+		}(i, s)
 	}
 	if wantV6 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			v6Server = ResolveV6(primary, secondary)
+			v6Server = ResolveV6(primary, secondaries)
 		}()
 	}
 	wg.Wait()
 	if v4Primary == nil && v6Server == nil {
 		if err4 != nil {
-			return nil, nil, nil, err4
+			return nil, nil, err4
 		}
-		return nil, nil, nil, fmt.Errorf("stun: failed to resolve %q", primary)
+		return nil, nil, fmt.Errorf("stun: failed to resolve %q", primary)
 	}
-	return v4Primary, v4Secondary, v6Server, nil
+	if v4Primary != nil {
+		seen := map[string]struct{}{v4Primary.String(): {}}
+		v4 = make([]Leg, 0, 1+len(secondaries))
+		v4 = append(v4, Leg{Server: primary, Addr: v4Primary})
+		for i, s := range secondaries {
+			addr := secAddrs[i]
+			if addr == nil {
+				continue
+			}
+			key := addr.String()
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			v4 = append(v4, Leg{Server: s, Addr: addr})
+		}
+	}
+	return v4, v6Server, nil
 }
 
 // DualNATResult is the outcome of DetectNATDual: the IPv4 NAT classification
@@ -632,28 +794,29 @@ type DualNATResult struct {
 	V6RTT time.Duration
 }
 
-// DetectNATDual runs IPv4 dual-STUN (v4Primary + optional v4Secondary) and
-// optional IPv6 STUN (v6Server) concurrently over the same dual-stack socket pc
-// using a single TransactionID-demultiplexed stunReader.
+// DetectNATDual runs IPv4 multi-leg STUN (v4) and optional IPv6 STUN (v6Server)
+// concurrently over the same dual-stack socket pc using a single
+// TransactionID-demultiplexed stunReader. IPv6 is not a vote leg: it only fills
+// V6/V6RTT.
 //
 // When v6Server is nil, it behaves identically to DetectNAT for IPv4 only.
-// When v4Primary is nil and v6Server is non-nil, it runs IPv6 STUN only.
+// When v4 is empty and v6Server is non-nil, it runs IPv6 STUN only.
 // When v6Grace > 0 and both IPv4 and IPv6 are queried, once IPv4 settles, any
 // still-pending IPv6 query is bounded to at most v6Grace more time so a
 // blackholed IPv6 path never stalls IPv4 dials.
-func DetectNATDual(ctx context.Context, pc PacketConn, v4Primary, v4Secondary, v6Server *net.UDPAddr, v6Grace time.Duration) (DualNATResult, error) {
-	return defaultClient.detectNATDual(ctx, pc, v4Primary, v4Secondary, v6Server, v6Grace)
+func DetectNATDual(ctx context.Context, pc PacketConn, v4 []Leg, v6Server *net.UDPAddr, v6Grace time.Duration) (DualNATResult, error) {
+	return defaultClient.detectNATDual(ctx, pc, v4, v6Server, v6Grace)
 }
 
-func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4Primary, v4Secondary, v6Server *net.UDPAddr, v6Grace time.Duration) (DualNATResult, error) {
+func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4 []Leg, v6Server *net.UDPAddr, v6Grace time.Duration) (DualNATResult, error) {
 	if v6Server == nil {
-		if v4Primary == nil {
+		if len(v4) == 0 {
 			return DualNATResult{}, nil
 		}
-		v4, err := c.detectNAT(ctx, pc, v4Primary, v4Secondary)
-		return DualNATResult{V4: v4}, err
+		v4Res, err := c.detectNAT(ctx, pc, v4)
+		return DualNATResult{V4: v4Res}, err
 	}
-	if v4Primary == nil {
+	if len(v4) == 0 {
 		mapped, rtt, err := c.bindRTT(ctx, pc, v6Server)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -664,133 +827,19 @@ func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4Primary, v4S
 		return DualNATResult{V6: mapped, V6RTT: rtt}, nil
 	}
 
-	hasSecondary := v4Secondary != nil && v4Secondary.String() != v4Primary.String()
-	ptx, err := NewTransactionID()
+	outcomes, v6Res, err := c.bindLegs(ctx, pc, v4, v6Server, v6Grace)
 	if err != nil {
 		return DualNATResult{}, err
 	}
-	v6tx, err := NewTransactionID()
-	if err != nil {
-		return DualNATResult{}, err
-	}
-	preplies := make(chan []byte, 1)
-	v6replies := make(chan []byte, 1)
-	routes := map[[12]byte]chan []byte{
-		ptx:  preplies,
-		v6tx: v6replies,
-	}
-	var stx [12]byte
-	var sreplies chan []byte
-	if hasSecondary {
-		stx, err = NewTransactionID()
-		if err != nil {
-			return DualNATResult{}, err
-		}
-		sreplies = make(chan []byte, 1)
-		routes[stx] = sreplies
-	}
-
-	rd := &stunReader{
-		pc:     pc,
-		routes: routes,
-		done:   make(chan struct{}),
-	}
-	go rd.run()
-
-	var (
-		v4WG   sync.WaitGroup
-		first  bindOutcome
-		second bindOutcome
-	)
-	v4WG.Add(1)
-	go func() { defer v4WG.Done(); first = c.bindOne(ctx, pc, v4Primary, ptx, preplies) }()
-	if hasSecondary {
-		v4WG.Add(1)
-		go func() { defer v4WG.Done(); second = c.bindOne(ctx, pc, v4Secondary, stx, sreplies) }()
-	}
-
-	v6Ctx, v6Cancel := context.WithCancel(ctx)
-	defer v6Cancel()
-	v6Ch := make(chan bindOutcome, 1)
-	go func() {
-		v6Ch <- c.bindOne(v6Ctx, pc, v6Server, v6tx, v6replies)
-	}()
-
-	v4WG.Wait()
-
-	var v6Res bindOutcome
-	if v6Grace > 0 {
-		timer := time.NewTimer(v6Grace)
-		select {
-		case v6Res = <-v6Ch:
-			timer.Stop()
-		case <-timer.C:
-			v6Cancel()
-			v6Res = <-v6Ch
-		case <-ctx.Done():
-			timer.Stop()
-			v6Cancel()
-			v6Res = <-v6Ch
-		}
-	} else {
-		v6Res = <-v6Ch
-	}
-
-	rd.stop.Store(true)
-	<-rd.done
-	_ = pc.SetReadDeadline(time.Time{})
-
 	var out DualNATResult
 	if v6Res.err == nil && v6Res.mapped.IsValid() {
 		out.V6 = v6Res.mapped
 		out.V6RTT = v6Res.rtt
 	}
-
-	if !hasSecondary {
-		if first.err != nil {
-			if out.V6.IsValid() && errors.Is(first.err, context.DeadlineExceeded) {
-				out.V4 = NATResult{Class: NATStunTimeout}
-				return out, nil
-			}
-			v4, err := classifySingleFailure(first.err)
-			if err != nil {
-				return DualNATResult{}, err
-			}
-			out.V4 = v4
-			return out, nil
-		}
-		out.V4 = NATResult{Class: NATUnknown, Mapped: first.mapped, RTT: first.rtt}
-		return out, nil
+	v4Res, err := summarizeOutcomes(outcomes, out.V6.IsValid())
+	if err != nil {
+		return DualNATResult{}, err
 	}
-
-	switch {
-	case first.err == nil && second.err == nil:
-		class := classifyPair(first.mapped, second.mapped)
-		out.V4 = NATResult{Class: class, Mapped: first.mapped, Mapped2: second.mapped, RTT: first.rtt}
-	case first.err == nil:
-		out.V4 = NATResult{Class: NATUnknown, Mapped: first.mapped, RTT: first.rtt}
-	case second.err == nil:
-		out.V4 = NATResult{Class: NATUnknown, Mapped: second.mapped, RTT: second.rtt}
-	default:
-		if errors.Is(first.err, context.Canceled) {
-			return DualNATResult{}, first.err
-		}
-		if errors.Is(second.err, context.Canceled) {
-			return DualNATResult{}, second.err
-		}
-		if !out.V6.IsValid() {
-			if errors.Is(first.err, context.DeadlineExceeded) {
-				return DualNATResult{}, first.err
-			}
-			if errors.Is(second.err, context.DeadlineExceeded) {
-				return DualNATResult{}, second.err
-			}
-		}
-		class := NATStunTimeout
-		if errors.Is(first.err, ErrWrite) || errors.Is(second.err, ErrWrite) {
-			class = NATUDPBlocked
-		}
-		out.V4 = NATResult{Class: class}
-	}
+	out.V4 = v4Res
 	return out, nil
 }

@@ -647,24 +647,31 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 // natcache.go): a repeat dial on the same network skips the dual-STUN wait that
 // a blocked or throttled secondary server would otherwise cost every time.
 func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.Candidate, bool) {
-	primary := r.stunServer(r.cfg.Relay, r.cfg.StunPrimary, "TUNN_STUN")
+	relayHost, _ := splitRelay(r.cfg.Relay)
+	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
+		Primary:   r.cfg.StunPrimary,
+		Secondary: r.cfg.StunSecondary,
+		RelayHost: relayHost,
+	})
 	if disabledStun(primary) {
 		return nil, nil, false
 	}
-	secondary := r.stunServer(r.cfg.Relay, r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
 
 	// Consult the cache *before* any DNS resolution, keyed on the normalized
 	// raw server strings. Keying on the resolved addresses (as this once did)
-	// forced a lookup for both servers on every dial and broke the hit on a
+	// forced a lookup for all servers on every dial and broke the hit on a
 	// round-robin/Anycast secondary whose resolved IP changes between dials.
 	// With the raw key, a warm cache decides the probe's shape — or skips it
 	// entirely — with zero resolver work, so a slow or poisoned secondary
 	// resolver never costs a dial.
 	normPrimary := strings.ToLower(strings.TrimSpace(primary))
-	normSecondary := ""
-	if !disabledStun(secondary) {
-		normSecondary = strings.ToLower(strings.TrimSpace(secondary))
+	normSecParts := make([]string, 0, len(secondaries))
+	for _, s := range secondaries {
+		if t := strings.ToLower(strings.TrimSpace(s)); t != "" {
+			normSecParts = append(normSecParts, t)
+		}
 	}
+	normSecondary := strings.Join(normSecParts, ",")
 	cache := r.natCache()
 	var key string
 	var cached natCacheEntry
@@ -674,39 +681,39 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 		cached, hit = cache.get(key, time.Now())
 	}
 
-	probeSecondary := secondary
+	probeSecondaries := secondaries
 	r.noHairpin.Store(false)
 	if hit {
 		switch cached.Class {
 		case natCacheSymmetric:
-			// Keep probing both STUN servers: a symmetric caller's port-stride
+			// Keep probing all STUN servers: a symmetric caller's port-stride
 			// pair (p1, p2) is a property of the current socket's mapping, so a
 			// repeat dial must re-learn the fresh pair the node predicts the
 			// caller's next NAT port from. Skipping STUN would leave the caller
 			// with no srflx and force the relay fallback.
 		case natCacheBlocked:
-			return nil, r.detectSTUNV6(ctx, primary, secondary, v6CacheStunTimeout), false
+			return nil, r.detectSTUNV6(ctx, primary, secondaries, v6CacheStunTimeout), false
 		case natCacheCone, natCachePrimaryOnly:
 			// Query the primary only, which still yields the new socket's fresh
-			// srflx port, while the secondary — the one that stalled or timed
-			// out — is skipped instead of stalling the gather. Resolve only the
-			// primary: the secondary's DNS is never consulted.
-			probeSecondary = ""
+			// srflx port, while the secondaries — which may stall or time out —
+			// are skipped instead of stalling the gather. Resolve only the
+			// primary: the secondaries' DNS is never consulted.
+			probeSecondaries = nil
 		case natCacheSplit:
-			// Keep probing both servers so a split-tunnel routing-rule change is
+			// Keep probing all servers so a split-tunnel routing-rule change is
 			// noticed, while retaining the primary mapping and never treating
 			// the NAT as symmetric.
 		case natCacheHairpin:
 			// Same primary-only fast path as "cone", plus remember that this
 			// NAT does not hairpin so same-public-IPv4 WAN punches are skipped.
-			probeSecondary = ""
+			probeSecondaries = nil
 			r.noHairpin.Store(true)
 		default:
 			// An unknown class (never served by get) is treated as a miss.
 			hit = false
 		}
 	}
-	res, srflx, srflx6, err := r.detectSTUNDual(ctx, primary, probeSecondary, stunGatherTimeout, v6StunGrace)
+	res, srflx, srflx6, err := r.detectSTUNDual(ctx, primary, probeSecondaries, stunGatherTimeout, v6StunGrace)
 	if err != nil {
 		// Only a canceled, expired, or unresolved probe reaches here: no verdict to cache.
 		return nil, nil, false

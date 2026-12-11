@@ -68,13 +68,13 @@ const (
 	stunRefreshTimeout = 4 * time.Second
 )
 
-// StunConfig configures the node's STUN gather/keepalive: Primary is the
-// mapping server the node learns its srflx from ("" or "off" disables WAN STUN
-// entirely), Secondary a second server compared against Primary to detect a
-// symmetric (per-destination) NAT.
+// StunConfig configures the node's STUN gather/keepalive: Primary is leg 0,
+// the mapping server the node learns its srflx from ("" or "off" disables WAN
+// STUN entirely); Secondaries is the ordered list of additional STUN servers
+// compared against Primary to vote the NAT class.
 type StunConfig struct {
-	Primary   string
-	Secondary string
+	Primary     string
+	Secondaries []string
 }
 
 // disabled reports whether WAN STUN is turned off.
