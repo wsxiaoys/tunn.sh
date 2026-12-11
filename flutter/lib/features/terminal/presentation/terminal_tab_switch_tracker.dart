@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 
 /// Tracks in-flight tab-switch overlay state, redraw-grace waiting, and
 /// silent-reconnect pending tab selection.
@@ -26,6 +27,7 @@ class TerminalTabSwitchTracker {
   // directory (or cleared when unknown).
   String? _switchingTabId;
   String? _switchingTabTitle;
+  bool _isCreatingTab = false;
   String? _switchingPreviewSnippet;
   String? _switchingPreviewTimestamp;
   AgentState? _switchingPreviewAlertState;
@@ -37,6 +39,8 @@ class TerminalTabSwitchTracker {
   bool _disposed = false;
 
   bool get isSwitchingTab => _switchingTabId != null;
+
+  bool get isCreatingTab => _isCreatingTab;
 
   bool get isAwaitingSwitchRedraw => _awaitingSwitchRedraw;
 
@@ -70,6 +74,7 @@ class TerminalTabSwitchTracker {
     final switchChanged =
         _switchingTabId != tabId ||
         _switchingTabTitle != resolvedTitle ||
+        _isCreatingTab ||
         _switchingPreviewSnippet != resolvedSnippet ||
         _switchingPreviewTimestamp != resolvedTimestamp ||
         _switchingPreviewAlertState != resolvedAlertState ||
@@ -79,6 +84,7 @@ class TerminalTabSwitchTracker {
     }
     _switchingTabId = tabId;
     _switchingTabTitle = resolvedTitle;
+    _isCreatingTab = false;
     _switchingPreviewSnippet = resolvedSnippet;
     _switchingPreviewTimestamp = resolvedTimestamp;
     _switchingPreviewAlertState = resolvedAlertState;
@@ -102,6 +108,7 @@ class TerminalTabSwitchTracker {
     }
     _switchingTabId = id;
     _switchingTabTitle = tabTitle ?? preservedTitle;
+    _isCreatingTab = false;
     _switchingPreviewSnippet = preservedSnippet;
     _switchingPreviewTimestamp = preservedTimestamp;
     _switchingPreviewAlertState = preservedAlertState;
@@ -110,6 +117,48 @@ class TerminalTabSwitchTracker {
     _needsReconnectTabSelect = false;
     _switchRedrawTimer?.cancel();
     _switchRedrawTimer = null;
+  }
+
+  /// Starts switch tracking when a `newTab` RPC is sent, covering the terminal
+  /// surface with the switching overlay until the new tab is created and its
+  /// first redraw bytes arrive.
+  void startNewTab(String pendingTabId, {String? tabTitle}) {
+    final trimmedTitle = tabTitle?.trim() ?? '';
+    _switchingTabId = pendingTabId;
+    _switchingTabTitle = trimmedTitle.isEmpty ? null : trimmedTitle;
+    _isCreatingTab = true;
+    _switchingPreviewSnippet = null;
+    _switchingPreviewTimestamp = null;
+    _switchingPreviewAlertState = null;
+    _awaitingSwitchRedraw = false;
+    _initialTabRedraw = false;
+    _needsReconnectTabSelect = false;
+    _switchStopwatch = Stopwatch()..start();
+    _switchRedrawTimer?.cancel();
+    _switchRedrawTimer = null;
+  }
+
+  /// Arms the redraw wait after a `newTab` reply lands so the scrim stays up
+  /// until the created tab's redraw bytes arrive (or the grace timer fires).
+  /// When [resolvedTabId] is non-empty, updates [_switchingTabId] so live state
+  /// application and switch-readiness metrics track the real created tab ID.
+  void armPostNewTabRedraw({
+    required String pendingTabId,
+    String? resolvedTabId,
+  }) {
+    if (_disposed || _switchingTabId != pendingTabId) {
+      return;
+    }
+    if (resolvedTabId != null && resolvedTabId.isNotEmpty) {
+      _switchingTabId = resolvedTabId;
+    }
+    _awaitingSwitchRedraw = true;
+    _initialTabRedraw = false;
+    _switchRedrawTimer?.cancel();
+    _switchRedrawTimer = Timer(
+      switchRedrawGrace,
+      () => clear(notify: true, readyReason: 'grace_timeout'),
+    );
   }
 
   /// Arms the redraw wait immediately after connect when the remote server
@@ -146,8 +195,15 @@ class TerminalTabSwitchTracker {
   }
 
   /// Preserves any active switching target across a silent reconnect teardown
-  /// so the first live state poll can finish or clear the switch.
+  /// so the first live state poll can finish or clear the switch. Pending
+  /// local tab-creation placeholders have no muxer id and cannot be reattached
+  /// over SSH, so they are cleared instead.
   void prepareForSilentReconnect() {
+    if (_switchingTabId != null && isPendingTerminalTabId(_switchingTabId!)) {
+      clear(notify: false);
+      return;
+    }
+    _isCreatingTab = false;
     _awaitingSwitchRedraw = false;
     _initialTabRedraw = false;
     _needsReconnectTabSelect = _switchingTabId != null;
@@ -223,6 +279,7 @@ class TerminalTabSwitchTracker {
     final hadSwitch =
         _switchingTabId != null ||
         _switchingTabTitle != null ||
+        _isCreatingTab ||
         _switchingPreviewSnippet != null ||
         _switchingPreviewTimestamp != null ||
         _switchingPreviewAlertState != null ||
@@ -230,6 +287,7 @@ class TerminalTabSwitchTracker {
         _switchRedrawTimer != null;
     _switchingTabId = null;
     _switchingTabTitle = null;
+    _isCreatingTab = false;
     _switchingPreviewSnippet = null;
     _switchingPreviewTimestamp = null;
     _switchingPreviewAlertState = null;

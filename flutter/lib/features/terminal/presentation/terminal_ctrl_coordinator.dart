@@ -229,6 +229,8 @@ class TerminalCtrlCoordinator {
 
   bool get isSwitchingTab => _switchTracker.isSwitchingTab;
 
+  bool get isCreatingTab => _switchTracker.isCreatingTab;
+
   bool get isAwaitingSwitchRedraw => _switchTracker.isAwaitingSwitchRedraw;
 
   String? get switchingTabId => _switchTracker.switchingTabId;

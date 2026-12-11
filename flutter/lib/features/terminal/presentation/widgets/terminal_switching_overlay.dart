@@ -19,6 +19,7 @@ class TerminalSwitchingOverlay extends StatelessWidget {
     required this.brightness,
     this.tabTitle,
     this.blocker = TerminalSwitchBlocker.none,
+    this.isCreating = false,
     this.previewSnippet,
     this.previewTimestamp,
     this.previewAlertState,
@@ -35,6 +36,10 @@ class TerminalSwitchingOverlay extends StatelessWidget {
 
   /// Underlying blocker preventing the switch from completing immediately.
   final TerminalSwitchBlocker blocker;
+
+  /// Whether this overlay represents creating a new tab rather than switching
+  /// to an existing tab.
+  final bool isCreating;
 
   /// Optional last captured alert snippet shown in a dimmed preview card while
   /// connecting or switching to an alert target.
@@ -55,16 +60,22 @@ class TerminalSwitchingOverlay extends StatelessWidget {
     final (String headline, String? subtitle) = switch (blocker) {
       TerminalSwitchBlocker.linkReconnecting => (
         'Reconnecting…',
-        title.isEmpty
-            ? 'Will switch tabs once the link returns.'
-            : 'Will switch to $title once the link returns.',
+        isCreating
+            ? (title.isEmpty
+                  ? 'Will open a new tab once the link returns.'
+                  : 'Will open $title once the link returns.')
+            : (title.isEmpty
+                  ? 'Will switch tabs once the link returns.'
+                  : 'Will switch to $title once the link returns.'),
       ),
       TerminalSwitchBlocker.connecting => (
         title.isEmpty ? 'Connecting…' : 'Connecting to $title…',
         null,
       ),
       TerminalSwitchBlocker.none => (
-        title.isEmpty ? 'Switching tab…' : 'Switching to $title…',
+        isCreating
+            ? (title.isEmpty ? 'Opening new tab…' : 'Opening $title…')
+            : (title.isEmpty ? 'Switching tab…' : 'Switching to $title…'),
         null,
       ),
     };
