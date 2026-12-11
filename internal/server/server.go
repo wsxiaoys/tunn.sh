@@ -335,7 +335,8 @@ func New(cfg Config) (*Server, error) {
 		}
 		rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
-			SSHAddr: net.JoinHostPort("127.0.0.1", port), AppUpstream: appUpstream})
+			SSHAddr: net.JoinHostPort("127.0.0.1", port), AppUpstream: appUpstream,
+			Installer: httpInstaller{pub: s.Public, clients: s.clients}})
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	}
 	// The optional STUN server for the direct (rung 2) path. It binds here, at

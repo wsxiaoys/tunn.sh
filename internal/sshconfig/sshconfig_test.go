@@ -132,36 +132,62 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 func TestDialBlock(t *testing.T) {
 	t.Parallel()
 	block := DialBlock("tunn.sh", "22", "~/.ssh/id")
-	for _, want := range []string{
-		BlockStart,
-		"Host *.tunn\n",
-		"  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n",
-		"  ServerAliveInterval 0\n",
-		"  IdentityFile ~/.ssh/id\n",
-		BlockEnd,
-	} {
-		if !strings.Contains(block, want) {
-			t.Errorf("dial block missing %q:\n%s", want, block)
-		}
+	wantFull := BlockStart + "\n" +
+		"Host tunn.sh\n" +
+		"  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n" +
+		"  IdentityFile ~/.ssh/id\n" +
+		"Host *.tunn\n" +
+		"  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n" +
+		"  ServerAliveInterval 0\n" +
+		"  IdentityFile ~/.ssh/id\n" +
+		BlockEnd + "\n"
+	if block != wantFull {
+		t.Errorf("dial block mismatch:\ngot:\n%s\nwant:\n%s", block, wantFull)
 	}
 	for _, forbid := range []string{"sh -c", "ssh -W", "--relay"} {
 		if strings.Contains(block, forbid) {
 			t.Errorf("default dial block must not contain %q:\n%s", forbid, block)
 		}
 	}
-	if emptyRelay := DialBlock("", "22", ""); !strings.Contains(emptyRelay, "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n") {
+	// Default relay without identity still emits Host tunn.sh with ProxyCommand
+	// (and ServerAliveInterval 0 only on Host *.tunn).
+	plain := DialBlock("tunn.sh", "22", "")
+	wantPlain := BlockStart + "\n" +
+		"Host tunn.sh\n" +
+		"  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n" +
+		"Host *.tunn\n" +
+		"  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n" +
+		"  ServerAliveInterval 0\n" +
+		BlockEnd + "\n"
+	if plain != wantPlain {
+		t.Errorf("plain dial block mismatch:\ngot:\n%s\nwant:\n%s", plain, wantPlain)
+	}
+	// Custom relay on default port emits Host <relay> with ProxyCommand --relay.
+	customDefault := DialBlock("relay.example.com", "22", "")
+	wantCustomDefault := BlockStart + "\n" +
+		"Host relay.example.com\n" +
+		"  ProxyCommand ~/.local/bin/tunn dial --relay relay.example.com -- %h %p\n" +
+		"Host *.tunn\n" +
+		"  ProxyCommand ~/.local/bin/tunn dial --relay relay.example.com -- %h %p\n" +
+		"  ServerAliveInterval 0\n" +
+		BlockEnd + "\n"
+	if customDefault != wantCustomDefault {
+		t.Errorf("custom default-port dial block mismatch:\ngot:\n%s\nwant:\n%s", customDefault, wantCustomDefault)
+	}
+	if emptyRelay := DialBlock("", "22", ""); !strings.Contains(emptyRelay, "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n") || strings.Contains(emptyRelay, "Host \n") {
 		t.Errorf("empty relay dial block unexpected:\n%s", emptyRelay)
 	}
+	// Custom non-22 port: Host <relay> gets Port 2222 and NO ProxyCommand.
 	custom := DialBlock("relay.example.com", "2222", "")
-	for _, want := range []string{
-		"Host relay.example.com\n",
-		"  Port 2222\n",
-		"  ProxyCommand ~/.local/bin/tunn dial --relay relay.example.com -- %h %p\n",
-		"  ServerAliveInterval 0\n",
-	} {
-		if !strings.Contains(custom, want) {
-			t.Errorf("custom relay dial block missing %q:\n%s", want, custom)
-		}
+	wantCustom := BlockStart + "\n" +
+		"Host relay.example.com\n" +
+		"  Port 2222\n" +
+		"Host *.tunn\n" +
+		"  ProxyCommand ~/.local/bin/tunn dial --relay relay.example.com -- %h %p\n" +
+		"  ServerAliveInterval 0\n" +
+		BlockEnd + "\n"
+	if custom != wantCustom {
+		t.Errorf("custom non-22 dial block mismatch:\ngot:\n%s\nwant:\n%s", custom, wantCustom)
 	}
 	if strings.Contains(Block("tunn.sh", "22", ""), "ServerAliveInterval") {
 		t.Errorf("the ProxyJump block must not disable OpenSSH keepalive:\n%s", Block("tunn.sh", "22", ""))
@@ -354,6 +380,19 @@ func TestDialBlockForWindows(t *testing.T) {
 	wantCustom := `  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial --relay 127.0.0.1 -- %h %p` + "\n"
 	if !strings.Contains(custom, wantCustom) {
 		t.Errorf("windows custom relay DialBlockFor missing %q:\n%s", wantCustom, custom)
+	}
+	// Default-port Windows DialBlockFor emits Host tunn.sh with ProxyCommand
+	// and Host *.tunn with ProxyCommand + ServerAliveInterval 0.
+	winDefault := DialBlockFor("windows", "tunn.sh", "22", "", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`)
+	wantWinDefault := BlockStart + "\n" +
+		"Host tunn.sh\n" +
+		`  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial -- %h %p` + "\n" +
+		"Host *.tunn\n" +
+		`  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial -- %h %p` + "\n" +
+		"  ServerAliveInterval 0\n" +
+		BlockEnd + "\n"
+	if winDefault != wantWinDefault {
+		t.Errorf("windows default-port DialBlockFor mismatch:\ngot:\n%s\nwant:\n%s", winDefault, wantWinDefault)
 	}
 	// Unix DialBlockFor matches DialBlock exactly.
 	if got, want := DialBlockFor("linux", "tunn.sh", "22", "", "/unused"), DialBlock("tunn.sh", "22", ""); got != want {

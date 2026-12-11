@@ -513,6 +513,8 @@ func sshDialArgs(cfg Config, fallback bool, opts, remote []string) []string {
 	args = append(args, opts...)
 	if fallback {
 		args = append(args, "-o", "ProxyCommand="+ssh443ProxyCommand(cfg))
+	} else {
+		args = append(args, "-o", "ProxyCommand=none")
 	}
 	if port != "" {
 		args = append(args, "-p", port)

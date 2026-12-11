@@ -631,6 +631,8 @@ func signalUpstreamArgs(relay, proxyCmd string) []string {
 	}
 	if proxyCmd != "" {
 		args = append(args, "-o", "ProxyCommand="+proxyCmd)
+	} else {
+		args = append(args, "-o", "ProxyCommand=none")
 	}
 	host, port := splitRelay(relay)
 	if port != "" && port != "22" {

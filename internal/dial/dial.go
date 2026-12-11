@@ -309,6 +309,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
+	if isRelayTarget(cfg) {
+		return dialRelayHost(ctx, cfg, cfg.Port)
+	}
 	port := cfg.Port
 	if port == "" {
 		port = "22"

@@ -1,0 +1,177 @@
+package edgehttp
+
+import (
+	"crypto/tls"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+)
+
+type stubInstaller struct {
+	shBase  string
+	ps1Base string
+	files   map[string]ClientDownload
+}
+
+func (s *stubInstaller) InstallSH(baseURL string) string {
+	s.shBase = baseURL
+	return "#!/bin/sh\necho " + baseURL + "\n"
+}
+
+func (s *stubInstaller) InstallPS1(baseURL string) string {
+	s.ps1Base = baseURL
+	return "# ps1 " + baseURL + "\n"
+}
+
+func (s *stubInstaller) Download(goos, goarch string) (ClientDownload, bool) {
+	dl, ok := s.files[goos+"/"+goarch]
+	return dl, ok
+}
+
+func TestInstallRoutesDisabledWhenNil(t *testing.T) {
+	t.Parallel()
+	h := New(Config{}).Handler()
+	for _, path := range []string{"/install.sh", "/install.ps1", "/dl/linux/amd64"} {
+		req := httptest.NewRequest(http.MethodGet, "https://tunn.sh"+path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s without Installer = %d, want 404", path, rec.Code)
+		}
+	}
+}
+
+func TestInstallScriptsAndBaseURL(t *testing.T) {
+	t.Parallel()
+	stub := &stubInstaller{}
+	h := New(Config{Installer: stub}).Handler()
+
+	cases := []struct {
+		name string
+		host string
+		xfp  string
+		tls  bool
+		want string
+	}{
+		{name: "prod_behind_proxy_no_xfp", host: "tunn.sh", want: "https://tunn.sh"},
+		{name: "prod_xfp_https", host: "tunn.sh", xfp: "https", want: "https://tunn.sh"},
+		{name: "prod_xfp_http", host: "tunn.sh", xfp: "http", want: "http://tunn.sh"},
+		{name: "prod_xfp_list", host: "tunn.sh", xfp: "https, http", want: "https://tunn.sh"},
+		{name: "custom_host_default_https", host: "relay.example.com", want: "https://relay.example.com"},
+		{name: "loopback_ipv4_http", host: "127.0.0.1:8080", want: "http://127.0.0.1:8080"},
+		{name: "loopback_localhost_http", host: "localhost:8080", want: "http://localhost:8080"},
+		{name: "loopback_ipv6_http", host: "[::1]:8080", want: "http://[::1]:8080"},
+		{name: "loopback_with_tls", host: "127.0.0.1:8443", tls: true, want: "https://127.0.0.1:8443"},
+	}
+
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/install.sh", nil)
+		req.Host = tc.host
+		if tc.xfp != "" {
+			req.Header.Set("X-Forwarded-Proto", tc.xfp)
+		}
+		if tc.tls {
+			req.TLS = &tls.ConnectionState{}
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", tc.name, rec.Code)
+		}
+		if stub.shBase != tc.want {
+			t.Errorf("%s: baseURL = %q, want %q", tc.name, stub.shBase, tc.want)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+			t.Errorf("%s: Content-Type = %q", tc.name, got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s: X-Content-Type-Options = %q", tc.name, got)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s: Cache-Control = %q", tc.name, got)
+		}
+	}
+
+	// GET /install.ps1
+	req := httptest.NewRequest(http.MethodGet, "http://tunn.sh/install.ps1", nil)
+	req.Host = "tunn.sh"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /install.ps1 = %d, want 200", rec.Code)
+	}
+	if stub.ps1Base != "https://tunn.sh" {
+		t.Errorf("ps1 baseURL = %q, want https://tunn.sh", stub.ps1Base)
+	}
+}
+
+func TestDownloadRoute(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "tunn-linux-amd64")
+	payload := []byte("fake-elf-binary-payload-1234567890")
+	if err := os.WriteFile(binPath, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := &stubInstaller{
+		files: map[string]ClientDownload{
+			"linux/amd64": {Path: binPath, Filename: "tunn-linux-amd64"},
+			"darwin/arm64": {Path: filepath.Join(dir, "missing"), Filename: "tunn-darwin-arm64"},
+		},
+	}
+	ts := httptest.NewServer(New(Config{Installer: stub}).Handler())
+	defer ts.Close()
+
+	// Valid binary download.
+	resp, err := http.Get(ts.URL + "/dl/linux/amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dl/linux/amd64 = %d, want 200", resp.StatusCode)
+	}
+	if string(body) != string(payload) {
+		t.Fatalf("body = %q, want %q", body, payload)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/octet-stream" {
+		t.Errorf("Content-Type = %q, want application/octet-stream", got)
+	}
+	if got := resp.Header.Get("Content-Length"); got != strconv.Itoa(len(payload)) {
+		t.Errorf("Content-Length = %q, want %d", got, len(payload))
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+
+	// Unknown platform -> 404.
+	resp, err = http.Get(ts.URL + "/dl/plan9/amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /dl/plan9/amd64 = %d, want 404", resp.StatusCode)
+	}
+
+	// Missing file on disk -> 404.
+	resp, err = http.Get(ts.URL + "/dl/darwin/arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /dl/darwin/arm64 (missing) = %d, want 404", resp.StatusCode)
+	}
+}

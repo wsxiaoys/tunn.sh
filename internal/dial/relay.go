@@ -349,6 +349,8 @@ func (t *sshCLI) baseArgsFor(goos string, batch bool) []string {
 	}
 	if t.proxyCmd != "" {
 		args = append(args, "-o", "ProxyCommand="+t.proxyCmd)
+	} else {
+		args = append(args, "-o", "ProxyCommand=none")
 	}
 	if batch {
 		args = append(args, "-o", "BatchMode=yes")
