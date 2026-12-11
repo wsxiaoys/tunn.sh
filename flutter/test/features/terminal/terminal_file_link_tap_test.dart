@@ -60,6 +60,9 @@ class _AuxTerminalSession extends TrackableTerminalSession
   Future<void> blur() async {}
 
   @override
+  Future<void> releaseSize() async {}
+
+  @override
   void resetCtrlBackoff() {}
 
   @override
@@ -79,6 +82,7 @@ class _HangingTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) => Completer<SshTerminalSession>().future;
 }
 

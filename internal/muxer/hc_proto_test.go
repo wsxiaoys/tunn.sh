@@ -531,3 +531,134 @@ func TestHCStreamProtocol(t *testing.T) {
 		t.Fatalf("Read after core CLOSE = %v, want io.EOF", err)
 	}
 }
+
+func TestHCStreamKeepSizeAndReleaseSize(t *testing.T) {
+	srv := startFakeHCServer(t, muxertest.HCTerminal{
+		Address: "t1",
+		State:   "live",
+		Cols:    180,
+		Rows:    48,
+	})
+	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Attach in keep-size mode with a smaller client geometry (120x24):
+	// hcMuxer.Source must query the terminal's existing size (180x48) and
+	// attach with it rather than the client's 120x24.
+	ps, err := (hcMuxer{}).Source(ctx, Query{
+		Shell:    "hc attach",
+		Cols:     120,
+		Rows:     24,
+		CellW:    8,
+		CellH:    16,
+		KeepSize: true,
+	}, "t1")
+	if err != nil {
+		t.Fatalf("hcMuxer.Source(KeepSize): %v", err)
+	}
+	defer ps.Close()
+
+	attachReqs := srv.AttachReqs()
+	if len(attachReqs) != 1 {
+		t.Fatalf("attach reqs = %d, want 1", len(attachReqs))
+	}
+	if attachReqs[0].Cols != 180 || attachReqs[0].Rows != 48 {
+		t.Fatalf("terminal.attach dims = %dx%d, want 180x48", attachReqs[0].Cols, attachReqs[0].Rows)
+	}
+
+	sizer, ok := ps.(ProtoSizer)
+	if !ok {
+		t.Fatal("hcStream does not implement ProtoSizer")
+	}
+	if cols, rows := sizer.CurrentSize(); cols != 180 || rows != 48 {
+		t.Fatalf("CurrentSize() = %dx%d, want 180x48", cols, rows)
+	}
+
+	// Core resizes (e.g. desktop resized to 200x50) and emits SIZE_CONTROL:
+	// while keepSize is true, hcStream must mirror the core's new size back
+	// via FACTS so Focus/Write never trigger a resize back to old dims.
+	sc := make([]byte, 5)
+	binary.LittleEndian.PutUint16(sc[0:2], 200)
+	binary.LittleEndian.PutUint16(sc[2:4], 50)
+	sc[4] = 0
+	srv.SendToTerminal("t1", hcFrameSizeControl, sc)
+
+	eventually(t, 2*time.Second, "keepSize FACTS mirror of 200x50", func() bool {
+		for _, f := range srv.FramesFor(hcFrameFacts) {
+			var fp struct {
+				Size struct {
+					Cols uint16 `json:"cols"`
+					Rows uint16 `json:"rows"`
+				} `json:"size"`
+			}
+			if json.Unmarshal(f.Payload, &fp) == nil && fp.Size.Cols == 200 && fp.Size.Rows == 50 {
+				return true
+			}
+		}
+		return false
+	})
+	if cols, rows := sizer.CurrentSize(); cols != 200 || rows != 50 {
+		t.Fatalf("CurrentSize() after SIZE_CONTROL = %dx%d, want 200x50", cols, rows)
+	}
+
+	// Focus and Write in keep-size mode must send zero RESIZE frames.
+	if err := ps.(ProtoFocuser).Focus(); err != nil {
+		t.Fatalf("Focus: %v", err)
+	}
+	if _, err := ps.Write([]byte("ls\r")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got := srv.FramesFor(hcFrameResize); len(got) != 0 {
+		t.Fatalf("unexpected RESIZE frames in keep-size mode: %+v", got)
+	}
+
+	// Explicit ResizePixels exits keep-size mode and announces 80x24.
+	if err := ps.(ProtoPixelResizer).ResizePixels(80, 24, 9, 18); err != nil {
+		t.Fatalf("ResizePixels: %v", err)
+	}
+	eventually(t, 2*time.Second, "FACTS with 80x24 after ResizePixels", func() bool {
+		for _, f := range srv.FramesFor(hcFrameFacts) {
+			var fp struct {
+				Size struct {
+					Cols uint16 `json:"cols"`
+					Rows uint16 `json:"rows"`
+				} `json:"size"`
+			}
+			if json.Unmarshal(f.Payload, &fp) == nil && fp.Size.Cols == 80 && fp.Size.Rows == 24 {
+				return true
+			}
+		}
+		return false
+	})
+
+	// ReleaseSize re-enables keep-size mode, syncs FACTS back to coreCols/coreRows (200x50),
+	// and sends FOCUS([0]) (Blur).
+	releaser, ok := ps.(ProtoSizeReleaser)
+	if !ok {
+		t.Fatal("hcStream does not implement ProtoSizeReleaser")
+	}
+	factsBefore := len(srv.FramesFor(hcFrameFacts))
+	if err := releaser.ReleaseSize(); err != nil {
+		t.Fatalf("ReleaseSize: %v", err)
+	}
+	eventually(t, 2*time.Second, "ReleaseSize FACTS sync and Blur", func() bool {
+		facts := srv.FramesFor(hcFrameFacts)
+		if len(facts) <= factsBefore {
+			return false
+		}
+		last := facts[len(facts)-1]
+		var fp struct {
+			Size struct {
+				Cols uint16 `json:"cols"`
+				Rows uint16 `json:"rows"`
+			} `json:"size"`
+		}
+		if json.Unmarshal(last.Payload, &fp) != nil || fp.Size.Cols != 200 || fp.Size.Rows != 50 {
+			return false
+		}
+		focuses := srv.FramesFor(hcFrameFocus)
+		return len(focuses) >= 2 && bytes.Equal(focuses[len(focuses)-1].Payload, []byte{0})
+	})
+}

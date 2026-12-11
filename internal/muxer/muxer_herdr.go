@@ -150,6 +150,55 @@ func (herdrMuxer) CaptureScreen(ctx context.Context, _ Query, id string) (string
 	return herdrPaneReadParse(out), nil
 }
 
+// CurrentSize implements SizeQuerier by inspecting the target or focused tab's
+// pane layout. A single-pane tab reports that pane's width x height; a split
+// tab reports the bounding box of all pane rects.
+func (herdrMuxer) CurrentSize(ctx context.Context, q Query) (int, int) {
+	panes := herdrPanes(ctx)
+	targetPane := ""
+	if q.Unit != "" {
+		_, targetPane = herdrLookupUnit(panes, q.Unit)
+	}
+	if targetPane == "" {
+		for _, p := range panes {
+			if p.Focused && p.PaneID != "" {
+				targetPane = p.PaneID
+				break
+			}
+		}
+	}
+	if targetPane == "" && len(panes) > 0 {
+		targetPane = panes[0].PaneID
+	}
+	if targetPane == "" {
+		return 0, 0
+	}
+	layout, ok := herdrLayoutOf(ctx, targetPane)
+	if !ok || len(layout.Panes) == 0 {
+		return 0, 0
+	}
+	if len(layout.Panes) == 1 {
+		r := layout.Panes[0].Rect
+		if r.W > 0 && r.H > 0 {
+			return r.W, r.H
+		}
+		return 0, 0
+	}
+	maxCols, maxRows := 0, 0
+	for _, p := range layout.Panes {
+		if p.Rect.W <= 0 || p.Rect.H <= 0 {
+			continue
+		}
+		if right := p.Rect.X + p.Rect.W; right > maxCols {
+			maxCols = right
+		}
+		if bottom := p.Rect.Y + p.Rect.H; bottom > maxRows {
+			maxRows = bottom
+		}
+	}
+	return maxCols, maxRows
+}
+
 // herdrPaneReadParse extracts the captured text from `herdr pane read` output,
 // accepting herdr's JSON envelope (`{"result":{"read":{"text":...}}}` or
 // `{"result":{"text":...}}`), flat JSON (`{"text":...}`), or raw plain text.

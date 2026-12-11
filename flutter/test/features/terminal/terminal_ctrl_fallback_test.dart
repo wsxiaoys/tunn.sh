@@ -126,6 +126,9 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
   }
 
   @override
+  Future<void> releaseSize() async {}
+
+  @override
   void resetCtrlBackoff() {
     resetBackoffCalls += 1;
   }

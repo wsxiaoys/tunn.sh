@@ -165,6 +165,28 @@ class TerminalSessionIoBridge {
     return true;
   }
 
+  /// Aligns the local VT buffer and locked pan width to the remote terminal's
+  /// actual [cols] x [rows] reported by `TermState`, without sending any SSH
+  /// resize. Ignored in fit mode ([autoResize] == true). Returns true when
+  /// locked columns or local VT dimensions changed.
+  bool applyRemoteGeometry(int cols, int rows) {
+    if (_autoResize || cols <= 0 || rows <= 0) {
+      return false;
+    }
+    var changed = false;
+    if (_lockedColumns != cols) {
+      _lockedColumns = cols;
+      changed = true;
+    }
+    if (!terminal.isDisposed &&
+        (terminal.cols != cols || terminal.rows != rows)) {
+      terminal.resize(cols, rows);
+      _onTerminalChanged?.call();
+      changed = true;
+    }
+    return changed;
+  }
+
   void configureTerminal() {
     if (!terminal.isDisposed) {
       terminal.onWritePty = _handlePtyWrite;

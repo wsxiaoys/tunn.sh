@@ -562,3 +562,53 @@ func TestCtrlTabPromptForwardsJSON(t *testing.T) {
 		t.Fatalf("prompt without harness reply = %q, want error", errReply)
 	}
 }
+
+func TestCtrlReleaseSizeAndStateGeometry(t *testing.T) {
+	t.Parallel()
+	// No shell: release_size returns {} cleanly.
+	cc := openCtrl(t, newCtrlServer(t))
+	if got := cc.send(t, `{"op":"release_size"}`); got != `{}` {
+		t.Fatalf("release_size with no shell = %q, want {}", got)
+	}
+
+	// Active stream implementing ProtoSizeReleaser + ProtoSizer.
+	st := &keepSizeFakeStream{
+		fakeProtoStream: newFakeProtoStream("block:1"),
+		curCols:         180,
+		curRows:         48,
+	}
+	defer st.Close()
+	sess := &session{srv: newInnerServer(hostKey(t), ""), proto: st}
+	cs := &connState{}
+	cs.setShell(sess)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go serveCtrl(c2, cs)
+
+	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	if got := client.send(t, `{"op":"release_size"}`); got != `{}` {
+		t.Fatalf("release_size reply = %q, want {}", got)
+	}
+	sess.mu.Lock()
+	ks := sess.keepSize
+	sess.mu.Unlock()
+	if !ks {
+		t.Fatal("session.keepSize not set after ctrl release_size")
+	}
+	st.sMu.Lock()
+	rc := st.releaseCount
+	st.sMu.Unlock()
+	if rc != 1 {
+		t.Fatalf("ReleaseSize count = %d, want 1", rc)
+	}
+
+	stateReply := client.send(t, `{"op":"state"}`)
+	var got TermState
+	if err := json.Unmarshal([]byte(stateReply), &got); err != nil {
+		t.Fatalf("unmarshal state: %v", err)
+	}
+	if got.Cols != 180 || got.Rows != 48 {
+		t.Fatalf("ctrl state cols/rows = %dx%d, want 180x48 (raw=%s)", got.Cols, got.Rows, stateReply)
+	}
+}

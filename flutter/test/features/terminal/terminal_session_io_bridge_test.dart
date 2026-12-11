@@ -135,5 +135,53 @@ void main() {
       expect(session.resizes, isEmpty);
       expect(session.sent, isEmpty);
     });
+
+    test('applyRemoteGeometry aligns local VT in non-fit mode without sending SSH resize and ignores in fit mode', () {
+      final session = _RecordingResizeSession();
+      final terminal = VtTerminal(cols: defaultLockedTerminalColumns, rows: 24);
+      final vtKeyboard = VtKeyboard(terminal);
+      final keyboard = TerminalKeyboardController(vtKeyboard);
+      addTearDown(() {
+        keyboard.dispose();
+        vtKeyboard.dispose();
+        terminal.dispose();
+      });
+
+      var terminalChangedCount = 0;
+      final bridge = TerminalSessionIoBridge(
+        hostName: 'workstation-a',
+        terminal: terminal,
+        keyboard: keyboard,
+        getSession: () => session,
+        isConnected: () => true,
+        hadMuxer: () => false,
+        onNotifyStatus: () {},
+        onTerminalOutput: (_) {},
+        onStreamError: (_, [_]) {},
+        onTerminalChanged: () => terminalChangedCount += 1,
+        autoResize: false,
+      )..configureTerminal();
+      addTearDown(bridge.dispose);
+
+      // Applies in non-fit mode with zero SSH resize.
+      expect(bridge.applyRemoteGeometry(180, 48), isTrue);
+      expect(bridge.lockedColumns, 180);
+      expect(terminal.cols, 180);
+      expect(terminal.rows, 48);
+      expect(session.resizes, isEmpty);
+      expect(terminalChangedCount, 1);
+
+      // Idempotent when geometry has not changed.
+      expect(bridge.applyRemoteGeometry(180, 48), isFalse);
+      expect(terminalChangedCount, 1);
+
+      // Ignored in fit mode (autoResize == true).
+      bridge.setAutoResize(true);
+      session.resizes.clear();
+      expect(bridge.applyRemoteGeometry(200, 50), isFalse);
+      expect(terminal.cols, 180);
+      expect(terminal.rows, 48);
+      expect(session.resizes, isEmpty);
+    });
   });
 }

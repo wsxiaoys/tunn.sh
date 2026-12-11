@@ -87,14 +87,15 @@ type TabRequest struct {
 // Query carries the per-terminal context a Muxer needs to answer queries
 // and run tab actions.
 type Query struct {
-	Shell   string
-	PID     int
-	Unit    string
-	NeedCwd bool
-	Cols    uint16
-	Rows    uint16
-	CellW   uint16
-	CellH   uint16
+	Shell    string
+	PID      int
+	Unit     string
+	NeedCwd  bool
+	Cols     uint16
+	Rows     uint16
+	CellW    uint16
+	CellH    uint16
+	KeepSize bool
 }
 
 // NewTabOpts carries optional parameters for Muxer.NewTab.
@@ -247,6 +248,26 @@ type ProtoFocuser interface {
 type ProtoContextFocuser interface {
 	FocusContext(ctx context.Context) error
 	BlurContext(ctx context.Context) error
+}
+
+// ProtoSizeReleaser is an optional capability on a ProtoStream that switches
+// the stream into non-resizing (keep-size) mode and releases geometry control
+// so competing viewers (e.g. a desktop app) retain their terminal dimensions.
+type ProtoSizeReleaser interface {
+	ReleaseSize() error
+}
+
+// ProtoSizer is an optional capability on a ProtoStream that reports the
+// terminal's current column and row dimensions as known from the backing core.
+type ProtoSizer interface {
+	CurrentSize() (cols, rows uint16)
+}
+
+// SizeQuerier is an optional capability on a Muxer (typically pipe-a-TUI
+// muxers) that queries the active terminal/pane's current grid dimensions so a
+// keep-size client can open its PTY at the existing size without shrinking it.
+type SizeQuerier interface {
+	CurrentSize(ctx context.Context, q Query) (cols, rows int)
 }
 
 // ProtoSource is a provider capability for cores that supply a framed terminal

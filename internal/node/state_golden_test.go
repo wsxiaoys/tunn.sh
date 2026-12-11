@@ -49,6 +49,8 @@ func buildTermStateContract() termStateContractDoc {
 					Cwd:   "/home/dev/workspace/app",
 					Stats: sysStats{CPU: 24, Mem: 61, Disk: 48},
 					Muxer: "herdr",
+					Cols:  180,
+					Rows:  48,
 					Tabs: []Tab{
 						{
 							ID:             "pane-1",

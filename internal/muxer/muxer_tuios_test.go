@@ -687,3 +687,27 @@ func TestTuiosAttachRetargeter(t *testing.T) {
 		t.Errorf("RetargetCmd = %q, want the focused window's pane-view", got)
 	}
 }
+
+func TestTuiosCurrentSize(t *testing.T) {
+	sq, ok := Muxer(tuiosMuxer{}).(SizeQuerier)
+	if !ok {
+		t.Fatal("tuiosMuxer does not implement SizeQuerier")
+	}
+
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+			return []byte(`{"windows":[
+				{"window_id":"w-a","focused":false,"width":160,"height":42},
+				{"window_id":"w-b","focused":true,"width":180,"height":48}
+			]}`), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+
+	if cols, rows := sq.CurrentSize(context.Background(), Query{Shell: "tuios attach"}); cols != 180 || rows != 48 {
+		t.Fatalf("CurrentSize(focused) = %dx%d, want 180x48", cols, rows)
+	}
+	if cols, rows := sq.CurrentSize(context.Background(), Query{Shell: "tuios attach", Unit: "w-a"}); cols != 160 || rows != 42 {
+		t.Fatalf("CurrentSize(unit w-a) = %dx%d, want 160x42", cols, rows)
+	}
+}

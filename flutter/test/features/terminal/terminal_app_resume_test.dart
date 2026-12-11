@@ -117,6 +117,9 @@ class _MuxerAuxSession extends _EmittingTerminalSession
   Future<void> blur({Duration timeout = const Duration(seconds: 2)}) async {}
 
   @override
+  Future<void> releaseSize() async {}
+
+  @override
   void resetCtrlBackoff() {}
 
   @override

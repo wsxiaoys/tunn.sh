@@ -175,6 +175,9 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
   Future<void> blur() async {}
 
   @override
+  Future<void> releaseSize() async {}
+
+  @override
   void resetCtrlBackoff() {}
 
   @override

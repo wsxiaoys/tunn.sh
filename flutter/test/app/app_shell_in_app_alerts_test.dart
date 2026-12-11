@@ -32,6 +32,7 @@ class _HangingTerminalRepo implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) => Completer<SshTerminalSession>().future;
 }
 
@@ -46,6 +47,7 @@ class _PerNodeTerminalRepo implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     return sessionsByNode[host.name] ??
         ControllableAuxSession(state: const TermState(muxer: 'herdr'));

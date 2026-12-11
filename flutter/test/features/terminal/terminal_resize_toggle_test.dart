@@ -4,8 +4,12 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -23,20 +27,64 @@ class _NoopWakelock extends WakelockPlusPlatformInterface {
   Future<bool> get enabled async => false;
 }
 
-class _ResizeTrackableSession extends TrackableTerminalSession {
+class _ResizeTrackableSession extends TrackableTerminalSession
+    implements SshSessionAux {
   final List<(int, int, int, int)> resizes = [];
+  int focusCount = 0;
+  int blurCount = 0;
+  int releaseSizeCount = 0;
+  TermState? nextState;
 
   @override
   void resize(int columns, int rows, int pixelWidth, int pixelHeight) {
     resizes.add((columns, rows, pixelWidth, pixelHeight));
   }
+
+  @override
+  Future<TermState?> fetchState() async => nextState;
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? cwd,
+    String? harness,
+    String? prompt,
+  }) async => null;
+
+  @override
+  Future<void> focus() async {
+    focusCount += 1;
+  }
+
+  @override
+  Future<void> blur() async {
+    blurCount += 1;
+  }
+
+  @override
+  Future<void> releaseSize() async {
+    releaseSizeCount += 1;
+  }
+
+  @override
+  void resetCtrlBackoff() {}
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 0);
+
+  @override
+  Future<SftpSession> openSftp() => throw UnimplementedError();
 }
 
 class _RecordingTerminalRepository implements SshTerminalRepository {
   _RecordingTerminalRepository(this.session);
 
   final _ResizeTrackableSession session;
-  final List<({int columns, int rows})> connectSizes = [];
+  final List<({int columns, int rows, bool keepSize})> connectSizes = [];
 
   @override
   Future<SshTerminalSession> connect(
@@ -44,8 +92,9 @@ class _RecordingTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
-    connectSizes.add((columns: columns, rows: rows));
+    connectSizes.add((columns: columns, rows: rows, keepSize: keepSize));
     return session;
   }
 }
@@ -83,6 +132,50 @@ void main() {
 
         expect(repo.connectSizes, hasLength(1));
         expect(repo.connectSizes.single.columns, defaultLockedTerminalColumns);
+        expect(repo.connectSizes.single.keepSize, isTrue);
+        expect(wire.resizes, isEmpty);
+      },
+    );
+
+    test(
+      'applies remote TermState cols/rows in non-fit mode without SSH resize, sends release_size on Fit ON -> OFF, and re-focuses on OFF -> ON',
+      () async {
+        final wire = _ResizeTrackableSession()
+          ..nextState = const TermState(muxer: 'hc', cols: 180, rows: 48);
+        final repo = _RecordingTerminalRepository(wire);
+        final controller = TerminalSessionController(
+          host: buildHost('wide-node'),
+          repository: repo,
+          autoResize: false,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await pumpEventQueue();
+
+        // Remote geometry from TermState aligns local VT + lockedColumns with zero SSH resize.
+        expect(repo.connectSizes.single.keepSize, isTrue);
+        expect(controller.lockedColumns, 180);
+        expect(controller.terminal.cols, 180);
+        expect(controller.terminal.rows, 48);
+        expect(wire.resizes, isEmpty);
+
+        // Focus the session, record phone viewport, then toggle Fit OFF -> ON.
+        controller.notifyFocus();
+        await pumpEventQueue();
+        final focusBefore = wire.focusCount;
+        controller.handleViewportResize(45, 30, 780, 1200);
+        controller.autoResize = true;
+        await pumpEventQueue();
+
+        expect(wire.resizes, [(45, 30, 780, 1200)]);
+        expect(wire.focusCount, greaterThan(focusBefore));
+
+        // Toggle Fit ON -> OFF: sends release_size and no SSH resize.
+        wire.resizes.clear();
+        controller.autoResize = false;
+        await pumpEventQueue();
+        expect(wire.releaseSizeCount, 1);
         expect(wire.resizes, isEmpty);
       },
     );

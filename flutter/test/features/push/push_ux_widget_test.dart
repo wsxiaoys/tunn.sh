@@ -39,6 +39,7 @@ class _RecordingTerminalRepo implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     openedHosts.add(host);
     final session = ControllableAuxSession(

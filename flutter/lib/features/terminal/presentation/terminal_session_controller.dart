@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
@@ -76,6 +78,7 @@ class TerminalSessionController extends ChangeNotifier {
       onNotifyStatus: _notifyStatus,
       onCwdChanged: (cwd) => _transport.schedulePrefetch(cwd),
       emitEvent: _emit,
+      onRemoteGeometry: _handleRemoteGeometry,
       onTabSwitchReady: _handleTabSwitchReady,
       onCtrlDegraded: () {
         if (!(_routeTracker.tunnelRoute?.linkDown ?? false)) {
@@ -479,8 +482,25 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   set autoResize(bool enabled) {
-    if (_io.setAutoResize(enabled)) {
-      notifyListeners();
+    if (!_io.setAutoResize(enabled)) {
+      return;
+    }
+    if (isConnected) {
+      if (!enabled) {
+        final aux = _aux;
+        if (aux != null) {
+          unawaited(aux.releaseSize().catchError((Object _) {}));
+        }
+      } else if (_focus.isFocused) {
+        notifyFocus(force: true);
+      }
+    }
+    notifyListeners();
+  }
+
+  void _handleRemoteGeometry(int cols, int rows) {
+    if (_io.applyRemoteGeometry(cols, rows)) {
+      _notifyStatus();
     }
   }
 

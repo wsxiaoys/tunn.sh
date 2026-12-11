@@ -40,6 +40,11 @@ abstract interface class SshSessionAux {
   /// `tunn.ctrl:0`. Best-effort: older nodes ignore it.
   Future<void> blur();
 
+  /// Releases remote size control (`{"op":"release_size"}`) over `tunn.ctrl:0`
+  /// when switching into non-fit mode so competing viewers keep their geometry.
+  /// Best-effort: older nodes ignore it.
+  Future<void> releaseSize();
+
   /// Clears any control-channel retry backoff so the next `tunn.ctrl:0`
   /// request attempts to open the channel immediately (e.g. on foreground
   /// resume or an explicit user tab action).

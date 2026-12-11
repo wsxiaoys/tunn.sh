@@ -134,6 +134,7 @@ func (s *session) runProto(src muxer.ProtoSource) {
 			q.Cols, q.Rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
 			q.CellW, q.CellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
 		}
+		q.KeepSize = s.keepSize
 		s.mu.Unlock()
 		stream, err := src.Source(ctx, q, unit)
 		if err != nil && initialFallbackPending && unit != "" && ctx.Err() == nil {
@@ -215,9 +216,10 @@ func (s *session) runProto(src muxer.ProtoSource) {
 			cols, rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
 			cellW, cellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
 		}
+		keepSize := s.keepSize
 		s.mu.Unlock()
 
-		if cols > 0 && rows > 0 {
+		if !keepSize && cols > 0 && rows > 0 {
 			if pr, ok := stream.(muxer.ProtoPixelResizer); ok && cellW > 0 && cellH > 0 {
 				_ = pr.ResizePixels(cols, rows, cellW, cellH)
 			} else {

@@ -757,6 +757,25 @@ func (h *hcHub) NoteActive(id string) {
 	h.mu.Unlock()
 }
 
+// TerminalSize returns the cached (or freshly synced) grid dimensions for
+// terminal id, or (0, 0) when unknown.
+func (h *hcHub) TerminalSize(ctx context.Context, id string) (uint16, uint16) {
+	if id == "" {
+		return 0, 0
+	}
+	hc, err := h.ensureConnected(ctx)
+	if err != nil {
+		return 0, 0
+	}
+	hc.syncEvents(ctx)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if t := h.terms[id]; t != nil && t.Cols > 0 && t.Rows > 0 {
+		return t.Cols, t.Rows
+	}
+	return 0, 0
+}
+
 // DefaultAttachID returns the last active terminal address if it is still live
 // in the hub cache, falling back to the first live terminal address (or "").
 func (h *hcHub) DefaultAttachID(ctx context.Context) (string, error) {

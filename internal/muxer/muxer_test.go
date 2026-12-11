@@ -1303,3 +1303,65 @@ func TestTabStatusMemoryPrevMsgOnlyOnWorkingAndAppChangeGuard(t *testing.T) {
 		t.Fatalf("step 5 switched-app status = %+v, want cleared lastMsg", tabs[0].Status)
 	}
 }
+
+func TestHerdrCurrentSize(t *testing.T) {
+	sq, ok := Muxer(herdrMuxer{}).(SizeQuerier)
+	if !ok {
+		t.Fatal("herdrMuxer does not implement SizeQuerier")
+	}
+
+	t.Run("single pane returns pane rect dimensions", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
+				return []byte(`{"result":{"panes":[{"pane_id":"p1","tab_id":"t1","focused":true}]}}`), nil
+			}
+			if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "layout" {
+				return []byte(`{"result":{"layout":{"focused_pane_id":"p1","panes":[{"pane_id":"p1","rect":{"x":0,"y":1,"width":180,"height":48}}]}}}`), nil
+			}
+			return nil, errors.New("unexpected " + name)
+		})
+		cols, rows := sq.CurrentSize(context.Background(), Query{Shell: "herdr", Unit: "p1"})
+		if cols != 180 || rows != 48 {
+			t.Fatalf("CurrentSize() = %dx%d, want 180x48", cols, rows)
+		}
+	})
+
+	t.Run("split tab returns bounding box", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
+				return []byte(`{"result":{"panes":[{"pane_id":"p1","tab_id":"t1","focused":true},{"pane_id":"p2","tab_id":"t1","focused":false}]}}`), nil
+			}
+			if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "layout" {
+				return []byte(`{"result":{"layout":{"focused_pane_id":"p1","panes":[{"pane_id":"p1","rect":{"x":0,"y":0,"width":90,"height":48}},{"pane_id":"p2","rect":{"x":91,"y":0,"width":89,"height":48}}]}}}`), nil
+			}
+			return nil, errors.New("unexpected " + name)
+		})
+		cols, rows := sq.CurrentSize(context.Background(), Query{Shell: "herdr"})
+		if cols != 180 || rows != 48 {
+			t.Fatalf("CurrentSize() = %dx%d, want 180x48", cols, rows)
+		}
+	})
+}
+
+func TestZellijCurrentSize(t *testing.T) {
+	sq, ok := Muxer(zellijMuxer{}).(SizeQuerier)
+	if !ok {
+		t.Fatal("zellijMuxer does not implement SizeQuerier")
+	}
+
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "zellij" {
+			return []byte(`[
+				{"id":1,"tab_id":1,"is_focused":false,"is_plugin":true,"pane_x":0,"pane_y":0,"pane_columns":200,"pane_rows":2},
+				{"id":2,"tab_id":1,"is_focused":true,"is_plugin":false,"pane_x":0,"pane_y":1,"pane_columns":90,"pane_rows":47},
+				{"id":3,"tab_id":1,"is_focused":false,"is_plugin":false,"pane_x":90,"pane_y":1,"pane_columns":90,"pane_rows":47},
+				{"id":4,"tab_id":2,"is_focused":false,"is_plugin":false,"pane_x":0,"pane_y":0,"pane_columns":80,"pane_rows":24}
+			]`), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+	cols, rows := sq.CurrentSize(context.Background(), Query{Shell: "zellij attach -c tunn"})
+	if cols != 180 || rows != 48 {
+		t.Fatalf("CurrentSize() = %dx%d, want 180x48", cols, rows)
+	}
+}

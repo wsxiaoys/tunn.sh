@@ -71,6 +71,9 @@ class _ReconnectFakeSession
   Future<void> blur() async {}
 
   @override
+  Future<void> releaseSize() async {}
+
+  @override
   Future<ExecOutput> exec(
     String command, {
     Duration timeout = const Duration(seconds: 5),
@@ -112,6 +115,7 @@ class _RecordingRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     final attempt = requestedInitialTabs.length;
     requestedInitialTabs.add(initialTabId);

@@ -7,5 +7,6 @@ abstract interface class SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   });
 }

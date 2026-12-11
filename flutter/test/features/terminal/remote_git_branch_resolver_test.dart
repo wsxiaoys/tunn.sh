@@ -44,6 +44,9 @@ class _FakeAux implements SshSessionAux {
   Future<void> blur({Duration timeout = const Duration(seconds: 2)}) async {}
 
   @override
+  Future<void> releaseSize() async {}
+
+  @override
   void resetCtrlBackoff() {}
 
   @override

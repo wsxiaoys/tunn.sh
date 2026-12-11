@@ -121,6 +121,7 @@ class TerminalSessionTransport {
         columns: _io.connectColumns,
         rows: _io.connectRows,
         initialTabId: requestedInitialTab,
+        keepSize: !_io.autoResize,
       );
       if (_isDisposed() || generation != _connectionGeneration || _disconnecting) {
         unawaited(session.close());

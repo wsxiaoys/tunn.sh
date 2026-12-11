@@ -497,6 +497,7 @@ class _SingleSessionRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async => session;
 }
 
@@ -507,6 +508,7 @@ class _FailingRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) async {
     throw const AppFailure('Connection refused');
   }
@@ -618,6 +620,9 @@ class _FakeAuxSession extends _FakePlainSession implements SshSessionAux {
 
   @override
   Future<void> blur() async {}
+
+  @override
+  Future<void> releaseSize() async {}
 
   @override
   void resetCtrlBackoff() {}

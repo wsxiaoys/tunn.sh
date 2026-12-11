@@ -52,6 +52,7 @@ class _CapturingTerminalRepository implements SshTerminalRepository {
     required int columns,
     required int rows,
     String? initialTabId,
+    bool keepSize = false,
   }) {
     final index = connects.length;
     connects.add((

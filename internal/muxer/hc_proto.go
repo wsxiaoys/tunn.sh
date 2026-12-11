@@ -570,6 +570,7 @@ type hcStream struct {
 	unacked uint32
 
 	sizeMu         sync.Mutex
+	keepSize       bool
 	lastCols       uint16
 	lastRows       uint16
 	lastCellW      uint16
@@ -586,6 +587,10 @@ type hcStream struct {
 // terminalID (passing initial cols/rows/cellW/cellH with resumed=true and
 // scrollback history so attaching never hijacks an active competing viewer).
 func openHCStream(ctx context.Context, sockPath, terminalID string, cols, rows, cellW, cellH uint16) (*hcStream, error) {
+	return openHCStreamWithKeepSize(ctx, sockPath, terminalID, cols, rows, cellW, cellH, false)
+}
+
+func openHCStreamWithKeepSize(ctx context.Context, sockPath, terminalID string, cols, rows, cellW, cellH uint16, keepSize bool) (*hcStream, error) {
 	if terminalID == "" {
 		return nil, errors.New("hc: terminal id required")
 	}
@@ -607,7 +612,7 @@ func openHCStream(ctx context.Context, sockPath, terminalID string, cols, rows, 
 	if conn.hasFeature("size_control") {
 		params["size_control"] = true
 	}
-	if cellW > 0 && cellH > 0 {
+	if !keepSize && cellW > 0 && cellH > 0 {
 		params["display"] = map[string]any{
 			"cell": []uint16{cellW, cellH},
 		}
@@ -637,6 +642,7 @@ func openHCStream(ctx context.Context, sockPath, terminalID string, cols, rows, 
 		conn:           conn,
 		channel:        resp.Channel,
 		terminalID:     resolved,
+		keepSize:       keepSize,
 		lastCols:       cols,
 		lastRows:       rows,
 		lastCellW:      cellW,
@@ -647,6 +653,12 @@ func openHCStream(ctx context.Context, sockPath, terminalID string, cols, rows, 
 	}
 	s.bufCond = sync.NewCond(&s.bufMu)
 
+	if keepSize && resp.Terminal.Cols > 0 && resp.Terminal.Rows > 0 &&
+		(resp.Terminal.Cols != cols || resp.Terminal.Rows != rows) {
+		s.lastCols, s.lastRows = resp.Terminal.Cols, resp.Terminal.Rows
+		_ = s.sendFactsSize(resp.Terminal.Cols, resp.Terminal.Rows)
+	}
+
 	conn.RegisterChannel(resp.Channel, hcChannelHandler{
 		onFrame: s.handleFrame,
 		onClose: func(error) {
@@ -654,6 +666,16 @@ func openHCStream(ctx context.Context, sockPath, terminalID string, cols, rows, 
 		},
 	})
 	return s, nil
+}
+
+func (s *hcStream) sendFactsSize(cols, rows uint16) error {
+	raw, err := json.Marshal(map[string]any{
+		"size": map[string]uint16{"cols": cols, "rows": rows},
+	})
+	if err != nil {
+		return err
+	}
+	return s.conn.SendFrame(s.channel, hcFrameFacts, raw)
 }
 
 func (s *hcStream) handleFrame(kind uint8, payload []byte) {
@@ -679,9 +701,17 @@ func (s *hcStream) handleFrame(kind uint8, payload []byte) {
 		if len(payload) >= 4 {
 			cols := binary.LittleEndian.Uint16(payload[0:2])
 			rows := binary.LittleEndian.Uint16(payload[2:4])
+			var syncFacts bool
 			s.sizeMu.Lock()
 			s.coreCols, s.coreRows = cols, rows
+			if s.keepSize && cols > 0 && rows > 0 && (cols != s.lastCols || rows != s.lastRows) {
+				s.lastCols, s.lastRows = cols, rows
+				syncFacts = s.hasSizeControl
+			}
 			s.sizeMu.Unlock()
+			if syncFacts {
+				_ = s.sendFactsSize(cols, rows)
+			}
 		}
 
 	case hcFrameSizeControl:
@@ -689,11 +719,19 @@ func (s *hcStream) handleFrame(kind uint8, payload []byte) {
 			cols := binary.LittleEndian.Uint16(payload[0:2])
 			rows := binary.LittleEndian.Uint16(payload[2:4])
 			flags := payload[4]
+			var syncFacts bool
 			s.sizeMu.Lock()
 			s.hasSizeControl = true
 			s.coreCols, s.coreRows = cols, rows
 			s.leading = (flags & 1) != 0
+			if s.keepSize && cols > 0 && rows > 0 && (cols != s.lastCols || rows != s.lastRows) {
+				s.lastCols, s.lastRows = cols, rows
+				syncFacts = true
+			}
 			s.sizeMu.Unlock()
+			if syncFacts {
+				_ = s.sendFactsSize(cols, rows)
+			}
 		}
 	}
 }
@@ -782,6 +820,7 @@ func (s *hcStream) ResizePixels(cols, rows, cellW, cellH uint16) error {
 		return nil
 	}
 	s.sizeMu.Lock()
+	s.keepSize = false
 	sizeChanged := cols != s.lastCols || rows != s.lastRows
 	cellChanged := cellW > 0 && cellH > 0 && (cellW != s.lastCellW || cellH != s.lastCellH)
 	if !sizeChanged && !cellChanged {
@@ -841,6 +880,37 @@ func (s *hcStream) Focus() error {
 // Blur implements protoFocuser by sending FOCUS([0]) on the attach channel.
 func (s *hcStream) Blur() error {
 	return s.conn.SendFrame(s.channel, hcFrameFocus, []byte{0})
+}
+
+// ReleaseSize implements ProtoSizeReleaser: re-enables keep-size mode, syncs
+// preferred FACTS size to the core's current dimensions so future Focus/Write
+// never triggers a resize, and blurs this viewer.
+func (s *hcStream) ReleaseSize() error {
+	var syncCols, syncRows uint16
+	s.sizeMu.Lock()
+	s.keepSize = true
+	if s.coreCols > 0 && s.coreRows > 0 && (s.coreCols != s.lastCols || s.coreRows != s.lastRows) {
+		s.lastCols, s.lastRows = s.coreCols, s.coreRows
+		syncCols, syncRows = s.coreCols, s.coreRows
+	}
+	s.sizeMu.Unlock()
+	if syncCols > 0 && syncRows > 0 {
+		if err := s.sendFactsSize(syncCols, syncRows); err != nil {
+			return err
+		}
+	}
+	return s.Blur()
+}
+
+// CurrentSize implements ProtoSizer, returning the terminal's current grid
+// dimensions as reported by herdr-core (falling back to lastCols/lastRows).
+func (s *hcStream) CurrentSize() (uint16, uint16) {
+	s.sizeMu.Lock()
+	defer s.sizeMu.Unlock()
+	if s.coreCols > 0 && s.coreRows > 0 {
+		return s.coreCols, s.coreRows
+	}
+	return s.lastCols, s.lastRows
 }
 
 // Close detaches cleanly by sending an empty CLOSE frame on the attach channel
