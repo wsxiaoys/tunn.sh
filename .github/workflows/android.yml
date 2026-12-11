@@ -1,0 +1,219 @@
+name: android-play
+
+# Manual-only Android release: build the Flutter app as a signed Google Play
+# app bundle (.aab) and publish it as a workflow artifact. Never triggered on
+# push.
+#
+# Why this is not folded into release.yml: Play rejects a versionCode it has
+# already seen, and release.yml is a rolling workflow that re-runs for the same
+# commit — `git rev-list --count HEAD` would hand that commit the same
+# versionCode on every run, so the second upload of a commit would be refused
+# and the failure would look like a Play-side error. Keeping versionCode
+# assignment on a dispatch-only, serialized workflow makes it an operator
+# decision. release.yml keeps building the sideloadable APK that rides the
+# GitHub release; Play gets its bundle from here.
+#
+# The FIRST bundle must be uploaded by hand in the Play Console: that upload is
+# what binds the upload key to the app. An automated Play Developer API upload
+# step can only be added after it, and only once a service account exists.
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "versionCode override (default: git rev-list --count HEAD)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read   # to query the build and release workflows' runs
+
+# Serialize dispatches so two runs cannot race on the same commit-count
+# versionCode and hand Play the same one twice.
+concurrency:
+  group: android-play
+  cancel-in-progress: false
+
+jobs:
+  android-play:
+    name: build the signed .aab
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # A Play upload must be a commit CI already proved. Same rule as
+      # ios-testflight: master needs a green release run, any other ref may be
+      # released off a green build run (release.yml only ever runs off master,
+      # so requiring a release run would make a branch release unsatisfiable).
+      - name: require a proven commit (master - green release, other refs - green build)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          green() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count'
+          }
+          build=$(green build.yml)
+          release=$(green release.yml)
+          echo "green runs for $GITHUB_SHA on $GITHUB_REF_NAME: build=$build release=$release"
+          ok=1
+          if [ "$GITHUB_REF_NAME" = "master" ]; then
+            [ "$release" -gt 0 ] || ok=0
+          else
+            { [ "$build" -gt 0 ] || [ "$release" -gt 0 ]; } || ok=0
+          fi
+          if [ "$ok" -eq 0 ]; then
+            echo "::error::no successful build or release run proves $GITHUB_SHA on $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      # Full history is required because the default versionCode is
+      # `git rev-list --count HEAD`.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Install the exact NDK version pinned by the installed Flutter SDK and
+      # export ANDROID_NDK_HOME so both `make dial-lib-android` and Gradle use it.
+      - name: install Flutter-pinned Android NDK
+        run: |
+          set -eu
+          flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
+          gradle_utils="$flutter_root/packages/flutter_tools/lib/src/android/gradle_utils.dart"
+          ndk_ver=$(sed -nE "/ndkVersion[[:space:]]*=[[:space:]]*['\"][0-9]/{s/.*ndkVersion[[:space:]]*=[[:space:]]*['\"]([0-9][0-9.]*)['\"].*/\1/p;q}" "$gradle_utils")
+          : "${ndk_ver:?failed to determine Flutter ndkVersion from $gradle_utils}"
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          : "${sdk_root:?ANDROID_SDK_ROOT is not set}"
+          ndk_home="$sdk_root/ndk/$ndk_ver"
+          if [ ! -d "$ndk_home" ]; then
+            sdkmanager=$(command -v sdkmanager || true)
+            if [ -z "$sdkmanager" ]; then
+              sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+            fi
+            if [ ! -x "$sdkmanager" ]; then
+              echo "::error::sdkmanager not found (tried PATH and $sdkmanager)"
+              exit 1
+            fi
+            { yes || true; } | "$sdkmanager" "ndk;$ndk_ver"
+          fi
+          if [ ! -d "$ndk_home" ]; then
+            echo "::error::expected NDK directory missing: $ndk_home"
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
+
+      - name: build the signed .aab
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION_CODE_INPUT: ${{ inputs.build_number }}
+        run: |
+          set -eu
+          : "${GOOGLE_SERVICES_JSON_BASE64:?GOOGLE_SERVICES_JSON_BASE64 secret is not set}"
+          : "${ANDROID_KEYSTORE_BASE64:?ANDROID_KEYSTORE_BASE64 secret is not set}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD secret is not set}"
+          : "${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS secret is not set}"
+          : "${ANDROID_KEY_PASSWORD:?ANDROID_KEY_PASSWORD secret is not set}"
+
+          # versionCode: an explicit override, else the commit count — the same
+          # derivation ios-testflight uses for the build number. Play refuses a
+          # versionCode it has already accepted for the app, and refuses one
+          # that is lower than the last accepted, so a bad value fails the run
+          # here rather than leaving a rejected upload behind.
+          version_code="${VERSION_CODE_INPUT:-$(git rev-list --count HEAD)}"
+          case "$version_code" in
+            ''|*[!0-9]*) echo "::error::versionCode '$version_code' is not a non-negative integer"; exit 1 ;;
+          esac
+          if [ "$version_code" -lt 1 ]; then
+            echo "::error::versionCode must be at least 1 (got $version_code)"
+            exit 1
+          fi
+
+          printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > flutter/android/app/google-services.json
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          cat > flutter/android/key.properties <<EOF
+          storeFile=$RUNNER_TEMP/release.jks
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+
+          make dial-lib-android
+          cd flutter
+          flutter pub get
+          flutter build appbundle --release --build-number="$version_code"
+
+          aab=build/app/outputs/bundle/release/app-release.aab
+          if [ ! -f "$aab" ]; then
+            echo "::error::flutter build appbundle produced no bundle at $aab"
+            exit 1
+          fi
+
+          # flutter/android/app/build.gradle.kts silently signs with the DEBUG
+          # config when key.properties is absent, so the bundle must be shown to
+          # carry exactly the keystore's certificate — keytool reads the app
+          # signing key's certificate out of the keystore and the signer's out
+          # of the bundle, so no fingerprint has to be stored anywhere. The
+          # listing names the alias (a store with more than one key would
+          # otherwise contribute its own SHA256 line) and takes the store
+          # password from the environment rather than the command line.
+          want=$(keytool -list -v -keystore "$RUNNER_TEMP/release.jks" \
+                   -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
+                   | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
+          got=$(keytool -printcert -jarfile "$aab" | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
+          if [ -z "$want" ] || [ -z "$got" ]; then
+            echo "::error::could not read a certificate SHA-256 (keystore='$want' bundle='$got')"
+            exit 1
+          fi
+          if [ "$want" != "$got" ]; then
+            echo "::error::the bundle is not signed with the upload key (keystore $want, bundle $got)"
+            exit 1
+          fi
+          echo "signer SHA-256: $got"
+
+          {
+            echo "VERSION_CODE=$version_code"
+            echo "SIGNER_SHA256=$got"
+            echo "AAB=$PWD/$aab"
+          } >> "$GITHUB_ENV"
+
+      - name: upload the .aab
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunn-android-${{ env.VERSION_CODE }}
+          path: ${{ env.AAB }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: summarise
+        run: |
+          set -eu
+          {
+            echo "### tunn.sh Android bundle"
+            echo
+            echo "- versionCode: \`$VERSION_CODE\`"
+            echo "- signer SHA-256: \`$SIGNER_SHA256\`"
+            echo "- artifact: \`tunn-android-$VERSION_CODE\`"
+            echo
+            echo "Download the artifact and upload it in the Play Console"
+            echo "(the first upload is manual: it binds the upload key to the app)."
+          } >> "$GITHUB_STEP_SUMMARY"
