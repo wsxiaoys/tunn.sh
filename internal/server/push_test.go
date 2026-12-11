@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -617,10 +616,13 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 		{iosClient, "push live --enabled true --update-token zz"},
 		{iosClient, "push live --enabled true --update-token abcd --clear-update-token"},
 		{iosClient, "push live --enabled false --start-token abcd"},
+		{iosClient, "push live --enabled false --armed true"},
+		{iosClient, "push live --enabled true --armed maybe"},
 		{iosClient, "push live --enabled true extra"},
 		{androidClient, "push live --enabled true --start-token deadbeef"},
 		{androidClient, "push live --enabled true --update-token deadbeef"},
 		{androidClient, "push live --enabled true --clear-update-token"},
+		{androidClient, "push live --enabled true --armed true"},
 	} {
 		_, stderr, code := runSSH(t, tc.client, tc.cmd)
 		if code != 2 {
@@ -675,7 +677,7 @@ func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 
 	// 1. Enable iOS live with start-token (no update-token) while an agent is working.
 	sendCounts(iosFP, &proto.AgentCounts{Working: 1})
-	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env prod --start-token deadbeef01"); code != 0 || stderr != "" {
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env prod --start-token deadbeef01 --armed=true"); code != 0 || stderr != "" {
 		t.Fatalf("ios push live enable = code %d, stderr %q", code, stderr)
 	}
 	select {
@@ -725,67 +727,71 @@ func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 	}
 }
 
-func TestPushLiveWatchInfoSuppressesStartUntilDisconnect(t *testing.T) {
+func TestPushLiveArmedRoundTripAndRegisterPreservation(t *testing.T) {
 	t.Parallel()
-	h := newPushSSHHarness(t, true)
-	iosSigner, iosMem, iosClient := h.addApp("iphone-fg")
+	h := newPushSSHHarness(t, false)
+	_, iosMem, iosClient := h.addApp("iphone-armed")
 	iosFP := iosMem.Fingerprint()
-	sendCounts := h.connectNode("gpu")
 
+	// 1. Initial enable without --armed defaults to fail-closed (false).
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env prod --start-token deadbeef01"); code != 0 || stderr != "" {
-		t.Fatalf("ios push live enable = code %d, stderr %q", code, stderr)
+		t.Fatalf("ios push live enable = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep := h.readEP(iosFP)
+	if !ep.LiveEnabled || ep.PushToStartArmed || ep.LiveStartToken != "deadbeef01" {
+		t.Fatalf("initial EP = %+v; want LiveEnabled=true PushToStartArmed=false", ep)
 	}
 
-	// Start `info --json --watch` on a dedicated SSH connection (matching the
-	// mobile client) and wait for the initial JSON snapshot so WatchApp is
-	// active before any agents start working.
-	watchClient := dialSSH(t, h.addr, iosSigner)
-	watchSess, err := watchClient.NewSession()
-	if err != nil {
-		t.Fatal(err)
+	// 2. Explicit --armed=false keeps PushToStartArmed=false.
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --armed=false"); code != 0 || stderr != "" {
+		t.Fatalf("ios push live --armed=false = code %d, stderr %q; want 0", code, stderr)
 	}
-	stdout, err := watchSess.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := watchSess.Start("info --json --watch"); err != nil {
-		t.Fatal(err)
-	}
-	lineCh := make(chan string, 1)
-	go func() {
-		sc := bufio.NewScanner(stdout)
-		if sc.Scan() {
-			lineCh <- sc.Text()
-		}
-	}()
-	select {
-	case line := <-lineCh:
-		if !strings.Contains(line, h.room.ID) {
-			t.Fatalf("unexpected initial watchInfo line: %q", line)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for initial info --json --watch line")
+	ep = h.readEP(iosFP)
+	if !ep.LiveEnabled || ep.PushToStartArmed || ep.LiveStartToken != "deadbeef01" {
+		t.Fatalf("after --armed=false EP = %+v; want PushToStartArmed=false", ep)
 	}
 
-	// Agents become active while the app holds the watch stream -> LiveEventStart is suppressed.
-	sendCounts(iosFP, &proto.AgentCounts{Working: 2})
-	select {
-	case got := <-h.prov.liveCh:
-		t.Fatalf("unexpected live push while info --json --watch is connected: %+v", got)
-	case <-time.After(100 * time.Millisecond):
+	// 3. Explicit --armed=true sets PushToStartArmed=true without disturbing start token or claim.
+	claimer := h.s.Mesh.Store.(store.LiveStartClaimer)
+	claimKey := "tunn:push:live-start:" + iosFP
+	if ok, err := claimer.ClaimLiveStart(iosFP, "deadbeef01", time.Minute); err != nil || !ok {
+		t.Fatalf("seed ClaimLiveStart = (%v, %v)", ok, err)
+	}
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --armed=true"); code != 0 || stderr != "" {
+		t.Fatalf("ios push live --armed=true = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep = h.readEP(iosFP)
+	if !ep.LiveEnabled || !ep.PushToStartArmed || ep.LiveStartToken != "deadbeef01" {
+		t.Fatalf("after --armed=true EP = %+v; want PushToStartArmed=true", ep)
+	}
+	if !h.mr.Exists(claimKey) {
+		t.Fatal("pure --armed=true flip unexpectedly released live-start claim")
 	}
 
-	// Closing the watch connection simulates backgrounding -> relay schedules and sends LiveEventStart.
-	_ = watchSess.Close()
-	_ = watchClient.Close()
-	select {
-	case got := <-h.prov.liveCh:
-		if got.ep.FP != iosFP || got.ep.Token != "deadbeef01" ||
-			got.ep.TokenKind != push.TokenKindLiveStart ||
-			got.summary.Event != push.LiveEventStart || got.summary.Working != 2 {
-			t.Fatalf("unexpected live start after watchInfo disconnect: %+v", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for LiveEventStart after info --json --watch disconnect")
+	// 4. Omitting --armed on a subsequent push live call preserves PushToStartArmed=true.
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --update-token cafebabe02"); code != 0 || stderr != "" {
+		t.Fatalf("ios push live --update-token = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep = h.readEP(iosFP)
+	if !ep.PushToStartArmed || ep.LiveUpdateToken != "cafebabe02" {
+		t.Fatalf("omitting --armed wiped PushToStartArmed: %+v", ep)
+	}
+
+	// 5. Routine push register token refresh preserves PushToStartArmed=true.
+	if _, stderr, code := runSSH(t, iosClient, "push register --platform ios --env prod --token 0123456789abcdef"); code != 0 || stderr != "" {
+		t.Fatalf("ios push register refresh = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep = h.readEP(iosFP)
+	if ep.Token != "0123456789abcdef" || !ep.LiveEnabled || !ep.PushToStartArmed || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "cafebabe02" {
+		t.Fatalf("push register wiped PushToStartArmed or live fields: %+v", ep)
+	}
+
+	// 6. Disabling live resets PushToStartArmed to false.
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=false"); code != 0 || stderr != "" {
+		t.Fatalf("ios push live --enabled=false = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep = h.readEP(iosFP)
+	if ep.LiveEnabled || ep.PushToStartArmed || ep.LiveStartToken != "" || ep.LiveUpdateToken != "" {
+		t.Fatalf("after disable EP = %+v; want LiveEnabled=false PushToStartArmed=false", ep)
 	}
 }
