@@ -23,8 +23,9 @@
     const primaryInstall = document.getElementById("pair-install");
     if (primaryInstall) {
       if (isAndroid && androidBtn) {
-        primaryInstall.textContent = "Download Android APK ↓";
+        primaryInstall.textContent = "Get Android on Play →";
         primaryInstall.setAttribute("href", androidBtn.getAttribute("href") || "#download");
+        primaryInstall.setAttribute("target", "_blank");
         primaryInstall.setAttribute("rel", "noopener noreferrer");
       } else if (isIOS && iosBtn) {
         primaryInstall.textContent = "Join iOS TestFlight →";
