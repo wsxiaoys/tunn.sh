@@ -183,5 +183,62 @@ void main() {
       expect(terminal.rows, 48);
       expect(session.resizes, isEmpty);
     });
+
+    test(
+      'autoResize false sends debounced rows-only resize at lockedColumns and drops column changes',
+      () async {
+        final session = _RecordingResizeSession();
+        final terminal = VtTerminal(
+          cols: defaultLockedTerminalColumns,
+          rows: 37,
+        );
+        final vtKeyboard = VtKeyboard(terminal);
+        final keyboard = TerminalKeyboardController(vtKeyboard);
+        addTearDown(() {
+          keyboard.dispose();
+          vtKeyboard.dispose();
+          terminal.dispose();
+        });
+
+        final bridge = TerminalSessionIoBridge(
+          hostName: 'workstation-a',
+          terminal: terminal,
+          keyboard: keyboard,
+          getSession: () => session,
+          isConnected: () => true,
+          hadMuxer: () => false,
+          onNotifyStatus: () {},
+          onTerminalOutput: (_) {},
+          onStreamError: (_, [_]) {},
+          autoResize: false,
+        )..configureTerminal();
+        addTearDown(bridge.dispose);
+
+        final lockedCols = bridge.lockedColumns;
+        expect(lockedCols, defaultLockedTerminalColumns);
+
+        // Rows-only viewport report (columns == lockedColumns) resizes the
+        // local engine and reaches session.resize after the 250ms debounce.
+        bridge.handleViewportResize(lockedCols, 13, 1920, 416);
+        expect(terminal.cols, lockedCols);
+        expect(terminal.rows, 13);
+        expect(session.resizes, isEmpty);
+
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(session.resizes, [(lockedCols, 13, 1920, 416)]);
+
+        // Dedupe: identical rows-only report sends nothing further.
+        bridge.handleViewportResize(lockedCols, 13, 1920, 416);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(session.resizes, [(lockedCols, 13, 1920, 416)]);
+
+        // Columns change with autoResize false must still be dropped.
+        bridge.handleViewportResize(44, 28, 780, 1200);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(session.resizes, [(lockedCols, 13, 1920, 416)]);
+        expect(terminal.cols, lockedCols);
+        expect(terminal.rows, 13);
+      },
+    );
   });
 }

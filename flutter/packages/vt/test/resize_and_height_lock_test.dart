@@ -25,6 +25,7 @@ Widget _buildApp({
   required void Function(int cols, int rows, int pxW, int pxH) onResize,
   Size size = const Size(400, 300),
   bool lockMainBufferHeight = false,
+  double keyboardInset = 0.0,
   GlobalKey<VtTerminalViewState>? viewKey,
   GlobalKey? repaintBoundaryKey,
   Size? repaintBoundarySize,
@@ -40,6 +41,7 @@ Widget _buildApp({
       scrollController: scrollController,
       readOnly: true,
       lockMainBufferHeight: lockMainBufferHeight,
+      keyboardInset: keyboardInset,
       repaint: repaint,
       onResize: onResize,
     ),
@@ -266,26 +268,29 @@ void main() {
   );
 
   testWidgets(
-    'lockMainBufferHeight holds rows on main-buffer height shrink, syncs on width/growth/alt-screen',
+    'lockMainBufferHeight holds rows on main-buffer inset-present height shrink, syncs on width/growth/alt-screen',
     (tester) async {
       final resizes = <_ResizeEvent>[];
       final terminal = VtTerminal(cols: 80, rows: 24);
-      final sizeNotifier = ValueNotifier<Size>(const Size(400, 300));
+      final layoutNotifier = ValueNotifier<({Size size, double keyboardInset})>(
+        (size: const Size(400, 300), keyboardInset: 0.0),
+      );
       final repaint = ValueNotifier<int>(0);
       addTearDown(() {
-        sizeNotifier.dispose();
+        layoutNotifier.dispose();
         repaint.dispose();
         terminal.dispose();
       });
 
       await tester.pumpWidget(
-        ValueListenableBuilder<Size>(
-          valueListenable: sizeNotifier,
-          builder: (_, size, _) => _buildApp(
+        ValueListenableBuilder<({Size size, double keyboardInset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
             terminal: terminal,
             devicePixelRatio: 2.0,
-            size: size,
+            size: layout.size,
             lockMainBufferHeight: true,
+            keyboardInset: layout.keyboardInset,
             repaint: repaint,
             onResize: (c, r, pw, ph) => resizes.add((
               columns: c,
@@ -302,21 +307,23 @@ void main() {
       final initial = resizes.single;
       expect(terminal.rows, initial.rows);
 
-      // Height-only shrink on main buffer: rows stay locked, no onResize emitted.
-      sizeNotifier.value = const Size(400, 180);
+      // Height-only shrink on main buffer with an inset present (smaller than
+      // the full shrink so the row latch itself is exercised): rows stay
+      // locked, no onResize emitted.
+      layoutNotifier.value = (size: const Size(400, 180), keyboardInset: 60.0);
       await tester.pump();
       expect(resizes.length, 1, reason: 'resizes=$resizes');
       expect(terminal.rows, initial.rows);
 
       // Height growth beyond locked height: syncs and emits onResize.
-      sizeNotifier.value = const Size(400, 420);
+      layoutNotifier.value = (size: const Size(400, 420), keyboardInset: 0.0);
       await tester.pump();
       expect(resizes.length, 2);
       expect(resizes.last.rows, greaterThan(initial.rows));
       final grownRows = resizes.last.rows;
 
       // Width change: syncs both width and actual height immediately.
-      sizeNotifier.value = const Size(300, 220);
+      layoutNotifier.value = (size: const Size(300, 220), keyboardInset: 0.0);
       await tester.pump();
       expect(resizes.length, 3);
       expect(resizes.last.columns, lessThan(initial.columns));
@@ -329,7 +336,7 @@ void main() {
       await tester.pump();
 
       final altBeforeRows = terminal.rows;
-      sizeNotifier.value = const Size(300, 120);
+      layoutNotifier.value = (size: const Size(300, 120), keyboardInset: 100.0);
       await tester.pump();
       expect(resizes.length, 4);
       expect(resizes.last.rows, lessThan(altBeforeRows));
@@ -349,23 +356,26 @@ void main() {
       final viewKey = GlobalKey<VtTerminalViewState>();
       final boundaryKey = GlobalKey();
       final scrollController = ScrollController();
-      final sizeNotifier = ValueNotifier<Size>(initialSize);
+      final layoutNotifier = ValueNotifier<({Size size, double keyboardInset})>(
+        (size: initialSize, keyboardInset: 0.0),
+      );
       final repaint = ValueNotifier<int>(0);
       addTearDown(() {
         scrollController.dispose();
-        sizeNotifier.dispose();
+        layoutNotifier.dispose();
         repaint.dispose();
         terminal.dispose();
       });
 
       await tester.pumpWidget(
-        ValueListenableBuilder<Size>(
-          valueListenable: sizeNotifier,
-          builder: (_, size, _) => _buildApp(
+        ValueListenableBuilder<({Size size, double keyboardInset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
             terminal: terminal,
             devicePixelRatio: 2.0,
-            size: size,
+            size: layout.size,
             lockMainBufferHeight: true,
+            keyboardInset: layout.keyboardInset,
             viewKey: viewKey,
             repaintBoundaryKey: boundaryKey,
             scrollController: scrollController,
@@ -397,8 +407,12 @@ void main() {
       final promptRow = terminal.cursorY;
       expect(_viewportRowText(terminal, promptRow), bottomPrompt);
 
-      // Height-only shrink on main buffer: rows stay locked, scroll extent grows.
-      sizeNotifier.value = shrunkSize;
+      // Height-only shrink on main buffer with soft keyboard inset present:
+      // rows stay locked, scroll extent grows.
+      layoutNotifier.value = (
+        size: shrunkSize,
+        keyboardInset: initialSize.height - shrunkSize.height,
+      );
       await tester.pump();
       expect(resizes.length, 1);
       expect(terminal.rows, lockedRows);
@@ -514,23 +528,26 @@ void main() {
       final terminal = VtTerminal(cols: 80, rows: 24);
       final boundaryKey = GlobalKey();
       final scrollController = ScrollController();
-      final sizeNotifier = ValueNotifier<Size>(parentSize);
+      final layoutNotifier = ValueNotifier<({Size size, double keyboardInset})>(
+        (size: parentSize, keyboardInset: 0.0),
+      );
       final repaint = ValueNotifier<int>(0);
       addTearDown(() {
         scrollController.dispose();
-        sizeNotifier.dispose();
+        layoutNotifier.dispose();
         repaint.dispose();
         terminal.dispose();
       });
 
       await tester.pumpWidget(
-        ValueListenableBuilder<Size>(
-          valueListenable: sizeNotifier,
-          builder: (_, size, _) => _buildApp(
+        ValueListenableBuilder<({Size size, double keyboardInset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
             terminal: terminal,
             devicePixelRatio: 2.0,
-            size: size,
+            size: layout.size,
             lockMainBufferHeight: true,
+            keyboardInset: layout.keyboardInset,
             repaintBoundaryKey: boundaryKey,
             repaintBoundarySize: parentSize,
             scrollController: scrollController,
@@ -549,9 +566,13 @@ void main() {
       repaint.value++;
       await tester.pump();
 
-      // Shrink the locked child to 120px inside the 300px parent and jump to
-      // offset 0 so intraScrollY == 0 while the locked frame overflows.
-      sizeNotifier.value = shrunkSize;
+      // Shrink the locked child to 120px inside the 300px parent with an inset
+      // present and jump to offset 0 so intraScrollY == 0 while the locked
+      // frame overflows.
+      layoutNotifier.value = (
+        size: shrunkSize,
+        keyboardInset: parentSize.height - shrunkSize.height,
+      );
       await tester.pump();
       expect(terminal.rows, lockedRows);
 

@@ -245,11 +245,13 @@ class VtTerminalView extends StatefulWidget {
   /// cell grid.
   final bool autoResize;
 
-  /// When true, height-only viewport shrinks while on the main buffer (such as
-  /// mobile soft keyboard pop-ups or expanding compose bars) clip/scroll the
-  /// viewport locally without shrinking [VtTerminal.rows] or emitting a
-  /// transient [onResize]. Width changes, height growth, and alternate-screen
-  /// buffers still resize immediately. `false` by default.
+  /// When true, height-only viewport shrinks while on the main buffer and an
+  /// inset is present ([keyboardInset] > 0, i.e. soft-keyboard / compose-chrome
+  /// shrinks) clip/scroll the viewport locally without shrinking
+  /// [VtTerminal.rows] or emitting a transient [onResize]. Non-inset
+  /// orientation or chrome-driven pane height changes, width changes, height
+  /// growth, and alternate-screen buffers still resize immediately. `false` by
+  /// default.
   final bool lockMainBufferHeight;
 
   /// Logical pixel height currently occluded by a soft keyboard (read above
@@ -2084,6 +2086,13 @@ class _VtViewportRenderBox extends RenderBox {
     _autoResize = value;
     if (value) {
       _lastEmittedResize = null;
+    } else if (_viewportSize != null) {
+      final cell = _painter.cellSize;
+      final cols = _terminal.cols;
+      final rows = _viewportSize!.rows;
+      final pixelWidth = (cols * cell.width * _devicePixelRatio).round();
+      final pixelHeight = (rows * cell.height * _devicePixelRatio).round();
+      _lastEmittedResize = (cols, rows, pixelWidth, pixelHeight);
     }
     markNeedsLayout();
   }
@@ -2329,11 +2338,13 @@ class _VtViewportRenderBox extends RenderBox {
     final effectiveRows =
         (_lockMainBufferHeight &&
             !_isUsingAltBuffer &&
+            _keyboardInset > 0 &&
             current != null &&
             rawCols == current.cols)
         ? math.max(rawRows, current.rows)
         : rawRows;
-    return rawCols != _terminal.cols || effectiveRows != _terminal.rows;
+    final effectiveCols = _autoResize ? rawCols : _terminal.cols;
+    return effectiveCols != _terminal.cols || effectiveRows != _terminal.rows;
   }
 
   void handleTextMetricsChange(VoidCallback mutate) {
@@ -2655,6 +2666,7 @@ class _VtViewportRenderBox extends RenderBox {
     final effectiveRows =
         (_lockMainBufferHeight &&
             !_isUsingAltBuffer &&
+            _keyboardInset > 0 &&
             current != null &&
             rawCols == current.cols)
         ? math.max(rawRows, current.rows)
@@ -2668,11 +2680,11 @@ class _VtViewportRenderBox extends RenderBox {
   }
 
   void _resizeTerminalIfNeeded() {
-    if (!_autoResize || _viewportSize == null || _isSynchronizedOutputActive) {
+    if (_viewportSize == null || _isSynchronizedOutputActive) {
       return;
     }
     final cell = _painter.cellSize;
-    final cols = _viewportSize!.cols;
+    final cols = _autoResize ? _viewportSize!.cols : _terminal.cols;
     final rows = _viewportSize!.rows;
     final pixelWidth = (cols * cell.width * _devicePixelRatio).round();
     final pixelHeight = (rows * cell.height * _devicePixelRatio).round();
