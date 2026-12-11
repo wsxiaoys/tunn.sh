@@ -73,6 +73,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
   bool _includeDiagnostics = true;
   bool _showDiagnosticsPreview = false;
   bool _pickingImages = false;
+  bool _editingImage = false;
   bool _submitting = false;
   String? _errorMessage;
 
@@ -107,31 +108,49 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
       (_messageController.text.trim().isNotEmpty || _screenshots.isNotEmpty);
 
   Future<void> _openImageEditor(int index) async {
-    if (index < 0 || index >= _screenshots.length) return;
-    final bytes = _screenshots[index];
-    final result = await showTerminalImageMarkupPage(
-      context: context,
-      imageBytes: bytes,
-      palette: widget.palette,
-    );
-    if (!mounted || index >= _screenshots.length) return;
-    final edited = result?.pngBytes;
-    if (edited == null || edited.isEmpty) return;
-    if (edited.length > maxFeedbackScreenshotBytes) {
-      setState(() {
-        _errorMessage = 'Edited image exceeds 2 MiB limit.';
-      });
+    if (_submitting ||
+        _pickingImages ||
+        _editingImage ||
+        index < 0 ||
+        index >= _screenshots.length) {
       return;
     }
-    setState(() {
-      _screenshots[index] = edited;
-      _errorMessage = null;
-    });
+    final bytes = _screenshots[index];
+    setState(() => _editingImage = true);
+    try {
+      final result = await showTerminalImageMarkupPage(
+        context: context,
+        imageBytes: bytes,
+        palette: widget.palette,
+      );
+      if (!mounted ||
+          index >= _screenshots.length ||
+          !identical(_screenshots[index], bytes)) {
+        return;
+      }
+      final edited = result?.pngBytes;
+      if (edited == null || edited.isEmpty) return;
+      if (edited.length > maxFeedbackScreenshotBytes) {
+        setState(() {
+          _errorMessage = 'Edited image exceeds 2 MiB limit.';
+        });
+        return;
+      }
+      setState(() {
+        _screenshots[index] = edited;
+        _errorMessage = null;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _editingImage = false);
+      }
+    }
   }
 
   Future<void> _pickMoreScreenshots() async {
     if (_submitting ||
         _pickingImages ||
+        _editingImage ||
         _screenshots.length >= maxFeedbackScreenshots) {
       return;
     }
@@ -335,7 +354,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                   fg: fg,
                   muted: muted,
                   accent: accent,
-                  disabled: _submitting || _pickingImages,
+                  disabled: _submitting || _pickingImages || _editingImage,
                   onTapEdit: _openImageEditor,
                   onRemove: (index) => setState(() {
                     _screenshots.removeAt(index);
@@ -709,16 +728,21 @@ class _ScreenshotTile extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            GestureDetector(
-              onTap: disabled ? null : onTap,
-              child: Image.memory(
-                bytes,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-                errorBuilder: (_, _, _) => Container(
-                  color: border,
-                  alignment: Alignment.center,
-                  child: Icon(Icons.image_outlined, color: muted),
+            Semantics(
+              label: 'Edit screenshot ${index + 1}',
+              button: true,
+              enabled: !disabled,
+              child: GestureDetector(
+                onTap: disabled ? null : onTap,
+                child: Image.memory(
+                  bytes,
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                  errorBuilder: (_, _, _) => Container(
+                    color: border,
+                    alignment: Alignment.center,
+                    child: Icon(Icons.image_outlined, color: muted),
+                  ),
                 ),
               ),
             ),
