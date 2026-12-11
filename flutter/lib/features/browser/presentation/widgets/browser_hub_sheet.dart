@@ -153,10 +153,6 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
     final bookmarks = widget.workspace.bookmarks;
     final recents = widget.workspace.recentUrls;
 
-    final subtitle = tabs.isEmpty
-        ? 'Browse *.tunn services & web apps'
-        : '${tabs.length} open ${tabs.length == 1 ? 'tab' : 'tabs'}';
-
     Widget mutedAction({
       required String label,
       required VoidCallback onPressed,
@@ -191,13 +187,13 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
     return BrowserSheetBody(
       scrollable: true,
       children: [
-        BrowserSheetHeader(
-          leading: TunnIconWell.icon(Icons.public_rounded),
-          title: 'Web & Browser',
-          subtitle: subtitle,
-        ),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+          padding: const EdgeInsets.fromLTRB(
+            TunnSpace.lg,
+            TunnSpace.xs,
+            TunnSpace.lg,
+            0,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -341,9 +337,9 @@ class _HubSheetAddressInput extends StatelessWidget {
               horizontal: TunnSpace.md,
               vertical: 12,
             ),
-            hintText: 'Search or enter *.tunn address',
+            hintText: 'Enter URL or node:port',
             prefixIcon: Icon(
-              Icons.search_rounded,
+              Icons.public_rounded,
               size: 20,
               color: scheme.onSurfaceVariant,
             ),

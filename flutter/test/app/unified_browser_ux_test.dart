@@ -189,6 +189,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.text('Web & Browser'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+        findsOneWidget,
+      );
+      expect(find.text('Enter URL or node:port'), findsOneWidget);
       expect(find.text('BOOKMARKS'), findsOneWidget);
       expect(find.text('PINNED WEB APPS'), findsNothing);
       expect(find.text('workstation-a:3773'), findsWidgets);
