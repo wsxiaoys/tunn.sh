@@ -361,6 +361,11 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       );
     }
 
+    // A tap always keeps its existing job (e.g. notifying focus and dismissing
+    // the soft keyboard in Input line mode), even when the tap is also
+    // forwarded as a mouse click to a mouse-reporting TUI.
+    widget.onTapTerminal?.call();
+
     final claimPlainText = widget.onClaimPlainTextFilePath;
     if (target is TerminalFilePathTarget &&
         !target.fromOsc8 &&
@@ -368,7 +373,6 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         _mouseForwardingActive &&
         isRemotePathShapedToken(target.rawPath) &&
         claimPlainText != null) {
-      widget.onTapTerminal?.call();
       unawaited(
         _claimOrForwardPlainTextFilePath(claimPlainText, target, cellOffset),
       );
@@ -379,9 +383,6 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       return;
     }
 
-    // A tap always keeps its existing job (e.g. dismissing the soft keyboard in
-    // Input line mode); link and file-path detection is additive.
-    widget.onTapTerminal?.call();
     switch (target) {
       case TerminalUrlTarget(:final url):
         widget.onTapUrl?.call(url);
