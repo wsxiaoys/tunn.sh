@@ -297,6 +297,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
   String? _pendingPairingDeepLink;
+  String? _transientPreviousActiveTabId;
   final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
       GlobalKey<FeedbackScreenshotHostState>();
   late final FeedbackService _defaultFeedbackService = HttpFeedbackService();
@@ -573,6 +574,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _onFloatingItemEvicted,
     );
     widget.lockController.removeListener(_onLockControllerChanged);
+    final workspace = _browserWorkspace;
+    if (_browserPageOpen) {
+      scheduleMicrotask(() => unawaited(_cleanupTransientBrowserTabs(workspace)));
+    }
     _socksSyncSlot.dispose();
     _browserWorkspaceSlot.dispose();
     super.dispose();
@@ -1136,18 +1141,28 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   Future<void> _openTransientBrowserUrl(String url) async {
     if (_browserPageOpen) return;
-    final previousActiveTab = _browserWorkspace.activeTab;
-    final previousActiveTabId =
+    final workspace = _browserWorkspace;
+    final previousActiveTab = workspace.activeTab;
+    _transientPreviousActiveTabId =
         (previousActiveTab != null && !previousActiveTab.transient)
             ? previousActiveTab.id
             : null;
-    _browserWorkspace.newTab(url: url, transient: true);
+    workspace.newTab(url: url, transient: true);
     await _openBrowser();
-    if (!mounted) return;
-    final wasOnTransient = _browserWorkspace.activeTab?.transient ?? false;
-    await _browserWorkspace.closeTransientTabs();
+    await _cleanupTransientBrowserTabs(workspace);
+  }
+
+  Future<void> _cleanupTransientBrowserTabs(
+    BrowserWorkspaceController workspace,
+  ) async {
+    if (workspace.isDisposed) return;
+    final wasOnTransient = workspace.activeTab?.transient ?? false;
+    final previousActiveTabId = _transientPreviousActiveTabId;
+    _transientPreviousActiveTabId = null;
+    await workspace.closeTransientTabs();
+    if (workspace.isDisposed) return;
     if (wasOnTransient && previousActiveTabId != null) {
-      _browserWorkspace.switchTab(previousActiveTabId);
+      workspace.switchTab(previousActiveTabId);
     }
   }
 

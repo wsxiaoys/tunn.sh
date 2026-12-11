@@ -404,6 +404,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   String? _proxyError;
   int _proxyGeneration = 0;
 
+  /// Whether this workspace has been disposed.
+  bool get isDisposed => _disposed;
+
   /// The open tabs, in order.
   List<BrowserTab> get tabs => List<BrowserTab>.unmodifiable(_tabs);
 
@@ -901,6 +904,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Makes the tab with [id] the active one. Unknown or already-active ids are
   /// ignored.
   void switchTab(String id) {
+    if (_disposed) {
+      return;
+    }
     final index = _tabs.indexWhere((tab) => tab.id == id);
     if (index == -1 || index == _activeIndex) {
       return;
@@ -956,6 +962,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Closes and disposes every transient tab (e.g. tabs opened from terminal
   /// links). A no-op when no transient tabs are open.
   Future<void> closeTransientTabs() async {
+    if (_disposed) {
+      return;
+    }
     final removed = <BrowserTab>[
       for (final tab in _tabs)
         if (tab.transient) tab,

@@ -171,7 +171,7 @@ class TabSwitcherSheet extends StatelessWidget {
     final messenger = ScaffoldMessenger.maybeOf(context);
     Navigator.of(context).pop();
     await workspace.closeTab(tab.id);
-    if (url.isEmpty) {
+    if (url.isEmpty || tab.transient) {
       return;
     }
     showTunnToastForMessenger(

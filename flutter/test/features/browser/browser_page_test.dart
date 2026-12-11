@@ -454,6 +454,32 @@ void main() {
     ]);
   });
 
+  testWidgets(
+      'closing a transient tab in TabSwitcherSheet does not show an Undo SnackBar',
+      (tester) async {
+    final browserWorkspace = await pumpBrowser(tester);
+
+    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    browserWorkspace.newTab(
+      url: 'https://github.com/org/repo/pull/42',
+      transient: true,
+    );
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Close tab'), findsNWidgets(2));
+
+    // Close the transient tab (2nd row).
+    await tester.tap(find.byTooltip('Close tab').last);
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.tabCount, 1);
+    expect(browserWorkspace.activeTab?.url, 'http://a.tunn:3000');
+    expect(find.text('Undo'), findsNothing);
+    expect(find.byType(SnackBar), findsNothing);
+  });
+
   testWidgets('Close all confirms with more than one tab, clears them, and exits to hub',
       (tester) async {
     final exits = <bool>[];

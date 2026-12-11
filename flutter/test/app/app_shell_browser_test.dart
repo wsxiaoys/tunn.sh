@@ -841,5 +841,78 @@ void main() {
         expect(browserWs.endpoint?.addr, '127.0.0.1:54322');
       },
     );
+
+    testWidgets(
+      'unmounting AppShell while BrowserPage is open on a transient terminal link closes the transient tab and restores the previous persistent tab (Lock -> Unlock)',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+        });
+
+        final firstTab = browserWs.newTab(url: 'http://workstation-a.tunn:3000');
+        final secondTab = browserWs.newTab(url: 'http://build-node.tunn:8080');
+        browserWs.switchTab(firstTab.id);
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(browserWs.tabCount, 3);
+        expect(browserWs.activeTab?.transient, isTrue);
+
+        // Simulate Lock replacing AppShell with LockPage (unmounts AppShell
+        // and BrowserPage while the hoisted browserWs stays alive).
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+        await tester.pump();
+
+        // Transient tab is closed and the previous persistent tab is restored.
+        expect(browserWs.tabCount, 2);
+        expect(
+          browserWs.tabs.map((tab) => tab.id),
+          [firstTab.id, secondTab.id],
+        );
+        expect(browserWs.activeTab?.id, firstTab.id);
+
+        // Simulate Unlock remounting AppShell with the same hoisted workspace.
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+          ),
+        );
+        await settle(tester);
+        expect(browserWs.tabCount, 2);
+        expect(browserWs.activeTab?.id, firstTab.id);
+      },
+    );
   });
 }
