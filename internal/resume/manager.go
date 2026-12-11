@@ -2,8 +2,6 @@ package resume
 
 import (
 	"bufio"
-	"crypto/hmac"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -181,10 +179,11 @@ func (m *Manager) reapLoop() {
 	}
 }
 
-// Serve handles one incoming transport. It reads the fixed prefix, dispatches to
-// OPEN or REATTACH, and (on success) blocks until the transport detaches or the
-// session ends. A rejected handshake is answered with a frameInvalid; the caller
-// closes the transport.
+// Serve handles one incoming transport. It reads the fixed prefix, optionally
+// answers at most one leading PING RTT probe, dispatches to OPEN or REATTACH,
+// and (on success) blocks until the transport detaches or the session ends. A
+// rejected handshake is answered with a frameInvalid; the caller closes the
+// transport.
 func (m *Manager) Serve(tr net.Conn) error {
 	if m.cfg.HandshakeTimeout > 0 {
 		_ = tr.SetDeadline(time.Now().Add(m.cfg.HandshakeTimeout))
@@ -198,6 +197,21 @@ func (m *Manager) Serve(tr net.Conn) error {
 	if err != nil {
 		tr.Close()
 		return err
+	}
+	if typ == framePing {
+		if len(payload) > maxPreHandshakePingPayload {
+			m.reject(tr, codeBadFrame)
+			return errBadFrame
+		}
+		if err := writeFrame(tr, framePong, payload); err != nil {
+			tr.Close()
+			return err
+		}
+		typ, payload, err = readFrame(br)
+		if err != nil {
+			tr.Close()
+			return err
+		}
 	}
 	switch typ {
 	case frameOpen:
@@ -261,17 +275,19 @@ func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error
 	return nil
 }
 
-// serveReattach resumes an existing session after authenticating the client's
-// HMAC response to a fresh challenge. It never disturbs the live transport
-// before that check passes.
+// serveReattach resumes an existing session in 1 RTT after authenticating the
+// client's HMAC and monotonic epoch. It never disturbs the live transport
+// before those checks pass.
 func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) error {
-	if len(payload) != SidLen+8 {
+	if len(payload) != reattachPayloadLen {
 		m.reject(tr, codeBadFrame)
 		return errBadFrame
 	}
 	var id SID
 	copy(id[:], payload[:SidLen])
-	peerRecv := binary.BigEndian.Uint64(payload[SidLen:])
+	epoch := binary.BigEndian.Uint64(payload[SidLen : SidLen+8])
+	peerRecv := binary.BigEndian.Uint64(payload[SidLen+8 : SidLen+16])
+	tag := payload[SidLen+16:]
 
 	// Bound concurrent handshakes; a full table is a benign rejection.
 	select {
@@ -297,35 +313,14 @@ func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) e
 		return ErrInvalidSession
 	}
 
-	nonce := make([]byte, NonceLen)
-	if _, err := rand.Read(nonce); err != nil {
-		m.reject(tr, codeBadFrame)
-		return err
-	}
-	if err := writeFrame(tr, frameChallenge, nonce); err != nil {
-		tr.Close()
-		return err
-	}
-	typ, tag, err := readFrame(br)
-	if err != nil || typ != frameAuth || len(tag) != HMACLen {
-		m.reject(tr, codeAuthFail)
+	// Authenticated and monotonic: supersede any live transport atomically.
+	gen, serverRecv, rejectCode := sess.reattachWithEpoch(tr, peerRecv, epoch, tag)
+	if rejectCode != 0 {
+		m.reject(tr, rejectCode)
 		return ErrInvalidSession
 	}
-	want := authMAC(sess.secret, nonce, id[:], peerRecv)
-	if !hmac.Equal(tag, want) {
-		m.reject(tr, codeAuthFail)
-		return ErrInvalidSession
-	}
-
-	// Authenticated: it is now safe to supersede any live transport.
-	gen, ok := sess.setReattach(tr, peerRecv)
-	if !ok {
-		m.reject(tr, codeUnrecov)
-		return ErrInvalidSession
-	}
-	_, _, recv := sess.offsets()
 	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], recv)
+	binary.BigEndian.PutUint64(b[:], serverRecv)
 	if err := writeFrame(tr, frameOK, b[:]); err != nil {
 		sess.detach(gen)
 		return err

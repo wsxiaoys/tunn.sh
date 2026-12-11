@@ -21,9 +21,11 @@
 // frozen (growing to DisconnectBuf, then blocking the writer) while it is down.
 // There are no steady-state acknowledgement frames: on a reconnect each side
 // learns the peer's consumed offset from the reattach handshake and replays from
-// there. Session authentication on reattach is a 1-RTT HMAC-SHA256 challenge
-// response, so the 32-byte session secret never crosses the wire (the relay
-// forwards the bytes).
+// there. Session authentication on reattach is a 1-RTT HMAC-SHA256 bound to a
+// client-monotonic epoch and peer_recv_off, so the 32-byte session secret never
+// crosses the wire on reattach (the relay forwards the bytes). A client may
+// optionally send one leading PING frame before OPEN or REATTACH to probe
+// end-to-end RTT without disturbing any live session.
 package resume
 
 import (
@@ -43,14 +45,18 @@ const (
 	SidLen = 16
 	// SecretLen is the length of a session secret: 32 random bytes.
 	SecretLen = 32
-	// NonceLen is the length of the reattach challenge nonce: 32 random bytes.
-	NonceLen = 32
 	// HMACLen is the length of an HMAC-SHA256 tag.
 	HMACLen = sha256.Size
+	// reattachPayloadLen is the exact byte length of a frameReattach payload:
+	// sid (16) || epoch (8) || peer_recv_off (8) || mac (32).
+	reattachPayloadLen = SidLen + 8 + 8 + HMACLen
+	// maxPreHandshakePingPayload bounds the payload of a leading framePing RTT
+	// probe sent before OPEN or REATTACH.
+	maxPreHandshakePingPayload = 64
 )
 
 // Version is the wire-protocol version. It follows the 8-byte magic.
-const Version byte = 1
+const Version byte = 2
 
 // Magic is the 8-byte prefix every resume stream starts with. It is chosen so a
 // node can 8-byte peek an incoming stream and distinguish a resume stream from a
@@ -64,16 +70,14 @@ const magicLen = 9
 // Frame types. The first byte of every frame is one of these; the next four are
 // a big-endian length, then the payload.
 const (
-	frameOpen      byte = 1 // client -> server: sid || secret        (open a session)
-	frameReattach  byte = 2 // client -> server: sid || peer_recv_off  (resume a session)
-	frameChallenge byte = 3 // server -> client: nonce                 (reattach challenge)
-	frameAuth      byte = 4 // client -> server: hmac                   (reattach response)
-	frameOK        byte = 5 // server -> client: recv_off               (accepted)
-	frameInvalid   byte = 6 // server -> client: 1-byte reason          (rejected)
-	frameData      byte = 7 // either: opaque payload bytes
-	framePing      byte = 8 // either: liveness probe
-	framePong      byte = 9 // either: liveness reply
-	frameClose     byte = 10
+	frameOpen     byte = 1 // client -> server: sid || secret                        (open a session)
+	frameReattach byte = 2 // client -> server: sid || epoch || peer_recv_off || mac (resume a session)
+	frameOK       byte = 5 // server -> client: recv_off                             (accepted)
+	frameInvalid  byte = 6 // server -> client: 1-byte reason                        (rejected)
+	frameData     byte = 7 // either: opaque payload bytes
+	framePing     byte = 8 // either: liveness / pre-handshake RTT probe
+	framePong     byte = 9 // either: liveness / pre-handshake RTT reply
+	frameClose    byte = 10
 )
 
 // Rejection reasons carried in a frameInvalid payload.
@@ -148,20 +152,41 @@ func IsMagic(b []byte) bool {
 	return true
 }
 
-// writeFrame writes one framed message.
+// writeFrame writes one framed message in a single Write call.
 func writeFrame(w io.Writer, typ byte, payload []byte) error {
-	var hdr [5]byte
-	hdr[0] = typ
-	binary.BigEndian.PutUint32(hdr[1:], uint32(len(payload)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
+	n := 5 + len(payload)
+	var stack [128]byte
+	var buf []byte
+	if n <= len(stack) {
+		buf = stack[:n]
+	} else {
+		buf = make([]byte, n)
 	}
-	if len(payload) > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
+	buf[0] = typ
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload)))
+	copy(buf[5:], payload)
+	_, err := w.Write(buf)
+	return err
+}
+
+// writeMagicAndFrame writes the fixed prefix (magic + version) and one framed
+// message in a single Write call so handshake bytes coalesce into one packet.
+func writeMagicAndFrame(w io.Writer, typ byte, payload []byte) error {
+	n := magicLen + 5 + len(payload)
+	var stack [128]byte
+	var buf []byte
+	if n <= len(stack) {
+		buf = stack[:n]
+	} else {
+		buf = make([]byte, n)
 	}
-	return nil
+	copy(buf[:8], Magic[:])
+	buf[8] = Version
+	buf[magicLen] = typ
+	binary.BigEndian.PutUint32(buf[magicLen+1:magicLen+5], uint32(len(payload)))
+	copy(buf[magicLen+5:], payload)
+	_, err := w.Write(buf)
+	return err
 }
 
 // readFrame reads one framed message, allocating the payload.
@@ -184,15 +209,19 @@ func readFrame(r io.Reader) (typ byte, payload []byte, err error) {
 	return typ, payload, nil
 }
 
-// authMAC computes the reattach response: HMAC-SHA256(secret, nonce || sid ||
-// peer_recv_offset). The secret is never sent on the wire; a reader of the relay
-// traffic (or the relay itself) sees only the nonce and the tag.
-func authMAC(secret, nonce, sid []byte, peerRecv uint64) []byte {
+const reattachMACDomain = "tunnres-reattach-v2"
+
+// reattachMAC computes the 1-RTT reattach authenticator:
+// HMAC-SHA256(secret, "tunnres-reattach-v2" || sid || epoch || peer_recv_off).
+// The secret is never sent on the wire on reattach; epoch is strictly monotonic
+// per session to prevent replay.
+func reattachMAC(secret, sid []byte, epoch, peerRecv uint64) []byte {
 	mac := hmac.New(sha256.New, secret)
-	mac.Write(nonce)
+	mac.Write([]byte(reattachMACDomain))
 	mac.Write(sid)
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], peerRecv)
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[:8], epoch)
+	binary.BigEndian.PutUint64(b[8:], peerRecv)
 	mac.Write(b[:])
 	return mac.Sum(nil)
 }

@@ -130,16 +130,53 @@ func (s *session) backpressured() bool {
 // session ended. The write loop keeps running: the outgoing offset is reconciled
 // by the reattach's peer receive offset, so only the incoming direction freezes.
 func (s *session) freeze(gen uint64) bool {
+	_, ok := s.freezeReturningLastRecv(gen)
+	return ok
+}
+
+func (s *session) freezeReturningLastRecv(gen uint64) (time.Time, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.gen != gen || !s.connected {
-		return false
+	if s.closed || s.gen != gen || !s.connected || s.openPending {
+		return time.Time{}, false
 	}
+	prev := s.lastRecv
 	s.frozen = true
 	s.detachPendingGen = 0
 	s.lastRecv = s.clockNow() // keep the watchdog from severing the frozen transport
 	s.broadcastLocked()
-	return true
+	return prev, true
+}
+
+func (s *session) freezeCurrent() (gen, recvSeq uint64, prevLastRecv time.Time, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.connected || s.openPending {
+		return 0, 0, time.Time{}, false
+	}
+	gen = s.gen
+	recvSeq = s.recvSeq
+	prevLastRecv = s.lastRecv
+	s.frozen = true
+	s.detachPendingGen = 0
+	s.lastRecv = s.clockNow() // keep the watchdog from severing the frozen transport
+	s.broadcastLocked()
+	return gen, recvSeq, prevLastRecv, true
+}
+
+func (s *session) unfreezeRestoreLastRecv(gen, recvSeq uint64, prevLastRecv time.Time) {
+	s.mu.Lock()
+	if s.gen == gen && s.recvSeq == recvSeq {
+		s.lastRecv = prevLastRecv
+	}
+	s.frozen = false
+	pending := s.detachPendingGen
+	s.detachPendingGen = 0
+	s.broadcastLocked()
+	s.mu.Unlock()
+	if pending != 0 {
+		s.detach(pending)
+	}
 }
 
 // unfreeze resumes a frozen read loop (a no-op when it is not frozen). It is

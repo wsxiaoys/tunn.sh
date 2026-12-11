@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -76,11 +77,11 @@ type RelayClient struct {
 
 	// resumeFallback is set by the runner when the node supports resume, so
 	// DialRelay marks the target to open the resume stream kind.
-	resumeFallback bool
+	resumeFallback atomic.Bool
 }
 
 // SetResumeFallback implements resumeFallbackTransport.
-func (c *RelayClient) SetResumeFallback(v bool) { c.resumeFallback = v }
+func (c *RelayClient) SetResumeFallback(v bool) { c.resumeFallback.Store(v) }
 
 // RetireStalePool implements stalePoolRetirer: it retires this client's cached
 // pooled connection when it predates before, without cancelling in-flight dials
@@ -557,7 +558,7 @@ type directTCPIP struct {
 func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (duplex, error) {
 		dest := c.cfg.Target
-		if c.resumeFallback {
+		if c.resumeFallback.Load() {
 			dest = proto.ResumeTargetPrefix + dest
 		}
 		payload := ssh.Marshal(directTCPIP{

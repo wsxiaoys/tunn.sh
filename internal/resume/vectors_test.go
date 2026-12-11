@@ -30,12 +30,12 @@ type vectors struct {
 }
 
 type vectorsHandshake struct {
-	SID      string            `json:"sid"`
-	Secret   string            `json:"secret"`
-	Nonce    string            `json:"nonce"`
-	PeerRecv uint64            `json:"peer_recv"`
-	AuthMAC  string            `json:"auth_mac"`
-	Frames   map[string]string `json:"frames"`
+	SID         string            `json:"sid"`
+	Secret      string            `json:"secret"`
+	Epoch       uint64            `json:"epoch"`
+	PeerRecv    uint64            `json:"peer_recv"`
+	ReattachMAC string            `json:"reattach_mac"`
+	Frames      map[string]string `json:"frames"`
 }
 
 // frameHex encodes one framed message (type + big-endian length + payload).
@@ -59,17 +59,16 @@ func buildVectors(t *testing.T) vectors {
 	for i := range secret {
 		secret[i] = byte(0xa0 + i)
 	}
-	nonce := make([]byte, NonceLen)
-	for i := range nonce {
-		nonce[i] = byte(0x40 + i)
-	}
+	epoch := uint64(1)
 	peerRecv := uint64(0x0000000000001000)
+	mac := reattachMAC(secret, sidBytes, epoch, peerRecv)
 
 	openPayload := append(append([]byte(nil), sidBytes...), secret...)
-	reattachPayload := append([]byte(nil), sidBytes...)
-	var off [8]byte
-	binary.BigEndian.PutUint64(off[:], peerRecv)
-	reattachPayload = append(reattachPayload, off[:]...)
+	reattachPayload := make([]byte, reattachPayloadLen)
+	copy(reattachPayload[:SidLen], sidBytes)
+	binary.BigEndian.PutUint64(reattachPayload[SidLen:SidLen+8], epoch)
+	binary.BigEndian.PutUint64(reattachPayload[SidLen+8:SidLen+16], peerRecv)
+	copy(reattachPayload[SidLen+16:], mac)
 
 	var okPayload [8]byte
 	binary.BigEndian.PutUint64(okPayload[:], 0x2000)
@@ -78,16 +77,14 @@ func buildVectors(t *testing.T) vectors {
 		Magic:   hex.EncodeToString(Magic[:]),
 		Version: int(Version),
 		FrameTypes: map[string]int{
-			"open":      int(frameOpen),
-			"reattach":  int(frameReattach),
-			"challenge": int(frameChallenge),
-			"auth":      int(frameAuth),
-			"ok":        int(frameOK),
-			"invalid":   int(frameInvalid),
-			"data":      int(frameData),
-			"ping":      int(framePing),
-			"pong":      int(framePong),
-			"close":     int(frameClose),
+			"open":     int(frameOpen),
+			"reattach": int(frameReattach),
+			"ok":       int(frameOK),
+			"invalid":  int(frameInvalid),
+			"data":     int(frameData),
+			"ping":     int(framePing),
+			"pong":     int(framePong),
+			"close":    int(frameClose),
 		},
 		Reasons: map[string]int{
 			"bad_frame":   int(codeBadFrame),
@@ -101,26 +98,23 @@ func buildVectors(t *testing.T) vectors {
 		Sizes: map[string]int{
 			"sid":    SidLen,
 			"secret": SecretLen,
-			"nonce":  NonceLen,
 			"hmac":   HMACLen,
 		},
 		Case: vectorsHandshake{
-			SID:      hex.EncodeToString(sidBytes),
-			Secret:   hex.EncodeToString(secret),
-			Nonce:    hex.EncodeToString(nonce),
-			PeerRecv: peerRecv,
-			AuthMAC:  hex.EncodeToString(authMAC(secret, nonce, sidBytes, peerRecv)),
+			SID:         hex.EncodeToString(sidBytes),
+			Secret:      hex.EncodeToString(secret),
+			Epoch:       epoch,
+			PeerRecv:    peerRecv,
+			ReattachMAC: hex.EncodeToString(mac),
 			Frames: map[string]string{
-				"open":      frameHex(t, frameOpen, openPayload),
-				"reattach":  frameHex(t, frameReattach, reattachPayload),
-				"challenge": frameHex(t, frameChallenge, nonce),
-				"auth":      frameHex(t, frameAuth, authMAC(secret, nonce, sidBytes, peerRecv)),
-				"ok":        frameHex(t, frameOK, okPayload[:]),
-				"invalid":   frameHex(t, frameInvalid, []byte{codeBusy}),
-				"data":      frameHex(t, frameData, []byte("hello tunn")),
-				"ping":      frameHex(t, framePing, nil),
-				"pong":      frameHex(t, framePong, nil),
-				"close":     frameHex(t, frameClose, nil),
+				"open":     frameHex(t, frameOpen, openPayload),
+				"reattach": frameHex(t, frameReattach, reattachPayload),
+				"ok":       frameHex(t, frameOK, okPayload[:]),
+				"invalid":  frameHex(t, frameInvalid, []byte{codeBusy}),
+				"data":     frameHex(t, frameData, []byte("hello tunn")),
+				"ping":     frameHex(t, framePing, nil),
+				"pong":     frameHex(t, framePong, nil),
+				"close":    frameHex(t, frameClose, nil),
 			},
 		},
 	}
