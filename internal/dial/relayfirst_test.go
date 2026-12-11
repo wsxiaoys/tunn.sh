@@ -346,7 +346,7 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 		relay: func() (duplex, error) {
 			c, srv := net.Pipe()
 			go func() { _ = mgr.Serve(softClose{srv}) }()
-			return pipeDuplex{c}, nil
+			return relayDuplex{c}, nil
 		},
 	}
 

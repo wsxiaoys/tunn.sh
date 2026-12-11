@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tunn.sh/internal/netmon"
@@ -43,6 +44,54 @@ func unixTestSock(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(shortTempDir(t, "sigsock"), "s.sock")
 }
+
+// pipeListener is an in-memory net.Listener backed by net.Pipe so
+// serveSignalMux tests can run inside a testing/synctest bubble.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+func (l *pipeListener) dial() (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		_ = client.Close()
+		_ = server.Close()
+		return nil, net.ErrClosed
+	}
+}
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
 
 // fakeNetWatch is a controllable netmon change source for tests: serveSignalMux
 // watches changes directly, fire pushes one change by hand, and subscribe is the
@@ -200,57 +249,62 @@ func TestServeSignalMuxConcurrent(t *testing.T) {
 // stops with ErrSignalIdle.
 func TestServeSignalMuxIdleTimeout(t *testing.T) {
 	t.Parallel()
-	sock := unixTestSock(t)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	upLocal, upRemote := net.Pipe()
-	t.Cleanup(func() { upRemote.Close() })
-	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, 200*time.Millisecond, nil) }()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+		done := make(chan error, 1)
+		go func() { done <- serveSignalMux(context.Background(), ln, upLocal, 200*time.Millisecond, nil) }()
 
-	// A request at ~150ms must reset the 200ms deadline.
-	select {
-	case err := <-done:
-		t.Fatalf("mux stopped before first request: %v", err)
-	case <-time.After(150 * time.Millisecond):
-	}
-	c, err := net.Dial("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve}); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		br := bufio.NewReader(upRemote)
-		for {
-			var r proto.SignalReq
-			if err := proto.ReadSignalReq(br, &r); err != nil {
-				return
+		go func() {
+			br := bufio.NewReader(upRemote)
+			for {
+				var r proto.SignalReq
+				if err := proto.ReadSignalReq(br, &r); err != nil {
+					return
+				}
+				if err := proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true}); err != nil {
+					return
+				}
 			}
-			if err := proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true}); err != nil {
-				return
+		}()
+
+		// A request at ~150ms must reset the 200ms deadline.
+		select {
+		case err := <-done:
+			t.Fatalf("mux stopped before first request: %v", err)
+		case <-time.After(150 * time.Millisecond):
+		}
+		c, err := ln.dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve}); err != nil {
+			t.Fatal(err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(c, &resp); err != nil || !resp.OK {
+			t.Fatalf("read response: %+v, %v", resp, err)
+		}
+
+		// Past the original 200ms deadline: only the reset keeps it alive.
+		select {
+		case err := <-done:
+			t.Fatalf("mux stopped before the reset deadline: %v", err)
+		case <-time.After(120 * time.Millisecond):
+		}
+		// Then it stops once genuinely idle.
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrSignalIdle) {
+				t.Fatalf("serveSignalMux returned %v, want ErrSignalIdle", err)
 			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("idle timeout did not fire")
 		}
-	}()
-	// Past the original 200ms deadline: only the reset keeps it alive.
-	select {
-	case err := <-done:
-		t.Fatalf("mux stopped before the reset deadline: %v", err)
-	case <-time.After(120 * time.Millisecond):
-	}
-	// Then it stops once genuinely idle.
-	select {
-	case err := <-done:
-		if !errors.Is(err, ErrSignalIdle) {
-			t.Fatalf("serveSignalMux returned %v, want ErrSignalIdle", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("idle timeout did not fire")
-	}
+	})
 }
 
 // TestServeSignalMuxUpstreamDeath proves an upstream EOF fails an in-flight
@@ -528,30 +582,54 @@ func TestSignalRequestRespawns(t *testing.T) {
 // would allow, and still stops on upstream close.
 func TestServeSignalMuxNoIdleTimeout(t *testing.T) {
 	t.Parallel()
-	sock := unixTestSock(t)
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	upLocal, upRemote := net.Pipe()
-	t.Cleanup(func() { upRemote.Close() })
-	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, PersistentSignalIdle, nil) }()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+		done := make(chan error, 1)
+		go func() { done <- serveSignalMux(context.Background(), ln, upLocal, PersistentSignalIdle, nil) }()
 
-	select {
-	case err := <-done:
-		t.Fatalf("mux stopped with a disabled idle timer: %v", err)
-	case <-time.After(300 * time.Millisecond):
-	}
-	if !signalDialable(sock) {
-		t.Fatal("mux socket not serving with the idle timer disabled")
-	}
-	upRemote.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("mux did not stop after upstream close")
-	}
+		go func() {
+			br := bufio.NewReader(upRemote)
+			for {
+				var r proto.SignalReq
+				if err := proto.ReadSignalReq(br, &r); err != nil {
+					return
+				}
+				if err := proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true}); err != nil {
+					return
+				}
+			}
+		}()
+
+		select {
+		case err := <-done:
+			t.Fatalf("mux stopped with a disabled idle timer: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		c, err := ln.dial()
+		if err != nil {
+			t.Fatalf("mux listener not serving with the idle timer disabled: %v", err)
+		}
+		if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve}); err != nil {
+			_ = c.Close()
+			t.Fatalf("write probe request: %v", err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(c, &resp); err != nil || !resp.OK {
+			_ = c.Close()
+			t.Fatalf("probe response = %+v, %v", resp, err)
+		}
+		_ = c.Close()
+
+		_ = upRemote.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("mux did not stop after upstream close")
+		}
+	})
 }
 
 // signalStub writes a stand-in ssh that appends one line to logPath on every

@@ -254,92 +254,59 @@ func TestDetectSymmetric(t *testing.T) {
 	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
 	farIP := netip.MustParseAddrPort("203.0.113.99:50000")
 
-	t.Run("same mapping", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		secondary := startResponder(t, fixedReply(a, false))
-		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
-		if err != nil {
-			t.Fatalf("detectSymmetric: %v", err)
+	// Zero netip.AddrPort represents a silent (blackhole) STUN server.
+	tests := []struct {
+		name      string
+		primary   netip.AddrPort
+		secondary netip.AddrPort
+		wantSym   bool
+		wantMap   netip.AddrPort
+		wantErr   error
+		wantAnyEr bool
+	}{
+		{name: "same mapping", primary: a, secondary: a, wantSym: false, wantMap: a},
+		{name: "different port", primary: a, secondary: b, wantSym: true, wantMap: a},
+		{name: "different ip is split-exit not symmetric", primary: a, secondary: farIP, wantSym: false, wantMap: a},
+		{name: "secondary silent degrades", primary: a, wantSym: false, wantMap: a},
+		{name: "primary silent errors without substituting secondary", secondary: a, wantErr: ErrNoResponse},
+		{name: "both silent errors", wantAnyEr: true},
+	}
+	legAddr := func(t *testing.T, ap netip.AddrPort) *net.UDPAddr {
+		t.Helper()
+		if !ap.IsValid() {
+			return blackholeAddr(t)
 		}
-		if sym {
-			t.Error("symmetric = true, want false (same mapping)")
-		}
-		if mapped != a {
-			t.Errorf("mapped = %s, want %s", mapped, a)
-		}
-	})
-
-	t.Run("different port", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		secondary := startResponder(t, fixedReply(b, false))
-		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
-		if err != nil {
-			t.Fatalf("detectSymmetric: %v", err)
-		}
-		if !sym {
-			t.Error("symmetric = false, want true (mapping differs by port)")
-		}
-		if mapped != a {
-			t.Errorf("mapped = %s, want primary's %s", mapped, a)
-		}
-	})
-
-	t.Run("different ip is split-exit not symmetric", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		secondary := startResponder(t, fixedReply(farIP, false))
-		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
-		if err != nil {
-			t.Fatalf("detectSymmetric: %v", err)
-		}
-		if sym {
-			t.Error("symmetric = true, want false (different IP is split-exit, not symmetric)")
-		}
-		if mapped != a {
-			t.Errorf("mapped = %s, want primary's %s", mapped, a)
-		}
-	})
-
-	t.Run("secondary silent degrades", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		defer blackhole.Close()
-		secondary := blackhole.LocalAddr().(*net.UDPAddr)
-		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
-		if err != nil {
-			t.Fatalf("detectSymmetric: %v, want graceful degrade", err)
-		}
-		if sym {
-			t.Error("symmetric = true, want false on degrade")
-		}
-		if mapped != a {
-			t.Errorf("mapped = %s, want primary's %s", mapped, a)
-		}
-	})
-
-	t.Run("primary silent errors without substituting secondary", func(t *testing.T) {
-		primary := blackholeAddr(t)
-		secondary := startResponder(t, fixedReply(a, false))
-		pc := clientSocket(t)
-		if _, _, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary)); !errors.Is(err, ErrNoResponse) {
-			t.Fatalf("detectSymmetric with silent primary: err = %v, want ErrNoResponse", err)
-		}
-	})
-
-	t.Run("both silent errors", func(t *testing.T) {
-		primary := blackholeAddr(t)
-		secondary := blackholeAddr(t)
-		pc := clientSocket(t)
-		if _, _, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary)); err == nil {
-			t.Fatal("detectSymmetric with two silent servers: err = nil, want error")
-		}
-	})
+		return startResponder(t, fixedReply(ap, false))
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := legAddr(t, tc.primary)
+			secondary := legAddr(t, tc.secondary)
+			pc := clientSocket(t)
+			mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("detectSymmetric: err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if tc.wantAnyEr {
+				if err == nil {
+					t.Fatal("detectSymmetric: err = nil, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("detectSymmetric: %v", err)
+			}
+			if sym != tc.wantSym {
+				t.Errorf("symmetric = %v, want %v", sym, tc.wantSym)
+			}
+			if mapped != tc.wantMap {
+				t.Errorf("mapped = %s, want %s", mapped, tc.wantMap)
+			}
+		})
+	}
 }
 
 // testClient is a fast timeout/retry policy so the negative cases (a silent
@@ -423,256 +390,198 @@ func TestDetectNAT(t *testing.T) {
 	c := netip.MustParseAddrPort("203.0.113.5:50002")    // same IP, third port
 	far := netip.MustParseAddrPort("198.51.100.9:50000") // second IP
 	far2 := netip.MustParseAddrPort("192.0.2.20:50000")  // third distinct IP
+	fallbackMapped := netip.MustParseAddrPort("203.0.113.7:41000")
+	var silent netip.AddrPort
 
-	t.Run("cone 3 identical", func(t *testing.T) {
-		l0 := startResponder(t, fixedReply(a, false))
-		l1 := startResponder(t, fixedReply(a, false))
-		l2 := startResponder(t, fixedReply(a, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATCone {
-			t.Errorf("class = %q, want %q", res.Class, NATCone)
-		}
-		if res.Mapped != a {
-			t.Errorf("mapped = %s, want %s", res.Mapped, a)
-		}
-		if res.Mapped2 != a {
-			t.Errorf("mapped2 = %s, want %s", res.Mapped2, a)
-		}
-		if res.RTT <= 0 {
-			t.Errorf("rtt = %v, want > 0", res.RTT)
-		}
-		if len(res.Legs) != 3 {
-			t.Errorf("len(Legs) = %d, want 3", len(res.Legs))
-		}
-	})
+	// Each entry in legs is either a responder's fixed reply or zero (silent/blackhole).
+	tests := []struct {
+		name               string
+		legs               []netip.AddrPort
+		rawAddrs           []*net.UDPAddr // overrides legs when set (e.g. errWriteConn)
+		conn               PacketConn
+		cancelCtx          bool
+		wantErr            bool
+		wantClass          string
+		wantMapped         netip.AddrPort
+		wantInvalidMapped  bool
+		wantMapped2        netip.AddrPort
+		wantInvalidMapped2 bool
+		check              func(t *testing.T, res NATResult)
+	}{
+		{
+			name:        "cone 3 identical",
+			legs:        []netip.AddrPort{a, a, a},
+			wantClass:   NATCone,
+			wantMapped:  a,
+			wantMapped2: a,
+			check: func(t *testing.T, res NATResult) {
+				if res.RTT <= 0 {
+					t.Errorf("rtt = %v, want > 0", res.RTT)
+				}
+				if len(res.Legs) != 3 {
+					t.Errorf("len(Legs) = %d, want 3", len(res.Legs))
+				}
+			},
+		},
+		{
+			name:        "cone 2 identical and 1 differs",
+			legs:        []netip.AddrPort{a, far, a},
+			wantClass:   NATCone,
+			wantMapped:  a,
+			wantMapped2: far,
+		},
+		{
+			name:        "cone 2 answering and 1 silent",
+			legs:        []netip.AddrPort{a, silent, a},
+			wantClass:   NATCone,
+			wantMapped:  a,
+			wantMapped2: a,
+		},
+		{
+			name:        "symmetric 2 legs",
+			legs:        []netip.AddrPort{a, b},
+			wantClass:   NATSymmetric,
+			wantMapped:  a,
+			wantMapped2: b,
+		},
+		{
+			name:        "symmetric 3 legs same ip different ports",
+			legs:        []netip.AddrPort{a, b, c},
+			wantClass:   NATSymmetric,
+			wantMapped:  a,
+			wantMapped2: b,
+		},
+		{
+			name:        "symmetric 2 same ip different ports and 1 other ip",
+			legs:        []netip.AddrPort{a, far, b},
+			wantClass:   NATSymmetric,
+			wantMapped:  a,
+			wantMapped2: b,
+			check: func(t *testing.T, res NATResult) {
+				if res.Mapped.Addr().Unmap() != res.Mapped2.Addr().Unmap() || res.Mapped.Port() == res.Mapped2.Port() {
+					t.Errorf("stride pair broken: mapped=%s mapped2=%s", res.Mapped, res.Mapped2)
+				}
+			},
+		},
+		{
+			name:       "three distinct IPs is unknown",
+			legs:       []netip.AddrPort{a, far, far2},
+			wantClass:  NATUnknown,
+			wantMapped: a,
+		},
+		{
+			name:        "split-exit 2 answering legs with different IPs",
+			legs:        []netip.AddrPort{a, silent, far},
+			wantClass:   NATSplitExit,
+			wantMapped:  a,
+			wantMapped2: far,
+		},
+		{
+			name:              "leg 0 silent with two others answering votes class with invalid Mapped",
+			legs:              []netip.AddrPort{silent, a, a},
+			wantClass:         NATCone,
+			wantInvalidMapped: true,
+			wantMapped2:       a,
+			check: func(t *testing.T, res NATResult) {
+				if len(res.Legs) != 3 || res.Legs[0].Err == nil || res.Legs[1].Err != nil || res.Legs[2].Err != nil {
+					t.Errorf("unexpected leg outcomes: %+v", res.Legs)
+				}
+			},
+		},
+		{
+			name:              "all silent is stun-timeout",
+			legs:              []netip.AddrPort{silent, silent},
+			wantClass:         NATStunTimeout,
+			wantInvalidMapped: true,
+		},
+		{
+			name:      "primary blocked is udp-blocked",
+			rawAddrs:  []*net.UDPAddr{{IP: net.ParseIP("203.0.113.5"), Port: 3478}},
+			conn:      errWriteConn{},
+			wantClass: NATUDPBlocked,
+		},
+		{
+			name:               "one answer out of two is unknown",
+			legs:               []netip.AddrPort{a, silent},
+			wantClass:          NATUnknown,
+			wantMapped:         a,
+			wantInvalidMapped2: true,
+		},
+		{
+			name:      "single leg is unknown",
+			legs:      []netip.AddrPort{a},
+			wantClass: NATUnknown,
+		},
+		{
+			name:      "canceled context is an error",
+			legs:      []netip.AddrPort{a},
+			cancelCtx: true,
+			wantErr:   true,
+		},
+		{
+			name:              "primary down fallback",
+			legs:              []netip.AddrPort{silent, fallbackMapped},
+			wantClass:         NATUnknown,
+			wantInvalidMapped: true,
+			wantMapped2:       fallbackMapped,
+		},
+	}
 
-	t.Run("cone 2 identical and 1 differs", func(t *testing.T) {
-		l0 := startResponder(t, fixedReply(a, false))
-		l1 := startResponder(t, fixedReply(far, false))
-		l2 := startResponder(t, fixedReply(a, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATCone {
-			t.Errorf("class = %q, want %q", res.Class, NATCone)
-		}
-		if res.Mapped != a {
-			t.Errorf("mapped = %s, want leg 0's %s", res.Mapped, a)
-		}
-		if res.Mapped2 != far {
-			t.Errorf("mapped2 = %s, want first answering non-leg-0 %s", res.Mapped2, far)
-		}
-	})
-
-	t.Run("cone 2 answering and 1 silent", func(t *testing.T) {
-		l0 := startResponder(t, fixedReply(a, false))
-		l1 := blackholeAddr(t)
-		l2 := startResponder(t, fixedReply(a, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATCone {
-			t.Errorf("class = %q, want %q", res.Class, NATCone)
-		}
-		if res.Mapped != a || res.Mapped2 != a {
-			t.Errorf("mapped=%s mapped2=%s, want both %s", res.Mapped, res.Mapped2, a)
-		}
-	})
-
-	t.Run("symmetric 2 legs", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		secondary := startResponder(t, fixedReply(b, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATSymmetric {
-			t.Errorf("class = %q, want %q", res.Class, NATSymmetric)
-		}
-		if res.Mapped != a {
-			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
-		}
-		if res.Mapped2 != b {
-			t.Errorf("mapped2 = %s, want secondary's %s", res.Mapped2, b)
-		}
-	})
-
-	t.Run("symmetric 3 legs same ip different ports", func(t *testing.T) {
-		l0 := startResponder(t, fixedReply(a, false))
-		l1 := startResponder(t, fixedReply(b, false))
-		l2 := startResponder(t, fixedReply(c, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATSymmetric {
-			t.Errorf("class = %q, want %q", res.Class, NATSymmetric)
-		}
-		if res.Mapped != a || res.Mapped2 != b {
-			t.Errorf("mapped=%s mapped2=%s, want %s and %s", res.Mapped, res.Mapped2, a, b)
-		}
-	})
-
-	t.Run("symmetric 2 same ip different ports and 1 other ip", func(t *testing.T) {
-		l0 := startResponder(t, fixedReply(a, false))
-		l1 := startResponder(t, fixedReply(far, false))
-		l2 := startResponder(t, fixedReply(b, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATSymmetric {
-			t.Errorf("class = %q, want %q", res.Class, NATSymmetric)
-		}
-		if res.Mapped != a {
-			t.Errorf("mapped = %s, want leg 0's %s", res.Mapped, a)
-		}
-		if res.Mapped2 != b {
-			t.Errorf("mapped2 = %s, want same-IP leg 2's %s (not leg 1's %s)", res.Mapped2, b, far)
-		}
-		if res.Mapped.Addr().Unmap() != res.Mapped2.Addr().Unmap() || res.Mapped.Port() == res.Mapped2.Port() {
-			t.Errorf("stride pair broken: mapped=%s mapped2=%s", res.Mapped, res.Mapped2)
-		}
-	})
-
-	t.Run("three distinct IPs is unknown", func(t *testing.T) {
-		l0 := startResponder(t, fixedReply(a, false))
-		l1 := startResponder(t, fixedReply(far, false))
-		l2 := startResponder(t, fixedReply(far2, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATUnknown {
-			t.Errorf("class = %q, want %q", res.Class, NATUnknown)
-		}
-		if res.Mapped != a {
-			t.Errorf("mapped = %s, want leg 0's %s", res.Mapped, a)
-		}
-	})
-
-	t.Run("split-exit 2 answering legs with different IPs", func(t *testing.T) {
-		l0 := startResponder(t, fixedReply(a, false))
-		l1 := blackholeAddr(t)
-		l2 := startResponder(t, fixedReply(far, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATSplitExit {
-			t.Errorf("class = %q, want %q", res.Class, NATSplitExit)
-		}
-		if res.Mapped != a {
-			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
-		}
-		if res.Mapped2 != far {
-			t.Errorf("mapped2 = %s, want first answering non-leg-0 %s", res.Mapped2, far)
-		}
-	})
-
-	t.Run("leg 0 silent with two others answering votes class with invalid Mapped", func(t *testing.T) {
-		l0 := blackholeAddr(t)
-		l1 := startResponder(t, fixedReply(a, false))
-		l2 := startResponder(t, fixedReply(a, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATCone {
-			t.Errorf("class = %q, want %q", res.Class, NATCone)
-		}
-		if res.Mapped.IsValid() {
-			t.Errorf("mapped = %s, want invalid when leg 0 is silent", res.Mapped)
-		}
-		if res.Mapped2 != a {
-			t.Errorf("mapped2 = %s, want %s", res.Mapped2, a)
-		}
-		if len(res.Legs) != 3 || res.Legs[0].Err == nil || res.Legs[1].Err != nil || res.Legs[2].Err != nil {
-			t.Errorf("unexpected leg outcomes: %+v", res.Legs)
-		}
-	})
-
-	t.Run("all silent is stun-timeout", func(t *testing.T) {
-		primary := blackholeAddr(t)
-		secondary := blackholeAddr(t)
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATStunTimeout {
-			t.Errorf("class = %q, want %q", res.Class, NATStunTimeout)
-		}
-		if res.Mapped.IsValid() {
-			t.Errorf("mapped = %s, want invalid when no server answered", res.Mapped)
-		}
-	})
-
-	t.Run("primary blocked is udp-blocked", func(t *testing.T) {
-		primary := &net.UDPAddr{IP: net.ParseIP("203.0.113.5"), Port: 3478}
-		res, err := testClient().detectNAT(t.Context(), errWriteConn{}, legsOf(primary))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATUDPBlocked {
-			t.Errorf("class = %q, want %q", res.Class, NATUDPBlocked)
-		}
-	})
-
-	t.Run("one answer out of two is unknown", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		secondary := blackholeAddr(t)
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATUnknown {
-			t.Errorf("class = %q, want %q", res.Class, NATUnknown)
-		}
-		if res.Mapped != a {
-			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
-		}
-		if res.Mapped2.IsValid() {
-			t.Errorf("mapped2 = %s, want invalid when only leg 0 answered", res.Mapped2)
-		}
-	})
-
-	t.Run("single leg is unknown", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary))
-		if err != nil {
-			t.Fatalf("detectNAT: %v", err)
-		}
-		if res.Class != NATUnknown {
-			t.Errorf("class = %q, want %q", res.Class, NATUnknown)
-		}
-	})
-
-	t.Run("canceled context is an error", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		pc := clientSocket(t)
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if _, err := testClient().detectNAT(ctx, pc, legsOf(primary)); err == nil {
-			t.Fatal("detectNAT with a canceled context: err = nil, want error")
-		}
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			addrs := tc.rawAddrs
+			if addrs == nil {
+				addrs = make([]*net.UDPAddr, len(tc.legs))
+				for i, ap := range tc.legs {
+					if !ap.IsValid() {
+						addrs[i] = blackholeAddr(t)
+					} else {
+						addrs[i] = startResponder(t, fixedReply(ap, false))
+					}
+				}
+			}
+			pc := tc.conn
+			if pc == nil {
+				pc = clientSocket(t)
+			}
+			ctx := t.Context()
+			if tc.cancelCtx {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(context.Background())
+				cancel()
+			}
+			res, err := testClient().detectNAT(ctx, pc, legsOf(addrs...))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("detectNAT: err = nil, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("detectNAT: %v", err)
+			}
+			if res.Class != tc.wantClass {
+				t.Errorf("class = %q, want %q", res.Class, tc.wantClass)
+			}
+			if tc.wantInvalidMapped {
+				if res.Mapped.IsValid() {
+					t.Errorf("mapped = %s, want invalid", res.Mapped)
+				}
+			} else if tc.wantMapped.IsValid() && res.Mapped != tc.wantMapped {
+				t.Errorf("mapped = %s, want %s", res.Mapped, tc.wantMapped)
+			}
+			if tc.wantInvalidMapped2 {
+				if res.Mapped2.IsValid() {
+					t.Errorf("mapped2 = %s, want invalid", res.Mapped2)
+				}
+			} else if tc.wantMapped2.IsValid() && res.Mapped2 != tc.wantMapped2 {
+				t.Errorf("mapped2 = %s, want %s", res.Mapped2, tc.wantMapped2)
+			}
+			if tc.check != nil {
+				tc.check(t, res)
+			}
+		})
+	}
 }
 
 // TestDetectNATParallel pins the speedup: three servers that each take 200ms to
@@ -730,30 +639,6 @@ func TestDetectNATParallel(t *testing.T) {
 			t.Errorf("detectNAT took %v, want < 350ms: the three 200ms servers were queried serially", elapsed)
 		}
 	})
-}
-
-// TestDetectNATPrimaryDownFallback pins the no-substitution rule: when leg 0
-// is silent and only leg 1 answers, Mapped stays invalid (never substituted
-// from another leg), Mapped2 records leg 1's mapping, and the class is unknown.
-func TestDetectNATPrimaryDownFallback(t *testing.T) {
-	t.Parallel()
-	mapped := netip.MustParseAddrPort("203.0.113.7:41000")
-	primary := blackholeAddr(t)
-	secondary := startResponder(t, fixedReply(mapped, false))
-	pc := clientSocket(t)
-	res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
-	if err != nil {
-		t.Fatalf("detectNAT: %v", err)
-	}
-	if res.Class != NATUnknown {
-		t.Errorf("class = %q, want %q", res.Class, NATUnknown)
-	}
-	if res.Mapped.IsValid() {
-		t.Errorf("mapped = %s, want invalid when leg 0 is silent", res.Mapped)
-	}
-	if res.Mapped2 != mapped {
-		t.Errorf("mapped2 = %s, want secondary's %s", res.Mapped2, mapped)
-	}
 }
 
 // TestValidNAT pins the taxonomy so a value on the wire that is not one of the
