@@ -1850,7 +1850,13 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
   void _emitAlternateScrollDelta(double deltaY, Offset localPosition) {
     final callback = widget.onAlternateScroll;
-    if (callback == null || !_isUsingAltBuffer || deltaY == 0.0) {
+    // A zero delta still has to get through when pixels are pending: the move
+    // that locks the axis can be a pure-horizontal one (`delta.dy == 0`), and
+    // the travel it accumulated below the slop would otherwise be dropped at
+    // pointer up.
+    if (callback == null ||
+        !_isUsingAltBuffer ||
+        (deltaY == 0.0 && _altScrollPixelRemainder == 0.0)) {
       return;
     }
     final cellHeight = _painter.cellSize.height;

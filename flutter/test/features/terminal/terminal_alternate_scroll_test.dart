@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
@@ -574,6 +575,54 @@ void main() {
       await tester.pump();
       expect(harness.wire.sent, isEmpty);
       await next.up();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'a purely horizontal move that locks the axis still flushes the travel it accumulated',
+    (tester) async {
+      final harness = await pumpSurface(
+        tester,
+        hostId: 'alt-scroll-lock-flush',
+      );
+      harness.controller.writeTerminal(enterAltScreen);
+      await tester.pump();
+
+      final cellHeight = harness.cellSize.height;
+      // Preconditions: a full row of travel fits inside the slop, and the move
+      // that crosses the slop can carry no vertical delta at all.
+      expect(cellHeight, lessThan(kTouchSlop));
+      final subSlopDy = cellHeight * 1.05;
+      expect(subSlopDy, lessThan(kTouchSlop));
+      const crossDx = 8.0;
+      expect(crossDx, lessThan(subSlopDy));
+      expect(
+        math.sqrt(crossDx * crossDx + subSlopDy * subSlopDy),
+        greaterThanOrEqualTo(kTouchSlop),
+      );
+
+      final start = globalCenterOfCell(
+        harness.viewBox,
+        harness.padding,
+        harness.cellSize,
+        4,
+        2,
+      );
+
+      final gesture = await tester.startGesture(start);
+      // Below the slop: a full row of travel, accumulated but not reported.
+      await gesture.moveBy(Offset(0, subSlopDy));
+      await tester.pump();
+      expect(harness.wire.sent, isEmpty);
+
+      // The crossing move is purely horizontal, so the vertical lock happens on
+      // a zero vertical delta: the row accumulated above must still go out.
+      await gesture.moveBy(const Offset(crossDx, 0));
+      await tester.pump();
+      expect(sentStrings(harness.wire), ['\x1b[A']);
+
+      await gesture.up();
       await tester.pumpAndSettle();
     },
   );
