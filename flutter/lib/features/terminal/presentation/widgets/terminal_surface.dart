@@ -112,26 +112,12 @@ class TerminalSurface extends StatefulWidget {
 }
 
 class _TerminalSurfaceState extends State<TerminalSurface> {
-  /// Rows of finger travel per wheel report.
-  ///
-  /// 1 = one report per cell height of drag (≈17 logical px at the default
-  /// font size), which is the pace of the DEC 1007 arrow route (one arrow per
-  /// row) and of other clients (t3code: one wheel event per cell). Herdr turns
-  /// each report into 3 scrolled rows, so a full-screen swipe moves about two
-  /// pane-heights. Calibrated on device: a coarser pace (3 rows per report)
-  /// read as "scrolls slowly" on a phone.
-  ///
-  /// The carried `_wheelRowRemainder` below is what a coarser pace would use;
-  /// at 1 it is always 0.
-  static const _wheelNotchRows = 1;
-
   GlobalKey<VtTerminalViewState> _terminalViewKey =
       GlobalKey<VtTerminalViewState>();
   final ScrollController _horizontalScrollController = ScrollController();
   final _pinchPointers = <int, Offset>{};
   double? _pinchStartDistance;
   double? _pinchStartFontSize;
-  int _wheelRowRemainder = 0;
 
   @override
   void initState() {
@@ -153,7 +139,6 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       // previous session's VtTerminal is never dereferenced by the old
       // render box during build().
       _terminalViewKey = GlobalKey<VtTerminalViewState>();
-      _wheelRowRemainder = 0;
       WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
     }
   }
@@ -280,29 +265,18 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
 
   bool _tryForwardMouseWheel(VtAlternateScrollEvent event) {
     if (!_mouseForwardingActive) {
-      _wheelRowRemainder = 0;
       return false;
     }
-    // A reversal drops the carried sub-notch remainder: otherwise rows of the
-    // opposite direction are silently absorbed (up to 2 of them) before the
-    // first report of the new direction goes out.
-    if (event.rows != 0 &&
-        _wheelRowRemainder != 0 &&
-        (event.rows > 0) != (_wheelRowRemainder > 0)) {
-      _wheelRowRemainder = 0;
-    }
-    _wheelRowRemainder += event.rows;
-    final notches = _wheelRowRemainder ~/ _wheelNotchRows;
-    if (notches == 0) {
-      return true;
-    }
-    _wheelRowRemainder -= notches * _wheelNotchRows;
-
+    // One report per row of finger travel — ≈17 logical px at the default
+    // font size — so the pace matches the DEC 1007 arrow route below and the
+    // program scrolls 3 rows (herdr's mouse_scroll_lines) per row of drag.
+    // Device-calibrated: a coarser pace (one report per 3 rows) read as
+    // "scrolls slowly" on a phone, so resist coarsening it untested.
     final terminal = widget.session.terminal;
-    final button = notches > 0 ? 64 : 65;
+    final button = event.rows > 0 ? 64 : 65;
     final col = event.cell.x + 1;
     final row = event.cell.y + 1;
-    final count = notches.abs();
+    final count = event.rows.abs();
     if (terminal.isModeEnabled(TerminalMode.mouseFormatSgr)) {
       final report = Uint8List.fromList(
         utf8.encode('\x1b[<$button;$col;${row}M'),
