@@ -801,11 +801,33 @@ void main() {
         );
         expect(workspace.floatingWindows.tucked, isTrue);
 
-        // Float again, expand the edge handle, and dismiss the Dev Preview PiP
-        // card -> bridge disposed, file card preserved.
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
+        // Navigate to a new path while restored, then press Back -> Back must
+        // keep the floated Dev Preview and its bridge alive with the updated URL.
+        createdBridges.single.onUrlChanged?.call(
+          'http://workstation-a.tunn:5174/updated',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
         await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalDevPreviewPage), findsNothing);
+        expect(createdBridges.single.disposeCount, 0);
+        expect(
+          workspace.floatingWindows.itemsForNode('workstation-a'),
+          hasLength(2),
+        );
+        expect(
+          workspace.floatingWindows
+              .itemsForNode('workstation-a')
+              .firstWhere((item) => item.id == previewId)
+              .previewUrl,
+          'http://workstation-a.tunn:5174/updated',
+        );
+        expect(workspace.floatingWindows.tucked, isTrue);
         expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+
+        // Expand the edge handle and explicitly dismiss the Dev Preview PiP
+        // card -> bridge disposed, file card preserved.
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
         await tester.tap(
@@ -1623,67 +1645,6 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(persisted.map((c) => c.id).toList(), <String>['comment-3']);
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'restoring a floated Dev Preview and pressing Back keeps it floated and bridge alive; explicit close disposes it',
-      (tester) async {
-        final env = await pumpTerminalPageAndOpenDevPreview(
-          tester,
-          hostName: 'box',
-          sftpRepository: NoNetworkSftpRepository(),
-        );
-        final workspace = env.workspace;
-        final createdBridges = env.bridges;
-
-        expect(createdBridges, hasLength(1));
-        final bridge = createdBridges.single;
-
-        // Float Dev Preview into dock.
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
-        await tester.pumpAndSettle();
-        expect(find.byType(TerminalDevPreviewPage), findsNothing);
-        expect(bridge.disposeCount, 0);
-
-        // Expand dock and restore Dev Preview.
-        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
-        await tester.pumpAndSettle();
-        final previewId = TerminalFloatingItem.idForDevPreview('box.tunn:5173');
-        await tester.tap(
-          find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
-        );
-        await tester.pumpAndSettle();
-        expect(find.byType(TerminalDevPreviewPage), findsOneWidget);
-
-        // Navigate to a new path while restored, then press Back.
-        bridge.onUrlChanged?.call('http://box.tunn:5173/settings');
-        await tester.pump();
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
-        await tester.pumpAndSettle();
-
-        // Back must NOT remove the floated Dev Preview or dispose its bridge.
-        expect(find.byType(TerminalDevPreviewPage), findsNothing);
-        expect(bridge.disposeCount, 0);
-        expect(workspace.floatingWindows.itemsForNode('box'), hasLength(1));
-        expect(
-          workspace.floatingWindows.itemsForNode('box').single.previewUrl,
-          'http://box.tunn:5173/settings',
-        );
-        expect(workspace.floatingWindows.tucked, isTrue);
-        expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
-
-        // Explicitly close via card X button -> removes item & disposes bridge.
-        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(TerminalFloatingDock.cardCloseKeyFor(previewId)),
-        );
-        await tester.pumpAndSettle();
-
-        expect(workspace.floatingWindows.hasItemsForNode('box'), isFalse);
-        expect(bridge.disposeCount, 1);
         expect(tester.takeException(), isNull);
       },
     );

@@ -77,6 +77,42 @@ void main() {
     );
   }
 
+  Future<_TabsController> openSheet(
+    WidgetTester tester, {
+    String muxer = 'zellij',
+    List<TerminalTab> tabs = _zellijTabs,
+    List<TermHarness> availableHarnesses = const [],
+    String? cwd,
+    SftpSession? sftp,
+    String? Function()? lastUsedHarness,
+    ValueChanged<String>? onHarnessSelected,
+    List<String> Function()? recentFolders,
+    ValueChanged<String>? onDirectorySelected,
+    DateTime Function() clock = DateTime.now,
+  }) async {
+    final session = _TabsController(
+      muxer: muxer,
+      tabs: tabs,
+      availableHarnesses: availableHarnesses,
+      cwd: cwd,
+      sftp: sftp,
+    );
+    addTearDown(session.dispose);
+    await tester.pumpWidget(
+      page(
+        session,
+        lastUsedHarness: lastUsedHarness,
+        onHarnessSelected: onHarnessSelected,
+        recentFolders: recentFolders,
+        onDirectorySelected: onDirectorySelected,
+        clock: clock,
+      ),
+    );
+    await tester.tap(find.byKey(terminalTabCountButtonKey));
+    await tester.pumpAndSettle();
+    return session;
+  }
+
   /// The header on its own, for the swipe and "no longer carries it" tests.
   Widget header(_TabsController session, {VoidCallback? onOpenTabs}) =>
       MaterialApp(
@@ -222,12 +258,7 @@ void main() {
     testWidgets('a flat list highlights the active tab; tap selects + closes', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      final session = await openSheet(tester);
 
       final sheet = find.byKey(terminalTabSelectorKey);
       expect(sheet, findsOneWidget);
@@ -265,12 +296,7 @@ void main() {
     });
 
     testWidgets('herdr tabs group under workspace headers', (tester) async {
-      final session = _TabsController(muxer: 'herdr', tabs: _herdrTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
 
       final webapp = tester.getRect(find.text('webapp'));
       final infra = tester.getRect(find.text('infra'));
@@ -287,11 +313,7 @@ void main() {
     testWidgets('a workspace header shows the label, not the opaque id', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'herdr', tabs: _labelledHerdrTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      await openSheet(tester, muxer: 'herdr', tabs: _labelledHerdrTabs);
 
       expect(find.text('Web App'), findsOneWidget);
       expect(find.text('Infra'), findsOneWidget);
@@ -305,15 +327,12 @@ void main() {
     testWidgets(
       'a group\'s + opens in-sheet New tab scoped to that workspace with orthogonal directory',
       (tester) async {
-        final session = _TabsController(
+        final session = await openSheet(
+          tester,
           muxer: 'herdr',
           cwd: '/home/u/Projects/tunn.sh',
           tabs: _herdrTabs,
         );
-        addTearDown(session.dispose);
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
 
         expect(find.byKey(terminalTabSelectorQuickAgentKey), findsOneWidget);
         expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
@@ -351,7 +370,10 @@ void main() {
     testWidgets('footer quick button opens default Agent in 1 tap', (
       tester,
     ) async {
-      final session = _TabsController(
+      var lastHarness = 'codex';
+      final recordedDirs = <String>[];
+      final session = await openSheet(
+        tester,
         muxer: 'rex',
         cwd: '/home/u/Projects/tunn.sh',
         tabs: const [
@@ -363,21 +385,11 @@ void main() {
             active: true,
           ),
         ],
-      );
-      addTearDown(session.dispose);
-      var lastHarness = 'codex';
-      final recordedDirs = <String>[];
-      await tester.pumpWidget(
-        page(
-          session,
-          lastUsedHarness: () => lastHarness,
-          onHarnessSelected: (h) => lastHarness = h,
-          onDirectorySelected: recordedDirs.add,
-        ),
+        lastUsedHarness: () => lastHarness,
+        onHarnessSelected: (h) => lastHarness = h,
+        onDirectorySelected: recordedDirs.add,
       );
 
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
       await tester.tap(find.byKey(terminalTabSelectorQuickAgentKey));
       await tester.pumpAndSettle();
       expect(session.calls.last, (
@@ -392,11 +404,7 @@ void main() {
     testWidgets('the footer New in… opens flat chips and starts picked agent', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      final session = await openSheet(tester);
 
       expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
       expect(find.byKey(terminalTabSelectorGroupNewTabKey('')), findsNothing);
@@ -418,11 +426,7 @@ void main() {
     testWidgets('Shell chip sits last after agents and updates CTA label', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      final session = await openSheet(tester);
 
       await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
@@ -453,11 +457,7 @@ void main() {
     testWidgets('back button returns from New tab to tab list without creating', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      final session = await openSheet(tester);
 
       await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
@@ -500,7 +500,9 @@ void main() {
             ],
           },
         );
-        final session = _TabsController(
+        final recordedDirs = <String>[];
+        final session = await openSheet(
+          tester,
           muxer: 'rex',
           cwd: '/home/u/Projects/tunn.sh',
           sftp: sftp,
@@ -513,24 +515,14 @@ void main() {
               active: true,
             ),
           ],
-        );
-        addTearDown(session.dispose);
-
-        final recordedDirs = <String>[];
-        await tester.pumpWidget(
-          page(
-            session,
-            recentFolders: () => const [
-              '/home/u/Projects/zealt',
-              '/home/u/work/app',
-              '/home/u/personal/app',
-            ],
-            onDirectorySelected: recordedDirs.add,
-          ),
+          recentFolders: () => const [
+            '/home/u/Projects/zealt',
+            '/home/u/work/app',
+            '/home/u/personal/app',
+          ],
+          onDirectorySelected: recordedDirs.add,
         );
 
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
@@ -599,7 +591,8 @@ void main() {
             '/home/u/Projects/zealt': const [],
           },
         );
-        final session = _TabsController(
+        final session = await openSheet(
+          tester,
           muxer: 'rex',
           cwd: '/home/u/Projects',
           sftp: sftp,
@@ -613,11 +606,6 @@ void main() {
             ),
           ],
         );
-        addTearDown(session.dispose);
-
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
@@ -672,11 +660,7 @@ void main() {
     testWidgets('the close button closes a tab and the sheet stays open', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      final session = await openSheet(tester);
 
       await tester.tap(find.byKey(terminalTabCloseKey('@1')));
       await tester.pumpAndSettle();
@@ -690,11 +674,7 @@ void main() {
     });
 
     testWidgets('swiping a tab away closes it', (tester) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      final session = await openSheet(tester);
 
       await tester.drag(
         find.byKey(terminalTabRowKey('@3')),
@@ -724,12 +704,7 @@ void main() {
 
     testWidgets('the grouped herdr footer clears the inset', (tester) async {
       iosBottomInset(tester);
-      final session = _TabsController(muxer: 'herdr', tabs: _herdrTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
 
       final button = tester.getRect(find.byKey(terminalTabSelectorQuickAgentKey));
       expect(viewportBottom(tester) - button.bottom, greaterThanOrEqualTo(34));
@@ -739,12 +714,7 @@ void main() {
       tester,
     ) async {
       iosBottomInset(tester);
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      await openSheet(tester);
 
       final button = tester.getRect(find.byKey(terminalTabSelectorNewTabKey));
       final gap = viewportBottom(tester) - button.bottom;
@@ -754,11 +724,7 @@ void main() {
 
     testWidgets('the New tab CTA clears the inset', (tester) async {
       iosBottomInset(tester);
-      final session = _TabsController(muxer: 'herdr', tabs: _herdrTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
 
       await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('webapp')));
       await tester.pumpAndSettle();
@@ -876,29 +842,18 @@ void main() {
     testWidgets(
       'remembers the last launched agent harness and ignores plain shell',
       (tester) async {
-        final session = _TabsController(
-          muxer: 'zellij',
-          tabs: _zellijTabs,
+        var lastHarness = '';
+        // First launch: pick Codex from the flat chips.
+        final session = await openSheet(
+          tester,
           availableHarnesses: const [
             TermHarness(id: 'claude', label: 'Claude Code'),
             TermHarness(id: 'codex', label: 'Codex'),
             TermHarness(id: 'pi', label: 'Pi'),
           ],
+          lastUsedHarness: () => lastHarness,
+          onHarnessSelected: (harness) => lastHarness = harness,
         );
-        addTearDown(session.dispose);
-
-        var lastHarness = '';
-        await tester.pumpWidget(
-          page(
-            session,
-            lastUsedHarness: () => lastHarness,
-            onHarnessSelected: (harness) => lastHarness = harness,
-          ),
-        );
-
-        // First launch: pick Codex from the flat chips.
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalNewTabHarnessKey('codex')));
@@ -955,19 +910,13 @@ void main() {
     testWidgets(
       'new-tab view renders node availableHarnesses when non-empty',
       (tester) async {
-        final session = _TabsController(
-          muxer: 'zellij',
-          tabs: _zellijTabs,
+        final session = await openSheet(
+          tester,
           availableHarnesses: const [
             TermHarness(id: 'codex', label: 'Codex'),
             TermHarness(id: 'pi', label: 'Pi'),
           ],
         );
-        addTearDown(session.dispose);
-
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
@@ -993,12 +942,7 @@ void main() {
     testWidgets(
       'new-tab view falls back to static 5-item list when availableHarnesses is empty',
       (tester) async {
-        final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-        addTearDown(session.dispose);
-
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
+        await openSheet(tester);
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
@@ -1028,7 +972,8 @@ void main() {
             '/home/u/app': const [],
           },
         );
-        final session = _TabsController(
+        await openSheet(
+          tester,
           muxer: 'rex',
           cwd: '/home/u/app',
           sftp: sftp,
@@ -1042,11 +987,6 @@ void main() {
             ),
           ],
         );
-        addTearDown(session.dispose);
-
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
@@ -1094,7 +1034,8 @@ void main() {
             '/home/u/repo': const [],
           },
         );
-        final session = _TabsController(
+        final session = await openSheet(
+          tester,
           muxer: 'rex',
           cwd: '/home/u/repo',
           sftp: sftp,
@@ -1108,11 +1049,6 @@ void main() {
             ),
           ],
         );
-        addTearDown(session.dispose);
-
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
@@ -1207,14 +1143,8 @@ void main() {
     testWidgets(
       'blank prompt and Shell submit null prompt',
       (tester) async {
-        final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-        addTearDown(session.dispose);
-
-        await tester.pumpWidget(page(session));
-
         // 1. Agent with whitespace-only prompt sends prompt: null.
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
+        final session = await openSheet(tester);
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
         await tester.enterText(
@@ -1330,7 +1260,8 @@ void main() {
       'renders harness icon, promoted msg, status dots, progress, elapsed time, and quiet idle',
       (tester) async {
         final fixedNow = DateTime.utc(2026, 12, 6, 8, 4);
-        final session = _TabsController(
+        await openSheet(
+          tester,
           muxer: 'herdr',
           tabs: const [
             TerminalTab(
@@ -1371,12 +1302,8 @@ void main() {
               status: AgentStatus(state: AgentState.idle, msg: 'napping'),
             ),
           ],
+          clock: () => fixedNow,
         );
-        addTearDown(session.dispose);
-
-        await tester.pumpWidget(page(session, clock: () => fixedNow));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
 
         final r1 = find.byKey(terminalTabRowKey('t1'));
         expect(

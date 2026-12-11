@@ -204,6 +204,37 @@ void main() {
   });
 
   group('TerminalFileViewer video preview', () {
+    Future<void> pumpVideoViewer(
+      WidgetTester tester, {
+      required SftpSession sftp,
+      required String path,
+      required String name,
+      ValueChanged<TerminalFileViewerSnapshot>? onMinimize,
+      String? initialVideoPath,
+      int initialSize = 0,
+    }) {
+      return tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TerminalFileViewer(
+              sftp: sftp,
+              path: path,
+              name: name,
+              subtitle: '~',
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              onBack: () {},
+              onInsert: (_) {},
+              onMinimize: onMinimize,
+              initialVideoPath: initialVideoPath,
+              initialSize: initialSize,
+              videoPlayerBuilder: _fakeVideoPlayer,
+            ),
+          ),
+        ),
+      );
+    }
+
     testWidgets(
       'auto-downloads small video (<= 16 MB) with progress UI and plays it, cleaning up temp file on dispose',
       (tester) async {
@@ -244,23 +275,7 @@ void main() {
               },
         );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalFileViewer(
-                sftp: sftp,
-                path: path,
-                name: 'demo.mp4',
-                subtitle: '~',
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                onBack: () {},
-                onInsert: (_) {},
-                videoPlayerBuilder: _fakeVideoPlayer,
-              ),
-            ),
-          ),
-        );
+        await pumpVideoViewer(tester, sftp: sftp, path: path, name: 'demo.mp4');
         await tester.pump();
         await tester.pump();
 
@@ -327,22 +342,11 @@ void main() {
               },
         );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalFileViewer(
-                sftp: sftp,
-                path: path,
-                name: 'recording.MOV',
-                subtitle: '~',
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                onBack: () {},
-                onInsert: (_) {},
-                videoPlayerBuilder: _fakeVideoPlayer,
-              ),
-            ),
-          ),
+        await pumpVideoViewer(
+          tester,
+          sftp: sftp,
+          path: path,
+          name: 'recording.MOV',
         );
         await tester.pumpAndSettle();
 
@@ -423,23 +427,7 @@ void main() {
               },
         );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalFileViewer(
-                sftp: sftp,
-                path: path,
-                name: 'clip.m4v',
-                subtitle: '~',
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                onBack: () {},
-                onInsert: (_) {},
-                videoPlayerBuilder: _fakeVideoPlayer,
-              ),
-            ),
-          ),
-        );
+        await pumpVideoViewer(tester, sftp: sftp, path: path, name: 'clip.m4v');
         await tester.pump();
         await tester.pump();
 
@@ -498,23 +486,7 @@ void main() {
             },
       );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: TerminalFileViewer(
-              sftp: sftp,
-              path: path,
-              name: 'huge.webm',
-              subtitle: '~',
-              palette: AppPalette.catppuccin,
-              brightness: Brightness.dark,
-              onBack: () {},
-              onInsert: (_) {},
-              videoPlayerBuilder: _fakeVideoPlayer,
-            ),
-          ),
-        ),
-      );
+      await pumpVideoViewer(tester, sftp: sftp, path: path, name: 'huge.webm');
       await tester.pumpAndSettle();
 
       expect(downloadCalls, 0);
@@ -550,23 +522,12 @@ void main() {
               },
         );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalFileViewer(
-                sftp: sftp,
-                path: path,
-                name: 'walkthrough.mp4',
-                subtitle: '~',
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                onBack: () {},
-                onInsert: (_) {},
-                onMinimize: (s) => snapshot = s,
-                videoPlayerBuilder: _fakeVideoPlayer,
-              ),
-            ),
-          ),
+        await pumpVideoViewer(
+          tester,
+          sftp: sftp,
+          path: path,
+          name: 'walkthrough.mp4',
+          onMinimize: (s) => snapshot = s,
         );
         await tester.pumpAndSettle();
 
@@ -631,24 +592,13 @@ void main() {
 
         // Restore with initialVideoPath: jumps straight to playback without
         // calling readToFile again.
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalFileViewer(
-                sftp: sftp,
-                path: path,
-                name: 'walkthrough.mp4',
-                subtitle: '~',
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                onBack: () {},
-                onInsert: (_) {},
-                initialVideoPath: cachedPath,
-                initialSize: 2048,
-                videoPlayerBuilder: _fakeVideoPlayer,
-              ),
-            ),
-          ),
+        await pumpVideoViewer(
+          tester,
+          sftp: sftp,
+          path: path,
+          name: 'walkthrough.mp4',
+          initialVideoPath: cachedPath,
+          initialSize: 2048,
         );
         await tester.pumpAndSettle();
 
@@ -829,7 +779,7 @@ void main() {
     }
 
     testWidgets(
-      'shows Preparing video… while initialize is pending and transitions to playback controls',
+      'TerminalVideoPlayer lifecycle & transport-controls',
       (tester) async {
         final gate = Completer<void>();
         fakePlatform.createGate = gate;
@@ -846,79 +796,81 @@ void main() {
 
         expect(find.text('Preparing video…'), findsNothing);
         expect(find.text('0:00 / 0:20'), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('terminal-video-player-play-pause')),
-          findsOneWidget,
+        final playPauseFinder = find.byKey(
+          const ValueKey('terminal-video-player-play-pause'),
         );
+        expect(playPauseFinder, findsOneWidget);
         expect(
           find.byKey(const ValueKey('terminal-video-player-scrubber')),
           findsOneWidget,
         );
-        expect(
-          find.byKey(const ValueKey('terminal-video-player-mute')),
-          findsOneWidget,
+        final muteFinder = find.byKey(
+          const ValueKey('terminal-video-player-mute'),
         );
+        expect(muteFinder, findsOneWidget);
+
+        // Mute / unmute (restores volume 1.0)
+        expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
+
+        await tester.tap(muteFinder);
+        await tester.pump();
+        expect(fakePlatform.volumes, contains(0.0));
+        expect(find.byIcon(Icons.volume_off_rounded), findsOneWidget);
+
+        await tester.tap(muteFinder);
+        await tester.pump();
+        expect(fakePlatform.volumes.last, 1.0);
+        expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
+
+        // Play
+        await tester.tap(playPauseFinder);
+        await tester.pump();
+        expect(fakePlatform.playedIds, [1]);
+        expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
+
+        // Speed menu (while playing so VideoPlayerController forwards
+        // setPlaybackSpeed immediately to the platform)
+        final speedButton = find.byKey(
+          const ValueKey('terminal-video-player-speed'),
+        );
+        expect(speedButton, findsOneWidget);
+        expect(find.text('1×'), findsOneWidget);
+
+        for (final (label, speed) in const [
+          ('1.5×', 1.5),
+          ('2×', 2.0),
+          ('0.5×', 0.5),
+        ]) {
+          await tester.tap(speedButton);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text(label).last);
+          await tester.pumpAndSettle();
+          expect(fakePlatform.playbackSpeeds.last, speed);
+          expect(find.text(label), findsOneWidget);
+        }
+
+        // Pause
+        final pausedBefore = fakePlatform.pausedIds.length;
+        await tester.tap(playPauseFinder);
+        await tester.pump();
+        expect(fakePlatform.pausedIds.length, pausedBefore + 1);
+        expect(find.byIcon(Icons.play_arrow_rounded), findsWidgets);
+
+        // Simulate reaching end of video -> shows replay icon and seeks to 0 on tap.
+        fakePlatform.positions[1] = const Duration(seconds: 20);
+        fakePlatform.emitEvent(
+          1,
+          VideoEvent(eventType: VideoEventType.completed),
+        );
+        await tester.pump();
+        expect(find.byIcon(Icons.replay_rounded), findsWidgets);
+
+        await tester.tap(playPauseFinder);
+        await tester.pump();
+        expect(fakePlatform.seeks, contains(Duration.zero));
+        expect(fakePlatform.playedIds.length, 2);
       },
     );
-
-    testWidgets('supports play, pause, and replay transitions', (tester) async {
-      fakePlatform.initialDuration = const Duration(seconds: 20);
-      await tester.pumpWidget(buildPlayer());
-      await tester.pump();
-      await tester.pump();
-
-      final playPauseFinder = find.byKey(
-        const ValueKey('terminal-video-player-play-pause'),
-      );
-
-      // Play
-      await tester.tap(playPauseFinder);
-      await tester.pump();
-      expect(fakePlatform.playedIds, [1]);
-      expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
-
-      // Pause
-      final pausedBefore = fakePlatform.pausedIds.length;
-      await tester.tap(playPauseFinder);
-      await tester.pump();
-      expect(fakePlatform.pausedIds.length, pausedBefore + 1);
-      expect(find.byIcon(Icons.play_arrow_rounded), findsWidgets);
-
-      // Simulate reaching end of video -> shows replay icon and seeks to 0 on tap.
-      fakePlatform.positions[1] = const Duration(seconds: 20);
-      fakePlatform.emitEvent(
-        1,
-        VideoEvent(eventType: VideoEventType.completed),
-      );
-      await tester.pump();
-      expect(find.byIcon(Icons.replay_rounded), findsWidgets);
-
-      await tester.tap(playPauseFinder);
-      await tester.pump();
-      expect(fakePlatform.seeks, contains(Duration.zero));
-      expect(fakePlatform.playedIds.length, 2);
-    });
-
-    testWidgets('toggles mute and unmute volume', (tester) async {
-      await tester.pumpWidget(buildPlayer());
-      await tester.pump();
-      await tester.pump();
-
-      final muteFinder = find.byKey(
-        const ValueKey('terminal-video-player-mute'),
-      );
-      expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
-
-      await tester.tap(muteFinder);
-      await tester.pump();
-      expect(fakePlatform.volumes, contains(0.0));
-      expect(find.byIcon(Icons.volume_off_rounded), findsOneWidget);
-
-      await tester.tap(muteFinder);
-      await tester.pump();
-      expect(fakePlatform.volumes.last, 1.0);
-      expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
-    });
 
     testWidgets(
       'formats h:mm:ss durations and scrubs interactively via Slider',
@@ -1011,53 +963,6 @@ void main() {
         await tester.pump();
 
         expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'changes playback speed via speed menu and calls setPlaybackSpeed',
-      (tester) async {
-        await tester.pumpWidget(buildPlayer());
-        await tester.pump();
-        await tester.pump();
-
-        // Start playing so VideoPlayerController forwards setPlaybackSpeed
-        // immediately to the platform (when paused, video_player defers it
-        // until play()).
-        await tester.tap(
-          find.byKey(const ValueKey('terminal-video-player-play-pause')),
-        );
-        await tester.pump();
-
-        final speedButton = find.byKey(
-          const ValueKey('terminal-video-player-speed'),
-        );
-        expect(speedButton, findsOneWidget);
-        expect(find.text('1×'), findsOneWidget);
-
-        // Select 1.5×
-        await tester.tap(speedButton);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('1.5×').last);
-        await tester.pumpAndSettle();
-        expect(fakePlatform.playbackSpeeds.last, 1.5);
-        expect(find.text('1.5×'), findsOneWidget);
-
-        // Select 2×
-        await tester.tap(speedButton);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('2×').last);
-        await tester.pumpAndSettle();
-        expect(fakePlatform.playbackSpeeds.last, 2.0);
-        expect(find.text('2×'), findsOneWidget);
-
-        // Select 0.5×
-        await tester.tap(speedButton);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('0.5×').last);
-        await tester.pumpAndSettle();
-        expect(fakePlatform.playbackSpeeds.last, 0.5);
-        expect(find.text('0.5×'), findsOneWidget);
       },
     );
 
