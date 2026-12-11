@@ -685,10 +685,14 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 	case err != nil:
 		fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+store.ErrUnavailable.Error()))
 		return 1
-	case ok && mem.Node:
-		// Already a node: a retried connect prints the bootstrapper and does
-		// not burn the invite code.
+	case ok && mem.Node && opts.code == "":
+		// Already a node: a retried connect prints the bootstrapper.
 		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
+		return 0
+	case ok && mem.Node && opts.code != "":
+		// Already a node in a room: refuse --code without calling cmdInvite
+		// so the invite code is not claimed or burned.
+		fmt.Fprint(sess, alreadyNodeScript(s.Public, room.ID, mem.Name))
 		return 0
 	case ok && mem.Kind == store.KindSSH && opts.code == "":
 		// An ssh device is the room owner's key: it already manages the room
