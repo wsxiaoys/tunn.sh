@@ -142,7 +142,7 @@ class TerminalTabActionRunner {
 
   Future<bool> selectTab(String id, {bool silentFailure = false}) async {
     if (!_isConnected() || isPendingTerminalTabId(id)) {
-      if (_switchTracker.switchingTabId == id) {
+      if (!_isConnected() && _switchTracker.switchingTabId == id) {
         _onCancelTabSwitch();
       }
       _emitTabAction(TerminalTabAction.select, id: id, ok: false);

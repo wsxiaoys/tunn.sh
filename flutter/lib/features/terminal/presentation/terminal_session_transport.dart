@@ -101,7 +101,12 @@ class TerminalSessionTransport {
 
     final generation = ++_connectionGeneration;
     final silentReconnect = reconnect.isSilentReconnect;
-    final explicitSwitchingTab = _ctrl.switchingTabId;
+    final rawSwitchingTab = _ctrl.switchingTabId;
+    final explicitSwitchingTab =
+        rawSwitchingTab != null &&
+            !TerminalCtrlCoordinator.isPendingTabId(rawSwitchingTab)
+        ? rawSwitchingTab
+        : null;
     final requestedInitialTab =
         explicitSwitchingTab ?? _ctrl.lastKnownActiveTabId;
     final connectStopwatch = Stopwatch()..start();

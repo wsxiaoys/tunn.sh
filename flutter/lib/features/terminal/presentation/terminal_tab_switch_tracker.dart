@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 
 /// Tracks in-flight tab-switch overlay state, redraw-grace waiting, and
 /// silent-reconnect pending tab selection.
@@ -194,8 +195,14 @@ class TerminalTabSwitchTracker {
   }
 
   /// Preserves any active switching target across a silent reconnect teardown
-  /// so the first live state poll can finish or clear the switch.
+  /// so the first live state poll can finish or clear the switch. Pending
+  /// local tab-creation placeholders have no muxer id and cannot be reattached
+  /// over SSH, so they are cleared instead.
   void prepareForSilentReconnect() {
+    if (_switchingTabId != null && isPendingTerminalTabId(_switchingTabId!)) {
+      clear(notify: false);
+      return;
+    }
     _isCreatingTab = false;
     _awaitingSwitchRedraw = false;
     _initialTabRedraw = false;
