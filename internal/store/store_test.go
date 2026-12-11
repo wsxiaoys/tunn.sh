@@ -272,6 +272,19 @@ func TestInvalidMembersWarn(t *testing.T) {
 	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"box"`) || !strings.Contains(s.Warnings()[1], "no device") {
 		t.Errorf("warnings = %q", s.Warnings())
 	}
+
+	// A room with only a paired app key (no ssh device) also warns on load.
+	dirApp := t.TempDir()
+	ak := newKey(t)
+	os.WriteFile(filepath.Join(dirApp, RoomFile("app-only-01")), []byte(`{"id":"app-only-01","members":[
+		{"name":"iphone","key":"`+ak+`","kind":"app"}]}`), 0o600)
+	sApp, err := Open(dirApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sApp.Warnings()) != 1 || !strings.Contains(sApp.Warnings()[0], "no device") {
+		t.Errorf("app-only room warnings = %q", sApp.Warnings())
+	}
 }
 
 // A device (a paired app) is not a node, persists, and is named after its
@@ -307,5 +320,53 @@ func TestDevices(t *testing.T) {
 	}
 	if _, m, ok, _ := s2.Lookup(dk); !ok || m.Kind != KindApp || m.Name != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", m)
+	}
+}
+
+// A room must always keep at least one KindSSH device: paired KindApp keys are
+// access-only and cannot substitute for the last SSH admin key on remove or
+// demote, whereas removing a KindApp key while a KindSSH key remains is allowed.
+func TestLastSSHDeviceProtectedWithAppPresent(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminName := room.Members[0].Name
+	if _, err := s.AddDevice(room.ID, newKey(t), "iphone"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Removing the last KindSSH key fails even though a KindApp key exists.
+	if _, err := s.RemoveMember(room.ID, adminName); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("RemoveMember(last ssh with app present) = %v, want ErrLastDevice", err)
+	}
+	// Demoting the last KindSSH key to node-only fails.
+	if _, err := s.UpdateMember(room.ID, adminName, adminName, Access{Node: true}); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("UpdateMember(last ssh -> node-only) = %v, want ErrLastDevice", err)
+	}
+	// Demoting the last KindSSH key to KindApp also fails.
+	if _, err := s.UpdateMember(room.ID, adminName, adminName, Access{Kind: KindApp}); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("UpdateMember(last ssh -> app) = %v, want ErrLastDevice", err)
+	}
+
+	// Removing the KindApp key while a KindSSH key remains succeeds.
+	if _, err := s.RemoveMember(room.ID, "iphone"); err != nil {
+		t.Fatalf("RemoveMember(app) = %v, want nil", err)
+	}
+
+	// Adding a second KindSSH key allows removing or demoting the first.
+	if _, err := s.AddMember(room.ID, newKey(t), "backup-ssh", Access{Kind: KindSSH}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateMember(room.ID, adminName, adminName, Access{Kind: KindApp}); err != nil {
+		t.Fatalf("UpdateMember(ssh -> app with second ssh present) = %v, want nil", err)
+	}
+	if _, err := s.RemoveMember(room.ID, "backup-ssh"); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("RemoveMember(remaining last ssh) = %v, want ErrLastDevice", err)
 	}
 }

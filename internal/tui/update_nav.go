@@ -41,7 +41,8 @@ func memberByKey(r store.Room, key string) (store.Member, bool) {
 
 func (m Model) nodes() []store.Member { return m.room.Nodes() }
 
-// devices lists the room's devices (yours first): the keys that manage it.
+// devices lists the room's devices (yours first): ssh keys (which manage the
+// room) and paired apps (access-only).
 
 func (m Model) devices() []store.Member {
 	var out []store.Member

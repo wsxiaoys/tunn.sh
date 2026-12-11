@@ -129,24 +129,24 @@ func prepareUpdateMember(newName string, a Access) (updateMemberInput, error) {
 
 // updateMember renames the member called name to in.newName and sets its
 // access. A member that is neither a node nor a device is refused (use
-// removeMember); the room must keep at least one device.
+// removeMember); the room must keep at least one ssh device key.
 func (r *Room) updateMember(name string, in updateMemberInput) (Member, roomDelta, error) {
-	idx, devices := -1, 0
+	idx, sshDevices := -1, 0
 	for i, m := range r.Members {
 		if m.Name == name {
 			idx = i
 		} else if m.Name == in.newName {
 			return Member{}, roomDelta{}, ErrNameTaken
 		}
-		if m.Kind != "" {
-			devices++
+		if m.Kind == KindSSH {
+			sshDevices++
 		}
 	}
 	if idx < 0 {
 		return Member{}, roomDelta{}, ErrNoMember
 	}
 	old := r.Members[idx]
-	if old.Kind != "" && in.access.Kind == "" && devices == 1 {
+	if old.Kind == KindSSH && in.access.Kind != KindSSH && sshDevices == 1 {
 		return Member{}, roomDelta{}, ErrLastDevice
 	}
 	m := old
@@ -170,23 +170,23 @@ func (r *Room) setNote(name, note string) (Member, roomDelta, error) {
 	return m, roomDelta{changed: true}, nil
 }
 
-// removeMember revokes the member called name. The last device cannot be
-// removed (close the room instead).
+// removeMember revokes the member called name. The last ssh device key cannot
+// be removed (close the room instead).
 func (r *Room) removeMember(name string) (Member, roomDelta, error) {
-	idx, devices := -1, 0
+	idx, sshDevices := -1, 0
 	for i, m := range r.Members {
 		if m.Name == name {
 			idx = i
 		}
-		if m.Kind != "" {
-			devices++
+		if m.Kind == KindSSH {
+			sshDevices++
 		}
 	}
 	if idx < 0 {
 		return Member{}, roomDelta{}, ErrNoMember
 	}
 	m := r.Members[idx]
-	if m.Kind != "" && devices == 1 {
+	if m.Kind == KindSSH && sshDevices == 1 {
 		return Member{}, roomDelta{}, ErrLastDevice
 	}
 	r.Members = slices.Delete(r.Members, idx, idx+1)

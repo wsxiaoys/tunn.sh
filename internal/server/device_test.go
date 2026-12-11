@@ -143,8 +143,9 @@ func (d *deviceServer) run(t *testing.T, c *gossh.Client, cmd string) (string, s
 	return out.String(), errb.String(), code
 }
 
-// A paired app may use the client surface of the SSH front door — the TUI and
-// the discovery and dial commands — but not the node and onboarding commands.
+// A paired app is access-only: it may use the client surface of the SSH front
+// door — discovery, dial, and push commands — but not the room TUI or the node
+// and onboarding commands.
 func TestDeviceCommands(t *testing.T) {
 	t.Parallel()
 	d := newDeviceServer(t)
@@ -168,14 +169,14 @@ func TestDeviceCommands(t *testing.T) {
 		t.Fatalf("help = %d, %q", code, out)
 	}
 	// punch, relay and diag reach their handler: a node without that stream
-	// kind is refused by the handler (exit 1), not by the device gate, and a
+	// kind is refused by the handler (exit 1), not by the app gate, and a
 	// usage error is the handler's own exit 2.
 	for _, cmd := range []string{"punch gpu", "relay gpu", "diag gpu"} {
-		if _, stderr, _ := d.run(t, c, cmd); strings.Contains(stderr, "this key is a device") {
-			t.Errorf("%s refused at the device gate: %q", cmd, stderr)
+		if _, stderr, _ := d.run(t, c, cmd); strings.Contains(stderr, "this key is a paired app") {
+			t.Errorf("%s refused at the app gate: %q", cmd, stderr)
 		}
 	}
-	if _, stderr, code := d.run(t, c, "punch"); code != 2 || strings.Contains(stderr, "this key is a device") {
+	if _, stderr, code := d.run(t, c, "punch"); code != 2 || strings.Contains(stderr, "this key is a paired app") {
 		t.Errorf("punch with no args = %d, %q; want the handler's usage error", code, stderr)
 	}
 	// signal reads requests until EOF: closing stdin ends it with 0.
@@ -183,14 +184,14 @@ func TestDeviceCommands(t *testing.T) {
 		t.Errorf("signal = %d, %q", code, stderr)
 	}
 
-	// A device may open the TUI: over a non-pty shell it prints the help.
-	if out, stderr, code := d.run(t, c, ""); code != 0 || !strings.Contains(out, "tunn.sh") {
-		t.Errorf("device TUI = %d, %q, stderr %q; want the TUI (help over a non-pty shell)", code, out, stderr)
+	// A paired app may not open the room TUI (empty args / shell).
+	if out, stderr, code := d.run(t, c, ""); code != 1 || out != "" || !strings.Contains(stderr, "access-only") || !strings.Contains(stderr, "cannot open the room TUI") {
+		t.Errorf("app TUI = %d, %q, stderr %q; want exit 1 with access-only TUI refusal", code, out, stderr)
 	}
 	for _, cmd := range []string{"connect", "download linux/amd64", "install", "skill", "sync linux/amd64"} {
 		out, stderr, code := d.run(t, c, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, "this key is a paired app (app-ios); it may not run") {
-			t.Errorf("%q = %d, stdout %q, stderr %q; want refused", cmd, code, out, stderr)
+		if code != 1 || out != "" || !strings.Contains(stderr, "this key is a paired app (app-ios); it may not run") || strings.Contains(stderr, "open the TUI") {
+			t.Errorf("%q = %d, stdout %q, stderr %q; want refused without mentioning TUI access", cmd, code, out, stderr)
 		}
 	}
 }

@@ -81,10 +81,10 @@ class RelayConfig {
 }
 
 /// The app's own SSH identity: an Ed25519 keypair generated on first launch and
-/// kept in the macOS Keychain. The same key authenticates both relay hops (the
-/// outer SSH to `tunn.sh` and the inner SSH to each node's embedded server), so
-/// it is enrolled once, as an `admin` key, exactly like the desktop client's
-/// first `ssh tunn.sh` setup.
+/// kept in the platform Keychain/Keystore. The same key authenticates both
+/// relay hops (the outer SSH to `tunn.sh` and the inner SSH to each node's
+/// embedded server) and is enrolled once via pairing as an access-only `app`
+/// device key (cannot open the room TUI or administer the room).
 class RoomIdentity {
   const RoomIdentity({
     required this.privateKeyPem,
