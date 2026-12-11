@@ -141,7 +141,7 @@ type sshCLI struct {
 	// fallback stream is then marked to open the resume stream kind and offered
 	// without reading the node's banner (a resume caller speaks first, and the
 	// node never speaks first on a resume stream).
-	resumeFallback bool
+	resumeFallback atomic.Bool
 
 	// signal configures the caller-side `_signal` proxy client. Zero value uses
 	// production defaults.
@@ -160,7 +160,7 @@ func (t *sshCLI) readinessTimeout() time.Duration {
 }
 
 // SetResumeFallback implements resumeFallbackTransport.
-func (t *sshCLI) SetResumeFallback(v bool) { t.resumeFallback = v }
+func (t *sshCLI) SetResumeFallback(v bool) { t.resumeFallback.Store(v) }
 
 // newSSHCLI builds the desktop transport from a Config.
 func newSSHCLI(cfg Config, port string) *sshCLI {
@@ -277,7 +277,7 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 	go func() { _ = cmd.Wait(); close(waited) }()
 	p := &process{cmd: cmd}
 	br := bufio.NewReader(pr)
-	if !t.resumeFallback {
+	if !t.resumeFallback.Load() {
 		timeout := t.readinessTimeout()
 		if !t.skipPipeDeadline {
 			_ = pr.SetReadDeadline(time.Now().Add(timeout))
@@ -368,7 +368,7 @@ func (t *sshCLI) baseArgsFor(goos string, batch bool) []string {
 func (t *sshCLI) relayArgs() []string {
 	host, _ := splitRelay(t.relay)
 	dest := t.target
-	if t.resumeFallback {
+	if t.resumeFallback.Load() {
 		dest = proto.ResumeTargetPrefix + dest
 	}
 	return append(t.baseArgs(false), "-W", dest+":"+t.port, host)

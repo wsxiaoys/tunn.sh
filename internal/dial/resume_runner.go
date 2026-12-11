@@ -190,6 +190,7 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 			r.dbg("resume: hedged reattach over %s", w.kind)
 			r.setPathTier(pathRelay)
 			r.clearActiveDirect()
+			r.rebindNeeded.Store(true)
 			r.reportRoute(w)
 			r.kickUpgrade()
 		}
@@ -233,6 +234,7 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 		r.dbg("resume: hedged reattach over relay")
 		r.setPathTier(pathRelay)
 		r.clearActiveDirect()
+		r.rebindNeeded.Store(true)
 		r.reportRoute(w)
 		r.kickUpgrade()
 	}
