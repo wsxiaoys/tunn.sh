@@ -56,6 +56,34 @@ final class VtCellOffset {
   String toString() => 'VtCellOffset($x, $y)';
 }
 
+/// A vertical scroll gesture or pointer-scroll event observed while the
+/// terminal is displaying the alternate screen buffer.
+@immutable
+final class VtAlternateScrollEvent {
+  const VtAlternateScrollEvent({required this.rows, required this.cell});
+
+  /// Signed whole cell rows of scroll travel. Positive moves toward older
+  /// content (wheel up / arrow up); negative moves toward newer content
+  /// (wheel down / arrow down).
+  final int rows;
+
+  /// 0-based viewport cell offset under the pointer when the scroll occurred.
+  final VtCellOffset cell;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VtAlternateScrollEvent &&
+          other.rows == rows &&
+          other.cell == cell;
+
+  @override
+  int get hashCode => Object.hash(rows, cell);
+
+  @override
+  String toString() => 'VtAlternateScrollEvent(rows: $rows, cell: $cell)';
+}
+
 /// A tappable target resolved at a viewport cell.
 @immutable
 sealed class VtTapTarget {
@@ -181,6 +209,7 @@ class VtTerminalView extends StatefulWidget {
     this.onTapUrl,
     this.onTapFilePath,
     this.onTapUp,
+    this.onAlternateScroll,
     this.tapTargetResolver,
     this.selectionContextMenuItemsBuilder,
   });
@@ -326,6 +355,10 @@ class VtTerminalView extends StatefulWidget {
   /// [VtCellOffset].
   final void Function(TapUpDetails details, VtCellOffset cell)? onTapUp;
 
+  /// Invoked when a vertical drag or pointer scroll produces one or more whole
+  /// cell rows of travel while the terminal is on the alternate screen buffer.
+  final void Function(VtAlternateScrollEvent event)? onAlternateScroll;
+
   /// Optional custom tap-target resolver. When `null`, [VtTerminalView] falls
   /// back to reading OSC 8 `hyperlinkUri` from [terminal].
   final VtTapTargetResolver? tapTargetResolver;
@@ -382,6 +415,13 @@ class VtTerminalViewState extends State<VtTerminalView> {
   bool _renderHoldActive = false;
   void Function(bool held)? _previousOnRenderHold;
   void Function(bool held)? _installedOnRenderHold;
+  final Set<int> _activePointers = <int>{};
+  int? _altScrollPointer;
+  double _altScrollPixelRemainder = 0.0;
+
+  bool get _isUsingAltBuffer =>
+      !widget.terminal.isDisposed &&
+      widget.terminal.activeScreen == TerminalScreen.alternate;
 
   _VtViewportRenderBox? get _renderBox =>
       _viewportKey.currentContext?.findRenderObject() as _VtViewportRenderBox?;
@@ -545,6 +585,9 @@ class VtTerminalViewState extends State<VtTerminalView> {
       _stickToBottom = true;
       _longPressActive = false;
       _longPressLocalPosition = null;
+      _activePointers.clear();
+      _altScrollPointer = null;
+      _altScrollPixelRemainder = 0.0;
       _resetHandleDrag(notify: false);
       _selectionToolbarTimer?.cancel();
       SchedulerBinding.instance.addPostFrameCallback((_) {
@@ -930,6 +973,8 @@ class VtTerminalViewState extends State<VtTerminalView> {
     _stopAutoScroll();
     _longPressActive = true;
     _longPressLocalPosition = details.localPosition;
+    _altScrollPointer = null;
+    _altScrollPixelRemainder = 0.0;
     _selectionToolbarTimer?.cancel();
     _hideSelectionToolbar();
     _selectionGesture.reset();
@@ -1719,6 +1764,77 @@ class VtTerminalViewState extends State<VtTerminalView> {
     }
   }
 
+  void _handlePointerDown(PointerDownEvent event) {
+    _activePointers.add(event.pointer);
+    if (_activePointers.length == 1) {
+      _altScrollPointer = event.pointer;
+      _altScrollPixelRemainder = 0.0;
+    } else {
+      // Multi-touch (e.g. pinch-to-zoom): abandon alternate-screen scroll.
+      _altScrollPointer = null;
+      _altScrollPixelRemainder = 0.0;
+    }
+  }
+
+  void _handlePointerMove(PointerMoveEvent event) {
+    if (event.pointer != _altScrollPointer) {
+      return;
+    }
+    if (_longPressActive || _draggingHandle) {
+      _altScrollPointer = null;
+      _altScrollPixelRemainder = 0.0;
+      return;
+    }
+    _emitAlternateScrollDelta(event.delta.dy, event.localPosition);
+  }
+
+  void _handlePointerUp(PointerUpEvent event) {
+    _activePointers.remove(event.pointer);
+    if (event.pointer == _altScrollPointer) {
+      _altScrollPointer = null;
+      _altScrollPixelRemainder = 0.0;
+    }
+  }
+
+  void _handlePointerCancel(PointerCancelEvent event) {
+    _handleLongPressCancel();
+    _activePointers.remove(event.pointer);
+    if (event.pointer == _altScrollPointer) {
+      _altScrollPointer = null;
+      _altScrollPixelRemainder = 0.0;
+    }
+  }
+
+  void _handlePointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) {
+      return;
+    }
+    _emitAlternateScrollDelta(-event.scrollDelta.dy, event.localPosition);
+  }
+
+  void _emitAlternateScrollDelta(double deltaY, Offset localPosition) {
+    final callback = widget.onAlternateScroll;
+    if (callback == null || !_isUsingAltBuffer || deltaY == 0.0) {
+      return;
+    }
+    final cellHeight = _painter.cellSize.height;
+    if (cellHeight <= 0) {
+      return;
+    }
+    _altScrollPixelRemainder += deltaY;
+    final rows = (_altScrollPixelRemainder / cellHeight).truncate();
+    if (rows == 0) {
+      return;
+    }
+    _altScrollPixelRemainder -= rows * cellHeight;
+    callback(
+      VtAlternateScrollEvent(
+        rows: rows,
+        cell: localPositionToCell(localPosition),
+      ),
+    );
+  }
+
   ViewportScrollbar _readScrollbar() => _viewport.scrollbar;
 
   @override
@@ -1813,7 +1929,11 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
     child = Listener(
       behavior: HitTestBehavior.translucent,
-      onPointerCancel: (_) => _handleLongPressCancel(),
+      onPointerDown: _handlePointerDown,
+      onPointerMove: _handlePointerMove,
+      onPointerUp: _handlePointerUp,
+      onPointerCancel: _handlePointerCancel,
+      onPointerSignal: _handlePointerSignal,
       child: child,
     );
 

@@ -112,12 +112,15 @@ class TerminalSurface extends StatefulWidget {
 }
 
 class _TerminalSurfaceState extends State<TerminalSurface> {
+  static const _wheelNotchRows = 3;
+
   GlobalKey<VtTerminalViewState> _terminalViewKey =
       GlobalKey<VtTerminalViewState>();
   final ScrollController _horizontalScrollController = ScrollController();
   final _pinchPointers = <int, Offset>{};
   double? _pinchStartDistance;
   double? _pinchStartFontSize;
+  int _wheelRowRemainder = 0;
 
   @override
   void initState() {
@@ -139,6 +142,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       // previous session's VtTerminal is never dereferenced by the old
       // render box during build().
       _terminalViewKey = GlobalKey<VtTerminalViewState>();
+      _wheelRowRemainder = 0;
       WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
     }
   }
@@ -263,6 +267,74 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     return false;
   }
 
+  bool _tryForwardMouseWheel(VtAlternateScrollEvent event) {
+    if (!_mouseForwardingActive) {
+      _wheelRowRemainder = 0;
+      return false;
+    }
+    _wheelRowRemainder += event.rows;
+    final notches = _wheelRowRemainder ~/ _wheelNotchRows;
+    if (notches == 0) {
+      return true;
+    }
+    _wheelRowRemainder -= notches * _wheelNotchRows;
+
+    final terminal = widget.session.terminal;
+    final button = notches > 0 ? 64 : 65;
+    final col = event.cell.x + 1;
+    final row = event.cell.y + 1;
+    final count = notches.abs();
+    if (terminal.isModeEnabled(TerminalMode.mouseFormatSgr)) {
+      final report = Uint8List.fromList(
+        utf8.encode('\x1b[<$button;$col;${row}M'),
+      );
+      for (var i = 0; i < count; i++) {
+        widget.session.sendInputBytes(report);
+      }
+      return true;
+    }
+    if (col <= 223 && row <= 223) {
+      final report = Uint8List.fromList([
+        0x1B,
+        0x5B,
+        0x4D,
+        32 + button,
+        32 + col,
+        32 + row,
+      ]);
+      for (var i = 0; i < count; i++) {
+        widget.session.sendInputBytes(report);
+      }
+    }
+    return true;
+  }
+
+  void _handleAlternateScroll(VtAlternateScrollEvent event) {
+    if (event.rows == 0) {
+      return;
+    }
+    if (_tryForwardMouseWheel(event)) {
+      return;
+    }
+    final terminal = widget.session.terminal;
+    if (terminal.isDisposed ||
+        terminal.activeScreen != TerminalScreen.alternate ||
+        !terminal.isModeEnabled(TerminalMode.mouseAlternateScroll)) {
+      return;
+    }
+    final appCursor = terminal.isModeEnabled(TerminalMode.cursorKeys);
+    final up = event.rows > 0;
+    final bytes = Uint8List.fromList(
+      appCursor
+          ? (up ? const [0x1B, 0x4F, 0x41] : const [0x1B, 0x4F, 0x42])
+          : (up ? const [0x1B, 0x5B, 0x41] : const [0x1B, 0x5B, 0x42]),
+    );
+    final count = event.rows.abs();
+    for (var i = 0; i < count; i++) {
+      widget.session.sendInputBytes(bytes);
+    }
+  }
+
   Future<void> _claimOrForwardPlainTextFilePath(
     Future<PlainTextFilePathClaim> Function(TerminalFilePathTarget target)
     claim,
@@ -368,6 +440,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               !widget.terminalMouseInput)
           ? null
           : _handleTapUp,
+      onAlternateScroll: _handleAlternateScroll,
       selectionContextMenuItemsBuilder: widget.onCommentSelection == null
           ? null
           : (defaultItems, selectedText, clearSelection) {

@@ -56,6 +56,7 @@ export 'src/terminal_text_style.dart' show TerminalStyle;
 export 'src/terminal_theme.dart' show TerminalTheme;
 export 'src/terminal_view.dart'
     show
+        VtAlternateScrollEvent,
         VtCellOffset,
         VtFilePathTapTarget,
         VtSelectionContextMenuItemsBuilder,
