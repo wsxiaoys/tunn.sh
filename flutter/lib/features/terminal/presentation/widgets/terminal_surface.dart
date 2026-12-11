@@ -44,6 +44,7 @@ class TerminalSurface extends StatefulWidget {
     this.onTapFilePath,
     this.onClaimPlainTextFilePath,
     this.onInvalidateTapResolution,
+    this.onCommentSelection,
     super.key,
   });
 
@@ -95,6 +96,10 @@ class TerminalSurface extends StatefulWidget {
   /// supersede an in-flight plain-text path claim without running full
   /// [onTapTerminal] focus/keyboard side effects.
   final VoidCallback? onInvalidateTapResolution;
+
+  /// Invoked when the user taps `Comment` in the terminal text-selection
+  /// context menu, carrying the trimmed selected text.
+  final ValueChanged<String>? onCommentSelection;
 
   @override
   State<TerminalSurface> createState() => _TerminalSurfaceState();
@@ -356,6 +361,24 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               !widget.terminalMouseInput)
           ? null
           : _handleTapUp,
+      selectionContextMenuItemsBuilder: widget.onCommentSelection == null
+          ? null
+          : (defaultItems, selectedText, clearSelection) {
+              final quote = selectedText.trim();
+              if (quote.isEmpty) {
+                return defaultItems;
+              }
+              return <ContextMenuButtonItem>[
+                ContextMenuButtonItem(
+                  label: 'Comment',
+                  onPressed: () {
+                    clearSelection();
+                    widget.onCommentSelection!(quote);
+                  },
+                ),
+                ...defaultItems,
+              ];
+            },
       theme: appTheme.toVtTheme(),
       textStyle: textStyle,
       padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),

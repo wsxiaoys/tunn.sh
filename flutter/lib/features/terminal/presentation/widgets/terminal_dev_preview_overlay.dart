@@ -61,7 +61,10 @@ Future<bool> showTerminalDevPreview({
   VoidCallback? onReload,
   VoidCallback? onFloat,
   VoidCallback? onOpenInBrowser,
-  FutureOr<bool> Function(List<TerminalDevPreviewComment> comments)?
+  FutureOr<bool> Function(
+    List<TerminalDevPreviewComment> comments, {
+    String? summary,
+  })?
   onSendComments,
   Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot,
   ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
@@ -113,7 +116,10 @@ class TerminalDevPreviewPage extends StatelessWidget {
   final VoidCallback? onReload;
   final VoidCallback? onFloat;
   final VoidCallback? onOpenInBrowser;
-  final FutureOr<bool> Function(List<TerminalDevPreviewComment> comments)?
+  final FutureOr<bool> Function(
+    List<TerminalDevPreviewComment> comments, {
+    String? summary,
+  })?
   onSendComments;
   final Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot;
   final ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged;
@@ -211,6 +217,9 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   static const Key sendCommentsPillKey = Key(
     'terminal_dev_preview_send_comments',
   );
+  static const Key commentsSummaryFieldKey = Key(
+    'terminal_dev_preview_comments_summary',
+  );
 
   static Key commentRemoveKeyFor(String id) =>
       Key('terminal_dev_preview_comment_remove_$id');
@@ -258,7 +267,10 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   /// Invoked when the user sends queued inline comments to the terminal agent.
   /// Returns `true` when delivery succeeded so the overlay clears the queue, or
   /// `false` to preserve the queued comments on failure.
-  final FutureOr<bool> Function(List<TerminalDevPreviewComment> comments)?
+  final FutureOr<bool> Function(
+    List<TerminalDevPreviewComment> comments, {
+    String? summary,
+  })?
   onSendComments;
 
   /// Optional callback invoked when the user taps the Screenshot markup button
@@ -288,6 +300,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   late bool _commentsTrayOpen;
   String? _highlightedElementSelector;
   late final TextEditingController _commentController;
+  final TextEditingController _summaryController = TextEditingController();
   int _nextCommentSeq = 1;
   Timer? _elementPickerTimer;
   bool _pollingPickedElement = false;
@@ -338,6 +351,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       unawaited(widget.bridge!.setElementPickerEnabled(false));
     }
     _commentController.dispose();
+    _summaryController.dispose();
     super.dispose();
   }
 
@@ -575,6 +589,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       _comments = _comments.where((item) => item.id != id).toList();
       if (_comments.isEmpty) {
         _commentsTrayOpen = false;
+        _summaryController.clear();
       }
     });
     _notifyCommentsChanged();
@@ -602,6 +617,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     setState(() {
       _comments = <TerminalDevPreviewComment>[];
       _commentsTrayOpen = false;
+      _summaryController.clear();
     });
     _notifyCommentsChanged();
   }
@@ -656,8 +672,9 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       _sendingComments = true;
     });
     var sent = false;
+    final summary = _summaryController.text;
     try {
-      sent = await callback(payload);
+      sent = await callback(payload, summary: summary);
     } catch (_) {
       sent = false;
     } finally {
@@ -670,6 +687,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
             _activeDraft = null;
             _highlightedElementSelector = null;
             _commentController.clear();
+            _summaryController.clear();
           }
         });
         if (sent) {
@@ -805,6 +823,9 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                       onEditComment: _editComment,
                       onClearAll: _clearAllComments,
                       onSendComments: _sendQueuedComments,
+                      summaryController: _summaryController,
+                      summaryFieldKey:
+                          TerminalDevPreviewOverlay.commentsSummaryFieldKey,
                       trayKey: TerminalDevPreviewOverlay.commentsTrayKey,
                       sendButtonKey:
                           TerminalDevPreviewOverlay.sendCommentsPillKey,

@@ -33,6 +33,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_p
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
@@ -134,6 +135,35 @@ class TerminalPage extends StatefulWidget {
   /// How long a captured screenshot remains armed on the upload keycap.
   final Duration recentScreenshotTtl;
 
+  static const Key tuiCommentPopoverKey = Key(
+    'terminal_tui_inline_comment_popover',
+  );
+  static const Key tuiCommentInputKey = Key(
+    'terminal_tui_inline_comment_input',
+  );
+  static const Key tuiCommentSubmitKey = Key(
+    'terminal_tui_inline_comment_submit',
+  );
+  static const Key tuiCommentSendButtonKey = Key(
+    'terminal_tui_inline_comment_send',
+  );
+  static const Key tuiCommentsTrayKey = Key('terminal_tui_comments_tray');
+  static const Key tuiCommentsTraySendButtonKey = Key(
+    'terminal_tui_comments_tray_send',
+  );
+  static const Key tuiCommentsTrayClearButtonKey = Key(
+    'terminal_tui_comments_tray_clear',
+  );
+  static const Key tuiCommentsSummaryFieldKey = Key(
+    'terminal_tui_comments_summary',
+  );
+
+  static Key tuiCommentRemoveKeyFor(String id) =>
+      Key('terminal_tui_comment_remove_$id');
+
+  static Key tuiCommentEditKeyFor(String id) =>
+      Key('terminal_tui_comment_edit_$id');
+
   @override
   State<TerminalPage> createState() => _TerminalPageState();
 }
@@ -186,6 +216,12 @@ class _TerminalPageState extends State<TerminalPage>
   MaterialPageRoute<bool>? _devPreviewRoute;
   bool _minimizingDevPreview = false;
   bool _sendingDevPreviewComments = false;
+  final Map<String, List<TerminalInlineComment>> _tuiCommentsByScope =
+      <String, List<TerminalInlineComment>>{};
+  int _nextTuiCommentSeq = 1;
+  TerminalInlineCommentDraft? _activeTuiCommentDraft;
+  final TextEditingController _tuiCommentController = TextEditingController();
+  bool _tuiCommentsTrayOpen = false;
 
   TerminalDevPreviewSession? get _devPreviewSession =>
       _devPreviewSessionNotifier?.value;
@@ -315,6 +351,7 @@ class _TerminalPageState extends State<TerminalPage>
     _scrollToBottomSignal.dispose();
     _terminalScrollController.dispose();
     _composeController.dispose();
+    _tuiCommentController.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -425,6 +462,8 @@ class _TerminalPageState extends State<TerminalPage>
       _dismissedWhileBlockedScopeKey = null;
       _dismissNextBlockedPill();
       _wasActiveTabBlocked = false;
+      _tuiCommentsTrayOpen = false;
+      _activeTuiCommentDraft = null;
       _draftBinder.clearActiveScope();
       return;
     }
@@ -464,6 +503,13 @@ class _TerminalPageState extends State<TerminalPage>
     _lastScopeKey = scopeKey;
     if (scopeChanged || active != _focusedSession) {
       _tapResolutionGeneration += 1;
+      if (_tuiCommentsTrayOpen || _activeTuiCommentDraft != null) {
+        setState(() {
+          _tuiCommentsTrayOpen = false;
+          _activeTuiCommentDraft = null;
+          _tuiCommentController.clear();
+        });
+      }
     }
     if (scopeChanged || sessionChanged || !blocked) {
       _dismissedWhileBlockedScopeKey = null;
@@ -897,8 +943,9 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   Future<bool> _sendDevPreviewComments(
-    List<TerminalDevPreviewComment> comments,
-  ) async {
+    List<TerminalDevPreviewComment> comments, {
+    String? summary,
+  }) async {
     if (_sendingDevPreviewComments) {
       return false;
     }
@@ -959,7 +1006,10 @@ class _TerminalPageState extends State<TerminalPage>
       }
       final prompt = session
           .copyWith(comments: comments)
-          .formatAgentCommentsPrompt(uploadedScreenshotPaths: uploadedPaths);
+          .formatAgentCommentsPrompt(
+            uploadedScreenshotPaths: uploadedPaths,
+            summary: summary,
+          );
       _handleDevPreviewCommentsChanged(const <TerminalDevPreviewComment>[]);
       await _minimizeDevPreview();
       if (!mounted) {
@@ -1494,17 +1544,224 @@ class _TerminalPageState extends State<TerminalPage>
   bool _sendViewerCommentsPrompt(
     TerminalSessionController session,
     String prompt,
-    int commentCount,
-  ) {
+    int commentCount, {
+    bool clearDraft = true,
+  }) {
     if (!mounted || prompt.trim().isEmpty) {
       return false;
     }
-    _handleComposeSend(session, prompt);
+    _handleComposeSend(session, prompt, clearDraft: clearDraft);
     showTunnToast(
       context,
       'Sent $commentCount comment${commentCount == 1 ? '' : 's'} to agent',
     );
     return true;
+  }
+
+  List<TerminalInlineComment> _tuiCommentsForScope(String scopeKey) =>
+      _tuiCommentsByScope[scopeKey] ?? const <TerminalInlineComment>[];
+
+  void _openTuiCommentSelection(String selectedText) {
+    final quote = selectedText.trim();
+    if (quote.isEmpty) {
+      return;
+    }
+    setState(() {
+      _activeTuiCommentDraft = TerminalInlineCommentDraft(
+        kind: TerminalInlineCommentKind.quote,
+        targetLabel: compactTerminalInlineDraftLabel(quote),
+        anchor: 'Terminal output',
+        snippet: quote,
+      );
+      _tuiCommentsTrayOpen = false;
+      _tuiCommentController.clear();
+    });
+  }
+
+  void _openTuiCommentsTray() {
+    final active = widget.workspace.activeSession;
+    if (active == null) {
+      return;
+    }
+    final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(active);
+    if (_tuiCommentsForScope(scopeKey).isEmpty) {
+      return;
+    }
+    _dismissKeyboard();
+    setState(() {
+      _tuiCommentsTrayOpen = true;
+      _activeTuiCommentDraft = null;
+    });
+  }
+
+  void _closeTuiCommentsTray() {
+    if (!_tuiCommentsTrayOpen) {
+      return;
+    }
+    setState(() {
+      _tuiCommentsTrayOpen = false;
+    });
+  }
+
+  void _cancelTuiCommentDraft() {
+    setState(() {
+      _activeTuiCommentDraft = null;
+      _tuiCommentController.clear();
+    });
+  }
+
+  void _editTuiComment(TerminalInlineComment item) {
+    setState(() {
+      _activeTuiCommentDraft = TerminalInlineCommentDraft(
+        kind: item.kind,
+        targetLabel: item.targetLabel,
+        anchor: item.anchor,
+        initialText: item.comment,
+        editingCommentId: item.id,
+        snippet: item.snippet,
+      );
+      _tuiCommentsTrayOpen = false;
+      _tuiCommentController
+        ..text = item.comment
+        ..selection = TextSelection.collapsed(offset: item.comment.length);
+    });
+  }
+
+  void _removeTuiComment(String scopeKey, String id) {
+    final existing = _tuiCommentsByScope[scopeKey];
+    if (existing == null || existing.isEmpty) {
+      return;
+    }
+    final updated = existing.where((item) => item.id != id).toList();
+    setState(() {
+      if (updated.isEmpty) {
+        _tuiCommentsByScope.remove(scopeKey);
+        _tuiCommentsTrayOpen = false;
+      } else {
+        _tuiCommentsByScope[scopeKey] = updated;
+      }
+    });
+  }
+
+  void _clearAllTuiComments(String scopeKey) {
+    if (_tuiCommentsForScope(scopeKey).isEmpty) {
+      return;
+    }
+    setState(() {
+      _tuiCommentsByScope.remove(scopeKey);
+      _tuiCommentsTrayOpen = false;
+    });
+  }
+
+  void _commitTuiCommentDraft(
+    TerminalSessionController session, {
+    bool sendImmediately = false,
+  }) {
+    final draft = _activeTuiCommentDraft;
+    if (draft == null) {
+      return;
+    }
+    final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(session);
+    final trimmed = _tuiCommentController.text.trim();
+    final editingId = draft.editingCommentId;
+
+    if (sendImmediately && editingId == null) {
+      setState(() {
+        _activeTuiCommentDraft = null;
+        _tuiCommentController.clear();
+      });
+      if (trimmed.isEmpty) {
+        return;
+      }
+      final single = TerminalInlineComment(
+        id: 'comment-${_nextTuiCommentSeq++}',
+        kind: draft.kind,
+        targetLabel: draft.targetLabel,
+        anchor: draft.anchor,
+        comment: trimmed,
+        snippet: draft.snippet,
+      );
+      final prompt = formatTerminalOutputCommentsPrompt(
+        comments: <TerminalInlineComment>[single],
+      );
+      _sendViewerCommentsPrompt(session, prompt, 1, clearDraft: false);
+      return;
+    }
+
+    var shouldAutoOpenCompose = false;
+    List<TerminalInlineComment>? toSend;
+    setState(() {
+      final current = List<TerminalInlineComment>.of(
+        _tuiCommentsForScope(scopeKey),
+      );
+      if (trimmed.isNotEmpty) {
+        if (editingId != null) {
+          for (var i = 0; i < current.length; i++) {
+            if (current[i].id == editingId) {
+              current[i] = current[i].copyWith(comment: trimmed);
+              break;
+            }
+          }
+          _tuiCommentsByScope[scopeKey] = current;
+        } else {
+          current.add(
+            TerminalInlineComment(
+              id: 'comment-${_nextTuiCommentSeq++}',
+              kind: draft.kind,
+              targetLabel: draft.targetLabel,
+              anchor: draft.anchor,
+              comment: trimmed,
+              snippet: draft.snippet,
+            ),
+          );
+          _tuiCommentsByScope[scopeKey] = current;
+          if (!_effectiveInputLineMode(session)) {
+            final blocked = session.isActiveTabBlocked;
+            _inputLineMode = true;
+            _allowInputLineWhileBlocked = blocked;
+            _blockedScopeKey = blocked ? scopeKey : null;
+            shouldAutoOpenCompose = true;
+          }
+        }
+      }
+      _activeTuiCommentDraft = null;
+      _tuiCommentController.clear();
+      if (sendImmediately && current.isNotEmpty) {
+        toSend = List<TerminalInlineComment>.unmodifiable(current);
+      }
+    });
+
+    if (shouldAutoOpenCompose) {
+      _dismissKeyboard();
+    }
+    if (toSend != null) {
+      _sendQueuedTuiComments(session, scopeKey, payload: toSend);
+    }
+  }
+
+  void _sendQueuedTuiComments(
+    TerminalSessionController session,
+    String scopeKey, {
+    List<TerminalInlineComment>? payload,
+  }) {
+    final comments = payload ?? _tuiCommentsForScope(scopeKey);
+    if (comments.isEmpty) {
+      return;
+    }
+    final prompt = formatTerminalOutputCommentsPrompt(
+      comments: comments,
+      summary: _composeController.text,
+    );
+    final sent = _sendViewerCommentsPrompt(session, prompt, comments.length);
+    if (sent) {
+      setState(() {
+        _tuiCommentsByScope.remove(scopeKey);
+        _tuiCommentsTrayOpen = false;
+        _activeTuiCommentDraft = null;
+        _tuiCommentController.clear();
+        _composeController.clear();
+      });
+    }
   }
 
   Future<void> _openFilesPanel(
@@ -1652,10 +1909,16 @@ class _TerminalPageState extends State<TerminalPage>
     _focusTerminalIfDirect();
   }
 
-  void _handleComposeSend(TerminalSessionController session, String line) {
-    _draftBinder.deleteCurrentImmediately(
-      TerminalComposeDraftBinder.scopeKeyOf(session),
-    );
+  void _handleComposeSend(
+    TerminalSessionController session,
+    String line, {
+    bool clearDraft = true,
+  }) {
+    if (clearDraft) {
+      _draftBinder.deleteCurrentImmediately(
+        TerminalComposeDraftBinder.scopeKeyOf(session),
+      );
+    }
     _snapTerminalToBottom();
     // Send the line, then deliver Enter as a SEPARATE write a short moment
     // later. Some remote TUIs (e.g. Claude Code and other Ink/readline apps)
@@ -1734,153 +1997,279 @@ class _TerminalPageState extends State<TerminalPage>
                     !activeSession.isSwitchingTab &&
                     blockedTargets.isNotEmpty &&
                     widget.onSelectBlockedTarget != null;
+                final activeTuiComments = _tuiCommentsForScope(activeScopeKey);
+                final activeTuiDraft = _activeTuiCommentDraft;
+                final showTuiCommentsTray =
+                    _tuiCommentsTrayOpen &&
+                    activeTuiComments.isNotEmpty &&
+                    activeTuiDraft == null;
+                final dark = brightness == Brightness.dark;
                 return SafeArea(
-                  child: Column(
+                  child: Stack(
+                    fit: StackFit.expand,
                     children: [
-                      TerminalHeader(
-                        session: activeSession,
-                        palette: palette,
-                        brightness: brightness,
-                        onBack: () => Navigator.of(context).pop(),
-                        onOpenFiles: () =>
-                            unawaited(_openFilesPanel(activeSession)),
-                        onOpenTabs: () =>
-                            unawaited(_openTabSelector(activeSession)),
-                        onTapResuming: () => unawaited(
-                          _openRecoverySheet(
-                            activeSession,
-                            TerminalRecoveryMode.linkResuming,
-                          ),
-                        ),
-                        autoResize: widget.themeController.terminalAutoResize,
-                        onToggleAutoResize: () =>
-                            _handleAutoResizeToggle(activeSession),
-                        inputLineActive: inputLineActive,
-                        onToggleKeyboardCompose: _handleKeyboardComposeToggle,
-                      ),
-                      Expanded(
-                        child: TerminalPane(
-                          session: activeSession,
-                          palette: palette,
-                          brightness: brightness,
-                          fontFamily:
-                              widget.themeController.terminalFont.fontFamily,
-                          fontSize: widget.themeController.terminalFontSize,
-                          onFontSizeChanged: (fontSize) {
-                            unawaited(
-                              widget.themeController.setTerminalFontSize(
-                                fontSize,
+                      Column(
+                        children: [
+                          TerminalHeader(
+                            session: activeSession,
+                            palette: palette,
+                            brightness: brightness,
+                            onBack: () => Navigator.of(context).pop(),
+                            onOpenFiles: () =>
+                                unawaited(_openFilesPanel(activeSession)),
+                            onOpenTabs: () =>
+                                unawaited(_openTabSelector(activeSession)),
+                            onTapResuming: () => unawaited(
+                              _openRecoverySheet(
+                                activeSession,
+                                TerminalRecoveryMode.linkResuming,
                               ),
-                            );
-                          },
-                          terminalMouseInput:
-                              widget.themeController.terminalMouseInput,
-                          autoResize: widget.themeController.terminalAutoResize,
-                          keyboardRows:
-                              widget.themeController.terminalKeyboardRows,
-                          focusNode: _focusNode,
-                          scrollController: _terminalScrollController,
-                          scrollToBottomSignal: _scrollToBottomSignal,
-                          onScrollToBottom: _snapTerminalToBottom,
-                          composeController: _composeController,
-                          inputLineActive: inputLineActive,
-                          keyboardUp: keyboardUp,
-                          onTapTerminal: () {
-                            _tapResolutionGeneration += 1;
-                            activeSession.notifyFocus(force: true);
-                            if (!widget.workspace.floatingWindows.tucked &&
-                                widget.workspace.floatingWindows
-                                    .hasItemsForNode(activeSession.host.id)) {
-                              widget.workspace.floatingWindows.setTucked(true);
-                            }
-                            if (inputLineActive) {
-                              _dismissKeyboard();
-                            }
-                          },
-                          onTapUrl:
-                              widget.onOpenBrowserUrl == null &&
-                                  widget.devPreviewBridgeFactory == null
-                              ? null
-                              : _handleTerminalUrlTap,
-                          onTapFilePath: (target) => unawaited(
-                            _handleTerminalFilePathTap(activeSession, target),
+                            ),
+                            autoResize:
+                                widget.themeController.terminalAutoResize,
+                            onToggleAutoResize: () =>
+                                _handleAutoResizeToggle(activeSession),
+                            inputLineActive: inputLineActive,
+                            onToggleKeyboardCompose:
+                                _handleKeyboardComposeToggle,
                           ),
-                          onClaimPlainTextFilePath: (target) =>
-                              _claimPlainTextFilePathTap(activeSession, target),
-                          onInvalidateTapResolution: _invalidateTapResolution,
-                          onComposeSend: (line) =>
-                              _handleComposeSend(activeSession, line),
-                          onComposeInsert: (text) =>
-                              _handleComposeInsert(activeSession, text),
-                          onOpenTabs: () =>
-                              unawaited(_openTabSelector(activeSession)),
-                          onDismissKeyboard: _dismissKeyboard,
-                          onUpload: () =>
-                              unawaited(_handleUploadTap(activeSession)),
-                          hasRecentScreenshot: _recentScreenshotBytes != null,
-                          onUploadLongPress: () =>
-                              unawaited(_openUploadFlow(activeSession)),
-                          blockedTargets: blockedTargets,
-                          showNextBlockedPill: showNextBlockedPill,
-                          onSelectBlockedTarget:
-                              widget.onSelectBlockedTarget == null
-                              ? null
-                              : _handleSelectBlockedTarget,
-                          onDismissNextBlockedPill:
-                              _handleDismissNextBlockedPill,
-                          floatingItems: widget.workspace.floatingWindows
-                              .itemsForNode(activeSession.host.id),
-                          floatingDockEdge:
-                              widget.workspace.floatingWindows.edge,
-                          floatingVerticalFraction:
-                              widget.workspace.floatingWindows.verticalFraction,
-                          floatingTucked:
-                              widget.workspace.floatingWindows.tucked,
-                          onDockPositionChanged: (edge, fraction) =>
-                              widget.workspace.floatingWindows.setDockPosition(
-                                edge: edge,
-                                verticalFraction: fraction,
-                              ),
-                          onFloatingTuckedChanged:
-                              widget.workspace.floatingWindows.setTucked,
-                          onRestoreFloatingItem: (item) => unawaited(
-                            _restoreFloatingItem(activeSession, item),
-                          ),
-                          onOpenFloatingSwitcher: () =>
-                              unawaited(_openFloatingSwitcher(activeSession)),
-                          onDismissFloatingItem: (item) {
-                            widget.workspace.floatingWindows.removeItem(
-                              activeSession.host.id,
-                              item.id,
-                            );
-                            if (item.isDevPreview &&
-                                _devPreviewNodeId == activeSession.host.id) {
-                              _closeDevPreview(removeFloatingItem: false);
-                            }
-                          },
-                          onDismissFloatingItems: () {
-                            final nodeId = activeSession.host.id;
-                            final hadDevPreview = widget
-                                .workspace
-                                .floatingWindows
-                                .itemsForNode(nodeId)
-                                .any((item) => item.isDevPreview);
-                            widget.workspace.floatingWindows.clearNode(nodeId);
-                            if (hadDevPreview && _devPreviewNodeId == nodeId) {
-                              _closeDevPreview(removeFloatingItem: false);
-                            }
-                          },
-                          onComposeImageInserted: (bytes, mimeType, uri) =>
-                              unawaited(
-                                _handleComposeImageInserted(
+                          Expanded(
+                            child: TerminalPane(
+                              session: activeSession,
+                              palette: palette,
+                              brightness: brightness,
+                              fontFamily: widget
+                                  .themeController
+                                  .terminalFont
+                                  .fontFamily,
+                              fontSize: widget.themeController.terminalFontSize,
+                              onFontSizeChanged: (fontSize) {
+                                unawaited(
+                                  widget.themeController.setTerminalFontSize(
+                                    fontSize,
+                                  ),
+                                );
+                              },
+                              terminalMouseInput:
+                                  widget.themeController.terminalMouseInput,
+                              autoResize:
+                                  widget.themeController.terminalAutoResize,
+                              keyboardRows:
+                                  widget.themeController.terminalKeyboardRows,
+                              focusNode: _focusNode,
+                              scrollController: _terminalScrollController,
+                              scrollToBottomSignal: _scrollToBottomSignal,
+                              onScrollToBottom: _snapTerminalToBottom,
+                              composeController: _composeController,
+                              inputLineActive: inputLineActive,
+                              keyboardUp: keyboardUp,
+                              onTapTerminal: () {
+                                _tapResolutionGeneration += 1;
+                                activeSession.notifyFocus(force: true);
+                                if (!widget.workspace.floatingWindows.tucked &&
+                                    widget.workspace.floatingWindows
+                                        .hasItemsForNode(
+                                          activeSession.host.id,
+                                        )) {
+                                  widget.workspace.floatingWindows.setTucked(
+                                    true,
+                                  );
+                                }
+                                if (inputLineActive) {
+                                  _dismissKeyboard();
+                                }
+                              },
+                              onTapUrl:
+                                  widget.onOpenBrowserUrl == null &&
+                                      widget.devPreviewBridgeFactory == null
+                                  ? null
+                                  : _handleTerminalUrlTap,
+                              onTapFilePath: (target) => unawaited(
+                                _handleTerminalFilePathTap(
                                   activeSession,
-                                  bytes,
-                                  mimeType,
-                                  uri,
+                                  target,
                                 ),
                               ),
-                        ),
+                              onClaimPlainTextFilePath: (target) =>
+                                  _claimPlainTextFilePathTap(
+                                    activeSession,
+                                    target,
+                                  ),
+                              onInvalidateTapResolution:
+                                  _invalidateTapResolution,
+                              onComposeSend: (line) =>
+                                  _handleComposeSend(activeSession, line),
+                              onComposeInsert: (text) =>
+                                  _handleComposeInsert(activeSession, text),
+                              onOpenTabs: () =>
+                                  unawaited(_openTabSelector(activeSession)),
+                              onDismissKeyboard: _dismissKeyboard,
+                              onUpload: () =>
+                                  unawaited(_handleUploadTap(activeSession)),
+                              hasRecentScreenshot:
+                                  _recentScreenshotBytes != null,
+                              onUploadLongPress: () =>
+                                  unawaited(_openUploadFlow(activeSession)),
+                              blockedTargets: blockedTargets,
+                              showNextBlockedPill: showNextBlockedPill,
+                              onSelectBlockedTarget:
+                                  widget.onSelectBlockedTarget == null
+                                  ? null
+                                  : _handleSelectBlockedTarget,
+                              onDismissNextBlockedPill:
+                                  _handleDismissNextBlockedPill,
+                              floatingItems: widget.workspace.floatingWindows
+                                  .itemsForNode(activeSession.host.id),
+                              floatingDockEdge:
+                                  widget.workspace.floatingWindows.edge,
+                              floatingVerticalFraction: widget
+                                  .workspace
+                                  .floatingWindows
+                                  .verticalFraction,
+                              floatingTucked:
+                                  widget.workspace.floatingWindows.tucked,
+                              onDockPositionChanged: (edge, fraction) => widget
+                                  .workspace
+                                  .floatingWindows
+                                  .setDockPosition(
+                                    edge: edge,
+                                    verticalFraction: fraction,
+                                  ),
+                              onFloatingTuckedChanged:
+                                  widget.workspace.floatingWindows.setTucked,
+                              onRestoreFloatingItem: (item) => unawaited(
+                                _restoreFloatingItem(activeSession, item),
+                              ),
+                              onOpenFloatingSwitcher: () => unawaited(
+                                _openFloatingSwitcher(activeSession),
+                              ),
+                              onDismissFloatingItem: (item) {
+                                widget.workspace.floatingWindows.removeItem(
+                                  activeSession.host.id,
+                                  item.id,
+                                );
+                                if (item.isDevPreview &&
+                                    _devPreviewNodeId ==
+                                        activeSession.host.id) {
+                                  _closeDevPreview(removeFloatingItem: false);
+                                }
+                              },
+                              onDismissFloatingItems: () {
+                                final nodeId = activeSession.host.id;
+                                final hadDevPreview = widget
+                                    .workspace
+                                    .floatingWindows
+                                    .itemsForNode(nodeId)
+                                    .any((item) => item.isDevPreview);
+                                widget.workspace.floatingWindows.clearNode(
+                                  nodeId,
+                                );
+                                if (hadDevPreview &&
+                                    _devPreviewNodeId == nodeId) {
+                                  _closeDevPreview(removeFloatingItem: false);
+                                }
+                              },
+                              onComposeImageInserted: (bytes, mimeType, uri) =>
+                                  unawaited(
+                                    _handleComposeImageInserted(
+                                      activeSession,
+                                      bytes,
+                                      mimeType,
+                                      uri,
+                                    ),
+                                  ),
+                              onCommentSelection: _openTuiCommentSelection,
+                              queuedCommentCount: activeTuiComments.length,
+                              onOpenComments: _openTuiCommentsTray,
+                            ),
+                          ),
+                        ],
                       ),
+                      if (showTuiCommentsTray) ...[
+                        Positioned.fill(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: _closeTuiCommentsTray,
+                            child: ColoredBox(
+                              color: Colors.black.withValues(
+                                alpha: dark ? 0.36 : 0.16,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Align(
+                          alignment: Alignment.bottomCenter,
+                          child: TerminalInlineCommentsReviewTray(
+                            comments: activeTuiComments,
+                            palette: palette,
+                            brightness: brightness,
+                            sending: false,
+                            onCollapse: _closeTuiCommentsTray,
+                            onRemoveComment: (id) =>
+                                _removeTuiComment(activeScopeKey, id),
+                            onEditComment: _editTuiComment,
+                            onClearAll: () =>
+                                _clearAllTuiComments(activeScopeKey),
+                            onSendComments: () => _sendQueuedTuiComments(
+                              activeSession,
+                              activeScopeKey,
+                            ),
+                            summaryController: _composeController,
+                            summaryFieldKey:
+                                TerminalPage.tuiCommentsSummaryFieldKey,
+                            trayKey: TerminalPage.tuiCommentsTrayKey,
+                            sendButtonKey:
+                                TerminalPage.tuiCommentsTraySendButtonKey,
+                            clearAllKey:
+                                TerminalPage.tuiCommentsTrayClearButtonKey,
+                            removeKeyFor: TerminalPage.tuiCommentRemoveKeyFor,
+                            editKeyFor: TerminalPage.tuiCommentEditKeyFor,
+                          ),
+                        ),
+                      ],
+                      if (activeTuiDraft != null) ...[
+                        Positioned.fill(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: _cancelTuiCommentDraft,
+                            child: ColoredBox(
+                              color: Colors.black.withValues(
+                                alpha: dark ? 0.34 : 0.14,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Align(
+                          alignment: Alignment.bottomCenter,
+                          child: Padding(
+                            padding: EdgeInsets.fromLTRB(
+                              14,
+                              12,
+                              14,
+                              16 + MediaQuery.viewInsetsOf(context).bottom,
+                            ),
+                            child: TerminalInlineCommentPopover(
+                              draft: activeTuiDraft,
+                              controller: _tuiCommentController,
+                              palette: palette,
+                              brightness: brightness,
+                              sending: false,
+                              onCancel: _cancelTuiCommentDraft,
+                              onSaveComment: () =>
+                                  _commitTuiCommentDraft(activeSession),
+                              onSendToAgent: () => _commitTuiCommentDraft(
+                                activeSession,
+                                sendImmediately: true,
+                              ),
+                              popoverKey: TerminalPage.tuiCommentPopoverKey,
+                              inputKey: TerminalPage.tuiCommentInputKey,
+                              submitKey: TerminalPage.tuiCommentSubmitKey,
+                              sendButtonKey:
+                                  TerminalPage.tuiCommentSendButtonKey,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 );

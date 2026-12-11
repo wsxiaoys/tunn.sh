@@ -126,6 +126,7 @@ class TerminalDevPreviewSession {
   /// the active terminal agent.
   String formatAgentCommentsPrompt({
     Map<String, String> uploadedScreenshotPaths = const <String, String>{},
+    String? summary,
   }) {
     if (comments.isEmpty) {
       return 'Inline UI comments on $url: (none)';
@@ -153,7 +154,12 @@ class TerminalDevPreviewSession {
         }
       }
     }
-    return buffer.toString().trimRight();
+    final body = buffer.toString().trimRight();
+    final trimmedSummary = summary?.trim() ?? '';
+    if (trimmedSummary.isNotEmpty) {
+      return '$body\n\n$trimmedSummary';
+    }
+    return body;
   }
 }
 

@@ -163,6 +163,9 @@ class TerminalFileViewer extends StatefulWidget {
   static const Key clearCommentsButtonKey = Key(
     'terminal_file_viewer_clear_comments',
   );
+  static const Key commentsSummaryFieldKey = Key(
+    'terminal_file_viewer_comments_summary',
+  );
 
   static Key codeLineGutterKeyFor(int lineNumber) =>
       Key('terminal_file_viewer_code_line_$lineNumber');
@@ -266,6 +269,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   bool _commentsTrayOpen = false;
   bool _sendingComments = false;
   late final TextEditingController _commentController;
+  final TextEditingController _summaryController = TextEditingController();
   String _selectedText = '';
 
   TerminalFileKind get _kind => terminalFileKind(widget.name);
@@ -321,6 +325,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
           widget.initialCommentsTrayOpen && _comments.isNotEmpty;
       _selectedText = '';
       _commentController.text = widget.initialInlineDraft?.initialText ?? '';
+      _summaryController.clear();
       if (_scrollController.hasClients) {
         _scrollController.jumpTo(0);
       }
@@ -338,6 +343,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   void dispose() {
     _scrollController.dispose();
     _commentController.dispose();
+    _summaryController.dispose();
     super.dispose();
   }
 
@@ -514,6 +520,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _comments = _comments.where((item) => item.id != id).toList();
       if (_comments.isEmpty) {
         _commentsTrayOpen = false;
+        _summaryController.clear();
       }
     });
     _notifyCommentsChanged();
@@ -541,6 +548,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     setState(() {
       _comments = <TerminalInlineComment>[];
       _commentsTrayOpen = false;
+      _summaryController.clear();
     });
     _notifyCommentsChanged();
   }
@@ -621,6 +629,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     final prompt = formatTerminalViewerCommentsPrompt(
       displayPath: _displayPath,
       comments: payload,
+      summary: _summaryController.text,
     );
     setState(() => _sendingComments = true);
     var sent = false;
@@ -637,6 +646,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
             _commentsTrayOpen = false;
             _activeDraft = null;
             _commentController.clear();
+            _summaryController.clear();
           }
         });
         if (sent) {
@@ -839,6 +849,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                         onEditComment: _editComment,
                         onClearAll: _clearAllComments,
                         onSendComments: _sendQueuedComments,
+                        summaryController: _summaryController,
+                        summaryFieldKey:
+                            TerminalFileViewer.commentsSummaryFieldKey,
                         trayKey: TerminalFileViewer.commentsTrayKey,
                         sendButtonKey: TerminalFileViewer.sendCommentsButtonKey,
                         clearAllKey: TerminalFileViewer.clearCommentsButtonKey,
@@ -1141,6 +1154,9 @@ class TerminalDiffView extends StatefulWidget {
   static const Key clearCommentsButtonKey = Key(
     'terminal_diff_viewer_clear_comments',
   );
+  static const Key commentsSummaryFieldKey = Key(
+    'terminal_diff_viewer_comments_summary',
+  );
 
   static Key diffLineKeyFor(int rawIndex) =>
       Key('terminal_diff_viewer_line_$rawIndex');
@@ -1211,6 +1227,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   bool _commentsTrayOpen = false;
   bool _sendingComments = false;
   late final TextEditingController _commentController;
+  final TextEditingController _summaryController = TextEditingController();
   List<ParsedDiffLine> _parsedLines = const <ParsedDiffLine>[];
   int _maxOldNum = 1;
   int _maxNewNum = 1;
@@ -1334,6 +1351,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
   void dispose() {
     _scrollController.dispose();
     _commentController.dispose();
+    _summaryController.dispose();
     super.dispose();
   }
 
@@ -1379,6 +1397,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       _comments = _comments.where((item) => item.id != id).toList();
       if (_comments.isEmpty) {
         _commentsTrayOpen = false;
+        _summaryController.clear();
       }
     });
     _notifyCommentsChanged();
@@ -1406,6 +1425,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
     setState(() {
       _comments = <TerminalInlineComment>[];
       _commentsTrayOpen = false;
+      _summaryController.clear();
     });
     _notifyCommentsChanged();
   }
@@ -1488,6 +1508,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       comments: payload,
       isDiff: true,
       staged: widget.staged,
+      summary: _summaryController.text,
     );
     setState(() => _sendingComments = true);
     var sent = false;
@@ -1504,6 +1525,7 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
             _commentsTrayOpen = false;
             _activeDraft = null;
             _commentController.clear();
+            _summaryController.clear();
           }
         });
         if (sent) {
@@ -1711,6 +1733,9 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
                         onEditComment: _editComment,
                         onClearAll: _clearAllComments,
                         onSendComments: _sendQueuedComments,
+                        summaryController: _summaryController,
+                        summaryFieldKey:
+                            TerminalDiffView.commentsSummaryFieldKey,
                         trayKey: TerminalDiffView.commentsTrayKey,
                         sendButtonKey: TerminalDiffView.sendCommentsButtonKey,
                         clearAllKey: TerminalDiffView.clearCommentsButtonKey,
@@ -2001,12 +2026,14 @@ class _TerminalDiffViewState extends State<TerminalDiffView> {
       DiffLineKind.added => widget.palette.success.withValues(
         alpha: dark ? 0.14 : 0.12,
       ),
-      DiffLineKind.removed => widget.palette
-          .dangerFor(widget.brightness)
-          .withValues(alpha: dark ? 0.14 : 0.12),
-      DiffLineKind.hunk => widget.palette
-          .accentFor(widget.brightness)
-          .withValues(alpha: dark ? 0.12 : 0.10),
+      DiffLineKind.removed =>
+        widget.palette
+            .dangerFor(widget.brightness)
+            .withValues(alpha: dark ? 0.14 : 0.12),
+      DiffLineKind.hunk =>
+        widget.palette
+            .accentFor(widget.brightness)
+            .withValues(alpha: dark ? 0.12 : 0.10),
       DiffLineKind.header || DiffLineKind.context => null,
     };
   }
@@ -2283,7 +2310,8 @@ class _CodeViewState extends State<_CodeView> {
                           ),
                         ),
                         Expanded(
-                          child: highlighted != null && index < highlighted.length
+                          child:
+                              highlighted != null && index < highlighted.length
                               ? Text.rich(
                                   buildHighlightedCodeSpan(
                                     segments: highlighted[index],

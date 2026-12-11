@@ -101,6 +101,16 @@ int nextTerminalInlineCommentSeq(Iterable<String> existingIds) {
   return math.max(count, maxParsed) + 1;
 }
 
+/// Collapses whitespace and truncates [raw] to [maxChars] for compact composer
+/// and badge labels.
+String compactTerminalInlineDraftLabel(String raw, {int maxChars = 64}) {
+  final collapsed = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (collapsed.length <= maxChars) {
+    return collapsed;
+  }
+  return '${collapsed.substring(0, maxChars)}…';
+}
+
 String _compactSnippet(String? raw) {
   if (raw == null) {
     return '';
@@ -119,6 +129,7 @@ String formatTerminalViewerCommentsPrompt({
   required List<TerminalInlineComment> comments,
   bool isDiff = false,
   bool staged = false,
+  String? summary,
 }) {
   if (comments.isEmpty) {
     return 'Inline comments on $displayPath: (none)';
@@ -168,7 +179,40 @@ String formatTerminalViewerCommentsPrompt({
         );
     }
   }
-  return buffer.toString().trimRight();
+  final body = buffer.toString().trimRight();
+  final trimmedSummary = summary?.trim() ?? '';
+  if (trimmedSummary.isNotEmpty) {
+    return '$body\n\n$trimmedSummary';
+  }
+  return body;
+}
+
+/// Formats queued inline comments on terminal output for handoff to the active
+/// terminal agent.
+String formatTerminalOutputCommentsPrompt({
+  required List<TerminalInlineComment> comments,
+  String? summary,
+}) {
+  if (comments.isEmpty) {
+    return 'Inline comments on terminal output: (none)';
+  }
+  final buffer = StringBuffer()..writeln('Inline comments on terminal output:');
+  for (var i = 0; i < comments.length; i++) {
+    final item = comments[i];
+    final num = i + 1;
+    final quote = _compactSnippet(
+      item.snippet != null && item.snippet!.trim().isNotEmpty
+          ? item.snippet
+          : item.targetLabel,
+    );
+    buffer.writeln('$num. "$quote": ${item.comment}');
+  }
+  final body = buffer.toString().trimRight();
+  final trimmedSummary = summary?.trim() ?? '';
+  if (trimmedSummary.isNotEmpty) {
+    return '$body\n\n$trimmedSummary';
+  }
+  return body;
 }
 
 /// Classification of a single line in a unified git diff.

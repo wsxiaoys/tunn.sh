@@ -302,7 +302,7 @@ void main() {
 
         await pumpDevPreviewOverlay(
           tester,
-          onSendComments: (comments) {
+          onSendComments: (comments, {summary}) {
             sentComments = comments;
             return true;
           },
@@ -402,7 +402,7 @@ void main() {
 
         await pumpDevPreviewOverlay(
           tester,
-          onSendComments: (comments) {
+          onSendComments: (comments, {summary}) {
             sentComments = comments;
             return true;
           },
@@ -463,7 +463,7 @@ void main() {
         await pumpDevPreviewOverlay(
           tester,
           initialComments: mockTerminalDevPreviewComments(),
-          onSendComments: (comments) {
+          onSendComments: (comments, {summary}) {
             sentComments = comments;
             return true;
           },
@@ -599,7 +599,7 @@ void main() {
             selector: '.kpi-card[data-metric="p95"] .label',
             initialText: 'Change to "P95 Delay"',
           ),
-          onSendComments: (comments) {
+          onSendComments: (comments, {summary}) {
             sentComments = comments;
             return true;
           },
@@ -635,7 +635,7 @@ void main() {
           tester,
           initialComments: mockTerminalDevPreviewComments(),
           initialCommentsTrayOpen: true,
-          onSendComments: (_) {
+          onSendComments: (_, {summary}) {
             sendCalls++;
             return nextCompleter.future;
           },
@@ -1782,7 +1782,10 @@ Future<void> pumpDevPreviewOverlay(
   VoidCallback? onFloat,
   VoidCallback? onOpenInBrowser,
   VoidCallback? onClose,
-  FutureOr<bool> Function(List<TerminalDevPreviewComment> comments)?
+  FutureOr<bool> Function(
+    List<TerminalDevPreviewComment> comments, {
+    String? summary,
+  })?
   onSendComments,
   ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
   bool setPhoneViewport = true,
