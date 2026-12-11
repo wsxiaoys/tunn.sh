@@ -150,11 +150,145 @@ type raceResult struct {
 	err    error
 }
 
+// dialPhase orders how far a candidate dial progressed before failing, so
+// raceCandidates surfaces the deepest stall rather than an arbitrary loser's
+// abort (such as an unreachable LAN host candidate timing out after a WAN
+// candidate already connected and failed in pairing or diagnostics).
+type dialPhase int
+
+const (
+	phaseCanceled dialPhase = iota
+	phaseConnect            // QUIC + TLS handshake to the peer or relay R
+	phasePair               // peer-relay leg-open + DirectAck (waiting for R to pair A and B)
+	phaseDiag               // warmup diag.Ping to the target B
+)
+
+// dialPhaseError attributes a candidate dial failure to the phase that ended it
+// and distinguishes our own per-candidate budget expiring (timeout=true) from a
+// peer refusal/disconnect (timeout=false) or parent cancellation.
+type dialPhaseError struct {
+	phase   dialPhase
+	relay   bool
+	detail  string // e.g. "via relay-1" for peer-relay, "" for direct
+	timeout bool
+	err     error
+}
+
+func (e *dialPhaseError) Error() string {
+	prefix := ""
+	if e.relay && e.detail != "" {
+		prefix = e.detail + ": "
+	}
+	switch e.phase {
+	case phaseConnect:
+		if e.relay {
+			if e.timeout {
+				return prefix + "connecting to peer relay: timeout"
+			}
+			return prefix + "connecting to peer relay: " + e.err.Error()
+		}
+		if e.timeout {
+			return "connect timeout"
+		}
+		return e.err.Error()
+	case phasePair:
+		if e.timeout {
+			return prefix + "waiting for relay pairing: timeout"
+		}
+		return prefix + "relay pairing: " + e.err.Error()
+	case phaseDiag:
+		if e.relay {
+			if e.timeout {
+				return prefix + "target diag probe: timeout"
+			}
+			return prefix + "target diag probe: " + e.err.Error()
+		}
+		if e.timeout {
+			return "diag probe: timeout"
+		}
+		return "diag probe: " + e.err.Error()
+	default:
+		if e.err != nil {
+			return e.err.Error()
+		}
+		return "canceled"
+	}
+}
+
+func (e *dialPhaseError) Unwrap() error { return e.err }
+
+func isDialTimeout(ctx, dctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(dctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func wrapDialError(ctx, dctx context.Context, phase dialPhase, relay bool, detail string, err error) error {
+	if errors.Is(err, errUnsupported) {
+		return err
+	}
+	if ctx.Err() != nil {
+		return &dialPhaseError{phase: phaseCanceled, relay: relay, detail: detail, err: ctx.Err()}
+	}
+	if isDialTimeout(ctx, dctx, err) {
+		return &dialPhaseError{phase: phase, relay: relay, detail: detail, timeout: true, err: context.DeadlineExceeded}
+	}
+	return &dialPhaseError{phase: phase, relay: relay, detail: detail, err: err}
+}
+
+func raceErrorRank(err error) (phase dialPhase, nonTimeout bool) {
+	if err == nil {
+		return phaseCanceled, false
+	}
+	var pe *dialPhaseError
+	if errors.As(err, &pe) {
+		return pe.phase, !pe.timeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return phaseCanceled, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return phaseConnect, false
+	}
+	return phaseConnect, true
+}
+
+// betterRaceError picks the more informative failure between two losing
+// candidates: the deeper phase reached always wins (diag > pairing > connect >
+// canceled), and within the same phase a peer refusal/error beats a timeout.
+func betterRaceError(best, next error) error {
+	if best == nil {
+		return next
+	}
+	if next == nil {
+		return best
+	}
+	bp, bnt := raceErrorRank(best)
+	np, nnt := raceErrorRank(next)
+	if np != bp {
+		if np > bp {
+			return next
+		}
+		return best
+	}
+	if nnt && !bnt {
+		return next
+	}
+	return best
+}
+
 // raceCandidates dials every target concurrently and returns the first ready
 // session. On a win (or an unsupported peer) it cancels the remaining dials and
 // drains their results, closing any late-arriving loser session so a race never
 // leaks a connection. errUnsupported from any candidate is surfaced as-is: a
-// peer that rejects DirectFlagDiag rejects it on every candidate.
+// peer that rejects DirectFlagDiag rejects it on every candidate. When every
+// candidate fails, the deepest phase stall is returned rather than an arbitrary
+// loser's abort.
 func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liveDiag, string, error) {
 	if p.quicTransport() == nil {
 		return nil, "", errors.New("no direct transport")
@@ -167,11 +301,15 @@ func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liv
 	ch := make(chan raceResult, len(targets))
 	for _, tg := range targets {
 		go func(tg dialTarget) {
-			live, err := p.dialCandidate(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout, tg.allow0RTT, tg.relay)
+			errDetail := ""
+			if tg.relay {
+				errDetail = tg.detail
+			}
+			live, err := p.dialCandidateDetail(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout, tg.allow0RTT, tg.relay, errDetail)
 			ch <- raceResult{live: live, detail: tg.detail, err: err}
 		}(tg)
 	}
-	var lastErr error
+	var bestErr error
 	for i := 0; i < len(targets); i++ {
 		r := <-ch
 		if r.err == nil {
@@ -184,12 +322,12 @@ func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liv
 			drainRaces(ch, len(targets)-i-1)
 			return nil, "", r.err
 		}
-		lastErr = r.err
+		bestErr = betterRaceError(bestErr, r.err)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no candidates")
+	if bestErr == nil {
+		bestErr = errors.New("no candidates")
 	}
-	return nil, "", lastErr
+	return nil, "", bestErr
 }
 
 // drainRaces reads the n still-in-flight results after a winner is chosen,
@@ -214,6 +352,10 @@ func (p *pinger) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 // key, exchanges the rung-3 preface (which carries the token and DirectFlagDiag)
 // and returns the diagnostic session.
 func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT, relay bool) (*liveDiag, error) {
+	return p.dialCandidateDetail(ctx, c, token, tlsx, timeout, allow0RTT, relay, "")
+}
+
+func (p *pinger) dialCandidateDetail(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT, relay bool, detail string) (*liveDiag, error) {
 	if p.quicTransport() == nil || tlsx == nil {
 		return nil, errors.New("no direct transport")
 	}
@@ -226,7 +368,7 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	defer cancel()
 	qconn, err := p.dialQUIC(dctx, addr, tlsx, quicConfig(), allow0RTT)
 	if err != nil {
-		return nil, err
+		return nil, wrapDialError(ctx, dctx, phaseConnect, relay, detail, err)
 	}
 	// Bound the stream setup + warmup ping by dctx (not only the parent ctx):
 	// DialEarly (allow0RTT) returns before any packet arrives from the peer, so
@@ -257,7 +399,7 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 		if qc != qconn {
 			_ = qc.CloseWithError(0, "")
 		}
-		return nil, err
+		return nil, wrapDialError(ctx, dctx, phaseConnect, relay, detail, err)
 	}
 	stopCancel()
 	// pipe is never reassigned after openDirectRung3, so capturing it here is race-free.
@@ -271,15 +413,25 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 		// diagnostics.
 		_ = pipe.SetDeadline(dialDeadline)
 		if err := proto.WriteRelayLegOpen(pipe); err != nil {
+			hsDone := pipe.handshakeComplete()
 			stopPipe()
 			_ = pipe.Close()
-			return nil, err
+			phase := phasePair
+			if !hsDone {
+				phase = phaseConnect
+			}
+			return nil, wrapDialError(ctx, dctx, phase, relay, detail, err)
 		}
 		flags, err := proto.ReadDirectAck(pipe)
 		if err != nil {
+			hsDone := pipe.handshakeComplete()
 			stopPipe()
 			_ = pipe.Close()
-			return nil, err
+			phase := phasePair
+			if !hsDone {
+				phase = phaseConnect
+			}
+			return nil, wrapDialError(ctx, dctx, phase, relay, detail, err)
 		}
 		if flags&proto.DirectFlagDiag == 0 {
 			stopPipe()
@@ -297,14 +449,19 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	dc := diag.NewConn(pipe)
 	_ = pipe.SetDeadline(dialDeadline)
 	if _, err := dc.Ping(nil); err != nil {
+		hsDone := pipe.handshakeComplete()
 		stopPipe()
 		_ = pipe.Close()
-		return nil, err
+		phase := phaseDiag
+		if !hsDone {
+			phase = phaseConnect
+		}
+		return nil, wrapDialError(ctx, dctx, phase, relay, detail, err)
 	}
 	_ = pipe.SetDeadline(time.Time{})
 	if !stopPipe() {
 		_ = pipe.Close()
-		return nil, dctx.Err()
+		return nil, wrapDialError(ctx, dctx, phaseDiag, relay, detail, dctx.Err())
 	}
 	return &liveDiag{c: dc, cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
 }
