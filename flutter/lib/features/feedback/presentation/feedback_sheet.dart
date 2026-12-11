@@ -9,6 +9,7 @@ import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
+import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 
 /// Opens the unified in-app feedback modal bottom sheet.
@@ -21,6 +22,7 @@ Future<bool?> showFeedbackSheet({
   required FeedbackService feedbackService,
   required DeviceFeedbackInfo deviceInfo,
   String? diagnostics,
+  DebugLogAttachment? debugLogAttachment,
   List<Uint8List> initialScreenshots = const <Uint8List>[],
   Future<List<Uint8List>> Function()? pickScreenshotsOverride,
 }) {
@@ -37,6 +39,7 @@ Future<bool?> showFeedbackSheet({
         feedbackService: feedbackService,
         deviceInfo: deviceInfo,
         diagnostics: diagnostics,
+        debugLogAttachment: debugLogAttachment,
         initialScreenshots: initialScreenshots,
         pickScreenshotsOverride: pickScreenshotsOverride,
       ),
@@ -50,6 +53,7 @@ class FeedbackSheet extends StatefulWidget {
     required this.feedbackService,
     required this.deviceInfo,
     this.diagnostics,
+    this.debugLogAttachment,
     this.initialScreenshots = const <Uint8List>[],
     this.pickScreenshotsOverride,
     super.key,
@@ -59,6 +63,7 @@ class FeedbackSheet extends StatefulWidget {
   final FeedbackService feedbackService;
   final DeviceFeedbackInfo deviceInfo;
   final String? diagnostics;
+  final DebugLogAttachment? debugLogAttachment;
   final List<Uint8List> initialScreenshots;
   final Future<List<Uint8List>> Function()? pickScreenshotsOverride;
 
@@ -73,6 +78,8 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
   late final List<Uint8List> _screenshots;
   bool _includeDiagnostics = true;
   bool _showDiagnosticsPreview = false;
+  bool _includeDebugLog = true;
+  bool _showDebugLogPreview = false;
   bool _pickingImages = false;
   bool _editingImage = false;
   bool _submitting = false;
@@ -244,6 +251,7 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
       contact: contact.isEmpty ? null : contact,
       deviceInfo: _includeDiagnostics ? widget.deviceInfo : null,
       diagnostics: _includeDiagnostics ? widget.diagnostics : null,
+      debugLog: _includeDebugLog ? widget.debugLogAttachment : null,
       screenshots: List<Uint8List>.unmodifiable(_screenshots),
     );
 
@@ -558,6 +566,32 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                     ],
                   ),
                 ),
+                if (widget.debugLogAttachment != null) ...[
+                  const SizedBox(height: 8),
+                  _DebugLogAttachmentCard(
+                    attachment: widget.debugLogAttachment!,
+                    checked: _includeDebugLog,
+                    showPreview: _showDebugLogPreview,
+                    submitting: _submitting,
+                    palette: palette,
+                    brightness: b,
+                    onToggleChecked: () => setState(() {
+                      _includeDebugLog = !_includeDebugLog;
+                      if (!_includeDebugLog) {
+                        _showDebugLogPreview = false;
+                      }
+                    }),
+                    onSetChecked: (value) => setState(() {
+                      _includeDebugLog = value;
+                      if (!_includeDebugLog) {
+                        _showDebugLogPreview = false;
+                      }
+                    }),
+                    onTogglePreview: () => setState(
+                      () => _showDebugLogPreview = !_showDebugLogPreview,
+                    ),
+                  ),
+                ],
                 if (_errorMessage != null) ...[
                   const SizedBox(height: 12),
                   Container(
@@ -831,6 +865,172 @@ class _AddScreenshotTile extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _DebugLogAttachmentCard extends StatelessWidget {
+  const _DebugLogAttachmentCard({
+    required this.attachment,
+    required this.checked,
+    required this.showPreview,
+    required this.submitting,
+    required this.palette,
+    required this.brightness,
+    required this.onToggleChecked,
+    required this.onSetChecked,
+    required this.onTogglePreview,
+  });
+
+  final DebugLogAttachment attachment;
+  final bool checked;
+  final bool showPreview;
+  final bool submitting;
+  final AppPalette palette;
+  final Brightness brightness;
+  final VoidCallback onToggleChecked;
+  final ValueChanged<bool> onSetChecked;
+  final VoidCallback onTogglePreview;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final panelElevated = palette.panelElevatedFor(brightness);
+    final border = palette.borderFor(brightness);
+    final fg = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+    final subtitle =
+        '${attachment.fileName} · ${formatDebugLogSize(attachment.sizeBytes)}';
+
+    return Material(
+      key: const ValueKey('feedback-debug-log-card'),
+      color: panelElevated,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            child: Row(
+              children: [
+                Checkbox(
+                  key: const ValueKey('feedback-debug-log-switch'),
+                  value: checked,
+                  onChanged: submitting
+                      ? null
+                      : (value) => onSetChecked(value ?? false),
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: submitting ? null : onToggleChecked,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Attach recent debug log',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: fg,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          Text(
+                            subtitle,
+                            key: const ValueKey('feedback-debug-log-subtitle'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: muted,
+                              fontFamily: kMonospaceFontFamily,
+                              fontFamilyFallback: kMonospaceFontFallback,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (checked)
+                  TextButton(
+                    key: const ValueKey('feedback-debug-log-expand'),
+                    onPressed: onTogglePreview,
+                    style: TextButton.styleFrom(
+                      foregroundColor: accent,
+                      visualDensity: VisualDensity.compact,
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          showPreview ? 'Hide' : 'Preview',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: accent,
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        Icon(
+                          showPreview
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                          size: 16,
+                          color: accent,
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (checked && showPreview) ...[
+            Divider(height: 1, color: border),
+            Padding(
+              padding: const EdgeInsets.all(10),
+              child: Container(
+                key: const ValueKey('feedback-debug-log-preview'),
+                constraints: const BoxConstraints(maxHeight: 160),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: palette.canvasFor(brightness),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: border),
+                ),
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    attachment.tailPreview(),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: kMonospaceFontFamily,
+                      fontFamilyFallback: kMonospaceFontFallback,
+                      fontSize: 11,
+                      height: 1.4,
+                      color: fg,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

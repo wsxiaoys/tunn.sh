@@ -21,6 +21,7 @@ class FeedbackScreenshotHost extends StatefulWidget {
     required this.feedbackService,
     required this.screenshotSignal,
     this.diagnosticsBuilder,
+    this.debugLogAttachmentBuilder,
     this.navigatorKey,
     this.pillDuration = const Duration(seconds: 5),
     this.captureOverride,
@@ -41,6 +42,10 @@ class FeedbackScreenshotHost extends StatefulWidget {
   /// Optional callback returning redacted runtime diagnostics (never terminal
   /// contents, room IDs, IPs, or keys).
   final String Function()? diagnosticsBuilder;
+
+  /// Optional callback returning the latest debug log attachment when debug
+  /// logging is enabled.
+  final DebugLogAttachment? Function()? debugLogAttachmentBuilder;
 
   /// Optional root [NavigatorState] key used when this host wraps a
   /// [MaterialApp]'s `builder` child (above the navigator), so modal sheets
@@ -210,12 +215,14 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost>
       final sheetContext = widget.navigatorKey?.currentContext ?? context;
       if (!sheetContext.mounted) return;
       final diagnostics = widget.diagnosticsBuilder?.call();
+      final debugLogAttachment = widget.debugLogAttachmentBuilder?.call();
       final submitted = await showFeedbackSheet(
         context: sheetContext,
         palette: widget.palette,
         feedbackService: widget.feedbackService,
         deviceInfo: deviceInfo,
         diagnostics: diagnostics,
+        debugLogAttachment: debugLogAttachment,
         initialScreenshots: screenshots,
         pickScreenshotsOverride: widget.pickScreenshotsOverride,
       );
