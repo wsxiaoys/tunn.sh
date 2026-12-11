@@ -128,5 +128,6 @@ abstract interface class PushRelayClient {
     String? startToken,
     String? updateToken,
     bool clearUpdateToken = false,
+    bool armed = false,
   });
 }

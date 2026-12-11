@@ -135,6 +135,10 @@ class AppResumeCoordinator {
       _isForeground = false;
       _resumeGeneration += 1;
       workspaceController.handleAppPaused();
+      final liveActivity = liveActivityController;
+      if (liveActivity != null) {
+        unawaited(liveActivity.handleBackground());
+      }
       _onBackground?.call();
       return;
     }

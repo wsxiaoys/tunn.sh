@@ -52,6 +52,7 @@ class _NoopPushRelayClient implements PushRelayClient {
     String? startToken,
     String? updateToken,
     bool clearUpdateToken = false,
+    bool armed = false,
   }) async {}
 }
 

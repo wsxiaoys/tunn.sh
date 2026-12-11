@@ -90,6 +90,7 @@ class NativePushRelayClient implements PushRelayClient {
     String? startToken,
     String? updateToken,
     bool clearUpdateToken = false,
+    bool armed = false,
   }) async {
     if (!enabled) {
       await _exec(
@@ -134,6 +135,10 @@ class NativePushRelayClient implements PushRelayClient {
         throw const AppFailure('Invalid Live Activity update token.');
       }
       args.addAll(['--update-token', normalizedUpdate.toLowerCase()]);
+    }
+
+    if (normalizedPlatform == 'ios') {
+      args.add('--armed=$armed');
     }
 
     await _exec(relay: relay, identity: identity, cmd: args.join(' '));

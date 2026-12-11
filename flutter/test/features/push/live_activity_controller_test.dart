@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
@@ -11,6 +13,7 @@ import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
 import 'push_controller_test.dart';
@@ -175,7 +178,36 @@ void main() {
 
       expect(cmds, [
         'push live --enabled=true --platform ios --env sandbox '
-            '--start-token aabb0011 --update-token ccdd2233',
+            '--start-token aabb0011 --update-token ccdd2233 --armed=false',
+      ]);
+    });
+
+    test('emits --armed=true for iOS when armed and omits it for Android', () async {
+      final cmds = <String>[];
+      final client = makeClient(cmds);
+
+      await client.registerLiveActivity(
+        identity: identity,
+        relay: relay,
+        enabled: true,
+        platform: 'ios',
+        env: 'prod',
+        startToken: 'deadbeef',
+        armed: true,
+      );
+      await client.registerLiveActivity(
+        identity: identity,
+        relay: relay,
+        enabled: true,
+        platform: 'android',
+        env: 'prod',
+        armed: true,
+      );
+
+      expect(cmds, [
+        'push live --enabled=true --platform ios --env prod '
+            '--start-token deadbeef --armed=true',
+        'push live --enabled=true --platform android --env prod',
       ]);
     });
 
@@ -196,7 +228,7 @@ void main() {
 
       expect(cmds, [
         'push live --enabled=true --platform ios --env prod '
-            '--start-token deadbeef --clear-update-token',
+            '--start-token deadbeef --clear-update-token --armed=false',
       ]);
     });
 
@@ -338,7 +370,7 @@ void main() {
       expect(await kvStore.read(liveActivityEnabledKvKey), 'true');
       expect(pushService.liveActivityEnabledCalls.last, isTrue);
       expect(relayCmds, [
-        'push live --enabled=true --platform ios --env sandbox',
+        'push live --enabled=true --platform ios --env sandbox --armed=false',
       ]);
       expect(pushService.syncedLiveActivityCounts, [
         const LiveActivityCounts(working: 1, blocked: 1),
@@ -417,7 +449,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
 
       expect(relayCmds, [
-        'push live --enabled=true --platform ios --env sandbox --start-token aa11bb22',
+        'push live --enabled=true --platform ios --env sandbox --start-token aa11bb22 --armed=false',
       ]);
 
       pushService.liveActivityTokenController.add(
@@ -431,7 +463,7 @@ void main() {
 
       expect(relayCmds.last,
           'push live --enabled=true --platform ios --env sandbox '
-          '--start-token aa11bb22 --update-token cc33dd44');
+          '--start-token aa11bb22 --update-token cc33dd44 --armed=false');
 
       pushService.liveActivityTokenController.add(
         const LiveActivityTokenEvent(
@@ -443,7 +475,7 @@ void main() {
 
       expect(relayCmds.last,
           'push live --enabled=true --platform ios --env sandbox '
-          '--start-token aa11bb22 --clear-update-token');
+          '--start-token aa11bb22 --clear-update-token --armed=false');
     });
 
     test('handleForegroundResume sends clearUpdateToken on iOS only when idle and updateToken is null', () async {
@@ -480,7 +512,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(relayCmds, [
         'push live --enabled=true --platform ios --env sandbox '
-            '--start-token aa11bb22 --clear-update-token',
+            '--start-token aa11bb22 --clear-update-token --armed=false',
       ]);
       expect(pushService.endedLiveActivities, isEmpty);
 
@@ -501,7 +533,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(relayCmds, [
         'push live --enabled=true --platform ios --env sandbox '
-            '--start-token aa11bb22 --update-token cc33dd44',
+            '--start-token aa11bb22 --update-token cc33dd44 --armed=false',
       ]);
       expect(pushService.endedLiveActivities, [false]);
 
@@ -608,7 +640,7 @@ void main() {
 
       expect(relayCmds, [
         'push live --enabled=true --platform ios --env sandbox '
-            '--start-token aa11bb22 --clear-update-token',
+            '--start-token aa11bb22 --clear-update-token --armed=false',
       ]);
 
       // Subsequent idle refresh does NOT re-send --clear-update-token.
@@ -626,7 +658,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(relayCmds, [
         'push live --enabled=true --platform ios --env sandbox '
-            '--start-token aa11bb22 --clear-update-token',
+            '--start-token aa11bb22 --clear-update-token --armed=false',
       ]);
 
       // Case 4: Non-stale -> active does NOT send --clear-update-token.
@@ -828,7 +860,7 @@ void main() {
 
       expect(startedCmds, [
         'push live --enabled=true --platform ios --env sandbox '
-            '--start-token aa11bb22 --clear-update-token',
+            '--start-token aa11bb22 --clear-update-token --armed=false',
       ]);
 
       // While clearUpdateToken is in flight, an update token arrives.
@@ -853,9 +885,9 @@ void main() {
       expect(maxConcurrent, 1);
       expect(completedCmds, [
         'push live --enabled=true --platform ios --env sandbox '
-            '--start-token aa11bb22 --clear-update-token',
+            '--start-token aa11bb22 --clear-update-token --armed=false',
         'push live --enabled=true --platform ios --env sandbox '
-            '--start-token aa11bb22 --update-token ee55ff66',
+            '--start-token aa11bb22 --update-token ee55ff66 --armed=false',
       ]);
     });
 
@@ -936,7 +968,279 @@ void main() {
       expect(gatedPush.isSupportedCalls, 1);
       expect(gatedController.isEnabled, isTrue);
       expect(gatedPush.liveActivityEnabledCalls, [true]);
-      expect(relayCmds, ['push live --enabled=true --platform ios --env prod']);
+      expect(relayCmds, ['push live --enabled=true --platform ios --env prod --armed=false']);
+    });
+
+    test('handleBackground arms iOS push-to-start once and handleForegroundResume disarms it; Android is untouched', () async {
+      await roomController.init();
+      await controller.load();
+      await controller.setEnabled(true);
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.start,
+          token: 'aa11bb22',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      relayCmds.clear();
+
+      // Backgrounding sends --armed=true once (second call deduped by sync key).
+      await controller.handleBackground();
+      await controller.handleBackground();
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --armed=true',
+      ]);
+
+      // Foreground resume sends --armed=false.
+      relayCmds.clear();
+      await controller.handleForegroundResume();
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --armed=false',
+      ]);
+
+      // Android handleBackground sends no relay command and never emits --armed.
+      final androidPush = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'android',
+        ),
+      );
+      final androidController = LiveActivityController(
+        pushService: androidPush,
+        relayClient: relayClient,
+        roomController: roomController,
+        kvStore: MemoryKvStore(),
+      );
+      addTearDown(() {
+        androidController.dispose();
+        androidPush.dispose();
+      });
+
+      await androidController.load();
+      await androidController.setEnabled(true);
+      relayCmds.clear();
+
+      await androidController.handleBackground();
+      expect(relayCmds, isEmpty);
+    });
+
+    test('handleForegroundResume still sends --armed=false when background arm relay call failed', () async {
+      var failArmedTrue = false;
+      final attemptedCmds = <String>[];
+      final flakyRelayClient = NativePushRelayClient(
+        invoke:
+            ({
+              required String relay,
+              required String user,
+              required String keyPem,
+              required String relayHostKey,
+              required String cmd,
+            }) async {
+              attemptedCmds.add(cmd);
+              if (failArmedTrue && cmd.contains('--armed=true')) {
+                throw const AppFailure('suspended before reply');
+              }
+              return '{"ok":true,"stdout":""}';
+            },
+      );
+      final flakyController = LiveActivityController(
+        pushService: pushService,
+        relayClient: flakyRelayClient,
+        roomController: roomController,
+        kvStore: MemoryKvStore(),
+      );
+      addTearDown(flakyController.dispose);
+
+      await roomController.init();
+      await flakyController.load();
+      await flakyController.setEnabled(true);
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.start,
+          token: 'aa11bb22',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      attemptedCmds.clear();
+
+      // Background arm fails after reaching the relay (e.g. iOS suspends
+      // before the SSH reply), leaving _lastRelaySyncKey at ...|false.
+      failArmedTrue = true;
+      await flakyController.handleBackground();
+      expect(attemptedCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --armed=true',
+      ]);
+
+      // Foreground resume MUST still send --armed=false rather than deduping
+      // against the stale ...|false sync key.
+      attemptedCmds.clear();
+      failArmedTrue = false;
+      await flakyController.handleForegroundResume();
+      expect(attemptedCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --armed=false',
+      ]);
+    });
+
+    test('handleForegroundResume gates local syncLiveActivity until relay disarm completes even when room refresh lands first', () async {
+      final activeRoom = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.working)],
+          ),
+        ],
+      );
+      final gatedPush = _GatedPushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+        ),
+      );
+      Completer<void>? disarmGate;
+      final startedCmds = <String>[];
+      final gatedRelayClient = NativePushRelayClient(
+        invoke:
+            ({
+              required String relay,
+              required String user,
+              required String keyPem,
+              required String relayHostKey,
+              required String cmd,
+            }) async {
+              startedCmds.add(cmd);
+              final gate = disarmGate;
+              if (gate != null && cmd.contains('--armed=false')) {
+                disarmGate = null;
+                await gate.future;
+              }
+              return '{"ok":true,"stdout":""}';
+            },
+      );
+      final gatedController = LiveActivityController(
+        pushService: gatedPush,
+        relayClient: gatedRelayClient,
+        roomController: roomController,
+        kvStore: MemoryKvStore(),
+      );
+      addTearDown(() {
+        gatedController.dispose();
+        gatedPush.dispose();
+      });
+
+      roomClient.info = activeRoom;
+      await roomController.init();
+      await gatedController.load();
+      await gatedController.setEnabled(true);
+      gatedPush.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.start,
+          token: 'aa11bb22',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      gatedController.markRoomSnapshotStale();
+      await gatedController.handleBackground();
+      startedCmds.clear();
+      gatedPush.syncedLiveActivityCounts.clear();
+
+      // Hold the resume disarm in flight while roomController.refreshSilently()
+      // lands with an active room snapshot.
+      final statusGate = Completer<PushStatus>();
+      gatedPush.getStatusGate = statusGate;
+      final relayDisarmGate = Completer<void>();
+      disarmGate = relayDisarmGate;
+
+      final resumeFuture = gatedController.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+
+      // Room refresh lands while _refreshPlatformStatus() is still awaiting.
+      await roomController.refreshSilently();
+      await Future<void>.delayed(Duration.zero);
+      expect(gatedPush.syncedLiveActivityCounts, isEmpty);
+
+      // Complete status check; relay disarm is now in flight and held.
+      statusGate.complete(
+        const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'ios',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(startedCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --armed=false',
+      ]);
+      expect(gatedPush.syncedLiveActivityCounts, isEmpty);
+
+      // Even another room refresh while the disarm RPC is in flight must not
+      // trigger syncLiveActivity before the disarm finishes.
+      await roomController.refreshSilently();
+      await Future<void>.delayed(Duration.zero);
+      expect(gatedPush.syncedLiveActivityCounts, isEmpty);
+
+      // Release disarm -> local syncLiveActivity runs right after.
+      relayDisarmGate.complete();
+      await resumeFuture;
+      await Future<void>.delayed(Duration.zero);
+      expect(gatedPush.syncedLiveActivityCounts, [
+        const LiveActivityCounts(working: 1),
+      ]);
+    });
+
+    test('AppResumeCoordinator arms on background and disarms on resume even without AppShell attached', () async {
+      await roomController.init();
+      await controller.load();
+      await controller.setEnabled(true);
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.start,
+          token: 'aa11bb22',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      relayCmds.clear();
+
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      final coordinator = AppResumeCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        liveActivityController: controller,
+        initialState: AppLifecycleState.resumed,
+      );
+      addTearDown(() {
+        coordinator.dispose();
+        workspace.dispose();
+      });
+
+      // No attachShell() call (e.g. LockPage is rendered instead of AppShell).
+      coordinator.handleLifecycleState(AppLifecycleState.paused);
+      await Future<void>.delayed(Duration.zero);
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --armed=true',
+      ]);
+
+      relayCmds.clear();
+      coordinator.handleLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(Duration.zero);
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --armed=false',
+      ]);
     });
 
     test('setEnabled(true) racing with handleClearIdentity never re-enables native or relay', () async {

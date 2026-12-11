@@ -12,7 +12,7 @@ import (
 	"tunn.sh/internal/store"
 )
 
-const pushUsage = "tunn.sh: usage: push register --platform <ios|android> --env <prod|sandbox> --token <token> | push unregister | push live --enabled <true|false> [--platform <ios|android>] [--env <prod|sandbox>] [--start-token <hex>] [--update-token <hex>] [--clear-update-token]"
+const pushUsage = "tunn.sh: usage: push register --platform <ios|android> --env <prod|sandbox> --token <token> | push unregister | push live --enabled <true|false> [--platform <ios|android>] [--env <prod|sandbox>] [--start-token <hex>] [--update-token <hex>] [--clear-update-token] [--armed <true|false>]"
 
 var pushPlatforms = map[string]bool{
 	"ios":     true,
@@ -98,6 +98,7 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Memb
 	// refreshes for the same room and platform.
 	if found && cur.RoomID == roomID && cur.Platform == platform {
 		ep.LiveEnabled = cur.LiveEnabled
+		ep.PushToStartArmed = cur.PushToStartArmed
 		ep.LiveStartToken = cur.LiveStartToken
 		ep.LiveUpdateToken = cur.LiveUpdateToken
 	}
@@ -137,6 +138,7 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 	fs.SetOutput(io.Discard)
 	var (
 		enabledStr       string
+		armedStr         string
 		platform         string
 		env              string
 		rawStartToken    string
@@ -144,6 +146,7 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 		clearUpdateToken bool
 	)
 	fs.StringVar(&enabledStr, "enabled", "", "")
+	fs.StringVar(&armedStr, "armed", "", "")
 	fs.StringVar(&platform, "platform", "", "")
 	fs.StringVar(&env, "env", "", "")
 	fs.StringVar(&rawStartToken, "start-token", "", "")
@@ -164,6 +167,17 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
 	}
+	var armed, armedSet bool
+	switch armedStr {
+	case "":
+	case "true":
+		armed, armedSet = true, true
+	case "false":
+		armed, armedSet = false, true
+	default:
+		fmt.Fprintln(sess.Stderr(), pushUsage)
+		return 2
+	}
 	if platform != "" && !pushPlatforms[platform] {
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
@@ -176,7 +190,7 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 	fp := mem.Fingerprint()
 
 	if !enabled {
-		if rawStartToken != "" || rawUpdateToken != "" || clearUpdateToken {
+		if rawStartToken != "" || rawUpdateToken != "" || clearUpdateToken || armedSet {
 			fmt.Fprintln(sess.Stderr(), pushUsage)
 			return 2
 		}
@@ -197,6 +211,7 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 			return 0
 		}
 		cur.LiveEnabled = false
+		cur.PushToStartArmed = false
 		cur.LiveStartToken = ""
 		cur.LiveUpdateToken = ""
 		cur.UpdatedAt = time.Now().UTC()
@@ -275,13 +290,17 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 	}
 
 	if cur.Platform == "android" {
-		if startToken != "" || updateToken != "" || clearUpdateToken {
+		if startToken != "" || updateToken != "" || clearUpdateToken || armedSet {
 			fmt.Fprintln(sess.Stderr(), pushUsage)
 			return 2
 		}
+		cur.PushToStartArmed = false
 		cur.LiveStartToken = ""
 		cur.LiveUpdateToken = ""
 	} else {
+		if armedSet {
+			cur.PushToStartArmed = armed
+		}
 		if startToken != "" {
 			cur.LiveStartToken = startToken
 		}

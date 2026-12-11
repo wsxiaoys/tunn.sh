@@ -217,15 +217,16 @@ type Store interface {
 
 // PushEndpoint is a paired app's registered push notification endpoint.
 type PushEndpoint struct {
-	FP              string    `json:"fp"`
-	RoomID          string    `json:"room_id"`
-	Platform        string    `json:"platform"`
-	Env             string    `json:"env"`
-	Token           string    `json:"token"`
-	LiveEnabled     bool      `json:"live_enabled,omitempty"`
-	LiveStartToken  string    `json:"live_start_token,omitempty"`
-	LiveUpdateToken string    `json:"live_update_token,omitempty"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	FP               string    `json:"fp"`
+	RoomID           string    `json:"room_id"`
+	Platform         string    `json:"platform"`
+	Env              string    `json:"env"`
+	Token            string    `json:"token"`
+	LiveEnabled      bool      `json:"live_enabled,omitempty"`
+	PushToStartArmed bool      `json:"push_to_start_armed,omitempty"`
+	LiveStartToken   string    `json:"live_start_token,omitempty"`
+	LiveUpdateToken  string    `json:"live_update_token,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // PushRegistry is the durable push-endpoint registry. Only the Redis store

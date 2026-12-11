@@ -76,6 +76,8 @@ class LiveActivityController extends ChangeNotifier {
 
   String? _startToken;
   String? _updateToken;
+  bool _pushToStartArmed = false;
+  int _resumeDisarmInFlight = 0;
   bool _wasActive = false;
   int? _staleSnapshotVersion;
   bool _pendingIdleCleanup = false;
@@ -225,6 +227,7 @@ class LiveActivityController extends ChangeNotifier {
     if (_disposed || epoch != _mutationEpoch) return;
 
     if (!enabled) {
+      _pushToStartArmed = false;
       _wasActive = false;
       _pendingIdleCleanup = false;
       _pendingClearUpdateTokenOnResume = false;
@@ -297,25 +300,51 @@ class LiveActivityController extends ChangeNotifier {
     return true;
   }
 
-  /// Called on foreground resume to refresh notification status, re-sync relay
-  /// registration, and push the latest room counts to native.
-  Future<void> handleForegroundResume() async {
-    if (_disposed || !_loaded) return;
-    final before = _authorizationStatus;
-    await _refreshPlatformStatus();
+  /// Arms iOS push-to-start on the relay when the app enters the background,
+  /// riding the native background grace task. No-op on Android (data-only FCM)
+  /// or when Live Activity is not enabled/paired/supported.
+  Future<void> handleBackground() async {
     if (_disposed) return;
-    if (before != _authorizationStatus) {
-      _notify();
-    }
-    if (_isSupported && _enabled && _isPaired) {
-      _pendingIdleCleanup = true;
-      if (_platform == 'ios' && _updateToken == null) {
-        _pendingClearUpdateTokenOnResume = true;
-        await _syncRelay(force: false);
-      } else {
-        _pendingClearUpdateTokenOnResume = false;
-        await _syncRelay(force: true);
+    _pushToStartArmed = true;
+    if (!_loaded || !_isSupported || !_enabled || !_isPaired) return;
+    if (_platform != 'ios') return;
+    await _syncRelay(force: false);
+  }
+
+  /// Called on foreground resume to disarm push-to-start, refresh notification
+  /// status, re-sync relay registration, and push the latest room counts to
+  /// native.
+  Future<void> handleForegroundResume() async {
+    if (_disposed) return;
+    final wasArmed = _pushToStartArmed;
+    _pushToStartArmed = false;
+    if (!_loaded) return;
+    _resumeDisarmInFlight += 1;
+    try {
+      final before = _authorizationStatus;
+      await _refreshPlatformStatus();
+      if (_disposed) return;
+      if (before != _authorizationStatus) {
+        _notify();
       }
+      if (_isSupported && _enabled && _isPaired) {
+        _pendingIdleCleanup = true;
+        if (_platform == 'ios' && _updateToken == null) {
+          _pendingClearUpdateTokenOnResume = true;
+          await _syncRelay(force: wasArmed);
+        } else {
+          _pendingClearUpdateTokenOnResume = false;
+          await _syncRelay(force: true);
+        }
+      }
+    } finally {
+      _resumeDisarmInFlight -= 1;
+    }
+    if (!_disposed &&
+        _resumeDisarmInFlight == 0 &&
+        _isSupported &&
+        _enabled &&
+        _isPaired) {
       _syncRoomCounts(force: true);
     }
   }
@@ -331,6 +360,7 @@ class LiveActivityController extends ChangeNotifier {
     _mutationEpoch += 1;
     _enabled = false;
     _updating = false;
+    _pushToStartArmed = false;
     _wasActive = false;
     _staleSnapshotVersion = null;
     _pendingIdleCleanup = false;
@@ -444,6 +474,9 @@ class LiveActivityController extends ChangeNotifier {
       return;
     }
     if (!_loaded || !_isSupported || !_enabled || !_isPaired) {
+      return;
+    }
+    if (_resumeDisarmInFlight > 0) {
       return;
     }
     unawaited(_syncRelay(force: false));
@@ -576,9 +609,10 @@ class LiveActivityController extends ChangeNotifier {
     final updateToken = _platform == 'ios' && !clearUpdateToken
         ? _updateToken
         : null;
+    final armed = _platform == 'ios' ? _pushToStartArmed : false;
     final key =
         '${relay.endpoint}|${identity.fingerprintSha256}|$_platform|$_env|'
-        '${startToken ?? ''}|${updateToken ?? ''}|$clearUpdateToken';
+        '${startToken ?? ''}|${updateToken ?? ''}|$clearUpdateToken|$armed';
     if (!force && _lastRelaySyncKey == key) return;
 
     try {
@@ -591,6 +625,7 @@ class LiveActivityController extends ChangeNotifier {
         startToken: startToken,
         updateToken: updateToken,
         clearUpdateToken: clearUpdateToken,
+        armed: armed,
       );
       if (!_disposed) {
         _lastRelaySyncKey = key;

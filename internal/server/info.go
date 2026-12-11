@@ -88,10 +88,6 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
 	}
-	if mem.Kind == store.KindApp {
-		unwatch := s.LivePush.WatchApp(room.ID, mem.Fingerprint())
-		defer unwatch()
-	}
 	online := s.Mesh.Online(room.ID)
 	line, err := s.marshalInfoJSON(room, mem, online)
 	if err != nil {
