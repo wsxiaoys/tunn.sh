@@ -78,7 +78,11 @@ func TestServePunchSymmetricCallerStrideNatlab(t *testing.T) {
 		t.Cleanup(func() { _ = dl.Close() })
 
 		// Caller runs real dual-STUN on its symmetric endpoint to obtain (p1, p2).
-		res, err := stun.DetectNATDual(ctx, callerEP, net.UDPAddrFromAddrPort(primary), net.UDPAddrFromAddrPort(secondary), nil, 0)
+		legs := []stun.Leg{
+			{Server: primary.String(), Addr: net.UDPAddrFromAddrPort(primary)},
+			{Server: secondary.String(), Addr: net.UDPAddrFromAddrPort(secondary)},
+		}
+		res, err := stun.DetectNATDual(ctx, callerEP, legs, nil, 0)
 		if err != nil {
 			t.Fatalf("DetectNATDual: %v", err)
 		}

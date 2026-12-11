@@ -19,6 +19,7 @@ import (
 
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
 // writeFakeSSH writes a stand-in `ssh` (for `-W` relay fallback) and builds an
@@ -222,27 +223,31 @@ func TestSSHArgOrder(t *testing.T) {
 	}
 }
 
-// TestStunServer: an explicit server wins, then the environment, then (for the
-// primary) the relay host or "off" for a loopback relay; the secondary always
-// falls back to a public server.
-func TestStunServer(t *testing.T) {
-	r := &runner{cfg: Config{Relay: "tunn.sh"}}
-	if got := r.stunServer(r.cfg.Relay, "", "TUNN_STUN"); got != "tunn.sh:3478" {
-		t.Errorf("relay-derived primary = %q", got)
+// TestStunLegs: dial's relay splitting feeds stun.ResolveLegs so an explicit
+// server wins, then the environment, then (for the primary) the relay host or
+// "off" for a loopback relay; secondaries fall back to DefaultSecondaries.
+func TestStunLegs(t *testing.T) {
+	host, _ := splitRelay("tunn.sh")
+	p, secs := stun.ResolveLegs(stun.LegsConfig{RelayHost: host})
+	if p != "tunn.sh:3478" {
+		t.Errorf("relay-derived primary = %q", p)
 	}
-	if got := r.stunServer(r.cfg.Relay, "", "TUNN_STUN_SECONDARY"); got != "stun.cloudflare.com:3478" {
-		t.Errorf("secondary default = %q", got)
+	if len(secs) != len(stun.DefaultSecondaries) || secs[0] != stun.DefaultSecondaries[0] {
+		t.Errorf("secondary default = %v, want %v", secs, stun.DefaultSecondaries)
 	}
-	if got := r.stunServer(r.cfg.Relay, "1.2.3.4:3478", "TUNN_STUN"); got != "1.2.3.4:3478" {
-		t.Errorf("explicit primary = %q", got)
+	p, _ = stun.ResolveLegs(stun.LegsConfig{Primary: "1.2.3.4:3478", RelayHost: host})
+	if p != "1.2.3.4:3478" {
+		t.Errorf("explicit primary = %q", p)
 	}
-	loop := &runner{cfg: Config{Relay: "127.0.0.1:2222"}}
-	if got := loop.stunServer(loop.cfg.Relay, "", "TUNN_STUN"); got != "off" {
-		t.Errorf("loopback primary = %q, want off", got)
+	loopHost, _ := splitRelay("127.0.0.1:2222")
+	p, _ = stun.ResolveLegs(stun.LegsConfig{RelayHost: loopHost})
+	if p != "off" {
+		t.Errorf("loopback primary = %q, want off", p)
 	}
 	t.Setenv("TUNN_STUN", "9.9.9.9:3478")
-	if got := loop.stunServer(loop.cfg.Relay, "", "TUNN_STUN"); got != "9.9.9.9:3478" {
-		t.Errorf("env primary = %q", got)
+	p, _ = stun.ResolveLegs(stun.LegsConfig{RelayHost: loopHost})
+	if p != "9.9.9.9:3478" {
+		t.Errorf("env primary = %q", p)
 	}
 }
 

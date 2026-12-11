@@ -232,9 +232,22 @@ func TestBindContextCancel(t *testing.T) {
 	}
 }
 
-// TestDetectSymmetric covers the three outcomes of the dual-STUN check: same
-// mapping across both servers (not symmetric), different mapping (symmetric),
-// and a missing second server (degrade to non-symmetric).
+// legsOf builds a slice of Legs from resolved UDP addresses for tests.
+func legsOf(addrs ...*net.UDPAddr) []Leg {
+	out := make([]Leg, 0, len(addrs))
+	for _, a := range addrs {
+		if a == nil {
+			continue
+		}
+		out = append(out, Leg{Server: a.String(), Addr: a})
+	}
+	return out
+}
+
+// TestDetectSymmetric covers the outcomes of the multi-leg STUN check: same
+// mapping (not symmetric), different port on same IP (symmetric), different IP
+// (split-exit, not symmetric), silent secondary (degrades), silent primary
+// (errors — no substitution), and all silent (errors).
 func TestDetectSymmetric(t *testing.T) {
 	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
@@ -245,7 +258,7 @@ func TestDetectSymmetric(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
 		secondary := startResponder(t, fixedReply(a, false))
 		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary)
+		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
 		if err != nil {
 			t.Fatalf("detectSymmetric: %v", err)
 		}
@@ -261,7 +274,7 @@ func TestDetectSymmetric(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
 		secondary := startResponder(t, fixedReply(b, false))
 		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary)
+		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
 		if err != nil {
 			t.Fatalf("detectSymmetric: %v", err)
 		}
@@ -277,7 +290,7 @@ func TestDetectSymmetric(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
 		secondary := startResponder(t, fixedReply(farIP, false))
 		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary)
+		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
 		if err != nil {
 			t.Fatalf("detectSymmetric: %v", err)
 		}
@@ -298,7 +311,7 @@ func TestDetectSymmetric(t *testing.T) {
 		defer blackhole.Close()
 		secondary := blackhole.LocalAddr().(*net.UDPAddr)
 		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary)
+		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
 		if err != nil {
 			t.Fatalf("detectSymmetric: %v, want graceful degrade", err)
 		}
@@ -310,19 +323,12 @@ func TestDetectSymmetric(t *testing.T) {
 		}
 	})
 
-	t.Run("primary fails falls back to secondary", func(t *testing.T) {
+	t.Run("primary silent errors without substituting secondary", func(t *testing.T) {
 		primary := blackholeAddr(t)
 		secondary := startResponder(t, fixedReply(a, false))
 		pc := clientSocket(t)
-		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary)
-		if err != nil {
-			t.Fatalf("detectSymmetric with an unreachable primary: %v, want the secondary's mapping", err)
-		}
-		if sym {
-			t.Error("symmetric = true, want false on a single answer")
-		}
-		if mapped != a {
-			t.Errorf("mapped = %s, want secondary's %s", mapped, a)
+		if _, _, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary)); !errors.Is(err, ErrNoResponse) {
+			t.Fatalf("detectSymmetric with silent primary: err = %v, want ErrNoResponse", err)
 		}
 	})
 
@@ -330,7 +336,7 @@ func TestDetectSymmetric(t *testing.T) {
 		primary := blackholeAddr(t)
 		secondary := blackholeAddr(t)
 		pc := clientSocket(t)
-		if _, _, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary); err == nil {
+		if _, _, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary)); err == nil {
 			t.Fatal("detectSymmetric with two silent servers: err = nil, want error")
 		}
 	})
@@ -405,22 +411,25 @@ func (errWriteConn) ReadFrom([]byte) (int, net.Addr, error) {
 }
 func (errWriteConn) SetReadDeadline(time.Time) error { return nil }
 
-// TestDetectNAT covers the honest classifications DetectNAT reports where
-// DetectSymmetric folds every non-cone outcome into a bare error: a proven cone
-// (both servers agree), a symmetric NAT (they differ), a silent primary
-// (stun-timeout), a primary that cannot be written to (udp-blocked), and an
-// unreachable secondary (unknown — the primary answer cannot be confirmed).
+// TestDetectNAT covers the honest classifications DetectNAT reports across 1,
+// 2, and 3 legs: cone (majority identical), symmetric (same IP different
+// ports), split-exit (two answering legs with different IPs), unknown (single
+// answer or three distinct IPs), silent leg 0 (voted class with invalid
+// Mapped), stun-timeout, udp-blocked, and canceled context.
 func TestDetectNAT(t *testing.T) {
 	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001")    // same IP, different port
-	far := netip.MustParseAddrPort("198.51.100.9:50000") // different IP (split-tunnel exit)
+	c := netip.MustParseAddrPort("203.0.113.5:50002")    // same IP, third port
+	far := netip.MustParseAddrPort("198.51.100.9:50000") // second IP
+	far2 := netip.MustParseAddrPort("192.0.2.20:50000")  // third distinct IP
 
-	t.Run("cone", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		secondary := startResponder(t, fixedReply(a, false))
+	t.Run("cone 3 identical", func(t *testing.T) {
+		l0 := startResponder(t, fixedReply(a, false))
+		l1 := startResponder(t, fixedReply(a, false))
+		l2 := startResponder(t, fixedReply(a, false))
 		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
 		}
@@ -436,13 +445,53 @@ func TestDetectNAT(t *testing.T) {
 		if res.RTT <= 0 {
 			t.Errorf("rtt = %v, want > 0", res.RTT)
 		}
+		if len(res.Legs) != 3 {
+			t.Errorf("len(Legs) = %d, want 3", len(res.Legs))
+		}
 	})
 
-	t.Run("symmetric", func(t *testing.T) {
+	t.Run("cone 2 identical and 1 differs", func(t *testing.T) {
+		l0 := startResponder(t, fixedReply(a, false))
+		l1 := startResponder(t, fixedReply(far, false))
+		l2 := startResponder(t, fixedReply(a, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATCone {
+			t.Errorf("class = %q, want %q", res.Class, NATCone)
+		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want leg 0's %s", res.Mapped, a)
+		}
+		if res.Mapped2 != far {
+			t.Errorf("mapped2 = %s, want first answering non-leg-0 %s", res.Mapped2, far)
+		}
+	})
+
+	t.Run("cone 2 answering and 1 silent", func(t *testing.T) {
+		l0 := startResponder(t, fixedReply(a, false))
+		l1 := blackholeAddr(t)
+		l2 := startResponder(t, fixedReply(a, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATCone {
+			t.Errorf("class = %q, want %q", res.Class, NATCone)
+		}
+		if res.Mapped != a || res.Mapped2 != a {
+			t.Errorf("mapped=%s mapped2=%s, want both %s", res.Mapped, res.Mapped2, a)
+		}
+	})
+
+	t.Run("symmetric 2 legs", func(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
 		secondary := startResponder(t, fixedReply(b, false))
 		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
 		}
@@ -457,11 +506,60 @@ func TestDetectNAT(t *testing.T) {
 		}
 	})
 
-	t.Run("split-exit", func(t *testing.T) {
-		primary := startResponder(t, fixedReply(a, false))
-		secondary := startResponder(t, fixedReply(far, false))
+	t.Run("symmetric 3 legs same ip different ports", func(t *testing.T) {
+		l0 := startResponder(t, fixedReply(a, false))
+		l1 := startResponder(t, fixedReply(b, false))
+		l2 := startResponder(t, fixedReply(c, false))
 		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATSymmetric {
+			t.Errorf("class = %q, want %q", res.Class, NATSymmetric)
+		}
+		if res.Mapped != a || res.Mapped2 != b {
+			t.Errorf("mapped=%s mapped2=%s, want %s and %s", res.Mapped, res.Mapped2, a, b)
+		}
+	})
+
+	t.Run("symmetric 2 same ip different ports and 1 other ip", func(t *testing.T) {
+		l0 := startResponder(t, fixedReply(a, false))
+		l1 := startResponder(t, fixedReply(far, false))
+		l2 := startResponder(t, fixedReply(b, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATSymmetric {
+			t.Errorf("class = %q, want %q", res.Class, NATSymmetric)
+		}
+	})
+
+	t.Run("three distinct IPs is unknown", func(t *testing.T) {
+		l0 := startResponder(t, fixedReply(a, false))
+		l1 := startResponder(t, fixedReply(far, false))
+		l2 := startResponder(t, fixedReply(far2, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATUnknown {
+			t.Errorf("class = %q, want %q", res.Class, NATUnknown)
+		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want leg 0's %s", res.Mapped, a)
+		}
+	})
+
+	t.Run("split-exit 2 answering legs with different IPs", func(t *testing.T) {
+		l0 := startResponder(t, fixedReply(a, false))
+		l1 := blackholeAddr(t)
+		l2 := startResponder(t, fixedReply(far, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
 		}
@@ -472,15 +570,38 @@ func TestDetectNAT(t *testing.T) {
 			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
 		}
 		if res.Mapped2 != far {
-			t.Errorf("mapped2 = %s, want secondary's %s", res.Mapped2, far)
+			t.Errorf("mapped2 = %s, want first answering non-leg-0 %s", res.Mapped2, far)
 		}
 	})
 
-	t.Run("both silent is stun-timeout", func(t *testing.T) {
+	t.Run("leg 0 silent with two others answering votes class with invalid Mapped", func(t *testing.T) {
+		l0 := blackholeAddr(t)
+		l1 := startResponder(t, fixedReply(a, false))
+		l2 := startResponder(t, fixedReply(a, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATCone {
+			t.Errorf("class = %q, want %q", res.Class, NATCone)
+		}
+		if res.Mapped.IsValid() {
+			t.Errorf("mapped = %s, want invalid when leg 0 is silent", res.Mapped)
+		}
+		if res.Mapped2 != a {
+			t.Errorf("mapped2 = %s, want %s", res.Mapped2, a)
+		}
+		if len(res.Legs) != 3 || res.Legs[0].Err == nil || res.Legs[1].Err != nil || res.Legs[2].Err != nil {
+			t.Errorf("unexpected leg outcomes: %+v", res.Legs)
+		}
+	})
+
+	t.Run("all silent is stun-timeout", func(t *testing.T) {
 		primary := blackholeAddr(t)
 		secondary := blackholeAddr(t)
 		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
 		}
@@ -488,13 +609,13 @@ func TestDetectNAT(t *testing.T) {
 			t.Errorf("class = %q, want %q", res.Class, NATStunTimeout)
 		}
 		if res.Mapped.IsValid() {
-			t.Errorf("mapped = %s, want invalid when neither server answered", res.Mapped)
+			t.Errorf("mapped = %s, want invalid when no server answered", res.Mapped)
 		}
 	})
 
 	t.Run("primary blocked is udp-blocked", func(t *testing.T) {
 		primary := &net.UDPAddr{IP: net.ParseIP("203.0.113.5"), Port: 3478}
-		res, err := testClient().detectNAT(t.Context(), errWriteConn{}, primary, nil)
+		res, err := testClient().detectNAT(t.Context(), errWriteConn{}, legsOf(primary))
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
 		}
@@ -503,16 +624,11 @@ func TestDetectNAT(t *testing.T) {
 		}
 	})
 
-	t.Run("secondary unreachable is unknown", func(t *testing.T) {
+	t.Run("one answer out of two is unknown", func(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
-		blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		defer blackhole.Close()
-		secondary := blackhole.LocalAddr().(*net.UDPAddr)
+		secondary := blackholeAddr(t)
 		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
 		}
@@ -524,10 +640,10 @@ func TestDetectNAT(t *testing.T) {
 		}
 	})
 
-	t.Run("no secondary is unknown", func(t *testing.T) {
+	t.Run("single leg is unknown", func(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
 		pc := clientSocket(t)
-		res, err := testClient().detectNAT(t.Context(), pc, primary, nil)
+		res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary))
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
 		}
@@ -541,29 +657,31 @@ func TestDetectNAT(t *testing.T) {
 		pc := clientSocket(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := testClient().detectNAT(ctx, pc, primary, nil); err == nil {
+		if _, err := testClient().detectNAT(ctx, pc, legsOf(primary)); err == nil {
 			t.Fatal("detectNAT with a canceled context: err = nil, want error")
 		}
 	})
 }
 
-// TestDetectNATParallel pins the speedup: two servers that each take 200ms to
-// answer must complete in one round trip (<350ms), not their sum (>=400ms),
+// TestDetectNATParallel pins the speedup: three servers that each take 200ms to
+// answer must complete in one round trip (<350ms), not their sum (>=600ms),
 // while still classifying cone and symmetric correctly.
 func TestDetectNATParallel(t *testing.T) {
 	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
+	cAddr := netip.MustParseAddrPort("203.0.113.5:50002")
 	// A timeout longer than the server delay, so each exchange resolves on its
 	// first attempt and the measured time is a single round trip.
-	c := client{timeout: 300 * time.Millisecond, retries: 2}
+	cl := client{timeout: 300 * time.Millisecond, retries: 2}
 
-	t.Run("cone in one round trip", func(t *testing.T) {
-		primary := startDelayedResponder(t, 200*time.Millisecond, a)
-		secondary := startDelayedResponder(t, 200*time.Millisecond, a)
+	t.Run("three legs cone in one round trip", func(t *testing.T) {
+		l0 := startDelayedResponder(t, 200*time.Millisecond, a)
+		l1 := startDelayedResponder(t, 200*time.Millisecond, a)
+		l2 := startDelayedResponder(t, 200*time.Millisecond, a)
 		pc := clientSocket(t)
 		start := time.Now()
-		res, err := c.detectNAT(t.Context(), pc, primary, secondary)
+		res, err := cl.detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
@@ -575,16 +693,17 @@ func TestDetectNATParallel(t *testing.T) {
 			t.Errorf("mapped = %s, want %s", res.Mapped, a)
 		}
 		if elapsed >= 350*time.Millisecond {
-			t.Errorf("detectNAT took %v, want < 350ms: the two 200ms servers were queried serially", elapsed)
+			t.Errorf("detectNAT took %v, want < 350ms: the three 200ms servers were queried serially", elapsed)
 		}
 	})
 
-	t.Run("symmetric in one round trip", func(t *testing.T) {
-		primary := startDelayedResponder(t, 200*time.Millisecond, a)
-		secondary := startDelayedResponder(t, 200*time.Millisecond, b)
+	t.Run("three legs symmetric in one round trip", func(t *testing.T) {
+		l0 := startDelayedResponder(t, 200*time.Millisecond, a)
+		l1 := startDelayedResponder(t, 200*time.Millisecond, b)
+		l2 := startDelayedResponder(t, 200*time.Millisecond, cAddr)
 		pc := clientSocket(t)
 		start := time.Now()
-		res, err := c.detectNAT(t.Context(), pc, primary, secondary)
+		res, err := cl.detectNAT(t.Context(), pc, legsOf(l0, l1, l2))
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("detectNAT: %v", err)
@@ -596,32 +715,32 @@ func TestDetectNATParallel(t *testing.T) {
 			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
 		}
 		if elapsed >= 350*time.Millisecond {
-			t.Errorf("detectNAT took %v, want < 350ms: the two 200ms servers were queried serially", elapsed)
+			t.Errorf("detectNAT took %v, want < 350ms: the three 200ms servers were queried serially", elapsed)
 		}
 	})
 }
 
-// TestDetectNATPrimaryDownFallback pins the graceful fallback: a silent primary
-// with a live secondary still returns the secondary's mapping instead of losing
-// the srflx entirely.
+// TestDetectNATPrimaryDownFallback pins the no-substitution rule: when leg 0
+// is silent and only leg 1 answers, Mapped stays invalid (never substituted
+// from another leg), Mapped2 records leg 1's mapping, and the class is unknown.
 func TestDetectNATPrimaryDownFallback(t *testing.T) {
 	t.Parallel()
 	mapped := netip.MustParseAddrPort("203.0.113.7:41000")
 	primary := blackholeAddr(t)
 	secondary := startResponder(t, fixedReply(mapped, false))
 	pc := clientSocket(t)
-	res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+	res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
 	if err != nil {
 		t.Fatalf("detectNAT: %v", err)
 	}
 	if res.Class != NATUnknown {
 		t.Errorf("class = %q, want %q", res.Class, NATUnknown)
 	}
-	if res.Mapped != mapped {
-		t.Errorf("mapped = %s, want secondary's %s", res.Mapped, mapped)
+	if res.Mapped.IsValid() {
+		t.Errorf("mapped = %s, want invalid when leg 0 is silent", res.Mapped)
 	}
-	if res.RTT <= 0 {
-		t.Errorf("rtt = %v, want > 0", res.RTT)
+	if res.Mapped2 != mapped {
+		t.Errorf("mapped2 = %s, want secondary's %s", res.Mapped2, mapped)
 	}
 }
 
@@ -668,7 +787,7 @@ func TestDetectNATDualLoopback(t *testing.T) {
 	t.Cleanup(func() { _ = pc.Close() })
 	port := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
 
-	res, err := DetectNATDual(ctx, pc, v4Primary, v4Secondary, v6Server, 0)
+	res, err := DetectNATDual(ctx, pc, legsOf(v4Primary, v4Secondary), v6Server, 0)
 	if err != nil {
 		t.Fatalf("DetectNATDual: %v", err)
 	}
@@ -711,7 +830,7 @@ func TestDetectNATDualBlackholedV6Grace(t *testing.T) {
 	// must return shortly after IPv4 finishes + 80ms grace, never waiting 3s.
 	c := client{timeout: time.Second, retries: 3}
 	start := time.Now()
-	res, err := c.detectNATDual(ctx, pc, v4Primary, v4Secondary, v6Blackhole, 80*time.Millisecond)
+	res, err := c.detectNATDual(ctx, pc, legsOf(v4Primary, v4Secondary), v6Blackhole, 80*time.Millisecond)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("detectNATDual: %v", err)
@@ -729,29 +848,32 @@ func TestDetectNATDualBlackholedV6Grace(t *testing.T) {
 
 func TestResolveDual(t *testing.T) {
 	t.Parallel()
-	v4p, v4s, v6, err := ResolveDual("192.0.2.10:3478", "[2001:db8::10]:3478", true)
+	v4, v6, err := ResolveDual("192.0.2.10:3478", []string{"[2001:db8::10]:3478", "192.0.2.10:3478", "198.51.100.11:3478"}, true)
 	if err != nil {
 		t.Fatalf("ResolveDual: %v", err)
 	}
-	if v4p == nil || v4p.String() != "192.0.2.10:3478" {
-		t.Errorf("v4p = %v, want 192.0.2.10:3478", v4p)
+	if len(v4) != 2 {
+		t.Fatalf("len(v4) = %d (%+v), want 2 (IPv6-only and duplicate dropped)", len(v4), v4)
 	}
-	if v4s != nil {
-		t.Errorf("v4s = %v, want nil for IPv6-only secondary", v4s)
+	if v4[0].Server != "192.0.2.10:3478" || v4[0].Addr.String() != "192.0.2.10:3478" {
+		t.Errorf("v4[0] = %+v, want 192.0.2.10:3478", v4[0])
+	}
+	if v4[1].Server != "198.51.100.11:3478" || v4[1].Addr.String() != "198.51.100.11:3478" {
+		t.Errorf("v4[1] = %+v, want 198.51.100.11:3478", v4[1])
 	}
 	if v6 == nil || v6.String() != "[2001:db8::10]:3478" {
 		t.Errorf("v6 = %v, want [2001:db8::10]:3478 (fallback to secondary)", v6)
 	}
 
 	// When wantV6 is false, IPv6 is never resolved.
-	v4p2, _, v62, err := ResolveDual("192.0.2.10:3478", "[2001:db8::10]:3478", false)
+	v4_2, v6_2, err := ResolveDual("192.0.2.10:3478", []string{"[2001:db8::10]:3478"}, false)
 	if err != nil {
 		t.Fatalf("ResolveDual(wantV6=false): %v", err)
 	}
-	if v4p2 == nil || v62 != nil {
-		t.Errorf("got v4p=%v v6=%v, want v4p non-nil and v6 nil", v4p2, v62)
+	if len(v4_2) != 1 || v6_2 != nil {
+		t.Errorf("got v4=%v v6=%v, want 1 v4 leg and v6 nil", v4_2, v6_2)
 	}
-	if got := ResolveV6("192.0.2.10:3478", "[2001:db8::10]:3478"); got == nil || got.String() != "[2001:db8::10]:3478" {
+	if got := ResolveV6("192.0.2.10:3478", []string{"198.51.100.11:3478", "[2001:db8::10]:3478"}); got == nil || got.String() != "[2001:db8::10]:3478" {
 		t.Errorf("ResolveV6 = %v, want [2001:db8::10]:3478", got)
 	}
 }
@@ -783,7 +905,7 @@ func TestDetectNATDualPreservesV6OnV4Deadline(t *testing.T) {
 	defer cancel()
 
 	c := client{timeout: 500 * time.Millisecond, retries: 3}
-	res, err := c.detectNATDual(ctx, pc, v4Primary, v4Secondary, v6Server, 50*time.Millisecond)
+	res, err := c.detectNATDual(ctx, pc, legsOf(v4Primary, v4Secondary), v6Server, 50*time.Millisecond)
 	if err != nil {
 		t.Fatalf("detectNATDual returned error %v, want nil with preserved V6", err)
 	}
@@ -819,7 +941,7 @@ func TestDetectNATDualV6OnlyRespectsContextDeadline(t *testing.T) {
 
 	start := time.Now()
 	c := client{timeout: 500 * time.Millisecond, retries: 3}
-	_, _ = c.detectNATDual(ctx, pc, nil, nil, v6Blackhole, 0)
+	_, _ = c.detectNATDual(ctx, pc, nil, v6Blackhole, 0)
 	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
 		t.Fatalf("detectNATDual(v6-only) took %v, want ~100ms (ctx deadline, not 500ms c.timeout)", elapsed)
 	}
@@ -856,7 +978,7 @@ func TestDetectNATDualSplitExitAndMapped2(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = pc.Close() })
 
-			res, err := testClient().detectNATDual(ctx, pc, primary, secondary, v6Server, 0)
+			res, err := testClient().detectNATDual(ctx, pc, legsOf(primary, secondary), v6Server, 0)
 			if err != nil {
 				t.Fatalf("detectNATDual: %v", err)
 			}
@@ -873,34 +995,43 @@ func TestDetectNATDualSplitExitAndMapped2(t *testing.T) {
 	}
 }
 
-func TestClassifyPair(t *testing.T) {
+func TestClassifyLegs(t *testing.T) {
 	t.Parallel()
 	v4 := netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, 5}), 50000)
 	v4Mapped := netip.AddrPortFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 5}), 50000)
 	v4DiffPort := netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, 5}), 50001)
+	v4DiffPort2 := netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, 5}), 50002)
 	v4MappedDiffPort := netip.AddrPortFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 5}), 50001)
 	otherIP := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, 9}), 50000)
 	otherIPDiffPort := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, 9}), 50001)
+	thirdIP := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 20}), 50000)
 
 	cases := []struct {
 		name   string
-		first  netip.AddrPort
-		second netip.AddrPort
+		mapped []netip.AddrPort
 		want   string
 	}{
-		{"cone v4", v4, v4, NATCone},
-		{"cone mixed v4 and v4-in-v6", v4, v4Mapped, NATCone},
-		{"cone mixed v4-in-v6 and v4", v4Mapped, v4, NATCone},
-		{"symmetric same ip different port", v4, v4DiffPort, NATSymmetric},
-		{"symmetric mixed v4 and v4-in-v6 different port", v4, v4MappedDiffPort, NATSymmetric},
-		{"split-exit different ip same port", v4, otherIP, NATSplitExit},
-		{"split-exit different ip different port", v4, otherIPDiffPort, NATSplitExit},
-		{"split-exit mixed v4-in-v6 and different ip", v4Mapped, otherIP, NATSplitExit},
+		{"zero answers", nil, NATUnknown},
+		{"one answer", []netip.AddrPort{v4}, NATUnknown},
+		{"cone 2 identical v4", []netip.AddrPort{v4, v4}, NATCone},
+		{"cone 2 mixed v4 and v4-in-v6", []netip.AddrPort{v4, v4Mapped}, NATCone},
+		{"cone 2 mixed v4-in-v6 and v4", []netip.AddrPort{v4Mapped, v4}, NATCone},
+		{"cone 3 identical", []netip.AddrPort{v4, v4, v4}, NATCone},
+		{"cone 2 identical plus 1 other IP", []netip.AddrPort{v4, otherIP, v4}, NATCone},
+		{"cone 2 identical plus 1 same IP diff port", []netip.AddrPort{v4, v4DiffPort, v4}, NATCone},
+		{"symmetric 2 same ip different port", []netip.AddrPort{v4, v4DiffPort}, NATSymmetric},
+		{"symmetric 2 mixed v4 and v4-in-v6 different port", []netip.AddrPort{v4, v4MappedDiffPort}, NATSymmetric},
+		{"symmetric 3 same ip different ports", []netip.AddrPort{v4, v4DiffPort, v4DiffPort2}, NATSymmetric},
+		{"symmetric 2 same ip diff port plus 1 other ip", []netip.AddrPort{v4, otherIP, v4DiffPort}, NATSymmetric},
+		{"split-exit 2 different ip same port", []netip.AddrPort{v4, otherIP}, NATSplitExit},
+		{"split-exit 2 different ip different port", []netip.AddrPort{v4, otherIPDiffPort}, NATSplitExit},
+		{"split-exit 2 mixed v4-in-v6 and different ip", []netip.AddrPort{v4Mapped, otherIP}, NATSplitExit},
+		{"unknown 3 distinct IPs", []netip.AddrPort{v4, otherIP, thirdIP}, NATUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyPair(tc.first, tc.second); got != tc.want {
-				t.Errorf("classifyPair(%v, %v) = %q, want %q", tc.first, tc.second, got, tc.want)
+			if got := classifyLegs(tc.mapped); got != tc.want {
+				t.Errorf("classifyLegs(%v) = %q, want %q", tc.mapped, got, tc.want)
 			}
 		})
 	}

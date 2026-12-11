@@ -48,10 +48,10 @@ const portalTimeout = 3 * time.Second
 // means hairpinning is unsupported.
 const hairpinTimeout = 300 * time.Millisecond
 
-// Config configures a check. Relay defaults to DefaultRelay; the STUN servers
+// Config configures a check. Relay defaults to DefaultRelay; the STUN legs
 // default to the same derivation the node and `tunn dial` use (the relay at
-// :3478 for primary, stun.cloudflare.com for secondary), honoring TUNN_STUN and
-// TUNN_STUN_SECONDARY.
+// :3478 for primary, stun.DefaultSecondaries for secondaries), honoring
+// TUNN_STUN and TUNN_STUN_SECONDARY (comma-separated list or "off").
 type Config struct {
 	Relay         string
 	StunPrimary   string
@@ -84,8 +84,10 @@ type Relay struct {
 // not classify, with the reason in Notes); the other fields are omitted when
 // unknown so a --json consumer can tell "absent" from "empty".
 type Result struct {
-	NAT           string      `json:"nat"`
-	STUNServer    string      `json:"stun_server,omitempty"`
+	NAT        string `json:"nat"`
+	STUNServer string `json:"stun_server,omitempty"`
+	// STUNSecondary reports the comma-joined list of resolved secondary STUN
+	// legs (matching the TUNN_STUN_SECONDARY list form), omitted when disabled.
 	STUNSecondary string      `json:"stun_secondary,omitempty"`
 	STUNRTTMs     int64       `json:"stun_rtt_ms,omitempty"`
 	External      string      `json:"external,omitempty"`     // mapped IPv4 ip:port
@@ -133,11 +135,14 @@ func Run(ctx context.Context, cfg Config) Result {
 	}()
 
 	var r Result
-	primary := resolveSTUN(cfg.StunPrimary, stun.EnvPrimary, relayHost)
-	secondary := resolveSTUN(cfg.StunSecondary, stun.EnvSecondary, relayHost)
+	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
+		Primary:   cfg.StunPrimary,
+		Secondary: cfg.StunSecondary,
+		RelayHost: relayHost,
+	})
 	r.STUNServer = primary
-	if secondary != "" && secondary != "off" {
-		r.STUNSecondary = secondary
+	if len(secondaries) > 0 {
+		r.STUNSecondary = strings.Join(secondaries, ",")
 	}
 
 	pc, err := net.ListenPacket("udp", ":0")
@@ -149,7 +154,7 @@ func Run(ctx context.Context, cfg Config) Result {
 		if disabled(primary) {
 			r.NAT = stun.NATDisabled
 		} else {
-			classify(ctx, pc, primary, secondary, &r)
+			classify(ctx, pc, primary, secondaries, &r)
 		}
 	}
 
@@ -164,16 +169,16 @@ func Run(ctx context.Context, cfg Config) Result {
 // Package var so unit tests can exercise dual-stack IPv6 STUN on IPv4-only hosts.
 var hasPublicIPv6 = func() bool { return netiface.HasPublicIPv6(netiface.List()) }
 
-// classify runs the dual-STUN check (IPv4 + optional IPv6 when the host has a
-// local global IPv6 address) and fills NAT, the mapped endpoints and the STUN
-// round-trip.
-func classify(ctx context.Context, pc net.PacketConn, primary, secondary string, r *Result) {
-	v4p, v4s, v6s, err := stun.ResolveDual(primary, secondary, hasPublicIPv6())
+// classify runs the multi-leg STUN check (IPv4 + optional IPv6 when the host
+// has a local global IPv6 address) and fills NAT, the mapped endpoints, the
+// STUN round-trip, and per-leg diagnostic notes.
+func classify(ctx context.Context, pc net.PacketConn, primary string, secondaries []string, r *Result) {
+	v4Legs, v6s, err := stun.ResolveDual(primary, secondaries, hasPublicIPv6())
 	if err != nil {
 		r.Notes = append(r.Notes, "stun primary: "+err.Error())
 		return
 	}
-	res, err := stun.DetectNATDual(ctx, pc, v4p, v4s, v6s, 0)
+	res, err := stun.DetectNATDual(ctx, pc, v4Legs, v6s, 0)
 	if err != nil {
 		// Only a canceled/expired context reaches here (a blocked or silent
 		// server is itself a class), so report and leave NAT empty.
@@ -197,6 +202,18 @@ func classify(ctx context.Context, pc net.PacketConn, primary, secondary string,
 	}
 	if res.V6.IsValid() {
 		r.ExternalV6 = res.V6.String()
+	}
+	answered := 0
+	for _, leg := range res.V4.Legs {
+		if leg.Err == nil && leg.Mapped.IsValid() {
+			answered++
+			r.Notes = append(r.Notes, fmt.Sprintf("stun leg %s → mapped %s", leg.Server, leg.Mapped))
+		} else {
+			r.Notes = append(r.Notes, fmt.Sprintf("stun leg %s → no answer", leg.Server))
+		}
+	}
+	if res.V4.Class == stun.NATUnknown && answered >= 2 {
+		r.Notes = append(r.Notes, fmt.Sprintf("stun: no majority across %d answering legs", answered))
 	}
 }
 
@@ -365,15 +382,6 @@ func randomNonce() string {
 // unit-testable without a live edge.
 func regionFromHeader(h http.Header) string {
 	return strings.TrimSpace(h.Get(proto.RegionHeader))
-}
-
-// resolveSTUN resolves one of the STUN server pair for the check: an explicit
-// value, else the environment variable env, else the derived default (the relay
-// host at :3478 for the primary, a public fallback for the secondary). It
-// delegates to internal/stun so netcheck, the node and `tunn dial` report the
-// same pair.
-func resolveSTUN(explicit, env, relayHost string) string {
-	return stun.Server(explicit, env, relayHost)
 }
 
 // disabled reports whether a STUN server name turns STUN off.

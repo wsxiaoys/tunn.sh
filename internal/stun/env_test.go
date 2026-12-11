@@ -1,6 +1,9 @@
 package stun
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 // TestResolveEnv pins the precedence explicit > env > default, including the
 // case where the environment carries a disable sentinel: "off" must win over a
@@ -63,76 +66,77 @@ func TestIsLoopbackHost(t *testing.T) {
 	}
 }
 
-// TestServer covers the single-address resolver both call sites use: the derived
-// default depends on which half of the pair envKey names.
-func TestServer(t *testing.T) {
-	// Primary: default is the relay host at :3478.
-	if got := Server("", EnvPrimary, "tunn.sh"); got != "tunn.sh:3478" {
-		t.Errorf("primary default = %q, want tunn.sh:3478", got)
-	}
-	if got := Server("", EnvPrimary, "127.0.0.1"); got != "off" {
-		t.Errorf("loopback primary default = %q, want off", got)
-	}
-	if got := Server("", EnvPrimary, ""); got != "off" {
-		t.Errorf("empty-relay primary default = %q, want off", got)
-	}
-
-	// Secondary: default is the public server, regardless of the relay.
-	if got := Server("", EnvSecondary, "tunn.sh"); got != DefaultSecondary {
-		t.Errorf("secondary default = %q, want %q", got, DefaultSecondary)
-	}
-	if got := Server("", EnvSecondary, "127.0.0.1"); got != DefaultSecondary {
-		t.Errorf("secondary default ignores a loopback relay: got %q", got)
-	}
-
-	// Explicit wins for both halves.
-	if got := Server("1.2.3.4:3478", EnvPrimary, "tunn.sh"); got != "1.2.3.4:3478" {
-		t.Errorf("explicit primary = %q", got)
-	}
-	if got := Server("5.6.7.8:3478", EnvSecondary, "tunn.sh"); got != "5.6.7.8:3478" {
-		t.Errorf("explicit secondary = %q", got)
-	}
-
-	// Env overrides the default.
-	t.Setenv(EnvPrimary, "9.9.9.9:3478")
-	if got := Server("", EnvPrimary, "tunn.sh"); got != "9.9.9.9:3478" {
-		t.Errorf("env primary = %q", got)
-	}
-}
-
-// TestResolvePair pins the pair derivation the node shares: both halves resolve
-// with their own precedence, and the explicit overrides beat the environment.
-func TestResolvePair(t *testing.T) {
-	p, s := ResolvePair(PairConfig{RelayHost: "tunn.sh"})
+// TestResolveLegs pins the ordered-leg derivation shared by the node,
+// `tunn dial`, and `tunn netcheck`: default list, comma splitting and
+// whitespace trimming, the "off" sentinel, loopback primary disable, and
+// explicit > env > default precedence.
+func TestResolveLegs(t *testing.T) {
+	// Default: relay-derived primary + DefaultSecondaries in order.
+	p, s := ResolveLegs(LegsConfig{RelayHost: "tunn.sh"})
 	if p != "tunn.sh:3478" {
 		t.Errorf("derived primary = %q, want tunn.sh:3478", p)
 	}
-	if s != DefaultSecondary {
-		t.Errorf("derived secondary = %q, want %q", s, DefaultSecondary)
+	if !reflect.DeepEqual(s, DefaultSecondaries) {
+		t.Errorf("derived secondaries = %v, want %v", s, DefaultSecondaries)
 	}
 
-	p, s = ResolvePair(PairConfig{Primary: "1.2.3.4:3478", Secondary: "5.6.7.8:3478", RelayHost: "tunn.sh"})
-	if p != "1.2.3.4:3478" || s != "5.6.7.8:3478" {
-		t.Errorf("explicit pair = (%q, %q)", p, s)
+	// Mutating the returned slice must not mutate DefaultSecondaries.
+	s[0] = "mutated:3478"
+	if DefaultSecondaries[0] == "mutated:3478" {
+		t.Fatal("ResolveLegs returned alias to DefaultSecondaries")
 	}
 
-	// A loopback relay disables the primary but leaves the secondary public.
-	p, s = ResolvePair(PairConfig{RelayHost: "127.0.0.1"})
+	// Explicit comma-separated list: trims whitespace, drops empties, preserves order.
+	p, s = ResolveLegs(LegsConfig{
+		Primary:   "1.2.3.4:3478",
+		Secondary: " a.example:3478 , , b.example:3478,c.example:3478 ",
+		RelayHost: "tunn.sh",
+	})
+	wantList := []string{"a.example:3478", "b.example:3478", "c.example:3478"}
+	if p != "1.2.3.4:3478" || !reflect.DeepEqual(s, wantList) {
+		t.Errorf("explicit list = (%q, %v), want (1.2.3.4:3478, %v)", p, s, wantList)
+	}
+
+	// Explicit "off" disables all secondaries.
+	_, s = ResolveLegs(LegsConfig{Secondary: "off", RelayHost: "tunn.sh"})
+	if len(s) != 0 {
+		t.Errorf("explicit off secondaries = %v, want empty", s)
+	}
+
+	// Loopback relay disables primary but leaves default secondaries intact.
+	p, s = ResolveLegs(LegsConfig{RelayHost: "127.0.0.1"})
 	if p != "off" {
 		t.Errorf("loopback primary = %q, want off", p)
 	}
-	if s != DefaultSecondary {
-		t.Errorf("loopback secondary = %q, want %q", s, DefaultSecondary)
+	if !reflect.DeepEqual(s, DefaultSecondaries) {
+		t.Errorf("loopback secondaries = %v, want %v", s, DefaultSecondaries)
 	}
 
-	// The environment overrides the derived defaults.
+	// Environment overrides derived defaults (including comma list and "off").
 	t.Setenv(EnvPrimary, "9.9.9.9:3478")
-	t.Setenv(EnvSecondary, "off")
-	p, s = ResolvePair(PairConfig{RelayHost: "tunn.sh"})
+	t.Setenv(EnvSecondary, "sec1.example:3478, sec2.example:3478")
+	p, s = ResolveLegs(LegsConfig{RelayHost: "tunn.sh"})
 	if p != "9.9.9.9:3478" {
-		t.Errorf("env primary = %q", p)
+		t.Errorf("env primary = %q, want 9.9.9.9:3478", p)
 	}
-	if s != "off" {
-		t.Errorf("env secondary sentinel = %q, want off", s)
+	if want := []string{"sec1.example:3478", "sec2.example:3478"}; !reflect.DeepEqual(s, want) {
+		t.Errorf("env secondaries = %v, want %v", s, want)
+	}
+
+	// Explicit beats env for both primary and secondary.
+	p, s = ResolveLegs(LegsConfig{
+		Primary:   "1.2.3.4:3478",
+		Secondary: "5.6.7.8:3478",
+		RelayHost: "tunn.sh",
+	})
+	if p != "1.2.3.4:3478" || !reflect.DeepEqual(s, []string{"5.6.7.8:3478"}) {
+		t.Errorf("explicit over env = (%q, %v)", p, s)
+	}
+
+	// Env "off" sentinel disables secondaries.
+	t.Setenv(EnvSecondary, "off")
+	_, s = ResolveLegs(LegsConfig{RelayHost: "tunn.sh"})
+	if len(s) != 0 {
+		t.Errorf("env off secondaries = %v, want empty", s)
 	}
 }

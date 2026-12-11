@@ -250,24 +250,85 @@ func TestRegionFromHeader(t *testing.T) {
 	}
 }
 
-// TestResolveSTUN pins the server derivation shared with the node and dial.
-func TestResolveSTUN(t *testing.T) {
-	if got := resolveSTUN("", "TUNN_STUN", "tunn.sh"); got != "tunn.sh:3478" {
-		t.Errorf("derived primary = %q, want tunn.sh:3478", got)
-	}
-	if got := resolveSTUN("", "TUNN_STUN_SECONDARY", "tunn.sh"); got != "stun.cloudflare.com:3478" {
-		t.Errorf("derived secondary = %q, want stun.cloudflare.com:3478", got)
-	}
-	if got := resolveSTUN("", "TUNN_STUN", "localhost"); got != "off" {
-		t.Errorf("loopback primary = %q, want off", got)
-	}
-	if got := resolveSTUN("1.2.3.4:3478", "TUNN_STUN", "tunn.sh"); got != "1.2.3.4:3478" {
-		t.Errorf("explicit primary = %q, want 1.2.3.4:3478", got)
-	}
-	t.Setenv("TUNN_STUN", "9.9.9.9:3478")
-	if got := resolveSTUN("", "TUNN_STUN", "tunn.sh"); got != "9.9.9.9:3478" {
-		t.Errorf("env primary = %q, want 9.9.9.9:3478", got)
-	}
+// TestRunLegNotes verifies per-leg diagnostic notes on the JSON output:
+// - one answering leg + one blackholed leg -> unknown with both legs named
+// - three legs with one blackholed -> classifies cone with all three legs named
+// - three legs with three distinct IPs -> unknown plus "no majority" note
+func TestRunLegNotes(t *testing.T) {
+	t.Parallel()
+	m1 := netip.MustParseAddrPort("203.0.113.7:40000")
+	m2 := netip.MustParseAddrPort("198.51.100.9:40000")
+	m3 := netip.MustParseAddrPort("192.0.2.20:40000")
+
+	t.Run("one answering and one blackholed", func(t *testing.T) {
+		primary := stunResponder(t, m1)
+		secondary := blackholeUDP(t)
+		res := Run(context.Background(), Config{
+			Relay:         "127.0.0.1:1",
+			StunPrimary:   primary.String(),
+			StunSecondary: secondary.String(),
+		})
+		if res.NAT != stun.NATUnknown {
+			t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATUnknown, res.Notes)
+		}
+		var jb strings.Builder
+		if err := res.WriteJSON(&jb); err != nil {
+			t.Fatalf("WriteJSON: %v", err)
+		}
+		var back Result
+		if err := json.Unmarshal([]byte(jb.String()), &back); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		want1 := "stun leg " + primary.String() + " → mapped " + m1.String()
+		want2 := "stun leg " + secondary.String() + " → no answer"
+		if len(back.Notes) != 2 || back.Notes[0] != want1 || back.Notes[1] != want2 {
+			t.Errorf("notes = %q, want [%q, %q]", back.Notes, want1, want2)
+		}
+	})
+
+	t.Run("three legs with one blackholed classifies cone", func(t *testing.T) {
+		l0 := stunResponder(t, m1)
+		l1 := blackholeUDP(t)
+		l2 := stunResponder(t, m1)
+		secList := l1.String() + "," + l2.String()
+		res := Run(context.Background(), Config{
+			Relay:         "127.0.0.1:1",
+			StunPrimary:   l0.String(),
+			StunSecondary: secList,
+		})
+		if res.NAT != stun.NATCone {
+			t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATCone, res.Notes)
+		}
+		if res.STUNSecondary != secList {
+			t.Errorf("stun_secondary = %q, want %q", res.STUNSecondary, secList)
+		}
+		want := []string{
+			"stun leg " + l0.String() + " → mapped " + m1.String(),
+			"stun leg " + l1.String() + " → no answer",
+			"stun leg " + l2.String() + " → mapped " + m1.String(),
+		}
+		if len(res.Notes) != len(want) || res.Notes[0] != want[0] || res.Notes[1] != want[1] || res.Notes[2] != want[2] {
+			t.Errorf("notes = %q, want %q", res.Notes, want)
+		}
+	})
+
+	t.Run("three distinct IPs emits no majority note", func(t *testing.T) {
+		l0 := stunResponder(t, m1)
+		l1 := stunResponder(t, m2)
+		l2 := stunResponder(t, m3)
+		res := Run(context.Background(), Config{
+			Relay:         "127.0.0.1:1",
+			StunPrimary:   l0.String(),
+			StunSecondary: l1.String() + "," + l2.String(),
+		})
+		if res.NAT != stun.NATUnknown {
+			t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATUnknown, res.Notes)
+		}
+		wantLast := "stun: no majority across 3 answering legs"
+		if len(res.Notes) != 4 || res.Notes[3] != wantLast {
+			t.Errorf("notes = %q, want 4 entries ending with %q", res.Notes, wantLast)
+		}
+	})
 }
 
 // delayedStunResponder is stunResponder with a fixed delay before each reply,
@@ -518,7 +579,7 @@ func TestClassifyDualStackV6(t *testing.T) {
 	t.Cleanup(func() { _ = pc.Close() })
 
 	var r Result
-	classify(ctx, pc, v4PC.LocalAddr().String(), v6PC.LocalAddr().String(), &r)
+	classify(ctx, pc, v4PC.LocalAddr().String(), []string{v6PC.LocalAddr().String()}, &r)
 	if r.External == "" {
 		t.Fatalf("External empty (notes=%v)", r.Notes)
 	}

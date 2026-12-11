@@ -23,12 +23,16 @@ import (
 // learned, returns its IPv4 and IPv6 srflx candidates. A disabled or failing
 // STUN returns a best-effort class and no srflx (the LAN route is unaffected).
 func (p *pinger) gatherNAT(ctx context.Context) (string, *proto.Candidate, *proto.Candidate) {
-	primary := p.stunServer(p.cfg.Relay, p.cfg.StunPrimary, "TUNN_STUN")
+	relayHost, _ := splitRelay(p.cfg.Relay)
+	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
+		Primary:   p.cfg.StunPrimary,
+		Secondary: p.cfg.StunSecondary,
+		RelayHost: relayHost,
+	})
 	if disabledStun(primary) {
 		return stun.NATDisabled, nil, nil
 	}
-	secondary := p.stunServer(p.cfg.Relay, p.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
-	dual, srflx, srflx6, err := p.detectSTUNDual(ctx, primary, secondary, stunGatherTimeout, v6StunGrace)
+	dual, srflx, srflx6, err := p.detectSTUNDual(ctx, primary, secondaries, stunGatherTimeout, v6StunGrace)
 	if err != nil {
 		if errors.Is(err, errStunResolve) {
 			return stun.NATUnknown, nil, nil
