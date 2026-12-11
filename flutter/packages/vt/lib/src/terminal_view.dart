@@ -246,12 +246,11 @@ class VtTerminalView extends StatefulWidget {
   final bool autoResize;
 
   /// When true, height-only viewport shrinks while on the main buffer and an
-  /// inset is present ([keyboardInset] > 0, i.e. soft-keyboard / compose-chrome
-  /// shrinks) clip/scroll the viewport locally without shrinking
-  /// [VtTerminal.rows] or emitting a transient [onResize]. Non-inset
-  /// orientation or chrome-driven pane height changes, width changes, height
-  /// growth, and alternate-screen buffers still resize immediately. `false` by
-  /// default.
+  /// inset is present ([keyboardInset] > 0, i.e. soft-keyboard shrinks)
+  /// clip/scroll the viewport locally without shrinking [VtTerminal.rows] or
+  /// emitting a transient [onResize]. Non-inset orientation or chrome-driven
+  /// pane height changes, width changes, height growth, and alternate-screen
+  /// buffers still resize immediately. `false` by default.
   final bool lockMainBufferHeight;
 
   /// Logical pixel height currently occluded by a soft keyboard (read above

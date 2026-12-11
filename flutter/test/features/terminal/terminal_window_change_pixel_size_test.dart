@@ -17,6 +17,7 @@ void main() {
     Size size = const Size(400, 300),
     EdgeInsets padding = EdgeInsets.zero,
     bool lockMainBufferHeight = false,
+    double keyboardInset = 0.0,
   }) {
     return WidgetsApp(
       color: const Color(0xFF000000),
@@ -34,6 +35,7 @@ void main() {
               terminal,
               readOnly: true,
               lockMainBufferHeight: lockMainBufferHeight,
+              keyboardInset: keyboardInset,
               onResize: onResize,
             ),
           ),
@@ -138,26 +140,30 @@ void main() {
       addTearDown(dprNotifier.dispose);
       final sizeNotifier = ValueNotifier<Size>(const Size(400, 300));
       addTearDown(sizeNotifier.dispose);
+      final keyboardInsetNotifier = ValueNotifier<double>(0.0);
+      addTearDown(keyboardInsetNotifier.dispose);
 
       await tester.pumpWidget(
-        ValueListenableBuilder<double>(
-          valueListenable: dprNotifier,
-          builder: (_, dpr, _) => ValueListenableBuilder<Size>(
-            valueListenable: sizeNotifier,
-            builder: (_, size, _) => buildTerminalApp(
-              terminal: terminal,
-              devicePixelRatio: dpr,
-              size: size,
-              lockMainBufferHeight: true,
-              onResize: (columns, rows, pixelWidth, pixelHeight) {
-                resizes.add((
-                  columns: columns,
-                  rows: rows,
-                  pixelWidth: pixelWidth,
-                  pixelHeight: pixelHeight,
-                ));
-              },
-            ),
+        ListenableBuilder(
+          listenable: Listenable.merge([
+            dprNotifier,
+            sizeNotifier,
+            keyboardInsetNotifier,
+          ]),
+          builder: (_, _) => buildTerminalApp(
+            terminal: terminal,
+            devicePixelRatio: dprNotifier.value,
+            size: sizeNotifier.value,
+            lockMainBufferHeight: true,
+            keyboardInset: keyboardInsetNotifier.value,
+            onResize: (columns, rows, pixelWidth, pixelHeight) {
+              resizes.add((
+                columns: columns,
+                rows: rows,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+              ));
+            },
           ),
         ),
       );
@@ -179,6 +185,7 @@ void main() {
       // Shrink visible height while lockMainBufferHeight is active: grid rows
       // must stay locked to the taller height.
       sizeNotifier.value = const Size(400, 180);
+      keyboardInsetNotifier.value = 300.0 - 180.0;
       await tester.pump();
       expect(resizes.length, 1);
 
