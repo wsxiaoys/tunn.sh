@@ -28,7 +28,8 @@ class ShellBottomNavBar extends StatelessWidget {
     required this.selectedIndex,
     required this.onSelected,
     required this.items,
-  });
+  }) : assert(items.length > 0),
+       assert(selectedIndex >= 0 && selectedIndex < items.length);
 
   final int selectedIndex;
   final ValueChanged<int> onSelected;
@@ -53,21 +54,24 @@ class ShellBottomNavBar extends StatelessWidget {
         ),
         child: SafeArea(
           top: false,
-          child: SizedBox(
-            height: height,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (var i = 0; i < items.length; i++)
-                  Expanded(
-                    child: _ShellBottomNavTab(
-                      key: items[i].key,
-                      item: items[i],
-                      selected: i == selectedIndex,
-                      onTap: () => onSelected(i),
+          child: MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.5,
+            child: SizedBox(
+              height: height,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < items.length; i++)
+                    Expanded(
+                      child: _ShellBottomNavTab(
+                        key: items[i].key,
+                        item: items[i],
+                        selected: i == selectedIndex,
+                        onTap: () => onSelected(i),
+                      ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -105,7 +109,9 @@ class _ShellBottomNavTabState extends State<_ShellBottomNavTab> {
   }
 
   void _handleTap() {
-    HapticFeedback.selectionClick();
+    if (!widget.selected) {
+      HapticFeedback.selectionClick();
+    }
     widget.onTap();
   }
 
@@ -132,37 +138,51 @@ class _ShellBottomNavTabState extends State<_ShellBottomNavTab> {
         : widget.item.icon;
 
     return Semantics(
+      container: true,
       button: true,
       selected: widget.selected,
-      label: widget.item.label,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTapDown: (_) => _setPressed(true),
-        onTapUp: (_) => _setPressed(false),
-        onTapCancel: () => _setPressed(false),
-        onTap: _handleTap,
-        child: Center(
-          child: AnimatedOpacity(
-            opacity: _pressed ? _pressedOpacity : 1.0,
-            duration: _pressDuration,
-            curve: Curves.easeOut,
-            child: AnimatedScale(
-              scale: _pressed ? _pressedScale : 1.0,
+      child: FocusableActionDetector(
+        mouseCursor: SystemMouseCursors.click,
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              _handleTap();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => _setPressed(true),
+          onTapUp: (_) => _setPressed(false),
+          onTapCancel: () => _setPressed(false),
+          onTap: _handleTap,
+          child: Center(
+            child: AnimatedOpacity(
+              opacity: _pressed ? _pressedOpacity : 1.0,
               duration: _pressDuration,
               curve: Curves.easeOut,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconTheme(data: iconThemeData, child: iconWidget),
-                  const SizedBox(height: 3),
-                  Text(
-                    widget.item.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: labelStyle,
+              child: AnimatedScale(
+                scale: _pressed ? _pressedScale : 1.0,
+                duration: _pressDuration,
+                curve: Curves.easeOut,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconTheme(data: iconThemeData, child: iconWidget),
+                      const SizedBox(height: 3),
+                      Text(
+                        widget.item.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: labelStyle,
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
           ),

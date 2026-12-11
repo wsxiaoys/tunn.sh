@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
@@ -163,8 +164,14 @@ void main() {
         find.descendant(of: badgeFinder, matching: find.text('2')),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('inbox-item:laptop:p-blk')), findsOneWidget);
-      expect(find.byKey(const ValueKey('inbox-item:laptop:p-done')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-item:laptop:p-blk')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:laptop:p-done')),
+        findsOneWidget,
+      );
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
@@ -172,7 +179,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
       await settle(tester);
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
-      expect(find.byKey(const ValueKey('room-agent-row:laptop:p-work')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('room-agent-row:laptop:p-work')),
+        findsOneWidget,
+      );
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
@@ -184,14 +194,20 @@ void main() {
         find.byKey(const ValueKey('browser-hub-address-input')),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('node-trailing-laptop')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('node-trailing-laptop')),
+        findsOneWidget,
+      );
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
       // Switch back to Inbox tab.
       await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
       await settle(tester);
-      expect(find.byKey(const ValueKey('inbox-item:laptop:p-done')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-item:laptop:p-done')),
+        findsOneWidget,
+      );
       expect(watchSource.handles, hasLength(1));
     },
   );
@@ -726,6 +742,89 @@ void main() {
     },
   );
 
+  testWidgets(
+    'ShellBottomNavBar clamps extreme text scaling without overflow, avoids duplicate semantics labels, and supports keyboard activation',
+    (tester) async {
+      final semanticsHandle = tester.ensureSemantics();
+      try {
+        var selectedIndex = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+            home: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(3.0)),
+              child: StatefulBuilder(
+                builder: (context, setState) => Scaffold(
+                  bottomNavigationBar: ShellBottomNavBar(
+                    key: const ValueKey('room-shell-nav-bar'),
+                    selectedIndex: selectedIndex,
+                    onSelected: (index) =>
+                        setState(() => selectedIndex = index),
+                    items: const [
+                      ShellBottomNavItem(
+                        key: ValueKey('nav-tab-inbox'),
+                        icon: Icon(Icons.inbox_outlined),
+                        selectedIcon: Icon(Icons.inbox_rounded),
+                        label: 'Inbox',
+                      ),
+                      ShellBottomNavItem(
+                        key: ValueKey('nav-tab-room'),
+                        icon: Icon(Icons.dns_outlined),
+                        selectedIcon: Icon(Icons.dns_rounded),
+                        label: 'Room',
+                      ),
+                      ShellBottomNavItem(
+                        key: ValueKey('nav-tab-browser'),
+                        icon: Icon(Icons.explore_outlined),
+                        selectedIcon: Icon(Icons.explore_rounded),
+                        label: 'Browser',
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Clamped text scaling prevents RenderFlex overflow at 3.0x text scale.
+        expect(tester.takeException(), isNull);
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('room-shell-nav-bar')))
+              .height,
+          60,
+        );
+
+        // Semantics merges descendant text cleanly without duplicating the label.
+        final roomTabFinder = find.byKey(const ValueKey('nav-tab-room'));
+        final roomSemantics = tester.getSemantics(roomTabFinder);
+        expect(roomSemantics.label, 'Room');
+
+        // Keyboard focus + Enter activates the tab.
+        final roomFocusNode = Focus.of(
+          tester.element(
+            find.descendant(
+              of: roomTabFinder,
+              matching: find.byType(GestureDetector),
+            ),
+          ),
+        );
+        roomFocusNode.requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(selectedIndex, 1);
+      } finally {
+        semanticsHandle.dispose();
+      }
+    },
+  );
+
   group('transient Inbox All filter', () {
     Future<({RoomController controller, InboxRepository inboxRepo})>
     seedReadInbox() async {
@@ -920,35 +1019,34 @@ void main() {
       },
     );
 
-    testWidgets(
-      'locking and unlocking the app while on All resets to Unread',
-      (tester) async {
-        final seeded = await seedReadInbox();
-        final lockController = AppLockController(AlwaysAuthenticates());
-        await lockController.unlock();
+    testWidgets('locking and unlocking the app while on All resets to Unread', (
+      tester,
+    ) async {
+      final seeded = await seedReadInbox();
+      final lockController = AppLockController(AlwaysAuthenticates());
+      await lockController.unlock();
 
-        await tester.pumpWidget(
-          await buildShell(
-            controller: seeded.controller,
-            inboxRepo: seeded.inboxRepo,
-            lockController: lockController,
-          ),
-        );
-        await settle(tester);
+      await tester.pumpWidget(
+        await buildShell(
+          controller: seeded.controller,
+          inboxRepo: seeded.inboxRepo,
+          lockController: lockController,
+        ),
+      );
+      await settle(tester);
 
-        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-        await settle(tester);
-        expectOnAll(tester);
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await settle(tester);
+      expectOnAll(tester);
 
-        lockController.lock();
-        await tester.pump();
-        // Reset already happened on lock so unlocking lands directly on Unread.
-        expectOnUnread(tester);
+      lockController.lock();
+      await tester.pump();
+      // Reset already happened on lock so unlocking lands directly on Unread.
+      expectOnUnread(tester);
 
-        await lockController.unlock();
-        await settle(tester);
-        expectOnUnread(tester);
-      },
-    );
+      await lockController.unlock();
+      await settle(tester);
+      expectOnUnread(tester);
+    });
   });
 }
