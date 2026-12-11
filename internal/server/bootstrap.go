@@ -576,3 +576,28 @@ EOF
 exit 1
 `
 }
+
+// alreadyNodeScript tells a machine that is already enrolled as a node why
+// `connect --code` was refused without consuming the invite code.
+func alreadyNodeScript(pub Public, roomID, nodeName string) string {
+	nodeDesc := "a node"
+	removeTarget := "this node"
+	if nodeName != "" {
+		nodeDesc = "node " + nodeName
+		removeTarget = "node " + nodeName
+	}
+	return `#!/bin/sh
+cat >&2 <<'EOF'
+tunn.sh: this machine's SSH key is already enrolled as ` + nodeDesc + ` in room ` + roomID + `.
+An SSH key can only belong to one room, so --code was not used.
+
+To reinstall or reconnect it in room ` + roomID + `, run:
+
+  ` + pub.SSH() + ` connect | sh
+
+To move it to a different room, remove ` + removeTarget + ` (or close room ` + roomID + `) in room ` + roomID + `'s TUI first, then re-run the invite command.
+
+EOF
+exit 1
+`
+}

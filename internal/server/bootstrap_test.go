@@ -71,7 +71,13 @@ func TestBootstrapScript(t *testing.T) {
 	if withCode := bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{code: "K7QW29XM4T"}); strings.Contains(withCode, "K7QW29XM4T") || strings.Contains(withCode, "--code") {
 		t.Errorf("the bootstrapper leaked the invite code:\n%s", withCode)
 	}
-	for _, script := range []string{s, multi, missing, deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA"), inviteErrorScript(ParsePublic("tunn.sh"), "nope")} {
+	for _, script := range []string{
+		s, multi, missing,
+		deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA"),
+		inviteErrorScript(ParsePublic("tunn.sh"), "nope"),
+		alreadyNodeScript(ParsePublic("tunn.sh"), "room-b", "gpu"),
+		alreadyNodeScript(ParsePublic("tunn.sh"), "room-b", ""),
+	} {
 		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
 			t.Fatalf("sh -n: %v\n%s\n%s", err, out, script)
 		}

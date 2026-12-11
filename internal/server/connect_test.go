@@ -198,3 +198,118 @@ func TestConnectSSHDeviceWithCodeUsesInvite(t *testing.T) {
 		t.Fatalf("after denied invite, Lookup = (%+v, ok=%v, err=%v); want Node=false", mem, ok, err)
 	}
 }
+
+// A node-only key already enrolled in room B running `connect --code <room_A>`
+// is refused with alreadyNodeScript (exiting 1 when piped to sh), does not
+// claim or burn room A's invite link, and stays in room B. Running `connect`
+// without --code still returns the bootstrapper.
+func TestConnectAlreadyNodeWithCodeRefused(t *testing.T) {
+	t.Parallel()
+	h := newConnectHarness(t)
+
+	// Room B with its own admin and an enrolled node-only key.
+	adminB := newTestSigner(t)
+	roomB, err := h.s.Mesh.Store.CreateRoom(store.KeyString(adminB.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeSigner := newTestSigner(t)
+	nodeKey := store.KeyString(nodeSigner.PublicKey())
+	nodeMem, err := h.s.Mesh.Enroll(roomB.ID, nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nodeMem.Node || nodeMem.Kind != "" {
+		t.Fatalf("enrolled member = %+v; want Node=true, Kind=\"\"", nodeMem)
+	}
+
+	// Room A (h.room) mints an invite code.
+	linkA := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(linkA.Cancel)
+
+	c := dialSSH(t, h.addr, nodeSigner)
+	out, stderr, code := runSSH(t, c, "connect --code "+linkA.Secret)
+	if code != 0 {
+		t.Fatalf("connect --code exit = %d, stderr %q, stdout:\n%s", code, stderr, out)
+	}
+	if !strings.Contains(out, roomB.ID) || !strings.Contains(out, nodeMem.Name) {
+		t.Fatalf("expected alreadyNodeScript mentioning room %q and node %q, got:\n%s", roomB.ID, nodeMem.Name, out)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
+		t.Fatalf("expected script ending with exit 1, got:\n%s", out)
+	}
+	if strings.Contains(out, `exec "$bin" connect --relay`) {
+		t.Fatalf("already-enrolled node with --code got bootstrapper:\n%s", out)
+	}
+	if _, pending := linkA.Pending(); pending {
+		t.Fatalf("room A invite link should not be pending after refusal")
+	}
+	if linkA.Done() {
+		t.Fatalf("room A invite link should not be done/burned after refusal")
+	}
+	gotRoom, gotMem, ok, err := h.s.Mesh.Store.Lookup(nodeKey)
+	if err != nil || !ok || gotRoom.ID != roomB.ID || !gotMem.Node {
+		t.Fatalf("node Lookup = (room=%q, mem=%+v, ok=%v, err=%v); want room %q with Node=true", gotRoom.ID, gotMem, ok, err, roomB.ID)
+	}
+
+	// Without --code, the already-enrolled node still gets the bootstrapper.
+	out, stderr, code = runSSH(t, c, "connect")
+	if code != 0 {
+		t.Fatalf("connect (no code) exit = %d, stderr %q, stdout:\n%s", code, stderr, out)
+	}
+	if !strings.Contains(out, `exec "$bin" connect --relay`) {
+		t.Fatalf("already-enrolled node without --code should get bootstrapper, got:\n%s", out)
+	}
+}
+
+// An ssh device that is also enrolled as a node (KindSSH with Node=true)
+// running `connect --code <room_A>` gets the same alreadyNodeScript refusal
+// without claiming or burning room A's invite link.
+func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
+	t.Parallel()
+	h := newConnectHarness(t)
+
+	// Room B whose admin ssh device is also enrolled as a node.
+	adminB := newTestSigner(t)
+	adminBKey := store.KeyString(adminB.PublicKey())
+	roomB, err := h.s.Mesh.Store.CreateRoom(adminBKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memB, err := h.s.Mesh.Enroll(roomB.ID, adminBKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !memB.Node || memB.Kind != store.KindSSH {
+		t.Fatalf("enrolled ssh device = %+v; want Node=true, Kind=%q", memB, store.KindSSH)
+	}
+
+	// Room A (h.room) mints an invite code.
+	linkA := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(linkA.Cancel)
+
+	c := dialSSH(t, h.addr, adminB)
+	out, stderr, code := runSSH(t, c, "connect --code "+linkA.Secret)
+	if code != 0 {
+		t.Fatalf("connect --code exit = %d, stderr %q, stdout:\n%s", code, stderr, out)
+	}
+	if !strings.Contains(out, roomB.ID) || !strings.Contains(out, memB.Name) {
+		t.Fatalf("expected alreadyNodeScript mentioning room %q and node %q, got:\n%s", roomB.ID, memB.Name, out)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
+		t.Fatalf("expected script ending with exit 1, got:\n%s", out)
+	}
+	if strings.Contains(out, `exec "$bin" connect --relay`) {
+		t.Fatalf("already-enrolled ssh device with --code got bootstrapper:\n%s", out)
+	}
+	if _, pending := linkA.Pending(); pending {
+		t.Fatalf("room A invite link should not be pending after refusal")
+	}
+	if linkA.Done() {
+		t.Fatalf("room A invite link should not be done/burned after refusal")
+	}
+	gotRoom, gotMem, ok, err := h.s.Mesh.Store.Lookup(adminBKey)
+	if err != nil || !ok || gotRoom.ID != roomB.ID || !gotMem.Node || gotMem.Kind != store.KindSSH {
+		t.Fatalf("ssh device Lookup = (room=%q, mem=%+v, ok=%v, err=%v); want room %q with Node=true Kind=%q", gotRoom.ID, gotMem, ok, err, roomB.ID, store.KindSSH)
+	}
+}
