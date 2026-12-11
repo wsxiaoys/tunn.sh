@@ -417,4 +417,81 @@ void main() {
       expect(harness.wire.sent, isEmpty);
     },
   );
+
+  testWidgets(
+    'a horizontal-dominant drag reports no wheel rows, and the next gesture still scrolls',
+    (tester) async {
+      final harness = await pumpSurface(tester, hostId: 'alt-scroll-axis-lock');
+      harness.controller.writeTerminal(
+        '$enterAltScreen$enableMouseTracking$enableSgrMouse',
+      );
+      await tester.pump();
+
+      final cellHeight = harness.cellSize.height;
+      final start = globalCenterOfCell(
+        harness.viewBox,
+        harness.padding,
+        harness.cellSize,
+        4,
+        2,
+      );
+
+      // Mostly-horizontal travel (past the touch slop) belongs to the pane.
+      final sideways = await tester.startGesture(start);
+      await sideways.moveBy(const Offset(40, 3));
+      await tester.pump();
+      await sideways.moveBy(const Offset(40, 20));
+      await tester.pump();
+      // …and a later vertical continuation of the SAME gesture stays abandoned.
+      await sideways.moveBy(Offset(0, cellHeight * 6));
+      await tester.pump();
+      await sideways.up();
+      await tester.pumpAndSettle();
+      expect(harness.wire.sent, isEmpty);
+
+      // The lock is per gesture: the next vertical drag still scrolls.
+      final vertical = await tester.startGesture(start);
+      await vertical.moveBy(Offset(0, cellHeight * 3));
+      await tester.pump();
+      await vertical.up();
+      await tester.pumpAndSettle();
+      expect(sentStrings(harness.wire), ['\x1b[<64;5;6M']);
+    },
+  );
+
+  testWidgets(
+    'reversing direction inside one gesture does not swallow the first rows of the new direction',
+    (tester) async {
+      final harness = await pumpSurface(tester, hostId: 'alt-scroll-reversal');
+      harness.controller.writeTerminal(
+        '$enterAltScreen$enableMouseTracking$enableSgrMouse',
+      );
+      await tester.pump();
+
+      final cellHeight = harness.cellSize.height;
+      final start = globalCenterOfCell(
+        harness.viewBox,
+        harness.padding,
+        harness.cellSize,
+        4,
+        8,
+      );
+
+      // Two rows down-travel: a sub-notch remainder, nothing sent yet.
+      final gesture = await tester.startGesture(start);
+      await gesture.moveBy(Offset(0, cellHeight * 2));
+      await tester.pump();
+      expect(harness.wire.sent, isEmpty);
+
+      // Three rows of the opposite direction: the carried +2 must not absorb
+      // one of them, so a wheel-down goes out immediately (button 65) at the
+      // cell the pointer ends on (down 2 rows, up 3: row 8 -> 7, 1-based 8).
+      await gesture.moveBy(Offset(0, -cellHeight * 3));
+      await tester.pump();
+      expect(sentStrings(harness.wire), ['\x1b[<65;5;8M']);
+
+      await gesture.up();
+      await tester.pumpAndSettle();
+    },
+  );
 }
