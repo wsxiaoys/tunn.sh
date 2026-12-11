@@ -316,6 +316,36 @@ check "a track that does not exist yet is tolerated" 0 "$rc"
 check "the payload then holds only the new release" "1 [('draft', [1234])]" \
 	"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d["releases"]), [(r["status"], r["versionCodes"]) for r in d["releases"]])' "$dir/payload.track")"
 
+# --- a superseded release must not drag a shadowed code into the new one -----
+#
+# Real 403 from Play: "Version 1116 of this app cannot be downloaded by any
+# devices as they will all receive APKs with higher version codes." A same-status
+# release therefore contributes only the codes ABOVE the one being released —
+# this app ships one universal APK per release, so the older code is dropped.
+reset_env
+printf '%s' '{"track":"alpha","releases":[{"status":"completed","versionCodes":["1116"],"releaseNotes":[{"language":"en-US","text":"previous"}]}]}' >"$dir/tracks-get.json"
+TUNN_PLAY_SA_FILE="$dir"/sa.json TUNN_PLAY_BUNDLE="$dir"/app-release.aab \
+	TUNN_PLAY_TRACK=alpha TUNN_PLAY_STATUS=completed TUNN_PLAY_RELEASE_NOTES="new build"
+export TUNN_PLAY_SA_FILE TUNN_PLAY_BUNDLE TUNN_PLAY_TRACK TUNN_PLAY_STATUS TUNN_PLAY_RELEASE_NOTES
+run
+check "a completed release over a lower completed code exits 0" 0 "$rc"
+check "the shadowed code is not carried into the new release" \
+	"alpha 1 [('completed', [1234])]" \
+	"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["track"], len(d["releases"]), [(r["status"], r["versionCodes"]) for r in d["releases"]])' "$dir/payload.track")"
+check "the new release still carries its own notes" "new build" \
+	"$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["releases"][0]["releaseNotes"][0]["text"])' "$dir/payload.track")"
+
+# A code ABOVE the one being released is not shadowed by it, so it is still
+# carried: that is the multi-APK case the carrying exists for.
+reset_env
+printf '%s' '{"track":"alpha","releases":[{"status":"completed","versionCodes":["2000"]}]}' >"$dir/tracks-get.json"
+export TUNN_PLAY_SA_FILE="$dir"/sa.json TUNN_PLAY_BUNDLE="$dir"/app-release.aab \
+	TUNN_PLAY_TRACK=alpha TUNN_PLAY_STATUS=completed
+run
+check "a code above the released one is still carried" \
+	"alpha 1 [('completed', [1234, 2000])]" \
+	"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["track"], len(d["releases"]), [(r["status"], r["versionCodes"]) for r in d["releases"]])' "$dir/payload.track")"
+
 # --- failure paths --------------------------------------------------------
 
 reset_env

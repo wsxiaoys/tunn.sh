@@ -61,9 +61,13 @@ Environment:
                          own token_uri).
 
 What is already on the track is retained: a release with the same status as
-this one is superseded (its version codes are carried into the new release) and
-every other release — a completed one still serving users, for instance — is
-left in place. Play drops any version code a track update omits.
+this one is superseded, and it carries only the version codes HIGHER than the
+one being released — Play refuses a commit that lists a code every device will
+shadow with a higher one ("Version N of this app cannot be downloaded by any
+devices as they will all receive APKs with higher version codes", HTTP 403), so
+a single-APK release drops the older code. Every other release — a draft staged
+beside the completed release still serving users, for instance — is left in
+place. Play drops any version code a track update omits.
 
 Tool overrides (used by the stub harness): PYTHON, OPENSSL, CURL, DATE.
 
@@ -296,7 +300,12 @@ for release in existing:
     if release.get("releaseNotes"):
         entry["releaseNotes"] = release["releaseNotes"]
     if entry["status"] == status:
-        carried += codes  # superseded: it cannot stay as its own release
+        # A superseded release contributes only the codes ABOVE the one being
+        # released: carrying a lower code is refused at commit ("Version N of
+        # this app cannot be downloaded by any devices as they will all receive
+        # APKs with higher version codes", HTTP 403). One universal APK per
+        # release therefore drops the older code, which is what a re-release is.
+        carried += [code for code in codes if code > int(version_code)]
     else:
         keep.append(entry)
 new = {"status": status, "versionCodes": sorted(set(carried) | {int(version_code)})}
