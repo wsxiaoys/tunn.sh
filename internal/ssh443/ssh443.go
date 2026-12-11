@@ -89,14 +89,16 @@ func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *t
 	// blackholed :443 until the OS gives up on the SYN.
 	ctx, cancel := withHandshakeTimeout(ctx)
 	defer cancel()
+	defaultPort := "80"
+	if scheme == "wss" {
+		defaultPort = "443"
+	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = strings.Trim(addr, "[]")
-		if scheme == "wss" {
-			port = "443"
-		} else {
-			port = "80"
-		}
+		port = defaultPort
+	} else if port == "" {
+		port = defaultPort
 	}
 	targetAddr := net.JoinHostPort(host, port)
 	var d net.Dialer
@@ -126,12 +128,31 @@ func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *t
 		}
 		conn = tc
 	}
-	br, err := upgrade(ctx, conn, addr, signer)
+	br, err := upgrade(ctx, conn, upgradeHost(scheme, host, port), signer)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	return newConn(conn, br), nil
+}
+
+// upgradeHost formats the HTTP Host header (and signed X-Tunn-Auth host) for
+// the WebSocket upgrade, omitting the scheme's default port (:443 for wss, :80
+// for ws) per RFC 9110 §7.2. TLS-terminating egress proxies routinely strip
+// default ports from Host when forwarding upstream, which would otherwise
+// break signature verification on r.Host.
+func upgradeHost(scheme, host, port string) string {
+	defaultPort := "80"
+	if scheme == "wss" {
+		defaultPort = "443"
+	}
+	if port == defaultPort {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // upgrade performs the HTTP/1.1 WebSocket handshake at "/" with the signed
