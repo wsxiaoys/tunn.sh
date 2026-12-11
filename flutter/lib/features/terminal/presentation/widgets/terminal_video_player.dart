@@ -66,7 +66,7 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
   double _playbackSpeed = 1.0;
   bool _scrubbing = false;
   double _scrubMs = 0;
-  bool _inFullscreen = false;
+  VideoPlayerController? _fullscreenController;
   VideoPlayerController? _deferredDisposeController;
   int _initGeneration = 0;
 
@@ -96,9 +96,9 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
     _controller = null;
     if (controller != null) {
       controller.removeListener(_onControllerUpdated);
-      if (_inFullscreen) {
-        // Defer disposal until the fullscreen route pops so it never touches a
-        // disposed controller.
+      if (identical(controller, _fullscreenController)) {
+        // Defer disposal until _FullscreenVideoPlayerPageState.dispose() runs
+        // after the pop transition finishes.
         _deferredDisposeController = controller;
       } else {
         unawaited(controller.dispose());
@@ -208,37 +208,67 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
     }
   }
 
+  void _handleFullscreenDisposed(VideoPlayerController controller) {
+    if (identical(_fullscreenController, controller)) {
+      _fullscreenController = null;
+    }
+    if (identical(_deferredDisposeController, controller)) {
+      _deferredDisposeController = null;
+      unawaited(controller.dispose());
+    }
+    if (mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          setState(() {});
+        }
+      });
+    }
+  }
+
   Future<void> _openFullscreen() async {
     final controller = _controller;
-    if (_inFullscreen || controller == null || !controller.value.isInitialized) {
+    if (_fullscreenController != null ||
+        controller == null ||
+        !controller.value.isInitialized) {
       return;
     }
-    setState(() => _inFullscreen = true);
+    setState(() => _fullscreenController = controller);
+    var routeMounted = false;
     try {
       await Navigator.of(context).push<void>(
         MaterialPageRoute<void>(
           fullscreenDialog: true,
-          builder: (_) => _FullscreenVideoPlayerPage(
-            controller: controller,
-            title: widget.title,
-            palette: widget.palette,
-            brightness: widget.brightness,
-            initialMuted: _muted,
-            initialSpeed: _playbackSpeed,
-            onMutedChanged: _setMuted,
-            onSpeedChanged: _setPlaybackSpeed,
-          ),
+          builder: (_) {
+            routeMounted = true;
+            return _FullscreenVideoPlayerPage(
+              controller: controller,
+              title: widget.title,
+              palette: widget.palette,
+              brightness: widget.brightness,
+              initialMuted: _muted,
+              initialSpeed: _playbackSpeed,
+              onMutedChanged: (nextMuted) {
+                if (mounted) {
+                  setState(() => _muted = nextMuted);
+                } else {
+                  _muted = nextMuted;
+                }
+              },
+              onSpeedChanged: (nextSpeed) {
+                if (mounted) {
+                  setState(() => _playbackSpeed = nextSpeed);
+                } else {
+                  _playbackSpeed = nextSpeed;
+                }
+              },
+              onDisposed: () => _handleFullscreenDisposed(controller),
+            );
+          },
         ),
       );
     } finally {
-      _inFullscreen = false;
-      final deferred = _deferredDisposeController;
-      if (deferred != null) {
-        _deferredDisposeController = null;
-        unawaited(deferred.dispose());
-      }
-      if (mounted) {
-        setState(() {});
+      if (!routeMounted) {
+        _handleFullscreenDisposed(controller);
       }
     }
   }
@@ -312,7 +342,7 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
         Expanded(
           child: ColoredBox(
             color: palette.canvasFor(brightness),
-            child: _inFullscreen
+            child: identical(controller, _fullscreenController)
                 ? const SizedBox.expand()
                 : Center(
                     child: GestureDetector(
@@ -592,6 +622,7 @@ class _FullscreenVideoPlayerPage extends StatefulWidget {
     required this.initialSpeed,
     required this.onMutedChanged,
     required this.onSpeedChanged,
+    required this.onDisposed,
     this.title,
   });
 
@@ -601,8 +632,9 @@ class _FullscreenVideoPlayerPage extends StatefulWidget {
   final Brightness brightness;
   final bool initialMuted;
   final double initialSpeed;
-  final Future<void> Function(bool muted) onMutedChanged;
-  final Future<void> Function(double speed) onSpeedChanged;
+  final ValueChanged<bool> onMutedChanged;
+  final ValueChanged<double> onSpeedChanged;
+  final VoidCallback onDisposed;
 
   @override
   State<_FullscreenVideoPlayerPage> createState() =>
@@ -618,6 +650,7 @@ class _FullscreenVideoPlayerPageState
   bool _controlsVisible = true;
   bool _scrubbing = false;
   double _scrubMs = 0;
+  int _seekGeneration = 0;
 
   @override
   void initState() {
@@ -631,6 +664,7 @@ class _FullscreenVideoPlayerPageState
     widget.controller.removeListener(_onControllerUpdated);
     _exitImmersiveMode();
     super.dispose();
+    widget.onDisposed();
   }
 
   void _enterImmersiveMode() {
@@ -691,7 +725,14 @@ class _FullscreenVideoPlayerPageState
     if (duration <= Duration.zero) {
       return;
     }
-    final targetMs = (value.position + delta).inMilliseconds.clamp(
+    _seekGeneration++;
+    final basePosition = _scrubbing
+        ? Duration(milliseconds: _scrubMs.round())
+        : value.position;
+    if (_scrubbing) {
+      setState(() => _scrubbing = false);
+    }
+    final targetMs = (basePosition + delta).inMilliseconds.clamp(
       0,
       duration.inMilliseconds,
     );
@@ -701,12 +742,14 @@ class _FullscreenVideoPlayerPageState
   Future<void> _toggleMute() async {
     final next = !_muted;
     setState(() => _muted = next);
-    await widget.onMutedChanged(next);
+    widget.onMutedChanged(next);
+    await widget.controller.setVolume(next ? 0.0 : 1.0);
   }
 
   Future<void> _selectSpeed(double speed) async {
     setState(() => _speed = speed);
-    await widget.onSpeedChanged(speed);
+    widget.onSpeedChanged(speed);
+    await widget.controller.setPlaybackSpeed(speed);
   }
 
   @override
@@ -907,6 +950,7 @@ class _FullscreenVideoPlayerPageState
                                 : null,
                             onChangeEnd: canScrub
                                 ? (v) {
+                                    final seekGen = ++_seekGeneration;
                                     setState(() => _scrubMs = v);
                                     unawaited(
                                       controller
@@ -914,7 +958,8 @@ class _FullscreenVideoPlayerPageState
                                             Duration(milliseconds: v.round()),
                                           )
                                           .whenComplete(() {
-                                            if (mounted) {
+                                            if (mounted &&
+                                                seekGen == _seekGeneration) {
                                               setState(
                                                 () => _scrubbing = false,
                                               );

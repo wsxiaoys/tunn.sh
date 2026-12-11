@@ -1099,12 +1099,24 @@ void main() {
         await tester.pump();
         expect(fakePlatform.seeks.last, Duration.zero);
 
-        // Skip forward +10s from 0s -> 10s, then from 20s -> clamps to 25s.
+        // Skip forward +10s from 0s -> 10s, then +10s -> 20s, then +10s -> clamps to 25s.
         await tester.tap(
           find.byKey(const ValueKey('terminal-video-player-skip-forward')),
         );
         await tester.pump();
         expect(fakePlatform.seeks.last, const Duration(seconds: 10));
+
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-skip-forward')),
+        );
+        await tester.pump();
+        expect(fakePlatform.seeks.last, const Duration(seconds: 20));
+
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-skip-forward')),
+        );
+        await tester.pump();
+        expect(fakePlatform.seeks.last, const Duration(seconds: 25));
 
         // Change speed to 1.5× and mute in fullscreen.
         await tester.tap(
@@ -1177,6 +1189,135 @@ void main() {
           findsOneWidget,
         );
         expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'unmounting inline player while fullscreen is open defers disposal until fullscreen finishes popping',
+      (tester) async {
+        final showInline = ValueNotifier<bool>(true);
+        addTearDown(showInline.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ValueListenableBuilder<bool>(
+                valueListenable: showInline,
+                builder: (_, visible, _) => visible
+                    ? const TerminalVideoPlayer(
+                        filePath: '/tmp/a.mp4',
+                        title: 'a.mp4',
+                        palette: AppPalette.catppuccin,
+                        brightness: Brightness.dark,
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Start playing and open fullscreen.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-play-pause')),
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen')),
+        );
+        await tester.pumpAndSettle();
+
+        // Unmount the inline player underneath while fullscreen is open.
+        showInline.value = false;
+        await tester.pump();
+        expect(fakePlatform.disposedIds, isEmpty);
+
+        // Mute & speed still control the fullscreen controller directly.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen-mute')),
+        );
+        await tester.pump();
+        expect(fakePlatform.volumes.last, 0.0);
+
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen-speed')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('2×').last);
+        await tester.pumpAndSettle();
+        expect(fakePlatform.playbackSpeeds.last, 2.0);
+
+        // Pop fullscreen and settle the transition: no exceptions, controller
+        // is disposed once fullscreen finishes unmounting.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen-exit')),
+        );
+        await tester.pumpAndSettle();
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+
+        expect(tester.takeException(), isNull);
+        expect(fakePlatform.disposedIds, contains(1));
+      },
+    );
+
+    testWidgets(
+      'switching filePath A -> B -> C while fullscreen is open for A disposes B immediately and A after fullscreen pops',
+      (tester) async {
+        final filePath = ValueNotifier<String>('/tmp/a.mp4');
+        addTearDown(filePath.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ValueListenableBuilder<String>(
+                valueListenable: filePath,
+                builder: (_, path, _) => TerminalVideoPlayer(
+                  filePath: path,
+                  title: path.split('/').last,
+                  palette: AppPalette.catppuccin,
+                  brightness: Brightness.dark,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(fakePlatform.createdIds, [1]);
+
+        // Open fullscreen for A (id 1).
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen')),
+        );
+        await tester.pumpAndSettle();
+
+        // Switch inline filePath A -> B -> C while fullscreen is open.
+        filePath.value = '/tmp/b.mp4';
+        await tester.pump();
+        await tester.pump();
+        expect(fakePlatform.createdIds, [1, 2]);
+        expect(fakePlatform.disposedIds, isEmpty);
+
+        filePath.value = '/tmp/c.mp4';
+        await tester.pump();
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        expect(fakePlatform.createdIds, [1, 2, 3]);
+        // B (id 2) is disposed immediately; A (id 1) stays alive for fullscreen.
+        expect(fakePlatform.disposedIds, [2]);
+
+        // Pop fullscreen for A and settle -> A (id 1) is now disposed, C (id 3)
+        // remains active.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen-exit')),
+        );
+        await tester.pumpAndSettle();
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+
+        expect(tester.takeException(), isNull);
+        expect(fakePlatform.disposedIds, containsAll([1, 2]));
+        expect(fakePlatform.disposedIds, isNot(contains(3)));
       },
     );
   });
