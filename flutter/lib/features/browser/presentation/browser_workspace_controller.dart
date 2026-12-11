@@ -1023,35 +1023,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
     }
   }
 
-  /// Reopens a just-closed tab: inserts a fresh tab at [index] (clamped into the
-  /// current range, or appended when omitted), navigates it to [url] when that
-  /// is non-empty, and persists the session. The reopened tab becomes active
-  /// unless [activate] is false, in which case the previously active tab keeps
-  /// focus (its index shifts if the insert landed at or before it). Backs the
-  /// tab switcher's `Undo` action.
-  BrowserTab reopenTab({
-    required String url,
-    int? index,
-    bool activate = true,
-  }) {
-    final tab = _createTab();
-    final target = index == null ? _tabs.length : index.clamp(0, _tabs.length);
-    _tabs.insert(target, tab);
-    if (activate || _tabs.length == 1) {
-      _activeIndex = target;
-    } else if (target <= _activeIndex) {
-      _activeIndex += 1;
-    }
-    if (url.trim().isNotEmpty) {
-      unawaited(
-        tab.navigate(normalizeBrowserUrl(url, knownNodes: _knownNodeNames)),
-      );
-    }
-    notifyListeners();
-    _persistTabsIfChanged();
-    return tab;
-  }
-
   /// Normalizes [input] (auto-qualifying a bare room node name), navigates the
   /// active tab to it — creating a tab when none is open, or always creating a
   /// new tab when [inNewTab] is true — and remembers the resolved URL. A blank

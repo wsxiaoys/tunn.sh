@@ -750,7 +750,7 @@ void main() {
         await openBrowser(tester, address: 'workstation-a.tunn:3000');
         expect(find.byType(BrowserPage), findsOneWidget);
 
-        // Close the single open tab via TabSwitcherSheet -> returns to Room with Undo.
+        // Close the single open tab via TabSwitcherSheet -> returns to Room.
         await tester.tap(find.byTooltip('Tabs'));
         await settle(tester);
         await tester.tap(find.byTooltip('Close tab'));
@@ -758,7 +758,6 @@ void main() {
 
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(RoomPage), findsOneWidget);
-        expect(find.text('Undo'), findsOneWidget);
 
         // Open two tabs, then tap Close all -> returns to Room with no tabs.
         await openBrowser(tester, address: 'workstation-a.tunn:3000');

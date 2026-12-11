@@ -994,60 +994,6 @@ void main() {
 
       expect(controller.tabs.single.url, a);
     });
-
-    test('reopenTab restores a closed tab at its index and persists', () async {
-      final storage = BrowserStorageRepository(MemoryKvStore());
-      final controller = build(storage: storage);
-      controller.newTab(url: a);
-      controller.newTab(url: b);
-      controller.newTab(url: c);
-      await pumpEventQueue();
-
-      // Close the middle tab, then undo it back into slot 1.
-      await controller.closeTab(controller.tabs[1].id);
-      await pumpEventQueue();
-      expect(controller.tabs.map((t) => t.url), [a, c]);
-
-      final reopened = controller.reopenTab(url: b, index: 1);
-
-      expect(reopened.url, b);
-      expect(controller.tabs.map((t) => t.url), [a, b, c]);
-      expect(controller.activeTab!.url, b);
-      expect(factory.last.loads, [b]);
-      await pumpEventQueue();
-      expect(
-        await storage.loadTabSession(),
-        const BrowserTabSession(urls: [a, b, c], activeIndex: 1),
-      );
-    });
-
-    test('reopenTab clamps the index and appends a blank URL without loading',
-        () async {
-      final storage = BrowserStorageRepository(MemoryKvStore());
-      final controller = build(storage: storage);
-      controller.newTab(url: a);
-      await pumpEventQueue();
-
-      // Past the end appends.
-      controller.reopenTab(url: b, index: 99);
-      expect(controller.tabs.map((t) => t.url), [a, b]);
-
-      // Before the start inserts at the front.
-      controller.reopenTab(url: c, index: -5);
-      expect(controller.tabs.map((t) => t.url), [c, a, b]);
-
-      // A blank URL makes a tab with nothing to load, and (like any blank tab)
-      // it is not persisted.
-      final blank = controller.reopenTab(url: '   ');
-      expect(blank.url, isEmpty);
-      expect(blank.hasPage, isFalse);
-      expect(factory.last.loads, isEmpty);
-      await pumpEventQueue();
-      expect(
-        await storage.loadTabSession(),
-        const BrowserTabSession(urls: [c, a, b]),
-      );
-    });
   });
 
   group('opening a bookmark', () {
