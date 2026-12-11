@@ -195,7 +195,9 @@ Tick these on the device after `flutter run -d <device-id>`:
 
 ## Testing
 
-See [docs/dev/flutter-testing.md](../docs/dev/flutter-testing.md) for the shared-double and shared-harness rules for Flutter tests.
+- Reuse or extend a double from `test/support/test_doubles.dart` instead of writing a private `_Fake…` in the test file.
+- Do not sleep on wall time in a widget test — use `package:fake_async`, a completion seam, or an injected clock.
+- Keep one `pump…`/`settle` helper per test file and call it from every `testWidgets` in that file.
 
 ## License
 
