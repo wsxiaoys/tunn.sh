@@ -352,6 +352,15 @@ export default {
       return withHeaders(resp, "text/html; charset=utf-8");
     }
 
+    if (path === "/app/privacy-policy" || path === "/app/privacy-policy/") {
+      const assetReq = new Request(
+        new URL("/app/privacy-policy.html", url.origin),
+        request,
+      );
+      const resp = await env.ASSETS.fetch(assetReq);
+      return withHeaders(resp, "text/html; charset=utf-8");
+    }
+
     if (path.startsWith("/app/")) {
       const resp = await env.ASSETS.fetch(request);
       if (resp.status === 404) {

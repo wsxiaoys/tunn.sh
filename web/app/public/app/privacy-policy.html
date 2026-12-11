@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
+<meta name="description" content="Privacy Policy for the tunn.sh mobile app on iOS and Android — no accounts, no ads, no third-party analytics, end-to-end encrypted SSH.">
+<title>Privacy Policy — tunn.sh</title>
+<link rel="stylesheet" href="/app/styles.css">
+</head>
+<body>
+<main>
+  <nav class="topnav" aria-label="Primary">
+    <div class="crumb">
+      <span class="mark" aria-hidden="true">&gt;_</span>
+      <a href="/">tunn.sh</a>
+      <span class="sep">/</span>
+      <a href="/app">app</a>
+      <span class="sep">/</span>
+      <span class="cur">privacy-policy</span>
+    </div>
+    <div class="navlinks">
+      <a href="/app">app</a>
+      <a href="#data">data</a>
+      <a href="#contact">contact</a>
+    </div>
+  </nav>
+
+  <article class="policy">
+    <header class="policy-header">
+      <p class="eyebrow"><span class="dot" aria-hidden="true"></span>iOS &amp; Android</p>
+      <h1>Privacy Policy</h1>
+      <p class="policy-meta">
+        <span>Effective date: December 11, 2026</span>
+        <span aria-hidden="true">·</span>
+        <span>Apps: <code>sh.tunn.ios-app</code> (iOS) &amp; <code>sh.tunn.app</code> (Android)</span>
+      </p>
+      <p class="lead">
+        This Privacy Policy explains how the <strong>tunn.sh</strong> mobile
+        applications for iOS and Android handle information. tunn.sh is designed
+        to minimize data collection: your SSH key is your identity, and your
+        sessions stay end-to-end encrypted between your device and your own
+        machines.
+      </p>
+    </header>
+
+    <section class="policy-summary" id="summary" aria-labelledby="summary-heading">
+      <h2 id="summary-heading" class="section-label"># -- summary</h2>
+      <ul class="policy-bullets">
+        <li><strong>No user accounts or signup:</strong> you do not create an account, provide an email address, or sign in to use tunn.sh.</li>
+        <li><strong>No ads, no tracking, no cookies:</strong> the app contains no advertising SDKs, no third-party analytics or crash-tracking SDKs, and does not sell or share personal data for marketing.</li>
+        <li><strong>End-to-end encrypted sessions:</strong> SSH terminal traffic, SFTP file transfers, and private <code>*.tunn</code> in-app browser traffic are encrypted end to end between your device and your own nodes.</li>
+        <li><strong>Keys stay on your device:</strong> your Ed25519 private key is generated and stored locally in iOS Keychain or Android Keystore and is never uploaded or synced to the cloud.</li>
+      </ul>
+    </section>
+
+    <div class="policy-body" id="data">
+      <section class="policy-section" id="local-storage">
+        <h2>1. Information stored locally on your device</h2>
+        <p>
+          tunn.sh stores only the data needed to connect to your paired machines
+          and remember your preferences on your device:
+        </p>
+        <ul>
+          <li>
+            <strong>Cryptographic keys:</strong> an Ed25519 SSH key pair is
+            generated locally and stored in the platform secure store (iOS
+            Keychain / Android Keystore). The private key never leaves your
+            device and is never uploaded or cloud-synced.
+          </li>
+          <li>
+            <strong>Room and connection state:</strong> room pairing metadata,
+            pinned SSH host keys, node connection details, and app preferences.
+          </li>
+          <li>
+            <strong>Optional biometric lock:</strong> if you enable biometric
+            lock, authentication is performed locally by the operating system
+            (Face ID, Touch ID, or Android Biometrics). The app only receives a
+            pass/fail result from the OS and never accesses, collects, or stores
+            biometric data.
+          </li>
+        </ul>
+      </section>
+
+      <section class="policy-section" id="connections">
+        <h2>2. End-to-end encrypted connections &amp; relay routing</h2>
+        <p>
+          All SSH sessions, SFTP transfers, and private <code>*.tunn</code>
+          in-app browser requests are end-to-end encrypted between your mobile
+          device and your own nodes. When direct peer-to-peer connectivity is not
+          available, traffic passes through the tunn.sh relay as ciphertext that
+          the relay cannot decrypt or inspect.
+        </p>
+        <p>
+          To establish and relay connections, the relay processes transient
+          network and routing metadata — such as your connection IP address,
+          connection timestamps, and room or node identifiers — solely to route
+          encrypted traffic and protect the service from abuse.
+        </p>
+        <p>
+          When you pair a device using a pairing link, the pairing secret is
+          kept in the URL <code>#fragment</code>. Browsers and HTTP clients do
+          not send URL fragments to the server.
+        </p>
+      </section>
+
+      <section class="policy-section" id="notifications">
+        <h2>3. Push notifications (APNs &amp; FCM)</h2>
+        <p>
+          If you enable push notifications for coding-agent and shell alerts,
+          the app registers a platform push token — via Apple Push Notification
+          service (APNs) on iOS or Firebase Cloud Messaging (FCM) on Android —
+          with the relay so notifications can be delivered to your device.
+        </p>
+        <p>
+          Notification payloads are end-to-end encrypted by your own node using
+          <code>X25519</code> and <code>ChaCha20-Poly1305</code>, signed with
+          <code>Ed25519</code>, and decrypted locally on your device. Neither
+          the relay nor the push delivery provider can read the alert content.
+        </p>
+        <p>
+          You can disable push notifications at any time in your device's
+          operating system settings or by unpairing the device in the app.
+        </p>
+      </section>
+
+      <section class="policy-section" id="camera">
+        <h2>4. Camera permission</h2>
+        <p>
+          tunn.sh requests access to your device camera solely to scan QR codes
+          during device pairing. Camera frames are processed locally on your
+          device to decode the QR code and are never saved, recorded, or
+          uploaded.
+        </p>
+      </section>
+
+      <section class="policy-section" id="feedback">
+        <h2>5. Optional in-app feedback</h2>
+        <p>
+          Nothing is sent automatically. Only when you explicitly choose to
+          submit feedback from within the app (via <code>POST /app/feedback</code>),
+          the app transmits the information you choose to include:
+        </p>
+        <ul>
+          <li>Your feedback message.</li>
+          <li>Optional contact information, if you provide it so we can follow up.</li>
+          <li>Up to 4 optional screenshots that you attach.</li>
+          <li>
+            Optional redacted diagnostics metadata: platform, app version, build
+            number, OS version, device model, and redacted diagnostic details.
+          </li>
+        </ul>
+        <p>
+          Feedback submissions are relayed to the maintainers' support channel
+          solely to investigate, reproduce, and fix reported issues, and are not
+          used for advertising or profiling.
+        </p>
+      </section>
+
+      <section class="policy-section" id="retention">
+        <h2>6. Data retention &amp; deletion</h2>
+        <p>
+          Local keys, room pairings, pinned host keys, and preferences remain on
+          your device until you unpair a room/device or uninstall the app.
+          Unpairing a device or uninstalling the app removes local keys and
+          pairing data from the device.
+        </p>
+        <p>
+          Transient relay routing metadata is used only in memory to establish
+          and relay active connections and is not used to build user profiles.
+          If you voluntarily submitted in-app feedback and would like it
+          deleted, you may request deletion through the contact channels below.
+        </p>
+      </section>
+
+      <section class="policy-section" id="children">
+        <h2>7. Children's privacy</h2>
+        <p>
+          tunn.sh is a developer and system administration tool and is not
+          directed to children under the age of 13. We do not knowingly collect
+          personal information from children under 13.
+        </p>
+      </section>
+
+      <section class="policy-section" id="changes">
+        <h2>8. Changes to this policy</h2>
+        <p>
+          We may update this Privacy Policy from time to time to reflect changes
+          in the app or applicable requirements. Any updates will be posted on
+          this page with a revised effective date at the top.
+        </p>
+      </section>
+
+      <section class="policy-section" id="contact">
+        <h2>9. Contact</h2>
+        <p>
+          If you have questions about this Privacy Policy, want to request
+          deletion of submitted feedback, or need to report a privacy or
+          security concern:
+        </p>
+        <ul>
+          <li>
+            General questions and issues:
+            <a href="https://github.com/wsxiaoys/tunn.sh/issues" target="_blank" rel="noopener noreferrer">github.com/wsxiaoys/tunn.sh/issues</a>
+          </li>
+          <li>
+            Private security reports:
+            <a href="https://github.com/wsxiaoys/tunn.sh/security/advisories/new" target="_blank" rel="noopener noreferrer">github.com/wsxiaoys/tunn.sh/security/advisories/new</a>
+          </li>
+        </ul>
+      </section>
+    </div>
+  </article>
+
+  <footer>
+    <span># no account, no signup — your SSH key is the identity</span>
+    <div class="foot-links">
+      <a href="/">tunn.sh</a>
+      <a href="/app">app</a>
+      <a href="https://github.com/wsxiaoys/tunn.sh/blob/master/docs/guide.md">guide</a>
+      <a href="https://github.com/wsxiaoys/tunn.sh">github</a>
+      <span>apache-2.0</span>
+    </div>
+  </footer>
+</main>
+</body>
+</html>
