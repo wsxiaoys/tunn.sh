@@ -2075,8 +2075,16 @@ class _TerminalPageState extends State<TerminalPage>
         final palette = widget.themeController.palette;
         // Read the raw view insets above the Scaffold: the Scaffold strips the
         // bottom inset from its body, so a descendant would always read 0.
-        final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
-        final keyboardUp = keyboardInset > 0;
+        // Compensate for the bottom safe-area viewPadding because SafeArea
+        // inside the Scaffold drops its bottom padding from viewPadding.bottom
+        // to 0 as the keyboard rises, so the net pane shrink is
+        // max(0, viewInsets.bottom - viewPadding.bottom).
+        final rawKeyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+        final keyboardInset = math.max(
+          0.0,
+          rawKeyboardInset - MediaQuery.viewPaddingOf(context).bottom,
+        );
+        final keyboardUp = rawKeyboardInset > 0;
         _lastKeyboardUp = keyboardUp;
         if (keyboardUp && _showNextBlockedPill) {
           WidgetsBinding.instance.addPostFrameCallback((_) {

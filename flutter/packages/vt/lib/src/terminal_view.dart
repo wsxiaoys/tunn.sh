@@ -2318,9 +2318,12 @@ class _VtViewportRenderBox extends RenderBox {
       return false;
     }
     final rawCols = math.max(1, (targetSize.width / cell.width).floor());
+    final keyboardGridInset = (_lockMainBufferHeight && !_isUsingAltBuffer)
+        ? _keyboardInset
+        : 0.0;
     final rawRows = math.max(
       1,
-      ((targetSize.height + _keyboardInset) / cell.height).floor(),
+      ((targetSize.height + keyboardGridInset) / cell.height).floor(),
     );
     final current = ignoreLockHeight ? null : _viewportSize;
     final effectiveRows =
@@ -2641,9 +2644,12 @@ class _VtViewportRenderBox extends RenderBox {
     }
 
     final rawCols = math.max(1, (size.width / cell.width).floor());
+    final keyboardGridInset = (_lockMainBufferHeight && !_isUsingAltBuffer)
+        ? _keyboardInset
+        : 0.0;
     final rawRows = math.max(
       1,
-      ((size.height + _keyboardInset) / cell.height).floor(),
+      ((size.height + keyboardGridInset) / cell.height).floor(),
     );
     final current = _viewportSize;
     final effectiveRows =
