@@ -242,7 +242,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN bool
 				go drainWan(ch, inflight)
 				return failedAttempt(r, failureText(d.err), start)
 			}
-			lastErr = d.err
+			lastErr = betterRaceError(lastErr, d.err)
 			if inflight == 0 && respDone {
 				if lastErr == nil {
 					lastErr = errors.New("no candidates")

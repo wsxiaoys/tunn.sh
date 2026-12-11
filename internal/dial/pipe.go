@@ -313,6 +313,15 @@ func (p *quicPipe) activeConn() *quic.Conn {
 	return p.conn
 }
 
+// handshakeComplete reports whether the pipe's live QUIC connection has
+// completed its TLS handshake. A 0-RTT DialEarly returns before any peer packet
+// arrives, so callers use this to distinguish "peer never answered" from
+// "handshake succeeded and a later stream exchange stalled".
+func (p *quicPipe) handshakeComplete() bool {
+	c := p.activeConn()
+	return c != nil && c.ConnectionState().TLS.HandshakeComplete
+}
+
 // Close terminates both directions of the stream and the connection, so a
 // blocked read against a stalled peer unblocks.
 func (p *quicPipe) Close() error {
