@@ -179,11 +179,11 @@ type shellTestSession struct {
 	code int
 }
 
-func (s *shellTestSession) PublicKey() ssh.PublicKey           { return s.pk }
+func (s *shellTestSession) PublicKey() ssh.PublicKey                { return s.pk }
 func (s *shellTestSession) Pty() (ssh.Pty, <-chan ssh.Window, bool) { return ssh.Pty{}, nil, s.pty }
-func (s *shellTestSession) Write(p []byte) (int, error)        { return s.out.Write(p) }
-func (s *shellTestSession) Stderr() io.ReadWriter              { return &s.err }
-func (s *shellTestSession) Exit(code int) error                { s.code = code; return nil }
+func (s *shellTestSession) Write(p []byte) (int, error)             { return s.out.Write(p) }
+func (s *shellTestSession) Stderr() io.ReadWriter                   { return &s.err }
+func (s *shellTestSession) Exit(code int) error                     { s.code = code; return nil }
 
 // Defense-in-depth: even if shell() is invoked directly without refusedApp,
 // KindApp is rejected with exit 1 and a clear access-only message.
