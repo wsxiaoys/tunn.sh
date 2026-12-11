@@ -172,9 +172,13 @@ jobs:
           # config when key.properties is absent, so the bundle must be shown to
           # carry exactly the keystore's certificate — keytool reads the app
           # signing key's certificate out of the keystore and the signer's out
-          # of the bundle, so no fingerprint has to be stored anywhere.
+          # of the bundle, so no fingerprint has to be stored anywhere. The
+          # listing names the alias (a store with more than one key would
+          # otherwise contribute its own SHA256 line) and takes the store
+          # password from the environment rather than the command line.
           want=$(keytool -list -v -keystore "$RUNNER_TEMP/release.jks" \
-                   -storepass "$ANDROID_KEYSTORE_PASSWORD" | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
+                   -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
+                   | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
           got=$(keytool -printcert -jarfile "$aab" | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
           if [ -z "$want" ] || [ -z "$got" ]; then
             echo "::error::could not read a certificate SHA-256 (keystore='$want' bundle='$got')"
