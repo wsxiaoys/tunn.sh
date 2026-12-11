@@ -1,18 +1,144 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/data/demo_sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_video_player.dart';
+import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
+
+class _FakeVideoPlayerPlatform extends VideoPlayerPlatform {
+  int _nextId = 1;
+  final Map<int, StreamController<VideoEvent>> eventControllers = {};
+  final Map<int, Duration> positions = {};
+  final List<double> volumes = [];
+  final List<Duration> seeks = [];
+  final List<int> playedIds = [];
+  final List<int> pausedIds = [];
+  final List<int> disposedIds = [];
+
+  Completer<void>? createGate;
+  Completer<void>? seekGate;
+  Object? createError;
+  Duration initialDuration = const Duration(seconds: 20);
+  Size initialSize = const Size(1280, 720);
+  bool emitInitializedOnCreate = true;
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<int?> createWithOptions(VideoCreationOptions options) async {
+    if (createGate != null) {
+      await createGate!.future;
+    }
+    if (createError != null) {
+      throw createError!;
+    }
+    final id = _nextId++;
+    final controller = StreamController<VideoEvent>();
+    eventControllers[id] = controller;
+    positions[id] = Duration.zero;
+    if (emitInitializedOnCreate) {
+      controller.add(
+        VideoEvent(
+          eventType: VideoEventType.initialized,
+          duration: initialDuration,
+          size: initialSize,
+        ),
+      );
+    }
+    return id;
+  }
+
+  @override
+  Stream<VideoEvent> videoEventsFor(int playerId) {
+    return eventControllers[playerId]?.stream ?? const Stream<VideoEvent>.empty();
+  }
+
+  @override
+  Future<void> setLooping(int playerId, bool looping) async {}
+
+  @override
+  Future<void> play(int playerId) async {
+    playedIds.add(playerId);
+  }
+
+  @override
+  Future<void> pause(int playerId) async {
+    pausedIds.add(playerId);
+  }
+
+  @override
+  Future<void> setVolume(int playerId, double volume) async {
+    volumes.add(volume);
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+
+  @override
+  Future<void> seekTo(int playerId, Duration position) async {
+    if (seekGate != null) {
+      await seekGate!.future;
+    }
+    positions[playerId] = position;
+    seeks.add(position);
+  }
+
+  @override
+  Future<Duration> getPosition(int playerId) async {
+    return positions[playerId] ?? Duration.zero;
+  }
+
+  @override
+  Widget buildViewWithOptions(VideoViewOptions options) {
+    return ColoredBox(
+      key: ValueKey('fake-video-surface-${options.playerId}'),
+      color: Colors.black,
+    );
+  }
+
+  @override
+  Future<void> dispose(int playerId) async {
+    disposedIds.add(playerId);
+    final controller = eventControllers.remove(playerId);
+    await controller?.close();
+  }
+
+  void emitEvent(int playerId, VideoEvent event) {
+    final controller = eventControllers[playerId];
+    if (controller != null && !controller.isClosed) {
+      controller.add(event);
+    }
+  }
+
+  void emitError(int playerId, Object error) {
+    final controller = eventControllers[playerId];
+    if (controller != null && !controller.isClosed) {
+      controller.addError(error);
+    }
+  }
+
+  Future<void> closeAll() async {
+    for (final controller in eventControllers.values) {
+      if (!controller.isClosed) {
+        await controller.close();
+      }
+    }
+    eventControllers.clear();
+  }
+}
 
 SftpEntry _videoEntry(String path, String name, {int? size}) => SftpEntry(
   name: name,
@@ -527,10 +653,358 @@ void main() {
           findsOneWidget,
         );
 
-        // Disposing the restored viewer without minimizing cleans up the file.
+        // Disposing the restored viewer (e.g. pressing Back) does NOT delete
+        // the floated item's cached video file because the restored viewer
+        // does not own it.
         await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
         await tester.pump();
-        expect(File(cachedPath).existsSync(), isFalse);
+        expect(File(cachedPath).existsSync(), isTrue);
+
+        // Clean up the test temp file.
+        File(cachedPath).deleteSync();
+      },
+    );
+  });
+
+  group('TerminalFloatingController video temp file cleanup', () {
+    late Directory tempDir;
+
+    setUp(() {
+      tempDir = Directory.systemTemp.createTempSync('float_video_cleanup_');
+    });
+
+    tearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    File makeTempVideo(String name) {
+      final file = File('${tempDir.path}/$name');
+      file.writeAsBytesSync([0, 1, 2, 3]);
+      return file;
+    }
+
+    TerminalFloatingItem videoItem({
+      required String path,
+      required String title,
+      required String? videoPath,
+      String nodeId = 'node-1',
+    }) {
+      return TerminalFloatingItem(
+        id: TerminalFloatingItem.idFor(path),
+        nodeId: nodeId,
+        path: path,
+        title: title,
+        subtitle: '~',
+        cachedVideoPath: videoPath,
+        floatedAt: DateTime.utc(2026),
+      );
+    }
+
+    test('removeItem deletes evicted cachedVideoPath', () {
+      final ctrl = TerminalFloatingController();
+      addTearDown(ctrl.dispose);
+
+      final file = makeTempVideo('a.mp4');
+      final item = videoItem(
+        path: '/a.mp4',
+        title: 'a.mp4',
+        videoPath: file.path,
+      );
+      ctrl.floatItem(item);
+      expect(file.existsSync(), isTrue);
+
+      ctrl.removeItem('node-1', item.id);
+      expect(file.existsSync(), isFalse);
+    });
+
+    test('clearNode deletes all cachedVideoPath files for that node', () {
+      final ctrl = TerminalFloatingController();
+      addTearDown(ctrl.dispose);
+
+      final f1 = makeTempVideo('n1.mp4');
+      final f2 = makeTempVideo('n2.mp4');
+      ctrl.floatItem(
+        videoItem(path: '/n1.mp4', title: 'n1.mp4', videoPath: f1.path),
+      );
+      ctrl.floatItem(
+        videoItem(
+          path: '/n2.mp4',
+          title: 'n2.mp4',
+          videoPath: f2.path,
+          nodeId: 'node-2',
+        ),
+      );
+
+      ctrl.clearNode('node-1');
+      expect(f1.existsSync(), isFalse);
+      expect(f2.existsSync(), isTrue);
+    });
+
+    test('maxItemsPerNode eviction deletes the oldest video temp file', () {
+      final ctrl = TerminalFloatingController();
+      addTearDown(ctrl.dispose);
+
+      final oldest = makeTempVideo('oldest.mp4');
+      ctrl.floatItem(
+        videoItem(
+          path: '/oldest.mp4',
+          title: 'oldest.mp4',
+          videoPath: oldest.path,
+        ),
+      );
+      for (var i = 0; i < TerminalFloatingController.maxItemsPerNode; i++) {
+        ctrl.floatItem(
+          videoItem(
+            path: '/other_$i.txt',
+            title: 'other_$i.txt',
+            videoPath: null,
+          ),
+        );
+      }
+
+      expect(oldest.existsSync(), isFalse);
+    });
+
+    test(
+      'floatItem replacement deletes old video file when path changes, but preserves it when unchanged',
+      () {
+        final ctrl = TerminalFloatingController();
+        addTearDown(ctrl.dispose);
+
+        final v1 = makeTempVideo('v1.mp4');
+        final v2 = makeTempVideo('v2.mp4');
+
+        ctrl.floatItem(
+          videoItem(path: '/clip.mp4', title: 'clip.mp4', videoPath: v1.path),
+        );
+        // Re-floating with the exact same cachedVideoPath preserves v1.
+        ctrl.floatItem(
+          videoItem(path: '/clip.mp4', title: 'clip.mp4', videoPath: v1.path),
+        );
+        expect(v1.existsSync(), isTrue);
+
+        // Replacing with a new cachedVideoPath deletes v1 and keeps v2.
+        ctrl.floatItem(
+          videoItem(path: '/clip.mp4', title: 'clip.mp4', videoPath: v2.path),
+        );
+        expect(v1.existsSync(), isFalse);
+        expect(v2.existsSync(), isTrue);
+      },
+    );
+  });
+
+  group('TerminalVideoPlayer', () {
+    late VideoPlayerPlatform originalPlatform;
+    late _FakeVideoPlayerPlatform fakePlatform;
+
+    setUp(() {
+      originalPlatform = VideoPlayerPlatform.instance;
+      fakePlatform = _FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = fakePlatform;
+    });
+
+    tearDown(() async {
+      await fakePlatform.closeAll();
+      VideoPlayerPlatform.instance = originalPlatform;
+    });
+
+    Widget buildPlayer({String filePath = '/tmp/sample.mp4'}) {
+      return MaterialApp(
+        home: Scaffold(
+          body: TerminalVideoPlayer(
+            filePath: filePath,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+          ),
+        ),
+      );
+    }
+
+    testWidgets(
+      'shows Preparing video… while initialize is pending and transitions to playback controls',
+      (tester) async {
+        final gate = Completer<void>();
+        fakePlatform.createGate = gate;
+        fakePlatform.initialDuration = const Duration(seconds: 20);
+
+        await tester.pumpWidget(buildPlayer());
+        await tester.pump();
+
+        expect(find.text('Preparing video…'), findsOneWidget);
+
+        gate.complete();
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('Preparing video…'), findsNothing);
+        expect(find.text('0:00 / 0:20'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('terminal-video-player-play-pause')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('terminal-video-player-scrubber')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('terminal-video-player-mute')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets('supports play, pause, and replay transitions', (tester) async {
+      fakePlatform.initialDuration = const Duration(seconds: 20);
+      await tester.pumpWidget(buildPlayer());
+      await tester.pump();
+      await tester.pump();
+
+      final playPauseFinder = find.byKey(
+        const ValueKey('terminal-video-player-play-pause'),
+      );
+
+      // Play
+      await tester.tap(playPauseFinder);
+      await tester.pump();
+      expect(fakePlatform.playedIds, [1]);
+      expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
+
+      // Pause
+      final pausedBefore = fakePlatform.pausedIds.length;
+      await tester.tap(playPauseFinder);
+      await tester.pump();
+      expect(fakePlatform.pausedIds.length, pausedBefore + 1);
+      expect(find.byIcon(Icons.play_arrow_rounded), findsWidgets);
+
+      // Simulate reaching end of video -> shows replay icon and seeks to 0 on tap.
+      fakePlatform.positions[1] = const Duration(seconds: 20);
+      fakePlatform.emitEvent(
+        1,
+        VideoEvent(eventType: VideoEventType.completed),
+      );
+      await tester.pump();
+      expect(find.byIcon(Icons.replay_rounded), findsWidgets);
+
+      await tester.tap(playPauseFinder);
+      await tester.pump();
+      expect(fakePlatform.seeks, contains(Duration.zero));
+      expect(fakePlatform.playedIds.length, 2);
+    });
+
+    testWidgets('toggles mute and unmute volume', (tester) async {
+      await tester.pumpWidget(buildPlayer());
+      await tester.pump();
+      await tester.pump();
+
+      final muteFinder = find.byKey(
+        const ValueKey('terminal-video-player-mute'),
+      );
+      expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
+
+      await tester.tap(muteFinder);
+      await tester.pump();
+      expect(fakePlatform.volumes, contains(0.0));
+      expect(find.byIcon(Icons.volume_off_rounded), findsOneWidget);
+
+      await tester.tap(muteFinder);
+      await tester.pump();
+      expect(fakePlatform.volumes.last, 1.0);
+      expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
+    });
+
+    testWidgets(
+      'formats h:mm:ss durations and scrubs interactively via Slider',
+      (tester) async {
+        fakePlatform.initialDuration = const Duration(hours: 2);
+        await tester.pumpWidget(buildPlayer());
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('0:00 / 2:00:00'), findsOneWidget);
+
+        final seekGate = Completer<void>();
+        fakePlatform.seekGate = seekGate;
+
+        final sliderFinder = find.byKey(
+          const ValueKey('terminal-video-player-scrubber'),
+        );
+        final slider = tester.widget<Slider>(sliderFinder);
+        expect(slider.onChanged, isNotNull);
+
+        // Drag slider to middle (~1:00:00).
+        await tester.drag(sliderFinder, const Offset(100, 0));
+        await tester.pump();
+
+        seekGate.complete();
+        await tester.pump();
+        expect(fakePlatform.seeks, isNotEmpty);
+      },
+    );
+
+    testWidgets('disables Slider when duration is zero', (tester) async {
+      fakePlatform.initialDuration = Duration.zero;
+      await tester.pumpWidget(buildPlayer());
+      await tester.pump();
+      await tester.pump();
+
+      final slider = tester.widget<Slider>(
+        find.byKey(const ValueKey('terminal-video-player-scrubber')),
+      );
+      expect(slider.onChanged, isNull);
+      expect(slider.onChangeStart, isNull);
+      expect(slider.onChangeEnd, isNull);
+    });
+
+    testWidgets('shows Could not play this video on init error', (
+      tester,
+    ) async {
+      fakePlatform.createError = StateError('unsupported codec');
+      await tester.pumpWidget(buildPlayer());
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('Could not play this video'), findsOneWidget);
+      expect(find.byIcon(Icons.videocam_off_outlined), findsOneWidget);
+    });
+
+    testWidgets('shows Could not play this video on runtime error event', (
+      tester,
+    ) async {
+      await tester.pumpWidget(buildPlayer());
+      await tester.pump();
+      await tester.pump();
+
+      fakePlatform.emitError(
+        1,
+        PlatformException(code: 'VIDEO_ERROR', message: 'decoder failed'),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('Could not play this video'), findsOneWidget);
+    });
+
+    testWidgets(
+      'disposes cleanly while initialize is still in flight without throwing',
+      (tester) async {
+        final gate = Completer<void>();
+        fakePlatform.createGate = gate;
+
+        await tester.pumpWidget(buildPlayer());
+        await tester.pump();
+        expect(find.text('Preparing video…'), findsOneWidget);
+
+        // Unmount before create completes.
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pump();
+
+        gate.complete();
+        await tester.pump();
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
       },
     );
   });

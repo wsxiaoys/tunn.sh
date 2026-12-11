@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 
@@ -41,11 +43,27 @@ class TerminalFloatingController extends ChangeNotifier {
   }
 
   void _notifyEvicted(TerminalFloatingItem item) {
+    _cleanupEvictedVideoFile(item);
     _onItemEvicted?.call(item);
     for (final listener in List<void Function(TerminalFloatingItem)>.of(
       _evictionListeners,
     )) {
       listener(item);
+    }
+  }
+
+  void _cleanupEvictedVideoFile(TerminalFloatingItem item) {
+    final videoPath = item.cachedVideoPath;
+    if (videoPath == null || videoPath.isEmpty) {
+      return;
+    }
+    try {
+      final file = File(videoPath);
+      if (file.existsSync()) {
+        file.deleteSync();
+      }
+    } catch (_) {
+      // Best-effort temp cleanup.
     }
   }
 
@@ -80,8 +98,13 @@ class TerminalFloatingController extends ChangeNotifier {
       final existing = list[i];
       if (existing.id == item.id) {
         list.removeAt(i);
-        if (existing.browserTabId != null &&
-            existing.browserTabId != item.browserTabId) {
+        final browserTabChanged =
+            existing.browserTabId != null &&
+            existing.browserTabId != item.browserTabId;
+        final videoPathChanged =
+            existing.cachedVideoPath != null &&
+            existing.cachedVideoPath != item.cachedVideoPath;
+        if (browserTabChanged || videoPathChanged) {
           evicted.add(existing);
         }
       }

@@ -130,7 +130,7 @@ class DartSshSftpSession implements SftpSession {
     }
     final remoteFile = await sftp.open(path);
     final localFile = File(localPath);
-    IOSink? sink;
+    RandomAccessFile? raf;
     var written = 0;
     var completed = false;
     try {
@@ -147,7 +147,7 @@ class DartSshSftpSession implements SftpSession {
         throw SftpFileTooLargeException(bytesRead: total, maxBytes: maxBytes);
       }
       await localFile.parent.create(recursive: true);
-      sink = localFile.openWrite();
+      raf = await localFile.open(mode: FileMode.write);
       await for (final chunk in remoteFile.read()) {
         if (isCancelled?.call() == true) {
           throw const SftpDownloadCancelledException();
@@ -159,18 +159,17 @@ class DartSshSftpSession implements SftpSession {
             maxBytes: maxBytes,
           );
         }
-        sink.add(chunk);
+        await raf.writeFrom(chunk);
         onProgress?.call(written, total);
       }
-      await sink.flush();
-      await sink.close();
-      sink = null;
+      await raf.close();
+      raf = null;
       completed = true;
       return written;
     } finally {
-      if (sink != null) {
+      if (raf != null) {
         try {
-          await sink.close();
+          await raf.close();
         } catch (_) {}
       }
       try {

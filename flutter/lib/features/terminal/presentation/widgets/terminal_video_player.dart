@@ -37,7 +37,7 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
   @override
   void initState() {
     super.initState();
-    unawaited(_initController());
+    unawaited(_initController(resetState: false));
   }
 
   @override
@@ -64,10 +64,10 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
     }
   }
 
-  Future<void> _initController() async {
+  Future<void> _initController({bool resetState = true}) async {
     final generation = ++_initGeneration;
     _disposeController();
-    if (mounted) {
+    if (resetState && mounted) {
       setState(() {
         _initializing = true;
         _error = null;
@@ -219,6 +219,7 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
 
     final value = controller.value;
     final duration = value.duration;
+    final canScrub = duration > Duration.zero;
     final durationMs = math.max(1.0, duration.inMilliseconds.toDouble());
     final rawPositionMs = _scrubbing
         ? _scrubMs
@@ -302,24 +303,35 @@ class _TerminalVideoPlayerState extends State<TerminalVideoPlayer> {
                   min: 0,
                   max: durationMs,
                   value: clampedPositionMs,
-                  onChangeStart: (v) {
-                    setState(() {
-                      _scrubbing = true;
-                      _scrubMs = v;
-                    });
-                  },
-                  onChanged: (v) {
-                    setState(() => _scrubMs = v);
-                  },
-                  onChangeEnd: (v) {
-                    setState(() {
-                      _scrubbing = false;
-                      _scrubMs = v;
-                    });
-                    unawaited(
-                      controller.seekTo(Duration(milliseconds: v.round())),
-                    );
-                  },
+                  onChangeStart: canScrub
+                      ? (v) {
+                          setState(() {
+                            _scrubbing = true;
+                            _scrubMs = v;
+                          });
+                        }
+                      : null,
+                  onChanged: canScrub
+                      ? (v) {
+                          setState(() => _scrubMs = v);
+                        }
+                      : null,
+                  onChangeEnd: canScrub
+                      ? (v) {
+                          final generation = _initGeneration;
+                          setState(() => _scrubMs = v);
+                          unawaited(
+                            controller
+                                .seekTo(Duration(milliseconds: v.round()))
+                                .whenComplete(() {
+                                  if (mounted &&
+                                      generation == _initGeneration) {
+                                    setState(() => _scrubbing = false);
+                                  }
+                                }),
+                          );
+                        }
+                      : null,
                 ),
               ),
               Row(

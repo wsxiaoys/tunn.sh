@@ -315,6 +315,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   String? _error;
   Uint8List? _imageBytes;
   String? _videoPath;
+  bool _ownsVideoFile = false;
   int _videoBytesRead = 0;
   int? _videoTotalBytes;
   bool _videoWasCancelled = false;
@@ -358,6 +359,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         File(widget.initialVideoPath!).existsSync()) {
       _phase = _ViewerPhase.video;
       _videoPath = widget.initialVideoPath;
+      _ownsVideoFile = false;
       _size = widget.initialSize;
     } else if (_kind == TerminalFileKind.image &&
         widget.initialImageBytes != null) {
@@ -385,8 +387,11 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path) {
       _loadGeneration++;
-      _deleteTempVideoFile(_videoPath);
+      if (_ownsVideoFile && !_minimizedToFloat) {
+        _deleteTempVideoFile(_videoPath);
+      }
       _videoPath = null;
+      _ownsVideoFile = false;
       _videoBytesRead = 0;
       _videoTotalBytes = null;
       _videoWasCancelled = false;
@@ -421,7 +426,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   @override
   void dispose() {
     _loadGeneration++;
-    if (!_minimizedToFloat) {
+    if (_ownsVideoFile && !_minimizedToFloat) {
       _deleteTempVideoFile(_videoPath);
     }
     _scrollController.dispose();
@@ -643,6 +648,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _videoWasCancelled = false;
     });
     try {
+      final progressWatch = Stopwatch()..start();
+      var reportedFirst = false;
+      var lastProgressMs = 0;
       final bytesWritten = await sftp.readToFile(
         path,
         localPath,
@@ -651,6 +659,13 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
           if (!mounted || generation != _loadGeneration || widget.path != path) {
             return;
           }
+          final nowMs = progressWatch.elapsedMilliseconds;
+          final isDone = total != null && total > 0 && bytesRead >= total;
+          if (reportedFirst && !isDone && nowMs - lastProgressMs < 80) {
+            return;
+          }
+          reportedFirst = true;
+          lastProgressMs = nowMs;
           setState(() {
             _videoBytesRead = bytesRead;
             if (total != null && total > 0) {
@@ -666,12 +681,13 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         return;
       }
       final previousPath = _videoPath;
-      if (previousPath != null && previousPath != localPath) {
+      if (_ownsVideoFile && previousPath != null && previousPath != localPath) {
         _deleteTempVideoFile(previousPath);
       }
       setState(() {
         _phase = _ViewerPhase.video;
         _videoPath = localPath;
+        _ownsVideoFile = true;
         _size = bytesWritten;
         _videoBytesRead = bytesWritten;
         _videoTotalBytes = bytesWritten;
