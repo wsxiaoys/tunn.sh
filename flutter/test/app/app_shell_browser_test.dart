@@ -914,5 +914,86 @@ void main() {
         expect(browserWs.activeTab?.id, firstTab.id);
       },
     );
+
+    testWidgets(
+      'swapping MaterialApp.home from AppShell to LockPage while BrowserPage stays pushed keeps the transient tab intact until popped',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () async => const TunnSocksEndpoint(
+            addr: '127.0.0.1:54321',
+            user: 'u',
+            password: 'p',
+          ),
+          storage: storage,
+        );
+        final locked = ValueNotifier<bool>(false);
+        addTearDown(() {
+          locked.dispose();
+          browserWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ValueListenableBuilder<bool>(
+              valueListenable: locked,
+              builder: (context, isLocked, _) {
+                if (isLocked) {
+                  return const Scaffold(body: Text('Locked'));
+                }
+                return AppShell(
+                  roomController: controller,
+                  terminalRepository: NoNetworkTerminalRepository(),
+                  workspaceController: TerminalWorkspaceController(
+                    NoNetworkTerminalRepository(),
+                  ),
+                  themeController: ThemeController(InMemoryThemePreferences()),
+                  lockController: AppLockController(AlwaysAuthenticates()),
+                  sftpRepository: NoNetworkSftpRepository(),
+                  browserStorage: storage,
+                  controllers: AppShellControllers(
+                    browserWorkspace: browserWs,
+                  ),
+                  socksProxy: proxy,
+                );
+              },
+            ),
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        // Open a transient terminal link with 0 persistent tabs.
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.onOpenBrowserUrl!('https://github.com/org/repo/pull/99');
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(browserWs.tabCount, 1);
+        expect(browserWs.activeTab?.transient, isTrue);
+
+        // Swap MaterialApp.home from AppShell to Locked while BrowserPage
+        // remains pushed on MaterialApp's Navigator (matching TunnApp).
+        locked.value = true;
+        await tester.pump();
+        await tester.pump();
+
+        // BrowserPage is still active on Navigator, so its transient tab must
+        // not be yanked out from under it.
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(browserWs.tabCount, 1);
+        expect(browserWs.activeTab?.transient, isTrue);
+
+        // Once BrowserPage is popped, the transient tab is cleaned up even
+        // though the original AppShell state was unmounted.
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(browserWs.tabCount, 0);
+        expect(browserWs.tabs, isEmpty);
+      },
+    );
   });
 }
