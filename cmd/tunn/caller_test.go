@@ -27,6 +27,7 @@ func statusEnv(t *testing.T) (home, state string) {
 	t.Setenv("XDG_STATE_HOME", "")
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("TUNN_SSH_443", "")
 	return home, state
 }
 
@@ -224,5 +225,76 @@ func TestInstallCmdSkillFetchWarningIsNonFatal(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "✔ installed tunn") {
 		t.Errorf("expected install summary in stderr:\n%s", errb.String())
+	}
+}
+
+func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
+	home, _ := statusEnv(t)
+	dataDir := filepath.Join(home, "data")
+
+	origChoose, origFetch, origWarm := chooseSetup, fetchSkill, warmSignal
+	t.Cleanup(func() {
+		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
+	})
+
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		return initial, false, false, nil
+	}
+	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
+		return "# test skill\n", nil
+	}
+	warmSignal = func(string) error { return nil }
+
+	// 1. TUNN_SSH_443=always persists SSH443=true and reports it in the summary.
+	t.Setenv("TUNN_SSH_443", "always")
+	var out, errb strings.Builder
+	if code := run([]string{"install"}, &out, &errb); code != 0 {
+		t.Fatalf("install (always) exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "ssh 443      always") {
+		t.Errorf("stderr missing ssh 443 summary:\n%s", errb.String())
+	}
+	saved, err := prefs.Load(dataDir)
+	if err != nil || !saved.SSH443 {
+		t.Fatalf("saved prefs = %+v, err=%v; want SSH443=true", saved, err)
+	}
+
+	// 2. Re-running with TUNN_SSH_443 unset preserves SSH443=true.
+	t.Setenv("TUNN_SSH_443", "")
+	errb.Reset()
+	if code := run([]string{"install"}, &out, &errb); code != 0 {
+		t.Fatalf("install (unset) exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "ssh 443      always") {
+		t.Errorf("re-run stderr missing ssh 443 summary:\n%s", errb.String())
+	}
+	saved, err = prefs.Load(dataDir)
+	if err != nil || !saved.SSH443 {
+		t.Fatalf("saved prefs after unset re-run = %+v, err=%v; want SSH443=true", saved, err)
+	}
+
+	// 3. Re-running with unrecognized value also preserves SSH443=true.
+	t.Setenv("TUNN_SSH_443", "bogus")
+	errb.Reset()
+	if code := run([]string{"install"}, &out, &errb); code != 0 {
+		t.Fatalf("install (bogus) exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	saved, err = prefs.Load(dataDir)
+	if err != nil || !saved.SSH443 {
+		t.Fatalf("saved prefs after unrecognized value = %+v, err=%v; want SSH443=true", saved, err)
+	}
+
+	// 4. Re-running with TUNN_SSH_443=auto clears SSH443 back to false.
+	t.Setenv("TUNN_SSH_443", "auto")
+	errb.Reset()
+	if code := run([]string{"install"}, &out, &errb); code != 0 {
+		t.Fatalf("install (auto) exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if strings.Contains(errb.String(), "ssh 443") {
+		t.Errorf("auto re-run stderr should omit ssh 443 line:\n%s", errb.String())
+	}
+	saved, err = prefs.Load(dataDir)
+	if err != nil || saved.SSH443 {
+		t.Fatalf("saved prefs after auto re-run = %+v, err=%v; want SSH443=false", saved, err)
 	}
 }

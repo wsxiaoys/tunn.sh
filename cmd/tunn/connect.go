@@ -66,6 +66,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	// Step 2: ask what tunn.sh should set up on this machine. Cancelling here
 	// exits before modifying ~/.ssh/config, skill, prefs, or installing the daemon.
 	initial, _ := prefs.Load(cfg.DataDir)
+	applySSH443Env(&initial)
 	host, port := splitRelayHostPort(cfg.Server)
 	chosen, _, cancelled, err := chooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
@@ -142,6 +143,10 @@ func runConnect(args []string, stderr io.Writer) int {
 		what = cfg.Shell
 		reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
 	}
+	ssh443Line := ""
+	if chosen.SSH443 {
+		ssh443Line = "  ssh 443      always\n"
+	}
 	if res.Fallback {
 		fmt.Fprintf(stderr, "✔ installed (background mode)\n"+
 			"  no systemd --user / launchd here, so `tunn daemon` runs detached (log: %s)\n"+
@@ -152,8 +157,9 @@ func runConnect(args []string, stderr io.Writer) int {
 			"  ssh config   %s\n"+
 			"  agent skill  %s\n"+
 			"  auto update  %s\n"+
+			"%s"+
 			"  re-install without prompts: %s\n",
-			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, sshStatus, skillStatus, autoStatus, reinstall)
+			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
 		return 0
 	}
 	fmt.Fprintf(stderr, "✔ installed %s\n"+
@@ -162,8 +168,9 @@ func runConnect(args []string, stderr io.Writer) int {
 		"  ssh config   %s\n"+
 		"  agent skill  %s\n"+
 		"  auto update  %s\n"+
+		"%s"+
 		"  re-install without prompts: %s\n",
-		res.Path, what, sshStatus, skillStatus, autoStatus, reinstall)
+		res.Path, what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
 	return 0
 }
 

@@ -93,6 +93,24 @@ func TestSetupModelPrepopulatesFromSavedPrefs(t *testing.T) {
 	}
 }
 
+func TestSetupModelPreservesSSH443(t *testing.T) {
+	t.Parallel()
+	saved := prefs.Prefs{SSHConfig: true, Skill: true, AutoUpdate: true, SSH443: true}
+	m := newSetupModel(saved, false, setupContext{})
+	if len(m.items) != 3 {
+		t.Fatalf("items len = %d, want 3 (ssh_443 must not add a checklist item)", len(m.items))
+	}
+	// Toggle one checklist item and confirm; SSH443 must remain true.
+	m, cmd := pressSetup(t, m, "space", "enter")
+	if cmd == nil || m.cancelled {
+		t.Fatalf("enter should quit uncancelled: cmd=%v cancelled=%v", cmd, m.cancelled)
+	}
+	want := prefs.Prefs{SSHConfig: false, Skill: true, AutoUpdate: true, SSH443: true}
+	if got := m.prefs(); got != want {
+		t.Fatalf("prefs() = %+v, want %+v", got, want)
+	}
+}
+
 func TestSetupModelCancel(t *testing.T) {
 	t.Parallel()
 	for _, key := range []string{"esc", "ctrl+c"} {

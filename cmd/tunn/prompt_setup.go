@@ -96,6 +96,7 @@ func claudeDirExists() bool {
 
 type setupModel struct {
 	items     []setupItem
+	ssh443    bool // preserved from initial prefs; not a checklist item
 	ctx       setupContext
 	cursor    int
 	cancelled bool
@@ -115,6 +116,7 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 		skillPreviewPath += " (+ ~/.claude)"
 	}
 	m := setupModel{
+		ssh443: initial.SSH443,
 		ctx:    ctx,
 		width:  defaultTermWidth,
 		height: defaultTermHeight,
@@ -153,6 +155,7 @@ func (m setupModel) prefs() prefs.Prefs {
 		SSHConfig:  m.items[0].checked,
 		Skill:      m.items[1].checked,
 		AutoUpdate: m.items[2].checked,
+		SSH443:     m.ssh443,
 	}
 }
 

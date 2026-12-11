@@ -57,6 +57,7 @@ func runInstall(args []string, stderr io.Writer) int {
 	host, port := splitRelayHostPort(*relay)
 	dataDir := env.DataDir()
 	initial, _ := prefs.Load(dataDir)
+	applySSH443Env(&initial)
 	chosen, _, cancelled, err := chooseSetup(initial, setupContext{Relay: host, Port: port})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh:", err)
@@ -153,13 +154,31 @@ func runInstall(args []string, stderr io.Writer) int {
 		autoStatus = "enabled"
 	}
 
+	ssh443Line := ""
+	if chosen.SSH443 {
+		ssh443Line = "  ssh 443      always\n"
+	}
+
 	fmt.Fprintf(stderr, "✔ installed tunn\n"+
 		"  binary       %s\n"+
 		"  ssh config   %s\n"+
 		"  agent skill  %s\n"+
-		"  auto update  %s\n",
-		binStatus, sshStatus, skillStatus, autoStatus)
+		"  auto update  %s\n"+
+		"%s",
+		binStatus, sshStatus, skillStatus, autoStatus, ssh443Line)
 	return 0
+}
+
+// applySSH443Env updates p.SSH443 when TUNN_SSH_443 is explicitly set in the
+// environment to a recognized value, leaving p.SSH443 unchanged when unset or
+// unrecognized.
+func applySSH443Env(p *prefs.Prefs) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TUNN_SSH_443"))) {
+	case "always", "on", "1", "true", "yes", "force":
+		p.SSH443 = true
+	case "off", "auto", "0", "false", "no", "never":
+		p.SSH443 = false
+	}
 }
 
 func splitRelayHostPort(relay string) (host, port string) {

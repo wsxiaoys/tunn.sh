@@ -14,14 +14,16 @@ import (
 // FileName is the preferences file stored inside DataDir.
 const FileName = "prefs.json"
 
-// Prefs records what tunn.sh is allowed to manage on this machine.
+// Prefs records what tunn.sh is allowed to manage on this machine and
+// persistent connection preferences.
 type Prefs struct {
 	SSHConfig  bool `json:"ssh_config"`
 	Skill      bool `json:"skill"`
 	AutoUpdate bool `json:"auto_update"`
+	SSH443     bool `json:"ssh_443,omitempty"`
 }
 
-// Default returns the default preferences (all enabled).
+// Default returns the default preferences (setup items enabled, SSH443 false).
 func Default() Prefs {
 	return Prefs{
 		SSHConfig:  true,
