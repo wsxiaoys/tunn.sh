@@ -2,15 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
-import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 
 /// The mobile tab switcher: every open tab (title + host/URL, active tab
 /// highlighted, a close button each, swipe-left to close) and a `New tab`
-/// action, with a `Close all` action in the header. Closing a tab that had a
-/// URL offers a brief `Undo` SnackBar that reopens it in its old slot.
+/// action, with a `Close all` action in the header.
 class TabSwitcherSheet extends StatelessWidget {
   const TabSwitcherSheet({
     required this.workspace,
@@ -161,28 +159,10 @@ class TabSwitcherSheet extends StatelessWidget {
     );
   }
 
-  /// Closes [tab]. The switcher is dismissed so the page (and its `Undo`
-  /// SnackBar) is visible behind it; when the closed tab had a URL, a brief
-  /// `Undo` action reopens it at the slot it just left.
+  /// Dismisses the switcher and closes [tab].
   Future<void> _closeTab(BuildContext context, BrowserTab tab) async {
-    final url = tab.url;
-    final index = workspace.tabs.indexOf(tab);
-    final label = _tabTitle(tab);
-    final messenger = ScaffoldMessenger.maybeOf(context);
     Navigator.of(context).pop();
     await workspace.closeTab(tab.id);
-    if (url.isEmpty || tab.transient) {
-      return;
-    }
-    showTunnToastForMessenger(
-      messenger,
-      'Closed $label',
-      action: SnackBarAction(
-        label: 'Undo',
-        onPressed: () => workspace.reopenTab(url: url, index: index),
-      ),
-      duration: const Duration(seconds: 4),
-    );
   }
 
   /// Closes every tab. With more than one open, a brief confirmation guards the

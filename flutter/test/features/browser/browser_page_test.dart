@@ -389,7 +389,7 @@ void main() {
     expect(exits, [true]);
   });
 
-  testWidgets('swiping a tab left or tapping × closes it and Undo restores it',
+  testWidgets('swiping a tab left or tapping × closes it without a SnackBar',
       (tester) async {
     final browserWorkspace = await pumpBrowser(tester);
 
@@ -402,7 +402,7 @@ void main() {
       findsOneWidget,
     );
 
-    // Swipe left on second tab -> closes and Undo restores in original slot.
+    // Swipe left on second tab -> closes without showing a SnackBar.
     await tester.tap(find.byTooltip('Tabs'));
     await tester.pumpAndSettle();
     expect(find.text('New tab'), findsOneWidget);
@@ -428,54 +428,38 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(TabSwitcherSheet), findsNothing);
     expect(browserWorkspace.tabCount, 1);
-    expect(find.text('Closed b.tunn'), findsOneWidget);
+    expect(browserWorkspace.activeTab?.url, 'http://a.tunn:3000');
+    expect(find.text('Undo'), findsNothing);
+    expect(find.byType(SnackBar), findsNothing);
 
-    await tester.tap(find.text('Undo'));
-    await tester.pumpAndSettle();
-    expect(browserWorkspace.tabs.map((tab) => tab.url), [
-      'http://a.tunn:3000',
-      'http://b.tunn:8080',
-    ]);
-
-    // Tapping the × close button on first tab also closes and offers Undo.
+    // Tapping the × close button on first tab also closes without a SnackBar.
+    browserWorkspace.newTab(url: 'http://b.tunn:8080');
+    await tester.pump();
     await tester.tap(find.byTooltip('Tabs'));
     await tester.pumpAndSettle();
     expect(find.byTooltip('Close tab'), findsNWidgets(2));
     await tester.tap(find.byTooltip('Close tab').first);
     await tester.pumpAndSettle();
+    expect(find.byType(TabSwitcherSheet), findsNothing);
     expect(browserWorkspace.tabCount, 1);
-    expect(find.text('Closed a.tunn'), findsOneWidget);
+    expect(browserWorkspace.activeTab?.url, 'http://b.tunn:8080');
+    expect(find.text('Undo'), findsNothing);
+    expect(find.byType(SnackBar), findsNothing);
 
-    await tester.tap(find.text('Undo'));
-    await tester.pumpAndSettle();
-    expect(browserWorkspace.tabs.map((tab) => tab.url), [
-      'http://a.tunn:3000',
-      'http://b.tunn:8080',
-    ]);
-  });
-
-  testWidgets(
-      'closing a transient tab in TabSwitcherSheet does not show an Undo SnackBar',
-      (tester) async {
-    final browserWorkspace = await pumpBrowser(tester);
-
-    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    // Closing a transient tab via × also closes without a SnackBar.
     browserWorkspace.newTab(
       url: 'https://github.com/org/repo/pull/42',
       transient: true,
     );
     await tester.pump();
-
     await tester.tap(find.byTooltip('Tabs'));
     await tester.pumpAndSettle();
     expect(find.byTooltip('Close tab'), findsNWidgets(2));
-
-    // Close the transient tab (2nd row).
     await tester.tap(find.byTooltip('Close tab').last);
     await tester.pumpAndSettle();
-
+    expect(find.byType(TabSwitcherSheet), findsNothing);
     expect(browserWorkspace.tabCount, 1);
-    expect(browserWorkspace.activeTab?.url, 'http://a.tunn:3000');
+    expect(browserWorkspace.activeTab?.url, 'http://b.tunn:8080');
     expect(find.text('Undo'), findsNothing);
     expect(find.byType(SnackBar), findsNothing);
   });
