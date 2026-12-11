@@ -1125,12 +1125,30 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _navigationCoordinator.handleTerminalClosed();
   }
 
-  /// Opens [url] in the room Browser from a tap on a terminal-printed link:
-  /// activate a tab for it, then push [BrowserPage] on top of the Terminal so
-  /// Back returns straight to the terminal.
+  /// Opens [url] in a transient tab in the room Browser from a tap on a
+  /// terminal-printed link: pushes [BrowserPage] on top of the Terminal so Back
+  /// returns straight to the terminal, and closes all transient tabs when
+  /// leaving [BrowserPage] so temporary terminal links are not left behind in
+  /// the Browser tab list or persisted to storage.
   void _openTerminalUrl(String url) {
-    _browserWorkspace.newTab(url: url);
-    unawaited(_openBrowser());
+    unawaited(_openTransientBrowserUrl(url));
+  }
+
+  Future<void> _openTransientBrowserUrl(String url) async {
+    if (_browserPageOpen) return;
+    final previousActiveTab = _browserWorkspace.activeTab;
+    final previousActiveTabId =
+        (previousActiveTab != null && !previousActiveTab.transient)
+            ? previousActiveTab.id
+            : null;
+    _browserWorkspace.newTab(url: url, transient: true);
+    await _openBrowser();
+    if (!mounted) return;
+    final wasOnTransient = _browserWorkspace.activeTab?.transient ?? false;
+    await _browserWorkspace.closeTransientTabs();
+    if (wasOnTransient && previousActiveTabId != null) {
+      _browserWorkspace.switchTab(previousActiveTabId);
+    }
   }
 
   void _toggleBookmarkPreview(String url, {String? title}) {

@@ -330,8 +330,13 @@ class _BrowserPageState extends State<BrowserPage>
       }
     }
     _syncChrome();
-    if (_hadTabs && widget.workspace.tabs.isEmpty) {
-      _exitToHub();
+    if (_hadTabs && widget.workspace.tabs.isEmpty && mounted) {
+      // Do not exit to the hub if this route is already being popped (e.g.
+      // when transient tabs are cleaned up on return to TerminalPage).
+      final route = ModalRoute.of(context);
+      if (route == null || route.isActive) {
+        _exitToHub();
+      }
     }
   }
 

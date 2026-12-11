@@ -1202,4 +1202,147 @@ void main() {
       },
     );
   });
+
+  group('transient tabs', () {
+    const a = 'http://a.tunn:3000';
+    const b = 'http://b.tunn:8080';
+    const t1 = 'https://github.com/org/repo/pull/42';
+    const t2 = 'https://github.com/org/repo/issues/99';
+
+    test('newTab with transient: true is excluded from persistence and preserves persisted activeIndex',
+        () async {
+      final store = CountingKvStore();
+      final storage = BrowserStorageRepository(store);
+      final controller = build(storage: storage);
+
+      // Opening only a transient tab never persists anything.
+      final solo = controller.newTab(url: t1, transient: true);
+      await pumpEventQueue();
+      expect(solo.transient, isTrue);
+      expect(controller.tabCount, 1);
+      expect(controller.activeTab, same(solo));
+      expect(await storage.loadTabSession(), BrowserTabSession.empty);
+      await controller.closeTransientTabs();
+      expect(controller.tabCount, 0);
+
+      // With persistent tabs [a, b] and activeIndex == 1, opening a transient
+      // tab keeps [a, b] with activeIndex == 1 in storage without rewriting.
+      controller.newTab(url: a);
+      controller.newTab(url: b);
+      await pumpEventQueue();
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, b], activeIndex: 1),
+      );
+      final writesBefore = store.writesFor(BrowserStorageRepository.tabsKey);
+
+      final transient = controller.newTab(url: t1, transient: true);
+      await pumpEventQueue();
+      expect(controller.activeTab, same(transient));
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, b], activeIndex: 1),
+      );
+      expect(store.writesFor(BrowserStorageRepository.tabsKey), writesBefore);
+    });
+
+    test('loadPersisted restores persistent tabs without clobbering an active transient tab',
+        () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      await storage.saveTabSession(
+        const BrowserTabSession(urls: [a, b], activeIndex: 1),
+      );
+      final controller = build(storage: storage);
+
+      final transient = controller.newTab(url: t1, transient: true);
+      expect(controller.activeTab, same(transient));
+
+      await controller.loadPersisted();
+
+      expect(controller.tabs.map((tab) => tab.url), [a, b, t1]);
+      expect(controller.activeTab, same(transient));
+      expect(controller.activeIndex, 2);
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, b], activeIndex: 1),
+      );
+    });
+
+    test('target=_blank inherits transient from its opener tab', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+
+      final persistent = controller.newTab(url: a);
+      controller.newTab(url: t1, transient: true);
+      await pumpEventQueue();
+
+      // target=_blank from a transient tab opens another transient tab.
+      factory.drivers[1].emitOpenNewTab(t2);
+      await pumpEventQueue();
+      expect(controller.tabCount, 3);
+      expect(controller.activeTab!.transient, isTrue);
+      expect(controller.activeTab!.url, t2);
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a]),
+      );
+
+      // target=_blank from a persistent tab opens a persistent tab.
+      factory.drivers[0].emitOpenNewTab(b);
+      await pumpEventQueue();
+      expect(controller.tabCount, 4);
+      expect(controller.activeTab!.transient, isFalse);
+      expect(controller.activeTab!.url, b);
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, b], activeIndex: 1),
+      );
+
+      // Closing transient tabs removes both transient tabs, leaving persistent ones.
+      await controller.closeTransientTabs();
+      expect(controller.tabs.map((tab) => tab.id), [
+        persistent.id,
+        controller.tabs.last.id,
+      ]);
+      expect(controller.tabs.map((tab) => tab.url), [a, b]);
+      expect(controller.activeTab!.url, b);
+    });
+
+    test('closeTransientTabs handles empty, active transient, and active persistent tabs',
+        () async {
+      final controller = build();
+      var notifications = 0;
+      controller.addListener(() => notifications += 1);
+
+      // No-op when no transient tabs exist.
+      final first = controller.newTab(url: a);
+      final second = controller.newTab(url: b);
+      notifications = 0;
+      await controller.closeTransientTabs();
+      expect(notifications, 0);
+      expect(controller.tabCount, 2);
+      expect(controller.activeTab, same(second));
+
+      // Active tab is transient: closes all transient tabs and clamps index.
+      controller.newTab(url: t1, transient: true);
+      controller.newTab(url: t2, transient: true);
+      expect(controller.tabCount, 4);
+      expect(controller.activeTab!.transient, isTrue);
+
+      await controller.closeTransientTabs();
+      expect(controller.tabCount, 2);
+      expect(controller.tabs, [first, second]);
+      expect(controller.activeTab, same(second));
+
+      // Active tab is persistent (with transient tabs around it): keeps it active.
+      controller.newTab(url: t1, transient: true);
+      controller.switchTab(first.id);
+      expect(controller.activeTab, same(first));
+
+      await controller.closeTransientTabs();
+      expect(controller.tabCount, 2);
+      expect(controller.tabs, [first, second]);
+      expect(controller.activeTab, same(first));
+    });
+  });
 }
