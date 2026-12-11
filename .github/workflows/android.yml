@@ -1,8 +1,8 @@
 name: android-play
 
-# Manual-only Android release: build the Flutter app as a signed Google Play
-# app bundle (.aab) and publish it as a workflow artifact. Never triggered on
-# push.
+# Manual-only Android release: build the Flutter app as BOTH a signed Google
+# Play app bundle (.aab) and a signed sideloadable APK (.apk) with the same
+# versionCode, and publish both as workflow artifacts. Never triggered on push.
 #
 # Why this is not folded into release.yml: Play rejects a versionCode it has
 # already seen, and release.yml is a rolling workflow that re-runs for the same
@@ -10,8 +10,9 @@ name: android-play
 # versionCode on every run, so the second upload of a commit would be refused
 # and the failure would look like a Play-side error. Keeping versionCode
 # assignment on a dispatch-only, serialized workflow makes it an operator
-# decision. release.yml keeps building the sideloadable APK that rides the
-# GitHub release; Play gets its bundle from here.
+# decision. The sideloadable APK now comes from this workflow too (release.yml
+# no longer builds one), so Play and the `prod` GitHub release carry the exact
+# same versionCode and upload-key signature.
 #
 # The FIRST bundle of an app has to be uploaded by hand in the Play Console:
 # that upload binds the upload key to the app (and is what enrolls it in Play
@@ -59,7 +60,7 @@ concurrency:
 
 jobs:
   android-play:
-    name: build the signed .aab
+    name: build the signed .aab and .apk
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -141,7 +142,7 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
 
-      - name: build the signed .aab
+      - name: build the signed .aab and .apk
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -184,6 +185,7 @@ jobs:
           cd flutter
           flutter pub get
           flutter build appbundle --release --build-number="$version_code"
+          flutter build apk --release --build-number="$version_code"
 
           aab=build/app/outputs/bundle/release/app-release.aab
           if [ ! -f "$aab" ]; then
@@ -191,14 +193,20 @@ jobs:
             exit 1
           fi
 
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          if [ ! -f "$apk" ]; then
+            echo "::error::flutter build apk produced no APK at $apk"
+            exit 1
+          fi
+
           # flutter/android/app/build.gradle.kts silently signs with the DEBUG
-          # config when key.properties is absent, so the bundle must be shown to
-          # carry exactly the keystore's certificate — keytool reads the app
-          # signing key's certificate out of the keystore and the signer's out
-          # of the bundle, so no fingerprint has to be stored anywhere. The
-          # listing names the alias (a store with more than one key would
-          # otherwise contribute its own SHA256 line) and takes the store
-          # password from the environment rather than the command line.
+          # config when key.properties is absent, so both the bundle and the APK
+          # must be shown to carry exactly the keystore's certificate — keytool
+          # reads the app signing key's certificate out of the keystore and the
+          # signer's out of each archive, so no fingerprint has to be stored
+          # anywhere. The listing names the alias (a store with more than one
+          # key would otherwise contribute its own SHA256 line) and takes the
+          # store password from the environment rather than the command line.
           want=$(keytool -list -v -keystore "$RUNNER_TEMP/release.jks" \
                    -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
                    | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
@@ -211,12 +219,26 @@ jobs:
             echo "::error::the bundle is not signed with the upload key (keystore $want, bundle $got)"
             exit 1
           fi
+
+          got_apk=$(keytool -printcert -jarfile "$apk" | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
+          if [ -z "$got_apk" ]; then
+            echo "::error::could not read a certificate SHA-256 from APK ($apk)"
+            exit 1
+          fi
+          if [ "$want" != "$got_apk" ]; then
+            echo "::error::the APK is not signed with the upload key (keystore $want, apk $got_apk)"
+            exit 1
+          fi
           echo "signer SHA-256: $got"
+
+          apk_out=build/app/outputs/flutter-apk/tunn-android.apk
+          cp "$apk" "$apk_out"
 
           {
             echo "VERSION_CODE=$version_code"
             echo "SIGNER_SHA256=$got"
             echo "AAB=$PWD/$aab"
+            echo "APK=$PWD/$apk_out"
           } >> "$GITHUB_ENV"
 
       - name: upload the .aab
@@ -224,6 +246,14 @@ jobs:
         with:
           name: tunn-android-${{ env.VERSION_CODE }}
           path: ${{ env.AAB }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: upload the .apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunn-android-apk-${{ env.VERSION_CODE }}
+          path: ${{ env.APK }}
           if-no-files-found: error
           retention-days: 30
 
@@ -270,5 +300,6 @@ jobs:
             echo "- versionCode: \`$VERSION_CODE\`"
             echo "- signer SHA-256: \`$SIGNER_SHA256\`"
             echo "- track: \`${{ inputs.track }}\` (status \`${{ inputs.status }}\`)"
-            echo "- artifact: \`tunn-android-$VERSION_CODE\`"
+            echo "- aab artifact: \`tunn-android-$VERSION_CODE\`"
+            echo "- apk artifact: \`tunn-android-apk-$VERSION_CODE\`"
           } >> "$GITHUB_STEP_SUMMARY"
