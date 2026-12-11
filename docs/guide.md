@@ -12,15 +12,12 @@ A **room** groups the SSH public keys you authorize. Your SSH key is your
 identity—there is no separate account or password. Every key in a room is a
 **device**, a **node**, or both:
 
-- **Device** — what you use to access the room. An **SSH device (`ssh`)** is
-  your computer's SSH key; it manages the room (opens the `ssh tunn.sh` TUI,
-  adds or revokes keys, pairs apps, closes the room) and can reach every node.
-  A **paired app (`app`)** is the native mobile/desktop app; it is access-only
-  (reaches every node and receives push alerts, without managing the room).
-- **Node (`node`)** — a machine, container, or sandbox you want to reach
-  (running the `tunn` daemon under a local OS user). A node can reach every
-  other node in the room, but cannot manage the room. An SSH device key can
-  also run `connect` to serve as a node (`ssh, node`).
+- **Device** — what you use to access the room, whether through SSH on your
+  computer (`ssh`) or the paired tunn.sh app (`app`).
+- **Node (`node`)** — a machine, container, or sandbox you want to reach,
+  running the `tunn` daemon under a local OS user.
+
+See [Manage access](#8-manage-access) for what each role can do.
 
 If you don't have an SSH key yet, create one first: `ssh-keygen -t ed25519`. A
 node runs unattended and can't ask for a key passphrase, so press Enter for an
