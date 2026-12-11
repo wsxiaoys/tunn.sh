@@ -150,9 +150,12 @@ func addrPort(a net.Addr) (netip.AddrPort, bool) {
 //     reply; indistinguishable from a blocked path on the client alone.
 //   - ErrWrite: the request could not even be sent (no route, a socket error)
 //     — the signature of UDP being blocked outright, before any reply.
+//   - ErrResolve: the configured server address could not be resolved to an
+//     IPv4 UDP address.
 var (
 	ErrNoResponse = errors.New("stun: no response")
 	ErrWrite      = errors.New("stun: write")
+	ErrResolve    = errors.New("stun: resolve")
 )
 
 // client is the timeout/retry policy for outbound Binding exchanges.
@@ -350,10 +353,11 @@ func (c client) bindOne(ctx context.Context, pc PacketConn, server *net.UDPAddr,
 }
 
 // Leg is one STUN vantage: the configured server address and its resolved UDP
-// address (nil when it did not resolve).
+// address (nil when it did not resolve, with ResolveErr recording the failure).
 type Leg struct {
-	Server string       // configured, e.g. "stun.cloudflare.com:3478"
-	Addr   *net.UDPAddr // resolved udp4/udp6 address; nil when unresolvable
+	Server     string       // configured, e.g. "stun.cloudflare.com:3478"
+	Addr       *net.UDPAddr // resolved udp4/udp6 address; nil when unresolvable
+	ResolveErr error        // non-nil when Server failed to resolve (wraps ErrResolve)
 }
 
 // LegOutcome is one leg's result. Server is the configured address so a
@@ -379,7 +383,11 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 	if len(legs) == 1 && v6Server == nil {
 		leg := legs[0]
 		if leg.Addr == nil {
-			return []LegOutcome{{Server: leg.Server, Err: ErrNoResponse}}, bindOutcome{}, nil
+			err := leg.ResolveErr
+			if err == nil {
+				err = ErrNoResponse
+			}
+			return []LegOutcome{{Server: leg.Server, Err: err}}, bindOutcome{}, nil
 		}
 		mapped, rtt, err := c.bindRTT(ctx, pc, leg.Addr)
 		return []LegOutcome{{Server: leg.Server, Mapped: mapped, RTT: rtt, Err: err}}, bindOutcome{}, nil
@@ -401,7 +409,11 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 	for i, leg := range legs {
 		outcomes[i].Server = leg.Server
 		if leg.Addr == nil {
-			outcomes[i].Err = ErrNoResponse
+			if leg.ResolveErr != nil {
+				outcomes[i].Err = leg.ResolveErr
+			} else {
+				outcomes[i].Err = ErrNoResponse
+			}
 			continue
 		}
 		tx, err := NewTransactionID()
@@ -574,16 +586,17 @@ func ValidNAT(s string) bool {
 }
 
 // NATResult is the outcome of DetectNAT: the socket's NAT classification, leg
-// 0's server-reflexive mapping (Mapped, invalid when leg 0 did not answer), the
-// first answering non-leg-0 mapping (Mapped2, used as external_alt on
-// split-exit and for symmetric stride prediction), leg 0's round-trip (RTT),
-// and the per-leg outcomes in leg order.
+// 0's server-reflexive mapping (Mapped, invalid when leg 0 did not answer), a
+// secondary non-leg-0 mapping (Mapped2, preferring a same-IP different-port
+// sibling of leg 0 for symmetric stride prediction, falling back to the first
+// answering non-leg-0 leg for split-exit external_alt), leg 0's round-trip
+// (RTT), and the per-leg outcomes in leg order.
 type NATResult struct {
 	Class   string
 	Mapped  netip.AddrPort
 	Mapped2 netip.AddrPort
 	RTT     time.Duration
-	Legs    []LegOutcome // one per resolved IPv4 leg, leg order; omitted from any JSON
+	Legs    []LegOutcome // one per configured IPv4 leg, leg order; omitted from any JSON
 }
 
 func unmapAP(ap netip.AddrPort) netip.AddrPort {
@@ -626,9 +639,12 @@ func classifyLegs(mapped []netip.AddrPort) string {
 
 // summarizeOutcomes folds per-leg outcomes into a NATResult. Mapped is always
 // leg 0's mapping when leg 0 answered and invalid otherwise (no substitution).
-// Mapped2 is the first answering non-leg-0 leg's mapping. When no leg answered,
-// context cancellation returns an error; context deadline returns an error
-// unless hasV6 is true (preserving a learned IPv6 mapping).
+// Mapped2 prefers the first answering non-leg-0 leg on leg 0's unmapped IP
+// with a different port (preserving the symmetric stride pair when an earlier
+// leg saw a different IP), falling back to the first answering non-leg-0 leg.
+// When no leg answered, context cancellation returns an error; context
+// deadline returns an error unless hasV6 is true (preserving a learned IPv6
+// mapping).
 func summarizeOutcomes(outcomes []LegOutcome, hasV6 bool) (NATResult, error) {
 	if len(outcomes) == 0 {
 		return NATResult{}, nil
@@ -648,6 +664,20 @@ func summarizeOutcomes(outcomes []LegOutcome, hasV6 bool) (NATResult, error) {
 			rtt = o.RTT
 		} else if !mapped2.IsValid() {
 			mapped2 = o.Mapped
+		}
+	}
+	if mapped.IsValid() {
+		u0 := unmapAP(mapped)
+		for i := 1; i < len(outcomes); i++ {
+			o := outcomes[i]
+			if o.Err != nil || !o.Mapped.IsValid() {
+				continue
+			}
+			u := unmapAP(o.Mapped)
+			if u.Addr() == u0.Addr() && u.Port() != u0.Port() {
+				mapped2 = o.Mapped
+				break
+			}
 		}
 	}
 	if len(answered) > 0 {
@@ -726,15 +756,18 @@ func ResolveV6(primary string, secondaries []string) *net.UDPAddr {
 }
 
 // ResolveDual resolves the ordered IPv4 legs (leg 0 = primary) and the optional
-// IPv6 server concurrently. Secondaries that do not resolve, or that duplicate
-// an earlier leg's address, are dropped (order preserved). Returns an error
-// only when neither the primary nor the v6 server resolves.
+// IPv6 server concurrently. Secondaries that fail to resolve to IPv4 are
+// retained in order with a nil Addr and ResolveErr wrapping ErrResolve so
+// callers (e.g. netcheck) can report them; secondaries that duplicate an
+// earlier resolved leg's address are dropped. Returns an error only when
+// neither the primary nor the v6 server resolves.
 func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v6Server *net.UDPAddr, err error) {
 	var (
 		wg        sync.WaitGroup
 		v4Primary *net.UDPAddr
 		err4      error
 		secAddrs  = make([]*net.UDPAddr, len(secondaries))
+		secErrs   = make([]error, len(secondaries))
 	)
 	wg.Add(1)
 	go func() {
@@ -748,7 +781,7 @@ func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v
 		wg.Add(1)
 		go func(idx int, server string) {
 			defer wg.Done()
-			secAddrs[idx], _ = net.ResolveUDPAddr("udp4", server)
+			secAddrs[idx], secErrs[idx] = net.ResolveUDPAddr("udp4", server)
 		}(i, s)
 	}
 	if wantV6 {
@@ -770,8 +803,18 @@ func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v
 		v4 = make([]Leg, 0, 1+len(secondaries))
 		v4 = append(v4, Leg{Server: primary, Addr: v4Primary})
 		for i, s := range secondaries {
+			if s == "" || s == "off" {
+				continue
+			}
 			addr := secAddrs[i]
 			if addr == nil {
+				rerr := secErrs[i]
+				if rerr != nil {
+					rerr = fmt.Errorf("%w %s: %w", ErrResolve, s, rerr)
+				} else {
+					rerr = fmt.Errorf("%w %s", ErrResolve, s)
+				}
+				v4 = append(v4, Leg{Server: s, ResolveErr: rerr})
 				continue
 			}
 			key := addr.String()

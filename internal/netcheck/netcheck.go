@@ -197,7 +197,7 @@ func classify(ctx context.Context, pc net.PacketConn, primary string, secondarie
 		}
 		r.Hairpin = probeHairpin(ctx, pc, res.V4.Mapped)
 	}
-	if res.V4.Class == stun.NATSplitExit && res.V4.Mapped2.IsValid() && res.V4.Mapped2 != res.V4.Mapped {
+	if res.V4.Class == stun.NATSplitExit && res.V4.Mapped.IsValid() && res.V4.Mapped2.IsValid() && res.V4.Mapped2 != res.V4.Mapped {
 		r.ExternalAlt = res.V4.Mapped2.String()
 	}
 	if res.V6.IsValid() {
@@ -205,10 +205,13 @@ func classify(ctx context.Context, pc net.PacketConn, primary string, secondarie
 	}
 	answered := 0
 	for _, leg := range res.V4.Legs {
-		if leg.Err == nil && leg.Mapped.IsValid() {
+		switch {
+		case leg.Err == nil && leg.Mapped.IsValid():
 			answered++
 			r.Notes = append(r.Notes, fmt.Sprintf("stun leg %s → mapped %s", leg.Server, leg.Mapped))
-		} else {
+		case errors.Is(leg.Err, stun.ErrResolve):
+			r.Notes = append(r.Notes, fmt.Sprintf("stun leg %s → resolve failed", leg.Server))
+		default:
 			r.Notes = append(r.Notes, fmt.Sprintf("stun leg %s → no answer", leg.Server))
 		}
 	}

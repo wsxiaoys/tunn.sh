@@ -190,6 +190,32 @@ func TestRunSplitExit(t *testing.T) {
 	}
 }
 
+// TestRunSplitExitSilentPrimary: when leg 0 is silent and legs 1 and 2 answer
+// with different IPs (split-exit), ExternalAlt must stay empty alongside
+// External so external_alt is never emitted without external.
+func TestRunSplitExitSilentPrimary(t *testing.T) {
+	t.Parallel()
+	m1 := netip.MustParseAddrPort("203.0.113.7:40000")
+	m2 := netip.MustParseAddrPort("198.51.100.9:41000")
+	l0 := blackholeUDP(t)
+	l1 := stunResponder(t, m1)
+	l2 := stunResponder(t, m2)
+	res := Run(context.Background(), Config{
+		Relay:         "127.0.0.1:1",
+		StunPrimary:   l0.String(),
+		StunSecondary: l1.String() + "," + l2.String(),
+	})
+	if res.NAT != stun.NATSplitExit {
+		t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATSplitExit, res.Notes)
+	}
+	if res.External != "" {
+		t.Errorf("external = %q, want empty when leg 0 is silent", res.External)
+	}
+	if res.ExternalAlt != "" {
+		t.Errorf("external_alt = %q, want empty when leg 0 is silent", res.ExternalAlt)
+	}
+}
+
 // TestRunDisabled: TUNN_STUN off short-circuits to the disabled class, and the
 // check still returns a report (with local candidates) instead of failing.
 func TestRunDisabled(t *testing.T) {
@@ -327,6 +353,25 @@ func TestRunLegNotes(t *testing.T) {
 		wantLast := "stun: no majority across 3 answering legs"
 		if len(res.Notes) != 4 || res.Notes[3] != wantLast {
 			t.Errorf("notes = %q, want 4 entries ending with %q", res.Notes, wantLast)
+		}
+	})
+
+	t.Run("unresolvable secondary emits resolve failed note", func(t *testing.T) {
+		primary := stunResponder(t, m1)
+		res := Run(context.Background(), Config{
+			Relay:         "127.0.0.1:1",
+			StunPrimary:   primary.String(),
+			StunSecondary: "nonexistent.invalid:3478",
+		})
+		if res.NAT != stun.NATUnknown {
+			t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATUnknown, res.Notes)
+		}
+		want := []string{
+			"stun leg " + primary.String() + " → mapped " + m1.String(),
+			"stun leg nonexistent.invalid:3478 → resolve failed",
+		}
+		if len(res.Notes) != len(want) || res.Notes[0] != want[0] || res.Notes[1] != want[1] {
+			t.Errorf("notes = %q, want %q", res.Notes, want)
 		}
 	})
 }
