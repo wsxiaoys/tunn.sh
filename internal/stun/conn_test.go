@@ -535,6 +535,15 @@ func TestDetectNAT(t *testing.T) {
 		if res.Class != NATSymmetric {
 			t.Errorf("class = %q, want %q", res.Class, NATSymmetric)
 		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want leg 0's %s", res.Mapped, a)
+		}
+		if res.Mapped2 != b {
+			t.Errorf("mapped2 = %s, want same-IP leg 2's %s (not leg 1's %s)", res.Mapped2, b, far)
+		}
+		if res.Mapped.Addr().Unmap() != res.Mapped2.Addr().Unmap() || res.Mapped.Port() == res.Mapped2.Port() {
+			t.Errorf("stride pair broken: mapped=%s mapped2=%s", res.Mapped, res.Mapped2)
+		}
 	})
 
 	t.Run("three distinct IPs is unknown", func(t *testing.T) {
@@ -637,6 +646,9 @@ func TestDetectNAT(t *testing.T) {
 		}
 		if res.Mapped != a {
 			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
+		}
+		if res.Mapped2.IsValid() {
+			t.Errorf("mapped2 = %s, want invalid when only leg 0 answered", res.Mapped2)
 		}
 	})
 
@@ -852,14 +864,17 @@ func TestResolveDual(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveDual: %v", err)
 	}
-	if len(v4) != 2 {
-		t.Fatalf("len(v4) = %d (%+v), want 2 (IPv6-only and duplicate dropped)", len(v4), v4)
+	if len(v4) != 3 {
+		t.Fatalf("len(v4) = %d (%+v), want 3 (duplicate dropped, unresolvable IPv4 entry retained)", len(v4), v4)
 	}
-	if v4[0].Server != "192.0.2.10:3478" || v4[0].Addr.String() != "192.0.2.10:3478" {
+	if v4[0].Server != "192.0.2.10:3478" || v4[0].Addr.String() != "192.0.2.10:3478" || v4[0].ResolveErr != nil {
 		t.Errorf("v4[0] = %+v, want 192.0.2.10:3478", v4[0])
 	}
-	if v4[1].Server != "198.51.100.11:3478" || v4[1].Addr.String() != "198.51.100.11:3478" {
-		t.Errorf("v4[1] = %+v, want 198.51.100.11:3478", v4[1])
+	if v4[1].Server != "[2001:db8::10]:3478" || v4[1].Addr != nil || !errors.Is(v4[1].ResolveErr, ErrResolve) {
+		t.Errorf("v4[1] = %+v, want nil Addr with ErrResolve", v4[1])
+	}
+	if v4[2].Server != "198.51.100.11:3478" || v4[2].Addr.String() != "198.51.100.11:3478" || v4[2].ResolveErr != nil {
+		t.Errorf("v4[2] = %+v, want 198.51.100.11:3478", v4[2])
 	}
 	if v6 == nil || v6.String() != "[2001:db8::10]:3478" {
 		t.Errorf("v6 = %v, want [2001:db8::10]:3478 (fallback to secondary)", v6)
@@ -870,11 +885,50 @@ func TestResolveDual(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveDual(wantV6=false): %v", err)
 	}
-	if len(v4_2) != 1 || v6_2 != nil {
-		t.Errorf("got v4=%v v6=%v, want 1 v4 leg and v6 nil", v4_2, v6_2)
+	if len(v4_2) != 2 || v4_2[1].Addr != nil || !errors.Is(v4_2[1].ResolveErr, ErrResolve) || v6_2 != nil {
+		t.Errorf("got v4=%+v v6=%v, want 2 v4 legs (second with ErrResolve) and v6 nil", v4_2, v6_2)
 	}
 	if got := ResolveV6("192.0.2.10:3478", []string{"198.51.100.11:3478", "[2001:db8::10]:3478"}); got == nil || got.String() != "[2001:db8::10]:3478" {
 		t.Errorf("ResolveV6 = %v, want [2001:db8::10]:3478", got)
+	}
+}
+
+func TestResolveDualUnresolvableSecondary(t *testing.T) {
+	t.Parallel()
+	a := netip.MustParseAddrPort("203.0.113.5:50000")
+	primary := startResponder(t, fixedReply(a, false))
+	secondary := startResponder(t, fixedReply(a, false))
+
+	v4, _, err := ResolveDual(primary.String(), []string{"nonexistent.invalid:3478", secondary.String()}, false)
+	if err != nil {
+		t.Fatalf("ResolveDual: %v", err)
+	}
+	if len(v4) != 3 {
+		t.Fatalf("len(v4) = %d (%+v), want 3 (matching configured legs)", len(v4), v4)
+	}
+	if v4[1].Server != "nonexistent.invalid:3478" {
+		t.Errorf("v4[1].Server = %q, want nonexistent.invalid:3478", v4[1].Server)
+	}
+	if v4[1].Addr != nil {
+		t.Errorf("v4[1].Addr = %v, want nil", v4[1].Addr)
+	}
+	if !errors.Is(v4[1].ResolveErr, ErrResolve) {
+		t.Errorf("v4[1].ResolveErr = %v, want ErrResolve", v4[1].ResolveErr)
+	}
+
+	pc := clientSocket(t)
+	res, err := testClient().detectNAT(t.Context(), pc, v4)
+	if err != nil {
+		t.Fatalf("detectNAT: %v", err)
+	}
+	if res.Class != NATCone {
+		t.Errorf("class = %q, want %q", res.Class, NATCone)
+	}
+	if len(res.Legs) != 3 {
+		t.Fatalf("len(res.Legs) = %d, want 3", len(res.Legs))
+	}
+	if res.Legs[1].Server != "nonexistent.invalid:3478" || !errors.Is(res.Legs[1].Err, ErrResolve) {
+		t.Errorf("res.Legs[1] = %+v, want Server=nonexistent.invalid:3478 with ErrResolve", res.Legs[1])
 	}
 }
 
