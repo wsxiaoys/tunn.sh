@@ -28,7 +28,6 @@ class InboxPage extends StatefulWidget {
     required this.onOpenItem,
     required this.onOpenRoomTab,
     required this.onOpenAppearance,
-    required this.onLock,
     required this.onDisconnect,
     this.onSendFeedback,
     this.activeWebTabCount = 0,
@@ -57,7 +56,6 @@ class InboxPage extends StatefulWidget {
   final ValueChanged<InboxProjectionItem> onOpenItem;
   final VoidCallback onOpenRoomTab;
   final VoidCallback onOpenAppearance;
-  final VoidCallback onLock;
   final VoidCallback onDisconnect;
   final VoidCallback? onSendFeedback;
   final int activeWebTabCount;
@@ -143,7 +141,6 @@ class _InboxPageState extends State<InboxPage> {
                 hasOpenWork: widget.hasOpenWork,
                 onOpenAppearance: widget.onOpenAppearance,
                 onSendFeedback: widget.onSendFeedback,
-                onLock: widget.onLock,
                 onDisconnect: widget.onDisconnect,
                 activeWebTabCount: widget.activeWebTabCount,
                 onOpenWebHub: widget.onOpenWebHub,
