@@ -201,12 +201,12 @@ jobs:
 
           # flutter/android/app/build.gradle.kts silently signs with the DEBUG
           # config when key.properties is absent, so both the bundle and the APK
-          # must be shown to carry exactly the keystore's certificate — keytool
-          # reads the app signing key's certificate out of the keystore and the
-          # signer's out of each archive, so no fingerprint has to be stored
-          # anywhere. The listing names the alias (a store with more than one
-          # key would otherwise contribute its own SHA256 line) and takes the
-          # store password from the environment rather than the command line.
+          # must be shown to carry exactly the keystore's certificate, so no
+          # fingerprint has to be stored anywhere. The bundle is read with
+          # keytool (an .aab is jarsigner-signed) and the APK with apksigner; the
+          # keystore listing names the alias (a store with more than one key
+          # would otherwise contribute its own SHA256 line) and takes the store
+          # password from the environment rather than the command line.
           want=$(keytool -list -v -keystore "$RUNNER_TEMP/release.jks" \
                    -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" \
                    | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
@@ -220,13 +220,33 @@ jobs:
             exit 1
           fi
 
-          got_apk=$(keytool -printcert -jarfile "$apk" | sed -n 's/.*SHA256: //p' | head -n1 | tr -d ' ')
+          # The APK needs its own reader: minSdk 24 makes AGP drop the v1 (JAR)
+          # signature, so a release APK carries only the v2/v3 APK Signature
+          # Scheme block and `keytool -printcert -jarfile` answers "Not a signed
+          # jar file" — an EMPTY digest here, not a mismatch, which is what made
+          # this step fail on the first dispatch that built an APK. apksigner,
+          # from the SDK's build-tools, reads those schemes; its digest is
+          # lowercase and colon-free, so normalise both sides before comparing.
+          apksigner_bin=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}/build-tools" \
+                            -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$apksigner_bin" ]; then
+            echo "::error::apksigner not found under \$ANDROID_SDK_ROOT/build-tools"
+            exit 1
+          fi
+          if ! "$apksigner_bin" verify --print-certs "$apk" > "$RUNNER_TEMP/apksigner.txt" 2>&1; then
+            echo "::error::apksigner could not verify the APK signature ($apk)"
+            cat "$RUNNER_TEMP/apksigner.txt"
+            exit 1
+          fi
+          got_apk=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/apksigner.txt" \
+                      | head -n1 | tr -d ':' | tr 'A-Z' 'a-z')
+          want_norm=$(printf '%s' "$want" | tr -d ':' | tr 'A-Z' 'a-z')
           if [ -z "$got_apk" ]; then
             echo "::error::could not read a certificate SHA-256 from APK ($apk)"
             exit 1
           fi
-          if [ "$want" != "$got_apk" ]; then
-            echo "::error::the APK is not signed with the upload key (keystore $want, apk $got_apk)"
+          if [ "$want_norm" != "$got_apk" ]; then
+            echo "::error::the APK is not signed with the upload key (keystore $want_norm, apk $got_apk)"
             exit 1
           fi
           echo "signer SHA-256: $got"
