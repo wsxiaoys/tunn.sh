@@ -65,16 +65,19 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // AppBar 🌐 button with badge count 2.
+      // AppBar 🌐 button with neutral-styled badge count 2 (not error red).
       final hubButton = find.byKey(const ValueKey('room-appbar-web-hub'));
       expect(hubButton, findsOneWidget);
+      final badgeFinder = find.byKey(const ValueKey('room-web-hub-badge'));
       expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('room-web-hub-badge')),
-          matching: find.text('2'),
-        ),
+        find.descendant(of: badgeFinder, matching: find.text('2')),
         findsOneWidget,
       );
+      final badgeWidget = tester.widget<Badge>(badgeFinder);
+      final scheme = Theme.of(tester.element(badgeFinder)).colorScheme;
+      expect(badgeWidget.backgroundColor, scheme.surfaceContainerHighest);
+      expect(badgeWidget.textColor, scheme.onSurface);
+      expect(badgeWidget.backgroundColor, isNot(scheme.error));
       await tester.tap(hubButton);
       expect(hubOpens, 1);
 
