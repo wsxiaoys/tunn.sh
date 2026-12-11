@@ -53,47 +53,51 @@ void main() {
   });
 
   group('mouse taps in Input line mode', () {
-    testWidgets('readOnly terminal reports taps when mouse tracking is on', (
-      tester,
-    ) async {
-      final wireSession = TrackableTerminalSession();
-      final controller = TerminalSessionController(
-        host: buildHost('mouse-node'),
-        repository: ImmediateTerminalRepository(wireSession),
-      );
-      addTearDown(controller.dispose);
+    testWidgets(
+      'readOnly terminal reports taps and invokes onTapTerminal when mouse tracking is on',
+      (tester) async {
+        final wireSession = TrackableTerminalSession();
+        final controller = TerminalSessionController(
+          host: buildHost('mouse-node'),
+          repository: ImmediateTerminalRepository(wireSession),
+        );
+        addTearDown(controller.dispose);
+        var taps = 0;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: TerminalSurface(
-              session: controller,
-              palette: AppPalette.tunn,
-              brightness: Brightness.dark,
-              fontFamily: 'monospace',
-              fontSize: 13,
-              onFontSizeChanged: (_) {},
-              terminalMouseInput: true,
-              focusNode: null,
-              readOnly: true,
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalSurface(
+                session: controller,
+                palette: AppPalette.tunn,
+                brightness: Brightness.dark,
+                fontFamily: 'monospace',
+                fontSize: 13,
+                onFontSizeChanged: (_) {},
+                terminalMouseInput: true,
+                focusNode: null,
+                readOnly: true,
+                onTapTerminal: () => taps++,
+              ),
             ),
           ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
 
-      // Enable click mouse tracking and SGR reporting.
-      controller.writeTerminal('\x1b[?1000h\x1b[?1006h');
-      await tester.pump();
+        // Enable click mouse tracking and SGR reporting.
+        controller.writeTerminal('\x1b[?1000h\x1b[?1006h');
+        await tester.pump();
 
-      await tester.tap(find.byType(VtTerminalView));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.byType(VtTerminalView));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
 
-      final sent = wireSession.sent.map(utf8.decode).toList();
-      expect(sent.any((event) => event.startsWith('\x1b[<')), isTrue);
-    });
+        final sent = wireSession.sent.map(utf8.decode).toList();
+        expect(sent.any((event) => event.startsWith('\x1b[<')), isTrue);
+        expect(taps, 1);
+      },
+    );
 
     testWidgets(
       'readOnly terminal falls through to onTapTerminal when tracking is off',
