@@ -117,6 +117,17 @@ final class VtFilePathTapTarget extends VtTapTarget {
 typedef VtTapTargetResolver =
     VtTapTarget? Function(VtTerminal terminal, VtCellOffset cell);
 
+/// Builds or customizes the [ContextMenuButtonItem] list shown in the
+/// selection toolbar. Receives the default items (`Copy`, `Select All`),
+/// the formatted [selectedText], and a [clearSelection] callback that hides
+/// the toolbar and clears the terminal selection.
+typedef VtSelectionContextMenuItemsBuilder =
+    List<ContextMenuButtonItem> Function(
+      List<ContextMenuButtonItem> defaultItems,
+      String selectedText,
+      VoidCallback clearSelection,
+    );
+
 const _kDefaultTheme = TerminalTheme(
   cursor: Color(0xFFFFFFFF),
   foreground: Color(0xFFE0E0E0),
@@ -170,6 +181,7 @@ class VtTerminalView extends StatefulWidget {
     this.onTapFilePath,
     this.onTapUp,
     this.tapTargetResolver,
+    this.selectionContextMenuItemsBuilder,
   });
 
   /// The underlying `ghostty_dart` terminal rendered by this widget.
@@ -309,6 +321,10 @@ class VtTerminalView extends StatefulWidget {
   /// Optional custom tap-target resolver. When `null`, [VtTerminalView] falls
   /// back to reading OSC 8 `hyperlinkUri` from [terminal].
   final VtTapTargetResolver? tapTargetResolver;
+
+  /// Optional customizer for the selection toolbar button items shown when
+  /// text is selected.
+  final VtSelectionContextMenuItemsBuilder? selectionContextMenuItemsBuilder;
 
   @override
   State<VtTerminalView> createState() => VtTerminalViewState();
@@ -711,24 +727,32 @@ class VtTerminalViewState extends State<VtTerminalView> {
     _onSelectionChanged();
   }
 
-  /// Copies the current selection to the system [Clipboard], clears the
-  /// selection, and returns the copied text (or `null` if nothing is
-  /// selected).
-  Future<String?> copySelection() async {
+  /// Formats the currently selected text using [TerminalFormatter], or returns
+  /// `null` if nothing is selected.
+  String? selectedText() {
     final sel = widget.terminal.selection;
     if (sel == null) {
-      _hideSelectionToolbar();
       return null;
     }
     final formatter = TerminalFormatter(
       widget.terminal,
       unwrap: true,
     );
-    final String text;
     try {
-      text = formatter.formatText(selection: sel);
+      return formatter.formatText(selection: sel);
     } finally {
       formatter.dispose();
+    }
+  }
+
+  /// Copies the current selection to the system [Clipboard], clears the
+  /// selection, and returns the copied text (or `null` if nothing is
+  /// selected).
+  Future<String?> copySelection() async {
+    final text = selectedText();
+    if (text == null) {
+      _hideSelectionToolbar();
+      return null;
     }
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) {
@@ -1652,18 +1676,30 @@ class VtTerminalViewState extends State<VtTerminalView> {
     _contextMenuController.show(
       context: context,
       contextMenuBuilder: (context) {
+        final defaultItems = <ContextMenuButtonItem>[
+          ContextMenuButtonItem(
+            type: ContextMenuButtonType.copy,
+            onPressed: copySelection,
+          ),
+          ContextMenuButtonItem(
+            type: ContextMenuButtonType.selectAll,
+            onPressed: selectAll,
+          ),
+        ];
+        final builder = widget.selectionContextMenuItemsBuilder;
+        final List<ContextMenuButtonItem> buttonItems;
+        if (builder != null) {
+          final text = selectedText() ?? '';
+          buttonItems = builder(defaultItems, text, () {
+            _hideSelectionToolbar();
+            clearSelection();
+          });
+        } else {
+          buttonItems = defaultItems;
+        }
         return AdaptiveTextSelectionToolbar.buttonItems(
           anchors: anchors,
-          buttonItems: [
-            ContextMenuButtonItem(
-              type: ContextMenuButtonType.copy,
-              onPressed: copySelection,
-            ),
-            ContextMenuButtonItem(
-              type: ContextMenuButtonType.selectAll,
-              onPressed: selectAll,
-            ),
-          ],
+          buttonItems: buttonItems,
         );
       },
     );

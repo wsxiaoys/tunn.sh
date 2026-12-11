@@ -58,6 +58,7 @@ export 'src/terminal_view.dart'
     show
         VtCellOffset,
         VtFilePathTapTarget,
+        VtSelectionContextMenuItemsBuilder,
         VtSelectionMode,
         VtTapTarget,
         VtTapTargetResolver,

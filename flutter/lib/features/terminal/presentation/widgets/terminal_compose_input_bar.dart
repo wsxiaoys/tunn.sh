@@ -17,6 +17,8 @@ class TerminalComposeInputBar extends StatefulWidget {
     required this.modifiersArmed,
     required this.onModifierChord,
     this.onImageInserted,
+    this.queuedCommentCount = 0,
+    this.onOpenComments,
     super.key,
   });
 
@@ -45,6 +47,14 @@ class TerminalComposeInputBar extends StatefulWidget {
   /// clipboard (invisible; adds no extra buttons to the compose bar).
   final TerminalComposeImageInsertedCallback? onImageInserted;
 
+  /// Number of queued inline comments for the active terminal tab. When > 0
+  /// and [onOpenComments] is provided, the Send button shows a badge and opens
+  /// the inline comments review tray instead of sending the raw line directly.
+  final int queuedCommentCount;
+
+  /// Called when the user taps Send or submits with queued inline comments.
+  final VoidCallback? onOpenComments;
+
   @override
   State<TerminalComposeInputBar> createState() =>
       _TerminalComposeInputBarState();
@@ -59,7 +69,14 @@ class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
     super.dispose();
   }
 
+  bool get _hasQueuedComments =>
+      widget.queuedCommentCount > 0 && widget.onOpenComments != null;
+
   void _send() {
+    if (_hasQueuedComments) {
+      widget.onOpenComments!();
+      return;
+    }
     final text = widget.controller.text.replaceAll(RegExp(r'[\r\n]'), '');
     widget.controller.clear();
     if (text.isEmpty) {
@@ -189,6 +206,17 @@ class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
                 final isEmpty = value.text
                     .replaceAll(RegExp(r'[\r\n]'), '')
                     .isEmpty;
+                final hasComments = _hasQueuedComments;
+                final accent = widget.palette.accentFor(widget.brightness);
+                final onAccent = widget.palette.onAccentFor(widget.brightness);
+                final Widget sendIcon = hasComments
+                    ? Badge.count(
+                        count: widget.queuedCommentCount,
+                        backgroundColor: accent,
+                        textColor: onAccent,
+                        child: const Icon(Icons.send_rounded),
+                      )
+                    : const Icon(Icons.send_rounded);
                 return Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -198,9 +226,9 @@ class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
                       onPressed: value.text.trim().isEmpty ? null : _insert,
                     ),
                     IconButton(
-                      icon: const Icon(Icons.send_rounded),
+                      icon: sendIcon,
                       tooltip: 'Send',
-                      onPressed: isEmpty ? null : _send,
+                      onPressed: (isEmpty && !hasComments) ? null : _send,
                     ),
                   ],
                 );

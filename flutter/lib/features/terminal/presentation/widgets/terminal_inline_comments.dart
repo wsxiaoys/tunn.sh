@@ -170,6 +170,9 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
     required this.onSendComments,
     this.onEditComment,
     this.onClearAll,
+    this.summaryController,
+    this.summaryHintText = 'Add an optional summary...',
+    this.summaryFieldKey,
     this.trayKey,
     this.sendButtonKey,
     this.clearAllKey,
@@ -187,6 +190,9 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
   final VoidCallback onSendComments;
   final ValueChanged<TerminalInlineComment>? onEditComment;
   final VoidCallback? onClearAll;
+  final TextEditingController? summaryController;
+  final String summaryHintText;
+  final Key? summaryFieldKey;
   final Key? trayKey;
   final Key? sendButtonKey;
   final Key? clearAllKey;
@@ -532,8 +538,76 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
                   },
                 ),
               ),
+              if (summaryController != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+                  child: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: summaryController!,
+                    builder: (context, value, _) {
+                      return TextField(
+                        key: summaryFieldKey,
+                        controller: summaryController,
+                        enabled: !sending,
+                        minLines: 1,
+                        maxLines: 3,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: foreground,
+                          height: 1.32,
+                        ),
+                        decoration: InputDecoration(
+                          hintText: summaryHintText,
+                          hintStyle: TextStyle(fontSize: 12, color: muted),
+                          filled: true,
+                          fillColor: itemBg,
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 9,
+                          ),
+                          suffixIcon: value.text.isEmpty
+                              ? null
+                              : IconButton(
+                                  tooltip: 'Clear summary',
+                                  onPressed: sending
+                                      ? null
+                                      : summaryController!.clear,
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 28,
+                                    minHeight: 28,
+                                  ),
+                                  icon: Icon(
+                                    Icons.close_rounded,
+                                    size: 15,
+                                    color: muted,
+                                  ),
+                                ),
+                          suffixIconConstraints: const BoxConstraints(
+                            minWidth: 28,
+                            minHeight: 28,
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide(color: border),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide(color: accent, width: 1.3),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+                padding: EdgeInsets.fromLTRB(
+                  14,
+                  4,
+                  14,
+                  12 + MediaQuery.viewInsetsOf(context).bottom,
+                ),
                 child: SizedBox(
                   width: double.infinity,
                   child: Material(

@@ -66,6 +66,9 @@ class TerminalPane extends StatefulWidget {
     this.hasRecentScreenshot = false,
     this.onUploadLongPress,
     this.onComposeImageInserted,
+    this.onCommentSelection,
+    this.queuedCommentCount = 0,
+    this.onOpenComments,
     super.key,
   });
 
@@ -114,6 +117,9 @@ class TerminalPane extends StatefulWidget {
   final bool hasRecentScreenshot;
   final VoidCallback? onUploadLongPress;
   final TerminalComposeImageInsertedCallback? onComposeImageInserted;
+  final ValueChanged<String>? onCommentSelection;
+  final int queuedCommentCount;
+  final VoidCallback? onOpenComments;
 
   @override
   State<TerminalPane> createState() => _TerminalPaneState();
@@ -268,6 +274,7 @@ class _TerminalPaneState extends State<TerminalPane> {
                       onClaimPlainTextFilePath: widget.onClaimPlainTextFilePath,
                       onInvalidateTapResolution:
                           widget.onInvalidateTapResolution,
+                      onCommentSelection: widget.onCommentSelection,
                     ),
                   ),
                 ),
@@ -378,6 +385,8 @@ class _TerminalPaneState extends State<TerminalPane> {
                 widget.session.keyboard.ctrl || widget.session.keyboard.alt,
             onModifierChord: widget.session.sendModifierChord,
             onImageInserted: widget.onComposeImageInserted,
+            queuedCommentCount: widget.queuedCommentCount,
+            onOpenComments: widget.onOpenComments,
           ),
         TerminalKeyboardBar(
           controller: widget.session,
