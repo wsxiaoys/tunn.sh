@@ -337,7 +337,8 @@ void main() {
     expect(tabBadge('1'), findsOneWidget);
   });
 
-  testWidgets('opening a link from the terminal opens the Browser on a new tab',
+  testWidgets(
+      'opening a link from the terminal opens a transient tab that closes on return',
       (tester) async {
     final controller = await readyController();
 
@@ -357,9 +358,139 @@ void main() {
 
     expect(find.byType(BrowserPage), findsOneWidget);
     final browser = tester.widget<BrowserPage>(find.byType(BrowserPage));
-    expect(browser.workspace.activeTab?.url, 'http://box.tunn:5173');
+    final browserWorkspace = browser.workspace;
+    expect(browserWorkspace.activeTab?.url, 'http://box.tunn:5173');
+    expect(browserWorkspace.activeTab?.transient, isTrue);
+    expect(browserWorkspace.tabCount, 1);
     // The Browser's SOCKS5 proxy comes up for the room.
     expect(backend.starts, hasLength(1));
+
+    // Popping back to TerminalPage closes the transient tab.
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(find.byType(BrowserPage), findsNothing);
+    expect(find.byType(TerminalPage), findsOneWidget);
+    expect(browserWorkspace.tabCount, 0);
+    expect(browserWorkspace.activeTab, isNull);
+
+    // Returning to RoomPage and opening the Web Hub confirms no OPEN TABS.
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    await openWebHubSheet(tester);
+    expect(find.text('OPEN TABS'), findsNothing);
+  });
+
+  testWidgets(
+      'opening a terminal link with existing persistent tabs restores the previous active tab on return',
+      (tester) async {
+    final controller = await readyController();
+    final browserStorage = BrowserStorageRepository(MemoryKvStore());
+    late final SocksSyncCoordinator socksSync;
+    final browserWs = BrowserWorkspaceController(
+      startProxy: () => socksSync.ensureProxy(),
+      storage: browserStorage,
+    );
+    socksSync = SocksSyncCoordinator(
+      roomController: controller,
+      browserWorkspace: browserWs,
+      socksProxy: proxy,
+    );
+    addTearDown(() {
+      socksSync.dispose();
+      browserWs.dispose();
+    });
+
+    final firstTab = browserWs.newTab(url: 'http://workstation-a.tunn:3000');
+    final secondTab = browserWs.newTab(url: 'http://build-node.tunn:8080');
+    browserWs.switchTab(firstTab.id);
+    expect(browserWs.activeTab?.id, firstTab.id);
+
+    await tester.pumpWidget(
+      shell(
+        controller,
+        browserStorage: browserStorage,
+        browserWorkspace: browserWs,
+        socksSyncCoordinator: socksSync,
+      ),
+    );
+    await settle(tester);
+    await openRoomTab(tester);
+    await tester.tap(find.text('laptop'));
+    await settle(tester);
+
+    final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+    terminal.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
+    await settle(tester);
+
+    expect(find.byType(BrowserPage), findsOneWidget);
+    expect(browserWs.tabCount, 3);
+    expect(browserWs.activeTab?.transient, isTrue);
+    expect(browserWs.activeTab?.url, 'https://github.com/org/repo/pull/42');
+
+    // System back closes the transient tab and restores firstTab.
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(find.byType(TerminalPage), findsOneWidget);
+    expect(browserWs.tabCount, 2);
+    expect(browserWs.tabs.map((tab) => tab.id), [firstTab.id, secondTab.id]);
+    expect(browserWs.activeTab?.id, firstTab.id);
+  });
+
+  testWidgets(
+      'switching to another persistent tab inside BrowserPage keeps it active after closing transient tab on return',
+      (tester) async {
+    final controller = await readyController();
+    final browserStorage = BrowserStorageRepository(MemoryKvStore());
+    late final SocksSyncCoordinator socksSync;
+    final browserWs = BrowserWorkspaceController(
+      startProxy: () => socksSync.ensureProxy(),
+      storage: browserStorage,
+    );
+    socksSync = SocksSyncCoordinator(
+      roomController: controller,
+      browserWorkspace: browserWs,
+      socksProxy: proxy,
+    );
+    addTearDown(() {
+      socksSync.dispose();
+      browserWs.dispose();
+    });
+
+    final firstTab = browserWs.newTab(url: 'http://workstation-a.tunn:3000');
+    final secondTab = browserWs.newTab(url: 'http://build-node.tunn:8080');
+    browserWs.switchTab(firstTab.id);
+
+    await tester.pumpWidget(
+      shell(
+        controller,
+        browserStorage: browserStorage,
+        browserWorkspace: browserWs,
+        socksSyncCoordinator: socksSync,
+      ),
+    );
+    await settle(tester);
+    await openRoomTab(tester);
+    await tester.tap(find.text('laptop'));
+    await settle(tester);
+
+    final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+    terminal.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
+    await settle(tester);
+    expect(find.byType(BrowserPage), findsOneWidget);
+    expect(browserWs.activeTab?.transient, isTrue);
+
+    // User switches to secondTab while in BrowserPage.
+    browserWs.switchTab(secondTab.id);
+    await settle(tester);
+    expect(browserWs.activeTab?.id, secondTab.id);
+
+    // Returning closes the transient tab and keeps secondTab active.
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(find.byType(TerminalPage), findsOneWidget);
+    expect(browserWs.tabCount, 2);
+    expect(browserWs.tabs.map((tab) => tab.id), [firstTab.id, secondTab.id]);
+    expect(browserWs.activeTab?.id, secondTab.id);
   });
 
   testWidgets('the room Disconnect menu tears sessions, tabs and proxy down', (
@@ -551,7 +682,8 @@ void main() {
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsOneWidget);
 
-        // Open again and tap Home: returns to AppShell on the Room tab.
+        // Open again and tap Home: returns to AppShell on the Room tab and
+        // closes the transient tab so it does not linger in OPEN TABS.
         terminal.onOpenBrowserUrl!('http://build-node.tunn:8080');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
@@ -563,7 +695,7 @@ void main() {
         expect(find.byType(TerminalPage), findsNothing);
         expect(find.byType(RoomPage), findsOneWidget);
         await openWebHubSheet(tester);
-        expect(find.text('OPEN TABS'), findsOneWidget);
+        expect(find.text('OPEN TABS'), findsNothing);
       },
     );
 

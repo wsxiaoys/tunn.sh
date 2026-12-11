@@ -19,6 +19,7 @@ class BrowserTab extends ChangeNotifier {
     required this.id,
     required this.driver,
     String initialUrl = '',
+    this.transient = false,
   }) : _address = initialUrl {
     driver.navigation.addListener(_onDriverChanged);
     driver.error.addListener(_onDriverChanged);
@@ -55,6 +56,11 @@ class BrowserTab extends ChangeNotifier {
 
   /// The web view behind this tab.
   final BrowserWebViewDriver driver;
+
+  /// Whether this tab is transient (e.g. opened from a terminal link): it
+  /// behaves like a normal tab while [BrowserPage] is open, is never persisted
+  /// to [BrowserTabSession] storage, and is closed when leaving [BrowserPage].
+  final bool transient;
 
   StreamSubscription<String>? _newTabSubscription;
   StreamSubscription<bool>? _chromeSubscription;
@@ -480,9 +486,11 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _recent
       ..clear()
       ..addAll(_capacity(recents, _maxRecent));
-    // Restore the saved tabs only when none are open yet, so a tab the user
-    // already opened is never overwritten by the stored session.
-    if (_tabs.isEmpty) {
+    // Restore the saved tabs when no persistent tabs are open yet, so a tab the
+    // user already opened is never overwritten by the stored session. If only
+    // transient tabs exist, insert the restored tabs ahead of them without
+    // clobbering the active transient tab.
+    if (!_tabs.any((tab) => !tab.transient)) {
       _restoreTabs(tabs);
     }
     _persistedTabs = tabs;
@@ -493,13 +501,19 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// it: a restored tab's web view is mounted lazily and loads the URL itself,
   /// so a background restore spins up no idle `WKWebView`.
   void _restoreTabs(BrowserTabSession session) {
-    for (final url in session.urls) {
-      _tabs.add(_createTab(initialUrl: url));
-    }
-    if (_tabs.isEmpty) {
+    if (session.urls.isEmpty) {
       return;
     }
-    _activeIndex = session.activeIndex.clamp(0, _tabs.length - 1);
+    final hadTransientOnly = _tabs.isNotEmpty;
+    final restored = <BrowserTab>[
+      for (final url in session.urls) _createTab(initialUrl: url),
+    ];
+    _tabs.insertAll(0, restored);
+    if (hadTransientOnly) {
+      _activeIndex += restored.length;
+    } else {
+      _activeIndex = session.activeIndex.clamp(0, _tabs.length - 1);
+    }
   }
 
   /// Pins [url] (with [title] as its name, falling back to the URL, and
@@ -845,9 +859,14 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Opens a new tab. When [url] is given it is normalized (bare room node
   /// names auto-qualified) and loaded as soon as the tab's web view exists.
   /// The new tab becomes active unless [activate] is false, in which case it
-  /// only stays active if it is the first tab.
-  BrowserTab newTab({String? url, bool activate = true}) {
-    final tab = _createTab();
+  /// only stays active if it is the first tab. When [transient] is true the tab
+  /// is excluded from session persistence and closed by [closeTransientTabs].
+  BrowserTab newTab({
+    String? url,
+    bool activate = true,
+    bool transient = false,
+  }) {
+    final tab = _createTab(transient: transient);
     _tabs.add(tab);
     if (activate || _tabs.length == 1) {
       _activeIndex = _tabs.length - 1;
@@ -867,14 +886,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Builds a tab wired to this workspace (its change listener, its
   /// `target="_blank"` hook), seeding [initialUrl] as the tab's address without
   /// loading it — a restored tab's web view loads its own URL when mounted.
-  BrowserTab _createTab({String initialUrl = ''}) {
+  BrowserTab _createTab({String initialUrl = '', bool transient = false}) {
     final tab = BrowserTab(
       id: 'tab-${_tabSeq++}',
       driver: _createDriver(),
       initialUrl: initialUrl,
+      transient: transient,
     );
     tab.addListener(_onTabChanged);
-    tab.onOpenNewTab = _openInNewTab;
+    tab.onOpenNewTab = (url) => _openInNewTab(url, transient: tab.transient);
     return tab;
   }
 
@@ -931,6 +951,43 @@ class BrowserWorkspaceController extends ChangeNotifier {
     notifyListeners();
     _persistTabsIfChanged();
     tab.dispose();
+  }
+
+  /// Closes and disposes every transient tab (e.g. tabs opened from terminal
+  /// links). A no-op when no transient tabs are open.
+  Future<void> closeTransientTabs() async {
+    final removed = <BrowserTab>[
+      for (final tab in _tabs)
+        if (tab.transient) tab,
+    ];
+    if (removed.isEmpty) {
+      return;
+    }
+    final currentActive = activeTab;
+    final preservedActiveId =
+        currentActive != null && !currentActive.transient
+            ? currentActive.id
+            : null;
+    _tabs.removeWhere((tab) => tab.transient);
+    for (final tab in removed) {
+      tab.removeListener(_onTabChanged);
+    }
+    if (_tabs.isEmpty) {
+      _activeIndex = 0;
+    } else if (preservedActiveId != null) {
+      final preservedIndex =
+          _tabs.indexWhere((tab) => tab.id == preservedActiveId);
+      _activeIndex = preservedIndex == -1
+          ? _activeIndex.clamp(0, _tabs.length - 1)
+          : preservedIndex;
+    } else {
+      _activeIndex = _activeIndex.clamp(0, _tabs.length - 1);
+    }
+    notifyListeners();
+    _persistTabsIfChanged();
+    for (final tab in removed) {
+      tab.dispose();
+    }
   }
 
   /// Closes every persistent tab, and optionally every ephemeral tab when
@@ -1002,11 +1059,11 @@ class BrowserWorkspaceController extends ChangeNotifier {
   }
 
   /// Opens (and activates) a new tab for a `target="_blank"` request.
-  void _openInNewTab(String url) {
+  void _openInNewTab(String url, {bool transient = false}) {
     if (url.trim().isEmpty) {
       return;
     }
-    newTab(url: url);
+    newTab(url: url, transient: transient);
   }
 
   void _onTabChanged() {
@@ -1014,13 +1071,19 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _persistTabsIfChanged();
   }
 
-  /// The tabs as they are persisted: only the tabs with a non-empty URL, in
-  /// order, with [activeIndex] adjusted to the active tab's new slot.
+  /// The tabs as they are persisted: only the non-transient tabs with a
+  /// non-empty URL, in order, with [activeIndex] adjusted to the active tab's
+  /// new slot (or preserving the previously persisted index while a transient
+  /// tab is active).
   BrowserTabSession _tabSession() {
     final urls = <String>[];
-    var activeIndex = 0;
+    int? activeIndex;
     for (var i = 0; i < _tabs.length; i++) {
-      final url = _tabs[i].url;
+      final tab = _tabs[i];
+      if (tab.transient) {
+        continue;
+      }
+      final url = tab.url;
       if (url.isEmpty) {
         continue;
       }
@@ -1029,9 +1092,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
       }
       urls.add(url);
     }
+    if (urls.isEmpty) {
+      return BrowserTabSession.empty;
+    }
+    final resolvedActiveIndex =
+        activeIndex ??
+        (activeTab?.transient == true ? (_persistedTabs?.activeIndex ?? 0) : 0);
     return BrowserTabSession(
       urls: urls,
-      activeIndex: urls.isEmpty ? 0 : activeIndex.clamp(0, urls.length - 1),
+      activeIndex: resolvedActiveIndex.clamp(0, urls.length - 1),
     );
   }
 
@@ -1043,7 +1112,8 @@ class BrowserWorkspaceController extends ChangeNotifier {
       return;
     }
     final session = _tabSession();
-    if (session == _persistedTabs) {
+    if (session == _persistedTabs ||
+        (_persistedTabs == null && session == BrowserTabSession.empty)) {
       return;
     }
     _persistedTabs = session;
