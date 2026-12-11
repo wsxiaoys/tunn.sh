@@ -77,7 +77,6 @@ void main() {
         onOpenTerminal: (_, {String? initialTabId}) {},
         onOpenAppearance: () {},
         onOpenRoomInfo: () {},
-        onLock: () {},
         onDisconnect: () {},
       ),
     );

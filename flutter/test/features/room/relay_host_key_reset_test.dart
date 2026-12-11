@@ -167,7 +167,6 @@ void main() {
           onOpenTerminal: (_, {String? initialTabId}) {},
           onOpenAppearance: () {},
           onOpenRoomInfo: () {},
-          onLock: () {},
           onDisconnect: () {},
         ),
       );
@@ -188,7 +187,6 @@ void main() {
           onOpenItem: (_) {},
           onOpenRoomTab: () {},
           onOpenAppearance: () {},
-          onLock: () {},
           onDisconnect: () {},
         ),
       );

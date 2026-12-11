@@ -585,30 +585,6 @@ void main() {
       await tester.pump();
     }
 
-    testWidgets('does not delay Lock', (tester) async {
-      final controller = await readyController();
-      final lock = AppLockController(AlwaysAuthenticates());
-      await lock.unlock();
-      expect(lock.status, AppLockStatus.unlocked);
-
-      await tester.pumpWidget(
-        shell(controller, workspaceController: workspace, lockController: lock),
-      );
-      await settle(tester);
-      await openTerminalAndReturn(tester);
-      final session = workspace.sessions.single;
-
-      await chooseMenu(tester, 'Lock');
-
-      // Locked on the very frame of the tap, while the session's teardown is
-      // still in flight (its transport close never returns here). Awaiting
-      // the teardown first would leave the app unlocked indefinitely.
-      expect(lock.status, AppLockStatus.locked);
-      expect(workspace.sessions, isEmpty);
-      expect(session.status, TerminalConnectionStatus.disconnected);
-      expect(stalled.isCompleted, isFalse);
-    });
-
     testWidgets('does not delay Disconnect', (tester) async {
       final controller = await readyController();
 

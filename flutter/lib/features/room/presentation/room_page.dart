@@ -28,7 +28,6 @@ class RoomPage extends StatelessWidget {
     required this.onOpenTerminal,
     required this.onOpenAppearance,
     required this.onOpenRoomInfo,
-    required this.onLock,
     required this.onDisconnect,
     this.onSendFeedback,
     this.activeWebTabCount = 0,
@@ -51,7 +50,6 @@ class RoomPage extends StatelessWidget {
   /// Opens the Room info page (netcheck + per-node ping). The room header
   /// card is its only entry.
   final VoidCallback onOpenRoomInfo;
-  final VoidCallback onLock;
   final VoidCallback? onSendFeedback;
 
   /// Number of open web/browser tabs surfaced as a badge on the AppBar 🌐
@@ -82,7 +80,6 @@ class RoomPage extends StatelessWidget {
           hasOpenWork: hasOpenWork,
           onOpenAppearance: onOpenAppearance,
           onSendFeedback: onSendFeedback,
-          onLock: onLock,
           onDisconnect: onDisconnect,
           activeWebTabCount: activeWebTabCount,
           onOpenWebHub: onOpenWebHub,

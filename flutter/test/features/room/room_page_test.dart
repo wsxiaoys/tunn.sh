@@ -38,6 +38,7 @@ void main() {
     RoomController controller, {
     OpenTerminalCallback? onTerminal,
     VoidCallback? onAppearance,
+    VoidCallback? onSendFeedback,
     VoidCallback? onRoomInfo,
     VoidCallback? onDisconnect,
     BrowserWorkspaceController? browser,
@@ -55,8 +56,8 @@ void main() {
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_, {String? initialTabId}) {},
         onOpenAppearance: onAppearance ?? () {},
+        onSendFeedback: onSendFeedback,
         onOpenRoomInfo: onRoomInfo ?? () {},
-        onLock: () {},
         onDisconnect: onDisconnect ?? () {},
         clock: clock,
       ),
@@ -163,33 +164,39 @@ void main() {
     expect(find.textContaining('No nodes yet'), findsOneWidget);
   });
 
-  testWidgets('the room menu offers Appearance, Lock, and Disconnect', (
-    tester,
-  ) async {
-    var appearanceOpened = 0;
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
+  testWidgets(
+    'the room menu offers Appearance, Send feedback, and Disconnect',
+    (tester) async {
+      var appearanceOpened = 0;
+      final controller = await readyController(const [
+        RoomNode(name: 'laptop', online: true),
+      ]);
 
-    await tester.pumpWidget(
-      wrap(controller, onAppearance: () => appearanceOpened += 1),
-    );
-    await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        wrap(
+          controller,
+          onAppearance: () => appearanceOpened += 1,
+          onSendFeedback: () {},
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(
-      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
-    );
-    await tester.pumpAndSettle();
+      await tester.tap(
+        find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+      );
+      await tester.pumpAndSettle();
 
-    expect(find.text('Appearance'), findsOneWidget);
-    expect(find.text('Lock'), findsOneWidget);
-    expect(find.text('Disconnect'), findsOneWidget);
+      expect(find.text('Appearance'), findsOneWidget);
+      expect(find.text('Send feedback'), findsOneWidget);
+      expect(find.text('Disconnect'), findsOneWidget);
+      expect(find.text('Lock'), findsNothing);
 
-    await tester.tap(find.text('Appearance'));
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('Appearance'));
+      await tester.pumpAndSettle();
 
-    expect(appearanceOpened, 1);
-  });
+      expect(appearanceOpened, 1);
+    },
+  );
 
   testWidgets('the room header shows the room, your identity and node counts', (
     tester,

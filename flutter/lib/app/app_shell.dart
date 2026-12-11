@@ -1036,7 +1036,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               onOpenAppearance: _openAppearance,
               onSendFeedback: _openFeedback,
               onOpenRoomInfo: () => unawaited(_openRoomInfo()),
-              onLock: _lock,
               onDisconnect: _disconnect,
               activeWebTabCount: _browserWorkspace.tabCount,
               onOpenWebHub: () => unawaited(_openWebHub()),
@@ -1154,7 +1153,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onSendFeedback: _openFeedback,
       activeWebTabCount: _browserWorkspace.tabCount,
       onOpenWebHub: () => unawaited(_openWebHub()),
-      onLock: _lock,
       onDisconnect: _disconnect,
       showPushDeniedHint: showDeniedHint,
       onOpenPushSettings: push == null
@@ -1378,14 +1376,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _dismissWatchedTargetAlert();
       _inboxCoordinator.maybeAutoReadViewedTab();
     }
-  }
-
-  /// Locks the app at once; the terminal sessions are torn down in the
-  /// background, so a stalled SSH close (a half-open socket after
-  /// backgrounding) never delays the lock screen.
-  void _lock() {
-    widget.lockController.lock();
-    unawaited(widget.workspaceController.closeAll());
   }
 
   /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to

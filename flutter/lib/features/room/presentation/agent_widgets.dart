@@ -321,10 +321,10 @@ class AgentListRow extends StatelessWidget {
   }
 }
 
-enum RoomMenuAction { appearance, feedback, lock, disconnect }
+enum RoomMenuAction { appearance, feedback, disconnect }
 
-/// Shared AppBar actions (Refresh + Appearance / Send feedback / Lock /
-/// Disconnect menu) for the Room, Inbox, and Browser tabs.
+/// Shared AppBar actions (Refresh + Appearance / Send feedback / Disconnect
+/// menu) for the Room, Inbox, and Browser tabs.
 ///
 /// Pass [bodyOwnsInitialLoading] = true when the tab renders a full-surface
 /// loading overlay while `controller.room == null`, so the AppBar refresh
@@ -334,7 +334,6 @@ List<Widget> buildRoomAppBarActions({
   required RoomController controller,
   required bool Function() hasOpenWork,
   required VoidCallback onOpenAppearance,
-  required VoidCallback onLock,
   required VoidCallback onDisconnect,
   VoidCallback? onSendFeedback,
   int activeWebTabCount = 0,
@@ -381,8 +380,6 @@ List<Widget> buildRoomAppBarActions({
             onOpenAppearance();
           case RoomMenuAction.feedback:
             onSendFeedback?.call();
-          case RoomMenuAction.lock:
-            onLock();
           case RoomMenuAction.disconnect:
             unawaited(
               _confirmAndDisconnect(
@@ -406,11 +403,6 @@ List<Widget> buildRoomAppBarActions({
             padding: EdgeInsets.symmetric(horizontal: 18),
             child: Text('Send feedback'),
           ),
-        const PopupMenuItem(
-          value: RoomMenuAction.lock,
-          padding: EdgeInsets.symmetric(horizontal: 18),
-          child: Text('Lock'),
-        ),
         const PopupMenuItem(
           value: RoomMenuAction.disconnect,
           padding: EdgeInsets.symmetric(horizontal: 18),
