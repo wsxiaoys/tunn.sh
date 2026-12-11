@@ -4404,12 +4404,12 @@ func TestSwapTransportBackToBackBeforeDrainNoDeadlock(t *testing.T) {
 		defer m.Close()
 
 		var (
-			serveWG     sync.WaitGroup
-			releaseC1   = make(chan struct{})
-			c2Closed    = make(chan struct{})
-			dialed      atomic.Bool
-			mu          sync.Mutex
-			allConns    []net.Conn
+			serveWG   sync.WaitGroup
+			releaseC1 = make(chan struct{})
+			c2Closed  = make(chan struct{})
+			dialed    atomic.Bool
+			mu        sync.Mutex
+			allConns  []net.Conn
 		)
 
 		c1Raw, s1 := net.Pipe()
@@ -4562,14 +4562,14 @@ func TestProbeNowHedgeDialCommitAndDiscard(t *testing.T) {
 		defer m.Close()
 
 		var (
-			serveWG       sync.WaitGroup
-			pongSeen      = make(chan struct{})
-			releasePong   = make(chan struct{})
-			hedgeCtxDone  = make(chan struct{})
-			hedgeStarted  = make(chan struct{})
-			commitCount   atomic.Int32
-			mu            sync.Mutex
-			conns         []net.Conn
+			serveWG      sync.WaitGroup
+			pongSeen     = make(chan struct{})
+			releasePong  = make(chan struct{})
+			hedgeCtxDone = make(chan struct{})
+			hedgeStarted = make(chan struct{})
+			commitCount  atomic.Int32
+			mu           sync.Mutex
+			conns        []net.Conn
 		)
 
 		cfg := ClientDefaults()

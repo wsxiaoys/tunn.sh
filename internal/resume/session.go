@@ -277,10 +277,10 @@ type session struct {
 	gen               uint64
 	lastReattachEpoch uint64 // server-side monotonic epoch anti-replay watermark
 	connected         bool
-	openPending bool // client-side 0-RTT OPEN written, awaiting frameOK
-	closed      bool
-	closeErr    error
-	closeSent   bool
+	openPending       bool // client-side 0-RTT OPEN written, awaiting frameOK
+	closed            bool
+	closeErr          error
+	closeSent         bool
 
 	// pending holds control (and, via queueing, ordering-sensitive) frames
 	// awaiting the writer.
