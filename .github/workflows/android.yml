@@ -236,10 +236,12 @@ jobs:
           TUNN_PLAY_STATUS: ${{ inputs.status }}
           TUNN_PLAY_RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          set -eu
+          set -euo pipefail
           : "${PLAY_SERVICE_ACCOUNT_JSON_BASE64:?PLAY_SERVICE_ACCOUNT_JSON_BASE64 secret is not set}"
           printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON_BASE64" | base64 -d > "$TUNN_PLAY_SA_FILE"
           chmod 600 "$TUNN_PLAY_SA_FILE"
+          # pipefail: without it the tee masks a failing play-upload.sh and this
+          # step would go green while nothing was uploaded.
           scripts/play-upload.sh 2>&1 | tee "$RUNNER_TEMP/play-upload.log"
 
       # scripts/play-upload.sh is a no-op that exits 0 when its key path is
