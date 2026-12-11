@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
+import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
 import 'package:tunn_app/app/terminal_dev_preview_native_bridge.dart';
@@ -919,50 +920,40 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             const SizedBox.shrink(),
         ],
       ),
-      bottomNavigationBar: DecoratedBox(
-        position: DecorationPosition.foreground,
-        decoration: BoxDecoration(
-          border: Border(
-            top: BorderSide(
-              color: Theme.of(context).colorScheme.outlineVariant,
+      bottomNavigationBar: ShellBottomNavBar(
+        key: const ValueKey('room-shell-nav-bar'),
+        selectedIndex: selectedTab,
+        onSelected: _navigationCoordinator.selectTab,
+        items: [
+          ShellBottomNavItem(
+            key: const ValueKey('nav-tab-inbox'),
+            icon: Badge.count(
+              key: const ValueKey('nav-inbox-badge'),
+              count: inboxCount,
+              isLabelVisible: inboxCount > 0,
+              child: const Icon(Icons.inbox_outlined),
             ),
+            selectedIcon: Badge.count(
+              key: const ValueKey('nav-inbox-badge'),
+              count: inboxCount,
+              isLabelVisible: inboxCount > 0,
+              child: const Icon(Icons.inbox_rounded),
+            ),
+            label: 'Inbox',
           ),
-        ),
-        child: NavigationBar(
-          key: const ValueKey('room-shell-nav-bar'),
-          selectedIndex: selectedTab,
-          onDestinationSelected: _navigationCoordinator.selectTab,
-          destinations: [
-            NavigationDestination(
-              key: const ValueKey('nav-tab-inbox'),
-              icon: Badge.count(
-                key: const ValueKey('nav-inbox-badge'),
-                count: inboxCount,
-                isLabelVisible: inboxCount > 0,
-                child: const Icon(Icons.inbox_outlined),
-              ),
-              selectedIcon: Badge.count(
-                key: const ValueKey('nav-inbox-badge'),
-                count: inboxCount,
-                isLabelVisible: inboxCount > 0,
-                child: const Icon(Icons.inbox_rounded),
-              ),
-              label: 'Inbox',
-            ),
-            const NavigationDestination(
-              key: ValueKey('nav-tab-room'),
-              icon: Icon(Icons.dns_outlined),
-              selectedIcon: Icon(Icons.dns_rounded),
-              label: 'Room',
-            ),
-            const NavigationDestination(
-              key: ValueKey('nav-tab-browser'),
-              icon: Icon(Icons.explore_outlined),
-              selectedIcon: Icon(Icons.explore_rounded),
-              label: 'Browser',
-            ),
-          ],
-        ),
+          const ShellBottomNavItem(
+            key: ValueKey('nav-tab-room'),
+            icon: Icon(Icons.dns_outlined),
+            selectedIcon: Icon(Icons.dns_rounded),
+            label: 'Room',
+          ),
+          const ShellBottomNavItem(
+            key: ValueKey('nav-tab-browser'),
+            icon: Icon(Icons.explore_outlined),
+            selectedIcon: Icon(Icons.explore_rounded),
+            label: 'Browser',
+          ),
+        ],
       ),
     );
   }

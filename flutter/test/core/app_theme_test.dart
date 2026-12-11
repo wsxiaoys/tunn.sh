@@ -50,7 +50,7 @@ void main() {
 
           expect(
             navTheme.overlayColor?.resolve({WidgetState.pressed}),
-            accent.withValues(alpha: 0.08),
+            Colors.transparent,
           );
           expect(navTheme.overlayColor?.resolve({}), Colors.transparent);
         },

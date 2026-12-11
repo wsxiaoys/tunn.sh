@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
@@ -562,7 +563,7 @@ void main() {
   );
 
   testWidgets(
-    'renders bottom NavigationBar with top hairline border, minimal theme, and cohesive icons',
+    'renders custom ShellBottomNavBar with top hairline border, minimal theme, cohesive icons, and no Material NavigationBar',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -609,23 +610,24 @@ void main() {
 
       final navBarFinder = find.byKey(const ValueKey('room-shell-nav-bar'));
       expect(navBarFinder, findsOneWidget);
+      expect(find.byType(NavigationBar), findsNothing);
       expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
       expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
       expect(find.byKey(const ValueKey('nav-tab-browser')), findsOneWidget);
       expect(find.byKey(const ValueKey('nav-inbox-badge')), findsOneWidget);
 
-      final navBar = tester.widget<NavigationBar>(navBarFinder);
-      expect(navBar.destinations, hasLength(3));
-      final roomDest = navBar.destinations[1] as NavigationDestination;
-      final browserDest = navBar.destinations[2] as NavigationDestination;
-      expect((roomDest.icon as Icon).icon, Icons.dns_outlined);
-      expect((roomDest.selectedIcon as Icon).icon, Icons.dns_rounded);
-      expect((browserDest.icon as Icon).icon, Icons.explore_outlined);
-      expect((browserDest.selectedIcon as Icon).icon, Icons.explore_rounded);
+      final navBar = tester.widget<ShellBottomNavBar>(navBarFinder);
+      expect(navBar.items, hasLength(3));
+      final roomItem = navBar.items[1];
+      final browserItem = navBar.items[2];
+      expect((roomItem.icon as Icon).icon, Icons.dns_outlined);
+      expect((roomItem.selectedIcon as Icon).icon, Icons.dns_rounded);
+      expect((browserItem.icon as Icon).icon, Icons.explore_outlined);
+      expect((browserItem.selectedIcon as Icon).icon, Icons.explore_rounded);
 
       final borderBox = tester.widget<DecoratedBox>(
         find
-            .ancestor(of: navBarFinder, matching: find.byType(DecoratedBox))
+            .descendant(of: navBarFinder, matching: find.byType(DecoratedBox))
             .first,
       );
       expect(borderBox.position, DecorationPosition.foreground);
@@ -635,6 +637,92 @@ void main() {
         Border(top: BorderSide(color: theme.colorScheme.outlineVariant)),
       );
       expect(tester.getSize(navBarFinder).height, 60);
+    },
+  );
+
+  testWidgets(
+    'pressing a bottom tab applies unified opacity and scale feedback and resets on tap up and tap cancel',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [RoomNode(name: 'laptop', online: true)],
+          ),
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        await buildShell(
+          controller: controller,
+          inboxRepo: KvInboxRepository(MemoryKvStore()),
+        ),
+      );
+      await settle(tester);
+
+      final roomTabFinder = find.byKey(const ValueKey('nav-tab-room'));
+      final opacityFinder = find.descendant(
+        of: roomTabFinder,
+        matching: find.byType(AnimatedOpacity),
+      );
+      final scaleFinder = find.descendant(
+        of: roomTabFinder,
+        matching: find.byType(AnimatedScale),
+      );
+
+      // Idle state.
+      expect(tester.widget<AnimatedOpacity>(opacityFinder).opacity, 1.0);
+      expect(tester.widget<AnimatedScale>(scaleFinder).scale, 1.0);
+
+      // Press down -> dimmed + subtly scaled together.
+      final tapGesture = await tester.startGesture(
+        tester.getCenter(roomTabFinder),
+      );
+      await tester.pump();
+      expect(tester.widget<AnimatedOpacity>(opacityFinder).opacity, 0.55);
+      expect(tester.widget<AnimatedScale>(scaleFinder).scale, 0.95);
+
+      // Release (tap up) -> resets to 1.0 and switches tab.
+      await tapGesture.up();
+      await tester.pump();
+      expect(tester.widget<AnimatedOpacity>(opacityFinder).opacity, 1.0);
+      expect(tester.widget<AnimatedScale>(scaleFinder).scale, 1.0);
+      await settle(tester);
+      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+
+      // Press down then cancel -> resets to 1.0 without switching tabs.
+      final browserTabFinder = find.byKey(const ValueKey('nav-tab-browser'));
+      final browserOpacityFinder = find.descendant(
+        of: browserTabFinder,
+        matching: find.byType(AnimatedOpacity),
+      );
+      final browserScaleFinder = find.descendant(
+        of: browserTabFinder,
+        matching: find.byType(AnimatedScale),
+      );
+
+      final cancelGesture = await tester.startGesture(
+        tester.getCenter(browserTabFinder),
+      );
+      await tester.pump();
+      expect(
+        tester.widget<AnimatedOpacity>(browserOpacityFinder).opacity,
+        0.55,
+      );
+      expect(tester.widget<AnimatedScale>(browserScaleFinder).scale, 0.95);
+
+      await cancelGesture.cancel();
+      await tester.pump();
+      expect(tester.widget<AnimatedOpacity>(browserOpacityFinder).opacity, 1.0);
+      expect(tester.widget<AnimatedScale>(browserScaleFinder).scale, 1.0);
+      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
     },
   );
 
