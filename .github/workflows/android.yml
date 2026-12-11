@@ -227,6 +227,10 @@ jobs:
           # this step fail on the first dispatch that built an APK. apksigner,
           # from the SDK's build-tools, reads those schemes; its digest is
           # lowercase and colon-free, so normalise both sides before comparing.
+          # Key off the LABEL'S SUFFIX, never a prefix: apksigner renamed the
+          # line between build-tools versions (`Signer #1 certificate SHA-256
+          # digest:` through 36.x, `V2 Signer: certificate SHA-256 digest:` on
+          # 37.x), and the runner carries whichever the image ships.
           apksigner_bin=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}/build-tools" \
                             -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n1)
           if [ -z "$apksigner_bin" ]; then
@@ -238,11 +242,13 @@ jobs:
             cat "$RUNNER_TEMP/apksigner.txt"
             exit 1
           fi
-          got_apk=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/apksigner.txt" \
-                      | head -n1 | tr -d ':' | tr 'A-Z' 'a-z')
+          got_apk=$(grep -iE 'certificate SHA-256 digest:' "$RUNNER_TEMP/apksigner.txt" | head -n1 \
+                      | sed -E 's/.*certificate SHA-256 digest: *//' | tr -d ':' | tr -d '[:space:]' | tr 'A-Z' 'a-z')
           want_norm=$(printf '%s' "$want" | tr -d ':' | tr 'A-Z' 'a-z')
           if [ -z "$got_apk" ]; then
             echo "::error::could not read a certificate SHA-256 from APK ($apk)"
+            echo "--- apksigner ($apksigner_bin) said:"
+            cat "$RUNNER_TEMP/apksigner.txt"
             exit 1
           fi
           if [ "$want_norm" != "$got_apk" ]; then
