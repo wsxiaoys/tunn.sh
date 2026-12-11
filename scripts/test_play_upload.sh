@@ -68,6 +68,10 @@ printf '%s' '{"access_token":"stub-token","expires_in":3599}' >"$dir/token.json"
 printf '%s' '{"id":"edit-1","expiryTimeSeconds":"1234"}' >"$dir/edits.json"
 printf '%s' '{"versionCode":1234,"sha1":"aa","sha256":"bb"}' >"$dir/bundle.json"
 printf '%s' '{"track":"production","releases":[{"status":"draft","versionCodes":["1234"]}]}' >"$dir/tracks.json"
+# What the track already holds when the upload starts: one completed release.
+# reset_env restores it, so a case that empties it cannot leak into the next.
+readonly tracks_get_default='{"track":"production","releases":[{"status":"completed","versionCodes":["1000"],"releaseNotes":[{"language":"en-US","text":"previous"}]}]}'
+printf '%s' "$tracks_get_default" >"$dir/tracks-get.json"
 printf '%s' '{"id":"edit-1","track":"production"}' >"$dir/commit.json"
 
 # --- stub curl ------------------------------------------------------------
@@ -80,12 +84,14 @@ fmt=''
 method=GET
 url=''
 data=''
+headers=''
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	-o) out=$2; shift 2 ;;
 	-w) fmt=$2; shift 2 ;;
 	-X) method=$2; shift 2 ;;
-	-H | --max-time) shift 2 ;;
+	-H) headers="$headers -H $2"; shift 2 ;;
+	--max-time) shift 2 ;;
 	-sS | -s | -S | -f) shift ;;
 	--data-urlencode) data="$data --data-urlencode $2"; shift 2 ;;
 	--data-binary) data="$data --data-binary $2"; shift 2 ;;
@@ -94,7 +100,7 @@ while [ "$#" -gt 0 ]; do
 	esac
 done
 data=$(printf '%s' "$data" | sed 's/^ *//')
-printf '%s\n' "curl -X $method${data:+ $data} $url" >>"$STUB_LOG"
+printf '%s\n' "curl -X $method$headers${data:+ $data} $url" >>"$STUB_LOG"
 
 # Keep a copy of every request body the script hands over as a file: the script
 # builds them in its own temp dir and deletes them on exit, so this is the only
@@ -115,14 +121,25 @@ case "$url" in
 *"/oauth2/token") body=$(cat "$STUB_DIR/token.json") ;;
 */edits) body=$(cat "$STUB_DIR/edits.json") ;;
 *uploadType=media*) body=$(cat "$STUB_DIR/bundle.json") ;;
-*/tracks/*) body=$(cat "$STUB_DIR/tracks.json") ;;
+*/tracks/*)
+	if [ "$method" = GET ]; then body=$(cat "$STUB_DIR/tracks-get.json"); else body=$(cat "$STUB_DIR/tracks.json"); fi
+	;;
 *:commit) body=$(cat "$STUB_DIR/commit.json") ;;
 *) body='{}' ;;
 esac
 case "$method" in DELETE) code=204; body='' ;; esac
 
-if [ -f "$STUB_DIR/fail_match" ]; then
-	match=$(cat "$STUB_DIR/fail_match")
+# Failure injection, optionally restricted to one method: a GET of a track that
+# does not exist yet has to be tolerated, so a case that injects a 404 has to
+# say it means the GET.
+inject=1
+match=$(cat "$STUB_DIR/fail_match" 2>/dev/null || true)
+only=$(cat "$STUB_DIR/fail_method" 2>/dev/null || true)
+[ -z "$match" ] && inject=0
+if [ -n "$only" ] && [ "$only" != "$method" ]; then
+	inject=0
+fi
+if [ "$inject" = 1 ]; then
 	case "$url" in
 	*"$match"*)
 		code=$(cat "$STUB_DIR/fail_code")
@@ -142,7 +159,9 @@ reset_env() {
 		TUNN_PLAY_STATUS TUNN_PLAY_RELEASE_NOTES TUNN_PLAY_API_BASE TUNN_PLAY_TOKEN_URL; do
 		unset "$v"
 	done
-	rm -f "$dir/fail_match" "$dir/fail_code" "$dir/fail_body"
+	rm -f "$dir/fail_match" "$dir/fail_code" "$dir/fail_body" "$dir/fail_method"
+	printf '%s' "$tracks_get_default" >"$dir/tracks-get.json"
+	printf '%s' '{"access_token":"stub-token","expires_in":3599}' >"$dir/token.json"
 	: >"$log"
 	export CURL="$bin/curl" STUB_DIR="$dir" STUB_LOG="$log"
 	export PYTHON=python3 OPENSSL=openssl
@@ -189,33 +208,50 @@ contains "the success line names the versionCode and track" "$out" \
 	"play-upload: uploaded versionCode 1234 to track production (status draft)"
 
 calls=$(cat "$log")
+# TEST_DEBUG=1 dumps the argv the script built: the first thing to look at when
+# one of the assertions below fails.
 [ -n "${TEST_DEBUG:-}" ] && {
 	echo "--- curl argv log (happy path) ---" >&2
 	cat "$log" >&2
 }
+base=https://androidpublisher.googleapis.com/androidpublisher/v3/applications/sh.tunn.app/edits
 contains "the token request uses the jwt-bearer grant" "$calls" "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer"
-contains "the bundle is uploaded as a media body" "$calls" \
-	"curl -X POST --data-binary @$dir/app-release.aab https://androidpublisher.googleapis.com/androidpublisher/v3/applications/sh.tunn.app/edits/edit-1/bundles?uploadType=media"
 contains "the edit is created before anything is uploaded" "$calls" \
-	"curl -X POST https://androidpublisher.googleapis.com/androidpublisher/v3/applications/sh.tunn.app/edits"
-contains "the track PUT targets the chosen track with a body file" "$calls" \
-	"curl -X PUT --data-binary @"
+	"-H Authorization: Bearer stub-token -H Content-Type: application/json --data {} $base"
+contains "the bundle is uploaded as a media body" "$calls" \
+	"--data-binary @$dir/app-release.aab $base/edit-1/bundles?uploadType=media"
+contains "the track is read before it is updated" "$calls" \
+	"curl -X GET -H Authorization: Bearer stub-token $base/edit-1/tracks/production"
+contains "the track PUT carries a body file" "$calls" \
+	"curl -X PUT -H Authorization: Bearer stub-token -H Content-Type: application/json --data-binary @"
 contains "the track PUT addresses the app's track" "$calls" \
 	"/edits/edit-1/tracks/production"
 contains "the edit is committed" "$calls" \
-	"curl -X POST https://androidpublisher.googleapis.com/androidpublisher/v3/applications/sh.tunn.app/edits/edit-1:commit"
+	"-H Authorization: Bearer stub-token $base/edit-1:commit"
+check "every API call carries the exchanged token (not an empty one)" 5 \
+	"$(grep -c 'Authorization: Bearer stub-token' "$log")"
 case "$calls" in
 *DELETE*) bad "a successful run deleted its edit" ;;
 *) ok "a successful run keeps its committed edit" ;;
 esac
 
-# The track payload is built by the script, so read the copy the stub kept.
+# The track payload is built by the script from what the track already held, so
+# read the copy the stub kept.
 track_payload=$dir/payload.track
 check "the track payload was sent as a file" 1 "$([ -s "$track_payload" ] && echo 1)"
-py=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["releases"][0];
-print(d["track"], r["status"], r["versionCodes"][0], r.get("releaseNotes",[{}])[0].get("text",""))' "$track_payload")
-check "the track payload carries track/status/versionCode/notes" \
-	"production draft 1234 First API release." "$py"
+check "the draft is added alongside the completed release it must not displace" \
+	"production 2 [('completed', [1000]), ('draft', [1234])] new=First API release. kept=previous" \
+	"$(python3 - "$track_payload" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+rels = d["releases"]
+notes = {json.dumps(r["status"]): (r.get("releaseNotes") or [{}])[0].get("text", "") for r in rels}
+print(d["track"], len(rels), [(r["status"], r["versionCodes"]) for r in rels],
+      "new=%s kept=%s" % (notes.get('"draft"', ""), notes.get('"completed"', "")))
+PY
+)"
+check "every versionCode is an int (the API rejects strings)" "True" \
+	"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(all(isinstance(c,int) for r in d["releases"] for c in r["versionCodes"]))' "$track_payload")"
 
 # The JWT is really signed: rebuild the signing input from the logged assertion
 # and verify it against the account's public key.
@@ -236,13 +272,13 @@ else
 	bad "the JWT signature does not verify"
 fi
 claims=$(printf '%s' "${assertion#*.}" | cut -d. -f1 | tr '_-' '/+')
-check "the claims carry the key's address and the androidpublisher scope" \
-	"$email https://www.googleapis.com/auth/androidpublisher" \
+check "the claims name the key, the androidpublisher scope and the token endpoint as audience" \
+	"$email https://www.googleapis.com/auth/androidpublisher $token_url" \
 	"$(python3 -c 'import json,sys,base64
 s=sys.argv[1]; s+="="*(-len(s)%4)
 d=json.loads(base64.urlsafe_b64decode(s))
-print(d["iss"], d["scope"])' "$claims")"
-check "the token is valid for an hour (with slack for the backdate)" 3660 \
+print(d["iss"], d["scope"], d["aud"])' "$claims")"
+check "the token lives exactly one hour (Google's documented maximum)" 3600 \
 	"$(python3 -c 'import json,sys,base64
 s=sys.argv[1]; s+="="*(-len(s)%4)
 d=json.loads(base64.urlsafe_b64decode(s))
@@ -259,8 +295,21 @@ check "an internal/inProgress release exits 0" 0 "$rc"
 contains "the success line reports the chosen track and status" "$out" \
 	"versionCode 1234 to track internal (status inProgress)"
 track_payload=$dir/payload.track
-check "a release without notes carries no releaseNotes" "" \
-	"$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["releases"][0].get("releaseNotes",""))' "$track_payload")"
+check "a release without notes carries no releaseNotes on the new release" "" \
+	"$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["releases"][-1].get("releaseNotes",""))' "$track_payload")"
+
+# A track that does not exist yet (a fresh custom track) answers 404, and that
+# must not fail the run: there is nothing on it to retain.
+reset_env
+export TUNN_PLAY_SA_FILE="$dir"/sa.json TUNN_PLAY_BUNDLE="$dir"/app-release.aab
+printf '%s' '/tracks/' >"$dir/fail_match"
+printf '%s' 'GET' >"$dir/fail_method"
+printf '%s' '404' >"$dir/fail_code"
+printf '%s' '{"error":{"code":404,"message":"Track not found"}}' >"$dir/fail_body"
+run
+check "a track that does not exist yet is tolerated" 0 "$rc"
+check "the payload then holds only the new release" "1 [('draft', [1234])]" \
+	"$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d["releases"]), [(r["status"], r["versionCodes"]) for r in d["releases"]])' "$dir/payload.track")"
 
 # --- failure paths --------------------------------------------------------
 
@@ -286,14 +335,20 @@ reset_env
 export TUNN_PLAY_SA_FILE="$dir"/sa.json TUNN_PLAY_BUNDLE="$dir"/app-release.aab
 printf '%s' '/oauth2/token' >"$dir/fail_match"
 printf '%s' '401' >"$dir/fail_code"
-printf '%s' '{"error":"invalid_grant"}' >"$dir/fail_body"
-printf '%s' '{}' >"$dir/token.json.bak"
-cp "$dir/token.json" "$dir/token.json.bak"
+printf '%s' '<html>gateway error</html>' >"$dir/fail_body"
+run
+check "a rejected token exchange exits non-zero" 1 "$rc"
+contains "the token failure names the HTTP status" "$out" "-> HTTP 401"
+contains "the token failure prints the body it actually got" "$out" "gateway error"
+
+# A 200 that carries no token is a different failure — the one a key whose API
+# is not enabled produces.
+reset_env
+export TUNN_PLAY_SA_FILE="$dir"/sa.json TUNN_PLAY_BUNDLE="$dir"/app-release.aab
 printf '%s' '{}' >"$dir/token.json"
 run
-check "a token exchange without an access token fails" 1 "$rc"
-contains "the token failure says what to check" "$out" "returned no access token"
-mv "$dir/token.json.bak" "$dir/token.json"
+check "a token response without an access token fails" 1 "$rc"
+contains "the empty-token failure says what to check" "$out" "returned no access token"
 
 reset_env
 printf '%s' '{"private_key":"x"}' >"$dir/no-email.json"

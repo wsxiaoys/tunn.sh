@@ -46,13 +46,20 @@ Environment:
                            completed   fully rolled out;
                            halted      live but not served to new users.
   TUNN_PLAY_RELEASE_NOTES
-                         "What's new" text for en-US (optional). Play keeps the
-                         previous notes when a release carries none.
+                         "What's new" text for en-US (optional). Only en-US is
+                         written; every other locale keeps whatever Play already
+                         holds, and a release carrying no notes at all keeps the
+                         previous ones.
   TUNN_PLAY_TIMEOUT      Per-request timeout in seconds (default: 600).
   TUNN_PLAY_API_BASE     API base (default:
                          https://androidpublisher.googleapis.com/androidpublisher/v3)
   TUNN_PLAY_TOKEN_URL    OAuth2 token endpoint (default: the service account's
                          own token_uri).
+
+What is already on the track is retained: a release with the same status as
+this one is superseded (its version codes are carried into the new release) and
+every other release — a completed one still serving users, for instance — is
+left in place. Play drops any version code a track update omits.
 
 Tool overrides (used by the stub harness): PYTHON, OPENSSL, CURL, DATE.
 
@@ -157,7 +164,7 @@ b64url() {
 # process's environment, never on disk.
 now=$("$date" +%s)
 iat=$((now - 60)) # backdated: a runner clock a few seconds ahead of Google's is otherwise rejected
-exp=$((now + 3600))
+exp=$((iat + 3600)) # exactly Google's documented one-hour maximum, counted from the backdated iat
 header=$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | b64url)
 claims=$("$python" -c 'import json,sys; print(json.dumps({"iss":sys.argv[1],"scope":"https://www.googleapis.com/auth/androidpublisher","aud":sys.argv[2],"iat":int(sys.argv[3]),"exp":int(sys.argv[4])},separators=(",",":")))' \
 	"$email" "$token_url" "$iat" "$exp" | b64url)
@@ -184,10 +191,18 @@ request() {
 	fi
 }
 
-token=$("$curl" -sS --max-time "$timeout" -X POST \
+token_code=$("$curl" -sS --max-time "$timeout" -o "$work/token.json" -w '%{http_code}' -X POST \
 	--data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer" \
-	--data-urlencode "assertion=$jwt" "$token_url" |
-	"$python" -c 'import json,sys; d=json.load(sys.stdin); print(d.get("access_token") or "")')
+	--data-urlencode "assertion=$jwt" "$token_url")
+# A gateway in front of the token endpoint answers with HTML, not JSON, so the
+# status is checked before the body is parsed.
+if [ "$token_code" -lt 200 ] || [ "$token_code" -ge 300 ]; then
+	echo "play-upload: POST $token_url -> HTTP $token_code" >&2
+	cat "$work/token.json" >&2
+	echo >&2
+	exit 1
+fi
+token=$("$python" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("access_token") or "")' "$work/token.json")
 if [ -z "$token" ]; then
 	echo "play-upload: $token_url returned no access token (check the key, clock and API enablement)" >&2
 	exit 1
@@ -204,7 +219,7 @@ release_edit() {
 }
 trap 'release_edit; cleanup' EXIT HUP INT TERM
 
-request POST "$api_base/applications/$package/edits"
+request POST "$api_base/applications/$package/edits" -H 'Content-Type: application/json' --data '{}'
 edit=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id") or "")' "$work/body.json")
 [ -n "$edit" ] || {
 	echo "play-upload: no edit id in Play's response" >&2
@@ -220,13 +235,52 @@ version_code=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1]))
 	exit 1
 }
 
-"$python" - "$track" "$status" "$version_code" "$notes" <<'PY' >"$work/track.json"
+# A PUT to a track REPLACES its release set, and Play drops every version code
+# the body omits — Google's Track.Release documents versionCodes as "must
+# include version codes to retain from previous releases". So read the track
+# first and carry over what is already there:
+#   * a release with the SAME status as the one being sent is superseded (its
+#     codes are carried into the new release — that is what a re-release is);
+#   * every other release is kept as its own entry, so staging a draft cannot
+#     displace the completed release that is currently serving users.
+# A track that does not exist yet answers 404 and simply has nothing to retain.
+track_code=$("$curl" -sS --max-time "$timeout" -o "$work/track-before.json" -w '%{http_code}' \
+	-X GET -H "Authorization: Bearer $token" "$api_base/applications/$package/edits/$edit/tracks/$track")
+case "$track_code" in
+200) ;;
+404) printf '%s' '{}' >"$work/track-before.json" ;;
+*)
+	echo "play-upload: GET $api_base/applications/$package/edits/$edit/tracks/$track -> HTTP $track_code" >&2
+	cat "$work/track-before.json" >&2
+	echo >&2
+	exit 1
+	;;
+esac
+
+"$python" - "$work/track-before.json" "$track" "$status" "$version_code" "$notes" <<'PY' >"$work/track.json"
 import json, sys
-track, status, version_code, notes = sys.argv[1:5]
-release = {"status": status, "versionCodes": [int(version_code)]}
+before, track, status, version_code, notes = sys.argv[1:6]
+try:
+    existing = json.load(open(before)).get("releases") or []
+except (ValueError, AttributeError):
+    existing = []
+carried, keep = [], []
+for release in existing:
+    codes = [int(code) for code in release.get("versionCodes") or []]
+    if not codes:
+        continue
+    entry = {"status": release.get("status") or "completed", "versionCodes": codes}
+    if release.get("releaseNotes"):
+        entry["releaseNotes"] = release["releaseNotes"]
+    if entry["status"] == status:
+        carried += codes  # superseded: it cannot stay as its own release
+    else:
+        keep.append(entry)
+new = {"status": status, "versionCodes": sorted(set(carried) | {int(version_code)})}
 if notes:
-    release["releaseNotes"] = [{"language": "en-US", "text": notes}]
-json.dump({"track": track, "releases": [release]}, sys.stdout)
+    new["releaseNotes"] = [{"language": "en-US", "text": notes}]
+keep.append(new)
+json.dump({"track": track, "releases": keep}, sys.stdout)
 PY
 
 request PUT "$api_base/applications/$package/edits/$edit/tracks/$track" \
