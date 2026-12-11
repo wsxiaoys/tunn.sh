@@ -39,6 +39,7 @@ class TerminalSurface extends StatefulWidget {
     this.scrollToBottomSignal,
     this.readOnly = false,
     this.autoResize = true,
+    this.keyboardInset = 0,
     this.onTapTerminal,
     this.onTapUrl,
     this.onTapFilePath,
@@ -69,6 +70,11 @@ class TerminalSurface extends StatefulWidget {
   /// When true, the terminal resizes to fit the viewport width. When false,
   /// the terminal stays at its locked column width and pans horizontally.
   final bool autoResize;
+
+  /// Raw bottom soft-keyboard inset read above the Scaffold, in logical pixels.
+  /// Passed to [VtTerminalView] so keyboard-driven pane height changes do not
+  /// shrink or grow the remote PTY row count.
+  final double keyboardInset;
 
   /// Invoked on a terminal tap; used to dismiss the soft keyboard in Input line
   /// mode.
@@ -338,6 +344,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
           !widget.autoResize ||
           defaultTargetPlatform == TargetPlatform.iOS ||
           defaultTargetPlatform == TargetPlatform.android,
+      keyboardInset: widget.keyboardInset,
       focusNode: widget.focusNode,
       autofocus:
           !widget.readOnly &&

@@ -162,6 +162,7 @@ class VtTerminalView extends StatefulWidget {
     this.hardwareKeyboardOnly = false,
     this.autoResize = true,
     this.lockMainBufferHeight = false,
+    this.keyboardInset = 0.0,
     this.alwaysShowCursor = false,
     this.mouseCursor = SystemMouseCursors.text,
     this.scrollController,
@@ -250,6 +251,12 @@ class VtTerminalView extends StatefulWidget {
   /// transient [onResize]. Width changes, height growth, and alternate-screen
   /// buffers still resize immediately. `false` by default.
   final bool lockMainBufferHeight;
+
+  /// Logical pixel height currently occluded by a soft keyboard (read above
+  /// the Scaffold). Added back to the layout height when computing grid rows
+  /// so keyboard-driven pane height changes do not reach the remote PTY while
+  /// local clipping and scrolling still use the actual pane height.
+  final double keyboardInset;
 
   /// When true, the cursor is painted as focused even while unfocused.
   final bool alwaysShowCursor;
@@ -1750,6 +1757,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
             hasFocus: _effectiveHasFocus,
             autoResize: widget.autoResize,
             lockMainBufferHeight: widget.lockMainBufferHeight,
+            keyboardInset: widget.keyboardInset,
             devicePixelRatio: devicePixelRatio,
             stickToBottom: _stickToBottom,
             hasOnResize: widget.onResize != null,
@@ -1883,6 +1891,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
     required this.hasFocus,
     required this.autoResize,
     required this.lockMainBufferHeight,
+    required this.keyboardInset,
     required this.devicePixelRatio,
     required this.stickToBottom,
     required this.hasOnResize,
@@ -1902,6 +1911,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
   final bool hasFocus;
   final bool autoResize;
   final bool lockMainBufferHeight;
+  final double keyboardInset;
   final double devicePixelRatio;
   final bool stickToBottom;
   final bool hasOnResize;
@@ -1931,6 +1941,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       hasFocus: hasFocus,
       autoResize: autoResize,
       lockMainBufferHeight: lockMainBufferHeight,
+      keyboardInset: keyboardInset,
       devicePixelRatio: devicePixelRatio,
       stickToBottom: stickToBottom,
       hasOnResize: hasOnResize,
@@ -1957,6 +1968,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       ..hasFocus = hasFocus
       ..autoResize = autoResize
       ..lockMainBufferHeight = lockMainBufferHeight
+      ..keyboardInset = keyboardInset
       ..devicePixelRatio = devicePixelRatio
       ..stickToBottom = stickToBottom
       ..hasOnResize = hasOnResize
@@ -1979,6 +1991,7 @@ class _VtViewportRenderBox extends RenderBox {
     required this._hasFocus,
     required this._autoResize,
     required this._lockMainBufferHeight,
+    required this._keyboardInset,
     required this._devicePixelRatio,
     required this._stickToBottom,
     required this._hasOnResize,
@@ -2079,6 +2092,13 @@ class _VtViewportRenderBox extends RenderBox {
   set lockMainBufferHeight(bool value) {
     if (_lockMainBufferHeight == value) return;
     _lockMainBufferHeight = value;
+    markNeedsLayout();
+  }
+
+  double _keyboardInset;
+  set keyboardInset(double value) {
+    if (_keyboardInset == value) return;
+    _keyboardInset = value;
     markNeedsLayout();
   }
 
@@ -2298,7 +2318,10 @@ class _VtViewportRenderBox extends RenderBox {
       return false;
     }
     final rawCols = math.max(1, (targetSize.width / cell.width).floor());
-    final rawRows = math.max(1, (targetSize.height / cell.height).floor());
+    final rawRows = math.max(
+      1,
+      ((targetSize.height + _keyboardInset) / cell.height).floor(),
+    );
     final current = ignoreLockHeight ? null : _viewportSize;
     final effectiveRows =
         (_lockMainBufferHeight &&
@@ -2618,7 +2641,10 @@ class _VtViewportRenderBox extends RenderBox {
     }
 
     final rawCols = math.max(1, (size.width / cell.width).floor());
-    final rawRows = math.max(1, (size.height / cell.height).floor());
+    final rawRows = math.max(
+      1,
+      ((size.height + _keyboardInset) / cell.height).floor(),
+    );
     final current = _viewportSize;
     final effectiveRows =
         (_lockMainBufferHeight &&
