@@ -1193,16 +1193,10 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
-  void _handleAutoResizeToggle(TerminalSessionController activeSession) {
+  void _handleAutoResizeToggle() {
     final next = !widget.themeController.terminalAutoResize;
     widget.workspace.setAutoResize(next);
     unawaited(widget.themeController.setTerminalAutoResize(next));
-    showTunnToast(
-      context,
-      next
-          ? 'Fit width ON'
-          : 'Width locked (${activeSession.lockedColumns} cols)',
-    );
   }
 
   /// The header's input-line toggle: shows the Input line when it is hidden,
@@ -2160,8 +2154,7 @@ class _TerminalPageState extends State<TerminalPage>
                             ),
                             autoResize:
                                 widget.themeController.terminalAutoResize,
-                            onToggleAutoResize: () =>
-                                _handleAutoResizeToggle(activeSession),
+                            onToggleAutoResize: _handleAutoResizeToggle,
                             inputLineActive: inputLineActive,
                             onToggleKeyboardCompose:
                                 _handleKeyboardComposeToggle,

@@ -392,6 +392,7 @@ void main() {
         expect(env.themeController.terminalAutoResize, isTrue);
         expect(env.session.autoResize, isTrue);
         expect(find.byTooltip('Fit width: ON'), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
         expect(
           tester
               .widget<IconButton>(
@@ -425,6 +426,7 @@ void main() {
         expect(env.session.autoResize, isFalse);
         expect(env.session.terminal.cols, defaultLockedTerminalColumns);
         expect(find.byTooltip('Fit width: OFF (pan)'), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
         expect(env.wire.resizes, isEmpty);
       },
     );
