@@ -341,5 +341,61 @@ void main() {
       );
       expect(fallbackTab.displayLabel(currentNodeName: 'laptop'), 'pane-9');
     });
+
+    test(
+      'closing the last tab on a live connected session prunes stale blocked targets for that node',
+      () {
+        const room = RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'p-1',
+                  title: 'approve-pr',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                    since: '2026-12-10T10:00:00Z',
+                  ),
+                ),
+              ],
+            ),
+            RoomNode(
+              name: 'server',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'p-2',
+                  title: 'deploy',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.question,
+                    since: '2026-12-10T10:01:00Z',
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+
+        final targets = resolveBlockedAgentTargets(
+          room: room,
+          liveSessions: const [
+            LiveSessionTabsSnapshot(
+              nodeName: 'laptop',
+              tabs: <TerminalTab>[],
+            ),
+          ],
+        );
+
+        expect(targets, hasLength(1));
+        expect(targets.single.nodeName, 'server');
+        expect(targets.single.tab, 'p-2');
+      },
+    );
   });
 }

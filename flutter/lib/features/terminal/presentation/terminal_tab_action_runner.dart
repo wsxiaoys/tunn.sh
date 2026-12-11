@@ -33,6 +33,8 @@ class TerminalTabActionRunner {
     required this._onReconcileTabs,
     required this._onNotifyStatus,
     required this._emitEvent,
+    this._onTabCloseStarted,
+    this._onTabCloseRolledBack,
   });
 
   final TerminalOptimisticCwdTracker _cwdTracker;
@@ -56,6 +58,8 @@ class TerminalTabActionRunner {
   final VoidCallback _onReconcileTabs;
   final VoidCallback _onNotifyStatus;
   final void Function(String kind, Map<String, Object?> fields) _emitEvent;
+  final void Function(String tabId)? _onTabCloseStarted;
+  final void Function(String tabId)? _onTabCloseRolledBack;
 
   // Bumped on every optimistic tab mutation (select / close / new), so a state
   // poll that left before it cannot write the pre-mutation tab list back.
@@ -68,6 +72,7 @@ class TerminalTabActionRunner {
   // reply replaces them.
   int _pendingTabSeq = 0;
   List<TerminalTab>? _preOptimisticTabs;
+  final List<String> _optimisticClosedTabIds = <String>[];
   String? _tabActionFailure;
 
   int get mutationEpoch => _tabMutationEpoch;
@@ -90,6 +95,7 @@ class TerminalTabActionRunner {
     _tabMutationEpoch += 1;
     _inFlightTabActions = 0;
     _preOptimisticTabs = null;
+    _optimisticClosedTabIds.clear();
     _cwdTracker.clearPreOptimisticCwd();
   }
 
@@ -231,6 +237,7 @@ class TerminalTabActionRunner {
     }
     final hadSwitch = _switchTracker.clear(notify: false);
     if (index >= 0) {
+      _optimisticClosedTabIds.add(id);
       final result = buildOptimisticCloseTabList(liveTabs, index);
       if (result.closedWasActive) {
         _cwdTracker.clearPreserveOptimisticCwdOnEmpty();
@@ -242,6 +249,7 @@ class TerminalTabActionRunner {
         }
       }
       _setOptimisticTabs(result.remaining);
+      _onTabCloseStarted?.call(id);
     } else if (hadSwitch) {
       _onNotifyStatus();
     }
@@ -320,6 +328,11 @@ class TerminalTabActionRunner {
         if (rollback != null) {
           _setLiveTabs(rollback);
         }
+        final rolledBackCloses = List<String>.of(_optimisticClosedTabIds);
+        _optimisticClosedTabIds.clear();
+        for (final closedId in rolledBackCloses) {
+          _onTabCloseRolledBack?.call(closedId);
+        }
         _cwdTracker.rollbackOptimisticCwd();
         if (!silentFailure) {
           _reportFailure(
@@ -337,6 +350,7 @@ class TerminalTabActionRunner {
     }
     if (last) {
       _preOptimisticTabs = null;
+      _optimisticClosedTabIds.clear();
       _cwdTracker.clearOptimisticSnapshots();
     }
     _applyState(state, applyTabs: last);
