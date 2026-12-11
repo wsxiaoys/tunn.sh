@@ -1,19 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
@@ -25,138 +21,21 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_p
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:vt/vt.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
 
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
-
-class _MutableSftp implements SftpSession {
-  _MutableSftp({required this.home, required this.tree, required this.files});
-
-  final String home;
-  final Map<String, List<SftpEntry>> tree;
-  final Map<String, Uint8List> files;
-  Completer<Uint8List>? readGate;
-
-  @override
-  Future<String> resolve(String path) async => path == '.' ? home : path;
-
-  @override
-  Future<List<SftpEntry>> list(String path) async =>
-      tree[path] ?? const <SftpEntry>[];
-
-  @override
-  Future<Uint8List> read(
-    String path, {
-    void Function(int bytesRead, int? total)? onProgress,
-  }) async {
-    final gate = readGate;
-    if (gate != null) {
-      readGate = null;
-      return gate.future;
-    }
-    final bytes = files[path];
-    if (bytes == null) {
-      throw StateError('Missing file: $path');
-    }
-    return bytes;
-  }
-
-  @override
-  Future<int> readToFile(
-    String path,
-    String localPath, {
-    int? maxBytes,
-    void Function(int bytesRead, int? total)? onProgress,
-    bool Function()? isCancelled,
-  }) async {
-    if (isCancelled?.call() == true) {
-      throw const SftpDownloadCancelledException();
-    }
-    final bytes = files[path];
-    if (bytes == null) {
-      throw StateError('Missing file: $path');
-    }
-    if (maxBytes != null && bytes.length > maxBytes) {
-      throw SftpFileTooLargeException(
-        bytesRead: bytes.length,
-        maxBytes: maxBytes,
-      );
-    }
-    final localFile = File(localPath);
-    await localFile.parent.create(recursive: true);
-    await localFile.writeAsBytes(bytes, flush: true);
-    onProgress?.call(bytes.length, bytes.length);
-    return bytes.length;
-  }
-
-  @override
-  Future<SftpEntry?> stat(String path) async => null;
-
-  @override
-  Future<void> write(
-    String path,
-    Stream<Uint8List> data,
-    int length, {
-    void Function(int bytesSent)? onProgress,
-  }) async {}
-
-  @override
-  Future<void> makeDirectory(String path) async {}
-
-  @override
-  Future<void> delete(SftpEntry entry) async {}
-
-  @override
-  Future<void> rename(String from, String to) async {}
-
-  @override
-  Future<void> close() async {}
-}
-
-class _AuxTerminalSession extends TrackableTerminalSession
-    implements SshSessionAux {
+class _AuxTerminalSession extends ControllableAuxSession {
   _AuxTerminalSession({
-    required this.sftp,
-    required this.cwd,
-    this.execResults = const {},
-  });
+    required SftpSession sftp,
+    required String cwd,
+    super.execResults,
+  }) : super(
+         sftpSession: sftp,
+         state: TermState(cwd: cwd),
+         updateStateOnSelect: false,
+       );
 
-  final SftpSession sftp;
-  final String cwd;
-  final Map<String, ExecOutput> execResults;
   Completer<ExecOutput>? execGate;
-
-  @override
-  Future<TermState?> fetchState() async => TermState(cwd: cwd);
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async => TermState(cwd: this.cwd);
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {}
 
   @override
   Future<ExecOutput> exec(
@@ -168,28 +47,7 @@ class _AuxTerminalSession extends TrackableTerminalSession
       execGate = null;
       return gate.future;
     }
-    return execResults[command] ??
-        const ExecOutput(stdout: '', stderr: '', exitCode: 0);
-  }
-
-  @override
-  Future<SftpSession> openSftp() async => sftp;
-}
-
-class _MapTerminalRepository implements SshTerminalRepository {
-  _MapTerminalRepository(this._sessionsByHostId);
-
-  final Map<String, SshTerminalSession> _sessionsByHostId;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    return _sessionsByHostId[host.id] ?? TrackableTerminalSession();
+    return super.exec(command, timeout: timeout);
   }
 }
 
@@ -230,15 +88,8 @@ String _longMarkdown(String marker) {
 }
 
 void main() {
-  late WakelockPlusPlatformInterface prevWakelock;
-
   setUp(() {
-    prevWakelock = WakelockPlusPlatformInterface.instance;
-    WakelockPlusPlatformInterface.instance = _NoopWakelock();
-  });
-
-  tearDown(() {
-    WakelockPlusPlatformInterface.instance = prevWakelock;
+    addTearDown(installNoopWakelock());
   });
 
   Future<
@@ -254,7 +105,7 @@ void main() {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
-      _MapTerminalRepository(sessions),
+      MapTerminalRepository(sessions, fallback: (_) => TrackableTerminalSession()),
     );
     addTearDown(workspace.dispose);
     workspace.open(buildHost(initialHostId));
@@ -289,7 +140,10 @@ void main() {
   testWidgets(
     'minimizes Markdown viewer with scrollOffset & showSource, restores from cache, and refreshes in background',
     (tester) async {
-      final sftp = _MutableSftp(
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        
         home: '/home/u',
         tree: {
           '/home/u/repo': [_file('/home/u/repo/README.md', 'README.md')],
@@ -398,7 +252,10 @@ void main() {
   testWidgets(
     'multiple floated items render side-by-side with 1-tap restore, per-card close, and switcher via long-press',
     (tester) async {
-      final sftp = _MutableSftp(
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        
         home: '/home/u',
         tree: {
           '/home/u/repo': [
@@ -611,15 +468,17 @@ void main() {
   );
 
   testWidgets('floating windows are strictly scoped per node', (tester) async {
-    final sftpA = _MutableSftp(
+    final sftpA = FakeSftpSession(
+      listMissingAsEmpty: true,
+      throwOnMissingFile: true,
       home: '/home/a',
       tree: {'/home/a': const []},
-      files: const {},
     );
-    final sftpB = _MutableSftp(
+    final sftpB = FakeSftpSession(
+      listMissingAsEmpty: true,
+      throwOnMissingFile: true,
       home: '/home/b',
       tree: {'/home/b': const []},
-      files: const {},
     );
     final env = await pumpPage(
       tester,
@@ -893,7 +752,10 @@ void main() {
   testWidgets(
     'silent refresh transitioning to binary clears stale cached text and hides text actions',
     (tester) async {
-      final sftp = _MutableSftp(
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        
         home: '/home/dev',
         tree: const {},
         files: {
@@ -933,7 +795,10 @@ void main() {
   testWidgets(
     'TerminalFileViewer header with Float button fits cleanly at 320px width',
     (tester) async {
-      final sftp = _MutableSftp(
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        
         home: '/home/dev',
         tree: const {},
         files: {
@@ -1111,7 +976,10 @@ void main() {
         for (var i = 0; i < 40; i++) '+new line v2 $i',
       ].join('\n');
 
-      final sftp = _MutableSftp(home: '/home/u', tree: {repo: []}, files: {});
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        home: '/home/u', tree: {repo: []}, files: {});
       final aux = _AuxTerminalSession(
         sftp: sftp,
         cwd: repo,
@@ -1237,7 +1105,10 @@ void main() {
   testWidgets(
     'restoring a floated file and pressing Back keeps it in the floating dock',
     (tester) async {
-      final sftp = _MutableSftp(
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        
         home: '/home/u',
         tree: {
           '/home/u/repo': [_file('/home/u/repo/README.md', 'README.md')],
@@ -1288,7 +1159,10 @@ void main() {
     (tester) async {
       const repo = '/home/u/repo';
       const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
-      final sftp = _MutableSftp(home: '/home/u', tree: {repo: []}, files: {});
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        home: '/home/u', tree: {repo: []}, files: {});
       final aux = _AuxTerminalSession(
         sftp: sftp,
         cwd: repo,

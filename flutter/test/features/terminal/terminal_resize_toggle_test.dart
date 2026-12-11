@@ -4,9 +4,6 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -15,75 +12,13 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:vt/vt.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
-
-class _ResizeTrackableSession extends TrackableTerminalSession
-    implements SshSessionAux {
-  final List<(int, int, int, int)> resizes = [];
-  int focusCount = 0;
-  int blurCount = 0;
-  int releaseSizeCount = 0;
-  TermState? nextState;
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {
-    resizes.add((columns, rows, pixelWidth, pixelHeight));
-  }
-
-  @override
-  Future<TermState?> fetchState() async => nextState;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async => null;
-
-  @override
-  Future<void> focus() async {
-    focusCount += 1;
-  }
-
-  @override
-  Future<void> blur() async {
-    blurCount += 1;
-  }
-
-  @override
-  Future<void> releaseSize() async {
-    releaseSizeCount += 1;
-  }
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 0);
-
-  @override
-  Future<SftpSession> openSftp() => throw UnimplementedError();
-}
 
 class _RecordingTerminalRepository implements SshTerminalRepository {
   _RecordingTerminalRepository(this.session);
 
-  final _ResizeTrackableSession session;
+  final ControllableAuxSession session;
   final List<({int columns, int rows, bool keepSize})> connectSizes = [];
 
   @override
@@ -100,22 +35,15 @@ class _RecordingTerminalRepository implements SshTerminalRepository {
 }
 
 void main() {
-  late WakelockPlusPlatformInterface prevWakelock;
-
   setUp(() {
-    prevWakelock = WakelockPlusPlatformInterface.instance;
-    WakelockPlusPlatformInterface.instance = _NoopWakelock();
-  });
-
-  tearDown(() {
-    WakelockPlusPlatformInterface.instance = prevWakelock;
+    addTearDown(installNoopWakelock());
   });
 
   group('TerminalSessionController autoResize lock', () {
     test(
-      'connects with 120-col pty-req and sends no narrow window-change when autoResize is false',
+      'connects with 120-col pty-req, suppresses remote window-change while autoResize is false, and immediately fits when toggled true',
       () async {
-        final wire = _ResizeTrackableSession();
+        final wire = ControllableAuxSession();
         final repo = _RecordingTerminalRepository(wire);
         final controller = TerminalSessionController(
           host: buildHost('wide-node'),
@@ -134,14 +62,39 @@ void main() {
         expect(repo.connectSizes.single.columns, defaultLockedTerminalColumns);
         expect(repo.connectSizes.single.keepSize, isTrue);
         expect(wire.resizes, isEmpty);
+
+        // Suppresses remote window-change across viewport resize, flush,
+        // forceResize, and app resume while autoResize is false.
+        controller.handleViewportResize(44, 28, 780, 1200);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(wire.resizes, isEmpty);
+        expect(controller.terminal.cols, defaultLockedTerminalColumns);
+
+        controller.forceResize();
+        expect(wire.resizes, isEmpty);
+
+        await controller.handleAppResumed();
+        expect(wire.resizes, isEmpty);
+
+        // Record latest phone viewport while locked, then toggle back ON:
+        // must resize locally and dispatch immediately (no 250ms wait).
+        controller.handleViewportResize(45, 30, 780, 1200);
+        expect(wire.resizes, isEmpty);
+        expect(controller.terminal.cols, defaultLockedTerminalColumns);
+
+        controller.autoResize = true;
+        expect(controller.terminal.cols, 45);
+        expect(controller.terminal.rows, 30);
+        expect(wire.resizes, hasLength(1));
+        expect(wire.resizes.single, (45, 30, 780, 1200));
       },
     );
 
     test(
       'applies remote TermState cols/rows in non-fit mode without SSH resize, sends release_size on Fit ON -> OFF, and re-focuses on OFF -> ON',
       () async {
-        final wire = _ResizeTrackableSession()
-          ..nextState = const TermState(muxer: 'hc', cols: 180, rows: 48);
+        final wire = ControllableAuxSession()
+          ..state = const TermState(muxer: 'hc', cols: 180, rows: 48);
         final repo = _RecordingTerminalRepository(wire);
         final controller = TerminalSessionController(
           host: buildHost('wide-node'),
@@ -163,13 +116,13 @@ void main() {
         // Focus the session, record phone viewport, then toggle Fit OFF -> ON.
         controller.notifyFocus();
         await pumpEventQueue();
-        final focusBefore = wire.focusCount;
+        final focusBefore = wire.focusCalls;
         controller.handleViewportResize(45, 30, 780, 1200);
         controller.autoResize = true;
         await pumpEventQueue();
 
         expect(wire.resizes, [(45, 30, 780, 1200)]);
-        expect(wire.focusCount, greaterThan(focusBefore));
+        expect(wire.focusCalls, greaterThan(focusBefore));
 
         // Toggle Fit ON -> OFF: sends release_size and no SSH resize.
         wire.resizes.clear();
@@ -179,61 +132,6 @@ void main() {
         expect(wire.resizes, isEmpty);
       },
     );
-
-    test(
-      'suppresses remote window-change across viewport resize, flush, forceResize, and app resume while autoResize is false',
-      () async {
-        final wire = _ResizeTrackableSession();
-        final repo = _RecordingTerminalRepository(wire);
-        final controller = TerminalSessionController(
-          host: buildHost('wide-node'),
-          repository: repo,
-          autoResize: false,
-        );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        expect(wire.resizes, isEmpty);
-
-        controller.handleViewportResize(44, 28, 780, 1200);
-        await Future<void>.delayed(const Duration(milliseconds: 300));
-        expect(wire.resizes, isEmpty);
-        expect(controller.terminal.cols, defaultLockedTerminalColumns);
-
-        controller.forceResize();
-        expect(wire.resizes, isEmpty);
-
-        await controller.handleAppResumed();
-        expect(wire.resizes, isEmpty);
-      },
-    );
-
-    test(
-      'toggling autoResize from false -> true immediately fits and syncs remote PTY to phone viewport',
-      () async {
-        final wire = _ResizeTrackableSession();
-        final repo = _RecordingTerminalRepository(wire);
-        final controller = TerminalSessionController(
-          host: buildHost('wide-node'),
-          repository: repo,
-          autoResize: false,
-        );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        // Record phone viewport while locked.
-        controller.handleViewportResize(45, 30, 780, 1200);
-        expect(wire.resizes, isEmpty);
-        expect(controller.terminal.cols, defaultLockedTerminalColumns);
-
-        // Toggle back ON: must resize locally and dispatch immediately (no 250ms wait).
-        controller.autoResize = true;
-        expect(controller.terminal.cols, 45);
-        expect(controller.terminal.rows, 30);
-        expect(wire.resizes, hasLength(1));
-        expect(wire.resizes.single, (45, 30, 780, 1200));
-      },
-    );
   });
 
   group('TerminalPage header resize toggle & horizontal pan', () {
@@ -241,7 +139,7 @@ void main() {
       ThemeController themeController,
       TerminalWorkspaceController workspace,
       TerminalSessionController session,
-      _ResizeTrackableSession wire,
+      ControllableAuxSession wire,
       _RecordingTerminalRepository repo,
       ScrollController verticalScrollController,
     })> pumpPhoneTerminal(
@@ -258,7 +156,7 @@ void main() {
         ),
       );
       await themeController.load();
-      final wire = _ResizeTrackableSession();
+      final wire = ControllableAuxSession();
       final repo = _RecordingTerminalRepository(wire);
       final workspace = TerminalWorkspaceController(repo);
       workspace.setAutoResize(initialAutoResize);

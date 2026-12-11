@@ -1,47 +1,11 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
-import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../support/test_doubles.dart';
-
-class _FakeWatchHandle implements RoomWatchHandle {
-  final StreamController<String> controller = StreamController<String>();
-  bool stopped = false;
-
-  @override
-  Stream<String> get lines => controller.stream;
-
-  @override
-  void stop() {
-    stopped = true;
-    if (!controller.isClosed) {
-      unawaited(controller.close());
-    }
-  }
-}
-
-class _FakeWatchSource implements RoomWatchSource {
-  final List<_FakeWatchHandle> handles = <_FakeWatchHandle>[];
-  final List<String> relayHostKeys = <String>[];
-
-  @override
-  RoomWatchHandle start({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-    String relayHostKey = '',
-  }) {
-    relayHostKeys.add(relayHostKey);
-    final handle = _FakeWatchHandle();
-    handles.add(handle);
-    return handle;
-  }
-}
 
 void main() {
   Future<RoomController> readyRoomController() async {
@@ -62,7 +26,7 @@ void main() {
   test('starts once for same target and applies watched snapshots', () async {
     final roomController = await readyRoomController();
     addTearDown(roomController.dispose);
-    final source = _FakeWatchSource();
+    final source = FakeRoomWatchSource();
     var allowed = true;
 
     final coordinator = RoomWatchCoordinator(
@@ -100,7 +64,7 @@ void main() {
   test('reconnects with backoff on stream end and resets on valid line', () async {
     final roomController = await readyRoomController();
     addTearDown(roomController.dispose);
-    final source = _FakeWatchSource();
+    final source = FakeRoomWatchSource();
 
     final coordinator = RoomWatchCoordinator(
       roomController: roomController,
@@ -141,7 +105,7 @@ void main() {
   test('restarts watch when relayHostKey changes', () async {
     final roomController = await readyRoomController();
     addTearDown(roomController.dispose);
-    final source = _FakeWatchSource();
+    final source = FakeRoomWatchSource();
 
     final coordinator = RoomWatchCoordinator(
       roomController: roomController,

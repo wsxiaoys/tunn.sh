@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -71,7 +70,7 @@ Future<void> _pumpPanel(
 
 Future<void> _pumpViewer(
   WidgetTester tester, {
-  required _FakeSftp sftp,
+  required FakeSftpSession sftp,
   required String path,
   required String name,
 }) async {
@@ -99,7 +98,7 @@ void main() {
     testWidgets('starts at the terminal cwd and navigates in and back up', (
       tester,
     ) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/home/u',
         tree: {
           '/home/u': [
@@ -137,7 +136,7 @@ void main() {
     });
 
     testWidgets('toggles hidden dotfiles', (tester) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/home/u',
         tree: {
           '/home/u': [
@@ -160,7 +159,7 @@ void main() {
     testWidgets('inserts a shell-quoted path into the terminal', (
       tester,
     ) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/home/u',
         tree: {
           '/home/u': [_dir('/home/u/my project', 'my project')],
@@ -180,7 +179,7 @@ void main() {
     testWidgets('routes Insert path through onInsertPath when provided', (
       tester,
     ) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/home/u',
         tree: {
           '/home/u': [_dir('/home/u/my project', 'my project')],
@@ -202,7 +201,7 @@ void main() {
     testWidgets(
       'shows + Tab in Browse path bar for cwd-capable muxers and passes current folder',
       (tester) async {
-        final sftp = _FakeSftp(
+        final sftp = FakeSftpSession(throwOnMissingFile: true, 
           home: '/home/u',
           tree: {
             '/home/u': [_dir('/home/u/zealt', 'zealt')],
@@ -280,7 +279,7 @@ void main() {
     testWidgets('the hidden-files toggle lines up with the row actions', (
       tester,
     ) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/home/u',
         tree: {
           '/home/u': [_dir('/home/u/project', 'project')],
@@ -299,7 +298,7 @@ void main() {
     testWidgets(
       'keeps the shared sftp open across panel opens and closes, and closes it on dispose',
       (tester) async {
-        final sftp = _FakeSftp(
+        final sftp = FakeSftpSession(throwOnMissingFile: true, 
           home: '/home/u',
           tree: {
             '/home/u': [_file('/home/u/README.md', 'README.md')],
@@ -334,7 +333,7 @@ void main() {
       tester,
     ) async {
       const cwd = '/home/u';
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: cwd,
         tree: {
           cwd: [_dir('$cwd/src', 'src')],
@@ -363,7 +362,7 @@ void main() {
       tester,
     ) async {
       const cwd = '/home/u';
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: cwd,
         tree: {
           cwd: [_file('$cwd/README.md', 'README.md')],
@@ -388,7 +387,7 @@ void main() {
       tester,
     ) async {
       const cwd = '/repo';
-      final sftp = _FakeSftp(home: '/home/u', tree: {cwd: []});
+      final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/home/u', tree: {cwd: []});
       final session = _FakeFilesSession(
         sftp: sftp,
         cwdValue: cwd,
@@ -416,7 +415,7 @@ void main() {
       tester,
     ) async {
       const cwd = '/home/u';
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: cwd,
         tree: {
           cwd: [
@@ -451,7 +450,7 @@ void main() {
           ' M mod.txt\u0000'
           'A  add.txt\u0000'
           '?? new.txt\u0000';
-      final sftp = _FakeSftp(home: '/home/u', tree: {cwd: []});
+      final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/home/u', tree: {cwd: []});
       final session = _FakeFilesSession(
         sftp: sftp,
         cwdValue: cwd,
@@ -484,7 +483,7 @@ void main() {
     ) {
       const cwd = '/repo';
       return _FakeFilesSession(
-        sftp: _FakeSftp(home: cwd, tree: {cwd: []}),
+        sftp: FakeSftpSession(throwOnMissingFile: true, home: cwd, tree: {cwd: []}),
         cwdValue: cwd,
         execResults: {
           statusCmd(cwd): const ExecOutput(
@@ -572,7 +571,7 @@ void main() {
       tester,
     ) async {
       const cwd = '/tmp';
-      final sftp = _FakeSftp(home: '/tmp', tree: {cwd: []});
+      final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/tmp', tree: {cwd: []});
       final session = _FakeFilesSession(
         sftp: sftp,
         cwdValue: cwd,
@@ -593,7 +592,7 @@ void main() {
 
     testWidgets('shows git unavailable when exec fails', (tester) async {
       const cwd = '/repo';
-      final sftp = _FakeSftp(home: '/repo', tree: {cwd: []});
+      final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/repo', tree: {cwd: []});
       final session = _FakeFilesSession(
         sftp: sftp,
         cwdValue: cwd,
@@ -608,7 +607,7 @@ void main() {
 
     testWidgets('reports a clean working tree', (tester) async {
       const cwd = '/repo';
-      final sftp = _FakeSftp(home: '/repo', tree: {cwd: []});
+      final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/repo', tree: {cwd: []});
       final session = _FakeFilesSession(
         sftp: sftp,
         cwdValue: cwd,
@@ -633,7 +632,7 @@ void main() {
       tester,
     ) async {
       const cwd = '/home/u';
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: cwd,
         tree: {
           cwd: [
@@ -684,7 +683,7 @@ void main() {
 
     testWidgets('says so when the scan stopped early', (tester) async {
       const cwd = '/home/u/project';
-      final sftp = _FakeSftp(home: '/home/u', tree: {cwd: []});
+      final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/home/u', tree: {cwd: []});
       final session = _FakeFilesSession(
         sftp: sftp,
         cwdValue: cwd,
@@ -712,7 +711,7 @@ void main() {
 
   group('TerminalFileViewer', () {
     testWidgets('renders text with line numbers', (tester) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/f',
         tree: {
           '/f': [_file('/f/a.txt', 'a.txt', size: 8)],
@@ -729,7 +728,7 @@ void main() {
     });
 
     testWidgets('notices a binary file', (tester) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/f',
         tree: {
           '/f': [_file('/f/b.bin', 'b.bin', size: 4)],
@@ -745,7 +744,7 @@ void main() {
     });
 
     testWidgets('refuses a file larger than the preview limit', (tester) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/f',
         tree: {
           '/f': [_file('/f/big.bin', 'big.bin', size: previewMaxBytes + 1)],
@@ -767,7 +766,7 @@ void main() {
     tester,
   ) async {
     var opened = 0;
-    final sftp = _FakeSftp(home: '/home/u', tree: {'/home/u': []});
+    final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/home/u', tree: {'/home/u': []});
     final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
     addTearDown(session.dispose);
 
@@ -795,7 +794,7 @@ void main() {
     tester.view.devicePixelRatio = 3.0;
     addTearDown(tester.view.reset);
 
-    final sftp = _FakeSftp(
+    final sftp = FakeSftpSession(throwOnMissingFile: true, 
       home: '/home/u',
       tree: {
         '/home/u': [
@@ -829,7 +828,7 @@ void main() {
 
   group('recovery from a failed open', () {
     testWidgets('a failed open is retryable from Refresh', (tester) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/home/u',
         tree: {
           '/home/u': [_file('/home/u/README.md', 'README.md')],
@@ -856,7 +855,7 @@ void main() {
     });
 
     testWidgets('heals by itself when the session reconnects', (tester) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/home/u',
         tree: {
           '/home/u': [_file('/home/u/README.md', 'README.md')],
@@ -896,7 +895,7 @@ void main() {
     testWidgets(
       'auto-refreshes when connection completes while initial _init() is still in-flight',
       (tester) async {
-        final sftp = _FakeSftp(
+        final sftp = FakeSftpSession(throwOnMissingFile: true, 
           home: '/home/u',
           tree: {
             '/home/u': [_file('/home/u/README.md', 'README.md')],
@@ -935,7 +934,7 @@ void main() {
       'Changes tab auto-refreshes from pre-connect exec failure once connected',
       (tester) async {
         const cwd = '/home/u/project';
-        final sftp = _FakeSftp(home: '/home/u', tree: {cwd: []});
+        final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/home/u', tree: {cwd: []});
         final session = _FakeFilesSession(
           sftp: sftp,
           cwdValue: cwd,
@@ -972,7 +971,7 @@ void main() {
     testWidgets(
       'auto-refreshes when linkReconnecting recovers from true to false while connected',
       (tester) async {
-        final sftp = _FakeSftp(
+        final sftp = FakeSftpSession(throwOnMissingFile: true, 
           home: '/home/u',
           tree: {
             '/home/u': [_file('/home/u/README.md', 'README.md')],
@@ -1004,7 +1003,7 @@ void main() {
     testWidgets('initialDirectory overrides session cwd in Browse tab', (
       tester,
     ) async {
-      final sftp = _FakeSftp(
+      final sftp = FakeSftpSession(throwOnMissingFile: true, 
         home: '/home/dev',
         tree: {
           '/home/dev': [_dir('/home/dev/project', 'project')],
@@ -1028,7 +1027,7 @@ void main() {
     testWidgets(
       'tapping a file pushes standalone viewer; Back and Float return to panel; Insert closes both',
       (tester) async {
-        final sftp = _FakeSftp(
+        final sftp = FakeSftpSession(throwOnMissingFile: true, 
           home: '/home/dev',
           tree: {
             '/home/dev/docs': [
@@ -1121,7 +1120,7 @@ void main() {
       (tester) async {
         const cwd = '/home/dev/repo';
         const change = GitChange(x: 'M', y: ' ', path: 'src/app.dart');
-        final sftp = _FakeSftp(home: '/home/dev', tree: {cwd: []});
+        final sftp = FakeSftpSession(throwOnMissingFile: true, home: '/home/dev', tree: {cwd: []});
         final session = _FakeFilesSession(
           sftp: sftp,
           cwdValue: cwd,
@@ -1179,7 +1178,7 @@ void main() {
       'TerminalFileViewerPage renders cached floated content before SFTP opens and silently refreshes',
       (tester) async {
         final gate = Completer<SftpSession>();
-        final sftp = _FakeSftp(
+        final sftp = FakeSftpSession(throwOnMissingFile: true, 
           home: '/home/dev',
           tree: {
             '/home/dev/docs': [_file('/home/dev/docs/guide.txt', 'guide.txt')],
@@ -1234,7 +1233,7 @@ void main() {
     testWidgets(
       'TerminalFileViewerPage fatal open error shows Back header and heals on reconnect',
       (tester) async {
-        final sftp = _FakeSftp(
+        final sftp = FakeSftpSession(throwOnMissingFile: true, 
           home: '/home/dev',
           tree: {
             '/home/dev/docs': [_file('/home/dev/docs/a.txt', 'a.txt')],
@@ -1277,7 +1276,7 @@ void main() {
     testWidgets(
       'TerminalFileViewerPage recovers on linkReconnecting recovery and in-flight reconnect',
       (tester) async {
-        final sftp = _FakeSftp(
+        final sftp = FakeSftpSession(throwOnMissingFile: true, 
           home: '/home/dev',
           tree: {
             '/home/dev/docs': [_file('/home/dev/docs/a.txt', 'a.txt')],
@@ -1450,118 +1449,4 @@ class _NoAuxFilesSession extends TerminalSessionController {
 
   @override
   String? get cwd => cwdValue;
-}
-
-class _FakeSftp implements SftpSession {
-  _FakeSftp({required this.home, required this.tree, this.files = const {}});
-
-  final String home;
-  final Map<String, List<SftpEntry>> tree;
-  final Map<String, Uint8List> files;
-  final List<String> listed = <String>[];
-  int closeCount = 0;
-
-  @override
-  Future<List<SftpEntry>> list(String path) async {
-    listed.add(path);
-    final entries = tree[path];
-    if (entries == null) {
-      throw StateError('No such directory: $path');
-    }
-    return List.of(entries);
-  }
-
-  @override
-  Future<SftpEntry?> stat(String path) async {
-    if (tree.containsKey(path)) {
-      return SftpEntry(
-        name: path == '/' ? '/' : path.split('/').last,
-        path: path,
-        kind: SftpEntryKind.directory,
-      );
-    }
-    for (final entries in tree.values) {
-      for (final entry in entries) {
-        if (entry.path == path) {
-          return entry;
-        }
-      }
-    }
-    final bytes = files[path];
-    if (bytes != null) {
-      return SftpEntry(
-        name: path == '/' ? '/' : path.split('/').last,
-        path: path,
-        kind: SftpEntryKind.file,
-        size: bytes.length,
-      );
-    }
-    return null;
-  }
-
-  @override
-  Future<String> resolve(String path) async => path == '.' ? home : path;
-
-  @override
-  Future<Uint8List> read(
-    String path, {
-    void Function(int bytesRead, int? total)? onProgress,
-  }) async {
-    final bytes = files[path];
-    if (bytes == null) {
-      throw StateError('No such file: $path');
-    }
-    onProgress?.call(bytes.length, bytes.length);
-    return bytes;
-  }
-
-  @override
-  Future<int> readToFile(
-    String path,
-    String localPath, {
-    int? maxBytes,
-    void Function(int bytesRead, int? total)? onProgress,
-    bool Function()? isCancelled,
-  }) async {
-    if (isCancelled?.call() == true) {
-      throw const SftpDownloadCancelledException();
-    }
-    final bytes = files[path];
-    if (bytes == null) {
-      throw StateError('No such file: $path');
-    }
-    if (maxBytes != null && bytes.length > maxBytes) {
-      throw SftpFileTooLargeException(
-        bytesRead: bytes.length,
-        maxBytes: maxBytes,
-      );
-    }
-    final localFile = File(localPath);
-    await localFile.parent.create(recursive: true);
-    await localFile.writeAsBytes(bytes, flush: true);
-    onProgress?.call(bytes.length, bytes.length);
-    return bytes.length;
-  }
-
-  @override
-  Future<void> write(
-    String path,
-    Stream<Uint8List> data,
-    int length, {
-    void Function(int bytesSent)? onProgress,
-  }) async {}
-
-  @override
-  Future<void> makeDirectory(String path) async {}
-
-  @override
-  Future<void> rename(String from, String to) async {}
-
-  @override
-  Future<void> delete(SftpEntry entry) async {}
-
-  @override
-  Future<void> close() async {
-    closeCount += 1;
-  }
 }

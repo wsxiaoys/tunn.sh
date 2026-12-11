@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
-import 'package:tunn_app/core/native/tunn_socks_library.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
@@ -23,63 +22,13 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 
 import '../support/test_doubles.dart';
 
-/// A [TunnSocksBackend] with no native library behind it: it records every
-/// bridge call and reports success.
-class _FakeSocksBackend implements TunnSocksBackend {
-  final List<Map<String, String>> starts = <Map<String, String>>[];
-  final List<String> updates = <String>[];
-  final List<String> resets = <String>[];
-  final List<String> stops = <String>[];
-
-  /// The reply `start` returns; tests can override it to simulate a new
-  /// loopback port after a stop/restart cycle.
-  String startReply = '{"addr":"127.0.0.1:54321","user":"u","pass":"p"}';
-
-  /// The reply `reset` returns; a test sets it to a new `addr` to drive a
-  /// re-bind on a foreground resume.
-  String resetReply = '{"ok":true}';
-
-  @override
-  String start({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String nodesJson,
-  }) {
-    starts.add({
-      'relay': relay,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-      'nodesJson': nodesJson,
-    });
-    return startReply;
-  }
-
-  @override
-  String updateNodes(String addr, String nodesJson) {
-    updates.add(nodesJson);
-    return '{"ok":true}';
-  }
-
-  @override
-  String reset(String addr) {
-    resets.add(addr);
-    return resetReply;
-  }
-
-  @override
-  void stop(String addr) => stops.add(addr);
-}
-
 void main() {
-  late _FakeSocksBackend backend;
+  late FakeSocksBackend backend;
   late TunnSocksProxy proxy;
   late FakeRoomClient client;
 
   setUp(() {
-    backend = _FakeSocksBackend();
+    backend = FakeSocksBackend();
     proxy = TunnSocksProxy(backend);
     client = FakeRoomClient(
       info: const RoomInfo(
@@ -246,8 +195,8 @@ void main() {
     await controller.refresh();
     await tester.pump();
 
-    expect(backend.updates, hasLength(1));
-    expect(backend.updates.single, contains('gpu'));
+    expect(backend.updatedNodes, hasLength(1));
+    expect(backend.updatedNodes.single, contains('gpu'));
   });
 
   testWidgets('a foreground resume resets the proxy pool', (tester) async {
@@ -312,7 +261,7 @@ void main() {
     controller.showOnboarding();
     await settle(tester);
 
-    expect(backend.stops, ['127.0.0.1:54321']);
+    expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
     expect(proxy.isRunning, isFalse);
   });
 
@@ -327,7 +276,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
 
-    expect(backend.stops, ['127.0.0.1:54321']);
+    expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
     expect(proxy.isRunning, isFalse);
   });
 
@@ -456,7 +405,7 @@ void main() {
     // Sessions and tabs are gone, the proxy is stopped, and the shell is back
     // on onboarding.
     expect(workspace.sessions, isEmpty);
-    expect(backend.stops, ['127.0.0.1:54321']);
+    expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
     expect(proxy.isRunning, isFalse);
     expect(controller.status, RoomStatus.needsSetup);
     expect(find.text('Pair with your room'), findsOneWidget);

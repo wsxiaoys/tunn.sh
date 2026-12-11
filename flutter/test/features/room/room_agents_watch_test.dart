@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
 import 'dart:isolate';
 
 import 'package:flutter/material.dart';
@@ -8,7 +7,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
@@ -99,85 +97,6 @@ class _FakeRoomWatchSource extends FakeRoomWatchSource {
       relayHostKey: relayHostKey,
     );
   }
-}
-
-class _WatchOnlyBackend implements TunnDialBackend {
-  _WatchOnlyBackend(this.watchStartReply);
-
-  final String watchStartReply;
-  final List<String> stops = [];
-  int startCalls = 0;
-
-  @override
-  String roomWatchStart({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required int port,
-    required Pointer<Void> dartApi,
-  }) {
-    startCalls += 1;
-    return watchStartReply;
-  }
-
-  @override
-  void roomWatchStop(String id) {
-    stops.add(id);
-  }
-
-  @override
-  String start({
-    required String relay,
-    required String target,
-    required String port,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required int dartPort,
-    required Pointer<Void> dartApi,
-  }) => throw UnimplementedError();
-
-  @override
-  int write(String id, Uint8List data) => throw UnimplementedError();
-
-  @override
-  void stop(String id) => throw UnimplementedError();
-
-  @override
-  void probe(String id) => throw UnimplementedError();
-
-  @override
-  String netcheck(String relay) => throw UnimplementedError();
-
-  @override
-  String roomInfo({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) => throw UnimplementedError();
-
-  @override
-  String relayExec({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String cmd,
-  }) => throw UnimplementedError();
-
-  @override
-  String ping({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) => throw UnimplementedError();
-
-  @override
-  String resetRelay() => '{"ok":true}';
 }
 
 void main() {
@@ -368,7 +287,7 @@ void main() {
   testWidgets(
     'terminal {"error":...} on NativeRoomWatch tears down handle so refresh restarts watch',
     (tester) async {
-      final backend = _WatchOnlyBackend('{"id":"w1"}');
+      final backend = FakeTunnDialBackend('{}');
       final ports = <ReceivePort>[];
       final nativeWatch = NativeRoomWatch(
         backend,
@@ -388,7 +307,7 @@ void main() {
         roomWatch: nativeWatch,
       );
 
-      expect(backend.startCalls, 1);
+      expect(backend.roomWatchStarts.length, 1);
       expect(ports, hasLength(1));
 
       // Deliver a valid snapshot, then a terminal {"error":...} line on the
@@ -428,7 +347,7 @@ void main() {
       // restarts a fresh watch instead of early-returning on a dead handle.
       await controller.refresh();
       await tester.pump();
-      expect(backend.startCalls, 2);
+      expect(backend.roomWatchStarts.length, 2);
       expect(ports, hasLength(2));
     },
   );
@@ -846,23 +765,26 @@ void main() {
     );
 
     test('calls roomWatchStart and idempotent roomWatchStop', () {
-      final backend = _WatchOnlyBackend('{"id":"w7"}');
+      final backend = FakeTunnDialBackend('{}', roomWatchStartReply: '{"id":"w7"}');
       final watch = NativeRoomWatch(backend);
 
       final handle = watch.start(
         relay: const RelayConfig(),
         identity: identity,
       );
-      expect(backend.startCalls, 1);
+      expect(backend.roomWatchStarts.length, 1);
 
       handle
         ..stop()
         ..stop();
-      expect(backend.stops, ['w7']);
+      expect(backend.roomWatchStops, ['w7']);
     });
 
     test('handles error start reply cleanly without leaking', () async {
-      final backend = _WatchOnlyBackend('{"error":"bad key"}');
+      final backend = FakeTunnDialBackend(
+        '{}',
+        roomWatchStartReply: '{"error":"bad key"}',
+      );
       final watch = NativeRoomWatch(backend);
 
       final handle = watch.start(
@@ -871,13 +793,13 @@ void main() {
       );
       expect(await handle.lines.toList(), isEmpty);
       handle.stop();
-      expect(backend.stops, isEmpty);
+      expect(backend.roomWatchStops, isEmpty);
     });
 
     test(
       'closes ReceivePort and lines stream on terminal error notice',
       () async {
-        final backend = _WatchOnlyBackend('{"id":"w9"}');
+        final backend = FakeTunnDialBackend('{}', roomWatchStartReply: '{"id":"w9"}');
         late ReceivePort port;
         final watch = NativeRoomWatch(
           backend,
@@ -899,7 +821,7 @@ void main() {
         ]);
         // Subsequent stop() after local teardown is a no-op.
         handle.stop();
-        expect(backend.stops, isEmpty);
+        expect(backend.roomWatchStops, isEmpty);
       },
     );
   });

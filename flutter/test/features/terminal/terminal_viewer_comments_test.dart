@@ -20,17 +20,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_vi
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
 
 const String _testRepo = '/home/u/repo';
 
@@ -789,15 +779,8 @@ Specific detail sentence here.
   });
 
   group('Float/restore persistence & TerminalPage end-to-end', () {
-    late WakelockPlusPlatformInterface prevWakelock;
-
     setUp(() {
-      prevWakelock = WakelockPlusPlatformInterface.instance;
-      WakelockPlusPlatformInterface.instance = _NoopWakelock();
-    });
-
-    tearDown(() {
-      WakelockPlusPlatformInterface.instance = prevWakelock;
+      addTearDown(installNoopWakelock());
     });
 
     Future<

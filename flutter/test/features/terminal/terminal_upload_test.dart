@@ -18,17 +18,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
 
 SftpEntry _entryNamed(String name) {
   return SftpEntry(name: name, path: '/x/$name', kind: SftpEntryKind.file);
@@ -199,7 +189,7 @@ _pumpUploadPage(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  WakelockPlusPlatformInterface.instance = _NoopWakelock();
+  installNoopWakelock();
 
   final fixedNow = DateTime(2026, 7, 4, 14, 35, 2);
   late Uint8List samplePng;

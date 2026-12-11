@@ -32,17 +32,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
 
 class _FnTerminalRepo implements SshTerminalRepository {
   _FnTerminalRepo(this._fn);
@@ -76,9 +66,7 @@ class _SlowWriteSftpRepo implements SftpRepository {
 
 void main() {
   setUp(() {
-    final prev = WakelockPlusPlatformInterface.instance;
-    WakelockPlusPlatformInterface.instance = _NoopWakelock();
-    addTearDown(() => WakelockPlusPlatformInterface.instance = prev);
+    addTearDown(installNoopWakelock());
   });
 
   group('Terminal loading unification', () {

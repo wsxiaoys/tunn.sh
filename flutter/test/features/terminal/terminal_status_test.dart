@@ -1,16 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
@@ -19,281 +15,374 @@ import '../../support/test_doubles.dart';
 
 void main() {
   group('TerminalSessionController status polling', () {
-    test('polls cwd and resolves the git branch', () async {
-      final session = _FakeAuxSession()..cwdValue = '/home/u/project';
-      session.execResults[gitCmd('/home/u/project', 'rev-parse --abbrev-ref HEAD')] =
-          const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
-      final controller = _controllerFor(session);
-      addTearDown(controller.dispose);
+    test('polls cwd and resolves the git branch', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()..cwdValue = '/home/u/project';
+        session.execResults[gitCmd('/home/u/project', 'rev-parse --abbrev-ref HEAD')] =
+            const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+        final controller = _controllerFor(session);
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await _settle();
-
-      expect(controller.cwd, '/home/u/project');
-      expect(controller.gitBranch, 'main');
-      expect(controller.status, TerminalConnectionStatus.connected);
+          expect(controller.cwd, '/home/u/project');
+          expect(controller.gitBranch, 'main');
+          expect(controller.status, TerminalConnectionStatus.connected);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('resolves a detached HEAD to its short commit', () async {
-      final session = _FakeAuxSession()..cwdValue = '/repo';
-      session.execResults[gitCmd('/repo', 'rev-parse --abbrev-ref HEAD')] =
-          const ExecOutput(stdout: 'HEAD\n', stderr: '', exitCode: 0);
-      session.execResults[gitCmd('/repo', 'rev-parse --short HEAD')] =
-          const ExecOutput(stdout: 'abc1234\n', stderr: '', exitCode: 0);
-      final controller = _controllerFor(session);
-      addTearDown(controller.dispose);
+    test('resolves a detached HEAD to its short commit', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()..cwdValue = '/repo';
+        session.execResults[gitCmd('/repo', 'rev-parse --abbrev-ref HEAD')] =
+            const ExecOutput(stdout: 'HEAD\n', stderr: '', exitCode: 0);
+        session.execResults[gitCmd('/repo', 'rev-parse --short HEAD')] =
+            const ExecOutput(stdout: 'abc1234\n', stderr: '', exitCode: 0);
+        final controller = _controllerFor(session);
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await _settle();
-
-      expect(controller.gitBranch, 'abc1234');
+          expect(controller.gitBranch, 'abc1234');
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('clears the branch silently when git fails', () async {
-      final session = _FakeAuxSession()..cwdValue = '/tmp';
-      session.execResults[gitCmd('/tmp', 'rev-parse --abbrev-ref HEAD')] =
-          const ExecOutput(
-            stdout: '',
-            stderr: 'fatal: not a git repository',
-            exitCode: 128,
+    test('clears the branch silently when git fails', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()..cwdValue = '/tmp';
+        session.execResults[gitCmd('/tmp', 'rev-parse --abbrev-ref HEAD')] =
+            const ExecOutput(
+              stdout: '',
+              stderr: 'fatal: not a git repository',
+              exitCode: 128,
+            );
+        final controller = _controllerFor(session);
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+
+          expect(controller.cwd, '/tmp');
+          expect(controller.gitBranch, isNull);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
+    });
+
+    test('polls node stats', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()
+          ..statsValue = const NodeStats(cpu: 20, mem: 55, disk: 70);
+        final controller = _controllerFor(session);
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+
+          expect(
+            controller.nodeStats,
+            const NodeStats(cpu: 20, mem: 55, disk: 70),
           );
-      final controller = _controllerFor(session);
-      addTearDown(controller.dispose);
-
-      await controller.connect();
-      await _settle();
-
-      expect(controller.cwd, '/tmp');
-      expect(controller.gitBranch, isNull);
+          expect(session.stateCalls, greaterThanOrEqualTo(1));
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('polls node stats', () async {
-      final session = _FakeAuxSession()
-        ..statsValue = const NodeStats(cpu: 20, mem: 55, disk: 70);
-      final controller = _controllerFor(session);
-      addTearDown(controller.dispose);
+    test('polls stats again on the interval', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()
+          ..statsValue = const NodeStats(cpu: 5, mem: 5, disk: 5);
+        final controller = _controllerFor(
+          session,
+          statePollInterval: const Duration(milliseconds: 25),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 120));
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await _settle();
-
-      expect(controller.nodeStats, const NodeStats(cpu: 20, mem: 55, disk: 70));
-      expect(session.stateCalls, greaterThanOrEqualTo(1));
+          expect(session.stateCalls, greaterThanOrEqualTo(2));
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('polls stats again on the interval', () async {
-      final session = _FakeAuxSession()
-        ..statsValue = const NodeStats(cpu: 5, mem: 5, disk: 5);
-      final controller = _controllerFor(
-        session,
-        statePollInterval: const Duration(milliseconds: 25),
-      );
-      addTearDown(controller.dispose);
+    test('refetches stats once after connect when cpu is unknown', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()
+          ..statsValue = const NodeStats(cpu: -1, mem: 30, disk: 40);
+        final controller = _controllerFor(
+          session,
+          statePollInterval: const Duration(seconds: 30),
+          cpuWarmupDelay: const Duration(milliseconds: 30),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 90));
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-
-      expect(session.stateCalls, greaterThanOrEqualTo(2));
+          expect(session.stateCalls, greaterThanOrEqualTo(2));
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('refetches stats once after connect when cpu is unknown', () async {
-      final session = _FakeAuxSession()
-        ..statsValue = const NodeStats(cpu: -1, mem: 30, disk: 40);
-      final controller = _controllerFor(
-        session,
-        statePollInterval: const Duration(seconds: 30),
-        cpuWarmupDelay: const Duration(milliseconds: 30),
-      );
-      addTearDown(controller.dispose);
+    test('clears status and stops polling on disconnect', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()
+          ..cwdValue = '/home/u'
+          ..statsValue = const NodeStats(cpu: 10, mem: 20, disk: 30);
+        final controller = _controllerFor(
+          session,
+          statePollInterval: const Duration(milliseconds: 20),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          expect(controller.cwd, '/home/u');
 
-      await controller.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 90));
+          unawaited(controller.disconnect());
+          async.flushMicrotasks();
+          expect(controller.cwd, isNull);
+          expect(controller.gitBranch, isNull);
+          expect(controller.nodeStats, isNull);
 
-      expect(session.stateCalls, greaterThanOrEqualTo(2));
+          final stateCalls = session.stateCalls;
+          async.elapse(const Duration(milliseconds: 80));
+          async.flushMicrotasks();
+          expect(session.stateCalls, stateCalls);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('clears status and stops polling on disconnect', () async {
-      final session = _FakeAuxSession()
-        ..cwdValue = '/home/u'
-        ..statsValue = const NodeStats(cpu: 10, mem: 20, disk: 30);
-      final controller = _controllerFor(
-        session,
-        statePollInterval: const Duration(milliseconds: 20),
-      );
-      addTearDown(controller.dispose);
+    test('a session without aux capabilities polls nothing', () {
+      fakeAsync((async) {
+        final controller = TerminalSessionController(
+          host: buildHost('plain'),
+          repository: ImmediateTerminalRepository(TrackableTerminalSession()),
+          statePollInterval: const Duration(milliseconds: 20),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          async.elapse(const Duration(milliseconds: 60));
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await _settle();
-      expect(controller.cwd, '/home/u');
-
-      await controller.disconnect();
-      expect(controller.cwd, isNull);
-      expect(controller.gitBranch, isNull);
-      expect(controller.nodeStats, isNull);
-
-      final stateCalls = session.stateCalls;
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(session.stateCalls, stateCalls);
+          expect(controller.cwd, isNull);
+          expect(controller.nodeStats, isNull);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('a session without aux capabilities polls nothing', () async {
-      final controller = TerminalSessionController(
-        host: buildHost('plain'),
-        repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-        statePollInterval: const Duration(milliseconds: 20),
-      );
-      addTearDown(controller.dispose);
+    test('exposes the muxer and its tabs from the state poll', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()
+          ..muxer = 'zellij'
+          ..tabs = const [
+            TerminalTab(id: '@1', title: 'vim', active: true),
+            TerminalTab(id: '@2', title: 'zsh'),
+          ];
+        final controller = _controllerFor(session);
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-
-      expect(controller.cwd, isNull);
-      expect(controller.nodeStats, isNull);
+          expect(controller.muxer, 'zellij');
+          expect(controller.hasTabs, isTrue);
+          expect(controller.tabs.map((tab) => tab.id), ['@1', '@2']);
+          expect(controller.activeTab?.id, '@1');
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('exposes the muxer and its tabs from the state poll', () async {
-      final session = _FakeAuxSession()
-        ..muxer = 'zellij'
-        ..tabs = const [
-          TerminalTab(id: '@1', title: 'vim', active: true),
-          TerminalTab(id: '@2', title: 'zsh'),
-        ];
-      final controller = _controllerFor(session);
-      addTearDown(controller.dispose);
+    test('a plain shell has no tabs', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()..cwdValue = '/home/u';
+        final controller = _controllerFor(session);
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await _settle();
-
-      expect(controller.muxer, 'zellij');
-      expect(controller.hasTabs, isTrue);
-      expect(controller.tabs.map((tab) => tab.id), ['@1', '@2']);
-      expect(controller.activeTab?.id, '@1');
+          expect(controller.muxer, isEmpty);
+          expect(controller.hasTabs, isFalse);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('a plain shell has no tabs', () async {
-      final session = _FakeAuxSession()..cwdValue = '/home/u';
-      final controller = _controllerFor(session);
-      addTearDown(controller.dispose);
+    test('hasBackgroundBlockedTab ignores the active tab', () {
+      fakeAsync((async) {
+        const blocked = AgentStatus(state: AgentState.blocked);
+        final session = _FakeAuxSession()
+          ..muxer = 'herdr'
+          ..tabs = const [
+            TerminalTab(id: '1', title: 'a', active: true, status: blocked),
+            TerminalTab(
+              id: '2',
+              title: 'b',
+              status: AgentStatus(state: AgentState.working),
+            ),
+          ];
+        final controller = _controllerFor(
+          session,
+          statePollInterval: const Duration(seconds: 30),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      await controller.connect();
-      await _settle();
-
-      expect(controller.muxer, isEmpty);
-      expect(controller.hasTabs, isFalse);
+          expect(controller.hasBackgroundBlockedTab, isFalse);
+          // Focusing the other tab leaves the blocked one in the background.
+          expect(_resolve(async, controller.selectTab('2')), isTrue);
+          expect(controller.tabs.first.status, blocked);
+          expect(controller.hasBackgroundBlockedTab, isTrue);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('hasBackgroundBlockedTab ignores the active tab', () async {
-      const blocked = AgentStatus(state: AgentState.blocked);
-      final session = _FakeAuxSession()
-        ..muxer = 'herdr'
-        ..tabs = const [
-          TerminalTab(id: '1', title: 'a', active: true, status: blocked),
-          TerminalTab(
-            id: '2',
-            title: 'b',
-            status: AgentStatus(state: AgentState.working),
-          ),
-        ];
-      final controller = _controllerFor(
-        session,
-        statePollInterval: const Duration(seconds: 30),
-      );
-      addTearDown(controller.dispose);
-      await controller.connect();
-      await _settle();
+    test('selectTab / newTab / closeTab apply the returned state', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()
+          ..muxer = 'herdr'
+          ..tabs = const [
+            TerminalTab(
+              id: '1',
+              title: 'agents',
+              workspace: 'web',
+              active: true,
+            ),
+            TerminalTab(id: '2', title: 'logs', workspace: 'web'),
+          ];
+        final controller = _controllerFor(
+          session,
+          statePollInterval: const Duration(seconds: 30),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      expect(controller.hasBackgroundBlockedTab, isFalse);
-      // Focusing the other tab leaves the blocked one in the background.
-      expect(await controller.selectTab('2'), isTrue);
-      expect(controller.tabs.first.status, blocked);
-      expect(controller.hasBackgroundBlockedTab, isTrue);
+          expect(_resolve(async, controller.selectTab('2')), isTrue);
+          expect(controller.activeTab?.id, '2');
+
+          expect(_resolve(async, controller.newTab()), isTrue);
+          expect(
+            session.tabCalls.last,
+            (TerminalTabAction.newTab, null, null, null),
+          );
+          expect(controller.tabs.length, 3);
+          expect(controller.activeTab?.id, '3');
+
+          // A harness and cwd ride the same request.
+          expect(
+            _resolve(
+              async,
+              controller.newTab(
+                cwd: '/work/web',
+                harness: 'claude',
+              ),
+            ),
+            isTrue,
+          );
+          expect(
+            session.tabCalls.last,
+            (TerminalTabAction.newTab, null, '/work/web', 'claude'),
+          );
+
+          expect(_resolve(async, controller.closeTab('1')), isTrue);
+          expect(controller.tabs.map((tab) => tab.id), ['2', '3', '4']);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('selectTab / newTab / closeTab apply the returned state', () async {
-      final session = _FakeAuxSession()
-        ..muxer = 'herdr'
-        ..tabs = const [
-          TerminalTab(id: '1', title: 'agents', workspace: 'web', active: true),
-          TerminalTab(id: '2', title: 'logs', workspace: 'web'),
-        ];
-      final controller = _controllerFor(
-        session,
-        statePollInterval: const Duration(seconds: 30),
-      );
-      addTearDown(controller.dispose);
-      await controller.connect();
-      await _settle();
+    test('selectAdjacentTab moves one step and stops at the ends', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()
+          ..muxer = 'zellij'
+          ..tabs = const [
+            TerminalTab(id: '0', title: 'a', active: true),
+            TerminalTab(id: '1', title: 'b'),
+          ];
+        final controller = _controllerFor(
+          session,
+          statePollInterval: const Duration(seconds: 30),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      expect(await controller.selectTab('2'), isTrue);
-      expect(controller.activeTab?.id, '2');
-
-      expect(await controller.newTab(), isTrue);
-      expect(
-        session.tabCalls.last,
-        (TerminalTabAction.newTab, null, null, null),
-      );
-      expect(controller.tabs.length, 3);
-      expect(controller.activeTab?.id, '3');
-
-      // A harness and cwd ride the same request.
-      expect(
-        await controller.newTab(
-          cwd: '/work/web',
-          harness: 'claude',
-        ),
-        isTrue,
-      );
-      expect(
-        session.tabCalls.last,
-        (TerminalTabAction.newTab, null, '/work/web', 'claude'),
-      );
-
-      expect(await controller.closeTab('1'), isTrue);
-      expect(controller.tabs.map((tab) => tab.id), ['2', '3', '4']);
+          expect(_resolve(async, controller.selectAdjacentTab(-1)), isFalse);
+          expect(_resolve(async, controller.selectAdjacentTab(1)), isTrue);
+          expect(controller.activeTab?.id, '1');
+          expect(_resolve(async, controller.selectAdjacentTab(1)), isFalse);
+          expect(session.tabCalls, [
+            (TerminalTabAction.select, '1', null, null),
+          ]);
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
-    test('selectAdjacentTab moves one step and stops at the ends', () async {
-      final session = _FakeAuxSession()
-        ..muxer = 'zellij'
-        ..tabs = const [
-          TerminalTab(id: '0', title: 'a', active: true),
-          TerminalTab(id: '1', title: 'b'),
-        ];
-      final controller = _controllerFor(
-        session,
-        statePollInterval: const Duration(seconds: 30),
-      );
-      addTearDown(controller.dispose);
-      await controller.connect();
-      await _settle();
+    test('a refused select snaps the optimistic highlight back', () {
+      fakeAsync((async) {
+        final session = _FakeAuxSession()
+          ..muxer = 'zellij'
+          ..refuseTabs = true
+          ..tabs = const [
+            TerminalTab(id: '@1', title: 'a', active: true),
+            TerminalTab(id: '@2', title: 'b'),
+          ];
+        final controller = _controllerFor(
+          session,
+          statePollInterval: const Duration(seconds: 30),
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-      expect(await controller.selectAdjacentTab(-1), isFalse);
-      expect(await controller.selectAdjacentTab(1), isTrue);
-      expect(controller.activeTab?.id, '1');
-      expect(await controller.selectAdjacentTab(1), isFalse);
-      expect(session.tabCalls, [
-        (TerminalTabAction.select, '1', null, null),
-      ]);
-    });
-
-    test('a refused select snaps the optimistic highlight back', () async {
-      final session = _FakeAuxSession()
-        ..muxer = 'zellij'
-        ..refuseTabs = true
-        ..tabs = const [
-          TerminalTab(id: '@1', title: 'a', active: true),
-          TerminalTab(id: '@2', title: 'b'),
-        ];
-      final controller = _controllerFor(
-        session,
-        statePollInterval: const Duration(seconds: 30),
-      );
-      addTearDown(controller.dispose);
-      await controller.connect();
-      await _settle();
-
-      expect(await controller.selectTab('@2'), isFalse);
-      await _settle();
-      expect(controller.activeTab?.id, '@1');
+          expect(_resolve(async, controller.selectTab('@2')), isFalse);
+          async.flushMicrotasks();
+          expect(controller.activeTab?.id, '@1');
+        } finally {
+          controller.dispose();
+          async.flushMicrotasks();
+        }
+      });
     });
 
     test('exec and openSftp throw when not connected', () {
@@ -576,10 +665,42 @@ TerminalSessionController _controllerFor(
   );
 }
 
-Future<void> _settle() =>
-    Future<void>.delayed(const Duration(milliseconds: 20));
+T _resolve<T>(FakeAsync async, Future<T> future) {
+  late T value;
+  Object? error;
+  StackTrace? stack;
+  var done = false;
+  future.then(
+    (v) {
+      value = v;
+      done = true;
+    },
+    onError: (Object e, StackTrace s) {
+      error = e;
+      stack = s;
+      done = true;
+    },
+  );
+  async.flushMicrotasks();
+  if (!done) {
+    fail('Expected future to complete after flushing microtasks');
+  }
+  if (error != null) {
+    Error.throwWithStackTrace(error!, stack!);
+  }
+  return value;
+}
 
-class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
+class _FakeAuxSession extends ControllableAuxSession {
+  _FakeAuxSession()
+    : super(
+        defaultExecOutput: const ExecOutput(
+          stdout: '',
+          stderr: '',
+          exitCode: 1,
+        ),
+      );
+
   String? cwdValue;
   NodeStats? statsValue;
   String muxer = '';
@@ -587,10 +708,8 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
 
   /// Whether the node refuses every tab action (`{"error":...}`).
   bool refuseTabs = false;
-  final List<(TerminalTabAction, String?, String?, String?)> tabCalls = [];
-  final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
-  final List<String> commands = <String>[];
-  int stateCalls = 0;
+
+  int get stateCalls => fetchStateCalls;
 
   TermState get _state => TermState(
     cwd: cwdValue ?? '',
@@ -598,40 +717,11 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
     muxer: muxer,
     tabs: tabs,
   );
-  final Completer<void> _done = Completer<void>();
-
-  @override
-  Stream<List<int>> get stdout => const Stream.empty();
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> close() async {
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-  }
 
   @override
   Future<TermState?> fetchState() async {
-    stateCalls += 1;
-    return _state;
+    state = _state;
+    return super.fetchState();
   }
 
   @override
@@ -667,33 +757,6 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
         ];
     }
     return _state;
-  }
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async {
-    commands.add(command);
-    return execResults[command] ??
-        const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-  }
-
-  @override
-  Future<SftpSession> openSftp() async {
-    throw UnimplementedError();
   }
 }
 

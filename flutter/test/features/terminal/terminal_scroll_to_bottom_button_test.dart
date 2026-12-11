@@ -9,28 +9,11 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:vt/vt.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
 
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
-
 void main() {
-  late WakelockPlusPlatformInterface prevWakelock;
-
   setUp(() {
-    prevWakelock = WakelockPlusPlatformInterface.instance;
-    WakelockPlusPlatformInterface.instance = _NoopWakelock();
-  });
-
-  tearDown(() {
-    WakelockPlusPlatformInterface.instance = prevWakelock;
+    addTearDown(installNoopWakelock());
   });
 
   void writeSessionLines(

@@ -8,17 +8,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
-
 import '../../support/test_doubles.dart';
-
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
 
 void main() {
   void writeLines(
@@ -41,9 +31,7 @@ void main() {
     VtTerminalViewState viewState,
     TerminalSessionController session,
   })> pumpTerminalPage(WidgetTester tester) async {
-    final prevWakelock = WakelockPlusPlatformInterface.instance;
-    WakelockPlusPlatformInterface.instance = _NoopWakelock();
-    addTearDown(() => WakelockPlusPlatformInterface.instance = prevWakelock);
+    addTearDown(installNoopWakelock());
 
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();

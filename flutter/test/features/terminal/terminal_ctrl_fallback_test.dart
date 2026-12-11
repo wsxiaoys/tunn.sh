@@ -1,7 +1,3 @@
-import 'dart:async';
-import 'dart:convert';
-
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
@@ -11,12 +7,8 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
@@ -24,126 +16,14 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:vt/vt.dart';
-import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
 
-class _NoopWakelock extends WakelockPlusPlatformInterface {
-  @override
-  Future<void> toggle({required bool enable}) async {}
-
-  @override
-  Future<bool> get enabled async => false;
-}
-
-class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
-  _ControllableAuxSession({this.state, this.route});
-
-  TermState? state;
-  final ValueListenable<TunnelRoute?>? route;
-  bool failTabActions = false;
-  bool alive = true;
-  int fetchCalls = 0;
-  int resetBackoffCalls = 0;
-  int focusCalls = 0;
-  int blurCalls = 0;
-  final List<(TerminalTabAction, String?, String?, String?)> tabCalls = [];
-  final Completer<void> _done = Completer<void>();
-  final StreamController<List<int>> _stdout =
-      StreamController<List<int>>.broadcast();
-
-  void emitStdout(String text) {
-    if (!_stdout.isClosed) {
-      _stdout.add(utf8.encode(text));
-    }
-  }
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => route;
-
-  @override
-  bool get isAlive => alive && !_done.isCompleted;
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> close() async {
-    alive = false;
-    if (!_stdout.isClosed) {
-      await _stdout.close();
-    }
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-  }
-
-  @override
-  Future<TermState?> fetchState() async {
-    fetchCalls += 1;
-    return state;
-  }
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    tabCalls.add((action, id, cwd, harness));
-    if (failTabActions || state == null) {
-      return null;
-    }
-    return state;
-  }
-
-  @override
-  Future<void> focus() async {
-    focusCalls += 1;
-  }
-
-  @override
-  Future<void> blur() async {
-    blurCalls += 1;
-  }
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {
-    resetBackoffCalls += 1;
-  }
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-
-  @override
-  Future<SftpSession> openSftp() async => throw UnimplementedError();
-}
-
-class _RoamingControllableAuxSession extends _ControllableAuxSession
+class _RoamingControllableAuxSession extends ControllableAuxSession
     implements RoamingTerminalSession {
   _RoamingControllableAuxSession({super.state, super.route});
 
@@ -215,9 +95,7 @@ _pumpTerminalPage(
   bool connectBeforePump = false,
   Duration? postPumpDuration,
 }) async {
-  final previousWakelock = WakelockPlusPlatformInterface.instance;
-  WakelockPlusPlatformInterface.instance = _NoopWakelock();
-  addTearDown(() => WakelockPlusPlatformInterface.instance = previousWakelock);
+  addTearDown(installNoopWakelock());
 
   final workspace = TerminalWorkspaceController(repository);
   addTearDown(workspace.dispose);
@@ -265,7 +143,7 @@ void main() {
     testWidgets(
       'ctrl dead + snapshot agents renders [N], opens sheet with degraded notice, and surfaces failure on select/new/close',
       (tester) async {
-        final auxSession = _ControllableAuxSession();
+        final auxSession = ControllableAuxSession();
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
           repository: ImmediateTerminalRepository(auxSession),
@@ -417,7 +295,7 @@ void main() {
     testWidgets(
       'plain shell (no live muxer and empty snapshot) still hides [N] button',
       (tester) async {
-        final auxSession = _ControllableAuxSession(
+        final auxSession = ControllableAuxSession(
           state: const TermState(cwd: '/home/dev'),
         );
         final controller = TerminalSessionController(
@@ -457,7 +335,7 @@ void main() {
     test(
       'live TermState supersedes snapshot tabs and rolls back optimistic mutation when ctrl degrades later',
       () async {
-        final auxSession = _ControllableAuxSession();
+        final auxSession = ControllableAuxSession();
         final controller = TerminalSessionController(
           host: buildHost('workstation-b'),
           repository: ImmediateTerminalRepository(auxSession),
@@ -493,7 +371,7 @@ void main() {
 
         // Control channel degrades later -> optimistic newTab rolls back cleanly.
         auxSession.state = null;
-        auxSession.failTabActions = true;
+        auxSession.refuseTabActions = true;
         final created = await controller.newTab(harness: 'claude');
         await _flushAsync();
 
@@ -510,7 +388,7 @@ void main() {
     );
 
     test('TerminalWorkspaceController.syncRoomNodes updates open sessions', () async {
-      final auxSession = _ControllableAuxSession();
+      final auxSession = ControllableAuxSession();
       final workspace = TerminalWorkspaceController(
         ImmediateTerminalRepository(auxSession),
       );
@@ -567,7 +445,7 @@ void main() {
             ),
           ],
         );
-        final aux = _ControllableAuxSession(state: liveState);
+        final aux = ControllableAuxSession(state: liveState);
         final (:session, :theme, workspace: _) = await _pumpTerminalPage(
           tester,
           repository: ImmediateTerminalRepository(aux),
@@ -663,7 +541,7 @@ void main() {
           ),
         );
         addTearDown(route.dispose);
-        final aux = _ControllableAuxSession(route: route);
+        final aux = ControllableAuxSession(route: route);
         final (:session, :theme, workspace: _) = await _pumpTerminalPage(
           tester,
           repository: ImmediateTerminalRepository(aux),
@@ -723,7 +601,7 @@ void main() {
     testWidgets(
       'swiping TerminalTabSwipeDetector when ctrl is down shows SnackBar toast without writing to terminal buffer',
       (tester) async {
-        final aux = _ControllableAuxSession(
+        final aux = ControllableAuxSession(
           state: const TermState(
             cwd: '/repo/app',
             muxer: 'herdr',
@@ -744,7 +622,7 @@ void main() {
 
         // Degrade ctrl so swiping to the next tab fails.
         aux.state = null;
-        aux.failTabActions = true;
+        aux.refuseTabActions = true;
         session.refreshState();
         await tester.pump();
         await tester.pump();
@@ -772,10 +650,10 @@ void main() {
 
   group('Dynamic focus / blur signaling', () {
     test('controller guards redundant focus/blur and re-sends focus after reconnect', () async {
-      final first = _ControllableAuxSession(
+      final first = ControllableAuxSession(
         state: const TermState(cwd: '/repo', muxer: 'herdr'),
       );
-      final second = _ControllableAuxSession(
+      final second = ControllableAuxSession(
         state: const TermState(cwd: '/repo', muxer: 'herdr'),
       );
       var connectCount = 0;
@@ -829,10 +707,10 @@ void main() {
     });
 
     test('workspace switching blurs previous session and focuses active session', () async {
-      final sessionA = _ControllableAuxSession(
+      final sessionA = ControllableAuxSession(
         state: const TermState(cwd: '/a'),
       );
-      final sessionB = _ControllableAuxSession(
+      final sessionB = ControllableAuxSession(
         state: const TermState(cwd: '/b'),
       );
       final repo = CountingTerminalRepository(
@@ -860,7 +738,7 @@ void main() {
     });
 
     test('AppResumeCoordinator wires inactive/paused -> blur and resumed -> focus', () async {
-      final aux = _ControllableAuxSession(state: const TermState(cwd: '/repo'));
+      final aux = ControllableAuxSession(state: const TermState(cwd: '/repo'));
       final workspace = TerminalWorkspaceController(
         ImmediateTerminalRepository(aux),
       );
@@ -907,7 +785,7 @@ void main() {
     });
 
     testWidgets('tapping the terminal surface triggers notifyFocus', (tester) async {
-      final aux = _ControllableAuxSession(state: const TermState(cwd: '/repo'));
+      final aux = ControllableAuxSession(state: const TermState(cwd: '/repo'));
       final (:session, theme: _, workspace: _) = await _pumpTerminalPage(
         tester,
         repository: ImmediateTerminalRepository(aux),
@@ -944,7 +822,7 @@ void main() {
           ),
         );
         addTearDown(route.dispose);
-        final aux = _ControllableAuxSession(route: route);
+        final aux = ControllableAuxSession(route: route);
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
           repository: ImmediateTerminalRepository(aux),
@@ -957,7 +835,7 @@ void main() {
         await _flushAsync();
         expect(controller.isCtrlDegraded, isTrue);
         final resetsBefore = aux.resetBackoffCalls;
-        final fetchesBefore = aux.fetchCalls;
+        final fetchesBefore = aux.fetchStateCalls;
 
         // Control channel is now healthy on the node; link comes back up.
         aux.state = const TermState(
@@ -973,7 +851,7 @@ void main() {
         await _flushAsync();
 
         expect(aux.resetBackoffCalls, resetsBefore + 1);
-        expect(aux.fetchCalls, greaterThan(fetchesBefore));
+        expect(aux.fetchStateCalls, greaterThan(fetchesBefore));
         expect(controller.isCtrlDegraded, isFalse);
         expect(controller.cwd, '/repo/recovered');
         expect(controller.muxer, 'rex');
@@ -991,7 +869,7 @@ void main() {
           ),
         );
         addTearDown(route.dispose);
-        final aux = _ControllableAuxSession(route: route);
+        final aux = ControllableAuxSession(route: route);
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
           repository: ImmediateTerminalRepository(aux),
@@ -1004,7 +882,7 @@ void main() {
         await _flushAsync();
         expect(controller.isCtrlDegraded, isTrue);
         final resetsBefore = aux.resetBackoffCalls;
-        final fetchesBefore = aux.fetchCalls;
+        final fetchesBefore = aux.fetchStateCalls;
 
         // Control channel is healthy once traffic moves onto the upgraded
         // direct path (link stayed up throughout, only route kind changed).
@@ -1021,7 +899,7 @@ void main() {
         await _flushAsync();
 
         expect(aux.resetBackoffCalls, resetsBefore + 1);
-        expect(aux.fetchCalls, greaterThan(fetchesBefore));
+        expect(aux.fetchStateCalls, greaterThan(fetchesBefore));
         expect(controller.isCtrlDegraded, isFalse);
         expect(controller.cwd, '/repo/upgraded');
         expect(controller.muxer, 'rex');
@@ -1135,8 +1013,8 @@ void main() {
           muxer: 'herdr',
           tabs: [TerminalTab(id: 'pane-1', title: 'claude', active: true)],
         );
-        final first = _ControllableAuxSession(state: liveState);
-        final second = _ControllableAuxSession(state: liveState);
+        final first = ControllableAuxSession(state: liveState);
+        final second = ControllableAuxSession(state: liveState);
         var connectCount = 0;
         final repo = CountingTerminalRepository((_) {
           connectCount += 1;
@@ -1222,7 +1100,7 @@ void main() {
           cwd: '/repo/app',
           muxer: 'herdr',
         );
-        final aux = _ControllableAuxSession(state: emptyMuxerState);
+        final aux = ControllableAuxSession(state: emptyMuxerState);
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
           repository: ImmediateTerminalRepository(aux),

@@ -10,8 +10,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
-import 'package:tunn_app/core/native/tunn_socks_library.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
@@ -27,97 +25,10 @@ import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
-
-class _RecordingDialBackend implements TunnDialBackend {
-  _RecordingDialBackend([this.sessionId = 'd1']);
-
-  final String sessionId;
-  final List<Map<String, Object?>> starts = <Map<String, Object?>>[];
-  final List<String> stops = <String>[];
-
-  @override
-  String start({
-    required String relay,
-    required String target,
-    required String port,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required int dartPort,
-    required Pointer<Void> dartApi,
-  }) {
-    starts.add({
-      'relay': relay,
-      'target': target,
-      'port': port,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-      'dartPort': dartPort,
-      'dartApi': dartApi,
-    });
-    return jsonEncode({'id': sessionId});
-  }
-
-  @override
-  int write(String id, Uint8List data) => 0;
-
-  @override
-  void stop(String id) => stops.add(id);
-
-  @override
-  void probe(String id) {}
-
-  @override
-  String roomInfo({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) => '{"error":"unused"}';
-
-  @override
-  String relayExec({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String cmd,
-  }) => '{"ok":false,"error":"unused"}';
-
-  @override
-  String resetRelay() => '{"ok":true}';
-
-  @override
-  String netcheck(String relay) => '{"error":"unused"}';
-
-  @override
-  String ping({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) => '{"error":"unused"}';
-
-  @override
-  String roomWatchStart({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required int port,
-    required Pointer<Void> dartApi,
-  }) => '{"error":"unused"}';
-
-  @override
-  void roomWatchStop(String id) {}
-}
 
 class _FakeTunnDial implements TunnDial {
   final List<TunnDialTarget> targets = <TunnDialTarget>[];
@@ -155,65 +66,6 @@ class _StubSshSocket implements SSHSocket {
   @override
   void destroy() {
     if (!_done.isCompleted) _done.complete();
-  }
-}
-
-class _RecordingSocksBackend implements TunnSocksBackend {
-  final List<Map<String, String>> starts = <Map<String, String>>[];
-
-  @override
-  String start({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String nodesJson,
-  }) {
-    starts.add({
-      'relay': relay,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-      'nodesJson': nodesJson,
-    });
-    return '{"addr":"127.0.0.1:54321","user":"u","pass":"p"}';
-  }
-
-  @override
-  String updateNodes(String addr, String nodesJson) => '{"ok":true}';
-
-  @override
-  String reset(String addr) => '{"ok":true}';
-
-  @override
-  void stop(String addr) {}
-}
-
-class _RecordingWatchHandle implements RoomWatchHandle {
-  final _controller = StreamController<String>.broadcast();
-
-  @override
-  Stream<String> get lines => _controller.stream;
-
-  @override
-  void stop() {
-    if (!_controller.isClosed) {
-      unawaited(_controller.close());
-    }
-  }
-}
-
-class _RecordingWatchSource implements RoomWatchSource {
-  final List<String> relayHostKeys = <String>[];
-
-  @override
-  RoomWatchHandle start({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-    String relayHostKey = '',
-  }) {
-    relayHostKeys.add(relayHostKey);
-    return _RecordingWatchHandle();
   }
 }
 
@@ -505,7 +357,7 @@ void main() {
 
   group('NativeTunnDial + SshClientFactory host-key pinning', () {
     test('NativeTunnDial forwards target.relayHostKey to backend.start', () async {
-      final backend = _RecordingDialBackend('d-pin-1');
+      final backend = FakeTunnDialBackend('{"id":"d-pin-1"}');
       final dial = NativeTunnDial(backend, dartApi: nullptr);
 
       final socket = await dial.connect(
@@ -594,8 +446,8 @@ void main() {
     testWidgets(
       'passes pinned relayHostKey to RoomWatch, TunnSocksProxy, and RoomInfoPage',
       (tester) async {
-        final watchSource = _RecordingWatchSource();
-        final socksBackend = _RecordingSocksBackend();
+        final watchSource = FakeRoomWatchSource();
+        final socksBackend = FakeSocksBackend();
         final socksProxy = TunnSocksProxy(socksBackend);
         final pingProbe = _RecordingPingProbe();
 
