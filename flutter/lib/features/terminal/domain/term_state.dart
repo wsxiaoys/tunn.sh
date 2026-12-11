@@ -82,7 +82,7 @@ class TerminalTab {
     );
   }
 
-  TerminalTab copyWith({bool? active}) => TerminalTab(
+  TerminalTab copyWith({bool? active, AgentStatus? status}) => TerminalTab(
     id: id,
     title: title,
     app: app,
@@ -91,7 +91,7 @@ class TerminalTab {
     cwd: cwd,
     cwdLabel: cwdLabel,
     active: active ?? this.active,
-    status: status,
+    status: status ?? this.status,
   );
 
   @override

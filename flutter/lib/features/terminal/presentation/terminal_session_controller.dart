@@ -49,6 +49,9 @@ class TerminalSessionController extends ChangeNotifier {
     this.maxAutoReconnectAttempts = 6,
     this.switchRedrawGrace = const Duration(milliseconds: 400),
     this.linkReconnectNoticeDelay = const Duration(milliseconds: 1500),
+    this.optimisticUnblockTtl = const Duration(seconds: 3),
+    this.optimisticUnblockReconcileDelay = const Duration(milliseconds: 400),
+    DateTime Function() clock = DateTime.now,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
     bool autoResize = true,
     List<RoomAgent> snapshotAgents = const [],
@@ -89,6 +92,9 @@ class TerminalSessionController extends ChangeNotifier {
       },
       onTabCloseStarted: onTabCloseStarted,
       onTabCloseRolledBack: onTabCloseRolledBack,
+      optimisticUnblockTtl: optimisticUnblockTtl,
+      optimisticUnblockReconcileDelay: optimisticUnblockReconcileDelay,
+      clock: clock,
       snapshotAgents: snapshotAgents,
     );
     _focus = TerminalSessionFocusTracker(
@@ -197,6 +203,15 @@ class TerminalSessionController extends ChangeNotifier {
   /// link drops, so sub-second foreground wake or roam reattaches stay visually
   /// seamless.
   final Duration linkReconnectNoticeDelay;
+
+  /// How long an optimistic unblock projection (`blocked` -> `working`) stays
+  /// active before rolling back if the node still reports the same blocked
+  /// state.
+  final Duration optimisticUnblockTtl;
+
+  /// Delay after an optimistic unblock before scheduling an accelerated
+  /// `tunn.ctrl:0` state poll to confirm the transition.
+  final Duration optimisticUnblockReconcileDelay;
 
   /// The session's files cache and prefetch coordinator. Created on first use
   /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
@@ -371,6 +386,12 @@ class TerminalSessionController extends ChangeNotifier {
   /// Drops any pending blocked-tab hint (for example when a tab-jump timer
   /// expires or the terminal page closes).
   void clearExpectedBlockedTab() => _ctrl.clearExpectedBlockedTab();
+
+  /// Optimistically marks the active blocked tab as working immediately after
+  /// the user submits a reply, accelerating the next state poll and rolling
+  /// back after [optimisticUnblockTtl] if the prompt remains blocked.
+  void markActiveTabOptimisticallyUnblocked() =>
+      _ctrl.markActiveTabOptimisticallyUnblocked();
 
   /// Whether a tab switch is in progress (in-flight `selectTab` or awaiting
   /// the target tab's redraw bytes).

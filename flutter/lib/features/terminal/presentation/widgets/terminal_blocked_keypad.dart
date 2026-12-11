@@ -45,7 +45,10 @@ class TerminalBlockedKeypad extends StatelessWidget {
                       brightness: brightness,
                       minWidth: 0,
                       horizontalPadding: 4,
-                      onPressed: () => controller.sendText(ch),
+                      onPressed: () {
+                        controller.sendText(ch);
+                        controller.markActiveTabOptimisticallyUnblocked();
+                      },
                     ),
                   ),
                 const SizedBox(width: terminalKeyboardDockGap),
@@ -75,7 +78,10 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     brightness: brightness,
                     minWidth: 0,
                     horizontalPadding: 4,
-                    onPressed: () => controller.sendKey(VtKey.escape),
+                    onPressed: () {
+                      controller.sendKey(VtKey.escape);
+                      controller.markActiveTabOptimisticallyUnblocked();
+                    },
                   ),
                 ),
                 Expanded(
@@ -128,7 +134,10 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     palette: palette,
                     brightness: brightness,
                     minWidth: 0,
-                    onPressed: () => controller.sendKey(VtKey.enter),
+                    onPressed: () {
+                      controller.sendKey(VtKey.enter);
+                      controller.markActiveTabOptimisticallyUnblocked();
+                    },
                   ),
                 ),
                 const SizedBox(width: terminalKeyboardDockGap),
