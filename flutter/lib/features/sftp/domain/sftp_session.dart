@@ -2,6 +2,29 @@ import 'dart:typed_data';
 
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 
+/// Thrown by [SftpSession.readToFile] when an in-flight download is cancelled
+/// by the caller.
+class SftpDownloadCancelledException implements Exception {
+  const SftpDownloadCancelledException();
+
+  @override
+  String toString() => 'Download cancelled';
+}
+
+/// Thrown by [SftpSession.readToFile] when the remote file exceeds `maxBytes`.
+class SftpFileTooLargeException implements Exception {
+  const SftpFileTooLargeException({
+    required this.bytesRead,
+    required this.maxBytes,
+  });
+
+  final int bytesRead;
+  final int maxBytes;
+
+  @override
+  String toString() => 'File exceeds maximum preview size ($maxBytes bytes)';
+}
+
 abstract class SftpSession {
   Future<List<SftpEntry>> list(String path);
 
@@ -14,6 +37,20 @@ abstract class SftpSession {
   Future<Uint8List> read(
     String path, {
     void Function(int bytesRead, int? total)? onProgress,
+  });
+
+  /// Streams the remote file at [path] directly into [localPath], returning the
+  /// total number of bytes written.
+  ///
+  /// Throws [SftpDownloadCancelledException] if [isCancelled] returns `true`
+  /// and [SftpFileTooLargeException] if [maxBytes] is exceeded, cleaning up any
+  /// partial file at [localPath].
+  Future<int> readToFile(
+    String path,
+    String localPath, {
+    int? maxBytes,
+    void Function(int bytesRead, int? total)? onProgress,
+    bool Function()? isCancelled,
   });
 
   Future<void> write(

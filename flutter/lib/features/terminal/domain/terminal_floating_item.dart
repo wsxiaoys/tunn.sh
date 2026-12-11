@@ -31,6 +31,7 @@ class TerminalFloatingItem {
     this.showSource = false,
     this.cachedText,
     this.cachedImageBytes,
+    this.cachedVideoPath,
     this.cachedTruncated = false,
     this.cachedSize = 0,
     this.comments = const <TerminalInlineComment>[],
@@ -61,6 +62,7 @@ class TerminalFloatingItem {
   final bool showSource;
   final String? cachedText;
   final Uint8List? cachedImageBytes;
+  final String? cachedVideoPath;
   final bool cachedTruncated;
   final int cachedSize;
   final List<TerminalInlineComment> comments;
@@ -87,6 +89,7 @@ class TerminalFloatingItem {
     bool? showSource,
     String? cachedText,
     Uint8List? cachedImageBytes,
+    String? cachedVideoPath,
     bool? cachedTruncated,
     int? cachedSize,
     List<TerminalInlineComment>? comments,
@@ -108,6 +111,7 @@ class TerminalFloatingItem {
       showSource: showSource ?? this.showSource,
       cachedText: cachedText ?? this.cachedText,
       cachedImageBytes: cachedImageBytes ?? this.cachedImageBytes,
+      cachedVideoPath: cachedVideoPath ?? this.cachedVideoPath,
       cachedTruncated: cachedTruncated ?? this.cachedTruncated,
       cachedSize: cachedSize ?? this.cachedSize,
       comments: comments ?? this.comments,
@@ -134,13 +138,14 @@ class TerminalFloatingItem {
           other.showSource == showSource &&
           other.cachedText == cachedText &&
           listEquals(other.cachedImageBytes, cachedImageBytes) &&
+          other.cachedVideoPath == cachedVideoPath &&
           other.cachedTruncated == cachedTruncated &&
           other.cachedSize == cachedSize &&
           listEquals(other.comments, comments) &&
           other.floatedAt == floatedAt;
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll(<Object?>[
     id,
     nodeId,
     path,
@@ -156,9 +161,10 @@ class TerminalFloatingItem {
     showSource,
     cachedText,
     cachedImageBytes == null ? null : Object.hashAll(cachedImageBytes!),
+    cachedVideoPath,
     cachedTruncated,
     cachedSize,
     Object.hashAll(comments),
     floatedAt,
-  );
+  ]);
 }

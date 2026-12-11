@@ -93,6 +93,7 @@ class _TerminalFileSheetState extends State<TerminalFileSheet> {
     }
     return switch (terminalFileKind(name)) {
       TerminalFileKind.image => Icons.image_outlined,
+      TerminalFileKind.video => Icons.movie_outlined,
       TerminalFileKind.markdown => Icons.description_outlined,
       TerminalFileKind.text => Icons.insert_drive_file_outlined,
     };
