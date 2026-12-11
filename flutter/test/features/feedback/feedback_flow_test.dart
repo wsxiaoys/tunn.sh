@@ -821,4 +821,65 @@ void main() {
       expect(pillFinder, findsNothing);
     },
   );
+
+  testWidgets(
+    'feedback sheet paints a single drag grabber inside the sheet card',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await pumpFeedback(tester, openSheet: true);
+
+      // Every painted grabber pill in the tree, found geometrically (the theme
+      // draws its grabber with the private `_DragHandle` class, and the sheet
+      // used to hand-draw a second one), so the count is measured, not inferred.
+      final pillRects = <Rect>{};
+      for (final element in tester.allElements) {
+        final ro = element.renderObject;
+        if (ro is RenderBox && ro.hasSize) {
+          final size = ro.size;
+          if (size.height >= 3 &&
+              size.height <= 6 &&
+              size.width >= 24 &&
+              size.width <= 48) {
+            pillRects.add(ro.localToGlobal(Offset.zero) & size);
+          }
+        }
+      }
+
+      // The sheet's card is the modal chrome (which carries the theme grabber)
+      // plus the page's scroll panel. Flutter's chrome cannot take a [Key], so
+      // the card is addressed as the outermost [BottomSheet].
+      final cardRect = tester.getRect(find.byType(BottomSheet));
+
+      debugPrint('feedback-sheet-grabber: pills=$pillRects card=$cardRect');
+
+      expect(pillRects, hasLength(1), reason: 'exactly one grabber must paint');
+      final grabberRect = pillRects.single;
+      expect(
+        cardRect.contains(grabberRect.topLeft),
+        isTrue,
+        reason: 'the grabber must sit inside the card, not on the scrim',
+      );
+      expect(
+        cardRect.contains(grabberRect.bottomRight - const Offset(1, 1)),
+        isTrue,
+      );
+      // It lives in the card's chrome, so a drag on it drags the sheet; it is
+      // not inside the scrolling body (a drag there only hides the keyboard).
+      final panelRect = tester.getRect(
+        find.byKey(const ValueKey('feedback-sheet-panel')),
+      );
+      expect(
+        grabberRect.bottom,
+        lessThanOrEqualTo(panelRect.top),
+        reason: 'the grabber must be in the card chrome, not the scroll body',
+      );
+      expect(
+        find.byWidgetPredicate((w) => w.runtimeType.toString() == '_DragHandle'),
+        findsOneWidget,
+      );
+    },
+  );
 }
