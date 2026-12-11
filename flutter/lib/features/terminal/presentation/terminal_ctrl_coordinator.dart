@@ -61,10 +61,14 @@ class TerminalCtrlCoordinator {
       isCtrlDegraded: () => _ctrlDegraded,
       isUsingSnapshotTabs: () => isUsingSnapshotTabs,
       getLiveTabs: () => _tabs,
+      getMutableTabs: () =>
+          _optimisticSnapshotTabs ??
+          (isUsingSnapshotTabs ? _snapshotTabs : _tabs),
       getEffectiveTabs: () => tabs,
       getActiveTab: () => activeTab,
       findTab: _findTab,
       setLiveTabs: (next) => _tabs = next,
+      setOptimisticSnapshotTabs: (next) => _optimisticSnapshotTabs = next,
       getExpectedBlockedTabId: () => _expectedBlockedTabId,
       setExpectedBlockedTabId: (id) => _expectedBlockedTabId = id,
       applyState: _applyState,
@@ -113,6 +117,7 @@ class TerminalCtrlCoordinator {
   String? _lastKnownActiveTabId;
   List<TerminalTab> _tabs = const [];
   List<TerminalTab> _snapshotTabs = const [];
+  List<TerminalTab>? _optimisticSnapshotTabs;
   List<TermHarness> _harnesses = const [];
   bool _hasLiveState = false;
   bool _ctrlDegraded = false;
@@ -166,6 +171,9 @@ class TerminalCtrlCoordinator {
   String? get tabActionFailure => _tabActions.tabActionFailure;
 
   List<TerminalTab> get tabs {
+    if (_optimisticSnapshotTabs != null) {
+      return _optimisticSnapshotTabs!;
+    }
     if (isUsingSnapshotTabs) {
       return _snapshotTabs;
     }
@@ -193,7 +201,8 @@ class TerminalCtrlCoordinator {
 
   TerminalTab? get activeTab => activeTabIn(tabs);
 
-  bool get hasMuxer => muxer.isNotEmpty || isUsingSnapshotTabs;
+  bool get hasMuxer =>
+      muxer.isNotEmpty || isUsingSnapshotTabs || _optimisticSnapshotTabs != null;
 
   /// Whether this session is known to be backed by a multiplexer, preserved
   /// across disconnect/reconnect cycles. Prefers the latest live [TermState]
@@ -246,6 +255,9 @@ class TerminalCtrlCoordinator {
     }
     final wasUsing = isUsingSnapshotTabs;
     _snapshotTabs = next;
+    if (_optimisticSnapshotTabs != null) {
+      return;
+    }
     if (isUsingSnapshotTabs) {
       _emitStateApplied();
     }
@@ -776,6 +788,7 @@ class TerminalCtrlCoordinator {
       changed = true;
     }
     if (applyTabs) {
+      _optimisticSnapshotTabs = null;
       if (!listEquals(state.tabs, _tabs)) {
         _tabs = state.tabs;
       }
@@ -785,6 +798,12 @@ class TerminalCtrlCoordinator {
       if (!listEquals(previousTabs, tabs)) {
         changed = true;
       }
+    } else if (_optimisticSnapshotTabs != null) {
+      // Seed `_tabs` behind the in-flight snapshot overlay so that if a stale
+      // poll or earlier pipelined reply flips `isUsingSnapshotTabs` to false
+      // and the last action subsequently rolls back (`_optimisticSnapshotTabs`
+      // cleared), `tabs` falls back to live `_tabs` instead of `[]`.
+      _tabs = state.tabs;
     }
     if (wasUsingSnapshot != isUsingSnapshotTabs) {
       changed = true;
