@@ -81,3 +81,36 @@ func TestSaveEmptyDirErrors(t *testing.T) {
 		t.Fatal("Save empty dir: expected error, got nil")
 	}
 }
+
+func TestSSH443DefaultAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	if Default().SSH443 {
+		t.Fatal("Default().SSH443 = true, want false")
+	}
+
+	// Existing prefs.json without ssh_443 loads as false.
+	dir := t.TempDir()
+	if err := os.WriteFile(Path(dir), []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if got.SSH443 {
+		t.Fatalf("Load legacy JSON: SSH443 = true, want false")
+	}
+
+	// Save/Load round-trips SSH443: true.
+	want := Prefs{SSHConfig: true, Skill: false, AutoUpdate: true, SSH443: true}
+	if err := Save(dir, want); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}

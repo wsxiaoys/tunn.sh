@@ -135,11 +135,11 @@ func (h *nodeHooks) pingTimeout() time.Duration {
 	return defaultNetmonPingTimeout
 }
 
-func (h *nodeHooks) ssh443Policy() string {
+func (h *nodeHooks) ssh443Policy(dataDir string) string {
 	if h != nil && h.ssh443Mode != nil {
 		return h.ssh443Mode()
 	}
-	return ssh443Mode()
+	return ssh443Mode(dataDir)
 }
 
 func (h *nodeHooks) build() string {
@@ -331,7 +331,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// first direct :22 failure flips it on and the node retries over :443.
 	// Once chosen it stays on across reconnects, so a blocked :22 is not
 	// re-probed on every drop.
-	useFallback := cfg.hooks.ssh443Policy() == "always" && ssh443Applies(cfg)
+	useFallback := cfg.hooks.ssh443Policy(cfg.DataDir) == "always" && ssh443Applies(cfg)
 	triedFallback := useFallback
 	for {
 		start := time.Now()
@@ -355,7 +355,7 @@ func Run(ctx context.Context, cfg Config) error {
 		if !connected {
 			// First direct :22 failure in auto mode: retry over :443 at
 			// once, without sleeping.
-			if mode := cfg.hooks.ssh443Policy(); mode == "auto" && !triedFallback && ssh443Applies(cfg) {
+			if mode := cfg.hooks.ssh443Policy(cfg.DataDir); mode == "auto" && !triedFallback && ssh443Applies(cfg) {
 				triedFallback = true
 				useFallback = true
 				fmt.Fprintf(cfg.Log, "tunn.sh: could not reach %s over :22 (%v); retrying over :443\n",
@@ -393,7 +393,7 @@ func Run(ctx context.Context, cfg Config) error {
 			// In auto mode re-arm the :22 → :443 probe on every retry, so both
 			// endpoints get a chance once the network comes back (the :443
 			// choice sticks for a live connection, not for the whole loop).
-			if cfg.hooks.ssh443Policy() == "auto" && ssh443Applies(cfg) {
+			if cfg.hooks.ssh443Policy(cfg.DataDir) == "auto" && ssh443Applies(cfg) {
 				triedFallback = false
 				useFallback = false
 			}
@@ -1058,7 +1058,7 @@ func downloadCommand(cfg Config) []string {
 	if len(cfg.SSH) > 0 {
 		bin = cfg.SSH[0]
 	}
-	fallback := cfg.sshFallback || (cfg.hooks.ssh443Policy() == "always" && ssh443Applies(cfg))
+	fallback := cfg.sshFallback || (cfg.hooks.ssh443Policy(cfg.DataDir) == "always" && ssh443Applies(cfg))
 	return append([]string{bin}, sshDialArgs(cfg, fallback,
 		[]string{"-o", "ConnectTimeout=10", "-o", "BatchMode=yes"},
 		[]string{"download", runtime.GOOS + "/" + runtime.GOARCH},

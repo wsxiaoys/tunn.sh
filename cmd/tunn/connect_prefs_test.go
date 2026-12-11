@@ -144,3 +144,65 @@ func TestConnectRefusesEncryptedIdentity(t *testing.T) {
 		t.Errorf("stderr = %q, want %q", errb.String(), want)
 	}
 }
+
+func TestConnectPersistsSSH443FromEnv(t *testing.T) {
+	home, _ := statusEnv(t)
+	dataDir := filepath.Join(home, "data")
+
+	origShell, origSetup, origDaemon := chooseShell, chooseSetup, installDaemon
+	t.Cleanup(func() {
+		chooseShell, chooseSetup, installDaemon = origShell, origSetup, origDaemon
+	})
+
+	installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+		return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
+	}
+	chooseShell = func(string) (string, bool, error) {
+		return "", true, nil
+	}
+	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+		// Pass through initial prefs (disabling SSHConfig/Skill to avoid touching ~/.ssh/config).
+		initial.SSHConfig = false
+		initial.Skill = false
+		return initial, false, false, nil
+	}
+
+	// 1. TUNN_SSH_443=1 persists SSH443=true and reports it in the summary.
+	t.Setenv("TUNN_SSH_443", "1")
+	var out, errb strings.Builder
+	if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+		t.Fatalf("connect (1) exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "ssh 443      always") {
+		t.Errorf("connect stderr missing ssh 443 summary:\n%s", errb.String())
+	}
+	got, err := prefs.Load(dataDir)
+	if err != nil || !got.SSH443 {
+		t.Fatalf("saved prefs = %+v, err=%v; want SSH443=true", got, err)
+	}
+
+	// 2. Re-running with TUNN_SSH_443 unset preserves SSH443=true.
+	t.Setenv("TUNN_SSH_443", "")
+	errb.Reset()
+	if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+		t.Fatalf("connect (unset) exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	got, err = prefs.Load(dataDir)
+	if err != nil || !got.SSH443 {
+		t.Fatalf("saved prefs after unset re-run = %+v, err=%v; want SSH443=true", got, err)
+	}
+
+	// 3. Re-running with TUNN_SSH_443=off clears SSH443 back to false.
+	t.Setenv("TUNN_SSH_443", "off")
+	errb.Reset()
+	if code := run([]string{"connect", "--shell", "zsh"}, &out, &errb); code != 0 {
+		t.Fatalf("connect (off) exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if strings.Contains(errb.String(), "ssh 443") {
+		t.Errorf("off re-run stderr should omit ssh 443 line:\n%s", errb.String())
+	}
+	got, err = prefs.Load(dataDir)
+	if err != nil || got.SSH443 {
+		t.Fatalf("saved prefs after off re-run = %+v, err=%v; want SSH443=false", got, err)
+	}
+}

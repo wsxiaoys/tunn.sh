@@ -14,6 +14,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
 )
 
@@ -30,16 +31,24 @@ const (
 	relayDirectTimeout = 10 * time.Second
 )
 
-// dialSSH443Mode returns the fallback policy named by TUNN_SSH_443.
+// dialSSH443Mode returns the fallback policy: explicit TUNN_SSH_443 wins,
+// otherwise <DataDir>/prefs.json's ssh_443 (when true -> "always"), else
+// "auto".
 func dialSSH443Mode() string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(dialSSH443Env))) {
-	case "off", "0", "false", "no", "never":
-		return "off"
-	case "always", "on", "1", "true", "yes", "force":
-		return "always"
-	default:
-		return "auto"
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv(dialSSH443Env))); v != "" {
+		switch v {
+		case "off", "0", "false", "no", "never":
+			return "off"
+		case "always", "on", "1", "true", "yes", "force":
+			return "always"
+		default:
+			return "auto"
+		}
 	}
+	if p, _ := prefs.Load(env.DataDir()); p.SSH443 {
+		return "always"
+	}
+	return "auto"
 }
 
 // dialSSH443URL returns the :443 endpoint for a relay and whether one applies:

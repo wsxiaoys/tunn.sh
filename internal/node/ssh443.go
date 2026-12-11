@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
 )
 
@@ -22,16 +23,24 @@ const ssh443Env = "TUNN_SSH_443"
 // wss:// URL). Unset, it is wss://<relay host>:443.
 const ssh443URLEnv = "TUNN_SSH_443_URL"
 
-// ssh443Mode returns the fallback policy named by TUNN_SSH_443.
-func ssh443Mode() string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(ssh443Env))) {
-	case "off", "0", "false", "no", "never":
-		return "off"
-	case "always", "on", "1", "true", "yes", "force":
-		return "always"
-	default:
-		return "auto"
+// ssh443Mode returns the fallback policy: explicit TUNN_SSH_443 wins,
+// otherwise <dataDir>/prefs.json's ssh_443 (when true -> "always"), else
+// "auto".
+func ssh443Mode(dataDir string) string {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv(ssh443Env))); v != "" {
+		switch v {
+		case "off", "0", "false", "no", "never":
+			return "off"
+		case "always", "on", "1", "true", "yes", "force":
+			return "always"
+		default:
+			return "auto"
+		}
 	}
+	if p, _ := prefs.Load(dataDir); p.SSH443 {
+		return "always"
+	}
+	return "auto"
 }
 
 // ssh443Applies reports whether the :443 fallback is usable for this relay: a
@@ -39,7 +48,7 @@ func ssh443Mode() string {
 // explicit endpoint (as a test or a custom deployment does). A relay addressed
 // at a custom non-22 port is a local/dev relay, not tunn.sh over :443.
 func ssh443Applies(cfg Config) bool {
-	if cfg.hooks.ssh443Policy() == "off" {
+	if cfg.hooks.ssh443Policy(cfg.DataDir) == "off" {
 		return false
 	}
 	if strings.TrimSpace(os.Getenv(ssh443URLEnv)) != "" {
