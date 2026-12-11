@@ -131,6 +131,8 @@ class TerminalSessionIoBridge {
     if (!enabled) {
       _flushNextResizeImmediately = false;
       cancelPendingResize();
+      _pendingColumns = 0;
+      _pendingRows = 0;
       resizeHold?.releaseResizeHold();
       _lockedColumns = math.max(
         terminal.isDisposed ? defaultLockedTerminalColumns : terminal.cols,
@@ -210,17 +212,18 @@ class TerminalSessionIoBridge {
     _lastViewportPixelWidth = pixelWidth;
     _lastViewportPixelHeight = pixelHeight;
 
-    if (!_autoResize) {
+    if (!_autoResize && columns != _lockedColumns) {
       cancelPendingResize();
       resizeHold?.releaseResizeHold();
       return;
     }
 
-    _applyEngineViewportResize(columns, rows, pixelWidth, pixelHeight);
+    final targetColumns = _autoResize ? columns : _lockedColumns;
+    _applyEngineViewportResize(targetColumns, rows, pixelWidth, pixelHeight);
 
     _pixelWidth = pixelWidth;
     _pixelHeight = pixelHeight;
-    _pendingColumns = columns;
+    _pendingColumns = targetColumns;
     _pendingRows = rows;
     _resizeTimer?.cancel();
     if (_getSession() == null) {
@@ -372,7 +375,8 @@ class TerminalSessionIoBridge {
   }
 
   void forceResize() {
-    if (!_autoResize) {
+    if (!_autoResize &&
+        (_pendingColumns != _lockedColumns || _pendingRows <= 0)) {
       cancelPendingResize();
       resizeHold?.releaseResizeHold();
       return;
@@ -381,7 +385,7 @@ class TerminalSessionIoBridge {
     if (session == null || !_isConnected()) {
       return;
     }
-    _pendingColumns = terminal.cols;
+    _pendingColumns = _autoResize ? terminal.cols : _lockedColumns;
     _pendingRows = terminal.rows;
     _resizeTimer?.cancel();
     if (kDebugMode) {
@@ -399,7 +403,8 @@ class TerminalSessionIoBridge {
   }
 
   void flushResize() {
-    if (!_autoResize) {
+    if (!_autoResize &&
+        (_pendingColumns != _lockedColumns || _pendingRows <= 0)) {
       cancelPendingResize();
       resizeHold?.releaseResizeHold();
       return;
@@ -409,7 +414,8 @@ class TerminalSessionIoBridge {
       resizeHold?.releaseResizeHold();
       return;
     }
-    if (_pendingColumns == _lastSentColumns &&
+    final columns = _autoResize ? _pendingColumns : _lockedColumns;
+    if (columns == _lastSentColumns &&
         _pendingRows == _lastSentRows &&
         _pixelWidth == _lastSentPixelWidth &&
         _pixelHeight == _lastSentPixelHeight) {
@@ -418,12 +424,12 @@ class TerminalSessionIoBridge {
     }
     if (kDebugMode) {
       debugPrint(
-        '[term $hostName] -> server ${_pendingColumns}x$_pendingRows',
+        '[term $hostName] -> server ${columns}x$_pendingRows',
       );
     }
     _sendResize(
       session,
-      _pendingColumns,
+      columns,
       _pendingRows,
       _pixelWidth,
       _pixelHeight,

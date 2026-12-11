@@ -84,6 +84,7 @@ void main() {
       VtTerminal terminal,
       ScrollController scrollController,
       ValueNotifier<double> heightNotifier,
+      ValueNotifier<double> keyboardInsetNotifier,
     })
   >
   pumpVtSurface(
@@ -106,8 +107,10 @@ void main() {
     addTearDown(scrollController.dispose);
     final heightNotifier = ValueNotifier<double>(height);
     addTearDown(heightNotifier.dispose);
+    final keyboardInsetNotifier = ValueNotifier<double>(0.0);
+    addTearDown(keyboardInsetNotifier.dispose);
 
-    Widget buildView(double h) {
+    Widget buildView(double h, double keyboardInset) {
       final style = textStyleBuilder?.call();
       return wrapIos(
         style != null
@@ -116,6 +119,7 @@ void main() {
                 repaint: box.repaint,
                 scrollController: scrollController,
                 lockMainBufferHeight: lockMainBufferHeight,
+                keyboardInset: keyboardInset,
                 onResize: onResize,
                 textStyle: style,
                 readOnly: true,
@@ -125,6 +129,7 @@ void main() {
                 repaint: box.repaint,
                 scrollController: scrollController,
                 lockMainBufferHeight: lockMainBufferHeight,
+                keyboardInset: keyboardInset,
                 onResize: onResize,
                 readOnly: true,
               ),
@@ -132,19 +137,24 @@ void main() {
       );
     }
 
-    final listenable = resizable && rebuildOn != null
-        ? Listenable.merge([heightNotifier, rebuildOn])
-        : resizable
-        ? heightNotifier
-        : rebuildOn;
+    final listenables = <Listenable>[
+      if (resizable) ...[heightNotifier, keyboardInsetNotifier],
+      ?rebuildOn,
+    ];
+    final listenable = switch (listenables.length) {
+      0 => null,
+      1 => listenables.single,
+      _ => Listenable.merge(listenables),
+    };
 
     await tester.pumpWidget(
       listenable != null
           ? ListenableBuilder(
               listenable: listenable,
-              builder: (_, _) => buildView(heightNotifier.value),
+              builder: (_, _) =>
+                  buildView(heightNotifier.value, keyboardInsetNotifier.value),
             )
-          : buildView(height),
+          : buildView(height, 0.0),
     );
     await tester.pump();
     return (
@@ -152,6 +162,7 @@ void main() {
       terminal: box.terminal,
       scrollController: scrollController,
       heightNotifier: heightNotifier,
+      keyboardInsetNotifier: keyboardInsetNotifier,
     );
   }
 
@@ -838,6 +849,7 @@ void main() {
         // Keyboard pops up (height shrinks to ~10 rows). Rows stay locked, and
         // scrollOffset stays at 0.0 so the prompt at the top remains visible.
         surface.heightNotifier.value = 260;
+        surface.keyboardInsetNotifier.value = 600 - 260;
         await tester.pump();
         expect(surface.terminal.rows, fullRows);
         expect(surface.scrollController.offset, 0.0);
@@ -856,27 +868,33 @@ void main() {
         addTearDown(scrollController.dispose);
         final sizeNotifier = ValueNotifier<Size>(const Size(390, 600));
         addTearDown(sizeNotifier.dispose);
+        final keyboardInsetNotifier = ValueNotifier<double>(0.0);
+        addTearDown(keyboardInsetNotifier.dispose);
 
         await tester.pumpWidget(
-          ValueListenableBuilder<Size>(
-            valueListenable: sizeNotifier,
-            builder: (_, size, _) => MaterialApp(
-              theme: ThemeData(platform: TargetPlatform.iOS),
-              home: Scaffold(
-                body: SizedBox(
-                  width: size.width,
-                  height: size.height,
-                  child: VtTerminalView(
-                    terminal,
-                    repaint: box.repaint,
-                    scrollController: scrollController,
-                    lockMainBufferHeight: true,
-                    onResize: (w, h, _, _) => resizes.add((w, h)),
-                    readOnly: true,
+          ListenableBuilder(
+            listenable: Listenable.merge([sizeNotifier, keyboardInsetNotifier]),
+            builder: (_, _) {
+              final size = sizeNotifier.value;
+              return MaterialApp(
+                theme: ThemeData(platform: TargetPlatform.iOS),
+                home: Scaffold(
+                  body: SizedBox(
+                    width: size.width,
+                    height: size.height,
+                    child: VtTerminalView(
+                      terminal,
+                      repaint: box.repaint,
+                      scrollController: scrollController,
+                      lockMainBufferHeight: true,
+                      keyboardInset: keyboardInsetNotifier.value,
+                      onResize: (w, h, _, _) => resizes.add((w, h)),
+                      readOnly: true,
+                    ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         );
         await tester.pump();
@@ -885,6 +903,7 @@ void main() {
 
         // Shrink height in main buffer -> locked, no resize.
         sizeNotifier.value = const Size(390, 300);
+        keyboardInsetNotifier.value = 100.0;
         await tester.pump();
         expect(resizes.length, 1);
 
@@ -903,6 +922,7 @@ void main() {
         expect(altRows, lessThan(initialRows));
 
         sizeNotifier.value = const Size(390, 600);
+        keyboardInsetNotifier.value = 0.0;
         await tester.pump();
         expect(terminal.rows, initialRows);
 
@@ -963,6 +983,7 @@ void main() {
         // reachable, and maxScrollExtent stops at the prompt line instead of
         // including trailing blank viewport rows.
         surface.heightNotifier.value = 300;
+        surface.keyboardInsetNotifier.value = 600 - 300;
         await tester.pump();
         expect(surface.terminal.rows, fullRows);
         expect(
@@ -1005,9 +1026,10 @@ void main() {
         expect(resizes.length, 1);
         final (initialCols, initialRows) = resizes.single;
 
-        // Simulate multi-frame iOS keyboard animation and compose shrink up and down.
+        // Simulate multi-frame iOS keyboard animation up and down.
         for (final h in [520.0, 420.0, 320.0, 260.0, 320.0, 420.0, 520.0, 600.0]) {
           surface.heightNotifier.value = h;
+          surface.keyboardInsetNotifier.value = 600.0 - h;
           await tester.pump();
           expect(resizes, [(initialCols, initialRows)]);
           expect(surface.terminal.rows, initialRows);
