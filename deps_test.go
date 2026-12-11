@@ -241,7 +241,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 	}
 }
 
-// The Windows caller-only build of cmd/tunn stays lean: no node daemon/muxers,
+// The Windows device-only build of cmd/tunn stays lean: no node daemon/muxers,
 // no server-side state, no Redis, and no TUI/Charm stack.
 func TestWindowsClientDeps(t *testing.T) {
 	t.Parallel()

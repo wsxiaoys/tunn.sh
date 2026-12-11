@@ -325,7 +325,7 @@ func TestWebStatusReportNotInstalled(t *testing.T) {
 // top level, so existing consumers keep working.
 func TestStatusJSONIncludesWeb(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("status is Unix-only (caller-only Windows build)")
+		t.Skip("status is Unix-only (device-only Windows build)")
 	}
 	statusEnv(t)
 	saveWebSeams(t)
@@ -360,7 +360,7 @@ func TestStatusJSONIncludesWeb(t *testing.T) {
 // The human `tunn status` prints the web line alongside the node summary.
 func TestStatusHumanIncludesWeb(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("status is Unix-only (caller-only Windows build)")
+		t.Skip("status is Unix-only (device-only Windows build)")
 	}
 	statusEnv(t)
 	saveWebSeams(t)

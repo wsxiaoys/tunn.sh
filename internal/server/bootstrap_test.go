@@ -436,7 +436,7 @@ func TestInstallSnippetPS1(t *testing.T) {
 		t.Errorf("installSnippetPS1 included non-windows platform:\n%s", s)
 	}
 
-	// POSIX connect bootstrapper must exclude windows/* (caller-only) from its
+	// POSIX connect bootstrapper must exclude windows/* (device-only) from its
 	// case list and available platforms message.
 	sh := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
 	if strings.Contains(sh, "windows/amd64") || strings.Contains(sh, "windows/arm64") {

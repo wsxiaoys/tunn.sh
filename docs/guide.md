@@ -76,7 +76,7 @@ The installer writes a managed block to `~/.ssh/config`; it does not enroll
 this computer as a node.
 
 **Windows (PowerShell):** Windows Terminal is recommended (Windows support is
-caller-only — connecting a Windows machine as a target node is not yet
+device-only — connecting a Windows machine as a target node is not yet
 supported):
 
 ```powershell
@@ -250,7 +250,7 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   OSC 8 links, and the live **AI Chat** view in the tunn.sh app for **Claude
   Code**, **Codex**, **OpenCode**, and **Pi**.
 - **Hosted cloud agents & mobile agent apps:** to connect a cloud coding agent
-  (such as Codex, Grok Bot, or Duet) to your own machines as a caller over
+  (such as Codex, Grok Bot, or Duet) to your own machines as a device over
   `:443`, see [Connect cloud agents to your room](cloud-agents.md).
 
 ## 8. Manage access
