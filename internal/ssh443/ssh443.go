@@ -89,12 +89,27 @@ func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *t
 	// blackholed :443 until the OS gives up on the SYN.
 	ctx, cancel := withHandshakeTimeout(ctx)
 	defer cancel()
-	host, _, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		host = addr
+		host = strings.Trim(addr, "[]")
+		if scheme == "wss" {
+			port = "443"
+		} else {
+			port = "80"
+		}
 	}
+	targetAddr := net.JoinHostPort(host, port)
 	var d net.Dialer
-	raw, err := d.DialContext(ctx, "tcp", addr)
+	proxyURL, err := proxyFromEnv(scheme, targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	var raw net.Conn
+	if proxyURL != nil {
+		raw, err = dialViaHTTPProxy(ctx, &d, proxyURL, targetAddr)
+	} else {
+		raw, err = d.DialContext(ctx, "tcp", targetAddr)
+	}
 	if err != nil {
 		return nil, err
 	}

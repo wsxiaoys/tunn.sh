@@ -20,8 +20,10 @@ Remaining candidate in this layer:
   latency complaints.
 
 **Consciously excluded from this layer** (so they are not re-derived):
-- **Corporate `HTTP_PROXY` / `HTTPS_PROXY` (`HTTP CONNECT` / `SOCKS5`) tunneling on `ssh443`** —
-  low ROI for target users relative to proxy-auth/NTLM edge-case surface.
+- **Corporate proxy auth (NTLM / Kerberos / SPNEGO) & `SOCKS5` tunneling on `ssh443`** —
+  standard `HTTP_PROXY` / `HTTPS_PROXY` (`HTTP CONNECT` + Basic auth) is supported
+  on `ssh443`, while corporate NTLM/Kerberos/SOCKS5 proxy auth remains low ROI
+  for target users relative to its edge-case surface.
 - **TUN / userspace netstack / L3 routing / eBPF interception** — violates the
   zero-root, no-`/dev/net/tun`, single-static-binary contract.
 - **UPnP IGD / NAT-PMP / PCP port mapping** — low ROI: residential networks
