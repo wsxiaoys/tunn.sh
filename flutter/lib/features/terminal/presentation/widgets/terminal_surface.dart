@@ -272,6 +272,14 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       _wheelRowRemainder = 0;
       return false;
     }
+    // A reversal drops the carried sub-notch remainder: otherwise rows of the
+    // opposite direction are silently absorbed (up to 2 of them) before the
+    // first report of the new direction goes out.
+    if (event.rows != 0 &&
+        _wheelRowRemainder != 0 &&
+        (event.rows > 0) != (_wheelRowRemainder > 0)) {
+      _wheelRowRemainder = 0;
+    }
     _wheelRowRemainder += event.rows;
     final notches = _wheelRowRemainder ~/ _wheelNotchRows;
     if (notches == 0) {

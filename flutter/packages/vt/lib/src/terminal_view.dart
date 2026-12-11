@@ -418,6 +418,8 @@ class VtTerminalViewState extends State<VtTerminalView> {
   final Set<int> _activePointers = <int>{};
   int? _altScrollPointer;
   double _altScrollPixelRemainder = 0.0;
+  Offset? _altScrollStart;
+  bool _altScrollAxisDecided = false;
 
   bool get _isUsingAltBuffer =>
       !widget.terminal.isDisposed &&
@@ -586,8 +588,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
       _longPressActive = false;
       _longPressLocalPosition = null;
       _activePointers.clear();
-      _altScrollPointer = null;
-      _altScrollPixelRemainder = 0.0;
+      _abandonAltScroll();
       _resetHandleDrag(notify: false);
       _selectionToolbarTimer?.cancel();
       SchedulerBinding.instance.addPostFrameCallback((_) {
@@ -973,8 +974,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
     _stopAutoScroll();
     _longPressActive = true;
     _longPressLocalPosition = details.localPosition;
-    _altScrollPointer = null;
-    _altScrollPixelRemainder = 0.0;
+    _abandonAltScroll();
     _selectionToolbarTimer?.cancel();
     _hideSelectionToolbar();
     _selectionGesture.reset();
@@ -1764,15 +1764,28 @@ class VtTerminalViewState extends State<VtTerminalView> {
     }
   }
 
+  /// Drops the in-flight alternate-screen scroll: a second pointer (pinch), a
+  /// long-press or selection-handle drag, or a gesture whose travel turned out
+  /// horizontal. The gesture's remaining travel is then not reported as rows,
+  /// and its accumulated sub-row pixel remainder does not leak into the next
+  /// gesture.
+  void _abandonAltScroll() {
+    _altScrollPointer = null;
+    _altScrollPixelRemainder = 0.0;
+    _altScrollStart = null;
+    _altScrollAxisDecided = false;
+  }
+
   void _handlePointerDown(PointerDownEvent event) {
     _activePointers.add(event.pointer);
     if (_activePointers.length == 1) {
       _altScrollPointer = event.pointer;
       _altScrollPixelRemainder = 0.0;
+      _altScrollStart = event.localPosition;
+      _altScrollAxisDecided = false;
     } else {
       // Multi-touch (e.g. pinch-to-zoom): abandon alternate-screen scroll.
-      _altScrollPointer = null;
-      _altScrollPixelRemainder = 0.0;
+      _abandonAltScroll();
     }
   }
 
@@ -1781,9 +1794,34 @@ class VtTerminalViewState extends State<VtTerminalView> {
       return;
     }
     if (_longPressActive || _draggingHandle) {
-      _altScrollPointer = null;
-      _altScrollPixelRemainder = 0.0;
+      _abandonAltScroll();
       return;
+    }
+    // Lock the axis once the travel passes the touch slop: a drag that is
+    // mostly horizontal belongs to the pane (a horizontal pan, a selection),
+    // not to the remote program's scroll.
+    //
+    // While the axis is still undecided the travel is only accumulated, never
+    // reported: the cell height (~16 logical px at the default font size) is
+    // smaller than kTouchSlop (18), so a mostly-horizontal drag can put more
+    // than a full row of travel on the wire before its travel crosses the slop
+    // — the row would be sent and only then abandoned. Accumulating instead
+    // keeps every pixel: a vertical lock falls through and flushes the lot in
+    // one go, a horizontal lock throws it away in _abandonAltScroll().
+    if (!_altScrollAxisDecided) {
+      final start = _altScrollStart;
+      final travel = start == null ? Offset.zero : event.localPosition - start;
+      if (travel.distance < kTouchSlop) {
+        if (widget.onAlternateScroll != null && _isUsingAltBuffer) {
+          _altScrollPixelRemainder += event.delta.dy;
+        }
+        return;
+      }
+      _altScrollAxisDecided = true;
+      if (travel.dx.abs() > travel.dy.abs()) {
+        _abandonAltScroll();
+        return;
+      }
     }
     _emitAlternateScrollDelta(event.delta.dy, event.localPosition);
   }
@@ -1791,8 +1829,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
   void _handlePointerUp(PointerUpEvent event) {
     _activePointers.remove(event.pointer);
     if (event.pointer == _altScrollPointer) {
-      _altScrollPointer = null;
-      _altScrollPixelRemainder = 0.0;
+      _abandonAltScroll();
     }
   }
 
@@ -1800,8 +1837,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
     _handleLongPressCancel();
     _activePointers.remove(event.pointer);
     if (event.pointer == _altScrollPointer) {
-      _altScrollPointer = null;
-      _altScrollPixelRemainder = 0.0;
+      _abandonAltScroll();
     }
   }
 
@@ -1814,7 +1850,13 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
   void _emitAlternateScrollDelta(double deltaY, Offset localPosition) {
     final callback = widget.onAlternateScroll;
-    if (callback == null || !_isUsingAltBuffer || deltaY == 0.0) {
+    // A zero delta still has to get through when pixels are pending: the move
+    // that locks the axis can be a pure-horizontal one (`delta.dy == 0`), and
+    // the travel it accumulated below the slop would otherwise be dropped at
+    // pointer up.
+    if (callback == null ||
+        !_isUsingAltBuffer ||
+        (deltaY == 0.0 && _altScrollPixelRemainder == 0.0)) {
       return;
     }
     final cellHeight = _painter.cellSize.height;
