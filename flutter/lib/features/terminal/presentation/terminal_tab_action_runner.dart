@@ -22,10 +22,12 @@ class TerminalTabActionRunner {
     required this._isCtrlDegraded,
     required this._isUsingSnapshotTabs,
     required this._getLiveTabs,
+    required this._getMutableTabs,
     required this._getEffectiveTabs,
     required this._getActiveTab,
     required this._findTab,
     required this._setLiveTabs,
+    required this._setOptimisticSnapshotTabs,
     required this._getExpectedBlockedTabId,
     required this._setExpectedBlockedTabId,
     required this._applyState,
@@ -47,10 +49,12 @@ class TerminalTabActionRunner {
   final bool Function() _isCtrlDegraded;
   final bool Function() _isUsingSnapshotTabs;
   final List<TerminalTab> Function() _getLiveTabs;
+  final List<TerminalTab> Function() _getMutableTabs;
   final List<TerminalTab> Function() _getEffectiveTabs;
   final TerminalTab? Function() _getActiveTab;
   final TerminalTab? Function(String id) _findTab;
   final void Function(List<TerminalTab> tabs) _setLiveTabs;
+  final void Function(List<TerminalTab>? tabs) _setOptimisticSnapshotTabs;
   final String? Function() _getExpectedBlockedTabId;
   final void Function(String? id) _setExpectedBlockedTabId;
   final void Function(TermState state, {required bool applyTabs}) _applyState;
@@ -71,6 +75,8 @@ class TerminalTabActionRunner {
   // Source of the local ids given to optimistic new tabs until the node's
   // reply replaces them.
   int _pendingTabSeq = 0;
+  bool _hasOptimisticTabOverride = false;
+  bool _optimisticStartedOnSnapshot = false;
   List<TerminalTab>? _preOptimisticTabs;
   final List<String> _optimisticClosedTabIds = <String>[];
   String? _tabActionFailure;
@@ -94,17 +100,29 @@ class TerminalTabActionRunner {
   void resetMutations() {
     _tabMutationEpoch += 1;
     _inFlightTabActions = 0;
+    _hasOptimisticTabOverride = false;
+    _optimisticStartedOnSnapshot = false;
     _preOptimisticTabs = null;
+    _setOptimisticSnapshotTabs(null);
     _optimisticClosedTabIds.clear();
     _cwdTracker.clearPreOptimisticCwd();
   }
 
   void _setOptimisticTabs(List<TerminalTab> nextTabs) {
-    if (_inFlightTabActions == 0) {
-      _preOptimisticTabs = _getLiveTabs();
+    if (!_hasOptimisticTabOverride) {
+      _hasOptimisticTabOverride = true;
+      _optimisticStartedOnSnapshot = _isUsingSnapshotTabs();
+      _preOptimisticTabs = _optimisticStartedOnSnapshot
+          ? null
+          : _getLiveTabs();
     }
     _tabMutationEpoch += 1;
-    _setLiveTabs(List.unmodifiable(nextTabs));
+    final immutable = List<TerminalTab>.unmodifiable(nextTabs);
+    if (_optimisticStartedOnSnapshot) {
+      _setOptimisticSnapshotTabs(immutable);
+    } else {
+      _setLiveTabs(immutable);
+    }
     _onNotifyStatus();
   }
 
@@ -159,10 +177,10 @@ class TerminalTabActionRunner {
     }
     // Optimistically move the highlight so a swipe or tap feels instant; the
     // node's reply (or the next poll) is the source of truth.
-    final liveTabs = _getLiveTabs();
-    if (liveTabs.any((tab) => tab.id == id)) {
+    final mutableTabs = _getMutableTabs();
+    if (mutableTabs.any((tab) => tab.id == id)) {
       _setOptimisticTabs([
-        for (final tab in liveTabs) tab.copyWith(active: tab.id == id),
+        for (final tab in mutableTabs) tab.copyWith(active: tab.id == id),
       ]);
     } else if (!alreadyActive) {
       _tabMutationEpoch += 1;
@@ -193,11 +211,11 @@ class TerminalTabActionRunner {
     _cwdTracker.capturePreOptimisticCwd();
     final hadSwitch = _switchTracker.clear(notify: false);
     final dirChanged = _cwdTracker.applyOptimisticNewTabCwd(cwd);
-    if (_getMuxer().isNotEmpty) {
+    if (_getMuxer().isNotEmpty || _isUsingSnapshotTabs()) {
       _pendingTabSeq += 1;
       _setOptimisticTabs(
         buildOptimisticNewTabList(
-          _getLiveTabs(),
+          _getMutableTabs(),
           pendingTabSeq: _pendingTabSeq,
           cwd: cwd,
           harness: harness,
@@ -230,15 +248,15 @@ class TerminalTabActionRunner {
     if (_getExpectedBlockedTabId() == id) {
       _setExpectedBlockedTabId(null);
     }
-    final liveTabs = _getLiveTabs();
-    final index = liveTabs.indexWhere((tab) => tab.id == id);
-    if (index >= 0 && liveTabs[index].active) {
+    final mutableTabs = _getMutableTabs();
+    final index = mutableTabs.indexWhere((tab) => tab.id == id);
+    if (index >= 0 && mutableTabs[index].active) {
       _cwdTracker.capturePreOptimisticCwd();
     }
     final hadSwitch = _switchTracker.clear(notify: false);
     if (index >= 0) {
       _optimisticClosedTabIds.add(id);
-      final result = buildOptimisticCloseTabList(liveTabs, index);
+      final result = buildOptimisticCloseTabList(mutableTabs, index);
       if (result.closedWasActive) {
         _cwdTracker.clearPreserveOptimisticCwdOnEmpty();
         final nextActive = result.nextActive;
@@ -323,9 +341,14 @@ class TerminalTabActionRunner {
             _getExpectedBlockedTabId() == id) {
           _setExpectedBlockedTabId(null);
         }
+        final wasSnapshot = _optimisticStartedOnSnapshot;
         final rollback = _preOptimisticTabs;
+        _hasOptimisticTabOverride = false;
+        _optimisticStartedOnSnapshot = false;
         _preOptimisticTabs = null;
-        if (rollback != null) {
+        if (wasSnapshot) {
+          _setOptimisticSnapshotTabs(null);
+        } else if (rollback != null) {
           _setLiveTabs(rollback);
         }
         final rolledBackCloses = List<String>.of(_optimisticClosedTabIds);
@@ -349,7 +372,10 @@ class TerminalTabActionRunner {
       return false;
     }
     if (last) {
+      _hasOptimisticTabOverride = false;
+      _optimisticStartedOnSnapshot = false;
       _preOptimisticTabs = null;
+      _setOptimisticSnapshotTabs(null);
       final remainingTabIds = <String>{for (final tab in state.tabs) tab.id};
       final survivingCloses = <String>[
         for (final closedId in _optimisticClosedTabIds)

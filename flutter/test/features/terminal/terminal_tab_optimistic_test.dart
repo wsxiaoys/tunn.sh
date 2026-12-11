@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
@@ -972,6 +973,261 @@ void main() {
       await tester.pumpWidget(const SizedBox());
       controller.dispose();
     });
+
+    testWidgets(
+      'swiping a snapshot tab row during pre-live-state dismisses immediately and restores on refusal',
+      (tester) async {
+        final session = _GatedAuxSession(
+          muxer: 'herdr',
+          tabs: _threeTabs(),
+        )
+          ..holdState = true
+          ..holdTabs = true;
+        final controller = TerminalSessionController(
+          host: buildHost('snapshot-swipe'),
+          repository: ImmediateTerminalRepository(session),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+          snapshotAgents: _snapshotAgents(),
+        );
+        await controller.connect();
+        await tester.pump();
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.isCtrlDegraded, isFalse);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalTabSelectorSheet(
+                session: controller,
+                palette: AppPalette.catppuccin,
+                brightness: Brightness.dark,
+              ),
+            ),
+          ),
+        );
+
+        // Swipe @2 away while initial live poll has not landed yet: must
+        // dismiss immediately without waiting for RPC or throwing a Dismissible
+        // assertion error.
+        await tester.drag(
+          find.byKey(terminalTabRowKey('@2')),
+          const Offset(-500, 0),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(session.pendingTabs, hasLength(1));
+        expect(find.byKey(terminalTabRowKey('@2')), findsNothing);
+        expect(find.text('2 tabs'), findsOneWidget);
+
+        // Refusing the close restores the snapshot tab row cleanly.
+        session.releaseTab(refuse: true);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(terminalTabRowKey('@2')), findsOneWidget);
+        expect(find.text('3 tabs'), findsOneWidget);
+        expect(controller.isUsingSnapshotTabs, isTrue);
+
+        await tester.pumpWidget(const SizedBox());
+        controller.dispose();
+      },
+    );
+  });
+
+  group('optimistic snapshot tab mutations (pre-live-state)', () {
+    test(
+      'selectTab immediately activates snapshot tab and reconciles on reply or rolls back on refusal',
+      () async {
+        final session = _GatedAuxSession(
+          muxer: 'herdr',
+          tabs: _threeTabs(),
+        )
+          ..holdState = true
+          ..holdTabs = true;
+        final controller = await _connectedPreLive(session);
+
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.isCtrlDegraded, isFalse);
+        expect(controller.activeTab, isNull);
+
+        // 1. Refused selectTab activates optimistically, then rolls back cleanly
+        // without polluting live _tabs.
+        final refused = controller.selectTab('@2');
+        expect(controller.activeTab?.id, '@2');
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.switchingTabId, '@2');
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
+        expect(controller.tabs[1].active, isTrue);
+
+        session.releaseTab(refuse: true);
+        expect(await refused, isFalse);
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.activeTab, isNull);
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.tabs.every((t) => !t.active), isTrue);
+
+        // 2. Successful selectTab activates optimistically, then reconciles to
+        // live TermState on reply.
+        final ok = controller.selectTab('@3');
+        expect(controller.activeTab?.id, '@3');
+        expect(controller.isSwitchingTab, isTrue);
+
+        session.releaseTab();
+        expect(await ok, isTrue);
+        expect(controller.isUsingSnapshotTabs, isFalse);
+        expect(controller.muxer, 'herdr');
+        expect(controller.activeTab?.id, '@3');
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
+      },
+    );
+
+    test(
+      'newTab immediately appends pending placeholder during pre-live-state and reconciles or rolls back',
+      () async {
+        final session = _GatedAuxSession(
+          muxer: 'herdr',
+          tabs: _threeTabs(),
+        )
+          ..holdState = true
+          ..holdTabs = true;
+        final controller = await _connectedPreLive(session);
+
+        // 1. Refused newTab inserts pending tab then rolls back cleanly.
+        final refused = controller.newTab(harness: 'claude');
+        expect(controller.tabs, hasLength(4));
+        expect(
+          TerminalSessionController.isPendingTabId(controller.tabs.last.id),
+          isTrue,
+        );
+        expect(controller.tabs.last.active, isTrue);
+        expect(controller.tabs.last.title, 'claude');
+        expect(controller.activeTab, controller.tabs.last);
+
+        session.releaseTab(refuse: true);
+        expect(await refused, isFalse);
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
+        expect(controller.activeTab, isNull);
+
+        // 2. Successful newTab inserts pending tab then reconciles with reply.
+        final ok = controller.newTab(harness: 'codex');
+        expect(controller.tabs, hasLength(4));
+        expect(
+          TerminalSessionController.isPendingTabId(controller.tabs.last.id),
+          isTrue,
+        );
+        expect(controller.tabs.last.title, 'codex');
+
+        session.releaseTab();
+        expect(await ok, isTrue);
+        expect(controller.isUsingSnapshotTabs, isFalse);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3', '4']);
+        expect(controller.activeTab?.id, '4');
+      },
+    );
+
+    test(
+      'closeTab removes snapshot tab immediately, fires close callbacks, and restores on refusal',
+      () async {
+        final started = <String>[];
+        final rolledBack = <String>[];
+        final session = _GatedAuxSession(
+          muxer: 'herdr',
+          tabs: _threeTabs(),
+        )
+          ..holdState = true
+          ..holdTabs = true;
+        final controller = await _connectedPreLive(
+          session,
+          onTabCloseStarted: started.add,
+          onTabCloseRolledBack: rolledBack.add,
+        );
+
+        // 1. Refused close removes optimistically and fires onTabCloseStarted;
+        // refusal restores _snapshotTabs and fires onTabCloseRolledBack.
+        final refused = controller.closeTab('@2');
+        expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
+        expect(started, ['@2']);
+        expect(rolledBack, isEmpty);
+
+        session.releaseTab(refuse: true);
+        expect(await refused, isFalse);
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
+        expect(rolledBack, ['@2']);
+
+        // 2. Successful close removes optimistically and reconciles with reply
+        // without firing onTabCloseRolledBack.
+        final ok = controller.closeTab('@3');
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2']);
+        expect(started, ['@2', '@3']);
+
+        session.releaseTab();
+        expect(await ok, isTrue);
+        expect(controller.isUsingSnapshotTabs, isFalse);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2']);
+        expect(rolledBack, ['@2']);
+      },
+    );
+
+    test(
+      'stale updateSnapshotAgents and stale initial poll do not overwrite in-flight optimistic snapshot tabs',
+      () async {
+        final session = _GatedAuxSession(
+          muxer: 'herdr',
+          tabs: _threeTabs(),
+        )
+          ..holdState = true
+          ..holdTabs = true;
+        final controller = await _connectedPreLive(session);
+        expect(session.pendingStates, hasLength(1));
+
+        // Close @2 optimistically while initial poll is still in flight.
+        final closeFuture = controller.closeTab('@2');
+        expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
+
+        // A stale room_watch snapshot update arrives with @2 still present
+        // (and a new @4). It must NOT overwrite the in-flight optimistic list.
+        controller.updateSnapshotAgents(const [
+          RoomAgent(
+            tab: '@1',
+            title: 'tab @1',
+            status: AgentStatus(state: AgentState.working),
+          ),
+          RoomAgent(
+            tab: '@2',
+            title: 'tab @2',
+            status: AgentStatus(state: AgentState.working),
+          ),
+          RoomAgent(
+            tab: '@3',
+            title: 'tab @3',
+            status: AgentStatus(state: AgentState.working),
+          ),
+          RoomAgent(
+            tab: '@4',
+            title: 'tab @4',
+            status: AgentStatus(state: AgentState.working),
+          ),
+        ]);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
+
+        // Even if the initial stale state poll lands before closeTab replies,
+        // tabs must NOT flicker to empty or revert @2.
+        session.releaseState();
+        await _settle();
+        expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
+
+        // Once closeTab replies, live state takes over cleanly.
+        session.releaseTab();
+        expect(await closeFuture, isTrue);
+        expect(controller.isUsingSnapshotTabs, isFalse);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
+      },
+    );
   });
 }
 
@@ -979,6 +1235,46 @@ List<TerminalTab> _threeTabs({String active = '@1'}) => [
   for (final id in const ['@1', '@2', '@3'])
     TerminalTab(id: id, title: 'tab $id', active: id == active),
 ];
+
+List<RoomAgent> _snapshotAgents() => const [
+  RoomAgent(
+    tab: '@1',
+    title: 'tab @1',
+    status: AgentStatus(state: AgentState.working),
+  ),
+  RoomAgent(
+    tab: '@2',
+    title: 'tab @2',
+    status: AgentStatus(state: AgentState.working),
+  ),
+  RoomAgent(
+    tab: '@3',
+    title: 'tab @3',
+    status: AgentStatus(state: AgentState.working),
+  ),
+];
+
+Future<TerminalSessionController> _connectedPreLive(
+  _GatedAuxSession session, {
+  void Function(String tabId)? onTabCloseStarted,
+  void Function(String tabId)? onTabCloseRolledBack,
+}) async {
+  final controller = TerminalSessionController(
+    host: buildHost('optimistic-snapshot'),
+    repository: ImmediateTerminalRepository(session),
+    statePollInterval: const Duration(hours: 1),
+    cpuWarmupDelay: const Duration(hours: 1),
+    snapshotAgents: _snapshotAgents(),
+    onTabCloseStarted: onTabCloseStarted,
+    onTabCloseRolledBack: onTabCloseRolledBack,
+  );
+  addTearDown(controller.dispose);
+  await controller.connect();
+  await _settle();
+  expect(controller.isUsingSnapshotTabs, isTrue);
+  expect(controller.isCtrlDegraded, isFalse);
+  return controller;
+}
 
 Future<TerminalSessionController> _connected(
   _GatedAuxSession session, {
