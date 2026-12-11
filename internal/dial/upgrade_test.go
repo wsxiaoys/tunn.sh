@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -411,6 +412,105 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 			return
 		case <-deadline:
 			t.Fatal("upgradeLoop never upgraded peer-relay → direct")
+		}
+	}
+}
+
+// TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay proves that a session
+// already riding a peer relay still upgrades to a reachable direct-wan path
+// even when a fast, winnable in-room peer relay is offered alongside it.
+// If peerRelayStage were launched eagerly at t=0 on pathPeerRelay, the faster
+// peer relay would win the first-finisher race, abort the slower direct-wan
+// probe, fail lateral hysteresis in acceptUpgradeForTier, and starve
+// direct-wan indefinitely.
+func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(827)
+	callerEP := w.Add("caller", natlab.Public)
+	nodeEP := w.Add("node", natlab.Public)
+	prEP := w.Add("peer-relay", natlab.Public)
+	t.Cleanup(func() {
+		_ = callerEP.Close()
+		_ = nodeEP.Close()
+		_ = prEP.Close()
+	})
+	// Direct-wan is reachable and well within DirectRTTMargin (~30ms RTT vs
+	// ~1ms live RTT, margin 50ms), but clearly slower to pair than the 0ms
+	// peer relay.
+	nodeEP.SetImpairment(natlab.Impairment{Latency: 15 * time.Millisecond})
+
+	// Live peer-relay RTT is ~1ms (< PeerRelayLateralMinGain of 20ms), so the
+	// offered peer relay is winnable in the race but always rejected by
+	// acceptUpgradeForTier's lateral hysteresis.
+	cl, mgr := loopbackResumeClient(t)
+	nodeKey := testHostKey(t)
+	prKey := testHostKey(t)
+	_ = startSim(t, nodeKey, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(c) })
+	_ = startSim(t, prKey, "tok", prEP, nil, func(c net.Conn) { _ = mgr.Serve(c) })
+
+	prAddr := natAddr(prEP.PublicAddr())
+	off := proto.RelayOffer{
+		Name:       "r1",
+		HostKey:    authKeyLine(t, prKey),
+		Candidates: []proto.Candidate{{Type: "host", Host: prAddr.IP.String(), Port: prAddr.Port}},
+		Token:      "tok",
+	}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+
+	routes := make(chan Route, 8)
+	r := &runner{
+		cfg: Config{
+			Target:          "x",
+			HeadStart:       20 * time.Millisecond,
+			WanWindow:       500 * time.Millisecond,
+			PeerRelayWindow: 500 * time.Millisecond,
+			UpgradeDelay:    10 * time.Millisecond,
+			UpgradeWindow:   1500 * time.Millisecond,
+			UpgradeCooldown: 20 * time.Millisecond,
+			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
+			TicketCachePath: filepath.Join(t.TempDir(), "ticket.json"),
+			Log:             io.Discard,
+			OnRoute:         func(rt Route) { routes <- rt },
+		},
+		transport:   tr,
+		port:        "22",
+		pc:          callerEP,
+		tr:          &quic.Transport{Conn: callerEP},
+		upgradeKick: make(chan struct{}, 1),
+		degradeWake: make(chan struct{}, 1),
+	}
+	t.Cleanup(func() { _ = r.tr.Close() })
+
+	nodeAddr := natAddr(nodeEP.PublicAddr())
+	r.cfg.learnPeer = func(context.Context) (peer, error) {
+		return peer{
+			wan:     true,
+			hostPub: nodeKey.Public().(ed25519.PublicKey),
+			cands:   []proto.Candidate{{Type: "srflx", Host: nodeAddr.IP.String(), Port: nodeAddr.Port}},
+		}, nil
+	}
+	r.setPathTier(pathPeerRelay)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.upgradeLoop(ctx, cl)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case rt := <-routes:
+			if rt.Kind != "direct-wan" {
+				t.Fatalf("unexpected route %+v while upgrading peer-relay → direct-wan", rt)
+			}
+			if rt.RTT <= 0 {
+				t.Fatalf("direct-wan RTT = %s, want positive", rt.RTT)
+			}
+			if got := r.currentTier(); got != pathDirect {
+				t.Fatalf("tier = %v, want direct", got)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("upgradeLoop stayed pinned on %v and never upgraded to direct-wan (peer-relay signaling calls=%d)", r.currentTier(), tr.calls.Load())
 		}
 	}
 }

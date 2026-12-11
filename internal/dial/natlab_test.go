@@ -2262,7 +2262,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 
 	var (
 		firstSocketBound bool
-		activePC         = &closeTrackingPacketConn{PacketConn: callerEP}
+		activePC         = &closeTrackPacketConn{PacketConn: callerEP, closed: new(atomic.Bool)}
 	)
 	newSocketFn := func() (net.PacketConn, error) {
 		h.epMu.Lock()
@@ -2284,7 +2284,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			ep.SetImpairment(degradeCleanImpairment)
 		}
 		h.callerEPs = append(h.callerEPs, ep)
-		activePC = &closeTrackingPacketConn{PacketConn: ep}
+		activePC = &closeTrackPacketConn{PacketConn: ep, closed: new(atomic.Bool)}
 		select {
 		case h.callerEPCh <- struct{}{}:
 		default:
@@ -2393,16 +2393,6 @@ func (h *degradeHarness) impairAllCallerEndpoints(imp natlab.Impairment) {
 	for _, ep := range eps {
 		ep.SetImpairment(imp)
 	}
-}
-
-type closeTrackingPacketConn struct {
-	net.PacketConn
-	closed atomic.Bool
-}
-
-func (c *closeTrackingPacketConn) Close() error {
-	c.closed.Store(true)
-	return c.PacketConn.Close()
 }
 
 func (h *degradeHarness) setCallerSocketImpairment(imp natlab.Impairment) {
