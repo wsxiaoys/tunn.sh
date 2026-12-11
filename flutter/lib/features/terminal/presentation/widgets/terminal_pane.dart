@@ -38,6 +38,7 @@ class TerminalPane extends StatefulWidget {
     required this.composeController,
     required this.inputLineActive,
     required this.keyboardUp,
+    this.keyboardInset = 0,
     required this.onTapTerminal,
     required this.onTapUrl,
     required this.onTapFilePath,
@@ -87,6 +88,7 @@ class TerminalPane extends StatefulWidget {
   final TextEditingController composeController;
   final bool inputLineActive;
   final bool keyboardUp;
+  final double keyboardInset;
   final VoidCallback onTapTerminal;
   final ValueChanged<String>? onTapUrl;
   final ValueChanged<TerminalFilePathTarget> onTapFilePath;
@@ -268,6 +270,7 @@ class _TerminalPaneState extends State<TerminalPane> {
                       scrollToBottomSignal: widget.scrollToBottomSignal,
                       readOnly: widget.inputLineActive,
                       autoResize: widget.autoResize,
+                      keyboardInset: widget.keyboardInset,
                       onTapTerminal: widget.onTapTerminal,
                       onTapUrl: widget.onTapUrl,
                       onTapFilePath: widget.onTapFilePath,

@@ -2075,7 +2075,8 @@ class _TerminalPageState extends State<TerminalPage>
         final palette = widget.themeController.palette;
         // Read the raw view insets above the Scaffold: the Scaffold strips the
         // bottom inset from its body, so a descendant would always read 0.
-        final keyboardUp = MediaQuery.viewInsetsOf(context).bottom > 0;
+        final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+        final keyboardUp = keyboardInset > 0;
         _lastKeyboardUp = keyboardUp;
         if (keyboardUp && _showNextBlockedPill) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2187,6 +2188,7 @@ class _TerminalPageState extends State<TerminalPage>
                               composeController: _composeController,
                               inputLineActive: inputLineActive,
                               keyboardUp: keyboardUp,
+                              keyboardInset: keyboardInset,
                               onTapTerminal: () {
                                 _tapResolutionGeneration += 1;
                                 activeSession.notifyFocus(force: true);
