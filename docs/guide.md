@@ -249,6 +249,9 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   during node setup enables structured tab/pane switching, clickable
   OSC 8 links, and the live **AI Chat** view in the tunn.sh app for **Claude
   Code**, **Codex**, **OpenCode**, and **Pi**.
+- **Hosted cloud agents & mobile agent apps:** to connect a cloud coding agent
+  (such as Codex, Grok Bot, or Duet) to your own machines as a caller over
+  `:443`, see [Connect cloud agents to your room](cloud-agents.md).
 
 ## 8. Manage access
 
