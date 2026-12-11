@@ -1005,7 +1005,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final host =
         _feedbackHostKey.currentState ?? FeedbackScreenshotHost.maybeOf(context);
     if (host != null) {
-      unawaited(host.openFeedbackSheet(captureCurrentScreen: true));
+      unawaited(host.openFeedbackSheet());
     }
   }
 

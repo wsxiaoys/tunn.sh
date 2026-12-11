@@ -399,11 +399,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
   }
 
   void _openFeedback() {
-    unawaited(
-      _feedbackHostKey.currentState?.openFeedbackSheet(
-        captureCurrentScreen: true,
-      ),
-    );
+    unawaited(_feedbackHostKey.currentState?.openFeedbackSheet());
   }
 
   @override

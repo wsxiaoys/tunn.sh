@@ -4,11 +4,25 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
+import 'package:tunn_app/features/room/data/inbox_repository.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/presentation/room_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/main.dart';
+
+import '../../support/test_doubles.dart';
 
 class _FakeScreenshotSignal implements ScreenshotSignal {
   _FakeScreenshotSignal();
@@ -880,6 +894,232 @@ void main() {
         find.byWidgetPredicate((w) => w.runtimeType.toString() == '_DragHandle'),
         findsOneWidget,
       );
+    },
+  );
+
+  int countScreenshotTiles() {
+    var count = 0;
+    while (find
+        .byKey(ValueKey('feedback-screenshot-tile-$count'))
+        .evaluate()
+        .isNotEmpty) {
+      count++;
+    }
+    return count;
+  }
+
+  testWidgets(
+    'Room ⋮ menu Send feedback opens feedback sheet with zero screenshots',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      addTearDown(signal.dispose);
+
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final lockController = AppLockController(AlwaysAuthenticates());
+      await lockController.unlock();
+
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [RoomNode(name: 'laptop', online: true)],
+          ),
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          home: AppShell(
+            roomController: controller,
+            terminalRepository: NoNetworkTerminalRepository(),
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: lockController,
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            inboxRepository: KvInboxRepository(MemoryKvStore()),
+            feedbackService: service,
+            screenshotSignal: signal,
+            clock: () => DateTime.utc(2026, 12, 5, 12),
+          ),
+        ),
+      );
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+
+      // Switch to the Room tab and open its ⋮ overflow menu.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+
+      await tester.tap(
+        find.descendant(
+          of: find.byType(RoomPage),
+          matching: find.byType(PopupMenuButton<RoomMenuAction>),
+        ),
+      );
+      // PopupMenuButton wraps items in an IgnorePointer for ~300 ms while the
+      // menu route animates in; pump once to start the route animation, then
+      // advance >= 350 ms before tapping the item.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      final sendFeedbackItem = find.byKey(
+        const ValueKey('room-menu-send-feedback'),
+      );
+      expect(sendFeedbackItem, findsOneWidget);
+      await tester.tap(sendFeedbackItem);
+
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('feedback-screenshot-strip')),
+      );
+
+      final screenshotCount = countScreenshotTiles();
+      debugPrint('feedback-menu-path: screenshotCount=$screenshotCount');
+
+      expect(screenshotCount, 0);
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-0')),
+        findsNothing,
+      );
+      expect(find.text('0/4'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'TunnApp Room ⋮ menu Send feedback opens feedback sheet with zero screenshots',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final signal = _FakeScreenshotSignal();
+      final service = _FakeFeedbackService();
+      addTearDown(signal.dispose);
+
+      final terminalRepo = NoNetworkTerminalRepository();
+      final workspace = TerminalWorkspaceController(terminalRepo);
+      addTearDown(workspace.dispose);
+
+      final lockController = AppLockController(AlwaysAuthenticates());
+      await lockController.unlock();
+
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [RoomNode(name: 'laptop', online: true)],
+          ),
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        TunnApp(
+          themeController: ThemeController(InMemoryThemePreferences()),
+          lockController: lockController,
+          roomController: controller,
+          terminalRepository: terminalRepo,
+          workspaceController: workspace,
+          sftpRepository: NoNetworkSftpRepository(),
+          browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          roomWatch: FakeRoomWatchSource(),
+          feedbackService: service,
+          screenshotSignal: signal,
+        ),
+      );
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+
+      // Switch to the Room tab and open its ⋮ overflow menu so the tap flows
+      // through TunnApp._openFeedback (the production entry point).
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      for (var i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+
+      await tester.tap(
+        find.descendant(
+          of: find.byType(RoomPage),
+          matching: find.byType(PopupMenuButton<RoomMenuAction>),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      final sendFeedbackItem = find.byKey(
+        const ValueKey('room-menu-send-feedback'),
+      );
+      expect(sendFeedbackItem, findsOneWidget);
+      await tester.tap(sendFeedbackItem);
+
+      await _pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey('feedback-screenshot-strip')),
+      );
+
+      final screenshotCount = countScreenshotTiles();
+      debugPrint(
+        'feedback-tunn-app-menu-path: screenshotCount=$screenshotCount',
+      );
+
+      expect(screenshotCount, 0);
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-0')),
+        findsNothing,
+      );
+      expect(find.text('0/4'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'OS screenshot pill Share still opens feedback sheet with one screenshot',
+    (tester) async {
+      await pumpFeedback(tester, openSheet: true);
+
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-strip')),
+        findsOneWidget,
+      );
+      final screenshotCount = countScreenshotTiles();
+      debugPrint('feedback-pill-path: screenshotCount=$screenshotCount');
+
+      expect(screenshotCount, 1);
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-0')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('feedback-screenshot-tile-1')),
+        findsNothing,
+      );
+      expect(find.text('1/4'), findsOneWidget);
     },
   );
 }
