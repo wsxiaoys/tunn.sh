@@ -13,14 +13,37 @@ name: android-play
 # decision. release.yml keeps building the sideloadable APK that rides the
 # GitHub release; Play gets its bundle from here.
 #
-# The FIRST bundle must be uploaded by hand in the Play Console: that upload is
-# what binds the upload key to the app. An automated Play Developer API upload
-# step can only be added after it, and only once a service account exists.
+# The FIRST bundle of an app has to be uploaded by hand in the Play Console:
+# that upload binds the upload key to the app (and is what enrolls it in Play
+# App Signing). Every later bundle goes up from here through the Play Developer
+# API — scripts/play-upload.sh — which needs the PLAY_SERVICE_ACCOUNT_JSON_BASE64
+# secret, a service account with "Release to testing tracks" / "Release apps to
+# production" permissions. Without that secret this job fails instead of quietly
+# skipping the upload.
 on:
   workflow_dispatch:
     inputs:
       build_number:
         description: "versionCode override (default: git rev-list --count HEAD)"
+        required: false
+        type: string
+      track:
+        description: "Play track to release on (production, internal, alpha, beta, or a closed-testing track id)"
+        required: false
+        default: production
+        type: string
+      status:
+        description: "'draft' stages the release for a human to roll out; 'inProgress' ships it"
+        required: false
+        default: draft
+        type: choice
+        options:
+          - draft
+          - inProgress
+          - completed
+          - halted
+      release_notes:
+        description: "What's new text for en-US (optional)"
         required: false
         type: string
 
@@ -204,16 +227,46 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: upload the .aab to Play
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON_BASE64: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON_BASE64 }}
+          TUNN_PLAY_SA_FILE: ${{ runner.temp }}/play-service-account.json
+          TUNN_PLAY_BUNDLE: ${{ env.AAB }}
+          TUNN_PLAY_TRACK: ${{ inputs.track }}
+          TUNN_PLAY_STATUS: ${{ inputs.status }}
+          TUNN_PLAY_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -eu
+          : "${PLAY_SERVICE_ACCOUNT_JSON_BASE64:?PLAY_SERVICE_ACCOUNT_JSON_BASE64 secret is not set}"
+          printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON_BASE64" | base64 -d > "$TUNN_PLAY_SA_FILE"
+          chmod 600 "$TUNN_PLAY_SA_FILE"
+          scripts/play-upload.sh 2>&1 | tee "$RUNNER_TEMP/play-upload.log"
+
+      # scripts/play-upload.sh is a no-op that exits 0 when its key path is
+      # unset, so require its upload-confirmation line rather than trusting the
+      # exit status: a green job that shipped nothing is the failure worth
+      # catching.
+      - name: assert the upload happened
+        run: |
+          set -eu
+          if ! grep -Eq '^play-upload: uploaded versionCode [0-9]+ to track .+ \(status .+\)$' "$RUNNER_TEMP/play-upload.log"; then
+            echo "::error::play-upload did not report a completed upload"
+            tail -n 40 "$RUNNER_TEMP/play-upload.log" || true
+            exit 1
+          fi
+
+      - name: delete the service-account key
+        if: always()
+        run: rm -f "${{ runner.temp }}/play-service-account.json"
+
       - name: summarise
         run: |
           set -eu
           {
-            echo "### tunn.sh Android bundle"
+            echo "### tunn.sh Android release"
             echo
             echo "- versionCode: \`$VERSION_CODE\`"
             echo "- signer SHA-256: \`$SIGNER_SHA256\`"
+            echo "- track: \`${{ inputs.track }}\` (status \`${{ inputs.status }}\`)"
             echo "- artifact: \`tunn-android-$VERSION_CODE\`"
-            echo
-            echo "Download the artifact and upload it in the Play Console"
-            echo "(the first upload is manual: it binds the upload key to the app)."
           } >> "$GITHUB_STEP_SUMMARY"

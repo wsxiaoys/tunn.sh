@@ -172,6 +172,11 @@ qa: build dial-lib-linux
 release-ios:
 	scripts/release-ios.sh
 
+## play-upload: upload a built .aab to Google Play (no-op without TUNN_PLAY_SA_FILE)
+.PHONY: play-upload
+play-upload:
+	scripts/play-upload.sh
+
 ## e2e: run only the end-to-end tests, verbosely
 .PHONY: e2e
 e2e:
