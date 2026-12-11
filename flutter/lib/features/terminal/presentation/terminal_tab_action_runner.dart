@@ -350,7 +350,15 @@ class TerminalTabActionRunner {
     }
     if (last) {
       _preOptimisticTabs = null;
+      final remainingTabIds = <String>{for (final tab in state.tabs) tab.id};
+      final survivingCloses = <String>[
+        for (final closedId in _optimisticClosedTabIds)
+          if (remainingTabIds.contains(closedId)) closedId,
+      ];
       _optimisticClosedTabIds.clear();
+      for (final closedId in survivingCloses) {
+        _onTabCloseRolledBack?.call(closedId);
+      }
       _cwdTracker.clearOptimisticSnapshots();
     }
     _applyState(state, applyTabs: last);

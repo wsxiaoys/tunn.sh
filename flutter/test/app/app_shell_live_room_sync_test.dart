@@ -287,6 +287,119 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'AppShell keeps closed tab suppressed via tombstone even if terminal session closes immediately',
+    (tester) async {
+      final auxSession = _GatedAuxSession(
+        muxer: 'herdr',
+        tabs: [
+          TerminalTab(
+            id: 'p-blk',
+            title: 'approve-pr',
+            app: 'claude',
+            active: true,
+            status: const AgentStatus(
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+              msg: 'Approve?',
+              since: '2026-12-11T10:00:00Z',
+            ),
+          ),
+        ],
+      );
+      final initialRoom = RoomInfo(
+        room: 'room-1',
+        self: 'user',
+        nodes: [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            hostKey: 'ssh-ed25519 AAAA',
+            agents: [
+              RoomAgent(
+                tab: 'p-blk',
+                title: 'approve-pr',
+                app: 'claude',
+                status: const AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  msg: 'Approve?',
+                  since: '2026-12-11T10:00:00Z',
+                ),
+                since: '2026-12-11T10:00:00Z',
+              ),
+            ],
+            hasVerifiedAgentsSnapshot: true,
+          ),
+        ],
+      );
+
+      final terminalRepo = ImmediateTerminalRepository(auxSession);
+      final workspace = TerminalWorkspaceController(terminalRepo);
+      addTearDown(workspace.dispose);
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: initialRoom),
+      );
+      addTearDown(roomController.dispose);
+
+      final lockController = AppLockController(AlwaysAuthenticates());
+      addTearDown(lockController.dispose);
+      await lockController.unlock();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppShell(
+            roomController: roomController,
+            terminalRepository: terminalRepo,
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: lockController,
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            inboxRepository: KvInboxRepository(MemoryKvStore()),
+            clock: () => DateTime.utc(2026, 12, 11, 12),
+          ),
+        ),
+      );
+      await settle(tester);
+
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.text('approve-pr'));
+      await settle(tester);
+
+      final session = workspace.activeSession!;
+      final closeFuture = session.closeTab('p-blk');
+      await settle(tester);
+      expect(await closeFuture, isTrue);
+
+      // Immediately close the terminal session and pop back to RoomPage.
+      unawaited(workspace.close(session));
+      await settle(tester);
+      expect(workspace.sessions, isEmpty);
+      if (find.byType(TerminalPage).evaluate().isNotEmpty) {
+        Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      }
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Even with no live session open, tombstone suppresses approve-pr and
+      // stale room_watch snapshots do not flicker it back.
+      expect(find.text('approve-pr'), findsNothing);
+      roomController.applyWatchedRoom(initialRoom);
+      await settle(tester);
+      expect(find.text('approve-pr'), findsNothing);
+      expect(
+        tester
+            .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
+            .isLabelVisible,
+        isFalse,
+      );
+    },
+  );
 }
 
 class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
@@ -380,7 +493,11 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
 
   @override
-  Future<void> close() async {}
+  Future<void> close() async {
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
 
   @override
   Future<ExecOutput> exec(

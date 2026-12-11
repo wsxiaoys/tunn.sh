@@ -127,6 +127,36 @@ void main() {
         expect(rolledBack, ['@3']);
       },
     );
+
+    test(
+      'pipelined closeTab partial failure rolls back only surviving closed tabs',
+      () async {
+        final started = <String>[];
+        final rolledBack = <String>[];
+        final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+        final controller = await _connected(
+          session,
+          onTabCloseStarted: started.add,
+          onTabCloseRolledBack: rolledBack.add,
+        );
+        session.holdTabs = true;
+
+        final closeTwo = controller.closeTab('@2');
+        final closeThree = controller.closeTab('@3');
+        expect(started, ['@2', '@3']);
+        expect(rolledBack, isEmpty);
+
+        // First close fails (not last); second close succeeds with @2 still live.
+        session.releaseTab(refuse: true);
+        expect(await closeTwo, isFalse);
+        expect(rolledBack, isEmpty);
+
+        session.releaseTab();
+        expect(await closeThree, isTrue);
+        expect(controller.tabs.map((t) => t.id), ['@1', '@2']);
+        expect(rolledBack, ['@2']);
+      },
+    );
   });
 
   group('optimistic newTab', () {
