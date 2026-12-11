@@ -77,6 +77,7 @@ class LiveActivityController extends ChangeNotifier {
   String? _startToken;
   String? _updateToken;
   bool _pushToStartArmed = false;
+  int _resumeDisarmInFlight = 0;
   bool _wasActive = false;
   int? _staleSnapshotVersion;
   bool _pendingIdleCleanup = false;
@@ -315,23 +316,35 @@ class LiveActivityController extends ChangeNotifier {
   /// native.
   Future<void> handleForegroundResume() async {
     if (_disposed) return;
+    final wasArmed = _pushToStartArmed;
     _pushToStartArmed = false;
     if (!_loaded) return;
-    final before = _authorizationStatus;
-    await _refreshPlatformStatus();
-    if (_disposed) return;
-    if (before != _authorizationStatus) {
-      _notify();
-    }
-    if (_isSupported && _enabled && _isPaired) {
-      _pendingIdleCleanup = true;
-      if (_platform == 'ios' && _updateToken == null) {
-        _pendingClearUpdateTokenOnResume = true;
-        await _syncRelay(force: false);
-      } else {
-        _pendingClearUpdateTokenOnResume = false;
-        await _syncRelay(force: true);
+    _resumeDisarmInFlight += 1;
+    try {
+      final before = _authorizationStatus;
+      await _refreshPlatformStatus();
+      if (_disposed) return;
+      if (before != _authorizationStatus) {
+        _notify();
       }
+      if (_isSupported && _enabled && _isPaired) {
+        _pendingIdleCleanup = true;
+        if (_platform == 'ios' && _updateToken == null) {
+          _pendingClearUpdateTokenOnResume = true;
+          await _syncRelay(force: wasArmed);
+        } else {
+          _pendingClearUpdateTokenOnResume = false;
+          await _syncRelay(force: true);
+        }
+      }
+    } finally {
+      _resumeDisarmInFlight -= 1;
+    }
+    if (!_disposed &&
+        _resumeDisarmInFlight == 0 &&
+        _isSupported &&
+        _enabled &&
+        _isPaired) {
       _syncRoomCounts(force: true);
     }
   }
@@ -461,6 +474,9 @@ class LiveActivityController extends ChangeNotifier {
       return;
     }
     if (!_loaded || !_isSupported || !_enabled || !_isPaired) {
+      return;
+    }
+    if (_resumeDisarmInFlight > 0) {
       return;
     }
     unawaited(_syncRelay(force: false));

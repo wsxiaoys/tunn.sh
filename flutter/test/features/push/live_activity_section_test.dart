@@ -124,7 +124,9 @@ void main() {
 
       expect(controller.isEnabled, isTrue);
       expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
-      expect(relayCmds, ['push live --enabled=true --platform ios --env prod']);
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env prod --armed=false',
+      ]);
     });
 
     testWidgets('renders inside showThemeSheet via extraSection and toggles', (
@@ -220,7 +222,9 @@ void main() {
 
       expect(controller.isEnabled, isTrue);
       expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
-      expect(relayCmds, ['push live --enabled=true --platform ios --env prod']);
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env prod --armed=false',
+      ]);
     });
 
     testWidgets('shows Android copy and Open System Settings when denied', (

@@ -572,7 +572,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _alertController.suspendForBackground(widget.roomController.room);
     _inboxCoordinator.markRoomSnapshotStale();
     widget.liveActivityController?.markRoomSnapshotStale();
-    unawaited(widget.liveActivityController?.handleBackground());
     _watchCoordinator.sync();
   }
 
