@@ -53,6 +53,10 @@ Environment:
   TUNN_PLAY_TIMEOUT      Per-request timeout in seconds (default: 600).
   TUNN_PLAY_API_BASE     API base (default:
                          https://androidpublisher.googleapis.com/androidpublisher/v3)
+  TUNN_PLAY_UPLOAD_BASE  Media-upload base (default: the API base with /upload/
+                         inserted after the host — Google serves media uploads
+                         there, and sending the bundle to the ordinary endpoint
+                         makes it parse the ZIP as JSON).
   TUNN_PLAY_TOKEN_URL    OAuth2 token endpoint (default: the service account's
                          own token_uri).
 
@@ -81,6 +85,25 @@ status=${TUNN_PLAY_STATUS:-draft}
 notes=${TUNN_PLAY_RELEASE_NOTES:-}
 timeout=${TUNN_PLAY_TIMEOUT:-600}
 api_base=${TUNN_PLAY_API_BASE:-https://androidpublisher.googleapis.com/androidpublisher/v3}
+
+# Google's media uploads live under a /upload/ path prefix. Without it the
+# bundle goes to the ordinary JSON endpoint and the API parses the ZIP as JSON
+# metadata: "Invalid JSON payload received. Unexpected token. PK\x03\x04…"
+# (learned from a real run — no stub can know this). Derived from the API base
+# so a custom TUNN_PLAY_API_BASE (which must carry its scheme) keeps working.
+upload_base=${TUNN_PLAY_UPLOAD_BASE:-}
+if [ -z "$upload_base" ]; then
+	case "$api_base" in
+	*://*/*)
+		rest=${api_base#*://}
+		upload_base="${api_base%%://*}://${rest%%/*}/upload/${rest#*/}"
+		;;
+	*)
+		echo "play-upload: TUNN_PLAY_API_BASE must include a scheme and a path (got '$api_base'); set TUNN_PLAY_UPLOAD_BASE instead" >&2
+		exit 2
+		;;
+	esac
+fi
 
 case "${1:-}" in
 --help | -h)
@@ -227,7 +250,7 @@ edit=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id
 }
 
 # uploadType=media sends the bundle as the raw body: no multipart, no base64.
-request POST "$api_base/applications/$package/edits/$edit/bundles?uploadType=media" \
+request POST "$upload_base/applications/$package/edits/$edit/bundles?uploadType=media" \
 	-H 'Content-Type: application/octet-stream' --data-binary "@$bundle"
 version_code=$("$python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("versionCode") or "")' "$work/body.json")
 [ -n "$version_code" ] || {
