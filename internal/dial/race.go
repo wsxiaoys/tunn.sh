@@ -87,6 +87,14 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	if peerRelay {
 		prCh = make(chan peerRelayResp, 1)
 		go r.signalPeerRelay(ctx, prCh, prCands)
+		if !allowRelay {
+			// Background upgrade probe: the session already rides a relay, so
+			// start the peer-relay stage alongside direct instead of holding it
+			// behind wanWindow. Otherwise a slow-but-reachable direct-wan leg
+			// wins inside wanWindow, is rejected by acceptUpgrade, and starves
+			// a fast peer relay indefinitely.
+			go r.peerRelayStage(ctx, prCh, ch, cnt, run)
+		}
 	}
 
 	go func() {
@@ -117,7 +125,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 				return
 			}
 		}
-		if peerRelay {
+		if peerRelay && allowRelay {
 			// The signaling was fired above; hold the stage open for the rest
 			// of the window so a peer relay gets its chance before the central
 			// relay starts.
