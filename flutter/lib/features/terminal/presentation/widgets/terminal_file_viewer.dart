@@ -137,17 +137,6 @@ typedef TerminalVideoPlayerBuilder =
       Brightness brightness,
     );
 
-Widget _defaultVideoPlayerBuilder(
-  BuildContext context,
-  String filePath,
-  AppPalette palette,
-  Brightness brightness,
-) => TerminalVideoPlayer(
-  filePath: filePath,
-  palette: palette,
-  brightness: brightness,
-);
-
 /// One file from the node: Markdown rendered with a source toggle, images in
 /// a pinch-zoom viewer, videos with a playback bar, code and text with line
 /// numbers, and inline comments that batch-send to the active terminal agent.
@@ -1071,12 +1060,19 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                           ),
                     )
                   else if (_phase == _ViewerPhase.video && _videoPath != null)
-                    (widget.videoPlayerBuilder ?? _defaultVideoPlayerBuilder)(
-                      context,
-                      _videoPath!,
-                      palette,
-                      brightness,
-                    )
+                    widget.videoPlayerBuilder != null
+                        ? widget.videoPlayerBuilder!(
+                            context,
+                            _videoPath!,
+                            palette,
+                            brightness,
+                          )
+                        : TerminalVideoPlayer(
+                            filePath: _videoPath!,
+                            title: widget.name,
+                            palette: palette,
+                            brightness: brightness,
+                          )
                   else if (_phase == _ViewerPhase.videoConfirm ||
                       _phase == _ViewerPhase.videoDownloading)
                     Center(

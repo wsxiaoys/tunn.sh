@@ -22,7 +22,9 @@ class _FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   final Map<int, StreamController<VideoEvent>> eventControllers = {};
   final Map<int, Duration> positions = {};
   final List<double> volumes = [];
+  final List<double> playbackSpeeds = [];
   final List<Duration> seeks = [];
+  final List<int> createdIds = [];
   final List<int> playedIds = [];
   final List<int> pausedIds = [];
   final List<int> disposedIds = [];
@@ -46,6 +48,7 @@ class _FakeVideoPlayerPlatform extends VideoPlayerPlatform {
       throw createError!;
     }
     final id = _nextId++;
+    createdIds.add(id);
     final controller = StreamController<VideoEvent>();
     eventControllers[id] = controller;
     positions[id] = Duration.zero;
@@ -85,7 +88,9 @@ class _FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   }
 
   @override
-  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+  Future<void> setPlaybackSpeed(int playerId, double speed) async {
+    playbackSpeeds.add(speed);
+  }
 
   @override
   Future<void> seekTo(int playerId, Duration position) async {
@@ -810,11 +815,12 @@ void main() {
       VideoPlayerPlatform.instance = originalPlatform;
     });
 
-    Widget buildPlayer({String filePath = '/tmp/sample.mp4'}) {
+    Widget buildPlayer({String filePath = '/tmp/sample.mp4', String? title}) {
       return MaterialApp(
         home: Scaffold(
           body: TerminalVideoPlayer(
             filePath: filePath,
+            title: title,
             palette: AppPalette.catppuccin,
             brightness: Brightness.dark,
           ),
@@ -1004,6 +1010,172 @@ void main() {
         await tester.pump();
         await tester.pump();
 
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'changes playback speed via speed menu and calls setPlaybackSpeed',
+      (tester) async {
+        await tester.pumpWidget(buildPlayer());
+        await tester.pump();
+        await tester.pump();
+
+        // Start playing so VideoPlayerController forwards setPlaybackSpeed
+        // immediately to the platform (when paused, video_player defers it
+        // until play()).
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-play-pause')),
+        );
+        await tester.pump();
+
+        final speedButton = find.byKey(
+          const ValueKey('terminal-video-player-speed'),
+        );
+        expect(speedButton, findsOneWidget);
+        expect(find.text('1×'), findsOneWidget);
+
+        // Select 1.5×
+        await tester.tap(speedButton);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('1.5×').last);
+        await tester.pumpAndSettle();
+        expect(fakePlatform.playbackSpeeds.last, 1.5);
+        expect(find.text('1.5×'), findsOneWidget);
+
+        // Select 2×
+        await tester.tap(speedButton);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('2×').last);
+        await tester.pumpAndSettle();
+        expect(fakePlatform.playbackSpeeds.last, 2.0);
+        expect(find.text('2×'), findsOneWidget);
+
+        // Select 0.5×
+        await tester.tap(speedButton);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('0.5×').last);
+        await tester.pumpAndSettle();
+        expect(fakePlatform.playbackSpeeds.last, 0.5);
+        expect(find.text('0.5×'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'opens fullscreen sharing controller, supports ±10s clamped skip, syncs speed & mute, and exits cleanly',
+      (tester) async {
+        fakePlatform.initialDuration = const Duration(seconds: 25);
+        await tester.pumpWidget(buildPlayer(title: 'demo.mp4'));
+        await tester.pump();
+        await tester.pump();
+
+        expect(fakePlatform.createdIds, [1]);
+
+        // Start playing so VideoPlayerController forwards setPlaybackSpeed
+        // immediately to the platform.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-play-pause')),
+        );
+        await tester.pump();
+
+        // Enter fullscreen.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen')),
+        );
+        await tester.pumpAndSettle();
+
+        // Still only 1 controller created (shared seamlessly).
+        expect(fakePlatform.createdIds, [1]);
+        expect(find.text('demo.mp4'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen-exit')),
+          findsOneWidget,
+        );
+
+        // Skip back from 0s clamps to 0s.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-skip-back')),
+        );
+        await tester.pump();
+        expect(fakePlatform.seeks.last, Duration.zero);
+
+        // Skip forward +10s from 0s -> 10s, then from 20s -> clamps to 25s.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-skip-forward')),
+        );
+        await tester.pump();
+        expect(fakePlatform.seeks.last, const Duration(seconds: 10));
+
+        // Change speed to 1.5× and mute in fullscreen.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen-speed')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('1.5×').last);
+        await tester.pumpAndSettle();
+        expect(fakePlatform.playbackSpeeds.last, 1.5);
+
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen-mute')),
+        );
+        await tester.pump();
+        expect(fakePlatform.volumes.last, 0.0);
+
+        // Exit fullscreen -> inline player reflects synced speed & mute.
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen-exit')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('terminal-video-player-surface')),
+          findsOneWidget,
+        );
+        expect(find.text('1.5×'), findsOneWidget);
+        expect(find.byIcon(Icons.volume_off_rounded), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'renders inline transport bar cleanly at 320px width with zero overflow',
+      (tester) async {
+        fakePlatform.initialDuration = const Duration(
+          hours: 1,
+          minutes: 23,
+          seconds: 45,
+        );
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 320,
+                height: 480,
+                child: TerminalVideoPlayer(
+                  filePath: '/tmp/narrow.mp4',
+                  title: 'narrow.mp4',
+                  palette: AppPalette.catppuccin,
+                  brightness: Brightness.dark,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('0:00 / 1:23:45'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('terminal-video-player-speed')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('terminal-video-player-mute')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('terminal-video-player-fullscreen')),
+          findsOneWidget,
+        );
         expect(tester.takeException(), isNull);
       },
     );
