@@ -28,6 +28,7 @@ func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}
+	m.syncInputWidths()
 	m.noteIn.Reset()
 	return m.setFocus(fieldKey)
 }
@@ -40,6 +41,7 @@ func (m Model) openEdit(mem store.Member) (tea.Model, tea.Cmd) {
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}
+	m.syncInputWidths()
 	m.inputs[fieldName].SetValue(mem.Name)
 	m.inputs[fieldName].CursorEnd()
 	m.noteIn.SetValue(mem.Note)
@@ -199,6 +201,33 @@ func (m Model) noteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) noteWidth() int { return max(m.frameW()-2, 10) }
 
+// formInputWidth is the viewport width of a single-line form textinput.
+// bubbles/v2/textinput's View() renders Width()+1 columns (1 column for the
+// cursor at end-of-line), so subtracting 1 keeps label + input within frameW().
+
+func (m Model) formInputWidth() int { return max(m.frameW()-formLabelW-1, 10) }
+
+// syncInputWidths keeps every form textinput's width aligned with frameW() and
+// forces bubbles/v2/textinput to recompute its horizontal scroll window when
+// the width changes.
+
+func (m *Model) syncInputWidths() {
+	w := m.formInputWidth()
+	for i := range m.inputs {
+		if m.inputs[i].Width() == w {
+			continue
+		}
+		pos := m.inputs[i].Position()
+		val := m.inputs[i].Value()
+		m.inputs[i].SetWidth(w)
+		if val != "" {
+			m.inputs[i].Reset()
+			m.inputs[i].SetValue(val)
+		}
+		m.inputs[i].SetCursor(pos)
+	}
+}
+
 func (m Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.mode == modeNote {
 		m.noteIn.SetWidth(m.noteWidth())
@@ -209,11 +238,15 @@ func (m Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.focus != fieldKey && m.focus != fieldName {
 		return m, nil
 	}
+	m.syncInputWidths()
+	prev := m.inputs[m.focus].Value()
 	var cmd tea.Cmd
 	m.inputs[m.focus], cmd = m.inputs[m.focus].Update(msg)
-	m.formErr = ""
-	if m.focus == fieldKey && m.editing == "" {
-		m.suggestName()
+	if m.inputs[m.focus].Value() != prev {
+		m.formErr = ""
+		if m.focus == fieldKey && m.editing == "" {
+			m.suggestName()
+		}
 	}
 	return m, cmd
 }

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"charm.land/bubbles/v2/cursor"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -73,8 +74,16 @@ func keyPress(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyTab}
 	case "esc":
 		return tea.KeyPressMsg{Code: tea.KeyEscape}
+	case "left":
+		return tea.KeyPressMsg{Code: tea.KeyLeft}
 	case "right":
 		return tea.KeyPressMsg{Code: tea.KeyRight}
+	case "home":
+		return tea.KeyPressMsg{Code: tea.KeyHome}
+	case "end":
+		return tea.KeyPressMsg{Code: tea.KeyEnd}
+	case "backspace":
+		return tea.KeyPressMsg{Code: tea.KeyBackspace}
 	case "up":
 		return tea.KeyPressMsg{Code: tea.KeyUp}
 	case "down":
@@ -1263,5 +1272,141 @@ func TestFilterArrowNavigation(t *testing.T) {
 	m = send(m, keyPress("down"), keyPress("enter"))
 	if m.mode != modeNormal || m.cursor != 1 || m.query != "gpu" {
 		t.Fatalf("enter: mode=%v cursor=%d query=%q", m.mode, m.cursor, m.query)
+	}
+}
+
+// TestFormLongKeyHorizontalScroll verifies that pasting a long SSH public key
+// into an 80-column terminal scrolls horizontally so the tail stays visible,
+// every form line stays within frameW(), and moving the cursor to the start
+// reveals the key prefix.
+func TestFormLongKeyHorizontalScroll(t *testing.T) {
+	t.Parallel()
+	m, _ := newTestModel(t, 80, 24)
+	m = send(m, keyPress("a"))
+	longKey := newKey(t, "dev@workstation-tail")
+	if len(longKey) <= m.formInputWidth() {
+		t.Fatalf("test key (%d chars) must exceed formInputWidth (%d)", len(longKey), m.formInputWidth())
+	}
+	m = send(m, tea.PasteMsg{Content: longKey})
+
+	checkFits := func(label string, mod Model) string {
+		t.Helper()
+		fv := mod.formView(mod.frameW())
+		for i, line := range strings.Split(fv, "\n") {
+			if w := lipgloss.Width(line); w > mod.frameW() {
+				t.Errorf("%s: formView line %d width %d > frameW %d: %q", label, i, w, mod.frameW(), ansi.Strip(line))
+			}
+		}
+		return ansi.Strip(fv)
+	}
+
+	// Cursor at end: tail is visible, prefix scrolled off the left.
+	atEnd := checkFits("after paste", m)
+	if !strings.Contains(atEnd, "workstation-tail") {
+		t.Errorf("expected tail of key to be visible after paste:\n%s", atEnd)
+	}
+	if strings.Contains(atEnd, "ssh-ed25519") {
+		t.Errorf("expected prefix to have scrolled off the left:\n%s", atEnd)
+	}
+
+	// Moving cursor to start reveals the prefix and still fits frameW().
+	m = send(m, keyPress("home"))
+	atStart := checkFits("after home", m)
+	if !strings.Contains(atStart, "ssh-ed25519") {
+		t.Errorf("expected prefix to be visible after home:\n%s", atStart)
+	}
+
+	// Moving cursor back to end reveals the tail again.
+	m = send(m, keyPress("end"))
+	backAtEnd := checkFits("after end", m)
+	if !strings.Contains(backAtEnd, "workstation-tail") {
+		t.Errorf("expected tail to be visible after end:\n%s", backAtEnd)
+	}
+}
+
+// TestFormResizeKeepsInputWithinWidth verifies that resizing the terminal while
+// the form is open keeps the textinput viewport within the new frameW() whether
+// the cursor is at the end, start, or middle of a long key.
+func TestFormResizeKeepsInputWithinWidth(t *testing.T) {
+	t.Parallel()
+	m, _ := newTestModel(t, 100, 24)
+	m = send(m, keyPress("a"))
+	longKey := newKey(t, "dev@resize-box")
+	m = send(m, tea.PasteMsg{Content: longKey})
+
+	checkWidth := func(label string, mod Model) {
+		t.Helper()
+		if got, want := mod.inputs[fieldKey].Width(), mod.formInputWidth(); got != want {
+			t.Errorf("%s: input width = %d, want %d", label, got, want)
+		}
+		for _, line := range strings.Split(mod.formView(mod.frameW()), "\n") {
+			plainLine := ansi.Strip(line)
+			if strings.Contains(plainLine, "Public key") || strings.Contains(plainLine, "Name") {
+				if w := lipgloss.Width(line); w > mod.frameW() {
+					t.Errorf("%s: input row width %d > frameW %d: %q", label, w, mod.frameW(), plainLine)
+				}
+			}
+		}
+		for i, line := range strings.Split(mod.render(), "\n") {
+			if w := lipgloss.Width(line); w > mod.w {
+				t.Errorf("%s: rendered line %d width %d > terminal width %d", label, i, w, mod.w)
+			}
+		}
+	}
+
+	// Shrink with cursor at end.
+	m = send(m, tea.WindowSizeMsg{Width: 50, Height: 24})
+	checkWidth("shrink at end", m)
+	if !strings.Contains(ansi.Strip(m.formView(m.frameW())), "resize-box") {
+		t.Errorf("shrink at end should keep tail visible:\n%s", ansi.Strip(m.formView(m.frameW())))
+	}
+
+	// Grow, move cursor to start, then shrink again.
+	m = send(m, tea.WindowSizeMsg{Width: 100, Height: 24}, keyPress("home"))
+	checkWidth("grow at start", m)
+	m = send(m, tea.WindowSizeMsg{Width: 44, Height: 24})
+	checkWidth("shrink at start", m)
+	if !strings.Contains(ansi.Strip(m.formView(m.frameW())), "ssh-ed25519") {
+		t.Errorf("shrink at start should keep prefix visible:\n%s", ansi.Strip(m.formView(m.frameW())))
+	}
+}
+
+// TestFormErrorPersistsAcrossBlinkAndNav verifies that form validation errors
+// survive cursor blink messages and cursor navigation, and clear only when the
+// user actually edits the input.
+func TestFormErrorPersistsAcrossBlinkAndNav(t *testing.T) {
+	t.Parallel()
+
+	// Empty key submit returns a focus/blink cmd; executing it must not clear formErr.
+	m, _ := newTestModel(t, 80, 24)
+	m = send(m, keyPress("a"))
+	mm, cmd := m.Update(keyPress("enter"))
+	m = mm.(Model)
+	if m.formErr == "" {
+		t.Fatal("empty key submit should set formErr")
+	}
+	if cmd != nil {
+		if blinkMsg := cmd(); blinkMsg != nil {
+			m = send(m, blinkMsg)
+		}
+	}
+	if m.formErr == "" {
+		t.Fatal("blink cmd from submit cleared formErr")
+	}
+
+	// Invalid key submit: error persists across explicit BlinkMsg and arrow keys.
+	m = send(m, tea.PasteMsg{Content: "not-a-key"}, keyPress("enter"))
+	if m.formErr == "" || !strings.Contains(plain(m), "✗") {
+		t.Fatalf("invalid key submit should show error, formErr=%q", m.formErr)
+	}
+	m = send(m, cursor.BlinkMsg{}, keyPress("left"), keyPress("right"), keyPress("home"), keyPress("end"))
+	if m.formErr == "" || !strings.Contains(plain(m), "✗") {
+		t.Fatalf("cursor blink / navigation cleared formErr: %q", m.formErr)
+	}
+
+	// Actually editing the input clears formErr.
+	m = send(m, keyPress("backspace"))
+	if m.formErr != "" {
+		t.Fatalf("editing input should clear formErr, still got %q", m.formErr)
 	}
 }

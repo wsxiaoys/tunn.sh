@@ -39,10 +39,8 @@ func (m Model) formView(W int) string {
 		}
 		return t.Muted.Render(padRight("  "+s, formLabelW))
 	}
-	inW := max(W-formLabelW-1, 10)
-	for i := range m.inputs {
-		m.inputs[i].SetWidth(inW)
-	}
+	inW := m.formInputWidth()
+	m.syncInputWidths()
 	nodeTab := m.formTab == tabNodes
 
 	title := "Authorize a key"
