@@ -1167,28 +1167,39 @@ void main() {
       expect(controller.ephemeralTab(ephemeral.id), same(ephemeral));
     });
 
-    test('closeAllTabs and dispose close all ephemeral tabs', () async {
-      final controller = build();
-      final e1 = controller.openEphemeralTab(url: 'http://a.tunn:5173');
-      final e2 = controller.openEphemeralTab(url: 'http://a.tunn:3000');
-      controller.newTab(url: 'http://b.tunn:8080');
-      expect(controller.ephemeralTabCount, 2);
+    test(
+      'closeAllTabs preserves ephemeral tabs by default, includeEphemeral and dispose close them',
+      () async {
+        final controller = build();
+        final e1 = controller.openEphemeralTab(url: 'http://a.tunn:5173');
+        final e2 = controller.openEphemeralTab(url: 'http://a.tunn:3000');
+        controller.newTab(url: 'http://b.tunn:8080');
+        expect(controller.ephemeralTabCount, 2);
 
-      await controller.closeAllTabs();
-      expect(controller.tabCount, 0);
-      expect(controller.ephemeralTabCount, 0);
-      expect(controller.ephemeralTab(e1.id), isNull);
-      expect(controller.ephemeralTab(e2.id), isNull);
+        // User-facing "Close all" under Open Tabs keeps ephemeral node floats alive.
+        await controller.closeAllTabs();
+        expect(controller.tabCount, 0);
+        expect(controller.ephemeralTabCount, 2);
+        expect(controller.ephemeralTab(e1.id), same(e1));
+        expect(controller.ephemeralTab(e2.id), same(e2));
 
-      final disposable = BrowserWorkspaceController(
-        startProxy: () async => testSocksEndpoint,
-        createDriver: factory.call,
-      );
-      final e3 = disposable.openEphemeralTab(url: 'http://a.tunn:4000');
-      expect(disposable.ephemeralTabCount, 1);
-      disposable.dispose();
-      expect(disposable.ephemeralTabCount, 0);
-      expect(disposable.ephemeralTab(e3.id), isNull);
-    });
+        // Room disconnect / reset closes both persistent and ephemeral tabs.
+        await controller.closeAllTabs(includeEphemeral: true);
+        expect(controller.tabCount, 0);
+        expect(controller.ephemeralTabCount, 0);
+        expect(controller.ephemeralTab(e1.id), isNull);
+        expect(controller.ephemeralTab(e2.id), isNull);
+
+        final disposable = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+          createDriver: factory.call,
+        );
+        final e3 = disposable.openEphemeralTab(url: 'http://a.tunn:4000');
+        expect(disposable.ephemeralTabCount, 1);
+        disposable.dispose();
+        expect(disposable.ephemeralTabCount, 0);
+        expect(disposable.ephemeralTab(e3.id), isNull);
+      },
+    );
   });
 }

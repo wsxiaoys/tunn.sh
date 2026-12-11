@@ -7,8 +7,8 @@ import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 
-/// Opens the modal Web & Browser Hub sheet over the Room screen, exposing the
-/// URL bar, active tabs, pinned Web Apps, and recent URLs without needing a
+/// Opens the modal Web & Browser Hub sheet over Inbox/Room, exposing the
+/// URL bar, active tabs, bookmarks, and recent URLs without needing a
 /// dedicated bottom navigation tab.
 Future<void> showBrowserHubSheet(
   BuildContext context, {
@@ -29,8 +29,8 @@ Future<void> showBrowserHubSheet(
   );
 }
 
-/// Modal bottom sheet for launching URLs, switching open tabs, managing pinned
-/// Web Apps, and reopening recent URLs from the Room AppBar 🌐 button.
+/// Modal bottom sheet for launching URLs, switching open tabs, managing
+/// bookmarks, and reopening recent URLs from the AppBar 🌐 button.
 class BrowserHubSheet extends StatefulWidget {
   const BrowserHubSheet({
     required this.workspace,

@@ -1261,7 +1261,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _socksSyncCoordinator.stopProxy();
     _composeDraftStore.clear().ignore();
     unawaited(widget.workspaceController.closeAll());
-    unawaited(_browserWorkspace.closeAllTabs());
+    unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
     await widget.roomController.disconnect();
   }
 }

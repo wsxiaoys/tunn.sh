@@ -933,13 +933,18 @@ class BrowserWorkspaceController extends ChangeNotifier {
     tab.dispose();
   }
 
-  /// Closes every tab — both persistent and ephemeral — (used when the room is
-  /// re-enrolled / reset, so no web view keeps a stale proxy route).
-  Future<void> closeAllTabs() async {
+  /// Closes every persistent tab, and optionally every ephemeral tab when
+  /// [includeEphemeral] is true (used when the room is disconnected /
+  /// re-enrolled so no web view keeps a stale proxy route).
+  Future<void> closeAllTabs({bool includeEphemeral = false}) async {
     final tabs = List<BrowserTab>.of(_tabs);
-    final ephemeralTabs = List<BrowserTab>.of(_ephemeralTabs.values);
+    final ephemeralTabs = includeEphemeral
+        ? List<BrowserTab>.of(_ephemeralTabs.values)
+        : const <BrowserTab>[];
     _tabs.clear();
-    _ephemeralTabs.clear();
+    if (includeEphemeral) {
+      _ephemeralTabs.clear();
+    }
     _activeIndex = 0;
     notifyListeners();
     _persistTabsIfChanged();

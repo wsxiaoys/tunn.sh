@@ -330,10 +330,22 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
       return null;
     }
     if (trimmed.startsWith('/')) {
-      return '${currentSession.scheme}://${currentSession.nodeName}.tunn:${currentSession.port}$trimmed';
+      final candidate =
+          '${currentSession.scheme}://${currentSession.nodeName}.tunn:${currentSession.port}$trimmed';
+      final uri = Uri.tryParse(candidate);
+      if (uri == null || uri.host.isEmpty || uri.port <= 0 || uri.port > 65535) {
+        return null;
+      }
+      return uri.toString();
     }
     if (trimmed.startsWith(':')) {
-      return '${currentSession.scheme}://${currentSession.nodeName}.tunn$trimmed';
+      final candidate =
+          '${currentSession.scheme}://${currentSession.nodeName}.tunn$trimmed';
+      final uri = Uri.tryParse(candidate);
+      if (uri == null || !uri.hasPort || uri.port <= 0 || uri.port > 65535) {
+        return null;
+      }
+      return uri.toString();
     }
     final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
     final candidate = hasScheme ? trimmed : '${currentSession.scheme}://$trimmed';
@@ -467,10 +479,10 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
 
   void _cancelUrlEditing() {
     if (!_editingUrl) return;
-    _urlFocusNode.unfocus();
     setState(() {
       _editingUrl = false;
     });
+    _urlFocusNode.unfocus();
   }
 
   void _submitUrlEdit(String value) {
@@ -478,10 +490,12 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       value,
       currentSession: widget.session,
     );
+    if (_editingUrl) {
+      setState(() {
+        _editingUrl = false;
+      });
+    }
     _urlFocusNode.unfocus();
-    setState(() {
-      _editingUrl = false;
-    });
     if (normalized == null || normalized.isEmpty) {
       return;
     }

@@ -1798,13 +1798,49 @@ void main() {
         expect(bridge.loadedUrls, ['http://workstation-a.tunn:3000/metrics']);
         expect(navigatedUrl, 'http://workstation-a.tunn:3000/metrics');
 
-        // Relative path normalization.
+        // Relative path normalization & port validation.
+        final baseSession = mockTerminalDevPreviewSession();
         expect(
           TerminalDevPreviewOverlay.normalizeUrlInput(
             '/settings?tab=env',
-            currentSession: mockTerminalDevPreviewSession(),
+            currentSession: baseSession,
           ),
           'http://workstation-a.tunn:5173/settings?tab=env',
+        );
+        expect(
+          TerminalDevPreviewOverlay.normalizeUrlInput(
+            ':3000/dashboard',
+            currentSession: baseSession,
+          ),
+          'http://workstation-a.tunn:3000/dashboard',
+        );
+        expect(
+          TerminalDevPreviewOverlay.normalizeUrlInput(
+            ':',
+            currentSession: baseSession,
+          ),
+          isNull,
+        );
+        expect(
+          TerminalDevPreviewOverlay.normalizeUrlInput(
+            ':abc',
+            currentSession: baseSession,
+          ),
+          isNull,
+        );
+        expect(
+          TerminalDevPreviewOverlay.normalizeUrlInput(
+            ':0',
+            currentSession: baseSession,
+          ),
+          isNull,
+        );
+        expect(
+          TerminalDevPreviewOverlay.normalizeUrlInput(
+            ':99999',
+            currentSession: baseSession,
+          ),
+          isNull,
         );
       },
     );

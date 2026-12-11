@@ -72,7 +72,7 @@ class SocksSyncCoordinator {
       _socksNodesSynced = null;
       _endpointNotifier.value = null;
       _browserWorkspace.resetProxy();
-      unawaited(_browserWorkspace.closeAllTabs());
+      unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
       return;
     }
     final proxy = _socksProxy;
