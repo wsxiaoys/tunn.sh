@@ -897,17 +897,33 @@ void main() {
     }
 
     testWidgets(
-      'switching Inbox All -> Room -> Inbox and re-tapping Inbox tab both reset to Unread',
+      'the transient Inbox All filter resets to Unread across tab switching, terminal, '
+      'deep link and app-lock cycles',
       (tester) async {
         final seeded = await seedReadInbox();
+        final pushService = FakePushService();
+        addTearDown(pushService.dispose);
+        final liveActivityController = LiveActivityController(
+          pushService: pushService,
+          relayClient: _NoopPushRelayClient(),
+          roomController: seeded.controller,
+          kvStore: MemoryKvStore(),
+        );
+        addTearDown(liveActivityController.dispose);
+        final lockController = AppLockController(AlwaysAuthenticates());
+        await lockController.unlock();
+
         await tester.pumpWidget(
           await buildShell(
             controller: seeded.controller,
             inboxRepo: seeded.inboxRepo,
+            liveActivityController: liveActivityController,
+            lockController: lockController,
           ),
         );
         await settle(tester);
 
+        // Phase 1: switching Inbox All -> Room -> Inbox and re-tapping Inbox tab both reset to Unread.
         expectOnUnread(tester);
 
         // Switch to All, then Room, then back to Inbox -> resets to Unread.
@@ -931,21 +947,8 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
         await settle(tester);
         expectOnUnread(tester);
-      },
-    );
 
-    testWidgets(
-      'opening a terminal from an item in All and popping back preserves All',
-      (tester) async {
-        final seeded = await seedReadInbox();
-        await tester.pumpWidget(
-          await buildShell(
-            controller: seeded.controller,
-            inboxRepo: seeded.inboxRepo,
-          ),
-        );
-        await settle(tester);
-
+        // Phase 2: opening a terminal from an item in All and popping back preserves All.
         await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
         await settle(tester);
         expectOnAll(tester);
@@ -961,35 +964,9 @@ void main() {
         await tester.pump(const Duration(milliseconds: 500));
         expect(find.byType(TerminalPage), findsNothing);
         expectOnAll(tester);
-      },
-    );
 
-    testWidgets(
-      'deep link tunn://inbox resets All to Unread both on Inbox and from Terminal opened from All',
-      (tester) async {
-        final seeded = await seedReadInbox();
-        final pushService = FakePushService();
-        addTearDown(pushService.dispose);
-        final liveActivityController = LiveActivityController(
-          pushService: pushService,
-          relayClient: _NoopPushRelayClient(),
-          roomController: seeded.controller,
-          kvStore: MemoryKvStore(),
-        );
-        addTearDown(liveActivityController.dispose);
-
-        await tester.pumpWidget(
-          await buildShell(
-            controller: seeded.controller,
-            inboxRepo: seeded.inboxRepo,
-            liveActivityController: liveActivityController,
-          ),
-        );
-        await settle(tester);
-
+        // Phase 3: deep link tunn://inbox resets All to Unread both on Inbox and from Terminal opened from All.
         // 1. Deep link while on Inbox All resets to Unread.
-        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-        await settle(tester);
         expectOnAll(tester);
 
         pushService.deepLinkController.add(tunnInboxDeepLink);
@@ -1012,37 +989,21 @@ void main() {
         await tester.pump(const Duration(milliseconds: 500));
         expect(find.byType(TerminalPage), findsNothing);
         expectOnUnread(tester);
+
+        // Phase 4: locking and unlocking the app while on All resets to Unread.
+        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+        await settle(tester);
+        expectOnAll(tester);
+
+        lockController.lock();
+        await tester.pump();
+        // Reset already happened on lock so unlocking lands directly on Unread.
+        expectOnUnread(tester);
+
+        await lockController.unlock();
+        await settle(tester);
+        expectOnUnread(tester);
       },
     );
-
-    testWidgets('locking and unlocking the app while on All resets to Unread', (
-      tester,
-    ) async {
-      final seeded = await seedReadInbox();
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        await buildShell(
-          controller: seeded.controller,
-          inboxRepo: seeded.inboxRepo,
-          lockController: lockController,
-        ),
-      );
-      await settle(tester);
-
-      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-      await settle(tester);
-      expectOnAll(tester);
-
-      lockController.lock();
-      await tester.pump();
-      // Reset already happened on lock so unlocking lands directly on Unread.
-      expectOnUnread(tester);
-
-      await lockController.unlock();
-      await settle(tester);
-      expectOnUnread(tester);
-    });
   });
 }
