@@ -9,19 +9,18 @@ firewall rule. On a computer, the tools you already use — `ssh`, `scp`,
 ## 1. Create a room and add a node
 
 A **room** groups the SSH public keys you authorize. Your SSH key is your
-identity—there is no separate account or password. Each key in a room has one
-of three roles:
+identity—there is no separate account or password. Every key in a room is a
+**device**, a **node**, or both:
 
-- **SSH device (`ssh`)** — your computer's SSH key. Manages the room (opens
-  the `ssh tunn.sh` TUI, adds or revokes keys, pairs apps, closes the room)
-  and can reach every node. An SSH device key can also run `connect` to serve
-  as a node (`ssh, node`).
-- **Paired app (`app`)** — the native mobile/desktop app paired via QR code.
-  Access-only: reaches every node and receives push alerts, but cannot manage
-  the room or serve as a node.
+- **Device** — what you use to access the room. An **SSH device (`ssh`)** is
+  your computer's SSH key; it manages the room (opens the `ssh tunn.sh` TUI,
+  adds or revokes keys, pairs apps, closes the room) and can reach every node.
+  A **paired app (`app`)** is the native mobile/desktop app; it is access-only
+  (reaches every node and receives push alerts, without managing the room).
 - **Node (`node`)** — a machine, container, or sandbox you want to reach
-  (running the `tunn` daemon under a local OS user). Can reach every other
-  node in the room, but cannot manage the room.
+  (running the `tunn` daemon under a local OS user). A node can reach every
+  other node in the room, but cannot manage the room. An SSH device key can
+  also run `connect` to serve as a node (`ssh, node`).
 
 If you don't have an SSH key yet, create one first: `ssh-keygen -t ed25519`. A
 node runs unattended and can't ask for a key passphrase, so press Enter for an
