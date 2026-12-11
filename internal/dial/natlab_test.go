@@ -2965,3 +2965,333 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 		t.Fatalf("PunchReq.Candidates = %+v, want both srflx and srflx-alt", cands)
 	}
 }
+
+// TestNatlabQUIC0RTTFirstEchoSingleRTT warms up a QUIC 0-RTT session ticket on
+// a 50ms one-way (100ms RTT) natlab WAN, then performs a second direct dial
+// using the cached 0-RTT ticket (earlyLink) + resume and measures elapsed time
+// from dial start to receiving the echoed byte back. With 0-RTT + optimistic
+// resume OPEN pipelining, the first echo completes in ~1 RTT (100ms), not 2 RTT
+// (200ms).
+func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const oneWay = 50 * time.Millisecond
+		imp := natlab.Impairment{Latency: oneWay}
+
+		w := natlab.New(71)
+		key := testHostKey(t)
+		pub := key.Public().(ed25519.PublicKey)
+
+		nodeEP := w.Add("node", natlab.Public)
+		callerEP := w.Add("caller", natlab.Cone)
+		nodeEP.SetImpairment(imp)
+		callerEP.SetImpairment(imp)
+		defer func() {
+			_ = callerEP.Close()
+			_ = nodeEP.Close()
+		}()
+
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		go func() {
+			for {
+				vc, err := mgr.Accept()
+				if err != nil {
+					return
+				}
+				go echoBackend(vc)
+			}
+		}()
+
+		var ticketKey [32]byte
+		ticketKey[0] = 0x42
+		sim := startNatlabEarlySim(t, key, ticketKey, nodeEP, func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		})
+		defer sim.close()
+
+		cachePath := filepath.Join(t.TempDir(), "ticket.json")
+		r := &runner{
+			cfg: Config{
+				Log:             io.Discard,
+				TicketCachePath: cachePath,
+			},
+			udpTransport: udpTransport{
+				udpClosed: make(chan struct{}),
+				stunCh:    make(chan stun.Datagram, 8),
+				pc:        callerEP,
+			},
+		}
+		r.tr = &quic.Transport{Conn: callerEP}
+		defer func() { _ = r.tr.Close() }()
+
+		cand := candOf("srflx", nodeEP.PublicAddr())
+		cache := r.ticketCacheFor(pub)
+
+		// ── Warmup dial (1-RTT) to populate the TLS 0-RTT session ticket ──────
+		warmCtx, warmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		w1, err := r.dialWinner(warmCtx, cand, "direct-wan", "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache), nil, false)
+		warmCancel()
+		if err != nil {
+			t.Fatalf("warm dialWinner: %v", err)
+		}
+		var warmDialed atomic.Bool
+		warmCl, err := resume.NewClient(func() (net.Conn, error) {
+			if warmDialed.Swap(true) {
+				return nil, errors.New("unexpected warm redial")
+			}
+			return newTransportConn(w1.rw), nil
+		}, resume.ClientDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		warmRunCtx, warmRunCancel := context.WithCancel(context.Background())
+		warmDone := make(chan error, 1)
+		go func() { warmDone <- warmCl.Run(warmRunCtx) }()
+		select {
+		case <-warmCl.Ready():
+		case <-time.After(5 * time.Second):
+			t.Fatal("warm resume client never became ready")
+		}
+		if _, err := warmCl.Conn().Write([]byte("warm\n")); err != nil {
+			t.Fatalf("warm write: %v", err)
+		}
+		warmBuf := make([]byte, len("warm\n"))
+		if _, err := io.ReadFull(warmCl.Conn(), warmBuf); err != nil {
+			t.Fatalf("warm read: %v", err)
+		}
+		if sim.awaitUsed(t) {
+			t.Fatal("warm dial unexpectedly used 0-RTT")
+		}
+		waitTicket(t, cache)
+		_ = warmCl.Close()
+		warmRunCancel()
+		<-warmDone
+
+		// ── Second dial: 0-RTT (earlyLink) + resume ──────────────────────────
+		t0 := time.Now()
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dialCancel()
+		w2, err := r.dialWinner(dialCtx, cand, "direct-wan", "tok-0rtt", pinTLSDirectCached(pub, "tok-0rtt", 0, cache), nil, true)
+		if err != nil {
+			t.Fatalf("0-RTT dialWinner: %v", err)
+		}
+
+		var dialed2 atomic.Bool
+		cl, err := resume.NewClient(func() (net.Conn, error) {
+			if dialed2.Swap(true) {
+				return nil, errors.New("unexpected redial")
+			}
+			return newTransportConn(w2.rw), nil
+		}, resume.ClientDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCtx, runCancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- cl.Run(runCtx) }()
+
+		const payload = "ping\n"
+		select {
+		case <-cl.Ready():
+		case <-time.After(5 * time.Second):
+			t.Fatal("0-RTT resume client never became ready")
+		}
+		if _, err := cl.Conn().Write([]byte(payload)); err != nil {
+			t.Fatalf("0-RTT write: %v", err)
+		}
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(cl.Conn(), got); err != nil {
+			t.Fatalf("0-RTT read: %v", err)
+		}
+		elapsed := time.Since(t0)
+
+		if string(got) != payload {
+			t.Fatalf("echo = %q, want %q", string(got), payload)
+		}
+		if !sim.awaitUsed(t) {
+			t.Fatal("second dial did not use QUIC 0-RTT")
+		}
+
+		_ = cl.Close()
+		runCancel()
+		<-runDone
+
+		t.Logf("QUIC 0-RTT + resume first echo elapsed: %s (oneWay=%s, 1 RTT=%s)", elapsed, oneWay, 2*oneWay)
+		if elapsed >= 150*time.Millisecond {
+			t.Fatalf("QUIC 0-RTT + resume first echo took %s, want < 150ms (~1 RTT = %s)", elapsed, 2*oneWay)
+		}
+	})
+}
+
+// TestNatlabProbeNowHedgedDialBeatsProbeTimeout verifies that when a live
+// direct-wan session is blackholed and ProbeNow() is triggered (simulating a
+// network change / wake), recovery onto a fresh transport completes well before
+// ProbeTimeout (2s) expires.
+func TestNatlabProbeNowHedgedDialBeatsProbeTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(72)
+		primary, secondary := natStunServers(w)
+		key := testHostKey(t)
+
+		nodeEP := w.Add("node", natlab.Public)
+		nodeEP.SetImpairment(degradeCleanImpairment)
+		defer nodeEP.Close()
+
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		go func() {
+			for {
+				vc, err := mgr.Accept()
+				if err != nil {
+					return
+				}
+				go echoBackend(vc)
+			}
+		}()
+		sim := startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		})
+		defer sim.close()
+
+		var (
+			epMu       sync.Mutex
+			eps        []*natlab.Endpoint
+			relayReady atomic.Bool
+			rtMu       sync.Mutex
+			routes     []string
+			relayWonCh = make(chan struct{}, 1)
+		)
+		newEP := func() (net.PacketConn, error) {
+			epMu.Lock()
+			defer epMu.Unlock()
+			ep := w.Add(fmt.Sprintf("caller-%d", len(eps)), natlab.Cone)
+			ep.SetImpairment(degradeCleanImpairment)
+			eps = append(eps, ep)
+			return ep, nil
+		}
+		defer func() {
+			epMu.Lock()
+			for _, ep := range eps {
+				_ = ep.Close()
+			}
+			epMu.Unlock()
+		}()
+
+		probeCh := make(chan struct{}, 1)
+		pr, pw := io.Pipe()
+		out := &bufWriter{}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(ctx, Config{
+				Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+				CacheDir:             t.TempDir(),
+				StunPrimary:          primary,
+				StunSecondary:        secondary,
+				HeadStart:            150 * time.Millisecond,
+				UpgradeDelay:         30 * time.Second,
+				ActiveMigrateTimeout: 50 * time.Millisecond,
+				Probe:                probeCh,
+				Stdin:                pr,
+				Stdout:               out,
+				Log:                  io.Discard,
+				OnRoute: func(rt Route) {
+					rtMu.Lock()
+					routes = append(routes, rt.Kind)
+					rtMu.Unlock()
+					if rt.Kind == "relay" {
+						select {
+						case relayWonCh <- struct{}{}:
+						default:
+						}
+					}
+				},
+				newSocket: newEP,
+				learnPeer: func(context.Context) (peer, error) {
+					return peer{
+						wan:     true,
+						resume:  true,
+						hostPub: key.Public().(ed25519.PublicKey),
+						cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+					}, nil
+				},
+				startRelayFn: func(rctx context.Context, ch chan<- *winner) {
+					if !relayReady.Load() {
+						return
+					}
+					c, srv := net.Pipe()
+					srvConn := &slowConn{Conn: srv, d: degradeDefaultRelayDelay}
+					go func() { _ = mgr.Serve(softClose{srvConn}) }()
+					select {
+					case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+					case <-rctx.Done():
+						_ = c.Close()
+					}
+				},
+			})
+		}()
+
+		// Establish baseline on direct-wan QUIC.
+		if _, err := pw.Write([]byte("before-blackhole\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("before-blackhole\n"), 10*time.Second) {
+			t.Fatalf("no baseline echo on direct-wan path; got %q", out.String())
+		}
+		rtMu.Lock()
+		firstKind := ""
+		if len(routes) > 0 {
+			firstKind = routes[0]
+		}
+		rtMu.Unlock()
+		if firstKind != "direct-wan" {
+			t.Fatalf("initial route = %q, want %q", firstKind, "direct-wan")
+		}
+
+		// Enable relay fallback, blackhole the active direct transport, and
+		// immediately trigger ProbeNow() (simulating network change / wake).
+		relayReady.Store(true)
+		nodeEP.Blackhole(true)
+
+		start := time.Now()
+		probeCh <- struct{}{}
+		if _, err := pw.Write([]byte("after-probe\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-relayWonCh:
+		case <-time.After(15 * time.Second):
+			rtMu.Lock()
+			seen := append([]string(nil), routes...)
+			rtMu.Unlock()
+			t.Fatalf("did not recover onto relay after ProbeNow; routes: %v", seen)
+		}
+
+		want := "before-blackhole\nafter-probe\n"
+		if !out.waitFor(len(want), 10*time.Second) {
+			t.Fatalf("timed out waiting for post-probe echo; got %q, want %q", out.String(), want)
+		}
+		elapsed := time.Since(start)
+		t.Logf("ProbeNow blackhole recovery elapsed: %s (ProbeTimeout=%s)", elapsed, resume.ClientDefaults().ProbeTimeout)
+
+		got := out.String()
+		sessions := mgr.SessionCount()
+
+		_ = pw.Close()
+		cancel()
+		<-done
+
+		if got != want {
+			t.Fatalf("byte stream mismatch after recovery: got %q, want %q", got, want)
+		}
+		if sessions != 1 {
+			t.Fatalf("node holds %d sessions, want 1 (same session reattached)", sessions)
+		}
+		if elapsed >= 1200*time.Millisecond {
+			t.Fatalf("ProbeNow recovery took %s, want < 1200ms (well below ProbeTimeout = %s)", elapsed, resume.ClientDefaults().ProbeTimeout)
+		}
+	})
+}

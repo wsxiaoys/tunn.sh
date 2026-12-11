@@ -1,6 +1,7 @@
 package resume
 
 import (
+	"crypto/hmac"
 	"errors"
 	"net"
 	"sync"
@@ -62,6 +63,13 @@ type Config struct {
 	// transport is severed so Run reconnects immediately instead of waiting out
 	// DeadTimeout. It must stay well under DeadTimeout.
 	ProbeTimeout time.Duration
+	// HedgeDelay is how long ProbeNow waits without seeing any peer frame before
+	// speculatively starting a single parallel dial for that transport
+	// generation, so blackholed links recover via SwapTransport (or handoff to
+	// Run) without waiting the full ProbeTimeout. It is active only when
+	// 0 < HedgeDelay < effectiveProbeTimeout; a negative value disables hedging
+	// while 0 inherits ClientDefaults().HedgeDelay.
+	HedgeDelay time.Duration
 	// WriteProbeDelay is how long after sending a DATA frame with no peer
 	// frame received in response the client triggers an active liveness probe
 	// (ProbeNow) to detect silent blackholes without waiting for DeadTimeout.
@@ -76,7 +84,7 @@ type Config struct {
 	// Backoff is the client's reconnect schedule; the last entry repeats.
 	Backoff []time.Duration
 	// OnRTT, when set, is called with each fresh end-to-end RTT sample
-	// measured to the peer (initial OPEN/OK, reconnect REATTACH/CHALLENGE,
+	// measured to the peer (initial OPEN/OK, reconnect REATTACH/OK,
 	// and periodic keepalive PING/PONG). It is not called for SwapTransport
 	// handoffs, which return the measured RTT directly so the caller can
 	// publish the new route kind alongside it. It must not block.
@@ -135,6 +143,7 @@ func ClientDefaults() Config {
 		PingInterval:         5 * time.Second,
 		DeadTimeout:          15 * time.Second,
 		ProbeTimeout:         2 * time.Second,
+		HedgeDelay:           400 * time.Millisecond,
 		WriteProbeDelay:      1500 * time.Millisecond,
 		ReapInterval:         time.Minute,
 		Backoff:              []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second},
@@ -187,6 +196,9 @@ func (c Config) merge(d Config) Config {
 	}
 	if c.ProbeTimeout <= 0 {
 		c.ProbeTimeout = d.ProbeTimeout
+	}
+	if c.HedgeDelay == 0 {
+		c.HedgeDelay = d.HedgeDelay
 	}
 	if c.WriteProbeDelay <= 0 {
 		c.WriteProbeDelay = d.WriteProbeDelay
@@ -248,12 +260,14 @@ type session struct {
 	inc        inbuf
 	recvOffset uint64 // total bytes accepted from the peer
 
-	tr        net.Conn
-	gen       uint64
-	connected bool
-	closed    bool
-	closeErr  error
-	closeSent bool
+	tr                net.Conn
+	gen               uint64
+	lastReattachEpoch uint64 // server-side monotonic epoch anti-replay watermark
+	connected         bool
+	openPending bool // client-side 0-RTT OPEN written, awaiting frameOK
+	closed      bool
+	closeErr    error
+	closeSent   bool
 
 	// pending holds control (and, via queueing, ordering-sensitive) frames
 	// awaiting the writer.
@@ -406,6 +420,7 @@ func (s *session) terminate(err error) {
 	s.closed = true
 	s.closeErr = err
 	s.connected = false
+	s.openPending = false
 	s.detachPendingGen = 0
 	tr := s.tr
 	s.tr = nil
@@ -448,6 +463,7 @@ func (s *session) closeGraceful() {
 func (s *session) detachLocked() (tr net.Conn, closing bool) {
 	closing = s.closeSent
 	s.connected = false
+	s.openPending = false
 	s.detachedAt = s.clockNow()
 	tr = s.tr
 	s.tr = nil
@@ -506,7 +522,7 @@ func (s *session) detach(gen uint64) {
 // detached, trimming is frozen (the buffer grows to DisconnectBuf and the write
 // gate then blocks). mu must be held.
 func (s *session) trimLocked() {
-	if !s.connected {
+	if !s.connected || s.openPending {
 		return
 	}
 	var floor uint64
@@ -514,6 +530,54 @@ func (s *session) trimLocked() {
 		floor = s.sentOffset - uint64(s.cfg.MaxBackup)
 	}
 	s.out.trim(floor)
+}
+
+// reattachWithEpoch validates the client's 1-RTT HMAC and monotonic epoch,
+// then installs tr as the new transport generation if peerRecv is within the
+// retained replay window. On any failure it leaves the live transport and
+// lastReattachEpoch untouched and returns a non-zero rejection code.
+func (s *session) reattachWithEpoch(tr net.Conn, peerRecv, epoch uint64, mac []byte) (gen, serverRecv uint64, rejectCode byte) {
+	want := reattachMAC(s.secret, s.sid[:], epoch, peerRecv)
+	if !hmac.Equal(mac, want) {
+		return 0, 0, codeAuthFail
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, 0, codeClosed
+	}
+	if epoch <= s.lastReattachEpoch {
+		s.mu.Unlock()
+		return 0, 0, codeAuthFail
+	}
+	if peerRecv < s.out.start || peerRecv > s.sendOffset {
+		s.mu.Unlock()
+		return 0, 0, codeUnrecov
+	}
+	s.lastReattachEpoch = epoch
+	old := s.tr
+	s.gen++
+	gen = s.gen
+	s.tr = tr
+	s.connected = true
+	s.detachPendingGen = 0
+	s.sentOffset = peerRecv
+	s.trimLocked()
+	now := s.clockNow()
+	s.lastRecv = now
+	s.lastData = now
+	s.pingSent = nil
+	s.detachedAt = time.Time{}
+	s.rotateWriteProbeLocked()
+	serverRecv = s.recvOffset
+	s.broadcastLocked()
+	s.broadcastRecvLocked()
+	s.mu.Unlock()
+	if old != nil {
+		go old.Close()
+	}
+	s.notifyConn()
+	return gen, serverRecv, 0
 }
 
 // setReattach installs a freshly authenticated transport generation, resets the
@@ -550,27 +614,63 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	return gen, true
 }
 
-// setOpen installs the first transport generation for a new session.
+// setOpen installs the first transport generation for a new session (already
+// confirmed, e.g. server side).
 func (s *session) setOpen(tr net.Conn) uint64 {
+	return s.installOpen(tr, false)
+}
+
+// setOpenPending installs the first transport generation optimistically after
+// writing frameOpen and before frameOK has arrived (client 0-RTT pipeline).
+// While openPending is true, out is not trimmed below offset 0 so an
+// unconfirmed transport drop can rotate the SID and replay all pipelined bytes.
+func (s *session) setOpenPending(tr net.Conn) uint64 {
+	return s.installOpen(tr, true)
+}
+
+func (s *session) installOpen(tr net.Conn, pending bool) uint64 {
 	s.mu.Lock()
 	s.gen++
 	gen := s.gen
 	s.tr = tr
 	s.connected = true
-	s.sentOffset = s.sendOffset
+	s.openPending = pending
+	s.sentOffset = 0
 	now := s.clockNow()
 	s.lastRecv = now
 	s.lastData = now
 	s.pingSent = nil
 	s.rotateWriteProbeLocked()
 	s.broadcastLocked()
+	s.broadcastRecvLocked()
 	s.mu.Unlock()
 	s.notifyConn()
 	return gen
 }
 
+// confirmOpen completes an optimistic 0-RTT OPEN once frameOK arrives on gen,
+// releasing send-buffer trimming and waking any waiters (e.g. SwapTransport).
+func (s *session) confirmOpen(gen uint64) bool {
+	s.mu.Lock()
+	if s.closed || !s.connected || s.gen != gen || !s.openPending {
+		s.mu.Unlock()
+		return false
+	}
+	s.openPending = false
+	s.trimLocked()
+	now := s.clockNow()
+	s.lastRecv = now
+	s.recvSeq++
+	s.awaitingPeer = false
+	s.awaitingSince = time.Time{}
+	s.broadcastLocked()
+	s.broadcastRecvLocked()
+	s.mu.Unlock()
+	return true
+}
+
 // setRTT records an end-to-end RTT sample measured on the current transport
-// (e.g. OPEN → OK or REATTACH → CHALLENGE), fans it out to any SampleRTT
+// (e.g. OPEN → OK or REATTACH → OK), fans it out to any SampleRTT
 // waiter, and — when notify is true — invokes Config.OnRTT outside s.mu.
 func (s *session) setRTT(d time.Duration, notify bool) {
 	s.mu.Lock()
@@ -600,11 +700,12 @@ func (s *session) offsets() (outStart, sendEnd, recv uint64) {
 	return s.out.start, s.sendOffset, s.recvOffset
 }
 
-// connectedAndGen reports whether the session is connected and returns its gen.
-func (s *session) connectedAndGen() (bool, uint64) {
+// connectedAndGen reports whether the session is connected, whether its initial
+// OPEN is still awaiting frameOK, and its current generation.
+func (s *session) connectedAndGen() (bool, bool, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.connected, s.gen
+	return s.connected, s.openPending, s.gen
 }
 
 // isConnected reports whether the session currently has a live transport.
@@ -644,7 +745,7 @@ func (s *session) lastDataTime() time.Time {
 func (s *session) armProbe() (uint64, uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || !s.connected {
+	if s.closed || !s.connected || s.openPending {
 		return 0, 0, false
 	}
 	return s.gen, s.recvSeq, true
@@ -723,6 +824,55 @@ func (s *session) effectiveProbeTimeout() time.Duration {
 	return s.effectiveProbeTimeoutLocked()
 }
 
+// effectiveHedgeDelay returns the delay before ProbeNow starts a speculative
+// parallel dial, or 0 when hedging is disabled (HedgeDelay <= 0 or
+// HedgeDelay >= probeTimeout).
+func (s *session) effectiveHedgeDelay(probeTimeout time.Duration) time.Duration {
+	d := s.cfg.HedgeDelay
+	if d <= 0 || d >= probeTimeout {
+		return 0
+	}
+	return d
+}
+
+// shouldHedge reports whether generation gen is still connected, unresolved
+// since (since, sinceSeq), and neither frozen nor backpressured — i.e. eligible
+// to launch a speculative hedged dial.
+func (s *session) shouldHedge(gen uint64, since time.Time, sinceSeq uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.connected || s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) || s.frozen || s.backpressuredLocked() {
+		return false
+	}
+	return true
+}
+
+type hedgeAction int
+
+const (
+	hedgeClosed   hedgeAction = iota // session closed: discard hedged conn
+	hedgeResolved                    // gen recovered or newer gen connected: discard hedged conn
+	hedgeDetached                    // session detached: hand off hedged conn to Run
+	hedgeSwap                        // gen still connected and unresolved: live SwapTransport
+)
+
+// hedgeState classifies what a completed hedged dial for generation gen should
+// do with its freshly dialed transport.
+func (s *session) hedgeState(gen uint64, since time.Time, sinceSeq uint64) hedgeAction {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return hedgeClosed
+	}
+	if !s.connected {
+		return hedgeDetached
+	}
+	if s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) {
+		return hedgeResolved
+	}
+	return hedgeSwap
+}
+
 // effectiveWriteProbeTimingLocked returns the RTT-adapted write-probe delay
 // and cooldown. mu must be held.
 func (s *session) effectiveWriteProbeTimingLocked() (delay, cooldown time.Duration) {
@@ -752,7 +902,7 @@ func (s *session) writeProbeDue(gen uint64) (due bool, wait time.Duration) {
 }
 
 func (s *session) writeProbeDueLocked(gen uint64) (due bool, wait time.Duration) {
-	if !s.connected || s.closed || s.gen != gen {
+	if !s.connected || s.closed || s.gen != gen || s.openPending {
 		return false, 0
 	}
 	if !s.awaitingPeer {
