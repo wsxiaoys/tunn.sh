@@ -98,8 +98,87 @@ class _NoopPushRelayClient implements PushRelayClient {
   }) async {}
 }
 
+final _baseNow = DateTime.utc(2026, 12, 6, 12);
+
+RoomAgent _agent({
+  required String tab,
+  AgentState state = AgentState.done,
+  AgentBlockedKind? kind,
+  String title = '',
+  String since = '2026-12-06T11:50:00Z',
+}) => RoomAgent(
+  tab: tab,
+  title: title,
+  status: AgentStatus(state: state, kind: kind),
+  since: since,
+);
+
+RoomInfo _room({
+  String room = 'room-1',
+  String node = 'workstation-a',
+  bool online = true,
+  List<RoomAgent> agents = const [],
+  List<RoomNode>? nodes,
+}) => RoomInfo(
+  room: room,
+  self: 'dev',
+  nodes: nodes ?? [RoomNode(name: node, online: online, agents: agents)],
+);
+
+DeliveredPushAlert _push({
+  required String id,
+  required String tab,
+  String room = 'room-1',
+  String node = 'workstation-a',
+  String state = 'error',
+  String? kind,
+  String title = '',
+  String msg = '',
+  String? since,
+  DateTime? receivedAt,
+}) => DeliveredPushAlert(
+  id: id,
+  room: room,
+  node: node,
+  tab: tab,
+  state: state,
+  kind: kind,
+  title: title,
+  msg: msg,
+  since: since ?? '2026-12-06T11:50:00Z',
+  receivedAt: receivedAt ?? _baseNow,
+);
+
+InboxEntry _entry({
+  required String tab,
+  String nodeName = 'workstation-a',
+  AgentState state = AgentState.blocked,
+  AgentBlockedKind? blockedKind,
+  String title = '',
+  String? since,
+  DateTime? receivedAt,
+  InboxItemStatus status = InboxItemStatus.unread,
+  DateTime? readAt,
+  DateTime? resolvedAt,
+}) {
+  final effectiveSince = since ?? '2026-12-06T11:50:00Z';
+  return InboxEntry(
+    id: '$nodeName:$tab:${state.name}:$effectiveSince',
+    nodeName: nodeName,
+    tab: tab,
+    alertState: state,
+    blockedKind: blockedKind,
+    title: title,
+    since: effectiveSince,
+    receivedAt: receivedAt ?? _baseNow,
+    status: status,
+    readAt: readAt,
+    resolvedAt: resolvedAt,
+  );
+}
+
 void main() {
-  final baseNow = DateTime.utc(2026, 12, 6, 12);
+  final baseNow = _baseNow;
 
   group('InboxCoordinator', () {
     Future<
@@ -185,11 +264,9 @@ void main() {
     }
 
     test('loads persisted entries, reconciles with room, supports manual actions, and clears on needsSetup', () async {
-      final persistedDone = InboxEntry(
-        id: 'workstation-a:tab-old:done:2026-12-06T11:30:00Z',
-        nodeName: 'workstation-a',
+      final persistedDone = _entry(
         tab: 'tab-old',
-        alertState: AgentState.done,
+        state: AgentState.done,
         title: 'Old build',
         since: '2026-12-06T11:30:00Z',
         receivedAt: DateTime.utc(2026, 12, 6, 11, 30),
@@ -197,31 +274,10 @@ void main() {
         readAt: DateTime.utc(2026, 12, 6, 11, 35),
       );
 
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-blk',
-                title: 'Approve tool',
-                status: AgentStatus(
-                  state: AgentState.blocked,
-                  kind: AgentBlockedKind.permission,
-                ),
-                since: '2026-12-06T11:55:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-err',
-                title: 'Tests failed',
-                status: AgentStatus(state: AgentState.error),
-                since: '2026-12-06T11:58:00Z',
-              ),
-            ],
-          ),
+      final room = _room(
+        agents: [
+          _agent(tab: 'tab-blk', state: AgentState.blocked, kind: AgentBlockedKind.permission, title: 'Approve tool', since: '2026-12-06T11:55:00Z'),
+          _agent(tab: 'tab-err', state: AgentState.error, title: 'Tests failed', since: '2026-12-06T11:58:00Z'),
         ],
       );
 
@@ -307,28 +363,10 @@ void main() {
 
       // When watcher moves tab-blk to working, it auto-clears from Unread.
       roomController.applyWatchedRoom(
-        const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'tab-blk',
-                  title: 'Approve tool',
-                  status: AgentStatus(state: AgentState.working),
-                  since: '2026-12-06T12:01:00Z',
-                ),
-                RoomAgent(
-                  tab: 'tab-err',
-                  title: 'Tests failed',
-                  status: AgentStatus(state: AgentState.error),
-                  since: '2026-12-06T11:58:00Z',
-                ),
-              ],
-            ),
+        _room(
+          agents: [
+            _agent(tab: 'tab-blk', state: AgentState.working, title: 'Approve tool', since: '2026-12-06T12:01:00Z'),
+            _agent(tab: 'tab-err', state: AgentState.error, title: 'Tests failed', since: '2026-12-06T11:58:00Z'),
           ],
         ),
       );
@@ -351,68 +389,28 @@ void main() {
     });
 
     test('drains delivered push alerts and deduplicates against live entries', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
+      final room = _room(
         nodes: [
           RoomNode(
             name: 'workstation-a',
             online: true,
             agents: [
-              RoomAgent(
-                tab: 'tab-live',
-                title: 'Live blocker',
-                status: AgentStatus(state: AgentState.blocked),
-                since: '2026-12-06T11:50:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-bg',
-                title: 'Recovered worker',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:59:00Z',
-              ),
+              _agent(tab: 'tab-live', state: AgentState.blocked, title: 'Live blocker'),
+              _agent(tab: 'tab-bg', state: AgentState.working, title: 'Recovered worker', since: '2026-12-06T11:59:00Z'),
             ],
           ),
-          RoomNode(name: 'workstation-b', online: false),
+          const RoomNode(name: 'workstation-b', online: false),
         ],
       );
 
       final pushService = FakePushService(
         deliveredAlerts: [
           // Duplicate of live tab-live
-          DeliveredPushAlert(
-            id: 'env-dup',
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-live',
-            state: 'blocked',
-            since: '2026-12-06T11:50:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2),
-          ),
+          _push(id: 'env-dup', tab: 'tab-live', state: 'blocked', receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2)),
           // Background alert whose agent already recovered to working on online node
-          DeliveredPushAlert(
-            id: 'env-bg',
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-bg',
-            state: 'error',
-            title: 'Recovered worker',
-            msg: 'Build failed',
-            since: '2026-12-06T11:45:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 45, 2),
-          ),
+          _push(id: 'env-bg', tab: 'tab-bg', title: 'Recovered worker', msg: 'Build failed', since: '2026-12-06T11:45:00Z', receivedAt: DateTime.utc(2026, 12, 6, 11, 45, 2)),
           // Background alert on an offline node stays unread
-          DeliveredPushAlert(
-            id: 'env-offline',
-            room: 'room-1',
-            node: 'workstation-b',
-            tab: 'tab-off',
-            state: 'error',
-            title: 'Offline worker',
-            msg: 'Timed out',
-            since: '2026-12-06T11:46:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 46, 2),
-          ),
+          _push(id: 'env-offline', node: 'workstation-b', tab: 'tab-off', title: 'Offline worker', msg: 'Timed out', since: '2026-12-06T11:46:00Z', receivedAt: DateTime.utc(2026, 12, 6, 11, 46, 2)),
         ],
       );
 
@@ -443,34 +441,12 @@ void main() {
     test('drainDeliveredAlerts auto-marks drained alerts read when terminal is actively viewing that tab', () async {
       final pushService = FakePushService(
         deliveredAlerts: [
-          DeliveredPushAlert(
-            id: 'env-viewed',
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-viewed',
-            state: 'done',
-            title: 'Viewed tab',
-            since: '2026-12-06T11:50:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2),
-          ),
-          DeliveredPushAlert(
-            id: 'env-other',
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-other',
-            state: 'error',
-            title: 'Other tab',
-            since: '2026-12-06T11:51:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 51, 2),
-          ),
+          _push(id: 'env-viewed', tab: 'tab-viewed', state: 'done', title: 'Viewed tab', receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2)),
+          _push(id: 'env-other', tab: 'tab-other', title: 'Other tab', since: '2026-12-06T11:51:00Z', receivedAt: DateTime.utc(2026, 12, 6, 11, 51, 2)),
         ],
       );
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [RoomNode(name: 'workstation-a', online: false)],
-        ),
+        room: _room(online: false),
         createKvRepo: true,
         pushService: pushService,
         activeTerminalState: const TermState(
@@ -505,24 +481,11 @@ void main() {
       final drainGate = Completer<void>();
       final pushService = _GatedPushService(
         deliveredAlerts: [
-          DeliveredPushAlert(
-            id: 'env-viewed',
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-viewed',
-            state: 'done',
-            title: 'Viewed tab',
-            since: '2026-12-06T11:50:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2),
-          ),
+          _push(id: 'env-viewed', tab: 'tab-viewed', state: 'done', title: 'Viewed tab', receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2)),
         ],
       )..drainGate = drainGate;
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [RoomNode(name: 'workstation-a', online: false)],
-        ),
+        room: _room(online: false),
         repository: delayedRepo,
         pushService: pushService,
         activeTerminalState: const TermState(
@@ -566,37 +529,13 @@ void main() {
       final drainGate = Completer<void>();
       final pushService = _GatedPushService(
         deliveredAlerts: [
-          DeliveredPushAlert(
-            id: 'env-tapped-older',
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-tapped',
-            state: 'error',
-            title: 'Recovered error',
-            since: '2026-12-06T11:40:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 40, 2),
-          ),
+          _push(id: 'env-tapped-older', tab: 'tab-tapped', title: 'Recovered error', since: '2026-12-06T11:40:00Z', receivedAt: DateTime.utc(2026, 12, 6, 11, 40, 2)),
         ],
       )..drainGate = drainGate;
       var clockNow = baseNow;
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'tab-tapped',
-                  title: 'Live tapped',
-                  status: AgentStatus(state: AgentState.done),
-                  since: '2026-12-06T11:55:00Z',
-                ),
-              ],
-            ),
-          ],
+        room: _room(
+          agents: [_agent(tab: 'tab-tapped', title: 'Live tapped', since: '2026-12-06T11:55:00Z')],
         ),
         repository: delayedRepo,
         pushService: pushService,
@@ -619,11 +558,9 @@ void main() {
 
       // Advance clock slightly to mirror real-world load latency.
       clockNow = baseNow.add(const Duration(milliseconds: 50));
-      final persistedUnread = InboxEntry(
-        id: 'workstation-a:tab-tapped:error:2026-12-06T11:30:00Z',
-        nodeName: 'workstation-a',
+      final persistedUnread = _entry(
         tab: 'tab-tapped',
-        alertState: AgentState.error,
+        state: AgentState.error,
         since: '2026-12-06T11:30:00Z',
         receivedAt: DateTime.utc(2026, 12, 6, 11, 30),
         resolvedAt: DateTime.utc(2026, 12, 6, 11, 35),
@@ -662,11 +599,7 @@ void main() {
       final delayedRepo = _DelayedInboxRepository();
       final pushService = _GatedPushService();
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [RoomNode(name: 'workstation-a', online: false)],
-        ),
+        room: _room(online: false),
         repository: delayedRepo,
         pushService: pushService,
       );
@@ -683,16 +616,7 @@ void main() {
       final warmDrainGate = Completer<void>();
       pushService.drainGate = warmDrainGate;
       pushService.queuedDeliveredAlerts = [
-        DeliveredPushAlert(
-          id: 'env-warm',
-          room: 'room-1',
-          node: 'workstation-a',
-          tab: 'tab-warm',
-          state: 'error',
-          title: 'Recovered worker',
-          since: '2026-12-06T11:55:00Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 11, 55, 2),
-        ),
+        _push(id: 'env-warm', tab: 'tab-warm', title: 'Recovered worker', since: '2026-12-06T11:55:00Z', receivedAt: DateTime.utc(2026, 12, 6, 11, 55, 2)),
       ];
 
       var notifications = 0;
@@ -725,26 +649,10 @@ void main() {
       delayedRepo.saveGates.addAll([firstSaveGate, secondSaveGate]);
 
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'tab-1',
-                  status: AgentStatus(state: AgentState.done),
-                  since: '2026-12-06T11:50:00Z',
-                ),
-                RoomAgent(
-                  tab: 'tab-2',
-                  status: AgentStatus(state: AgentState.error),
-                  since: '2026-12-06T11:51:00Z',
-                ),
-              ],
-            ),
+        room: _room(
+          agents: [
+            _agent(tab: 'tab-1'),
+            _agent(tab: 'tab-2', state: AgentState.error, since: '2026-12-06T11:51:00Z'),
           ],
         ),
         repository: delayedRepo,
@@ -776,23 +684,14 @@ void main() {
     });
 
     test('markUnread after foreground markTabRead is NOT flipped back to read by a later push drain', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
+      final room = _room(
         nodes: [
           RoomNode(
             name: 'workstation-a',
             online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-1',
-                title: 'Build done',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-06T11:50:00Z',
-              ),
-            ],
+            agents: [_agent(tab: 'tab-1', title: 'Build done')],
           ),
-          RoomNode(name: 'workstation-b', online: false),
+          const RoomNode(name: 'workstation-b', online: false),
         ],
       );
       final pushService = _GatedPushService();
@@ -814,16 +713,7 @@ void main() {
 
       // A later push drain with an unrelated alert must NOT flip tab-1 back to read.
       pushService.queuedDeliveredAlerts = [
-        DeliveredPushAlert(
-          id: 'env-other',
-          room: 'room-1',
-          node: 'workstation-b',
-          tab: 'tab-2',
-          state: 'error',
-          title: 'Other error',
-          since: '2026-12-06T11:55:00Z',
-          receivedAt: baseNow.add(const Duration(seconds: 10)),
-        ),
+        _push(id: 'env-other', node: 'workstation-b', tab: 'tab-2', title: 'Other error', since: '2026-12-06T11:55:00Z', receivedAt: baseNow.add(const Duration(seconds: 10))),
       ];
       await coordinator.drainDeliveredAlerts();
 
@@ -842,11 +732,7 @@ void main() {
       final t1 = baseNow;
       var clockNow = t1;
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [RoomNode(name: 'workstation-a', online: false)],
-        ),
+        room: _room(online: false),
         pushService: pushService,
         clock: () => clockNow,
       );
@@ -862,12 +748,9 @@ void main() {
       // remote host clock lags so `since` is T1 - 1s.
       clockNow = t1.add(const Duration(seconds: 6));
       pushService.queuedDeliveredAlerts = [
-        DeliveredPushAlert(
+        _push(
           id: 'env-new-skew',
-          room: 'room-1',
-          node: 'workstation-a',
           tab: 'tab-skew',
-          state: 'error',
           title: 'Skew test',
           since: t1.subtract(const Duration(seconds: 1)).toIso8601String(),
           receivedAt: t1.add(const Duration(seconds: 5)),
@@ -883,11 +766,7 @@ void main() {
     test('concurrent drainDeliveredAlerts queues follow-up drain and preserves pending tab-read for alert2', () async {
       final pushService = _GatedPushService();
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [RoomNode(name: 'workstation-a', online: false)],
-        ),
+        room: _room(online: false),
         pushService: pushService,
       );
       final coordinator = h.coordinator;
@@ -901,30 +780,8 @@ void main() {
       final drain1Gate = Completer<void>();
       pushService.drainGate = drain1Gate;
       pushService.drainBatches.addAll([
-        [
-          DeliveredPushAlert(
-            id: 'env-1',
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-1',
-            state: 'done',
-            title: 'Worker 1',
-            since: '2026-12-06T11:55:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 55, 2),
-          ),
-        ],
-        [
-          DeliveredPushAlert(
-            id: 'env-2',
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-2',
-            state: 'error',
-            title: 'Worker 2',
-            since: '2026-12-06T11:56:00Z',
-            receivedAt: DateTime.utc(2026, 12, 6, 11, 56, 2),
-          ),
-        ],
+        [_push(id: 'env-1', tab: 'tab-1', state: 'done', title: 'Worker 1', since: '2026-12-06T11:55:00Z', receivedAt: DateTime.utc(2026, 12, 6, 11, 55, 2))],
+        [_push(id: 'env-2', tab: 'tab-2', title: 'Worker 2', since: '2026-12-06T11:56:00Z', receivedAt: DateTime.utc(2026, 12, 6, 11, 56, 2))],
       ]);
 
       final drain1Future = coordinator.drainDeliveredAlerts();
@@ -954,28 +811,10 @@ void main() {
     test('maybeAutoReadViewedTab marks unread entries for active tab read only when terminal is actively viewed', () async {
       var viewing = false;
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'tab-done',
-                  title: 'Finished',
-                  status: AgentStatus(state: AgentState.done),
-                  since: '2026-12-06T11:50:00Z',
-                ),
-                RoomAgent(
-                  tab: 'tab-other',
-                  title: 'Other',
-                  status: AgentStatus(state: AgentState.error),
-                  since: '2026-12-06T11:51:00Z',
-                ),
-              ],
-            ),
+        room: _room(
+          agents: [
+            _agent(tab: 'tab-done', title: 'Finished'),
+            _agent(tab: 'tab-other', state: AgentState.error, title: 'Other', since: '2026-12-06T11:51:00Z'),
           ],
         ),
         activeTerminalState: const TermState(
@@ -1015,33 +854,15 @@ void main() {
     test('in-flight load merges entries without losing earlier persisted items', () async {
       final delayedRepo = _DelayedInboxRepository();
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'tab-1',
-                  status: AgentStatus(state: AgentState.done),
-                  since: '2026-12-06T11:50:00Z',
-                ),
-              ],
-            ),
-          ],
-        ),
+        room: _room(agents: [_agent(tab: 'tab-1')]),
         repository: delayedRepo,
       );
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      final historical = InboxEntry(
-        id: 'workstation-a:tab-0:error:2026-12-06T11:00:00Z',
-        nodeName: 'workstation-a',
+      final historical = _entry(
         tab: 'tab-0',
-        alertState: AgentState.error,
+        state: AgentState.error,
         since: '2026-12-06T11:00:00Z',
         receivedAt: DateTime.utc(2026, 12, 6, 11),
       );
@@ -1056,23 +877,10 @@ void main() {
 
     test('direct room switch clears previous room entries without leaking into the new room', () async {
       final repo = KvInboxRepository(MemoryKvStore());
-      const roomB = RoomInfo(
+      final roomB = _room(
         room: 'room-b',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-b',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-b',
-                title: 'Room B alert',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-06T11:55:00Z',
-              ),
-            ],
-          ),
-        ],
+        node: 'workstation-b',
+        agents: [_agent(tab: 'tab-b', title: 'Room B alert', since: '2026-12-06T11:55:00Z')],
       );
       final roomControllerB = RoomController(
         InMemoryRoomRepository(paired: true),
@@ -1081,23 +889,9 @@ void main() {
       await roomControllerB.init();
 
       final h = await createInboxHarness(
-        room: const RoomInfo(
+        room: _room(
           room: 'room-a',
-          self: 'dev',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'tab-a',
-                  title: 'Room A alert',
-                  status: AgentStatus(state: AgentState.error),
-                  since: '2026-12-06T11:50:00Z',
-                ),
-              ],
-            ),
-          ],
+          agents: [_agent(tab: 'tab-a', state: AgentState.error, title: 'Room A alert')],
         ),
         repository: repo,
       );
@@ -1133,30 +927,10 @@ void main() {
       );
       final pushService = FakePushService();
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [RoomNode(name: 'workstation-a', online: false)],
-        ),
+        room: _room(online: false),
         seededEntries: [
-          InboxEntry(
-            id: 'workstation-a:tab-1:blocked:$sinceOld',
-            nodeName: 'workstation-a',
-            tab: 'tab-1',
-            alertState: AgentState.blocked,
-            blockedKind: AgentBlockedKind.permission,
-            since: sinceOld,
-            receivedAt: baseNow,
-          ),
-          InboxEntry(
-            id: 'workstation-a:tab-1:blocked:$sinceNew',
-            nodeName: 'workstation-a',
-            tab: 'tab-1',
-            alertState: AgentState.blocked,
-            blockedKind: AgentBlockedKind.question,
-            since: sinceNew,
-            receivedAt: baseNow,
-          ),
+          _entry(tab: 'tab-1', blockedKind: AgentBlockedKind.permission, since: sinceOld),
+          _entry(tab: 'tab-1', blockedKind: AgentBlockedKind.question, since: sinceNew),
         ],
         pushService: pushService,
       );
@@ -1242,25 +1016,8 @@ void main() {
       // Raced alert1 + non-dismissed alert2 in delivered queue; alert1 dismissed in dismissed queue.
       final pushService = FakePushService(
         deliveredAlerts: [
-          DeliveredPushAlert(
-            id: id1,
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-1',
-            state: 'blocked',
-            kind: 'permission',
-            since: since1,
-            receivedAt: baseNow,
-          ),
-          DeliveredPushAlert(
-            id: id2,
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-2',
-            state: 'error',
-            since: since2,
-            receivedAt: baseNow,
-          ),
+          _push(id: id1, tab: 'tab-1', state: 'blocked', kind: 'permission', since: since1),
+          _push(id: id2, tab: 'tab-2', since: since2),
         ],
         dismissedAlerts: [
           PushAlertDismissEvent(
@@ -1272,21 +1029,9 @@ void main() {
         ],
       );
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [RoomNode(name: 'workstation-a', online: false)],
-        ),
+        room: _room(online: false),
         seededEntries: [
-          InboxEntry(
-            id: 'workstation-a:tab-3:blocked:$since3',
-            nodeName: 'workstation-a',
-            tab: 'tab-3',
-            alertState: AgentState.blocked,
-            blockedKind: AgentBlockedKind.permission,
-            since: since3,
-            receivedAt: baseNow,
-          ),
+          _entry(tab: 'tab-3', blockedKind: AgentBlockedKind.permission, since: since3),
         ],
         pushService: pushService,
       );
@@ -1336,11 +1081,7 @@ void main() {
       final pushService = FakePushService();
       final delayedRepo = _DelayedInboxRepository();
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [RoomNode(name: 'workstation-a', online: false)],
-        ),
+        room: _room(online: false),
         repository: delayedRepo,
         pushService: pushService,
       );
@@ -1360,15 +1101,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
 
       delayedRepo.loadCompleter.complete([
-        InboxEntry(
-          id: 'workstation-a:tab-0:blocked:$since',
-          nodeName: 'workstation-a',
-          tab: 'tab-0',
-          alertState: AgentState.blocked,
-          blockedKind: AgentBlockedKind.permission,
-          since: since,
-          receivedAt: baseNow,
-        ),
+        _entry(tab: 'tab-0', blockedKind: AgentBlockedKind.permission, since: since),
       ]);
       await Future<void>.delayed(Duration.zero);
 
@@ -1388,24 +1121,12 @@ void main() {
         state: 'blocked',
         since: since,
       );
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [RoomNode(name: 'workstation-a', online: false)],
-      );
+      final room = _room(online: false);
       final pushService = FakePushService();
       final h = await createInboxHarness(
         room: room,
         seededEntries: [
-          InboxEntry(
-            id: 'workstation-a:tab-1:blocked:$since',
-            nodeName: 'workstation-a',
-            tab: 'tab-1',
-            alertState: AgentState.blocked,
-            blockedKind: AgentBlockedKind.permission,
-            since: since,
-            receivedAt: baseNow,
-          ),
+          _entry(tab: 'tab-1', blockedKind: AgentBlockedKind.permission, since: since),
         ],
         pushService: pushService,
       );
@@ -1449,16 +1170,7 @@ void main() {
       // Drain has a delivered alert for workstation-a and a dismiss claiming workstation-b.
       final pushService = FakePushService(
         deliveredAlerts: [
-          DeliveredPushAlert(
-            id: sharedId,
-            room: 'room-1',
-            node: 'workstation-a',
-            tab: 'tab-1',
-            state: 'blocked',
-            kind: 'permission',
-            since: since,
-            receivedAt: baseNow,
-          ),
+          _push(id: sharedId, tab: 'tab-1', state: 'blocked', kind: 'permission', since: since),
         ],
         dismissedAlerts: [
           PushAlertDismissEvent(
@@ -1470,10 +1182,8 @@ void main() {
         ],
       );
       final h = await createInboxHarness(
-        room: const RoomInfo(
-          room: 'room-1',
-          self: 'dev',
-          nodes: [
+        room: _room(
+          nodes: const [
             RoomNode(name: 'workstation-a', online: false),
             RoomNode(name: 'workstation-b', online: false),
           ],
@@ -1516,45 +1226,21 @@ void main() {
     });
 
     test('markRoomSnapshotStale defers online-resolution auto-read on drained push alerts until fresh live RoomInfo arrives', () async {
-      const preBackgroundRoom = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
+      final preBackgroundRoom = _room(
         nodes: [
           RoomNode(
             name: 'node-live',
             online: true,
             agents: [
-              RoomAgent(
-                tab: 'tab-done',
-                title: 'Deploy',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:50:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-err',
-                title: 'Tests',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:50:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-recovered',
-                title: 'Linter',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:50:00Z',
-              ),
+              _agent(tab: 'tab-done', state: AgentState.working, title: 'Deploy'),
+              _agent(tab: 'tab-err', state: AgentState.working, title: 'Tests'),
+              _agent(tab: 'tab-recovered', state: AgentState.working, title: 'Linter'),
             ],
           ),
           RoomNode(
             name: 'node-off',
             online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-off',
-                title: 'Migration',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:50:00Z',
-              ),
-            ],
+            agents: [_agent(tab: 'tab-off', state: AgentState.working, title: 'Migration')],
           ),
         ],
       );
@@ -1580,46 +1266,10 @@ void main() {
 
       // While backgrounded, 4 push alerts arrive in NSE queue.
       pushService.queuedDeliveredAlerts = [
-        DeliveredPushAlert(
-          id: 'env-done',
-          room: 'room-1',
-          node: 'node-live',
-          tab: 'tab-done',
-          state: 'done',
-          title: 'Deploy',
-          since: '2026-12-06T12:01:00Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 12, 1, 1),
-        ),
-        DeliveredPushAlert(
-          id: 'env-err',
-          room: 'room-1',
-          node: 'node-live',
-          tab: 'tab-err',
-          state: 'error',
-          title: 'Tests',
-          since: '2026-12-06T12:02:00Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 12, 2, 1),
-        ),
-        DeliveredPushAlert(
-          id: 'env-recovered',
-          room: 'room-1',
-          node: 'node-live',
-          tab: 'tab-recovered',
-          state: 'error',
-          title: 'Linter',
-          since: '2026-12-06T12:00:30Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 31),
-        ),
-        DeliveredPushAlert(
-          id: 'env-off',
-          room: 'room-1',
-          node: 'node-off',
-          tab: 'tab-off',
-          state: 'done',
-          title: 'Migration',
-          since: '2026-12-06T12:03:00Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 12, 3, 1),
-        ),
+        _push(id: 'env-done', node: 'node-live', tab: 'tab-done', state: 'done', title: 'Deploy', since: '2026-12-06T12:01:00Z', receivedAt: DateTime.utc(2026, 12, 6, 12, 1, 1)),
+        _push(id: 'env-err', node: 'node-live', tab: 'tab-err', title: 'Tests', since: '2026-12-06T12:02:00Z', receivedAt: DateTime.utc(2026, 12, 6, 12, 2, 1)),
+        _push(id: 'env-recovered', node: 'node-live', tab: 'tab-recovered', title: 'Linter', since: '2026-12-06T12:00:30Z', receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 31)),
+        _push(id: 'env-off', node: 'node-off', tab: 'tab-off', state: 'done', title: 'Migration', since: '2026-12-06T12:03:00Z', receivedAt: DateTime.utc(2026, 12, 6, 12, 3, 1)),
       ];
 
       // Warm resume drains Keychain BEFORE fresh RoomInfo arrives.
@@ -1654,35 +1304,18 @@ void main() {
       // - tab-done & tab-err are still live alerts -> stay unread + live
       // - node-off is now offline -> tab-off stays unread + resolvedAt == null
       // - tab-recovered is working on online node-live -> auto-marks read
-      const freshRoom = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
+      final freshRoom = _room(
         nodes: [
           RoomNode(
             name: 'node-live',
             online: true,
             agents: [
-              RoomAgent(
-                tab: 'tab-done',
-                title: 'Deploy',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-06T12:01:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-err',
-                title: 'Tests',
-                status: AgentStatus(state: AgentState.error),
-                since: '2026-12-06T12:02:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-recovered',
-                title: 'Linter',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T12:03:30Z',
-              ),
+              _agent(tab: 'tab-done', title: 'Deploy', since: '2026-12-06T12:01:00Z'),
+              _agent(tab: 'tab-err', state: AgentState.error, title: 'Tests', since: '2026-12-06T12:02:00Z'),
+              _agent(tab: 'tab-recovered', state: AgentState.working, title: 'Linter', since: '2026-12-06T12:03:30Z'),
             ],
           ),
-          RoomNode(name: 'node-off', online: false),
+          const RoomNode(name: 'node-off', online: false),
         ],
       );
       clockNow = baseNow.add(const Duration(minutes: 5));
@@ -1715,23 +1348,9 @@ void main() {
     });
 
     test('memoizes project() across repeated reads and invalidates when entries or room change', () async {
-      const roomA = RoomInfo(
+      final roomA = _room(
         room: 'room-memo',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-done',
-                title: 'Build finished',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-06T11:55:00Z',
-              ),
-            ],
-          ),
-        ],
+        agents: [_agent(tab: 'tab-done', title: 'Build finished', since: '2026-12-06T11:55:00Z')],
       );
 
       final h = await createInboxHarness(room: roomA);
@@ -1751,23 +1370,9 @@ void main() {
       expect(afterMarkRead.badgeCount, 0);
 
       // A new room snapshot instance also invalidates the cache.
-      final roomB = RoomInfo(
+      final roomB = _room(
         room: roomA.room,
-        self: roomA.self,
-        nodes: const [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-done',
-                title: 'Build finished',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:56:00Z',
-              ),
-            ],
-          ),
-        ],
+        agents: [_agent(tab: 'tab-done', state: AgentState.working, title: 'Build finished', since: '2026-12-06T11:56:00Z')],
       );
       final forRoomB = coordinator.project(roomB);
       expect(identical(afterMarkRead, forRoomB), isFalse);

@@ -64,6 +64,38 @@ RoomAgent _agent(String tab, AgentState state) => RoomAgent(
   status: AgentStatus(state: state),
 );
 
+RoomInfo _room(List<RoomAgent> agents) => RoomInfo(
+  room: 'room-1',
+  self: 'phone',
+  nodes: [
+    RoomNode(
+      name: 'workstation-a',
+      online: true,
+      agents: agents,
+    ),
+  ],
+);
+
+NativePushRelayClient _relayClient({
+  List<String>? cmds,
+  Future<void> Function(String cmd)? onCmd,
+}) => NativePushRelayClient(
+  invoke:
+      ({
+        required String relay,
+        required String user,
+        required String keyPem,
+        required String relayHostKey,
+        required String cmd,
+      }) async {
+        cmds?.add(cmd);
+        if (onCmd != null) {
+          await onCmd(cmd);
+        }
+        return '{"ok":true,"stdout":""}';
+      },
+);
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -105,20 +137,10 @@ void main() {
     });
 
     test('isActive is false when only idle or done agents exist', () {
-      final room = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              _agent('t1', AgentState.idle),
-              _agent('t2', AgentState.done),
-            ],
-          ),
-        ],
-      );
+      final room = _room([
+        _agent('t1', AgentState.idle),
+        _agent('t2', AgentState.done),
+      ]);
 
       final counts = LiveActivityCounts.fromRoom(room);
       expect(counts, const LiveActivityCounts(done: 1));
@@ -135,19 +157,7 @@ void main() {
     });
 
     NativePushRelayClient makeClient(List<String> cmds) =>
-        NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async {
-                cmds.add(cmd);
-                return '{"ok":true,"stdout":""}';
-              },
-        );
+        _relayClient(cmds: cmds);
 
     test('builds push live --enabled=false command', () async {
       final cmds = <String>[];
@@ -298,20 +308,10 @@ void main() {
         paired: true,
       );
       roomClient = FakeRoomClient(
-        info: RoomInfo(
-          room: 'room-1',
-          self: 'phone',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                _agent('t1', AgentState.working),
-                _agent('t2', AgentState.blocked),
-              ],
-            ),
-          ],
-        ),
+        info: _room([
+          _agent('t1', AgentState.working),
+          _agent('t2', AgentState.blocked),
+        ]),
       );
       roomController = RoomController(repo, roomClient);
       pushService = FakePushService(
@@ -321,19 +321,7 @@ void main() {
         ),
       );
       relayCmds = <String>[];
-      relayClient = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              relayCmds.add(cmd);
-              return '{"ok":true,"stdout":""}';
-            },
-      );
+      relayClient = _relayClient(cmds: relayCmds);
       kvStore = MemoryKvStore();
       controller = LiveActivityController(
         pushService: pushService,
@@ -398,17 +386,7 @@ void main() {
       expect(pushService.syncedLiveActivityCounts, hasLength(1));
 
       // Changing counts syncs once.
-      roomClient.info = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.working)],
-          ),
-        ],
-      );
+      roomClient.info = _room([_agent('t1', AgentState.working)]);
       await roomController.refresh();
       await Future<void>.delayed(Duration.zero);
       expect(pushService.syncedLiveActivityCounts, [
@@ -417,17 +395,7 @@ void main() {
       ]);
 
       // Transitioning active -> 0 calls endLiveActivity(dismissImmediately: false).
-      roomClient.info = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.done)],
-          ),
-        ],
-      );
+      roomClient.info = _room([_agent('t1', AgentState.done)]);
       await roomController.refresh();
       await Future<void>.delayed(Duration.zero);
       expect(pushService.endedLiveActivities, [false]);
@@ -479,17 +447,7 @@ void main() {
     });
 
     test('handleForegroundResume sends clearUpdateToken on iOS only when idle and updateToken is null', () async {
-      roomClient.info = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.done)],
-          ),
-        ],
-      );
+      roomClient.info = _room([_agent('t1', AgentState.done)]);
       await roomController.init();
       await controller.load();
       await controller.setEnabled(true);
@@ -569,28 +527,8 @@ void main() {
     });
 
     test('handleForegroundResume defers clearUpdateToken when stale and skips it if fresh snapshot is active', () async {
-      final activeRoom = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.working)],
-          ),
-        ],
-      );
-      final idleRoom = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.done)],
-          ),
-        ],
-      );
+      final activeRoom = _room([_agent('t1', AgentState.working)]);
+      final idleRoom = _room([_agent('t1', AgentState.done)]);
 
       roomClient.info = activeRoom;
       await roomController.init();
@@ -677,28 +615,8 @@ void main() {
     });
 
     test('handleForegroundResume waits for fresh live snapshot after markRoomSnapshotStale before idle cleanup', () async {
-      final idleRoom = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.done)],
-          ),
-        ],
-      );
-      final activeRoom = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.working)],
-          ),
-        ],
-      );
+      final idleRoom = _room([_agent('t1', AgentState.done)]);
+      final activeRoom = _room([_agent('t1', AgentState.working)]);
       roomClient.info = idleRoom;
       await roomController.init();
       await controller.load();
@@ -752,17 +670,7 @@ void main() {
 
     test('cold launch cleans up orphaned iOS activity once roomController.init delivers idle live snapshot', () async {
       await kvStore.write(liveActivityEnabledKvKey, 'true');
-      roomClient.info = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.done)],
-          ),
-        ],
-      );
+      roomClient.info = _room([_agent('t1', AgentState.done)]);
 
       // load() completes BEFORE roomController.init() has delivered any live snapshot.
       await controller.load();
@@ -789,32 +697,24 @@ void main() {
       var maxConcurrent = 0;
       Completer<void>? clearGate;
 
-      final gatedRelayClient = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              inFlightCount += 1;
-              if (inFlightCount > maxConcurrent) {
-                maxConcurrent = inFlightCount;
-              }
-              startedCmds.add(cmd);
-              try {
-                final gate = clearGate;
-                if (gate != null && cmd.contains('--clear-update-token')) {
-                  clearGate = null;
-                  await gate.future;
-                }
-                completedCmds.add(cmd);
-                return '{"ok":true,"stdout":""}';
-              } finally {
-                inFlightCount -= 1;
-              }
-            },
+      final gatedRelayClient = _relayClient(
+        onCmd: (cmd) async {
+          inFlightCount += 1;
+          if (inFlightCount > maxConcurrent) {
+            maxConcurrent = inFlightCount;
+          }
+          startedCmds.add(cmd);
+          try {
+            final gate = clearGate;
+            if (gate != null && cmd.contains('--clear-update-token')) {
+              clearGate = null;
+              await gate.future;
+            }
+            completedCmds.add(cmd);
+          } finally {
+            inFlightCount -= 1;
+          }
+        },
       );
 
       final serialController = LiveActivityController(
@@ -825,17 +725,7 @@ void main() {
       );
       addTearDown(serialController.dispose);
 
-      roomClient.info = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.done)],
-          ),
-        ],
-      );
+      roomClient.info = _room([_agent('t1', AgentState.done)]);
       await roomController.init();
       await serialController.load();
       await serialController.setEnabled(true);
@@ -1030,21 +920,13 @@ void main() {
     test('handleForegroundResume still sends --armed=false when background arm relay call failed', () async {
       var failArmedTrue = false;
       final attemptedCmds = <String>[];
-      final flakyRelayClient = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              attemptedCmds.add(cmd);
-              if (failArmedTrue && cmd.contains('--armed=true')) {
-                throw const AppFailure('suspended before reply');
-              }
-              return '{"ok":true,"stdout":""}';
-            },
+      final flakyRelayClient = _relayClient(
+        cmds: attemptedCmds,
+        onCmd: (cmd) async {
+          if (failArmedTrue && cmd.contains('--armed=true')) {
+            throw const AppFailure('suspended before reply');
+          }
+        },
       );
       final flakyController = LiveActivityController(
         pushService: pushService,
@@ -1088,17 +970,7 @@ void main() {
     });
 
     test('handleForegroundResume gates local syncLiveActivity until relay disarm completes even when room refresh lands first', () async {
-      final activeRoom = RoomInfo(
-        room: 'room-1',
-        self: 'phone',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [_agent('t1', AgentState.working)],
-          ),
-        ],
-      );
+      final activeRoom = _room([_agent('t1', AgentState.working)]);
       final gatedPush = _GatedPushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
@@ -1106,23 +978,15 @@ void main() {
       );
       Completer<void>? disarmGate;
       final startedCmds = <String>[];
-      final gatedRelayClient = NativePushRelayClient(
-        invoke:
-            ({
-              required String relay,
-              required String user,
-              required String keyPem,
-              required String relayHostKey,
-              required String cmd,
-            }) async {
-              startedCmds.add(cmd);
-              final gate = disarmGate;
-              if (gate != null && cmd.contains('--armed=false')) {
-                disarmGate = null;
-                await gate.future;
-              }
-              return '{"ok":true,"stdout":""}';
-            },
+      final gatedRelayClient = _relayClient(
+        cmds: startedCmds,
+        onCmd: (cmd) async {
+          final gate = disarmGate;
+          if (gate != null && cmd.contains('--armed=false')) {
+            disarmGate = null;
+            await gate.future;
+          }
+        },
       );
       final gatedController = LiveActivityController(
         pushService: gatedPush,

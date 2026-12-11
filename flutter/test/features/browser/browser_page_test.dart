@@ -68,6 +68,43 @@ void main() {
     );
   }
 
+  Future<BrowserWorkspaceController> pumpBrowser(
+    WidgetTester tester, {
+    List<RoomNode> nodes = const [],
+    BrowserStorageRepository? storage,
+    Future<TunnSocksEndpoint> Function()? startProxy,
+    bool loadPersisted = false,
+    String? initialUrl,
+    String? url,
+    void Function({bool focusAddress})? onExitToHub,
+    bool settle = true,
+  }) async {
+    final browserWorkspace = workspace(
+      startProxy: startProxy,
+      storage: storage,
+    );
+    if (loadPersisted) {
+      await browserWorkspace.loadPersisted();
+    }
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(nodes);
+    if (url != null) {
+      browserWorkspace.newTab(url: url);
+    }
+    await tester.pumpWidget(
+      wrap(
+        browserWorkspace,
+        roomController,
+        initialUrl: initialUrl,
+        onExitToHub: onExitToHub,
+      ),
+    );
+    if (settle) {
+      await tester.pumpAndSettle();
+    }
+    return browserWorkspace;
+  }
+
   /// The editable address field (present only while the bar is focused).
   final addressField = find.byKey(const ValueKey('address-field'));
 
@@ -101,12 +138,7 @@ void main() {
   testWidgets('the AppBar star pins and unpins the active tab URL',
       (tester) async {
     final storage = BrowserStorageRepository(MemoryKvStore());
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester, storage: storage);
 
     browserWorkspace.newTab(url: 'http://box.tunn:3000');
     await tester.pump();
@@ -141,13 +173,11 @@ void main() {
 
   testWidgets('the address bar clears on a blank tab and closing the last tab',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    final tab = browserWorkspace.newTab(url: 'http://box.tunn:3000');
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      url: 'http://box.tunn:3000',
+    );
+    final tab = browserWorkspace.activeTab!;
     factory.last.navigation.value = navigationState(
       url: 'http://box.tunn:3000',
     );
@@ -180,11 +210,6 @@ void main() {
 
   testWidgets('the address bar is pre-filled when the page opens on a tab',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    browserWorkspace.newTab(url: 'http://box.tunn:3000');
-
     // The page's own post-frame node sync also fills the bar a moment later;
     // capture the controller on the first frame, before that callback runs, so
     // this pins the seed in `initState` and not the later sync.
@@ -193,7 +218,7 @@ void main() {
       firstFrame = addressText(tester);
     });
 
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await pumpBrowser(tester, url: 'http://box.tunn:3000', settle: false);
     expect(firstFrame, 'box.tunn:3000');
 
     await tester.pump();
@@ -218,14 +243,10 @@ void main() {
 
   testWidgets('reports the unavailable state when the proxy cannot start',
       (tester) async {
-    final browserWorkspace = workspace(
+    await pumpBrowser(
+      tester,
       startProxy: () async => throw const AppFailure('no engine'),
     );
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
 
     expect(find.text('Browsing is unavailable'), findsOneWidget);
     expect(find.textContaining('no engine'), findsOneWidget);
@@ -234,14 +255,10 @@ void main() {
 
   testWidgets('submitting the address bar dispatches the normalized URL',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    await pumpBrowser(
+      tester,
+      nodes: const [RoomNode(name: 'laptop', online: true)],
+    );
 
     // A bare room node name is auto-qualified against the live node list.
     await focusAddress(tester);
@@ -254,26 +271,14 @@ void main() {
   });
 
   testWidgets('an initial URL loads without typing', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(
-      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:3000'),
-    );
-    await tester.pumpAndSettle();
+    await pumpBrowser(tester, initialUrl: 'laptop.tunn:3000');
 
     expect(factory.last.loads, ['http://laptop.tunn:3000']);
   });
 
   testWidgets('back and forward reflect the reported navigation state',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester);
 
     browserWorkspace.newTab(url: 'http://laptop.tunn:8080');
     await tester.pump();
@@ -304,12 +309,7 @@ void main() {
   });
 
   testWidgets('the AppBar keeps the single Stop/Reload control', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester);
 
     browserWorkspace.newTab(url: 'http://laptop.tunn:8080');
     await tester.pump();
@@ -326,12 +326,7 @@ void main() {
   });
 
   testWidgets('a recovered navigation removes the error banner', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester);
 
     browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
     await tester.pump();
@@ -353,12 +348,7 @@ void main() {
 
   testWidgets('the address bar icon reflects tunnel vs public hosts',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester);
 
     browserWorkspace.newTab(url: 'http://laptop.tunn:8080');
     await tester.pump();
@@ -379,18 +369,10 @@ void main() {
   testWidgets('TabSwitcherSheet New tab exits to hub with focusAddress: true',
       (tester) async {
     final exits = <bool>[];
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(
-      wrap(
-        browserWorkspace,
-        roomController,
-        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
-      ),
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
     );
-    await tester.pumpAndSettle();
 
     browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
     await tester.pump();
@@ -409,12 +391,7 @@ void main() {
 
   testWidgets('swiping a tab left or tapping × closes it and Undo restores it',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester);
 
     browserWorkspace.newTab(url: 'http://a.tunn:3000');
     browserWorkspace.newTab(url: 'http://b.tunn:8080');
@@ -480,18 +457,10 @@ void main() {
   testWidgets('Close all confirms with more than one tab, clears them, and exits to hub',
       (tester) async {
     final exits = <bool>[];
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(
-      wrap(
-        browserWorkspace,
-        roomController,
-        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
-      ),
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
     );
-    await tester.pumpAndSettle();
 
     browserWorkspace.newTab(url: 'http://a.tunn:3000');
     browserWorkspace.newTab(url: 'http://b.tunn:8080');
@@ -524,18 +493,10 @@ void main() {
 
   testWidgets('Close all is hidden while a single tab is open and closing it exits to hub', (tester) async {
     final exits = <bool>[];
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(
-      wrap(
-        browserWorkspace,
-        roomController,
-        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
-      ),
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
     );
-    await tester.pumpAndSettle();
 
     browserWorkspace.newTab(url: 'http://a.tunn:3000');
     await tester.pump();
@@ -601,20 +562,19 @@ void main() {
 
   /// Pumps the page with one loaded tab, so the page-action menu has something
   /// to act on (`workspace.hasPage` is true and its URL is non-empty).
-  Future<void> pumpLoadedPage(
-    WidgetTester tester,
-    BrowserWorkspaceController browserWorkspace,
-    RoomController roomController, {
+  Future<BrowserWorkspaceController> pumpLoadedPage(
+    WidgetTester tester, {
     void Function({bool focusAddress})? onExitToHub,
   }) async {
-    await tester.pumpWidget(
-      wrap(browserWorkspace, roomController, onExitToHub: onExitToHub),
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      onExitToHub: onExitToHub,
     );
-    await tester.pumpAndSettle();
     browserWorkspace.newTab(url: 'http://box.tunn:3000');
     await tester.pump();
     factory.last.navigation.value = navigationState(url: 'http://box.tunn:3000');
     await tester.pump();
+    return browserWorkspace;
   }
 
   /// The text in the find bar's `active/total` counter.
@@ -625,12 +585,7 @@ void main() {
   final findBar = find.byKey(const ValueKey('find-in-page-bar'));
 
   testWidgets('the page actions are disabled without a page', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    await pumpBrowser(tester);
 
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
@@ -669,10 +624,7 @@ void main() {
       ),
     );
 
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    await pumpLoadedPage(tester);
 
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
@@ -685,10 +637,7 @@ void main() {
 
   testWidgets('Find in page opens the inline bar, reports 0/0, clears empty query, and steps matches',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    await pumpLoadedPage(tester);
 
     expect(findBar, findsNothing);
 
@@ -739,10 +688,7 @@ void main() {
 
   testWidgets('Page zoom steps the active tab with A- / percent / A+',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    final browserWorkspace = await pumpLoadedPage(tester);
 
     expect(browserWorkspace.pageZoom, 1.0);
 
@@ -781,10 +727,7 @@ void main() {
 
   testWidgets('scrolling down collapses the chrome, scrolling up restores it',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    await pumpLoadedPage(tester);
 
     final expandedTop = tester
         .getSize(find.byKey(const ValueKey('browser-top-chrome')))
@@ -835,10 +778,7 @@ void main() {
   testWidgets(
       'chrome stays expanded during address focus or find bar and force-expands on tab switch',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    final browserWorkspace = await pumpLoadedPage(tester);
 
     // Address bar focus guards against chrome collapse.
     await focusAddress(tester);
@@ -881,10 +821,7 @@ void main() {
   });
 
   testWidgets('Clear site data asks for confirmation first', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    await pumpLoadedPage(tester);
 
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
@@ -914,10 +851,7 @@ void main() {
 
   testWidgets('switching tabs closes the find bar and clears its highlights',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    final browserWorkspace = await pumpLoadedPage(tester);
 
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
@@ -943,15 +877,14 @@ void main() {
         createdAt: DateTime.utc(2026),
       ),
     ]);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    await pumpBrowser(
+      tester,
+      storage: storage,
+      loadPersisted: true,
+      nodes: const [
+        RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
+      ],
+    );
 
     // Nothing is offered until the bar is focused.
     expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
@@ -982,14 +915,10 @@ void main() {
   });
 
   testWidgets('a node suggestion opens the port picker', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    await pumpBrowser(
+      tester,
+      nodes: const [RoomNode(name: 'laptop', online: true)],
+    );
 
     await focusAddress(tester);
 
@@ -1005,14 +934,7 @@ void main() {
 
   testWidgets('the address bar clear button shows only while focused with text',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(
-      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:8080'),
-    );
-    await tester.pumpAndSettle();
+    await pumpBrowser(tester, initialUrl: 'laptop.tunn:8080');
 
     // Unfocused, with text: the bar is a read-only, ellipsizing display in the
     // clean host form, with no editable field to clip the port.
@@ -1045,15 +967,14 @@ void main() {
         createdAt: DateTime.utc(2026),
       ),
     ]);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      storage: storage,
+      loadPersisted: true,
+      nodes: const [
+        RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
+      ],
+    );
     browserWorkspace.newTab(url: 'http://grafana.tunn:3000/dashboards');
     await tester.pump();
     factory.last.navigation.value =
@@ -1104,12 +1025,7 @@ void main() {
 
   testWidgets('a horizontal swipe on the bottom toolbar switches tabs',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester);
     browserWorkspace.newTab(url: 'http://a.tunn:3000');
     browserWorkspace.newTab(url: 'http://b.tunn:8080');
     await tester.pumpAndSettle();
@@ -1155,13 +1071,11 @@ void main() {
         activeIndex: 1,
       ),
     );
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      storage: storage,
+      loadPersisted: true,
+    );
 
     final tabs = browserWorkspace.tabs;
     expect(tabs.map((tab) => tab.url), [
@@ -1208,14 +1122,10 @@ void main() {
 
   testWidgets('a load error with an empty URL falls back to the tab URL',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'gpu', online: false),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      nodes: const [RoomNode(name: 'gpu', online: false)],
+    );
 
     browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
     await tester.pump();
@@ -1243,15 +1153,13 @@ void main() {
 
   testWidgets('the load error is a full-page view with Retry and Nodes',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
-      RoomNode(name: 'gpu', online: false),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      nodes: const [
+        RoomNode(name: 'laptop', online: true),
+        RoomNode(name: 'gpu', online: false),
+      ],
+    );
 
     browserWorkspace.newTab(url: 'http://example.com:9999');
     await tester.pump();
@@ -1309,12 +1217,7 @@ void main() {
 
   testWidgets('a fresh load shows a connecting state that dismisses',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester);
 
     browserWorkspace.newTab(url: 'http://laptop.tunn:3000');
     await tester.pump();
@@ -1363,12 +1266,7 @@ void main() {
 
   testWidgets('a failed load shows the error, never the connecting state',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
+    final browserWorkspace = await pumpBrowser(tester);
 
     browserWorkspace.newTab(url: 'http://example.com:9999');
     await tester.pump();
@@ -1393,14 +1291,7 @@ void main() {
 
   testWidgets('the focused address bar collapses the chrome and offers Cancel',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(
-      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:8080'),
-    );
-    await tester.pumpAndSettle();
+    await pumpBrowser(tester, initialUrl: 'laptop.tunn:8080');
 
     // Blurred: the star and the reload control are up next to the bar, and
     // there is no leading back button (leaving is the edge swipe).
@@ -1439,19 +1330,11 @@ void main() {
       'the Home button calls onExitToHub(focusAddress: false) without touching tabs',
       (tester) async {
     final exits = <bool>[];
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'workstation-a', online: true),
-    ]);
-    await tester.pumpWidget(
-      wrap(
-        browserWorkspace,
-        roomController,
-        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
-      ),
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      nodes: const [RoomNode(name: 'workstation-a', online: true)],
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
     );
-    await tester.pumpAndSettle();
     browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
     await tester.pump();
     factory.last.navigation.value = navigationState(
@@ -1473,13 +1356,8 @@ void main() {
   testWidgets('Fullscreen hides only the header; the bottom toolbar stays and Home exits to hub',
       (tester) async {
     final exits = <bool>[];
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(
+    final browserWorkspace = await pumpLoadedPage(
       tester,
-      browserWorkspace,
-      roomController,
       onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
     );
 
@@ -1534,19 +1412,12 @@ void main() {
   testWidgets('closing the last tab externally automatically exits to hub',
       (tester) async {
     final exits = <bool>[];
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    final tab = browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
-
-    await tester.pumpWidget(
-      wrap(
-        browserWorkspace,
-        roomController,
-        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
-      ),
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      url: 'http://workstation-a.tunn:3000',
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
     );
-    await tester.pumpAndSettle();
+    final tab = browserWorkspace.activeTab!;
     expect(exits, isEmpty);
 
     await browserWorkspace.closeTab(tab.id);
@@ -1559,12 +1430,7 @@ void main() {
   testWidgets(
       'a workspace progress tick rebuilds neither the AppBar nor the body',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await pumpBrowser(tester, url: 'http://gpu.tunn:3000', settle: false);
     await tester.pump();
 
     factory.last.navigation.value = navigationState(
@@ -1606,10 +1472,7 @@ void main() {
   testWidgets(
       'exiting fullscreen restores the header after Find in page and a workspace event',
       (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    final browserWorkspace = await pumpLoadedPage(tester);
 
     // 1. Enter fullscreen from the More sheet.
     await tester.tap(find.byTooltip('More'));
