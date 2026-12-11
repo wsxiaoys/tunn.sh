@@ -20,32 +20,94 @@ void main() {
     List<TerminalKeyboardRow> rows = defaultTerminalKeyboardRows,
     bool inputLineActive = false,
     bool keyboardUp = false,
+    bool withFocusWrapper = false,
     VoidCallback? onDismissKeyboard,
     VoidCallback? onOpenTabs,
     VoidCallback? onUpload,
   }) {
+    final bar = TerminalKeyboardBar(
+      controller: controller,
+      focusNode: focusNode,
+      palette: AppPalette.catppuccin,
+      brightness: Brightness.dark,
+      rows: rows,
+      inputLineActive: inputLineActive,
+      keyboardUp: keyboardUp,
+      onDismissKeyboard: onDismissKeyboard,
+      onOpenTabs: onOpenTabs,
+      onUpload: onUpload,
+    );
     return MaterialApp(
       home: Scaffold(
-        body: TerminalKeyboardBar(
-          controller: controller,
-          focusNode: focusNode,
-          palette: AppPalette.catppuccin,
-          brightness: Brightness.dark,
-          rows: rows,
-          inputLineActive: inputLineActive,
-          keyboardUp: keyboardUp,
-          onDismissKeyboard: onDismissKeyboard,
-          onOpenTabs: onOpenTabs,
-          onUpload: onUpload,
-        ),
+        body: withFocusWrapper
+            ? Column(
+                children: [
+                  Focus(focusNode: focusNode, child: const SizedBox.shrink()),
+                  bar,
+                ],
+              )
+            : bar,
       ),
     );
   }
 
-  void usePhoneViewport(WidgetTester tester) {
-    tester.view.physicalSize = const Size(390, 844);
+  Future<
+    ({
+      TrackableTerminalSession session,
+      TerminalSessionController controller,
+      FocusNode focusNode,
+    })
+  >
+  pumpBar(
+    WidgetTester tester, {
+    String hostName = 'ovis',
+    TerminalSessionController? controller,
+    bool connect = false,
+    bool withFocusWrapper = false,
+    Size viewport = const Size(390, 844),
+    List<TerminalKeyboardRow> rows = defaultTerminalKeyboardRows,
+    bool inputLineActive = false,
+    bool keyboardUp = false,
+    VoidCallback? onDismissKeyboard,
+    VoidCallback? onOpenTabs,
+    VoidCallback? onUpload,
+  }) async {
+    tester.view.physicalSize = viewport;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
+
+    final session = TrackableTerminalSession();
+    final actualController =
+        controller ??
+        TerminalSessionController(
+          host: buildHost(hostName),
+          repository: ImmediateTerminalRepository(session),
+        );
+    addTearDown(actualController.dispose);
+    final focusNode = FocusNode();
+    addTearDown(focusNode.dispose);
+    if (connect) {
+      await tester.runAsync(actualController.connect);
+    }
+
+    await tester.pumpWidget(
+      buildBar(
+        actualController,
+        focusNode,
+        rows: rows,
+        inputLineActive: inputLineActive,
+        keyboardUp: keyboardUp,
+        withFocusWrapper: withFocusWrapper,
+        onDismissKeyboard: onDismissKeyboard,
+        onOpenTabs: onOpenTabs,
+        onUpload: onUpload,
+      ),
+    );
+    return (
+      session: session,
+      controller: actualController,
+      focusNode: focusNode,
+    );
   }
 
   Finder arrowIcon(IconData icon) => find.descendant(
@@ -56,19 +118,7 @@ void main() {
   testWidgets(
     'collapsed, the default bar is one scrolling row of natural-width keys',
     (tester) async {
-      usePhoneViewport(tester);
-      final session = TrackableTerminalSession();
-      final controller = TerminalSessionController(
-        host: buildHost('ovis-collapsed'),
-        repository: ImmediateTerminalRepository(session),
-      );
-      addTearDown(controller.dispose);
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-
-      await tester.pumpWidget(
-        buildBar(controller, focusNode, onUpload: () {}),
-      );
+      await pumpBar(tester, hostName: 'ovis-collapsed', onUpload: () {});
 
       // One row tall.
       final collapsedHeight = tester
@@ -121,18 +171,11 @@ void main() {
   testWidgets('Upload sits right of Tab, and fires its callback', (
     tester,
   ) async {
-    usePhoneViewport(tester);
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-upload'),
-      repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-    );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
     var uploads = 0;
-
-    await tester.pumpWidget(
-      buildBar(controller, focusNode, onUpload: () => uploads += 1),
+    await pumpBar(
+      tester,
+      hostName: 'ovis-upload',
+      onUpload: () => uploads += 1,
     );
 
     final tab = find.byKey(keyboardBarTabKey);
@@ -164,16 +207,7 @@ void main() {
   testWidgets('no Upload keycap renders without an onUpload callback', (
     tester,
   ) async {
-    usePhoneViewport(tester);
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-upload-none'),
-      repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-    );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
-
-    await tester.pumpWidget(buildBar(controller, focusNode));
+    await pumpBar(tester, hostName: 'ovis-upload-none');
 
     await tester.drag(find.byType(Scrollable), const Offset(-220, 0));
     await tester.pumpAndSettle();
@@ -189,33 +223,22 @@ void main() {
   testWidgets('a longer custom layout scrolls in the collapsed strip', (
     tester,
   ) async {
-    usePhoneViewport(tester);
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-long'),
-      repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-    );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
-
-    await tester.pumpWidget(
-      buildBar(
-        controller,
-        focusNode,
-        rows: [
-          TerminalKeyboardRow(
-            items: [
-              for (var i = 0; i < 14; i++)
-                TerminalKeyboardItem(
-                  id: 'custom:$i',
-                  kind: TerminalKeyboardItemKind.customText,
-                  label: 'k$i',
-                  text: 'k$i',
-                ),
-            ],
-          ),
-        ],
-      ),
+    await pumpBar(
+      tester,
+      hostName: 'ovis-long',
+      rows: [
+        TerminalKeyboardRow(
+          items: [
+            for (var i = 0; i < 14; i++)
+              TerminalKeyboardItem(
+                id: 'custom:$i',
+                kind: TerminalKeyboardItemKind.customText,
+                label: 'k$i',
+                text: 'k$i',
+              ),
+          ],
+        ),
+      ],
     );
 
     expect(find.byType(Scrollable), findsOneWidget);
@@ -232,18 +255,11 @@ void main() {
   });
 
   testWidgets('Tab sends a tab; a long press sends Shift+Tab', (tester) async {
-    usePhoneViewport(tester);
-    final session = TrackableTerminalSession();
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-tab'),
-      repository: ImmediateTerminalRepository(session),
+    final (:session, controller: _, focusNode: _) = await pumpBar(
+      tester,
+      hostName: 'ovis-tab',
+      connect: true,
     );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
-    await tester.runAsync(controller.connect);
-
-    await tester.pumpWidget(buildBar(controller, focusNode));
 
     await tester.tap(find.byKey(keyboardBarTabKey));
     await tester.pump();
@@ -258,19 +274,11 @@ void main() {
   testWidgets('Enter sends CR and keeps soft keyboard hidden in input line mode', (
     tester,
   ) async {
-    usePhoneViewport(tester);
-    final session = TrackableTerminalSession();
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-enter'),
-      repository: ImmediateTerminalRepository(session),
-    );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
-    await tester.runAsync(controller.connect);
-
-    await tester.pumpWidget(
-      buildBar(controller, focusNode, inputLineActive: true),
+    final (:session, controller: _, :focusNode) = await pumpBar(
+      tester,
+      hostName: 'ovis-enter',
+      connect: true,
+      inputLineActive: true,
     );
 
     await tester.tap(find.byKey(keyboardBarEnterKey));
@@ -282,17 +290,7 @@ void main() {
   testWidgets(
     'expanding splits the keys into two balanced rows beside the arrow pad',
     (tester) async {
-      usePhoneViewport(tester);
-      final session = TrackableTerminalSession();
-      final controller = TerminalSessionController(
-        host: buildHost('ovis-expanded'),
-        repository: ImmediateTerminalRepository(session),
-      );
-      addTearDown(controller.dispose);
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-
-      await tester.pumpWidget(buildBar(controller, focusNode));
+      await pumpBar(tester, hostName: 'ovis-expanded');
       final collapsedHeight = tester
           .getSize(find.byType(TerminalKeyboardBar))
           .height;
@@ -396,18 +394,11 @@ void main() {
   testWidgets('a top-row key under the dock\'s empty slot stays tappable', (
     tester,
   ) async {
-    usePhoneViewport(tester);
-    final session = TrackableTerminalSession();
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-top-row'),
-      repository: ImmediateTerminalRepository(session),
+    final (:session, controller: _, focusNode: _) = await pumpBar(
+      tester,
+      hostName: 'ovis-top-row',
+      connect: true,
     );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
-    await tester.runAsync(controller.connect);
-
-    await tester.pumpWidget(buildBar(controller, focusNode));
     await tester.tap(find.byKey(keyboardBarToggleKey));
     await tester.pumpAndSettle();
 
@@ -429,18 +420,11 @@ void main() {
   });
 
   testWidgets('one-tap ^C emits ETX without arming Ctrl', (tester) async {
-    usePhoneViewport(tester);
-    final session = TrackableTerminalSession();
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-ctrl-c'),
-      repository: ImmediateTerminalRepository(session),
+    final (:session, :controller, focusNode: _) = await pumpBar(
+      tester,
+      hostName: 'ovis-ctrl-c',
+      connect: true,
     );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
-    await tester.runAsync(controller.connect);
-
-    await tester.pumpWidget(buildBar(controller, focusNode));
 
     await tester.tap(find.text('^C'));
     await tester.pump();
@@ -453,7 +437,6 @@ void main() {
   testWidgets('Paste reads the clipboard and sends it to the terminal', (
     tester,
   ) async {
-    usePhoneViewport(tester);
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
       if (call.method == 'Clipboard.getData') {
@@ -464,17 +447,11 @@ void main() {
     addTearDown(
       () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
     );
-    final session = TrackableTerminalSession();
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-paste'),
-      repository: ImmediateTerminalRepository(session),
+    final (:session, controller: _, focusNode: _) = await pumpBar(
+      tester,
+      hostName: 'ovis-paste',
+      connect: true,
     );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
-    await tester.runAsync(controller.connect);
-
-    await tester.pumpWidget(buildBar(controller, focusNode));
 
     final pasteKey = find.byIcon(Icons.content_paste_rounded);
     // The collapsed strip scrolls, so scroll it to the end before tapping Paste.
@@ -490,37 +467,25 @@ void main() {
   testWidgets('the drawer still renders custom keys and modifiers', (
     tester,
   ) async {
-    usePhoneViewport(tester);
-    final session = TrackableTerminalSession();
-    final controller = TerminalSessionController(
-      host: buildHost('ovis-custom'),
-      repository: ImmediateTerminalRepository(session),
-    );
-    addTearDown(controller.dispose);
-    final focusNode = FocusNode();
-    addTearDown(focusNode.dispose);
-    await tester.runAsync(controller.connect);
-
-    await tester.pumpWidget(
-      buildBar(
-        controller,
-        focusNode,
-        rows: const [
-          TerminalKeyboardRow(
-            items: [
-              TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
-              TerminalKeyboardItem(
-                id: 'custom:gs',
-                kind: TerminalKeyboardItemKind.customText,
-                label: 'gs',
-                text: 'git status',
-                submit: true,
-              ),
-              TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
-            ],
-          ),
-        ],
-      ),
+    final (:session, :controller, focusNode: _) = await pumpBar(
+      tester,
+      hostName: 'ovis-custom',
+      connect: true,
+      rows: const [
+        TerminalKeyboardRow(
+          items: [
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
+            TerminalKeyboardItem(
+              id: 'custom:gs',
+              kind: TerminalKeyboardItemKind.customText,
+              label: 'gs',
+              text: 'git status',
+              submit: true,
+            ),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
+          ],
+        ),
+      ],
     );
 
     expect(find.text('gs'), findsOneWidget);
@@ -537,24 +502,13 @@ void main() {
     testWidgets(
       'collapsed, it shows only while the keyboard is up, left of the toggle',
       (tester) async {
-        usePhoneViewport(tester);
-        final session = TrackableTerminalSession();
-        final controller = TerminalSessionController(
-          host: buildHost('ovis-dismiss'),
-          repository: ImmediateTerminalRepository(session),
-        );
-        addTearDown(controller.dispose);
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
         var dismissed = 0;
 
         // Keyboard down: no dismiss button, and the toggle is at the right edge.
-        await tester.pumpWidget(
-          buildBar(
-            controller,
-            focusNode,
-            onDismissKeyboard: () => dismissed += 1,
-          ),
+        final (session: _, :controller, :focusNode) = await pumpBar(
+          tester,
+          hostName: 'ovis-dismiss',
+          onDismissKeyboard: () => dismissed += 1,
         );
         expect(find.byKey(keyboardBarDismissKey), findsNothing);
         expect(find.byIcon(Icons.keyboard_hide_rounded), findsNothing);
@@ -597,16 +551,7 @@ void main() {
     testWidgets('is absent without an onDismissKeyboard callback', (
       tester,
     ) async {
-      usePhoneViewport(tester);
-      final controller = TerminalSessionController(
-        host: buildHost('ovis-dismiss-none'),
-        repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-      );
-      addTearDown(controller.dispose);
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-
-      await tester.pumpWidget(buildBar(controller, focusNode, keyboardUp: true));
+      await pumpBar(tester, hostName: 'ovis-dismiss-none', keyboardUp: true);
       expect(find.byKey(keyboardBarDismissKey), findsNothing);
     });
   });
@@ -615,7 +560,6 @@ void main() {
     testWidgets('leads the collapsed strip and the expanded upper row', (
       tester,
     ) async {
-      usePhoneViewport(tester);
       final controller = _TabbedController(
         tabs: const [
           TerminalTab(id: '1', title: 'a', active: true),
@@ -625,13 +569,7 @@ void main() {
           )),
         ],
       );
-      addTearDown(controller.dispose);
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-
-      await tester.pumpWidget(
-        buildBar(controller, focusNode, onOpenTabs: () {}),
-      );
+      await pumpBar(tester, controller: controller, onOpenTabs: () {});
 
       final button = find.byKey(terminalTabCountButtonKey);
       expect(button, findsOneWidget);
@@ -676,19 +614,17 @@ void main() {
     testWidgets('a horizontal drag over [N] scrolls without opening tabs', (
       tester,
     ) async {
-      usePhoneViewport(tester);
       final controller = _TabbedController(
         tabs: const [
           TerminalTab(id: '1', title: 'a', active: true),
           TerminalTab(id: '2', title: 'b'),
         ],
       );
-      addTearDown(controller.dispose);
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
       var opened = 0;
-      await tester.pumpWidget(
-        buildBar(controller, focusNode, onOpenTabs: () => opened++),
+      await pumpBar(
+        tester,
+        controller: controller,
+        onOpenTabs: () => opened++,
       );
 
       final button = find.byKey(terminalTabCountButtonKey);
@@ -714,43 +650,12 @@ void main() {
     );
     const workingStatus = AgentStatus(state: AgentState.working);
 
-    Widget buildFocusedBar(
-      TerminalSessionController controller,
-      FocusNode focusNode, {
-      bool keyboardUp = false,
-      bool inputLineActive = false,
-    }) {
-      return MaterialApp(
-        home: Scaffold(
-          body: Column(
-            children: [
-              Focus(focusNode: focusNode, child: const SizedBox.shrink()),
-              TerminalKeyboardBar(
-                controller: controller,
-                focusNode: focusNode,
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                rows: defaultTerminalKeyboardRows,
-                keyboardUp: keyboardUp,
-                inputLineActive: inputLineActive,
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
     testWidgets(
       'auto-appears when blocked and auto-dismisses when blocked clears',
       (tester) async {
-        usePhoneViewport(tester);
         final session = TrackableTerminalSession();
         final controller = _BlockedController(session: session);
-        addTearDown(controller.dispose);
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
-
-        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        await pumpBar(tester, controller: controller, withFocusWrapper: true);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
         expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
 
@@ -773,18 +678,17 @@ void main() {
     testWidgets(
       'sends exact bytes for all keys without summoning soft keyboard focus',
       (tester) async {
-        usePhoneViewport(tester);
         final session = TrackableTerminalSession();
         final controller = _BlockedController(
           session: session,
           status: blockedStatus,
         );
-        addTearDown(controller.dispose);
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
-        await tester.runAsync(controller.connect);
-
-        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        final (session: _, controller: _, :focusNode) = await pumpBar(
+          tester,
+          controller: controller,
+          connect: true,
+          withFocusWrapper: true,
+        );
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
         expect(focusNode.hasFocus, isFalse);
 
@@ -846,22 +750,26 @@ void main() {
     testWidgets(
       'falls back to standard bar when keyboardUp or inputLineActive is true and returns when keyboardUp clears',
       (tester) async {
-        usePhoneViewport(tester);
         final session = TrackableTerminalSession();
         final controller = _BlockedController(
           session: session,
           status: blockedStatus,
         );
-        addTearDown(controller.dispose);
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
-
-        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        final (session: _, controller: _, :focusNode) = await pumpBar(
+          tester,
+          controller: controller,
+          withFocusWrapper: true,
+        );
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 
         // Soft keyboard up: falls back to standard bar.
         await tester.pumpWidget(
-          buildFocusedBar(controller, focusNode, keyboardUp: true),
+          buildBar(
+            controller,
+            focusNode,
+            keyboardUp: true,
+            withFocusWrapper: true,
+          ),
         );
         await tester.pumpAndSettle();
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
@@ -869,14 +777,19 @@ void main() {
 
         // Soft keyboard down while still blocked: blocked keypad returns.
         await tester.pumpWidget(
-          buildFocusedBar(controller, focusNode),
+          buildBar(controller, focusNode, withFocusWrapper: true),
         );
         await tester.pumpAndSettle();
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 
         // Input line active: falls back to standard bar.
         await tester.pumpWidget(
-          buildFocusedBar(controller, focusNode, inputLineActive: true),
+          buildBar(
+            controller,
+            focusNode,
+            inputLineActive: true,
+            withFocusWrapper: true,
+          ),
         );
         await tester.pumpAndSettle();
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
@@ -887,17 +800,16 @@ void main() {
     testWidgets('Show keyboard button requests focus on focusNode', (
       tester,
     ) async {
-      usePhoneViewport(tester);
       final session = TrackableTerminalSession();
       final controller = _BlockedController(
         session: session,
         status: blockedStatus,
       );
-      addTearDown(controller.dispose);
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-
-      await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+      final (session: _, controller: _, :focusNode) = await pumpBar(
+        tester,
+        controller: controller,
+        withFocusWrapper: true,
+      );
       expect(focusNode.hasFocus, isFalse);
 
       final showKeyboard = find.byKey(keyboardBarShowKeyboardKey);
@@ -912,17 +824,12 @@ void main() {
     testWidgets(
       'Standard keys button dismisses keypad for current block and re-opens on next block cycle',
       (tester) async {
-        usePhoneViewport(tester);
         final session = TrackableTerminalSession();
         final controller = _BlockedController(
           session: session,
           status: blockedStatus,
         );
-        addTearDown(controller.dispose);
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
-
-        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        await pumpBar(tester, controller: controller, withFocusWrapper: true);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
         expect(find.byTooltip('Standard keys'), findsOneWidget);
 
@@ -947,17 +854,12 @@ void main() {
     testWidgets(
       'requestSnapToBottom resets dismissed blocked keypad on the same blocked tab',
       (tester) async {
-        usePhoneViewport(tester);
         final session = TrackableTerminalSession();
         final controller = _BlockedController(
           session: session,
           status: blockedStatus,
         );
-        addTearDown(controller.dispose);
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
-
-        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        await pumpBar(tester, controller: controller, withFocusWrapper: true);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 
         // Dismiss the blocked keypad via "Standard keys".
@@ -978,20 +880,17 @@ void main() {
       testWidgets(
         'renders without layout overflow at ${viewport.width.toInt()}x${viewport.height.toInt()}',
         (tester) async {
-          tester.view.physicalSize = viewport;
-          tester.view.devicePixelRatio = 1.0;
-          addTearDown(tester.view.reset);
-
           final session = TrackableTerminalSession();
           final controller = _BlockedController(
             session: session,
             status: blockedStatus,
           );
-          addTearDown(controller.dispose);
-          final focusNode = FocusNode();
-          addTearDown(focusNode.dispose);
-
-          await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+          await pumpBar(
+            tester,
+            controller: controller,
+            withFocusWrapper: true,
+            viewport: viewport,
+          );
           await tester.pumpAndSettle();
 
           expect(tester.takeException(), isNull);

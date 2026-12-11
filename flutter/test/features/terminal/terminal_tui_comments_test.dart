@@ -263,75 +263,16 @@ void main() {
 
   group('TerminalInlineCommentsReviewTray summary input', () {
     testWidgets(
-      'renders unfocused summary field with clear button when controller is provided',
-      (tester) async {
-        final summaryController = TextEditingController();
-        addTearDown(summaryController.dispose);
-        const summaryKey = Key('tray_summary_field');
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: Align(
-                alignment: Alignment.bottomCenter,
-                child: TerminalInlineCommentsReviewTray(
-                  comments: const <TerminalInlineComment>[
-                    TerminalInlineComment(
-                      id: 'comment-1',
-                      kind: TerminalInlineCommentKind.quote,
-                      targetLabel: 'hello',
-                      anchor: 'Terminal output',
-                      comment: 'Check this',
-                    ),
-                  ],
-                  palette: palette,
-                  brightness: Brightness.dark,
-                  sending: false,
-                  onCollapse: () {},
-                  onRemoveComment: (_) {},
-                  onSendComments: () {},
-                  summaryController: summaryController,
-                  summaryFieldKey: summaryKey,
-                ),
-              ),
-            ),
-          ),
-        );
-
-        expect(find.byKey(summaryKey), findsOneWidget);
-        final editable = tester.widget<EditableText>(
-          find.descendant(
-            of: find.byKey(summaryKey),
-            matching: find.byType(EditableText),
-          ),
-        );
-        expect(editable.focusNode.hasFocus, isFalse);
-        expect(find.byTooltip('Clear summary'), findsNothing);
-
-        await tester.enterText(find.byKey(summaryKey), 'Wrap it up');
-        await tester.pump();
-        expect(find.byTooltip('Clear summary'), findsOneWidget);
-
-        await tester.tap(find.byTooltip('Clear summary'));
-        await tester.pump();
-        expect(summaryController.text, isEmpty);
-        expect(find.byTooltip('Clear summary'), findsNothing);
-      },
-    );
-  });
-
-  group('File Viewer, Diff Viewer, and Dev Preview summary wiring', () {
-    testWidgets(
-      'ReviewTray does not overflow with soft keyboard viewInsets on phone',
+      'renders unfocused summary field with clear button and zero overflow under phone keyboard viewInsets',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.reset);
 
-        final summaryController = TextEditingController(
-          text: 'Keep existing tests green',
-        );
+        final summaryController = TextEditingController();
         addTearDown(summaryController.dispose);
+        const summaryKey = Key('tray_summary_field');
+        const sendButtonKey = Key('review-send-button');
 
         await tester.pumpWidget(
           MaterialApp(
@@ -362,8 +303,8 @@ void main() {
                     onRemoveComment: (_) {},
                     onSendComments: () {},
                     summaryController: summaryController,
-                    summaryFieldKey: const Key('review-summary-field'),
-                    sendButtonKey: const Key('review-send-button'),
+                    summaryFieldKey: summaryKey,
+                    sendButtonKey: sendButtonKey,
                   ),
                 ),
               ),
@@ -373,11 +314,34 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
-        expect(find.byKey(const Key('review-summary-field')), findsOneWidget);
-        expect(find.byKey(const Key('review-send-button')), findsOneWidget);
+        expect(find.byKey(summaryKey), findsOneWidget);
+        expect(find.byKey(sendButtonKey), findsOneWidget);
+        final editable = tester.widget<EditableText>(
+          find.descendant(
+            of: find.byKey(summaryKey),
+            matching: find.byType(EditableText),
+          ),
+        );
+        expect(editable.focusNode.hasFocus, isFalse);
+        expect(find.byTooltip('Clear summary'), findsNothing);
+
+        await tester.enterText(
+          find.byKey(summaryKey),
+          'Keep existing tests green',
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.byTooltip('Clear summary'), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Clear summary'));
+        await tester.pump();
+        expect(summaryController.text, isEmpty);
+        expect(find.byTooltip('Clear summary'), findsNothing);
       },
     );
+  });
 
+  group('File Viewer, Diff Viewer, and Dev Preview summary wiring', () {
     testWidgets('File Viewer includes summary on send', (tester) async {
       String? lastPrompt;
       await tester.pumpWidget(
