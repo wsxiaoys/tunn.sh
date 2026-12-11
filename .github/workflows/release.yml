@@ -2,11 +2,12 @@ name: release
 
 # Rolling releases off master, gated on the `build` workflow passing on master
 # (or triggered manually via workflow_dispatch). The `build` job builds and
-# signs the dist/ binaries (plus the Android APK) ONCE; two consumers take that
-# same artifact — a `latest` GitHub Release carrying the tunn clients, and the
-# container image
-# pushed to GHCR as `:latest`. The image packages the built binaries (the
-# Dockerfile is package-only); it does not rebuild them.
+# signs the dist/ binaries ONCE; two consumers take that same artifact — a
+# `latest` GitHub Release carrying the five Go tunn clients, and the container
+# image pushed to GHCR as `:latest`. (The sideloadable Android APK is built by
+# android.yml alongside the Play bundle and published to the `prod` release.)
+# The image packages the built binaries (the Dockerfile is package-only); it
+# does not rebuild them.
 on:
   workflow_run:
     workflows: ["build"]
@@ -109,75 +110,6 @@ jobs:
       - name: build the release binaries
         run: make dist
 
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      # Install the exact NDK version pinned by the installed Flutter SDK and
-      # export ANDROID_NDK_HOME so both `make dial-lib-android` and Gradle use it.
-      - name: install Flutter-pinned Android NDK
-        run: |
-          set -eu
-          flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
-          gradle_utils="$flutter_root/packages/flutter_tools/lib/src/android/gradle_utils.dart"
-          ndk_ver=$(sed -nE "/ndkVersion[[:space:]]*=[[:space:]]*['\"][0-9]/{s/.*ndkVersion[[:space:]]*=[[:space:]]*['\"]([0-9][0-9.]*)['\"].*/\1/p;q}" "$gradle_utils")
-          : "${ndk_ver:?failed to determine Flutter ndkVersion from $gradle_utils}"
-          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          : "${sdk_root:?ANDROID_SDK_ROOT is not set}"
-          ndk_home="$sdk_root/ndk/$ndk_ver"
-          if [ ! -d "$ndk_home" ]; then
-            sdkmanager=$(command -v sdkmanager || true)
-            if [ -z "$sdkmanager" ]; then
-              sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
-            fi
-            if [ ! -x "$sdkmanager" ]; then
-              echo "::error::sdkmanager not found (tried PATH and $sdkmanager)"
-              exit 1
-            fi
-            { yes || true; } | "$sdkmanager" "ndk;$ndk_ver"
-          fi
-          if [ ! -d "$ndk_home" ]; then
-            echo "::error::expected NDK directory missing: $ndk_home"
-            exit 1
-          fi
-          echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
-
-      - name: build the android apk
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -eu
-          : "${GOOGLE_SERVICES_JSON_BASE64:?GOOGLE_SERVICES_JSON_BASE64 secret is not set}"
-          : "${ANDROID_KEYSTORE_BASE64:?ANDROID_KEYSTORE_BASE64 secret is not set}"
-          : "${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD secret is not set}"
-          : "${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS secret is not set}"
-          : "${ANDROID_KEY_PASSWORD:?ANDROID_KEY_PASSWORD secret is not set}"
-          printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > flutter/android/app/google-services.json
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          cat > flutter/android/key.properties <<EOF
-          storeFile=$RUNNER_TEMP/release.jks
-          storePassword=$ANDROID_KEYSTORE_PASSWORD
-          keyAlias=$ANDROID_KEY_ALIAS
-          keyPassword=$ANDROID_KEY_PASSWORD
-          EOF
-          make dial-lib-android
-          cd flutter
-          flutter pub get
-          flutter build apk --release
-          cp build/app/outputs/flutter-apk/app-release.apk ../dist/tunn-android.apk
-
       # rcodesign runs on Linux, so no macOS runner is needed. The signing
       # certificate lives only in repo secrets and is written to $RUNNER_TEMP;
       # the script honestly no-ops when CODESIGN_P12 is unset, so assert the
@@ -240,14 +172,15 @@ jobs:
           name: dist
           path: dist
 
-      # The release carries the six client assets (five Go binaries + Android
-      # APK), not the server, so pin a checksum file over exactly those assets
+      # The release carries the five Go client binaries, not the server (the
+      # sideloadable Android APK is built by android.yml and published to the
+      # `prod` release), so pin a checksum file over exactly those five assets
       # instead of the eight-binary one.
       - name: checksum the client assets
         run: |
           cd dist
           sha256sum tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 \
-            tunn-windows-amd64.exe tunn-windows-arm64.exe tunn-android.apk > SHA256SUMS
+            tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS
           cat SHA256SUMS
 
       # `latest` is a moving tag: move it to this commit and update the release
@@ -262,7 +195,7 @@ jobs:
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -eu
-          files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/tunn-android.apk dist/SHA256SUMS"
+          files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/SHA256SUMS"
           git tag -f latest "$TARGET_SHA"
           if gh release view latest >/dev/null 2>&1; then
             push_err=$(mktemp)
