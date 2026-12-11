@@ -29,11 +29,13 @@ import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet
 import 'package:tunn_app/features/demo/presentation/demo_terminal_page.dart';
 import 'package:tunn_app/features/feedback/data/http_feedback_service.dart';
 import 'package:tunn_app/features/feedback/data/platform_feedback_bridge.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_section.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
+import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
@@ -106,6 +108,7 @@ class AppShellControllers {
     this.alertController,
     this.composeDraftStore,
     this.resumeCoordinator,
+    this.debugLogStore,
   });
 
   /// Pre-constructed Browser workspace; created and owned by [AppShell] when
@@ -127,6 +130,10 @@ class AppShellControllers {
   /// App-wide resume lifecycle coordinator owned by [TunnApp]; created and
   /// owned by [AppShell] when mounted standalone.
   final AppResumeCoordinator? resumeCoordinator;
+
+  /// Shared debug-log store for Room info and Feedback; defaults to a local
+  /// [DebugLogStore.mock] when omitted.
+  final DebugLogStore? debugLogStore;
 }
 
 /// The top-level app shell. It composes onboarding vs. the room tabs (Inbox,
@@ -265,6 +272,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         disposeOwned: (store) => store.dispose(),
       );
 
+  late final _OwnedSlot<DebugLogStore> _debugLogSlot =
+      _OwnedSlot<DebugLogStore>(
+        create: DebugLogStore.mock,
+        disposeOwned: (store) => store.dispose(),
+      );
+
   late final _OwnedSlot<BrowserWorkspaceController> _browserWorkspaceSlot =
       _OwnedSlot<BrowserWorkspaceController>(
         create: () => BrowserWorkspaceController(
@@ -323,6 +336,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   InAppAlertController get _alertController => _alertSlot.value;
   ComposeDraftStore get _composeDraftStore => _composeDraftSlot.value;
+  DebugLogStore get _debugLogStore => _debugLogSlot.value;
   BrowserWorkspaceController get _browserWorkspace =>
       _browserWorkspaceSlot.value;
   SocksSyncCoordinator get _socksSyncCoordinator => _socksSyncSlot.value;
@@ -354,6 +368,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     super.initState();
     _alertSlot.init(widget.controllers.alertController);
     _composeDraftSlot.init(widget.controllers.composeDraftStore);
+    _debugLogSlot.init(widget.controllers.debugLogStore);
     _lastRoomStatus = widget.roomController.status;
     _lastLiveSnapshotVersion = widget.roomController.liveSnapshotVersion;
     _browserWorkspaceSlot.init(widget.controllers.browserWorkspace);
@@ -458,6 +473,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
 
     _composeDraftSlot.sync(widget.controllers.composeDraftStore);
+    _debugLogSlot.sync(widget.controllers.debugLogStore);
 
     if (oldWidget.controllers.browserWorkspace !=
             widget.controllers.browserWorkspace ||
@@ -622,6 +638,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _alertOverlayEntry = null;
     _alertSlot.dispose();
     _composeDraftSlot.dispose();
+    _debugLogSlot.dispose();
     widget.roomController.removeListener(_onRoomControllerChanged);
     widget.workspaceController.setTabCloseHooks();
     widget.workspaceController.removeListener(_onWorkspaceControllerChanged);
@@ -980,8 +997,19 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         feedbackService: widget.feedbackService ?? _defaultFeedbackService,
         screenshotSignal: widget.screenshotSignal ?? _defaultScreenshotSignal,
         diagnosticsBuilder: _buildRedactedDiagnostics,
+        debugLogAttachmentBuilder: _buildDebugLogAttachment,
         child: content,
       ),
+    );
+  }
+
+  DebugLogAttachment? _buildDebugLogAttachment() {
+    final file = _debugLogStore.latestFile;
+    if (file == null) return null;
+    return DebugLogAttachment(
+      fileName: file.name,
+      sizeBytes: file.sizeBytes,
+      content: file.content,
     );
   }
 
@@ -1367,6 +1395,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           palette: widget.themeController.palette,
           netcheckProbe: widget.netcheckProbe ?? const _UnavailableNetcheckProbe(),
           pingProbe: widget.pingProbe ?? const _UnavailablePingProbe(),
+          debugLogStore: _debugLogStore,
           relayHostKey: _effectiveRelayHostKey,
         ),
       ),

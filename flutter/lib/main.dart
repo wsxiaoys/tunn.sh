@@ -28,6 +28,7 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/feedback/data/http_feedback_service.dart';
 import 'package:tunn_app/features/feedback/data/platform_feedback_bridge.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
@@ -42,6 +43,7 @@ import 'package:tunn_app/features/room/data/netcheck_probe.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/ping_probe.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
+import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
@@ -319,6 +321,7 @@ class TunnApp extends StatefulWidget {
 
 class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
   late final AppResumeCoordinator _resumeCoordinator;
+  final DebugLogStore _debugLogStore = DebugLogStore.mock();
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
       GlobalKey<FeedbackScreenshotHostState>();
@@ -383,6 +386,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     widget.themeController.removeListener(_syncTerminalPreferences);
     _resumeCoordinator.dispose();
+    _debugLogStore.dispose();
     super.dispose();
   }
 
@@ -396,6 +400,16 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
         'nodes=$onlineNodes/$totalNodes online, '
         'sessions=$sessions, '
         'browserTabs=$browserTabs';
+  }
+
+  DebugLogAttachment? _buildDebugLogAttachment() {
+    final file = _debugLogStore.latestFile;
+    if (file == null) return null;
+    return DebugLogAttachment(
+      fileName: file.name,
+      sizeBytes: file.sizeBytes,
+      content: file.content,
+    );
   }
 
   void _openFeedback() {
@@ -439,6 +453,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                       widget.screenshotSignal ?? _defaultScreenshotSignal,
                   navigatorKey: _navigatorKey,
                   diagnosticsBuilder: _buildRedactedDiagnostics,
+                  debugLogAttachmentBuilder: _buildDebugLogAttachment,
                   child: child ?? const SizedBox.shrink(),
                 ),
               ),
@@ -471,6 +486,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                   alertController: widget.alertController,
                   composeDraftStore: widget.composeDraftStore,
                   resumeCoordinator: _resumeCoordinator,
+                  debugLogStore: _debugLogStore,
                 ),
                 inboxRepository: widget.inboxRepository,
                 socksProxy: widget.socksProxy,

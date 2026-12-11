@@ -61,6 +61,42 @@ const int maxFeedbackScreenshots = 4;
 /// Maximum size in bytes for a single feedback screenshot (2 MiB).
 const int maxFeedbackScreenshotBytes = 2 * 1024 * 1024;
 
+/// Optional rotated debug log file attached to a feedback report when the user
+/// has enabled debug logging and keeps the attachment toggle checked.
+@immutable
+class DebugLogAttachment {
+  const DebugLogAttachment({
+    required this.fileName,
+    required this.sizeBytes,
+    required this.content,
+  });
+
+  final String fileName;
+  final int sizeBytes;
+  final String content;
+
+  /// Tail snippet suitable for compact monospace previews inside the feedback
+  /// sheet.
+  String tailPreview({int maxLines = 14}) {
+    final lines = content.split('\n');
+    if (lines.length <= maxLines) {
+      return content;
+    }
+    return lines.sublist(lines.length - maxLines).join('\n');
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DebugLogAttachment &&
+          fileName == other.fileName &&
+          sizeBytes == other.sizeBytes &&
+          content == other.content;
+
+  @override
+  int get hashCode => Object.hash(fileName, sizeBytes, content);
+}
+
 /// Payload submitted to the feedback relay.
 @immutable
 class FeedbackSubmission {
@@ -69,6 +105,7 @@ class FeedbackSubmission {
     this.contact,
     this.deviceInfo,
     this.diagnostics,
+    this.debugLog,
     this.screenshots = const <Uint8List>[],
   });
 
@@ -76,5 +113,6 @@ class FeedbackSubmission {
   final String? contact;
   final DeviceFeedbackInfo? deviceInfo;
   final String? diagnostics;
+  final DebugLogAttachment? debugLog;
   final List<Uint8List> screenshots;
 }
