@@ -180,6 +180,7 @@ func New(m *mesh.Mesh, roomID, self, sshCmd string) Model {
 	md.filterIn.Prompt = "/"
 	md.filterIn.Placeholder = "name, note, os"
 	md.setTheme(true)
+	md.syncInputWidths()
 	md.refresh()
 	return md
 }
@@ -287,6 +288,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
+		m.syncInputWidths()
 		return m, nil
 	case tea.BackgroundColorMsg:
 		m.setTheme(msg.IsDark())
