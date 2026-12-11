@@ -409,6 +409,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       },
       openTerminal: _openTerminal,
       onTerminalTargetPrepared: () {
+        _syncLiveNodeAgents();
         _dismissWatchedTargetAlert();
         _inboxCoordinator.maybeAutoReadViewedTab();
         _syncBlockedTargets();
@@ -421,12 +422,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _syncBrowserNodes();
     _syncTerminalSnapshots();
     _attachWorkspaceTabCloseHooks(widget.workspaceController);
-    _syncLiveNodeAgents();
     unawaited(_browserWorkspace.loadPersisted());
     widget.pushController?.attachTapHandler(_navigationCoordinator.handlePushTap);
     widget.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _syncLiveNodeAgents();
       _mountAlertOverlay();
       widget.pushController?.start();
       unawaited(widget.liveActivityController?.load());
@@ -743,6 +744,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_lastRoomStatus != RoomStatus.loading &&
         _lastRoomStatus != RoomStatus.needsSetup &&
         status == RoomStatus.needsSetup) {
+      _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
       _composeDraftStore.clear().ignore();
       _navigationCoordinator.resetInboxFilter();
     }
