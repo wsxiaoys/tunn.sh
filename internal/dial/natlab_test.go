@@ -2133,6 +2133,8 @@ type degradeHarness struct {
 	out  *bufWriter
 	want strings.Builder
 
+	srvWG sync.WaitGroup
+
 	rtMu       sync.Mutex
 	routeKinds []string
 	routeCh    chan struct{}
@@ -2166,11 +2168,10 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 	nodeEP.SetImpairment(degradeCleanImpairment)
 
 	mgr := resume.NewManager(resume.ServerDefaults())
-	t.Cleanup(func() { _ = mgr.Close() })
 	echoAndOwn(mgr, "")
 
 	callerCand := natAddr(callerEP.PublicAddr())
-	_ = startSim(t, key, "", nodeEP, []*net.UDPAddr{callerCand}, func(c net.Conn) {
+	sim := startSim(t, key, "", nodeEP, []*net.UDPAddr{callerCand}, func(c net.Conn) {
 		_ = mgr.Serve(softClose{c})
 	})
 
@@ -2226,8 +2227,29 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 		}
 	}
 
+	var (
+		sprayMu sync.Mutex
+		sprayed = map[string]bool{callerCand.String(): true}
+	)
 	tr := &natlabRelayTransport{
-		punchFn: func(proto.PunchReq) (proto.PunchResp, error) {
+		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
+			var newAddrs []*net.UDPAddr
+			sprayMu.Lock()
+			for _, c := range req.Candidates {
+				if c.Type == "srflx" || c.Type == "srflx-alt" {
+					if ip := net.ParseIP(c.Host); ip != nil && c.Port > 0 && c.Port <= 65535 {
+						a := &net.UDPAddr{IP: ip, Port: c.Port}
+						if !sprayed[a.String()] {
+							sprayed[a.String()] = true
+							newAddrs = append(newAddrs, a)
+						}
+					}
+				}
+			}
+			sprayMu.Unlock()
+			if len(newAddrs) > 0 {
+				go sim.spray(newAddrs)
+			}
 			return proto.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
@@ -2238,16 +2260,22 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 		relayFn: relayFn,
 	}
 
-	var firstSocketBound bool
+	var (
+		firstSocketBound bool
+		activePC         = &closeTrackPacketConn{PacketConn: callerEP, closed: new(atomic.Bool)}
+	)
 	newSocketFn := func() (net.PacketConn, error) {
-		if !opts.freshCallerSockets {
-			return callerEP, nil
-		}
 		h.epMu.Lock()
 		defer h.epMu.Unlock()
 		if !firstSocketBound {
 			firstSocketBound = true
-			return callerEP, nil
+			return activePC, nil
+		}
+		// Keep returning the active socket when freshCallerSockets is false so
+		// tryActiveMigrateGate skips source-port hopping, EXCEPT when rebindUDP
+		// has closed it — never hand back a closed PacketConn.
+		if !opts.freshCallerSockets && !activePC.closed.Load() {
+			return activePC, nil
 		}
 		ep := h.w.Add(fmt.Sprintf("caller-%d", len(h.callerEPs)), natlab.Cone)
 		if h.callerSocketImpair != nil {
@@ -2256,11 +2284,12 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			ep.SetImpairment(degradeCleanImpairment)
 		}
 		h.callerEPs = append(h.callerEPs, ep)
+		activePC = &closeTrackPacketConn{PacketConn: ep, closed: new(atomic.Bool)}
 		select {
 		case h.callerEPCh <- struct{}{}:
 		default:
 		}
-		return ep, nil
+		return activePC, nil
 	}
 
 	relayDelay := opts.relayDelay
@@ -2316,7 +2345,11 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 				}
 				c, srv := net.Pipe()
 				srvConn := &slowConn{Conn: srv, d: relayDelay}
-				go func() { _ = mgr.Serve(softClose{srvConn}) }()
+				h.srvWG.Add(1)
+				go func() {
+					defer h.srvWG.Done()
+					_ = mgr.Serve(softClose{srvConn})
+				}()
 				select {
 				case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
 				case <-rctx.Done():
@@ -2327,7 +2360,11 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 		_ = pr.Close()
 		h.done <- err
 	}()
-	t.Cleanup(h.stop)
+	t.Cleanup(func() {
+		h.stop()
+		_ = mgr.Close()
+		h.srvWG.Wait()
+	})
 	return h
 }
 
@@ -2363,6 +2400,11 @@ func (h *degradeHarness) setCallerSocketImpairment(imp natlab.Impairment) {
 	cp := imp
 	h.callerSocketImpair = &cp
 	h.epMu.Unlock()
+}
+
+func (h *degradeHarness) setCallerImpairment(imp natlab.Impairment) {
+	h.setCallerSocketImpairment(imp)
+	h.impairAllCallerEndpoints(imp)
 }
 
 func (h *degradeHarness) stop() {
@@ -2593,11 +2635,11 @@ func TestNatlabDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 			Jitter:   50 * time.Millisecond,
 			LossRate: 0.20,
 		}
-		h.callerEP.SetImpairment(imp)
+		h.setCallerImpairment(imp)
 		h.nodeEP.SetImpairment(imp)
 
 		if !h.streamUntilRoute("during-degrade", "relay", 18*time.Second, 250*time.Millisecond) {
-			t.Fatalf("direct-wan did not downgrade to relay under soft degradation; routes seen: %v", h.routes())
+			t.Fatalf("direct-wan did not downgrade to relay under soft degradation; routes seen: %v\n%s", h.routes(), h.dumpDebug())
 		}
 		h.waitEcho(10 * time.Second)
 		h.assertLosslessSingleSession()
@@ -2606,12 +2648,13 @@ func TestNatlabDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 		// then clear impairment and expect clean re-upgrade to direct-wan.
 		h.holdRoutes([]string{"direct-wan", "relay"}, 1200*time.Millisecond, "route flipped while direct-wan remained impaired")
 
-		h.callerEP.SetImpairment(degradeCleanImpairment)
+		h.setCallerImpairment(degradeCleanImpairment)
 		h.nodeEP.SetImpairment(degradeCleanImpairment)
+		clearedAt := time.Now()
 		h.writeAndEcho("after-recover\n", 10*time.Second)
 
 		if !h.waitRoute("direct-wan", 10*time.Second) {
-			t.Fatalf("relay did not re-upgrade to direct-wan after impairment cleared; routes: %v", h.routes())
+			t.Fatalf("relay did not re-upgrade to direct-wan after impairment cleared (sinceClear=%s); routes: %v\n%s", time.Since(clearedAt), h.routes(), h.dumpDebug())
 		}
 		if r := h.routes(); !slices.Equal(r, []string{"direct-wan", "relay", "direct-wan"}) {
 			t.Fatalf("final routes = %v, want [direct-wan relay direct-wan]", r)
@@ -2645,7 +2688,7 @@ func TestNatlabDirectSoftDegradeDowngradesToPeerRelay(t *testing.T) {
 		})
 
 		if !h.streamUntilRoute("during-pr-degrade", "peer-relay", 18*time.Second, 250*time.Millisecond) {
-			t.Fatalf("direct-wan did not downgrade to peer-relay under soft degradation; routes seen: %v", h.routes())
+			t.Fatalf("direct-wan did not downgrade to peer-relay under soft degradation; routes seen: %v\n%s", h.routes(), h.dumpDebug())
 		}
 		h.waitEcho(10 * time.Second)
 		h.assertLosslessSingleSession()
@@ -2746,23 +2789,24 @@ func testNatlabAntiOscillationStaysOnRelayUntilRecovered(t *testing.T) {
 		Latency:  160 * time.Millisecond,
 		LossRate: 0.20,
 	}
-	h.callerEP.SetImpairment(imp)
+	h.setCallerImpairment(imp)
 	h.nodeEP.SetImpairment(imp)
 
 	if !h.streamUntilRoute("during-anti-osc", "relay", 18*time.Second, 250*time.Millisecond) {
-		t.Fatalf("direct-wan did not downgrade to relay; routes seen: %v", h.routes())
+		t.Fatalf("direct-wan did not downgrade to relay; routes seen: %v\n%s", h.routes(), h.dumpDebug())
 	}
 	h.waitEcho(10 * time.Second)
 	h.assertLosslessSingleSession()
 
 	h.streamAndHoldRoutes("hold-relay", []string{"direct-wan", "relay"}, 8, 250*time.Millisecond, "route oscillated while direct-wan remained impaired")
 
-	h.callerEP.SetImpairment(degradeCleanImpairment)
+	h.setCallerImpairment(degradeCleanImpairment)
 	h.nodeEP.SetImpairment(degradeCleanImpairment)
+	clearedAt := time.Now()
 	h.writeAndEcho("recovered\n", 10*time.Second)
 
 	if !h.waitRoute("direct-wan", 10*time.Second) {
-		t.Fatalf("relay did not re-upgrade to direct-wan after impairment cleared; routes: %v", h.routes())
+		t.Fatalf("relay did not re-upgrade to direct-wan after impairment cleared (sinceClear=%s); routes: %v\n%s", time.Since(clearedAt), h.routes(), h.dumpDebug())
 	}
 	if r := h.routes(); !slices.Equal(r, []string{"direct-wan", "relay", "direct-wan"}) {
 		t.Fatalf("final routes = %v, want [direct-wan relay direct-wan]", r)

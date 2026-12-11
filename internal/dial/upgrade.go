@@ -526,12 +526,15 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 // probeUpgrade runs one upgrade race: a fresh punch (so the candidate probes
 // carry a current token) and a direct + peer-relay race with no central-relay
 // fallback, bounded by the upgrade window. allowPeerRelay gates the peer-relay
-// stage — an upgrade from an existing peer relay races only direct paths. It
-// holds raceMu so it never shares the reconnect race's one-shot state.
+// stage; eagerPeerRelay is enabled only while riding pathRelay (not
+// pathPeerRelay, where peer-relay stays deferred behind LAN/WAN so a fast
+// lateral relay cannot starve a slower reachable direct upgrade). It holds
+// raceMu so it never shares the reconnect race's one-shot state.
 func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner, error) {
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
-	if r.currentTier() == pathRelay && r.rebindNeeded.Swap(false) {
+	tier := r.currentTier()
+	if tier == pathRelay && r.rebindNeeded.Swap(false) {
 		// Safe only while on the central relay (never on pathPeerRelay, which
 		// rides r.tr). Recovers direct upgrades after a transient UDP bind()
 		// failure during an earlier redial.
@@ -561,5 +564,5 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 	}
 	rctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
 	defer cancel()
-	return r.raceMode(rctx, p, false, allowPeerRelay)
+	return r.raceMode(rctx, p, false, allowPeerRelay, tier == pathRelay)
 }
