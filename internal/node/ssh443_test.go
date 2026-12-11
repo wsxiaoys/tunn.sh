@@ -66,16 +66,20 @@ func TestSSH443URL(t *testing.T) {
 	}
 }
 
-// sshArgs only adds the ProxyCommand when the fallback is active, and preserves
-// the node's own ssh options (its identity) plus the subsystem request.
+// sshArgs passes ProxyCommand=none when direct (so ~/.ssh/config's Host <relay>
+// ProxyCommand does not nest) and ProxyCommand=<_ssh443 ...> when the fallback
+// is active, preserving the node's own ssh options plus the subsystem request.
 func TestSSHArgsFallback(t *testing.T) {
 	t.Setenv(ssh443Env, "always")
 	t.Setenv(ssh443URLEnv, "")
 	cfg := Config{Server: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/node"}}
 
 	direct := sshArgs(cfg, false)
-	if slices.ContainsFunc(direct, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") }) {
-		t.Fatalf("direct ssh args carry a ProxyCommand: %v", direct)
+	if !slices.Contains(direct, "ProxyCommand=none") {
+		t.Fatalf("direct ssh args missing ProxyCommand=none: %v", direct)
+	}
+	if slices.ContainsFunc(direct, func(s string) bool { return strings.Contains(s, "_ssh443") }) {
+		t.Fatalf("direct ssh args carry _ssh443: %v", direct)
 	}
 
 	fb := sshArgs(cfg, true)
@@ -102,8 +106,11 @@ func TestDownloadCommandFallback(t *testing.T) {
 
 	t.Setenv(ssh443Env, "auto")
 	direct := downloadCommand(base)
-	if slices.ContainsFunc(direct, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") }) {
-		t.Fatalf("direct downloadCommand carries a ProxyCommand: %v", direct)
+	if !slices.Contains(direct, "ProxyCommand=none") {
+		t.Fatalf("direct downloadCommand missing ProxyCommand=none: %v", direct)
+	}
+	if slices.ContainsFunc(direct, func(s string) bool { return strings.Contains(s, "_ssh443") }) {
+		t.Fatalf("direct downloadCommand carries _ssh443: %v", direct)
 	}
 	wantTail := []string{"tunn.sh", "download", runtime.GOOS + "/" + runtime.GOARCH}
 	if !slices.Equal(direct[len(direct)-3:], wantTail) {
@@ -131,7 +138,7 @@ func TestDownloadCommandFallback(t *testing.T) {
 	assertFallback(t, downloadCommand(base))
 
 	custom := Config{Server: "127.0.0.1:2222", SSH: []string{"ssh"}}
-	if got := downloadCommand(custom); slices.ContainsFunc(got, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") }) {
-		t.Fatalf("custom-port relay under always unexpectedly added ProxyCommand: %v", got)
+	if got := downloadCommand(custom); !slices.Contains(got, "ProxyCommand=none") || slices.ContainsFunc(got, func(s string) bool { return strings.Contains(s, "_ssh443") }) {
+		t.Fatalf("custom-port relay under always should use ProxyCommand=none, got: %v", got)
 	}
 }

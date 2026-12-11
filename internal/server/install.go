@@ -3,9 +3,12 @@ package server
 import (
 	"flag"
 	"fmt"
+	"path/filepath"
+	"strings"
 
 	"charm.land/ssh"
 
+	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/sshconfig"
 )
 
@@ -101,4 +104,88 @@ $ErrorActionPreference = 'Stop'
 ` + sshconfig.BlockInstallerPS1(pub.Host, sshconfig.Block(pub.Host, pub.Port, "")) + `}
 }
 `
+}
+
+func sanitizeBaseURL(baseURL string) string {
+	baseURL = strings.NewReplacer("\r", "", "\n", "").Replace(strings.TrimSpace(baseURL))
+	return strings.TrimRight(baseURL, "/")
+}
+
+// installSnippetHTTP is the HTTPS Unix device installer served at
+// `GET /install.sh` (`curl -fsSL https://tunn.sh/install.sh | sh`): downloads
+// the tunn client over HTTPS (no ssh required), verifies SHA-256, links
+// ~/.local/bin/tunn, and execs `tunn install --relay <relay>`. Falls back to
+// writing the ProxyJump ssh config block if the download fails.
+func installSnippetHTTP(pub Public, clients *clientSet, baseURL string) string {
+	baseURL = sanitizeBaseURL(baseURL)
+	fetch := clientInstallScriptHTTP(clients, baseURL)
+	return `#!/bin/sh
+# tunn.sh installer — pipe me to sh:  curl -fsSL ` + baseURL + `/install.sh | sh
+set -eu
+umask 077
+# Install the tunn client at $cache/tunn, then run ` + "`tunn install`" + ` so you can
+# choose what to set up. Best effort: without it the fallback block uses ProxyJump.
+` + fetch + `if [ -x "$cache/tunn" ]; then
+  TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$cache/tunn" install --relay ` + shq(pub.Jump()) + `
+fi
+` + sshconfig.BlockInstaller(pub.Host, sshconfig.Block(pub.Host, pub.Port, ""))
+}
+
+// installSnippetHTTPPS1 is the HTTPS Windows PowerShell (5.1 and 7+) device
+// installer served at `GET /install.ps1` (`irm https://tunn.sh/install.ps1 | iex`).
+func installSnippetHTTPPS1(pub Public, clients *clientSet, baseURL string) string {
+	baseURL = sanitizeBaseURL(baseURL)
+	fetch := clientInstallScriptHTTPPS1(clients, baseURL)
+	return `# tunn.sh installer (PowerShell) — run:  irm ` + baseURL + `/install.ps1 | iex
+& {
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+` + fetch + `if (Test-Path -LiteralPath $bin) {
+  $prevCache = $env:TUNN_CACHE
+  $prevSSH = $env:TUNN_SSH
+  $prevEAP = $ErrorActionPreference
+  $env:TUNN_CACHE = $cache
+  $env:TUNN_SSH = $sshSpec
+  $ErrorActionPreference = 'Continue'
+  try {
+    & $bin install --relay ` + psq(pub.Jump()) + `
+    if ($LASTEXITCODE -ne 0) { throw "tunn.exe install failed (exit $LASTEXITCODE)" }
+  } finally {
+    $env:TUNN_CACHE = $prevCache
+    $env:TUNN_SSH = $prevSSH
+    $ErrorActionPreference = $prevEAP
+  }
+} else {
+` + sshconfig.BlockInstallerPS1(pub.Host, sshconfig.Block(pub.Host, pub.Port, "")) + `}
+}
+`
+}
+
+// httpInstaller adapts Server's Public config and clientSet to
+// edgehttp.Installer so edgehttp stays independent of internal/server.
+type httpInstaller struct {
+	pub     Public
+	clients *clientSet
+}
+
+func (h httpInstaller) InstallSH(baseURL string) string {
+	return installSnippetHTTP(h.pub, h.clients, baseURL)
+}
+
+func (h httpInstaller) InstallPS1(baseURL string) string {
+	return installSnippetHTTPPS1(h.pub, h.clients, baseURL)
+}
+
+func (h httpInstaller) Download(goos, goarch string) (edgehttp.ClientDownload, bool) {
+	if h.clients == nil {
+		return edgehttp.ClientDownload{}, false
+	}
+	c, ok := h.clients.get(goos + "/" + goarch)
+	if !ok || c.path == "" {
+		return edgehttp.ClientDownload{}, false
+	}
+	return edgehttp.ClientDownload{
+		Path:     c.path,
+		Filename: filepath.Base(c.path),
+	}, true
 }

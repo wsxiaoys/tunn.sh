@@ -38,20 +38,22 @@ const (
 // is written only when either is set, and `Host *.tunn` always carries the
 // ProxyJump that defines the short form.
 func Block(relay, port, identity string) string {
-	return block(relay, port, identity, "  ProxyJump "+relay+"\n")
+	return block(relay, port, identity, "", "  ProxyJump "+relay+"\n")
 }
 
 // DialBlock is the default (dial) mode: `Host *.tunn` carries a
 // ProxyCommand that invokes the tunn `dial` agent directly (LAN direct with a
-// relay fallback).
+// relay fallback), and on default-port relays `Host <relay>` carries the same
+// ProxyCommand so `ssh <relay>` gets automatic :22 → :443 fallback without
+// disabling OpenSSH keepalives on the relay itself.
 //
-// ServerAliveInterval 0 disables OpenSSH's own keepalive: liveness of the
-// connection is owned by `tunn dial`, whose resume engine holds the byte
-// stream across a transport drop (lid-close, Wi-Fi↔5G roam) and detects a dead
-// path with its own heartbeat. Without this, OpenSSH would tear the whole SSH
-// session down — and `tunn dial` would exit — the moment a keepalive is not
-// answered during a network blip, defeating the resume. The plain ProxyJump
-// block (Block) is untouched: it has no resume engine behind it.
+// ServerAliveInterval 0 disables OpenSSH's own keepalive on `Host *.tunn`:
+// liveness of the connection is owned by `tunn dial`, whose resume engine holds
+// the byte stream across a transport drop (lid-close, Wi-Fi↔5G roam) and
+// detects a dead path with its own heartbeat. Without this, OpenSSH would tear
+// the whole SSH session down — and `tunn dial` would exit — the moment a
+// keepalive is not answered during a network blip, defeating the resume. The
+// plain ProxyJump block (Block) is untouched: it has no resume engine behind it.
 func DialBlock(relay, port, identity string) string {
 	return DialBlockFor("unix", relay, port, identity, "")
 }
@@ -62,24 +64,33 @@ func DialBlock(relay, port, identity string) string {
 // latency and working across Win32-OpenSSH, PowerShell, VS Code/Cursor
 // Remote-SSH, and Git Bash).
 func DialBlockFor(goos, relay, port, identity, binPath string) string {
+	var pc string
 	if goos == "windows" {
 		if binPath == "" {
 			binPath = "tunn.exe"
 		}
 		slashBin := strings.ReplaceAll(binPath, `\`, "/")
-		pc := fmt.Sprintf(`"%s" %s`, slashBin, dialArgs(relay))
-		return block(relay, port, identity, "  ProxyCommand "+pc+"\n  ServerAliveInterval 0\n")
+		pc = fmt.Sprintf(`"%s" %s`, slashBin, dialArgs(relay))
+	} else {
+		pc = proxyCommand(relay)
 	}
-	return block(relay, port, identity, "  ProxyCommand "+proxyCommand(relay)+"\n  ServerAliveInterval 0\n")
+	relayLine := ""
+	if relay != "" && (port == "" || port == "22") {
+		relayLine = "  ProxyCommand " + pc + "\n"
+	}
+	return block(relay, port, identity, relayLine, "  ProxyCommand "+pc+"\n  ServerAliveInterval 0\n")
 }
 
-func block(relay, port, identity, hostLine string) string {
+func block(relay, port, identity, relayLine, hostLine string) string {
 	var b strings.Builder
 	b.WriteString(BlockStart + "\n")
-	if identity != "" || (port != "" && port != "22") {
+	if relayLine != "" || identity != "" || (port != "" && port != "22") {
 		fmt.Fprintf(&b, "Host %s\n", relay)
 		if port != "" && port != "22" {
 			fmt.Fprintf(&b, "  Port %s\n", port)
+		}
+		if relayLine != "" {
+			b.WriteString(relayLine)
 		}
 		if identity != "" {
 			fmt.Fprintf(&b, "  IdentityFile %s\n", identity)

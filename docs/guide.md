@@ -58,6 +58,9 @@ Replace `builder` with the name shown by `ssh tunn.sh info`.
 
 ```sh
 ssh tunn.sh install | sh
+# or over HTTPS (e.g. if outbound :22 is blocked):
+curl -fsSL https://tunn.sh/install.sh | sh
+
 ssh builder.tunn
 ```
 
@@ -78,6 +81,9 @@ supported):
 
 ```powershell
 ssh tunn.sh install --ps1 | Out-String | iex
+# or over HTTPS (e.g. if outbound :22 is blocked):
+irm https://tunn.sh/install.ps1 | iex
+
 ssh builder.tunn
 ```
 

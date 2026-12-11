@@ -220,6 +220,43 @@ if [ -x "$bin" ]; then
 fi
 `
 
+// unixCleanupOld drops the versioned tunn-<sha256> copies older tunn.sh left
+// behind; each was a separate app to macOS, so they piled up in the privacy list.
+const unixCleanupOld = `# Drop the versioned tunn-<sha256> copies older tunn.sh left behind; each was
+# a separate app to macOS, so they piled up in the privacy list.
+for old in "$cache"/tunn-*; do
+  [ -f "$old" ] || continue
+  name=${old##*/}
+  suffix=${name#tunn-}
+  if [ ${#suffix} -eq 64 ]; then rm -f "$old"; fi
+done
+`
+
+// ps1PathSetup idempotently adds $cache to the Windows User PATH and the
+// current PowerShell session PATH when $bin exists.
+const ps1PathSetup = `if (Test-Path -LiteralPath $bin) {
+  $normCache = $cache.TrimEnd('\', '/')
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $userEntries = if ($userPath) { @($userPath -split ';' | Where-Object { $_ -ne '' }) } else { @() }
+  $inUserPath = $false
+  foreach ($e in $userEntries) {
+    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inUserPath = $true; break }
+  }
+  if (-not $inUserPath) {
+    $newUserPath = if ($userEntries.Count -gt 0) { ($userEntries -join ';') + ';' + $cache } else { $cache }
+    [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+  }
+  $sessEntries = if ($env:Path) { @($env:Path -split ';' | Where-Object { $_ -ne '' }) } else { @() }
+  $inSessPath = $false
+  foreach ($e in $sessEntries) {
+    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inSessPath = $true; break }
+  }
+  if (-not $inSessPath) {
+    $env:Path = if ($env:Path) { $env:Path.TrimEnd(';') + ';' + $cache } else { $cache }
+  }
+}
+`
+
 // clientInstallScript builds the POSIX sh block shared by both served
 // installers: it detects the node's OS/arch, fetches the matching `tunn` client
 // over ssh itself (no curl needed), verifies its checksum, installs it at the
@@ -350,15 +387,7 @@ if [ "$need" = 1 ]; then
   mv -f "$tmp" "$bin"
   trap - EXIT
 fi
-# Drop the versioned tunn-<sha256> copies older tunn.sh left behind; each was
-# a separate app to macOS, so they piled up in the privacy list.
-for old in "$cache"/tunn-*; do
-  [ -f "$old" ] || continue
-  name=${old##*/}
-  suffix=${name#tunn-}
-  if [ ${#suffix} -eq 64 ]; then rm -f "$old"; fi
-done
-` + clientLink + `# Warm the persistent signal stream (best effort, non-blocking) so the first
+` + unixCleanupOld + clientLink + `# Warm the persistent signal stream (best effort, non-blocking) so the first
 # caller resolve/punch is fast; a failure here is ignored.
 if [ -x ` + binExpr + ` ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache ` + binExpr + ` _signal --relay ` + relay + ` --warm >/dev/null 2>&1 || true; fi
 `, true
@@ -488,28 +517,179 @@ if (-not $sum) {
     }
   }
 }
-if (Test-Path -LiteralPath $bin) {
-  $normCache = $cache.TrimEnd('\', '/')
-  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  $userEntries = if ($userPath) { @($userPath -split ';' | Where-Object { $_ -ne '' }) } else { @() }
-  $inUserPath = $false
-  foreach ($e in $userEntries) {
-    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inUserPath = $true; break }
+` + ps1PathSetup
+}
+
+// clientInstallScriptHTTP builds the best-effort POSIX sh fetch preamble for
+// `GET /install.sh`: it detects OS/arch, downloads the binary from
+// `<baseURL>/dl/$os/$arch` via curl (falling back to wget) without needing ssh,
+// verifies its SHA-256 checksum, installs it at $cache/tunn, cleans up old
+// versioned copies, and links ~/.local/bin/tunn.
+func clientInstallScriptHTTP(clients *clientSet, baseURL string) string {
+	var cases strings.Builder
+	if clients != nil {
+		for _, platform := range clients.platforms {
+			if strings.HasPrefix(platform, "windows/") {
+				continue
+			}
+			sum := clients.byPlatform[platform].sum()
+			if sum == "" {
+				continue
+			}
+			fmt.Fprintf(&cases, "  %s) sum=%s ;;\n", shq(platform), sum)
+		}
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	return `ssh_cmd=${TUNN_SSH:-ssh}
+cache=${TUNN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh}
+os=$(uname -s | tr 'A-Z' 'a-z')
+case $(uname -m) in
+  x86_64|amd64) arch=amd64 ;;
+  aarch64|arm64) arch=arm64 ;;
+  *) arch= ;;
+esac
+platform="$os/$arch"
+sum=
+case "$platform" in
+` + cases.String() + `esac
+if [ -n "$sum" ]; then
+  sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+    fi
   }
-  if (-not $inUserPath) {
-    $newUserPath = if ($userEntries.Count -gt 0) { ($userEntries -join ';') + ';' + $cache } else { $cache }
-    [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
-  }
-  $sessEntries = if ($env:Path) { @($env:Path -split ';' | Where-Object { $_ -ne '' }) } else { @() }
-  $inSessPath = $false
-  foreach ($e in $sessEntries) {
-    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inSessPath = $true; break }
-  }
-  if (-not $inSessPath) {
-    $env:Path = if ($env:Path) { $env:Path.TrimEnd(';') + ';' + $cache } else { $cache }
+  bin="$cache/tunn"
+  if [ -x "$bin" ] && [ ! -L "$bin" ] && [ "$(sha256_of "$bin")" = "$sum" ]; then
+    :
+  else
+    mkdir -p "$cache"
+    tmp="$bin.tmp.$$"
+    trap 'rm -f "$tmp"' EXIT
+    url=` + shq(baseURL) + `"/dl/$os/$arch"
+    echo "tunn.sh: fetching tunn client ($platform)" >&2
+    fetch_ok=0
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL "$url" -o "$tmp" 2>/dev/null; then fetch_ok=1; fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -qO "$tmp" "$url" 2>/dev/null; then fetch_ok=1; fi
+    else
+      echo "tunn.sh: neither curl nor wget is installed" >&2
+    fi
+    if [ "$fetch_ok" = 1 ]; then
+      got=$(sha256_of "$tmp")
+      if [ -z "$got" ] || [ "$got" = "$sum" ]; then
+        chmod 755 "$tmp"; mv -f "$tmp" "$bin"
+      else
+        echo "tunn.sh: checksum mismatch for tunn client; keeping the relay path" >&2
+      fi
+    else
+      echo "tunn.sh: could not fetch the tunn client; the ssh config falls back to the relay" >&2
+    fi
+    trap - EXIT
+    rm -f "$tmp"
+  fi
+` + unixCleanupOld + clientLink + `fi
+`
+}
+
+// clientInstallScriptHTTPPS1 builds the Windows PowerShell (5.1 and 7+) HTTPS
+// fetch preamble for `GET /install.ps1`: detects windows/amd64 or windows/arm64,
+// downloads `<baseURL>/dl/windows/$arch` via Invoke-WebRequest -UseBasicParsing,
+// verifies SHA-256, installs at $cache\tunn.exe (moving a locked binary aside
+// to .old), and idempotently adds $cache to User PATH and session PATH.
+func clientInstallScriptHTTPPS1(clients *clientSet, baseURL string) string {
+	var sums strings.Builder
+	if clients != nil {
+		for _, platform := range clients.platforms {
+			if !strings.HasPrefix(platform, "windows/") {
+				continue
+			}
+			sum := clients.byPlatform[platform].sum()
+			if sum == "" {
+				continue
+			}
+			fmt.Fprintf(&sums, "  %s = %s\n", psq(platform), psq(sum))
+		}
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	return `$rawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$rawArchUpper = if ($rawArch) { $rawArch.ToUpperInvariant() } else { '' }
+$arch = switch ($rawArchUpper) {
+  'AMD64' { 'amd64' }
+  'ARM64' { 'arm64' }
+  default { '' }
+}
+$platform = if ($arch) { "windows/$arch" } else { '' }
+$cache = if ($env:TUNN_CACHE) { $env:TUNN_CACHE } else { Join-Path $env:USERPROFILE '.cache\tunn.sh' }
+$cache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cache)
+$bin = Join-Path $cache 'tunn.exe'
+function Get-TunnSha256([string]$Path) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $s = [IO.File]::OpenRead($Path)
+    try {
+      return ([BitConverter]::ToString($sha.ComputeHash($s)) -replace '-', '').ToLowerInvariant()
+    } finally {
+      $s.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
   }
 }
-`
+$sums = @{
+` + sums.String() + `}
+$sum = if ($platform -and $sums.ContainsKey($platform)) { $sums[$platform] } else { '' }
+$sshSpec = if ($env:TUNN_SSH -and $env:TUNN_SSH.Trim()) { $env:TUNN_SSH.Trim() } else { 'ssh' }
+$fallbackMsg = if (Test-Path -LiteralPath $bin) { 'keeping existing tunn.exe' } else { 'falling back to ProxyJump' }
+if (-not $sum) {
+  [Console]::Error.WriteLine("tunn.sh: no tunn client for $platform; $fallbackMsg")
+} else {
+  $need = $true
+  if (Test-Path -LiteralPath $bin) {
+    try {
+      $cur = Get-TunnSha256 $bin
+      if ($cur -eq $sum) { $need = $false }
+    } catch {}
+  }
+  if ($need) {
+    if (-not (Test-Path -LiteralPath $cache)) {
+      New-Item -ItemType Directory -Path $cache -Force | Out-Null
+    }
+    $tmp = "$bin.tmp.$PID.exe"
+    $url = ` + psq(baseURL) + ` + "/dl/windows/$arch"
+    [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
+    try {
+      try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+      } catch {}
+      Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp
+      $got = Get-TunnSha256 $tmp
+      if ($got -eq $sum) {
+        try {
+          Move-Item -LiteralPath $tmp -Destination $bin -Force
+        } catch {
+          $bak = "$bin.old"
+          if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
+          Move-Item -LiteralPath $bin -Destination $bak -Force
+          try {
+            Move-Item -LiteralPath $tmp -Destination $bin -Force
+          } catch {
+            try { Move-Item -LiteralPath $bak -Destination $bin -Force } catch {}
+            throw
+          }
+          Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+        }
+      } else {
+        [Console]::Error.WriteLine("tunn.sh: checksum mismatch for tunn client; $fallbackMsg")
+      }
+    } catch {
+      [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); $fallbackMsg")
+    } finally {
+      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+  }
+}
+` + ps1PathSetup
 }
 
 // bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It

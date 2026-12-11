@@ -31,6 +31,7 @@ ssh tunn.sh info
 ssh -J tunn.sh <node>
 
 # or install the dialer (managed ssh config) to punch directly over QUIC
+# (also works over HTTPS if outbound :22 is blocked: curl -fsSL https://tunn.sh/install.sh | sh)
 ssh tunn.sh install | sh
 ssh <node>.tunn
 ```
@@ -39,6 +40,7 @@ On **Windows (PowerShell)** — [Windows Terminal](https://aka.ms/terminal) reco
 
 ```powershell
 # install tunn.exe dialer and managed ~/.ssh/config (or add --dial=false for relay-only)
+# (also works over HTTPS if outbound :22 is blocked: irm https://tunn.sh/install.ps1 | iex)
 ssh tunn.sh install --ps1 | Out-String | iex
 ssh <node>.tunn
 ```

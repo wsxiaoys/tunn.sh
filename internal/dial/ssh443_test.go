@@ -1,10 +1,25 @@
 package dial
 
 import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"io"
 	"net"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/edgehttp"
+	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/store"
 )
 
 // deadPort returns a loopback port nothing is listening on.
@@ -66,7 +81,9 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 	}
 }
 
-// baseArgs adds the ProxyCommand to every relay ssh invocation when set.
+// baseArgs adds the ProxyCommand to every relay ssh invocation when set, and
+// explicitly passes ProxyCommand=none when direct so ~/.ssh/config's Host
+// <relay> ProxyCommand does not nest another `tunn dial`.
 func TestBaseArgsCarriesProxy(t *testing.T) {
 	t.Parallel()
 	tc := &sshCLI{relay: "tunn.sh", proxyCmd: "tunn _ssh443 wss://tunn.sh:443"}
@@ -76,7 +93,198 @@ func TestBaseArgsCarriesProxy(t *testing.T) {
 	}
 
 	direct := (&sshCLI{relay: "tunn.sh"}).baseArgs(true)
-	if slices.ContainsFunc(direct, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") }) {
-		t.Fatalf("direct baseArgs carry a ProxyCommand: %v", direct)
+	if !slices.Contains(direct, "ProxyCommand=none") {
+		t.Fatalf("direct baseArgs missing ProxyCommand=none: %v", direct)
+	}
+	if slices.ContainsFunc(direct, func(s string) bool { return strings.Contains(s, "_ssh443") }) {
+		t.Fatalf("direct baseArgs unexpectedly carry _ssh443: %v", direct)
+	}
+
+	// signalUpstreamArgs matches: ProxyCommand=<pc> when proxied, ProxyCommand=none when direct.
+	sigDirect := signalUpstreamArgs("tunn.sh", "")
+	if !slices.Contains(sigDirect, "ProxyCommand=none") {
+		t.Fatalf("direct signalUpstreamArgs missing ProxyCommand=none: %v", sigDirect)
+	}
+	sigProxy := signalUpstreamArgs("tunn.sh", "tunn _ssh443 wss://tunn.sh:443")
+	if !slices.Contains(sigProxy, "ProxyCommand=tunn _ssh443 wss://tunn.sh:443") {
+		t.Fatalf("proxied signalUpstreamArgs = %v; want ProxyCommand", sigProxy)
+	}
+}
+
+func TestIsRelayTarget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		relay, target string
+		want          bool
+	}{
+		{"tunn.sh", "tunn.sh", true},
+		{"tunn.sh:22", "TUNN.SH", true},
+		{"tunn.sh", "tunn.sh.", true},
+		{"relay.example.com:2222", "relay.example.com", true},
+		{"tunn.sh", "gpu.tunn", false},
+		{"", "tunn.sh", false},
+		{"tunn.sh", "", false},
+	} {
+		if got := isRelayTarget(Config{Relay: tc.relay, Target: tc.target}); got != tc.want {
+			t.Errorf("isRelayTarget(%q, %q) = %v, want %v", tc.relay, tc.target, got, tc.want)
+		}
+	}
+}
+
+// startEchoTCP listens on a loopback TCP port, reads one newline-terminated
+// line, writes prefix+line, and closes the connection.
+func startEchoTCP(t *testing.T, prefix string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var buf [128]byte
+				n, err := c.Read(buf[:])
+				if err != nil && n == 0 {
+					return
+				}
+				_, _ = io.WriteString(c, prefix+string(buf[:n]))
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// startTestSSH443Server starts an edgehttp server backed by backAddr and
+// returns its ws:// URL and the path to an enrolled ed25519 private key file.
+func startTestSSH443Server(t *testing.T, backAddr string) (wsURL, keyPath string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := gossh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := gossh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath = filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateRoom(store.KeyString(signer.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	srv := edgehttp.New(edgehttp.Config{
+		Mesh:    mesh.New(st),
+		SSHAddr: backAddr,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return "ws" + strings.TrimPrefix(ts.URL, "http"), keyPath
+}
+
+func TestDialRelayHost(t *testing.T) {
+	directAddr := startEchoTCP(t, "direct:")
+	directHost, directPort, _ := net.SplitHostPort(directAddr)
+
+	wsBackAddr := startEchoTCP(t, "ws443:")
+	wsURL, keyPath := startTestSSH443Server(t, wsBackAddr)
+
+	deadAddr := deadPort(t)
+	deadHost, deadPortNum, _ := net.SplitHostPort(deadAddr)
+
+	runOnce := func(relay, target, port, msg string) (string, error) {
+		pr, pw := io.Pipe()
+		go func() { _, _ = io.WriteString(pw, msg) }()
+		var out bytes.Buffer
+		err := Run(context.Background(), Config{
+			Relay:  relay,
+			Target: target,
+			Port:   port,
+			SSH:    []string{"ssh", "-i", keyPath},
+			Stdin:  pr,
+			Stdout: &out,
+		})
+		_ = pw.Close()
+		_ = pr.Close()
+		return out.String(), err
+	}
+
+	// 1. auto + reachable TCP: uses direct TCP, not :443.
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, wsURL)
+	got, err := runOnce(directAddr, directHost, directPort, "hello-direct\n")
+	if err != nil {
+		t.Fatalf("direct Run: %v", err)
+	}
+	if got != "direct:hello-direct\n" {
+		t.Fatalf("direct output = %q, want %q", got, "direct:hello-direct\n")
+	}
+
+	// 2. auto + unreachable TCP: falls back to :443 WebSocket.
+	got, err = runOnce(deadAddr, deadHost, deadPortNum, "hello-fallback\n")
+	if err != nil {
+		t.Fatalf("fallback Run: %v", err)
+	}
+	if got != "ws443:hello-fallback\n" {
+		t.Fatalf("fallback output = %q, want %q", got, "ws443:hello-fallback\n")
+	}
+
+	// 3. always + reachable TCP: skips direct TCP and goes straight to :443.
+	t.Setenv(dialSSH443Env, "always")
+	got, err = runOnce(directAddr, directHost, directPort, "hello-always\n")
+	if err != nil {
+		t.Fatalf("always Run: %v", err)
+	}
+	if got != "ws443:hello-always\n" {
+		t.Fatalf("always output = %q, want %q", got, "ws443:hello-always\n")
+	}
+
+	// 4. off + unreachable TCP: fails directly without using :443.
+	t.Setenv(dialSSH443Env, "off")
+	got, err = runOnce(deadAddr, deadHost, deadPortNum, "hello-off\n")
+	if err == nil {
+		t.Fatalf("off with dead TCP succeeded (out=%q), want error", got)
+	}
+
+	// 5. auto + custom non-22 port without TUNN_SSH_443_URL: does not fall back.
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, "")
+	got, err = runOnce(deadAddr, deadHost, deadPortNum, "hello-custom\n")
+	if err == nil {
+		t.Fatalf("custom port without URL succeeded (out=%q), want error", got)
+	}
+}
+
+func TestIsRelayTargetWithHostNameOverride(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "ssh_config")
+	if err := os.WriteFile(cfgFile, []byte("Host tunn.sh\n  HostName 203.0.113.42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Relay:  "tunn.sh",
+		Target: "203.0.113.42",
+		SSH:    []string{"ssh", "-F", cfgFile},
+	}
+	if !isRelayTarget(cfg) {
+		t.Fatal("expected isRelayTarget=true when Target matches ssh -G HostName override")
+	}
+	cfg.Target = "box.tunn"
+	if isRelayTarget(cfg) {
+		t.Fatal("expected isRelayTarget=false for *.tunn target")
 	}
 }

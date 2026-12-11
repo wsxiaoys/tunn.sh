@@ -66,19 +66,19 @@ func TestManagedBlockWrite(t *testing.T) {
 	}
 }
 
-// A node with no explicit key still gets the `*.tunn` dial entry, but pins
-// no key.
+// A node with no explicit key still gets both the `Host tunn.sh` and `*.tunn`
+// dial entries, but pins no key.
 func TestManagedBlockNoIdentity(t *testing.T) {
 	t.Parallel()
 	block := managedBlock("tunn.sh", "22", "")
 	if strings.Contains(block, "IdentityFile") {
 		t.Errorf("empty identity should not pin a key:\n%s", block)
 	}
-	if !strings.Contains(block, "ProxyCommand ~/.local/bin/tunn dial -- %h %p") {
-		t.Errorf("*.tunn should dial:\n%s", block)
+	if !strings.Contains(block, "Host tunn.sh\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n") {
+		t.Errorf("Host tunn.sh should dial:\n%s", block)
 	}
-	if strings.Contains(block, "Host tunn.sh\n") {
-		t.Errorf("no outer block when there is nothing to pin:\n%s", block)
+	if !strings.Contains(block, "Host *.tunn\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n  ServerAliveInterval 0\n") {
+		t.Errorf("*.tunn should dial:\n%s", block)
 	}
 }
 

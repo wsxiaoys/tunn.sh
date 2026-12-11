@@ -57,7 +57,10 @@ type Config struct {
 	// serves /app, /app/*, and the Universal Links / App Links
 	// /.well-known files on siteHost. Nil disables those routes (404).
 	AppUpstream *url.URL
-	Log         *slog.Logger
+	// Installer, when non-nil, serves the public HTTPS device install scripts
+	// (/install.sh, /install.ps1) and client binary downloads (/dl/{os}/{arch}).
+	Installer Installer
+	Log       *slog.Logger
 }
 
 // Server is the relay's HTTP handler.
@@ -98,6 +101,11 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET "+relayproto.PathPair, s.pair)
 	mux.HandleFunc("GET /{$}", s.root)
+	if s.cfg.Installer != nil {
+		mux.HandleFunc("GET /install.sh", s.serveInstallSH)
+		mux.HandleFunc("GET /install.ps1", s.serveInstallPS1)
+		mux.HandleFunc("GET /dl/{os}/{arch}", s.serveDownload)
+	}
 	if s.cfg.AppUpstream != nil {
 		appHandler := s.appProxy(s.cfg.AppUpstream)
 		mux.Handle("GET /app", appHandler)
