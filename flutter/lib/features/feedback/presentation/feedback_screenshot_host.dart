@@ -195,27 +195,16 @@ class FeedbackScreenshotHostState extends State<FeedbackScreenshotHost>
     }
   }
 
-  /// Opens the feedback sheet, optionally capturing a fresh screenshot of the
-  /// current screen (used by Settings' "Send feedback" entry).
-  Future<void> openFeedbackSheet({
-    List<Uint8List>? initialScreenshots,
-    bool captureCurrentScreen = false,
-  }) async {
+  /// Opens the feedback sheet with any [initialScreenshots], or empty when
+  /// opened from an explicit menu entry.
+  Future<void> openFeedbackSheet({List<Uint8List>? initialScreenshots}) async {
     if (!mounted || _sheetOpen) return;
     _dismissPill();
     _sheetOpen = true;
     try {
-      final List<Uint8List> screenshots;
-      if (initialScreenshots != null) {
-        screenshots = List<Uint8List>.from(initialScreenshots);
-      } else if (captureCurrentScreen) {
-        final captured = await _capturePng();
-        screenshots = captured != null && captured.isNotEmpty
-            ? <Uint8List>[captured]
-            : const <Uint8List>[];
-      } else {
-        screenshots = const <Uint8List>[];
-      }
+      final screenshots = initialScreenshots != null
+          ? List<Uint8List>.from(initialScreenshots)
+          : const <Uint8List>[];
       final deviceInfo = await widget.screenshotSignal.getDeviceInfo();
       if (!mounted) return;
       final sheetContext = widget.navigatorKey?.currentContext ?? context;
