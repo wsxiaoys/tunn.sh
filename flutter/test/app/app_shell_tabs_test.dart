@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
@@ -162,8 +164,14 @@ void main() {
         find.descendant(of: badgeFinder, matching: find.text('2')),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('inbox-item:laptop:p-blk')), findsOneWidget);
-      expect(find.byKey(const ValueKey('inbox-item:laptop:p-done')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-item:laptop:p-blk')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:laptop:p-done')),
+        findsOneWidget,
+      );
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
@@ -171,7 +179,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
       await settle(tester);
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
-      expect(find.byKey(const ValueKey('room-agent-row:laptop:p-work')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('room-agent-row:laptop:p-work')),
+        findsOneWidget,
+      );
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
@@ -183,14 +194,20 @@ void main() {
         find.byKey(const ValueKey('browser-hub-address-input')),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('node-trailing-laptop')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('node-trailing-laptop')),
+        findsOneWidget,
+      );
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
       // Switch back to Inbox tab.
       await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
       await settle(tester);
-      expect(find.byKey(const ValueKey('inbox-item:laptop:p-done')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-item:laptop:p-done')),
+        findsOneWidget,
+      );
       expect(watchSource.handles, hasLength(1));
     },
   );
@@ -562,7 +579,7 @@ void main() {
   );
 
   testWidgets(
-    'renders bottom NavigationBar with top hairline border, minimal theme, and cohesive icons',
+    'renders custom ShellBottomNavBar with top hairline border, minimal theme, cohesive icons, and no Material NavigationBar',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -609,23 +626,24 @@ void main() {
 
       final navBarFinder = find.byKey(const ValueKey('room-shell-nav-bar'));
       expect(navBarFinder, findsOneWidget);
+      expect(find.byType(NavigationBar), findsNothing);
       expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
       expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
       expect(find.byKey(const ValueKey('nav-tab-browser')), findsOneWidget);
       expect(find.byKey(const ValueKey('nav-inbox-badge')), findsOneWidget);
 
-      final navBar = tester.widget<NavigationBar>(navBarFinder);
-      expect(navBar.destinations, hasLength(3));
-      final roomDest = navBar.destinations[1] as NavigationDestination;
-      final browserDest = navBar.destinations[2] as NavigationDestination;
-      expect((roomDest.icon as Icon).icon, Icons.dns_outlined);
-      expect((roomDest.selectedIcon as Icon).icon, Icons.dns_rounded);
-      expect((browserDest.icon as Icon).icon, Icons.explore_outlined);
-      expect((browserDest.selectedIcon as Icon).icon, Icons.explore_rounded);
+      final navBar = tester.widget<ShellBottomNavBar>(navBarFinder);
+      expect(navBar.items, hasLength(3));
+      final roomItem = navBar.items[1];
+      final browserItem = navBar.items[2];
+      expect((roomItem.icon as Icon).icon, Icons.dns_outlined);
+      expect((roomItem.selectedIcon as Icon).icon, Icons.dns_rounded);
+      expect((browserItem.icon as Icon).icon, Icons.explore_outlined);
+      expect((browserItem.selectedIcon as Icon).icon, Icons.explore_rounded);
 
       final borderBox = tester.widget<DecoratedBox>(
         find
-            .ancestor(of: navBarFinder, matching: find.byType(DecoratedBox))
+            .descendant(of: navBarFinder, matching: find.byType(DecoratedBox))
             .first,
       );
       expect(borderBox.position, DecorationPosition.foreground);
@@ -635,6 +653,175 @@ void main() {
         Border(top: BorderSide(color: theme.colorScheme.outlineVariant)),
       );
       expect(tester.getSize(navBarFinder).height, 60);
+    },
+  );
+
+  testWidgets(
+    'pressing a bottom tab applies unified opacity and scale feedback and resets on tap up and tap cancel',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [RoomNode(name: 'laptop', online: true)],
+          ),
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        await buildShell(
+          controller: controller,
+          inboxRepo: KvInboxRepository(MemoryKvStore()),
+        ),
+      );
+      await settle(tester);
+
+      final roomTabFinder = find.byKey(const ValueKey('nav-tab-room'));
+      final opacityFinder = find.descendant(
+        of: roomTabFinder,
+        matching: find.byType(AnimatedOpacity),
+      );
+      final scaleFinder = find.descendant(
+        of: roomTabFinder,
+        matching: find.byType(AnimatedScale),
+      );
+
+      // Idle state.
+      expect(tester.widget<AnimatedOpacity>(opacityFinder).opacity, 1.0);
+      expect(tester.widget<AnimatedScale>(scaleFinder).scale, 1.0);
+
+      // Press down -> dimmed + subtly scaled together.
+      final tapGesture = await tester.startGesture(
+        tester.getCenter(roomTabFinder),
+      );
+      await tester.pump();
+      expect(tester.widget<AnimatedOpacity>(opacityFinder).opacity, 0.55);
+      expect(tester.widget<AnimatedScale>(scaleFinder).scale, 0.95);
+
+      // Release (tap up) -> resets to 1.0 and switches tab.
+      await tapGesture.up();
+      await tester.pump();
+      expect(tester.widget<AnimatedOpacity>(opacityFinder).opacity, 1.0);
+      expect(tester.widget<AnimatedScale>(scaleFinder).scale, 1.0);
+      await settle(tester);
+      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+
+      // Press down then cancel -> resets to 1.0 without switching tabs.
+      final browserTabFinder = find.byKey(const ValueKey('nav-tab-browser'));
+      final browserOpacityFinder = find.descendant(
+        of: browserTabFinder,
+        matching: find.byType(AnimatedOpacity),
+      );
+      final browserScaleFinder = find.descendant(
+        of: browserTabFinder,
+        matching: find.byType(AnimatedScale),
+      );
+
+      final cancelGesture = await tester.startGesture(
+        tester.getCenter(browserTabFinder),
+      );
+      await tester.pump();
+      expect(
+        tester.widget<AnimatedOpacity>(browserOpacityFinder).opacity,
+        0.55,
+      );
+      expect(tester.widget<AnimatedScale>(browserScaleFinder).scale, 0.95);
+
+      await cancelGesture.cancel();
+      await tester.pump();
+      expect(tester.widget<AnimatedOpacity>(browserOpacityFinder).opacity, 1.0);
+      expect(tester.widget<AnimatedScale>(browserScaleFinder).scale, 1.0);
+      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'ShellBottomNavBar clamps extreme text scaling without overflow, avoids duplicate semantics labels, and supports keyboard activation',
+    (tester) async {
+      final semanticsHandle = tester.ensureSemantics();
+      try {
+        var selectedIndex = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+            home: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(3.0)),
+              child: StatefulBuilder(
+                builder: (context, setState) => Scaffold(
+                  bottomNavigationBar: ShellBottomNavBar(
+                    key: const ValueKey('room-shell-nav-bar'),
+                    selectedIndex: selectedIndex,
+                    onSelected: (index) =>
+                        setState(() => selectedIndex = index),
+                    items: const [
+                      ShellBottomNavItem(
+                        key: ValueKey('nav-tab-inbox'),
+                        icon: Icon(Icons.inbox_outlined),
+                        selectedIcon: Icon(Icons.inbox_rounded),
+                        label: 'Inbox',
+                      ),
+                      ShellBottomNavItem(
+                        key: ValueKey('nav-tab-room'),
+                        icon: Icon(Icons.dns_outlined),
+                        selectedIcon: Icon(Icons.dns_rounded),
+                        label: 'Room',
+                      ),
+                      ShellBottomNavItem(
+                        key: ValueKey('nav-tab-browser'),
+                        icon: Icon(Icons.explore_outlined),
+                        selectedIcon: Icon(Icons.explore_rounded),
+                        label: 'Browser',
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Clamped text scaling prevents RenderFlex overflow at 3.0x text scale.
+        expect(tester.takeException(), isNull);
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('room-shell-nav-bar')))
+              .height,
+          60,
+        );
+
+        // Semantics merges descendant text cleanly without duplicating the label.
+        final roomTabFinder = find.byKey(const ValueKey('nav-tab-room'));
+        final roomSemantics = tester.getSemantics(roomTabFinder);
+        expect(roomSemantics.label, 'Room');
+
+        // Keyboard focus + Enter activates the tab.
+        final roomFocusNode = Focus.of(
+          tester.element(
+            find.descendant(
+              of: roomTabFinder,
+              matching: find.byType(GestureDetector),
+            ),
+          ),
+        );
+        roomFocusNode.requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(selectedIndex, 1);
+      } finally {
+        semanticsHandle.dispose();
+      }
     },
   );
 
@@ -832,35 +1019,34 @@ void main() {
       },
     );
 
-    testWidgets(
-      'locking and unlocking the app while on All resets to Unread',
-      (tester) async {
-        final seeded = await seedReadInbox();
-        final lockController = AppLockController(AlwaysAuthenticates());
-        await lockController.unlock();
+    testWidgets('locking and unlocking the app while on All resets to Unread', (
+      tester,
+    ) async {
+      final seeded = await seedReadInbox();
+      final lockController = AppLockController(AlwaysAuthenticates());
+      await lockController.unlock();
 
-        await tester.pumpWidget(
-          await buildShell(
-            controller: seeded.controller,
-            inboxRepo: seeded.inboxRepo,
-            lockController: lockController,
-          ),
-        );
-        await settle(tester);
+      await tester.pumpWidget(
+        await buildShell(
+          controller: seeded.controller,
+          inboxRepo: seeded.inboxRepo,
+          lockController: lockController,
+        ),
+      );
+      await settle(tester);
 
-        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-        await settle(tester);
-        expectOnAll(tester);
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await settle(tester);
+      expectOnAll(tester);
 
-        lockController.lock();
-        await tester.pump();
-        // Reset already happened on lock so unlocking lands directly on Unread.
-        expectOnUnread(tester);
+      lockController.lock();
+      await tester.pump();
+      // Reset already happened on lock so unlocking lands directly on Unread.
+      expectOnUnread(tester);
 
-        await lockController.unlock();
-        await settle(tester);
-        expectOnUnread(tester);
-      },
-    );
+      await lockController.unlock();
+      await settle(tester);
+      expectOnUnread(tester);
+    });
   });
 }

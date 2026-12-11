@@ -105,15 +105,9 @@ class AppTheme {
         shadowColor: Colors.transparent,
         elevation: 0,
         indicatorColor: Colors.transparent,
-        indicatorShape: const StadiumBorder(),
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
         labelPadding: EdgeInsets.zero,
-        overlayColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.pressed)) {
-            return accent.withValues(alpha: 0.08);
-          }
-          return Colors.transparent;
-        }),
+        overlayColor: const WidgetStatePropertyAll(Colors.transparent),
         iconTheme: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
           return IconThemeData(color: selected ? accent : muted, size: 22);
