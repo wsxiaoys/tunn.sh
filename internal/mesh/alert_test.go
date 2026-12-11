@@ -24,18 +24,52 @@ type recordedDismiss struct {
 type fakePushProvider struct {
 	ch        chan recordedPush
 	dismissCh chan recordedDismiss
+	fenceCh   chan struct{}
 }
 
 func newFakePushProvider() *fakePushProvider {
 	return &fakePushProvider{
 		ch:        make(chan recordedPush, 16),
 		dismissCh: make(chan recordedDismiss, 16),
+		fenceCh:   make(chan struct{}, 1),
 	}
 }
 
 func (f *fakePushProvider) Push(_ context.Context, ep push.Endpoint, env *proto.AlertEnvelope) error {
+	if strings.HasPrefix(ep.Token, "fence-") {
+		f.fenceCh <- struct{}{}
+		return nil
+	}
 	f.ch <- recordedPush{ep: ep, env: env}
 	return nil
+}
+
+// fenceAlertPush drains the node control loop and the single-worker FIFO
+// push.Sender so every alert or dismiss enqueued prior to this call has
+// already been delivered to the fake push providers.
+func fenceAlertPush(t *testing.T, m *Mesh, fn *fakeNode, prov *fakePushProvider) {
+	t.Helper()
+	w := m.Watch()
+	if err := fn.ctrl.Send(proto.Msg{
+		Type: proto.TypeAgents,
+		Seq:  1,
+		Blob: testBlob("fence-ct", "fence-sig"),
+	}); err != nil {
+		t.Fatalf("send control loop fence: %v", err)
+	}
+	select {
+	case <-w:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for control loop fence")
+	}
+	if !m.Push.Enqueue(push.Endpoint{Platform: "ios", Token: "fence-1"}, nil) {
+		t.Fatal("failed to enqueue push sender fence")
+	}
+	select {
+	case <-prov.fenceCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for push sender fence")
+	}
 }
 
 func (f *fakePushProvider) Dismiss(_ context.Context, ep push.Endpoint, d *proto.AlertDismiss) error {
@@ -59,7 +93,7 @@ func TestAlertFanOut(t *testing.T) {
 		"ios":     iosProv,
 		"android": androidProv,
 	})
-	m.Push = push.NewSender(router, reg, push.SenderOptions{Workers: 2, QueueSize: 16})
+	m.Push = push.NewSender(router, reg, push.SenderOptions{Workers: 1, QueueSize: 16})
 	t.Cleanup(m.Push.Close)
 
 	// Add a node, paired apps (2 iOS, 1 Android, 1 unaddressed, 1 live-only with empty token), and an SSH device.
@@ -161,12 +195,13 @@ func TestAlertFanOut(t *testing.T) {
 	}
 
 	// Ensure no extra pushes arrive (oversized, appUnauth, liveOnlyApp, sshDev must be skipped).
+	fenceAlertPush(t, m, fn, iosProv)
 	select {
 	case extra := <-iosProv.ch:
 		t.Fatalf("unexpected extra iOS push: %+v", extra)
 	case extra := <-androidProv.ch:
 		t.Fatalf("unexpected extra Android push: %+v", extra)
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 
 	// Verify app1 delivery: trimmed to only app1's DEK, node metadata populated.
@@ -276,7 +311,7 @@ func TestAlertDismissFanOut(t *testing.T) {
 		"ios":     iosProv,
 		"android": androidProv,
 	})
-	m.Push = push.NewSender(router, reg, push.SenderOptions{Workers: 2, QueueSize: 16})
+	m.Push = push.NewSender(router, reg, push.SenderOptions{Workers: 1, QueueSize: 16})
 	t.Cleanup(m.Push.Close)
 
 	nodeKey := newKey(t)
@@ -386,12 +421,13 @@ func TestAlertDismissFanOut(t *testing.T) {
 		t.Fatal("timed out waiting for Android fan-out dismiss")
 	}
 
+	fenceAlertPush(t, m, fn, iosProv)
 	select {
 	case extra := <-iosProv.dismissCh:
 		t.Fatalf("unexpected extra iOS dismiss: %+v", extra)
 	case extra := <-androidProv.dismissCh:
 		t.Fatalf("unexpected extra Android dismiss: %+v", extra)
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 
 	r1, ok := iosGot[app1.Fingerprint()]

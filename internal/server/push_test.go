@@ -639,17 +639,14 @@ func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
 	h := newPushSSHHarness(t, true)
 	_, androidMem, androidClient := h.addApp("pixel")
 	sendCounts := h.connectNode("gpu")
-	sendCounts(androidMem.Fingerprint(), &proto.AgentCounts{Working: 2})
+	h.sendAndSyncCounts(sendCounts, androidMem.Fingerprint(), &proto.AgentCounts{Working: 2})
 
 	// Step 1: Android enables live BEFORE registering its FCM token -> no push yet.
 	if _, stderr, code := runSSH(t, androidClient, "push live --enabled true --platform android --env prod"); code != 0 || stderr != "" {
 		t.Fatalf("android push live before register = code %d, stderr %q", code, stderr)
 	}
-	select {
-	case got := <-h.prov.liveCh:
-		t.Fatalf("unexpected live push before FCM token registered: %+v", got)
-	case <-time.After(80 * time.Millisecond):
-	}
+	h.s.LivePush.Sync(h.room.ID)
+	h.assertNoLivePush("unexpected live push before FCM token registered")
 
 	// Step 2: Android registers its FCM token -> preserves LiveEnabled=true AND
 	// schedules an immediate live summary sync.
