@@ -119,7 +119,7 @@ func TestDownloadRoute(t *testing.T) {
 	}
 	stub := &stubInstaller{
 		files: map[string]ClientDownload{
-			"linux/amd64": {Path: binPath, Filename: "tunn-linux-amd64"},
+			"linux/amd64":  {Path: binPath, Filename: "tunn-linux-amd64"},
 			"darwin/arm64": {Path: filepath.Join(dir, "missing"), Filename: "tunn-darwin-arm64"},
 		},
 	}
