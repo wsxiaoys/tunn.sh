@@ -165,7 +165,11 @@ tap_text() { # text [attempts]
   echo "could not find '$text' in the UI hierarchy after $tries tries" | tee -a "$EVID"
   return 1
 }
-type_text() { adb shell input text "$1"; }
+type_text() { # `input text` treats a space as a separator and eats the rest of
+  # the line: run 49025247799 typed only "echo" out of "echo http://…". Spaces
+  # must be sent as %s, and the whole thing must be one argument.
+  adb shell input text "$(printf '%s' "$1" | sed -e 's/ /%s/g')"
+}
 press() { adb shell input keyevent "$1"; }
 wait_for() { # seconds label cmd...
   local secs="$1" label="$2"
@@ -180,11 +184,9 @@ wait_for() { # seconds label cmd...
   return 1
 }
 focus_input_line() {
-  if tap_text "Type a line" 3 >/dev/null 2>&1; then return 0; fi
-  if tap_text "Input line" 3 >/dev/null 2>&1; then
-    sleep 2
-    tap_text "Type a line" 3 >/dev/null 2>&1 && return 0
-  fi
+  # The placeholder is a hint, not always in the semantics tree, so this is a
+  # best-effort shortcut; the coordinate tap below is the reliable path.
+  if tap_text "Type a line" 1 >/dev/null 2>&1; then return 0; fi
   tap_at "$INPUT_FX" "$INPUT_FY"
 }
 run_in_terminal() { # command text (a plain line for the remote shell)
@@ -289,13 +291,20 @@ print_dev_url() {
 tap_url_row() {
   # The terminal grid is custom-painted and publishes no nodes, so the printed
   # URL can only be found by probing: tap down the left edge until the link
-  # sheet answers. A fixed y is wrong — the row moves with the scrollback.
+  # sheet answers. Two traps, both hit by run 49025247799:
+  #   * the tap must start BELOW the page header — the terminal's back button
+  #     ('Room') sits at y 136-279 on a 1080x2340 screen, i.e. inside the top
+  #     12%, so starting at 8% navigated away instead of tapping the URL;
+  #   * a tap changes the tree, so the cached uiautomator dump has to be
+  #     dropped before asking whether the sheet appeared.
   local y from to
-  from=$((SCREEN_H * 8 / 100))
-  to=$((SCREEN_H * 55 / 100))
+  from=$((SCREEN_H * 13 / 100))
+  to=$((SCREEN_H * 60 / 100))
   y=$from
   while [ "$y" -le "$to" ]; do
     adb shell input tap $((SCREEN_W * 10 / 100)) "$y" >/dev/null 2>&1 || true
+    UI_DUMP_AT=0
+    sleep 1
     if ui_has "$SHEET_TITLE_TEXT"; then
       note "url row" "tap at x=$((SCREEN_W * 10 / 100)) y=$y opened the '$SHEET_TITLE_TEXT' sheet"
       return 0
