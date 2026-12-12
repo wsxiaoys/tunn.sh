@@ -173,9 +173,11 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
     dataStore: WKWebsiteDataStore,
     lastURL: String
   ) {
-    if activeViews[tabId]?.view == nil {
-      activeViews.removeValue(forKey: tabId)
+    if activeViews[tabId]?.view != nil {
+      Self.teardown(webView: webView)
+      return
     }
+    activeViews.removeValue(forKey: tabId)
     if let previous = parked.removeValue(forKey: tabId), previous.webView !== webView {
       Self.teardown(webView: previous.webView)
     }
@@ -186,7 +188,11 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
     // Capture `interactionState` while the WebContent process is still alive:
     // if iOS later reclaims the parked process, the next open restores back/
     // forward history and scroll from this snapshot instead of starting blank.
-    let savedInteractionState = webView.interactionState
+    // Only capture when a navigation has actually committed (`webView.url != nil`):
+    // WebKit otherwise returns a non-nil empty session blob that restores blank,
+    // so an uncommitted entry must end up with no saved state rather than an
+    // empty one.
+    let savedInteractionState = webView.url != nil ? webView.interactionState : nil
     let livenessDelegate = ParkedWebViewLivenessDelegate(tabId: tabId, pool: self)
     webView.navigationDelegate = livenessDelegate
 
@@ -429,18 +435,22 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       // back/forward history, and scroll position in memory. Do NOT issue a
       // `load(URLRequest)` and do NOT assign `interactionState` here (WebKit's
       // `setInteractionState` invokes `restoreFromSessionState` with a
-      // navigation/reload). Push the live navigation state up to the newly
-      // bound Dart controller.
+      // navigation/reload). Defer the initial navigation push to the next main-
+      // runloop turn: Flutter posts the platform-view `create` reply to Dart
+      // before this call stack unwinds, so `DispatchQueue.main.async` delivers
+      // the event after `onPlatformViewCreated` binds the suffixed
+      // `TunnBrowserFlutterApi` channel.
       lastRequestedURL = webView.url?.absoluteString ?? reusedLastURL
-      emitNavigationState()
+      DispatchQueue.main.async { [weak self] in
+        self?.emitNavigationState()
+      }
     case .recreateFromDead(let savedInteractionState, let savedLastURL):
-      // The parked WebContent process died, so a reload is required. Restore
-      // the saved `interactionState` when it still matches the target URL so
-      // back/forward history and scroll come back with the page; otherwise fall
-      // back to loading the requested URL directly.
+      // The parked WebContent process died, so a reload is required. A snapshot
+      // is only usable when the parked view had committed a URL, we know which
+      // one, and it is the one being opened now; otherwise load.
       if let savedState = savedInteractionState,
-        initialUrl == nil || initialUrl?.isEmpty == true
-          || savedLastURL.isEmpty || initialUrl == savedLastURL
+        !savedLastURL.isEmpty,
+        initialUrl == nil || initialUrl?.isEmpty == true || initialUrl == savedLastURL
       {
         lastRequestedURL = (initialUrl?.isEmpty == false ? initialUrl! : savedLastURL)
         webView.interactionState = savedState
@@ -472,20 +482,19 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     scrollObservation?.invalidate()
     scrollObservation = nil
 
-    // If a replacement platform view already took ownership of `webView` via
-    // `detachForHandoff()`, leave it completely untouched.
-    if handedOff {
-      return
-    }
-
+    let lifetime = self.lifetime
     let pooledTabId = tabId
-    let shouldPark = pooledTabId != nil && !isReleased
     let viewToRelease = webView
     let storeToPark = dataStore
     let fallbackURL = lastRequestedURL
 
     let finishCleanup = {
-      if shouldPark, let tabId = pooledTabId {
+      // If a replacement platform view already took ownership of `webView` via
+      // `detachForHandoff()`, leave it completely untouched.
+      if lifetime.handedOff {
+        return
+      }
+      if !lifetime.isReleased, let tabId = pooledTabId {
         let currentURL = viewToRelease.url?.absoluteString ?? fallbackURL
         TunnBrowserViewPool.shared.park(
           tabId: tabId,
@@ -514,19 +523,26 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   /// or `nil` for plain browser tabs that are torn down on `deinit`.
   private let tabId: String?
 
-  /// Set by `TunnBrowserViewPool.releaseView` / `releaseAllViews` if an
-  /// explicit destroy arrives before `deinit`, so `deinit` tears down instead
-  /// of parking.
-  private var isReleased = false
+  /// Main-thread-only lifecycle flags boxed into a reference type so `deinit`
+  /// (which may run off the main thread) can hand the box to its main-queue
+  /// cleanup block without racing `markReleased()` or `detachForHandoff()`.
+  private final class ViewLifetime {
+    /// Set by `TunnBrowserViewPool.releaseView` / `releaseAllViews` if an
+    /// explicit destroy arrives before `deinit`, so `deinit` tears down instead
+    /// of parking.
+    var isReleased = false
 
-  /// Set when a replacement `TunnBrowserPlatformView` for the same `tabId`
-  /// adopts `webView` directly before this view's `deinit` runs.
-  private var handedOff = false
+    /// Set when a replacement `TunnBrowserPlatformView` for the same `tabId`
+    /// adopts `webView` directly before this view's `deinit` runs.
+    var handedOff = false
+  }
+
+  private let lifetime = ViewLifetime()
 
   /// Marks this platform view as explicitly released so `deinit` performs full
   /// teardown instead of re-parking `webView`.
   fileprivate func markReleased() {
-    isReleased = true
+    lifetime.isReleased = true
   }
 
   /// Detaches this platform view from its `WKWebView` so a replacement
@@ -538,10 +554,15 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     dataStore: WKWebsiteDataStore,
     lastURL: String
   )? {
-    guard !isReleased, !handedOff else {
+    guard !lifetime.isReleased, !lifetime.handedOff else {
       return nil
     }
-    handedOff = true
+    lifetime.handedOff = true
+    TunnBrowserHostApiSetup.setUp(
+      binaryMessenger: messenger,
+      api: nil,
+      messageChannelSuffix: "\(viewId)"
+    )
     observations.forEach { $0.invalidate() }
     observations.removeAll()
     scrollObservation?.invalidate()
