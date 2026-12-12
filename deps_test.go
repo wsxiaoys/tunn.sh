@@ -163,10 +163,11 @@ func TestDialDeps(t *testing.T) {
 	}
 }
 
-// buildinfo, proto, relayproto, resume, diag, usersvc, and naming are
-// dependency-free (standard library only). netmon is stdlib-only except for the
-// one OS-specific job it does (see osAllowed below), and additionally uses
-// netiface, itself stdlib-only.
+// buildinfo, relayproto, resume, diag, usersvc, and naming are dependency-free
+// (standard library only). netmon is stdlib-only except for the one OS-specific
+// job it does (see modAllowed below), and additionally uses netiface, itself
+// stdlib-only. proto is stdlib-only except for the sealed room-agent snapshot
+// (see modAllowed below).
 func TestProtoStdlibOnly(t *testing.T) {
 	t.Parallel()
 	pkgs := []string{
@@ -199,15 +200,24 @@ func TestProtoStdlibOnly(t *testing.T) {
 	// the module-wide allowance. Both are pure Go and already in cmd/tunn's and
 	// cmd/libtunn's closure through internal/netwin and internal/node, so no
 	// target grows a dependency it did not already have.
-	osAllowed := map[string][]string{
+	// proto is stdlib-only except for the sealed room-agent snapshot: sealing
+	// and unsealing a RoomAgentsBlob is NaCl box + secretbox, which the
+	// standard library does not provide — syscall/crypto have no curve25519 or
+	// XSalsa20-Poly1305 — so it links golang.org/x/crypto (blake2b,
+	// curve25519, nacl/box, nacl/secretbox) and, transitively through
+	// curve25519, golang.org/x/sys/cpu. Both modules are already in cmd/tunn's
+	// and cmd/libtunn's closure, so no target grows a dependency it did not
+	// already have. The rest of the package's dependencies stay enforced.
+	modAllowed := map[string][]string{
 		"./internal/netmon": {"golang.org/x/sys"},
+		"./internal/proto":  {"golang.org/x/crypto", "golang.org/x/sys"},
 	}
 	for _, pkg := range pkgs {
 		for _, d := range deps(t, pkg) {
 			if !strings.Contains(strings.Split(d, "/")[0], ".") {
 				continue // standard library
 			}
-			if hasAnyPrefix(d, allowed) || hasAnyPrefix(d, osAllowed[pkg]) {
+			if hasAnyPrefix(d, allowed) || hasAnyPrefix(d, modAllowed[pkg]) {
 				continue
 			}
 			t.Errorf("%s links %s", pkg, d)
