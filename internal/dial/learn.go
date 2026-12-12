@@ -61,9 +61,11 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 	p, perr := r.learn(ctx)
 	if perr == nil {
 		r.lastPeer = p
-		// The punch succeeded, so the relay master is warm: refresh the
-		// caller's client, ssh config and skill in the background.
-		r.spawnSync()
+		// The punch succeeded, so the relay master is warm: allow the caller
+		// (e.g. desktop CLI) to trigger a best-effort background refresh.
+		if r.cfg.OnSync != nil {
+			r.cfg.OnSync()
+		}
 	} else if definitiveRefusal(perr) {
 		// The server refused the target outright (unknown/offline/denied): the
 		// relay fallback (`ssh -W` to the same relay) would reject it

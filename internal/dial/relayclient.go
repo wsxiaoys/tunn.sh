@@ -204,8 +204,8 @@ func (c *RelayClient) dialTCP(ctx context.Context, addr string) (net.Conn, error
 // (auto) or forced (always). The two paths hand the same net.Conn to
 // ssh.NewClientConn, so everything above is identical.
 func (c *RelayClient) dial(ctx context.Context) (net.Conn, error) {
-	mode := dialSSH443Mode()
-	url, hasURL := dialSSH443URL(c.cfg.Relay)
+	mode := SSH443Mode()
+	url, hasURL := SSH443URL(c.cfg.Relay)
 	if mode == "off" || !hasURL {
 		return c.dialTCP(ctx, c.addr())
 	}

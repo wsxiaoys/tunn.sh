@@ -1,4 +1,4 @@
-package dial
+package dialcli
 
 import (
 	"context"
@@ -71,7 +71,7 @@ func TestDialRelaySurvivesEarlyChildExit(t *testing.T) {
 	t.Parallel()
 	payload := "hello\nworld\n"
 	ssh := exitFakeSSH(t, payload)
-	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
+	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
 	// A resume caller offers the stream without the banner peek, so DialRelay
 	// returns at once and every byte is drained here — the exact window the
 	// running client hits.
@@ -109,7 +109,7 @@ func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
 	t.Parallel()
 	payload := "diag\nbytes\n"
 	ssh := exitFakeSSH(t, payload)
-	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
+	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -143,7 +143,7 @@ func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
 	t.Parallel()
 	msg := `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
 	ssh := stderrFakeSSH(t, msg)
-	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu2.tunn", port: "22"}
+	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu2.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -163,7 +163,7 @@ func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
 
 func TestBaseArgsForOS(t *testing.T) {
 	t.Parallel()
-	cli := &sshCLI{relay: "tunn.sh:2222", proxyCmd: "tunn _ssh443 wss://tunn.sh"}
+	cli := &Transport{relay: "tunn.sh:2222", proxyCmd: "tunn _ssh443 wss://tunn.sh"}
 
 	unixArgs := strings.Join(cli.baseArgsFor("linux", true, cli.proxyCmd), " ")
 	for _, want := range []string{
@@ -221,7 +221,7 @@ func stallFakeSSH(t *testing.T, stderrMsg string) []string {
 // stdout, even when os.Pipe().SetReadDeadline is a no-op (as on Windows).
 func TestDialRelayReadinessTimeoutWithoutPipeDeadline(t *testing.T) {
 	t.Parallel()
-	cli := &sshCLI{
+	cli := &Transport{
 		sshCmd:           stallFakeSSH(t, ""),
 		relay:            "relay",
 		target:           "node-a.tunn",
@@ -254,7 +254,7 @@ func TestDialRelayReadinessTimeoutWithoutPipeDeadline(t *testing.T) {
 func TestDialRelayReadinessTimeoutSurfacesStderr(t *testing.T) {
 	t.Parallel()
 	const msg = "relay: target node-b offline"
-	cli := &sshCLI{
+	cli := &Transport{
 		sshCmd:           stallFakeSSH(t, msg),
 		relay:            "relay",
 		target:           "node-b.tunn",
@@ -307,7 +307,7 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	if err := os.WriteFile(relayScript, []byte("env > "+shQuote(relayDump)+"\nprintf 'SSH-2.0-test\\n'\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cli := &sshCLI{sshCmd: []string{"/bin/sh", relayScript}, relay: "relay", target: "node-a.tunn", port: "22"}
+	cli := &Transport{sshCmd: []string{"/bin/sh", relayScript}, relay: "relay", target: "node-a.tunn", port: "22"}
 	rw, err := cli.DialRelay(context.Background())
 	if err != nil {
 		t.Fatalf("DialRelay: %v", err)
@@ -353,9 +353,8 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	})
 	assertEnvDump(t, "signalClient.launch", launchDump)
 
-	// 4. runner.syncCmd (used by spawnSync)
-	r := &runner{cfg: Config{Relay: "relay", CacheDir: dir, StateDir: dir}}
-	scmd := r.syncCmd("/usr/local/bin/tunn")
+	// 4. syncCmd (used by SpawnSync)
+	scmd := syncCmd("/usr/local/bin/tunn", "relay", dir, dir)
 	var sawKeep bool
 	for _, entry := range scmd.Env {
 		k, v, _ := strings.Cut(entry, "=")
@@ -418,7 +417,7 @@ func readArgvLog(t *testing.T, logPath string) []string {
 func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
 	t.Parallel()
 	ssh, logPath := recordControlMasterFakeSSH(t, 1)
-	cli := &sshCLI{sshCmd: ssh, relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
+	cli := &Transport{sshCmd: ssh, relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -456,7 +455,7 @@ func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
 func TestDialRelayControlMasterLiveSocketUntouched(t *testing.T) {
 	t.Parallel()
 	ssh, logPath := recordControlMasterFakeSSH(t, 0)
-	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
+	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -489,7 +488,7 @@ func TestDialRelayControlMasterLiveSocketUntouched(t *testing.T) {
 func TestEnsureControlMasterSkipsWindows(t *testing.T) {
 	t.Parallel()
 	ssh, logPath := recordControlMasterFakeSSH(t, 1)
-	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
+	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -500,5 +499,42 @@ func TestEnsureControlMasterSkipsWindows(t *testing.T) {
 		t.Fatalf("windows ensureControlMasterFor spawned ssh: %q", string(b))
 	} else if !os.IsNotExist(err) {
 		t.Fatalf("stat argv log: %v", err)
+	}
+}
+
+// TestSSHArgOrder: -W is an ssh flag and must precede the relay host (BSD/macOS
+// getopt stops parsing flags at the host), whereas the punch remote command
+// must follow the host.
+func TestSSHArgOrder(t *testing.T) {
+	t.Parallel()
+	c := &Transport{relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
+
+	rel := c.relayArgs("")
+	wIdx, hostIdx := -1, -1
+	for i, a := range rel {
+		if a == "-W" {
+			wIdx = i
+		}
+		if a == "tunn.sh" {
+			hostIdx = i
+		}
+	}
+	if wIdx < 0 || hostIdx < 0 || wIdx >= hostIdx {
+		t.Fatalf("relayArgs = %v; want -W before host", rel)
+	}
+}
+
+// TestControlPathFitsSunPathWithLongTMPDIR verifies that a macOS-length TMPDIR
+// (/var/folders/.../T/) does not push the ControlMaster socket path past the
+// 104-byte Unix domain socket limit once ssh expands %C (40 chars) and appends
+// its temporary bind suffix (~17 chars).
+func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
+	t.Setenv("TMPDIR", "/var/folders/ab/cdef0123456789abcdefghijklmnop/T/")
+	c := &Transport{}
+	got := c.controlPath()
+	// Replace "%C" (2 bytes) with a 40-char SHA1 hex + 17-char OpenSSH temp suffix.
+	expandedLen := len(got) - 2 + 40 + 17
+	if expandedLen >= 104 {
+		t.Fatalf("controlPath %q expands to %d bytes (>= 104-byte macOS sun_path limit)", got, expandedLen)
 	}
 }

@@ -1,4 +1,4 @@
-package ssh443
+package sshresolve
 
 import (
 	"os"

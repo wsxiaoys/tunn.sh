@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"tunn.sh/internal/dial"
+	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
 )
 
@@ -34,16 +35,39 @@ func runDial(args []string, stderr io.Writer) int {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
+	if dialcli.IsRelayTarget(*relay, target, sshCmd) {
+		err := dialcli.DialRelayHost(context.Background(), dialcli.RelayHostConfig{
+			Relay:  *relay,
+			Target: target,
+			Port:   port,
+			SSH:    sshCmd,
+			Stdin:  os.Stdin,
+			Stdout: os.Stdout,
+		})
+		if err != nil {
+			fmt.Fprintln(stderr, dialErrorLine(err))
+			return exitErr
+		}
+		return 0
+	}
+	cacheDir := env.CacheDir()
+	stateDir := env.StateDir()
 	err := dial.Run(context.Background(), dial.Config{
 		Relay:    *relay,
 		Target:   target,
 		Port:     port,
-		SSH:      sshCmd,
-		CacheDir: env.CacheDir(),
-		StateDir: env.StateDir(),
+		CacheDir: cacheDir,
+		StateDir: stateDir,
 		Log:      stderr,
 		Stdin:    os.Stdin,
 		Stdout:   os.Stdout,
+		RelayTransport: dialcli.NewTransport(dialcli.TransportConfig{
+			Relay:  *relay,
+			Target: target,
+			Port:   port,
+			SSH:    sshCmd,
+		}),
+		OnSync: func() { dialcli.SpawnSync(*relay, cacheDir, stateDir) },
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, dialErrorLine(err))

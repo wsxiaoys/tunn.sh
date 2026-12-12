@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1096,6 +1097,18 @@ func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
 // when opCtx expires while parentCtx is still live does do close the mux and
 // report errRelayConnStalled so withRelay retires the stalled connection and
 // retries once on a fresh dial.
+// signalPayload marshals an op payload to raw JSON; a nil payload is empty.
+func signalPayload(v any) (json.RawMessage, error) {
+	if v == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 func (m *relaySignalMux) do(parentCtx, opCtx context.Context, op, target string, payload any) (proto.SignalResp, error) {
 	if err := parentCtx.Err(); err != nil {
 		return proto.SignalResp{}, fmt.Errorf("%w: %w", errSessionAbandoned, err)

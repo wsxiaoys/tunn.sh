@@ -1,4 +1,4 @@
-package dial
+package dialcli
 
 import (
 	"bufio"

@@ -20,51 +20,20 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/env"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
 )
 
-// runtimeDir is the per-user runtime directory for ephemeral sockets and locks
-// (the ControlMaster socket and the signal proxy's Unix socket). It delegates
-// to env.RuntimeDir: TUNN_RUNTIME, then $XDG_RUNTIME_DIR/tunn.sh when that
-// variable is non-empty and absolute, otherwise /tmp/tunn-<uid> (or
-// <os.TempDir()>/tunn on Windows). It is not created here; ensureRuntimeDir
-// does that, 0700.
-func runtimeDir() string {
-	return env.RuntimeDir()
-}
-
-// ensureRuntimeDir creates runtimeDir() 0700 and returns it. A per-user 0700
-// directory keeps the ControlMaster socket and the signal socket private.
-func ensureRuntimeDir() (string, error) {
-	dir := runtimeDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	return dir, nil
-}
-
-// ControlSocketPath is the shared ControlMaster socket path pattern (ssh's
-// %C), under runtimeDir(). `tunn _sync` reuses it so its background ssh reuses
-// the dial agent's warm master instead of opening a new handshake.
-func ControlSocketPath() string {
-	dir, err := ensureRuntimeDir()
-	if err != nil {
-		// Fall back to a best-effort join: ssh will report a real error if the
-		// directory is unusable, and a dial must not fail on the control path.
-		dir = runtimeDir()
-	}
-	return filepath.Join(dir, "%C")
-}
-
-// splitRelay splits an ssh host ("tunn.sh") from an optional port.
-func splitRelay(s string) (host, port string) {
+// SplitRelay splits an ssh host ("tunn.sh") from an optional port.
+func SplitRelay(s string) (host, port string) {
 	if h, p, err := net.SplitHostPort(s); err == nil {
 		return h, p
 	}
 	return s, ""
 }
+
+// splitRelay splits an ssh host ("tunn.sh") from an optional port.
+func splitRelay(s string) (host, port string) { return SplitRelay(s) }
 
 // ── TLS pinning ─────────────────────────────────────────────────────────────
 

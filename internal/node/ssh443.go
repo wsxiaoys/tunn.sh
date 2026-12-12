@@ -7,6 +7,7 @@ import (
 
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 )
 
 // The node reaches the relay's SSH service over TCP :22. On a network that
@@ -85,7 +86,7 @@ func ssh443ProxyCommand(cfg Config) string {
 func ssh443Identities(cfg Config) []string {
 	ids := ssh443.IdentityFlags(cfg.SSH)
 	host, port := splitServer(cfg.Server)
-	if id := ssh443.ResolveIdentity(cfg.SSH, host, port); id != "" && !slices.Contains(ids, id) {
+	if id := sshresolve.ResolveIdentity(cfg.SSH, host, port); id != "" && !slices.Contains(ids, id) {
 		ids = append(ids, id)
 	}
 	return ids

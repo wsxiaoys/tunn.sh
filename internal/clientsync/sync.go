@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"tunn.sh/internal/dial"
+	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -258,7 +258,7 @@ func syncBaseArgsFor(goos, relay string) []string {
 	if goos != "windows" {
 		args = append(args,
 			"-o", "ControlMaster=auto",
-			"-o", "ControlPath="+dial.ControlSocketPath(),
+			"-o", "ControlPath="+dialcli.ControlSocketPath(),
 			"-o", "ControlPersist=300",
 		)
 	}

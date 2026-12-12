@@ -109,11 +109,13 @@ func TestNodeDeps(t *testing.T) {
 }
 
 // The embedded mobile/desktop library stays lean: no server-side state, no
-// node daemon/muxers, no self-updater/skill installer, no TUI/Charm stack, and
-// no Redis or WebSocket clients.
+// node daemon/muxers, no self-updater/skill installer, no CLI os/exec stack,
+// no TUI/Charm stack, and no Redis or WebSocket clients.
 func TestLibtunnDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
+		"os/exec",
+		"tunn.sh/internal/dialcli",
 		"tunn.sh/internal/mesh",
 		"tunn.sh/internal/store",
 		"tunn.sh/internal/server",
@@ -141,10 +143,13 @@ func TestLibtunnDeps(t *testing.T) {
 }
 
 // internal/dial is linked into the embedded mobile/desktop library and must not
-// pull in CLI-only self-update, skill installation, or background client sync.
+// pull in CLI-only subprocesses (os/exec, dialcli), self-update, skill
+// installation, or background client sync.
 func TestDialDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
+		"os/exec",
+		"tunn.sh/internal/dialcli",
 		"tunn.sh/internal/selfupdate",
 		"tunn.sh/internal/skill",
 		"tunn.sh/internal/clientsync",
