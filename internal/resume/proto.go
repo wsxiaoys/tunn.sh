@@ -91,6 +91,9 @@ const (
 	codeClosed     byte = 7 // session already closed
 )
 
+// frameHeaderLen is the 5-byte frame header: 1-byte type + 4-byte big-endian length.
+const frameHeaderLen = 5
+
 // maxFramePayload bounds a single frame's payload so a malformed length cannot
 // make us allocate without bound. Data is chunked well below this.
 const maxFramePayload = 1 << 20
@@ -152,9 +155,24 @@ func IsMagic(b []byte) bool {
 	return true
 }
 
+// writeAll writes all of b to w, returning any write error or io.ErrShortWrite.
+func writeAll(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
 // writeFrame writes one framed message in a single Write call.
 func writeFrame(w io.Writer, typ byte, payload []byte) error {
-	n := 5 + len(payload)
+	n := frameHeaderLen + len(payload)
 	var stack [128]byte
 	var buf []byte
 	if n <= len(stack) {
@@ -163,10 +181,9 @@ func writeFrame(w io.Writer, typ byte, payload []byte) error {
 		buf = make([]byte, n)
 	}
 	buf[0] = typ
-	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload)))
-	copy(buf[5:], payload)
-	_, err := w.Write(buf)
-	return err
+	binary.BigEndian.PutUint32(buf[1:frameHeaderLen], uint32(len(payload)))
+	copy(buf[frameHeaderLen:], payload)
+	return writeAll(w, buf)
 }
 
 // writeMagicAndFrame writes the fixed prefix (magic + version) and one framed

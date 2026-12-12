@@ -185,13 +185,20 @@ func (r *runner) upgradeCooldown() time.Duration {
 
 func (r *runner) upgradeBackoff(idx int) time.Duration {
 	b := r.cfg.UpgradeBackoff
-	if len(b) == 0 {
+	custom := len(b) > 0
+	if !custom {
 		b = DefaultUpgradeBackoff
 	}
+	var d time.Duration
 	if idx >= len(b) {
-		return b[len(b)-1]
+		d = b[len(b)-1]
+	} else {
+		d = b[idx]
 	}
-	return b[idx]
+	if !custom && r.newTimer == nil && r.cfg.newTimer == nil {
+		return jitterBackoff(d)
+	}
+	return d
 }
 
 // acceptUpgrade is the speed-selection policy: never switch to a path slower

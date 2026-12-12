@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	randv2 "math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -216,6 +217,10 @@ func isPublicCandidate(c proto.Candidate) bool {
 	return netiface.IsPublic(ip)
 }
 
+// happyEyeballsDelay is the RFC 8305-style head start given to IPv6 candidates
+// when racing a mixed-family WAN candidate list (both IPv6 and IPv4 present).
+const happyEyeballsDelay = 50 * time.Millisecond
+
 // isIPv6Candidate reports whether c's Host is a native IPv6 address (after
 // unmapping IPv4-mapped IPv6 forms).
 func isIPv6Candidate(c proto.Candidate) bool {
@@ -224,6 +229,39 @@ func isIPv6Candidate(c proto.Candidate) bool {
 		return false
 	}
 	return ip.Unmap().Is6()
+}
+
+// splitByIPFamily partitions cands into IPv6 and non-IPv6 (IPv4) slices while
+// preserving relative input order.
+func splitByIPFamily(cands []proto.Candidate) (v6, v4 []proto.Candidate) {
+	for _, c := range cands {
+		if isIPv6Candidate(c) {
+			v6 = append(v6, c)
+		} else {
+			v4 = append(v4, c)
+		}
+	}
+	return v6, v4
+}
+
+// waitHappyEyeballs waits up to delay for IPv6 probes to finish before
+// releasing IPv4 candidates. It returns false if ctx is canceled first, and
+// true as soon as either delay elapses or v6Done closes (all IPv6 probes
+// finished/failed early).
+func waitHappyEyeballs(ctx context.Context, v6Done <-chan struct{}, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-v6Done:
+		return ctx.Err() == nil
+	case <-t.C:
+		return ctx.Err() == nil
+	}
 }
 
 // isLANHost reports whether c is a LAN host candidate: type "host" and either
@@ -474,6 +512,29 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// jitterBackoff applies ±20% uniform jitter to d (i.e. [0.8*d, 1.2*d]) so
+// concurrent clients backing off after an outage do not retry in lockstep.
+// Non-positive durations are returned unchanged.
+func jitterBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	return time.Duration(float64(d) * (0.8 + randv2.Float64()*0.4))
+}
+
+// withCacheLock serializes a read-modify-write on cachePath across processes
+// and goroutines using an exclusive flock on a sidecar "<cachePath>.lock" file.
+// If the cache directory cannot be created, fn is skipped; if locking fails,
+// fn still runs best-effort so caches never break a dial.
+func withCacheLock(cachePath string, fn func()) {
+	if os.MkdirAll(filepath.Dir(cachePath), 0o700) != nil {
+		return
+	}
+	unlock, _ := lockFile(cachePath + ".lock")
+	defer unlock()
+	fn()
 }
 
 // ── duplex paths ────────────────────────────────────────────────────────────

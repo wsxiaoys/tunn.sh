@@ -351,7 +351,7 @@ void main() {
   );
 
   testWidgets(
-    'foreground resume invokes dialLibrary.probe("") after resetRelay, while transient inactive -> resumed does not',
+    'foreground resume invokes dialLibrary.probe(0) after resetRelay, while transient inactive -> resumed does not',
     (tester) async {
       final dialEvents = <String>[];
       final dialBackend = FakeTunnDialBackend(
@@ -375,7 +375,7 @@ void main() {
       expect(dialEvents, isEmpty);
 
       // Real background (paused -> inactive -> resumed) must run resetRelay
-      // first, then invoke dialLibrary.probe('').
+      // first, then invoke dialLibrary.probe(0).
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
@@ -383,9 +383,9 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await settle(tester);
 
-      expect(dialBackend.probes, ['']);
+      expect(dialBackend.probes, [0]);
       final resetIdx = dialEvents.indexOf('relay_reset');
-      final probeIdx = dialEvents.indexOf('dial_probe:');
+      final probeIdx = dialEvents.indexOf('dial_probe:0');
       expect(resetIdx, greaterThanOrEqualTo(0));
       expect(probeIdx, greaterThan(resetIdx));
     },

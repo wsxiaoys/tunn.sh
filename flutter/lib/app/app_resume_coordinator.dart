@@ -29,7 +29,7 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
 ///      (`tunn_socks_reset`) in parallel in the background so browser-only
 ///      teardown never delays terminal reconnect, room refresh, or watch
 ///      restart.
-///   2. Probe all active Eternal Terminal dial sessions (`tunn_dial_probe("")`),
+///   2. Probe all active Eternal Terminal dial sessions (`tunn_dial_probe(0)`),
 ///      refresh the room, reconnect dropped terminal sessions, and restart the
 ///      room watch over the fresh relay connection.
 class AppResumeCoordinator {
@@ -159,7 +159,7 @@ class AppResumeCoordinator {
 
     if (dial != null) {
       try {
-        dial.probe('');
+        dial.probe(0);
       } catch (_) {
         // Non-fatal: a probe failure must not block room refresh or watch restart.
       }
@@ -290,7 +290,7 @@ class AppResumeCoordinator {
     // within ProbeTimeout (~2s) instead of waiting out DeadTimeout (15s).
     if (dial != null) {
       try {
-        dial.probe('');
+        dial.probe(0);
       } catch (_) {
         // Non-fatal: a probe failure must not block foreground resume.
       }

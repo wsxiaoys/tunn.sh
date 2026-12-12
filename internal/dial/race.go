@@ -99,16 +99,21 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// Public-unicast host candidates (global IPv6 / public IPv4) and IPv6 srflx
 	// are directly WAN-routable without IPv4 NAT punching: launch them
 	// immediately alongside LAN probes with WAN kind and WAN timeout, without
-	// waiting on the lanLocal head start or IPv4 symmetric-NAT gates.
+	// waiting on the lanLocal head start or IPv4 symmetric-NAT gates. When both
+	// IPv6 and IPv4 candidates are present, give IPv6 a lightweight Happy
+	// Eyeballs head start (RFC 8305 style) that cancels immediately if all IPv6
+	// probes fail early.
 	wanDirect := wanDirectCandidates(cands)
 	if len(wanDirect) > 0 {
 		r.spray(ctx, wanDirect, token, r.wanWindow())
+		fresh := make([]proto.Candidate, 0, len(wanDirect))
 		for _, c := range orderCandidates(wanDirect) {
 			if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
 				continue
 			}
-			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
+			fresh = append(fresh, c)
 		}
+		r.launchWANDirect(ctx, fresh, ch, token, tlsx, cnt, run)
 	}
 
 	// Dynamically dial peer-reflexive (prflx) addresses observed from incoming
@@ -494,6 +499,55 @@ func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string
 	r.launchProbeOpts(ctx, c, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
 }
 
+// launchWANDirect launches direct-wan probes for cands. When cands contains
+// both IPv6 and IPv4 addresses, IPv6 starts immediately and IPv4 waits up to
+// happyEyeballsDelay, canceling the stagger immediately if all IPv6 probes
+// finish early or ctx cancels. Single-family lists have zero stagger.
+func (r *runner) launchWANDirect(ctx context.Context, cands []proto.Candidate, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
+	v6, v4 := splitByIPFamily(cands)
+	if len(v6) == 0 || len(v4) == 0 {
+		for _, c := range cands {
+			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
+		}
+		return
+	}
+	var v6WG sync.WaitGroup
+	v6Done := make(chan struct{})
+	for _, c := range v6 {
+		v6WG.Add(1)
+		actx, acancel := context.WithTimeout(ctx, candidateDialTimeout)
+		a := run.register(acancel)
+		if cnt != nil {
+			cnt.launch()
+		}
+		go func(c proto.Candidate, actx context.Context, a *attempt) {
+			defer v6WG.Done()
+			r.probeQUIC(actx, a, c, "direct-wan", ch, token, tlsx, false, cnt, run)
+		}(c, actx, a)
+	}
+	go func() {
+		v6WG.Wait()
+		close(v6Done)
+	}()
+	if cnt != nil {
+		cnt.launch()
+	}
+	go func() {
+		if cnt != nil {
+			defer cnt.finish()
+		}
+		if !waitHappyEyeballs(ctx, v6Done, happyEyeballsDelay) {
+			return
+		}
+		if run.chosen.Load() != nil {
+			return
+		}
+		for _, c := range v4 {
+			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
+		}
+	}()
+}
+
 // launchProbeOpts is launchProbe with an explicit per-candidate dial timeout and
 // 0-RTT policy. A peer-relay host candidate uses lanDialTimeout (a same-LAN R
 // answers in milliseconds); a peer-relay leg may use allow0RTT so a cached
@@ -673,12 +727,15 @@ func openDirectRung3(ctx context.Context, qconn *quic.Conn, early bool) (*quic.C
 // the handshake did not resume, so a warm miss falls through to the cold start
 // instead of handing run() a dead stream.
 //
-// The handshake is allowed to settle before the stream is opened: a DialEarly
-// connection is returned as soon as early data *can* be sent — before the
-// handshake completes — and opening a stream then races quic-go's stream map
-// against the transport parameters it is still processing. Waiting for
-// HandshakeComplete keeps a warm LAN connect at one LAN RTT while removing that
-// race, and gives the DidResume check below a settled state to read.
+// Waiting on HandshakeComplete before opening the stream (verified on quic-go
+// v0.66.0) is required by the warm-start contract, not just a stream-map race
+// workaround: DialEarly returns before any packet arrives from the peer, so
+// returning a winner early would let a blackholed/off-LAN cached IP or a
+// rotated-ticket node false-win ticketDirectRace and skip the cold-start relay
+// punch (ticket-only SNI carries no punch token, so earlyLink cannot recover a
+// rejected 0-RTT connection onto 1-RTT). Waiting for HandshakeComplete keeps a
+// warm LAN connect at one LAN RTT, guarantees DidResume is settled before
+// claiming the race, and avoids creating/tearing down early streams on misses.
 func (r *runner) dialTicketWinner(ctx context.Context, c proto.Candidate, tlsx *tls.Config, allow0RTT bool) (*winner, error) {
 	if r.quicTransport() == nil || tlsx == nil {
 		return nil, errors.New("no transport")

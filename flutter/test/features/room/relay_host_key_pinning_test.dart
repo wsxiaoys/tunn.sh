@@ -357,7 +357,7 @@ void main() {
 
   group('NativeTunnDial + SshClientFactory host-key pinning', () {
     test('NativeTunnDial forwards target.relayHostKey to backend.start', () async {
-      final backend = FakeTunnDialBackend('{"id":"d-pin-1"}');
+      final backend = FakeTunnDialBackend('{"id":301}');
       final dial = NativeTunnDial(backend, dartApi: nullptr);
 
       final socket = await dial.connect(
@@ -374,7 +374,7 @@ void main() {
 
       expect(backend.starts, hasLength(1));
       expect(backend.starts.single['relayHostKey'], pinnedRelayKey);
-      expect(backend.stops, ['d-pin-1']);
+      expect(backend.stops, [301]);
     });
 
     test('SshClientFactory forwards relay.hostKey to TunnDialTarget', () async {

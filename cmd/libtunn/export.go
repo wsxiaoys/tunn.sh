@@ -30,7 +30,7 @@ func cGoString(p *C.char) string {
 // `closed`) to the Dart SendPort identified by cPortID (via Dart_PostCObject
 // after one-time Dart_InitializeApiDL with cDartAPI). Returns:
 //
-//	{"id":"d1"}       on success
+//	{"id":1}          on success
 //	{"error":"..."}   on failure
 //
 // The caller owns the returned string and frees it with tunn_dial_free. keyPEM
@@ -55,7 +55,7 @@ func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey *C.char, cPor
 //	-2  if the session's bounded write buffer is full
 //
 //export tunn_dial_write
-func tunn_dial_write(cID *C.char, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
+func tunn_dial_write(cID C.uint64_t, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
 	if cLen < 0 {
 		return -1
 	}
@@ -66,24 +66,24 @@ func tunn_dial_write(cID *C.char, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
 		}
 		data = unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
 	}
-	return C.int32_t(dialWrite(cGoString(cID), data))
+	return C.int32_t(dialWrite(uint64(cID), data))
 }
 
-// tunn_dial_stop closes the dial session whose id tunn_dial_start returned and
-// drops it from the registry. It is idempotent.
+// tunn_dial_stop closes the dial session whose numeric handle tunn_dial_start
+// returned and drops it from the registry. It is idempotent.
 //
 //export tunn_dial_stop
-func tunn_dial_stop(cID *C.char) {
-	dialStop(cGoString(cID))
+func tunn_dial_stop(cID C.uint64_t) {
+	dialStop(uint64(cID))
 }
 
 // tunn_dial_probe triggers an immediate liveness probe of the live resume
 // transport for the session identified by cID, or for every live dial session
-// when cID is nil or empty (""). Strictly non-blocking.
+// when cID is 0. Strictly non-blocking.
 //
 //export tunn_dial_probe
-func tunn_dial_probe(cID *C.char) {
-	dialProbe(cGoString(cID))
+func tunn_dial_probe(cID C.uint64_t) {
+	dialProbe(uint64(cID))
 }
 
 // tunn_netcheck runs `tunn netcheck` for the given relay ("" => tunn.sh) and

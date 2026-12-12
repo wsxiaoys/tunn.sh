@@ -109,13 +109,20 @@ func (r *runner) degradeConfirmDelay() time.Duration {
 
 func (r *runner) degradeBackoff(idx int) time.Duration {
 	b := r.cfg.DegradeBackoff
-	if len(b) == 0 {
+	custom := len(b) > 0
+	if !custom {
 		b = DefaultDegradeBackoff
 	}
+	var d time.Duration
 	if idx >= len(b) {
-		return b[len(b)-1]
+		d = b[len(b)-1]
+	} else {
+		d = b[idx]
 	}
-	return b[idx]
+	if !custom && r.newTimer == nil && r.cfg.newTimer == nil {
+		return jitterBackoff(d)
+	}
+	return d
 }
 
 // wakeDegrade wakes upgradeLoop immediately when direct health turns suspect.

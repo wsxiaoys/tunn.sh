@@ -201,35 +201,37 @@ func (c *ticketCache) load() ticketFile {
 // with 0600 perms. Any error is swallowed: the cache is an optimization, never
 // a dependency.
 func (c *ticketCache) save(f ticketFile) {
-	merged := c.load()
-	if merged.Entries == nil {
-		merged.Entries = map[string]ticketEntry{}
-	}
-	if e, ok := f.Entries[c.key]; ok {
-		merged.Entries[c.key] = e
-	} else {
-		delete(merged.Entries, c.key)
-	}
-	b, err := json.Marshal(merged)
-	if err != nil || os.MkdirAll(filepath.Dir(c.path), 0o700) != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(c.path), "ticket-*.tmp")
-	if err != nil {
-		return
-	}
-	name := tmp.Name()
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return
-	}
-	_ = os.Chmod(name, 0o600)
-	if err := os.Rename(name, c.path); err != nil {
-		_ = os.Remove(name)
-	}
+	withCacheLock(c.path, func() {
+		merged := c.load()
+		if merged.Entries == nil {
+			merged.Entries = map[string]ticketEntry{}
+		}
+		if e, ok := f.Entries[c.key]; ok {
+			merged.Entries[c.key] = e
+		} else {
+			delete(merged.Entries, c.key)
+		}
+		b, err := json.Marshal(merged)
+		if err != nil {
+			return
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(c.path), "ticket-*.tmp")
+		if err != nil {
+			return
+		}
+		name := tmp.Name()
+		if _, err := tmp.Write(b); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(name)
+			return
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(name)
+			return
+		}
+		_ = os.Chmod(name, 0o600)
+		if err := os.Rename(name, c.path); err != nil {
+			_ = os.Remove(name)
+		}
+	})
 }
