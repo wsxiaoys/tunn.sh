@@ -325,6 +325,39 @@ void main() {
       expect(fallthroughBindCalls, 2);
       expect(secondWins, 'bound-on-second');
     });
+
+    test('logs diagnostic messages for failed candidates while falling through '
+        'to subsequent candidates', () {
+      final logs = <String>[];
+      final attempted = <String>[];
+      var processCalls = 0;
+
+      final result = openTunnDylib<Object>(
+        (lib, free) => Object(),
+        overridePath: '/bad/override.dylib',
+        environment: const {'TUNN_DIAL_LIB': '/bad/env.dylib'},
+        isIOS: true,
+        openLibrary: (path) {
+          attempted.add(path);
+          throw ArgumentError('cannot open $path');
+        },
+        processLibrary: () {
+          processCalls++;
+          return libraryWithoutTunnSymbols();
+        },
+        onLog: logs.add,
+      );
+
+      expect(result, isNull);
+      expect(attempted, ['/bad/override.dylib', '/bad/env.dylib']);
+      expect(processCalls, 1);
+      expect(logs, hasLength(3));
+      expect(logs[0], contains('/bad/override.dylib'));
+      expect(logs[0], contains('cannot open /bad/override.dylib'));
+      expect(logs[1], contains('/bad/env.dylib'));
+      expect(logs[1], contains('cannot open /bad/env.dylib'));
+      expect(logs[2], contains('DynamicLibrary.process'));
+    });
   });
 
   group('configureDefaultTunnDial', () {

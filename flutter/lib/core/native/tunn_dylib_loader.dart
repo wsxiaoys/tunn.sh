@@ -1,3 +1,4 @@
+import 'dart:developer' as developer;
 import 'dart:ffi';
 import 'dart:io';
 
@@ -43,8 +44,9 @@ String consumeNativeUtf8(
 ///    `${Directory.current.path}/macos/Frameworks/libtunn.dylib`, and
 ///    `${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libtunn.dylib`.
 ///
-/// Errors opening a candidate or resolving symbols are caught so one bad
-/// candidate does not abort the search. Returns null when no candidate binds.
+/// Errors opening a candidate or resolving symbols are caught and logged (via
+/// [onLog], or [developer.log] by default) so one bad candidate does not abort
+/// the search. Returns null when no candidate binds.
 T? openTunnDylib<T>(
   T? Function(DynamicLibrary lib, TunnFreeDart free) bind, {
   String? overridePath,
@@ -53,25 +55,45 @@ T? openTunnDylib<T>(
   DynamicLibrary Function()? processLibrary,
   DynamicLibrary Function(String path)? openLibrary,
   Map<String, String>? environment,
+  void Function(String message)? onLog,
 }) {
   final ios = isIOS ?? Platform.isIOS;
   final android = isAndroid ?? Platform.isAndroid;
   final open = openLibrary ?? DynamicLibrary.open;
   final env = environment ?? Platform.environment;
 
+  void logFailure(String label, Object error, StackTrace stackTrace) {
+    final message = 'libtunn candidate "$label" failed: $error';
+    if (onLog != null) {
+      onLog(message);
+    } else {
+      developer.log(
+        message,
+        name: 'tunn.dylib',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
   for (final path in _explicitCandidates(overridePath, env)) {
-    final result = _tryOpen(() => open(path), bind);
+    final result = _tryOpen(path, () => open(path), bind, logFailure);
     if (result != null) {
       return result;
     }
   }
 
   if (ios) {
-    return _tryOpen(processLibrary ?? DynamicLibrary.process, bind);
+    return _tryOpen(
+      'DynamicLibrary.process',
+      processLibrary ?? DynamicLibrary.process,
+      bind,
+      logFailure,
+    );
   }
 
   for (final path in _dylibCandidates(isAndroid: android)) {
-    final result = _tryOpen(() => open(path), bind);
+    final result = _tryOpen(path, () => open(path), bind, logFailure);
     if (result != null) {
       return result;
     }
@@ -81,8 +103,10 @@ T? openTunnDylib<T>(
 }
 
 T? _tryOpen<T>(
+  String label,
   DynamicLibrary Function() open,
   T? Function(DynamicLibrary lib, TunnFreeDart free) bind,
+  void Function(String label, Object error, StackTrace stackTrace) onError,
 ) {
   try {
     final lib = open();
@@ -90,7 +114,8 @@ T? _tryOpen<T>(
       'tunn_dial_free',
     );
     return bind(lib, free);
-  } catch (_) {
+  } catch (error, stackTrace) {
+    onError(label, error, stackTrace);
     return null;
   }
 }

@@ -135,42 +135,31 @@ class TunnSocksLibrary implements TunnSocksBackend {
     required String relayHostKey,
     required String nodesJson,
   }) {
-    final relayC = relay.toNativeUtf8();
-    final userC = user.toNativeUtf8();
-    final keyC = keyPem.toNativeUtf8();
-    final hostKeyC = relayHostKey.toNativeUtf8();
-    final nodesC = nodesJson.toNativeUtf8();
-    try {
+    return using((Arena arena) {
+      final relayC = relay.toNativeUtf8(allocator: arena);
+      final userC = user.toNativeUtf8(allocator: arena);
+      final keyC = keyPem.toNativeUtf8(allocator: arena);
+      final hostKeyC = relayHostKey.toNativeUtf8(allocator: arena);
+      final nodesC = nodesJson.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
         _start(relayC, userC, keyC, hostKeyC, nodesC),
         _free,
         emptyError: _emptySocksReplyError,
       );
-    } finally {
-      malloc
-        ..free(relayC)
-        ..free(userC)
-        ..free(keyC)
-        ..free(hostKeyC)
-        ..free(nodesC);
-    }
+    });
   }
 
   @override
   String updateNodes(String addr, String nodesJson) {
-    final addrC = addr.toNativeUtf8();
-    final nodesC = nodesJson.toNativeUtf8();
-    try {
+    return using((Arena arena) {
+      final addrC = addr.toNativeUtf8(allocator: arena);
+      final nodesC = nodesJson.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
         _updateNodes(addrC, nodesC),
         _free,
         emptyError: _emptySocksReplyError,
       );
-    } finally {
-      malloc
-        ..free(addrC)
-        ..free(nodesC);
-    }
+    });
   }
 
   @override

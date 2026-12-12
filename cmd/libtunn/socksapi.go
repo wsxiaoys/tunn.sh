@@ -86,9 +86,7 @@ func socksUpdateNodes(addr, nodesJSON string) string {
 // port could not be rebound, it is a fresh one, and the registry key is moved so
 // every later verb (and stop) still finds the proxy.
 func socksReset(addr string) string {
-	socksMu.Lock()
-	defer socksMu.Unlock()
-	srv := socksServers[addr]
+	srv := lookupSocks(addr)
 	if srv == nil {
 		return errorJSON(errUnknownSocks)
 	}
@@ -97,8 +95,12 @@ func socksReset(addr string) string {
 		return errorJSON(err)
 	}
 	if newAddr != addr {
-		delete(socksServers, addr)
-		socksServers[newAddr] = srv
+		socksMu.Lock()
+		if socksServers[addr] == srv {
+			delete(socksServers, addr)
+			socksServers[newAddr] = srv
+		}
+		socksMu.Unlock()
 	}
 	return jsonString(map[string]any{"ok": true, "addr": newAddr})
 }

@@ -133,25 +133,29 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
 var (
 	dartAPIMu   sync.Mutex
-	dartAPIInit bool
+	dartAPIInit atomic.Bool
 )
 
 // initDartAPI initializes the Dart Native API DL function pointer once.
 func initDartAPI(data unsafe.Pointer) error {
+	if dartAPIInit.Load() {
+		return nil
+	}
 	dartAPIMu.Lock()
 	defer dartAPIMu.Unlock()
-	if dartAPIInit {
+	if dartAPIInit.Load() {
 		return nil
 	}
 	if rc := C.tunn_dart_init_api_dl(data); rc != 0 {
 		return fmt.Errorf("dart api dl init failed (%d)", int(rc))
 	}
-	dartAPIInit = true
+	dartAPIInit.Store(true)
 	return nil
 }
 
@@ -183,9 +187,7 @@ func dartCObjectValueSize() int {
 
 // dartAPIReady reports whether initDartAPI has succeeded.
 func dartAPIReady() bool {
-	dartAPIMu.Lock()
-	defer dartAPIMu.Unlock()
-	return dartAPIInit
+	return dartAPIInit.Load()
 }
 
 // roomWatchStartDart is the testable Go implementation behind tunn_room_watch_start.
@@ -227,10 +229,7 @@ func dialStartDart(relay, target, port, user, keyPEM, hostKeyLine string, dartPo
 // postDartString posts msg as a Dart_CObject string to the given Dart SendPort.
 // Dart_PostCObject copies the string synchronously before returning.
 func postDartString(port int64, msg string) bool {
-	dartAPIMu.Lock()
-	ready := dartAPIInit
-	dartAPIMu.Unlock()
-	if !ready || port == 0 {
+	if !dartAPIInit.Load() || port == 0 {
 		return false
 	}
 	cMsg := C.CString(msg)
@@ -244,10 +243,7 @@ func postDartBytes(port int64, data []byte) bool {
 	if len(data) == 0 {
 		return true
 	}
-	dartAPIMu.Lock()
-	ready := dartAPIInit
-	dartAPIMu.Unlock()
-	if !ready || port == 0 {
+	if !dartAPIInit.Load() || port == 0 {
 		return false
 	}
 	cData := C.CBytes(data)
