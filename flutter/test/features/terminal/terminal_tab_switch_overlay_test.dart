@@ -18,6 +18,7 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
@@ -34,6 +35,7 @@ ControllableAuxSession _switchableSession({required TermState state}) =>
 (ControllableAuxSession, TerminalSessionController) _createSwitchController({
   required TermState state,
   Duration? switchRedrawGrace,
+  Duration? switchResetGrace,
   List<RoomAgent> snapshotAgents = const [],
   SshTerminalRepository? repository,
   bool registerTearDown = true,
@@ -45,6 +47,7 @@ ControllableAuxSession _switchableSession({required TermState state}) =>
     statePollInterval: const Duration(hours: 1),
     cpuWarmupDelay: const Duration(hours: 1),
     switchRedrawGrace: switchRedrawGrace ?? const Duration(milliseconds: 200),
+    switchResetGrace: switchResetGrace ?? const Duration(milliseconds: 2500),
     snapshotAgents: snapshotAgents,
   );
   if (registerTearDown) {
@@ -57,12 +60,14 @@ Future<(ControllableAuxSession, TerminalSessionController)>
 _connectSwitchController({
   required TermState state,
   Duration? switchRedrawGrace,
+  Duration? switchResetGrace,
   List<RoomAgent> snapshotAgents = const [],
   SshTerminalRepository? repository,
 }) async {
   final (session, controller) = _createSwitchController(
     state: state,
     switchRedrawGrace: switchRedrawGrace,
+    switchResetGrace: switchResetGrace,
     snapshotAgents: snapshotAgents,
     repository: repository,
   );
@@ -1339,5 +1344,379 @@ void main() {
         expect(await created, isFalse);
       },
     );
+  });
+
+  group('Reset-on-switch muxer redraw boundary', () {
+    test('muxerEmitsSwitchReset identifies rex, hc, and tuios only', () {
+      expect(muxerEmitsSwitchReset('rex'), isTrue);
+      expect(muxerEmitsSwitchReset('hc'), isTrue);
+      expect(muxerEmitsSwitchReset('tuios'), isTrue);
+      expect(muxerEmitsSwitchReset(' REX '), isTrue);
+      expect(muxerEmitsSwitchReset('herdr'), isFalse);
+      expect(muxerEmitsSwitchReset('zellij'), isFalse);
+      expect(muxerEmitsSwitchReset(''), isFalse);
+    });
+
+    for (final muxer in const ['rex', 'hc', 'tuios']) {
+      test(
+        '$muxer: ignores stale pre-reset stdout past switchRedrawGrace and dismisses on reset + new tab output',
+        () {
+          fakeAsync((async) {
+            final (session, controller) = _createSwitchController(
+              state: TermState(
+                cwd: '/repo/tab1',
+                muxer: muxer,
+                tabs: const [
+                  TerminalTab(id: 'tab1', title: 'one', active: true),
+                  TerminalTab(id: 'tab2', title: 'two'),
+                ],
+              ),
+              switchRedrawGrace: const Duration(milliseconds: 400),
+              switchResetGrace: const Duration(milliseconds: 2500),
+              registerTearDown: false,
+            );
+            try {
+              unawaited(controller.connect());
+              async.flushMicrotasks();
+
+              session.holdTabActions = true;
+              bool? selected;
+              unawaited(controller.selectTab('tab2').then((v) => selected = v));
+              expect(controller.isSwitchingTab, isTrue);
+
+              // Trailing output from old tab while selectTab is in flight.
+              session.emitStdout('old tab in-flight stdout\r\n');
+              async.flushMicrotasks();
+              expect(controller.isSwitchingTab, isTrue);
+
+              session.releaseNextTabAction(
+                overrideState: TermState(
+                  cwd: '/repo/tab2',
+                  muxer: muxer,
+                  tabs: const [
+                    TerminalTab(id: 'tab1', title: 'one'),
+                    TerminalTab(id: 'tab2', title: 'two', active: true),
+                  ],
+                ),
+              );
+              async.flushMicrotasks();
+              expect(selected, isTrue);
+              expect(controller.isSwitchingTab, isTrue);
+              expect(controller.isAwaitingSwitchRedraw, isTrue);
+
+              // Stale stdout from old tab arriving after selectTab reply MUST
+              // NOT dismiss the overlay.
+              session.emitStdout('stale trailing output from tab1\r\n');
+              async.flushMicrotasks();
+              expect(controller.isSwitchingTab, isTrue);
+
+              // Waiting past switchRedrawGrace (400ms) keeps the overlay up
+              // while replay is still in flight.
+              async.elapse(const Duration(milliseconds: 1000));
+              expect(controller.isSwitchingTab, isTrue);
+
+              // protoSwitchReset + new tab replay dismisses immediately.
+              session.emitStdout(
+                '\x1b[?1049l\x1b[0m${terminalSwitchResetMarker}tab2 prompt\$ ',
+              );
+              async.flushMicrotasks();
+              expect(controller.isSwitchingTab, isFalse);
+              expect(controller.isAwaitingSwitchRedraw, isFalse);
+            } finally {
+              controller.dispose();
+            }
+          });
+        },
+      );
+    }
+
+    test('matches switch reset marker split across consecutive stdout chunks', () async {
+      final (session, controller) = await _connectSwitchController(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one', active: true),
+            TerminalTab(id: 'tab2', title: 'two'),
+          ],
+        ),
+      );
+
+      expect(await controller.selectTab('tab2'), isTrue);
+      expect(controller.isSwitchingTab, isTrue);
+
+      session.emitStdout('old noise\x1b[2J\x1b[3');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isTrue);
+
+      session.emitStdout('J\x1b[Hnew tab content');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isFalse);
+    });
+
+    test('reset-only chunk waits for post-reset output before dismissing', () {
+      fakeAsync((async) {
+        final (session, controller) = _createSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'hc',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one', active: true),
+              TerminalTab(id: 'tab2', title: 'two'),
+            ],
+          ),
+          switchRedrawGrace: const Duration(milliseconds: 200),
+          switchResetGrace: const Duration(milliseconds: 2500),
+          registerTearDown: false,
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+
+          bool? selected;
+          unawaited(controller.selectTab('tab2').then((v) => selected = v));
+          async.flushMicrotasks();
+          expect(selected, isTrue);
+          expect(controller.isSwitchingTab, isTrue);
+
+          // Reset marker arrives alone (no screen content yet): keep overlay up
+          // so we do not flash a blank screen.
+          session.emitStdout('\x1b[0m$terminalSwitchResetMarker');
+          async.flushMicrotasks();
+          expect(controller.isSwitchingTab, isTrue);
+
+          // Next chunk with new tab content dismisses immediately.
+          async.elapse(const Duration(milliseconds: 50));
+          expect(controller.isSwitchingTab, isTrue);
+          session.emitStdout('hc tab2 content\r\n');
+          async.flushMicrotasks();
+          expect(controller.isSwitchingTab, isFalse);
+        } finally {
+          controller.dispose();
+        }
+      });
+    });
+
+    test('reset-only chunk on genuinely blank tab clears after switchRedrawGrace', () {
+      fakeAsync((async) {
+        final (session, controller) = _createSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'tuios',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one', active: true),
+              TerminalTab(id: 'tab2', title: 'blank'),
+            ],
+          ),
+          switchRedrawGrace: const Duration(milliseconds: 200),
+          switchResetGrace: const Duration(milliseconds: 2500),
+          registerTearDown: false,
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+
+          unawaited(controller.selectTab('tab2'));
+          async.flushMicrotasks();
+          expect(controller.isSwitchingTab, isTrue);
+
+          // Wait 600ms before reset arrives (past switchRedrawGrace, within
+          // switchResetGrace).
+          async.elapse(const Duration(milliseconds: 600));
+          expect(controller.isSwitchingTab, isTrue);
+
+          // Reset-only chunk shortens the remaining timer to switchRedrawGrace.
+          session.emitStdout(terminalSwitchResetMarker);
+          async.flushMicrotasks();
+          expect(controller.isSwitchingTab, isTrue);
+
+          async.elapse(const Duration(milliseconds: 199));
+          expect(controller.isSwitchingTab, isTrue);
+
+          async.elapse(const Duration(milliseconds: 2));
+          expect(controller.isSwitchingTab, isFalse);
+        } finally {
+          controller.dispose();
+        }
+      });
+    });
+
+    test('early arrival race: reset + replay during in-flight selectTab dismisses immediately on reply', () async {
+      final (session, controller) = await _connectSwitchController(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one', active: true),
+            TerminalTab(id: 'tab2', title: 'two'),
+          ],
+        ),
+      );
+
+      session.holdTabActions = true;
+      final done = controller.selectTab('tab2');
+      expect(controller.isSwitchingTab, isTrue);
+
+      // Reset + replay lands on stdout BEFORE the tunn.ctrl JSON reply arrives.
+      session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isTrue);
+
+      // Once selectTab reply lands, overlay clears immediately without waiting
+      // for a second reset.
+      session.releaseNextTabAction(
+        overrideState: const TermState(
+          cwd: '/repo/tab2',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one'),
+            TerminalTab(id: 'tab2', title: 'two', active: true),
+          ],
+        ),
+      );
+      expect(await done, isTrue);
+      expect(controller.isSwitchingTab, isFalse);
+    });
+
+    test('rapid double switch on rex ignores earlier tab reset arriving while second switch is in flight', () async {
+      final (session, controller) = await _connectSwitchController(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one', active: true),
+            TerminalTab(id: 'tab2', title: 'two'),
+            TerminalTab(id: 'tab3', title: 'three'),
+          ],
+        ),
+      );
+
+      session.holdTabActions = true;
+      final first = controller.selectTab('tab2');
+      final second = controller.selectTab('tab3');
+      expect(controller.switchingTabId, 'tab3');
+
+      // First switch reply lands while second is still in flight.
+      session.releaseNextTabAction(
+        overrideState: const TermState(
+          cwd: '/repo/tab2',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one'),
+            TerminalTab(id: 'tab2', title: 'two', active: true),
+            TerminalTab(id: 'tab3', title: 'three'),
+          ],
+        ),
+      );
+      expect(await first, isTrue);
+
+      // tab2's reset + replay arrives while tab3 is in flight: must NOT spoof
+      // tab3's redraw boundary.
+      session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isTrue);
+      expect(controller.switchingTabId, 'tab3');
+
+      // tab3 reply lands: overlay must STAY up waiting for tab3's own reset.
+      session.releaseNextTabAction(
+        overrideState: const TermState(
+          cwd: '/repo/tab3',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one'),
+            TerminalTab(id: 'tab2', title: 'two'),
+            TerminalTab(id: 'tab3', title: 'three', active: true),
+          ],
+        ),
+      );
+      expect(await second, isTrue);
+      expect(controller.isSwitchingTab, isTrue);
+      expect(controller.isAwaitingSwitchRedraw, isTrue);
+
+      // tab3's reset + replay dismisses the overlay.
+      session.emitStdout('${terminalSwitchResetMarker}tab3 replay\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isFalse);
+    });
+
+    test('newTab on rex ignores stale pre-reset bytes and dismisses on reset + new tab output', () async {
+      final (session, controller) = await _connectSwitchController(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api', active: true),
+          ],
+        ),
+      );
+
+      session.holdTabActions = true;
+      final created = controller.newTab(cwd: '/repo/new', harness: 'claude');
+      expect(controller.isSwitchingTab, isTrue);
+      expect(controller.isCreatingTab, isTrue);
+
+      session.releaseNextTabAction(
+        overrideState: const TermState(
+          cwd: '/repo/new',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api'),
+            TerminalTab(id: 'tab2', title: 'claude', active: true),
+          ],
+        ),
+      );
+      expect(await created, isTrue);
+      expect(controller.isSwitchingTab, isTrue);
+      expect(controller.switchingTabId, 'tab2');
+
+      // Stale output from tab1 must not dismiss the overlay.
+      session.emitStdout('stale tab1 output\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isTrue);
+
+      // Reset + new tab output dismisses immediately.
+      session.emitStdout('${terminalSwitchResetMarker}claude ready\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isFalse);
+      expect(controller.isCreatingTab, isFalse);
+    });
+
+    test('switchResetGrace timeout fallback clears overlay if reset never arrives', () {
+      fakeAsync((async) {
+        final (session, controller) = _createSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one', active: true),
+              TerminalTab(id: 'tab2', title: 'two'),
+            ],
+          ),
+          switchRedrawGrace: const Duration(milliseconds: 200),
+          switchResetGrace: const Duration(milliseconds: 1200),
+          registerTearDown: false,
+        );
+        try {
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+
+          unawaited(controller.selectTab('tab2'));
+          async.flushMicrotasks();
+          expect(controller.isSwitchingTab, isTrue);
+
+          session.emitStdout('stale bytes without reset\r\n');
+          async.flushMicrotasks();
+          expect(controller.isSwitchingTab, isTrue);
+
+          async.elapse(const Duration(milliseconds: 1199));
+          expect(controller.isSwitchingTab, isTrue);
+
+          async.elapse(const Duration(milliseconds: 2));
+          expect(controller.isSwitchingTab, isFalse);
+        } finally {
+          controller.dispose();
+        }
+      });
+    });
   });
 }

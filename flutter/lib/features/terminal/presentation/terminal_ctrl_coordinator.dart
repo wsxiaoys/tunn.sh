@@ -19,6 +19,7 @@ class TerminalCtrlCoordinator {
     required this.statePollInterval,
     required this.cpuWarmupDelay,
     required this.switchRedrawGrace,
+    this.switchResetGrace = const Duration(milliseconds: 2500),
     required this.branchResolver,
     required this._isConnected,
     required this._getAux,
@@ -46,6 +47,7 @@ class TerminalCtrlCoordinator {
     );
     _switchTracker = TerminalTabSwitchTracker(
       switchRedrawGrace: switchRedrawGrace,
+      switchResetGrace: switchResetGrace,
       onNotifyStatus: _onNotifyStatus,
       onTabSwitchReady: _onTabSwitchReady,
       onCleared: _cwdTracker.clearPreSwitchCwd,
@@ -84,6 +86,7 @@ class TerminalCtrlCoordinator {
   final Duration statePollInterval;
   final Duration cpuWarmupDelay;
   final Duration switchRedrawGrace;
+  final Duration switchResetGrace;
   final Duration optimisticUnblockTtl;
   final Duration optimisticUnblockReconcileDelay;
   final DateTime Function() clock;
