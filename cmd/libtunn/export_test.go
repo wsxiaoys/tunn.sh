@@ -1217,6 +1217,10 @@ func TestSocksResetConcurrency(t *testing.T) {
 	t.Cleanup(func() { socksStop(addr) })
 
 	// Phase 1: concurrent socksReset + socksUpdateNodes + lookupSocks.
+	srv := lookupSocks(addr)
+	if srv == nil {
+		t.Fatalf("lookupSocks(%q) = nil immediately after start", addr)
+	}
 	var wg sync.WaitGroup
 	var curAddrMu sync.Mutex
 	curAddr := addr
@@ -1252,27 +1256,44 @@ func TestSocksResetConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 
+	// Registry key must stay synchronized with srv.Addr() after concurrent resets.
+	liveAddr := srv.Addr()
+	if got := lookupSocks(liveAddr); got != srv {
+		t.Fatalf("lookupSocks(%q) = %v after concurrent resets, want %v", liveAddr, got, srv)
+	}
+
 	// Phase 2: concurrent socksReset + socksStop; stopped server must stay removed.
-	curAddrMu.Lock()
-	finalAddr := curAddr
-	curAddrMu.Unlock()
+	var phase2AddrsMu sync.Mutex
+	phase2Addrs := []string{liveAddr}
 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for range 5 {
-			_ = decodeReply(t, socksReset(finalAddr))
+			reply := decodeReply(t, socksReset(liveAddr))
+			if next, ok := reply["addr"].(string); ok && next != "" {
+				phase2AddrsMu.Lock()
+				phase2Addrs = append(phase2Addrs, next)
+				phase2AddrsMu.Unlock()
+			}
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		socksStop(finalAddr)
+		socksStop(liveAddr)
 	}()
 	wg.Wait()
 
 	// Clean up any address it may have moved to before stop, then verify gone.
-	socksStop(finalAddr)
-	if srv := lookupSocks(finalAddr); srv != nil {
-		t.Fatalf("lookupSocks(%q) = %v after stop, want nil", finalAddr, srv)
+	for _, a := range phase2Addrs {
+		socksStop(a)
 	}
+	socksMu.Lock()
+	for k, v := range socksServers {
+		if v == srv {
+			socksMu.Unlock()
+			t.Fatalf("socksServers[%q] still holds stopped server after stop", k)
+		}
+	}
+	socksMu.Unlock()
 }

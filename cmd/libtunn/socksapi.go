@@ -94,14 +94,19 @@ func socksReset(addr string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
-	if newAddr != addr {
-		socksMu.Lock()
-		if socksServers[addr] == srv {
-			delete(socksServers, addr)
-			socksServers[newAddr] = srv
+	socksMu.Lock()
+	for k, v := range socksServers {
+		if v == srv {
+			curAddr := srv.Addr()
+			if k != curAddr {
+				delete(socksServers, k)
+				socksServers[curAddr] = srv
+			}
+			newAddr = curAddr
+			break
 		}
-		socksMu.Unlock()
 	}
+	socksMu.Unlock()
 	return jsonString(map[string]any{"ok": true, "addr": newAddr})
 }
 
