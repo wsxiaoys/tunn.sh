@@ -11,14 +11,17 @@ artifact it uploads (`/tmp/tunn-probe-evidence.md`, artifact
 | A | ubuntu-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49008997206 |
 | A | macos-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49009000561 |
 | C | ubuntu-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49009003361 |
+| C | macos-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49009365141 |
 
-All five runs were dispatched on branch `spike/tunn-on-ci` at
-`3e437a19` (the sha this file is committed at), with
+All six runs were dispatched on branch `spike/tunn-on-ci` with the workflow file
+at revision
+`3e437a19`,
+which is the last commit that changed the workflow:
 `gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=<os> -f phase=<phase>`.
-The fifth run (C) is phase C's first half only: it restores the room member key
-from the repository secret and runs the code-less rejoin. There is no phase B run
-because B needs a node invite code minted in the room TUI, which this seat cannot
-open (see README.md, "the blocker").
+The two phase C runs are phase C's first half only: they restore the room member
+key from the repository secret and run the code-less rejoin. There is no phase B
+run because B needs a node invite code minted in the room TUI, which this seat
+cannot open (see README.md, "the blocker").
 
 ---
 
@@ -1424,6 +1427,8 @@ Connection closed by UNKNOWN port 65535
 
 ## phase C — the reuse path: rejoin with the key restored and NO invite code
 
+### ubuntu-latest
+
 ```text
 ### run context
 
@@ -1770,6 +1775,365 @@ $ sh -c systemctl --user status --no-pager 2>&1 | head -12; launchctl list 2>/de
            └─init.scope
              ├─1150 /usr/lib/systemd/systemd --user
              └─1183 "(sd-pam)"
+[exit 0]
+```
+
+### ssh config written by connect
+
+```console
+$ sh -c sed -n "1,60p" "$HOME/.ssh/config" 2>&1; true
+# >>> tunn.sh connect (managed) >>>
+Host tunn.sh
+  ProxyCommand ~/.local/bin/tunn dial -- %h %p
+Host *.tunn
+  ProxyCommand ~/.local/bin/tunn dial -- %h %p
+  ServerAliveInterval 0
+# <<< tunn.sh connect (managed) <<<
+[exit 0]
+```
+
+### NODE READY
+
+node name: <could not parse from tunn status>
+the outside controller dials it as `ssh -J tunn.sh <name> 'hostname; whoami; uname -srm'`
+
+### hold skipped
+
+sleep_seconds=0: the runner exits immediately after the probe.
+```
+
+### macos-latest
+
+The same path on macOS. This also exercises the harness portability of
+identity restore — BSD `base64 -D` rather than GNU `--decode` — and the
+decoded key reports the same fingerprint.
+
+```text
+### run context
+
+Darwin 25.6.0 arm64 · runner macOS/ARM64 · image macos26 20261130.0538.1 · phase C · sleep 0s · client advertised by the relay will be darwin/arm64
+
+### id
+
+```console
+$ id
+uid=501(runner) gid=20(staff) groups=20(staff),12(everyone),61(localaccounts),79(_appserverusr),80(admin),81(_appserveradm),264(_webdeveloper),33(_appstore),98(_lpadmin),100(_lpoperator),204(_developer),250(_analyticsusers),395(com.apple.access_ftp),398(com.apple.access_screensharing),399(com.apple.access_ssh),400(com.apple.access_remote_ae),701(com.apple.sharepoint.group.1)
+[exit 0]
+```
+
+### /dev/net/tun and /dev/tun* (Linux TUN; macOS has no /dev/tun*)
+
+```console
+$ sh -c ls -l /dev/net/tun 2>&1; ls -l /dev/tun* 2>&1; true
+ls: /dev/net/tun: No such file or directory
+ls: /dev/tun*: No such file or directory
+[exit 0]
+```
+
+### sudo -n true (passwordless sudo available?)
+
+```console
+$ sudo -n true
+
+[exit 0]
+```
+
+### systemd --user (Linux user service)
+
+```console
+$ sh -c command -v systemctl >/dev/null 2>&1 && { systemctl --user is-system-running 2>&1 || true; } || echo "no systemctl on PATH"
+no systemctl on PATH
+[exit 0]
+```
+
+### launchd (macOS user service domain)
+
+```console
+$ sh -c command -v launchctl >/dev/null 2>&1 && { launchctl print "gui/$(id -u)" 2>&1 | head -3; } || echo "no launchctl on PATH"
+gui/501 = {
+	type = login
+	handle = 100002
+[exit 0]
+```
+
+### user linger / XDG_RUNTIME_DIR
+
+```console
+$ sh -c echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-<unset>}"; ls -ld "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>&1; true
+XDG_RUNTIME_DIR=<unset>
+ls: /run/user/501: No such file or directory
+[exit 0]
+```
+
+### no node state secret
+
+TUNN_CI_NODE_STATE_B64 is unset: only the key identity is being restored.
+
+### fingerprint of the injected room key
+
+```console
+$ ssh-keygen -lf /Users/runner/work/_temp/tunn-ci-id_ed25519
+256 SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI ci-runner (ED25519)
+[exit 0]
+```
+
+### restored identity fingerprint
+
+```console
+$ ssh-keygen -lf /Users/runner/.ssh/id_ed25519
+256 SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI ci-runner (ED25519)
+[exit 0]
+```
+
+### install the dialer
+
+```console
+$ sh -c curl -fsSL --max-time 25 https://tunn.sh/install.sh | sh
+tunn.sh: fetching tunn client (darwin/arm64)
+tunn.sh: warning: could not fetch agent skill: exit status 255: Host key verification failed.
+✔ installed tunn
+  binary       /Users/runner/.cache/tunn.sh/tunn (linked ~/.local/bin/tunn)
+  ssh config   ~/.ssh/config (Host *.tunn)
+  agent skill  skipped (unavailable)
+  auto update  enabled
+[exit 0]
+```
+
+### rejoin WITHOUT a code (`ssh tunn.sh connect | sh`: a machine the room already authorized)
+
+```console
+$ sh -c ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 tunn.sh connect | sh
+Warning: Permanently added 'tunn.sh' (ED25519) to the list of known hosts.
+tunn.sh: this machine's SSH key is not authorized as a node.
+Authorize it from the room's TUI (a device key, ssh tunn.sh, [1] nodes → a):
+
+  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN4XwghqNFE5Pwq6cbXrPIwgjobKViqzMr2zehzF3kQW
+
+Or join with an invite code minted there ([1] nodes → i):
+
+  ssh tunn.sh connect --code <code> | sh
+[exit 1]
+```
+
+### tunn status on the runner
+
+```console
+$ /Users/runner/.cache/tunn.sh/tunn status
+tunn node: stopped
+  mode:    none
+  log:     /Users/runner/.local/state/tunn.sh/daemon.log
+  binary:  /Users/runner/.cache/tunn.sh/tunn
+web:     not installed
+[exit 1]
+```
+
+### tunn status --json
+
+```console
+$ /Users/runner/.cache/tunn.sh/tunn status --json
+{"running":false,"pid":0,"mode":"none","state_dir":"/Users/runner/.local/state/tunn.sh","log_path":"/Users/runner/.local/state/tunn.sh/daemon.log","binary":"/Users/runner/.cache/tunn.sh/tunn","web":{"installed":false,"running":false,"mode":"none","listen":"127.0.0.1:22879","pac_state":"not-installed"}}
+[exit 1]
+```
+
+### tunn netcheck from inside the runner (NAT class, mapped endpoint, relay RTT/region)
+
+```console
+$ /Users/runner/.cache/tunn.sh/tunn netcheck
+nat          cone
+stun         tunn.sh:3478 · rtt 98ms (2nd stun.chat.bilibili.com:3478,stun.cloudflare.com:3478)
+external     13.105.117.248:37201
+hairpin      no
+local        192.168.64.11:53540
+relay        tunn.sh · rtt 5ms · region sjc
+portal       captive portal detected — sign in at https://tunn.sh/generate_204
+note         stun leg tunn.sh:3478 → mapped 13.105.117.248:37201
+note         stun leg stun.chat.bilibili.com:3478 → mapped 13.105.117.248:37201
+note         stun leg stun.cloudflare.com:3478 → mapped 13.105.117.248:37201
+[exit 0]
+```
+
+### the user service that keeps the node alive
+
+```console
+$ sh -c systemctl --user status --no-pager 2>&1 | head -12; launchctl list 2>/dev/null | grep -i tunn || true
+sh: systemctl: command not found
+[exit 0]
+```
+
+### ssh config written by connect
+
+```console
+$ sh -c sed -n "1,60p" "$HOME/.ssh/config" 2>&1; true
+# >>> tunn.sh connect (managed) >>>
+Host tunn.sh
+  ProxyCommand ~/.local/bin/tunn dial -- %h %p
+Host *.tunn
+  ProxyCommand ~/.local/bin/tunn dial -- %h %p
+  ServerAliveInterval 0
+# <<< tunn.sh connect (managed) <<<
+[exit 0]
+```
+
+### NODE READY
+
+node name: <could not parse from tunn status>
+the outside controller dials it as `ssh -J tunn.sh <name> 'hostname; whoami; uname -srm'`
+##[notice]<unknown>
+
+### hold skipped
+
+sleep_seconds=0: the runner exits immediately after the probe.
+
+===== evidence (/tmp/tunn-probe-evidence.md) =====
+
+### run context
+
+Darwin 25.6.0 arm64 · runner macOS/ARM64 · image macos26 20261130.0538.1 · phase C · sleep 0s · client advertised by the relay will be darwin/arm64
+
+### id
+
+```console
+$ id
+uid=501(runner) gid=20(staff) groups=20(staff),12(everyone),61(localaccounts),79(_appserverusr),80(admin),81(_appserveradm),264(_webdeveloper),33(_appstore),98(_lpadmin),100(_lpoperator),204(_developer),250(_analyticsusers),395(com.apple.access_ftp),398(com.apple.access_screensharing),399(com.apple.access_ssh),400(com.apple.access_remote_ae),701(com.apple.sharepoint.group.1)
+[exit 0]
+```
+
+### /dev/net/tun and /dev/tun* (Linux TUN; macOS has no /dev/tun*)
+
+```console
+$ sh -c ls -l /dev/net/tun 2>&1; ls -l /dev/tun* 2>&1; true
+ls: /dev/net/tun: No such file or directory
+ls: /dev/tun*: No such file or directory
+[exit 0]
+```
+
+### sudo -n true (passwordless sudo available?)
+
+```console
+$ sudo -n true
+
+[exit 0]
+```
+
+### systemd --user (Linux user service)
+
+```console
+$ sh -c command -v systemctl >/dev/null 2>&1 && { systemctl --user is-system-running 2>&1 || true; } || echo "no systemctl on PATH"
+no systemctl on PATH
+[exit 0]
+```
+
+### launchd (macOS user service domain)
+
+```console
+$ sh -c command -v launchctl >/dev/null 2>&1 && { launchctl print "gui/$(id -u)" 2>&1 | head -3; } || echo "no launchctl on PATH"
+gui/501 = {
+	type = login
+	handle = 100002
+[exit 0]
+```
+
+### user linger / XDG_RUNTIME_DIR
+
+```console
+$ sh -c echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-<unset>}"; ls -ld "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>&1; true
+XDG_RUNTIME_DIR=<unset>
+ls: /run/user/501: No such file or directory
+[exit 0]
+```
+
+### no node state secret
+
+TUNN_CI_NODE_STATE_B64 is unset: only the key identity is being restored.
+
+### fingerprint of the injected room key
+
+```console
+$ ssh-keygen -lf /Users/runner/work/_temp/tunn-ci-id_ed25519
+256 SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI ci-runner (ED25519)
+[exit 0]
+```
+
+### restored identity fingerprint
+
+```console
+$ ssh-keygen -lf /Users/runner/.ssh/id_ed25519
+256 SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI ci-runner (ED25519)
+[exit 0]
+```
+
+### install the dialer
+
+```console
+$ sh -c curl -fsSL --max-time 25 https://tunn.sh/install.sh | sh
+tunn.sh: fetching tunn client (darwin/arm64)
+tunn.sh: warning: could not fetch agent skill: exit status 255: Host key verification failed.
+✔ installed tunn
+  binary       /Users/runner/.cache/tunn.sh/tunn (linked ~/.local/bin/tunn)
+  ssh config   ~/.ssh/config (Host *.tunn)
+  agent skill  skipped (unavailable)
+  auto update  enabled
+[exit 0]
+```
+
+### rejoin WITHOUT a code (`ssh tunn.sh connect | sh`: a machine the room already authorized)
+
+```console
+$ sh -c ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 tunn.sh connect | sh
+Warning: Permanently added 'tunn.sh' (ED25519) to the list of known hosts.
+tunn.sh: this machine's SSH key is not authorized as a node.
+Authorize it from the room's TUI (a device key, ssh tunn.sh, [1] nodes → a):
+
+  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN4XwghqNFE5Pwq6cbXrPIwgjobKViqzMr2zehzF3kQW
+
+Or join with an invite code minted there ([1] nodes → i):
+
+  ssh tunn.sh connect --code <code> | sh
+[exit 1]
+```
+
+### tunn status on the runner
+
+```console
+$ /Users/runner/.cache/tunn.sh/tunn status
+tunn node: stopped
+  mode:    none
+  log:     /Users/runner/.local/state/tunn.sh/daemon.log
+  binary:  /Users/runner/.cache/tunn.sh/tunn
+web:     not installed
+[exit 1]
+```
+
+### tunn status --json
+
+```console
+$ /Users/runner/.cache/tunn.sh/tunn status --json
+{"running":false,"pid":0,"mode":"none","state_dir":"/Users/runner/.local/state/tunn.sh","log_path":"/Users/runner/.local/state/tunn.sh/daemon.log","binary":"/Users/runner/.cache/tunn.sh/tunn","web":{"installed":false,"running":false,"mode":"none","listen":"127.0.0.1:22879","pac_state":"not-installed"}}
+[exit 1]
+```
+
+### tunn netcheck from inside the runner (NAT class, mapped endpoint, relay RTT/region)
+
+```console
+$ /Users/runner/.cache/tunn.sh/tunn netcheck
+nat          cone
+stun         tunn.sh:3478 · rtt 98ms (2nd stun.chat.bilibili.com:3478,stun.cloudflare.com:3478)
+external     13.105.117.248:37201
+hairpin      no
+local        192.168.64.11:53540
+relay        tunn.sh · rtt 5ms · region sjc
+portal       captive portal detected — sign in at https://tunn.sh/generate_204
+note         stun leg tunn.sh:3478 → mapped 13.105.117.248:37201
+note         stun leg stun.chat.bilibili.com:3478 → mapped 13.105.117.248:37201
+note         stun leg stun.cloudflare.com:3478 → mapped 13.105.117.248:37201
+[exit 0]
+```
+
+### the user service that keeps the node alive
+
+```console
+$ sh -c systemctl --user status --no-pager 2>&1 | head -12; launchctl list 2>/dev/null | grep -i tunn || true
+sh: systemctl: command not found
 [exit 0]
 ```
 

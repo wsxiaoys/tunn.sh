@@ -20,7 +20,7 @@ Artifacts of this PR (all throwaway, expected to be **closed unmerged**):
 | **D** | platform facts and fallbacks on both images | **VALIDATED** | every fact measured on both images; see the table below |
 | **A** (discriminator) | outbound reach to the room from a runner with **no dialer install** | **PARTIAL** | on both images the relay-only path runs end to end and is refused *only* by room authorization; the room-member half is unrun (no room credential available from this seat) |
 | **B** | install + join as a node + inbound remote control | **NOT RUN** | needs a node invite code minted in the room TUI, which this seat cannot open; harness implemented and its door behaviour measured via C |
-| **C** | rejoin as the same node with **no new invite** | **PARTIAL** | the mechanism is proven in source and the code-less rejoin executes on a runner (the relay itself prints the required authorization); the run-to-run "same name, no invite" observation needs an authorized key |
+| **C** | rejoin as the same node with **no new invite** | **PARTIAL** | the mechanism is proven in source and the code-less rejoin executes on **both** images (the relay itself prints the required authorization); the run-to-run "same name, no invite" observation needs an authorized key |
 
 Verdict wording follows the card: A was not a hard failure — the relay is
 reachable from both images and the door answers in ~1 s. What is missing is a
@@ -29,7 +29,7 @@ property of hosted runners.
 
 ## What was measured
 
-Five dispatch-only runs (`probe.md` carries every one of them verbatim):
+Six dispatch-only runs (`probe.md` carries every one of them verbatim):
 
 | phase | runner | run |
 | --- | --- | --- |
@@ -38,6 +38,7 @@ Five dispatch-only runs (`probe.md` carries every one of them verbatim):
 | A | ubuntu-latest | [49008997206](https://github.com/wsxiaoys/tunn.sh/actions/runs/49008997206) |
 | A | macos-latest | [49009000561](https://github.com/wsxiaoys/tunn.sh/actions/runs/49009000561) |
 | C | ubuntu-latest | [49009003361](https://github.com/wsxiaoys/tunn.sh/actions/runs/49009003361) |
+| C | macos-latest | [49009365141](https://github.com/wsxiaoys/tunn.sh/actions/runs/49009365141) |
 
 ### D — platform facts, side by side
 
@@ -282,7 +283,7 @@ Two limits to carry, both from the same mechanism:
 - Phase C's run-to-run observation (same name, no invite, across two jobs) was
   not executed; only its code-less rejoin path was, and it stops at authorization.
 - One room (`hazy-gecko-59`), one controller host, one relay edge region (`sjc`),
-  one image per OS, one run per phase. Nothing about other rooms, other regions,
+  one image per OS, one or two runs per phase. Nothing about other rooms, other regions,
   or Windows.
 - Whether a joined node's transport ends up `direct:` or `relay:` on a runner —
   `netcheck` says the NAT is cone and hole-punchable on both images, but that is
