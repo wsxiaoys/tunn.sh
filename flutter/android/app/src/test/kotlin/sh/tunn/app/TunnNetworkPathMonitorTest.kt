@@ -1,7 +1,8 @@
 package sh.tunn.app
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,28 +31,9 @@ class TunnNetworkPathMonitorTest {
     }
 
     @Test
-    fun fingerprintIsDeterministicRegardlessOfOrder() {
-        val a = NetworkPathSnapshot(
-            networkHandle = 42L,
-            interfaceName = "wlan0",
-            linkAddresses = listOf("192.168.1.10/24", "fe80::1/64"),
-            routes = listOf("0.0.0.0/0->192.168.1.1@wlan0", "192.168.1.0/24->direct@wlan0"),
-            capabilities = setOf("WIFI", "INTERNET", "VALIDATED"),
-        )
-        val b = NetworkPathSnapshot(
-            networkHandle = 42L,
-            interfaceName = "wlan0",
-            linkAddresses = listOf("fe80::1/64", "192.168.1.10/24"),
-            routes = listOf("192.168.1.0/24->direct@wlan0", "0.0.0.0/0->192.168.1.1@wlan0"),
-            capabilities = setOf("VALIDATED", "WIFI", "INTERNET"),
-        )
-        assertEquals(a.fingerprint(), b.fingerprint())
-    }
-
-    @Test
-    fun suppressesInitialSnapshotAndCoalescesTripleCallbackBurst() {
+    fun emitsInitialSnapshotWithIsInitialTrueAndCoalescesTripleCallbackBurst() {
         val scheduler = FakeScheduler()
-        val emitted = mutableListOf<String>()
+        val emitted = mutableListOf<BridgeNetworkPathSnapshot>()
         val tracker = NetworkPathTracker(
             debounceMs = 75L,
             scheduler = scheduler,
@@ -59,31 +41,39 @@ class TunnNetworkPathMonitorTest {
         )
 
         // Android delivers onAvailable + onCapabilitiesChanged + onLinkPropertiesChanged
-        // back-to-back on registration; debounce must coalesce them into one baseline.
+        // back-to-back on registration; debounce must coalesce them into one initial snapshot.
         tracker.onAvailable(100L)
         tracker.onCapabilitiesChanged(100L, setOf("INTERNET", "VALIDATED", "WIFI"))
         tracker.onLinkPropertiesChanged(
             networkHandle = 100L,
             interfaceName = "wlan0",
-            linkAddresses = listOf("192.168.1.10/24"),
+            linkAddresses = listOf("192.168.1.10/24", "fe80::1/64"),
             routes = listOf("0.0.0.0/0->192.168.1.1@wlan0"),
         )
         assertEquals(3, scheduler.scheduleCount)
         assertEquals(75L, scheduler.lastDelayMs)
 
         scheduler.flush()
-        assertTrue("initial snapshot must be suppressed", emitted.isEmpty())
+        assertEquals(1, emitted.size)
+        val initial = emitted[0]
+        assertEquals(BridgeNetworkPathStatus.SATISFIED, initial.status)
+        assertTrue(initial.isInitial)
+        assertEquals(100L, initial.networkHandle)
+        assertEquals(listOf("wlan0"), initial.interfaces)
+        assertEquals(listOf("192.168.1.10/24", "fe80::1/64"), initial.linkAddresses)
+        assertEquals(listOf("0.0.0.0/0->192.168.1.1@wlan0"), initial.routes)
+        assertEquals(listOf("INTERNET", "VALIDATED", "WIFI"), initial.capabilities)
 
-        // Identical update must not emit.
+        // Identical raw update must not emit.
         tracker.onCapabilitiesChanged(100L, setOf("INTERNET", "VALIDATED", "WIFI"))
         scheduler.flush()
-        assertTrue("unchanged fingerprint must not emit", emitted.isEmpty())
+        assertEquals("unchanged raw snapshot must not emit", 1, emitted.size)
     }
 
     @Test
     fun detectsSameTypeWifiRoamOnGatewayOrIpOrHandleChange() {
         val scheduler = FakeScheduler()
-        val emitted = mutableListOf<String>()
+        val emitted = mutableListOf<BridgeNetworkPathSnapshot>()
         val tracker = NetworkPathTracker(
             debounceMs = 75L,
             scheduler = scheduler,
@@ -100,7 +90,8 @@ class TunnNetworkPathMonitorTest {
             routes = listOf("0.0.0.0/0->192.168.1.1@wlan0"),
         )
         scheduler.flush()
-        assertTrue(emitted.isEmpty())
+        assertEquals(1, emitted.size)
+        assertTrue(emitted[0].isInitial)
 
         // Same-type Wi-Fi roam: still WIFI on wlan0, but new IP and gateway.
         tracker.onLinkPropertiesChanged(
@@ -110,8 +101,9 @@ class TunnNetworkPathMonitorTest {
             routes = listOf("0.0.0.0/0->10.0.2.1@wlan0"),
         )
         scheduler.flush()
-        assertEquals(1, emitted.size)
-        assertTrue(emitted[0].contains("10.0.2.44/24"))
+        assertEquals(2, emitted.size)
+        assertFalse(emitted[1].isInitial)
+        assertEquals(listOf("10.0.2.44/24"), emitted[1].linkAddresses)
 
         // Same-type Wi-Fi roam to a new Android networkHandle with same capabilities.
         tracker.onAvailable(200L)
@@ -123,15 +115,15 @@ class TunnNetworkPathMonitorTest {
             routes = listOf("0.0.0.0/0->10.0.2.1@wlan0"),
         )
         scheduler.flush()
-        assertEquals(2, emitted.size)
-        assertNotEquals(emitted[0], emitted[1])
-        assertTrue(emitted[1].contains("net=200"))
+        assertEquals(3, emitted.size)
+        assertFalse(emitted[2].isInitial)
+        assertEquals(200L, emitted[2].networkHandle)
     }
 
     @Test
-    fun onLostRecordsLostSoReconnectingToSameNetworkEmits() {
+    fun onLostEmitsLostSnapshotSoReconnectingToSameNetworkEmits() {
         val scheduler = FakeScheduler()
-        val emitted = mutableListOf<String>()
+        val emitted = mutableListOf<BridgeNetworkPathSnapshot>()
         val tracker = NetworkPathTracker(
             debounceMs = 75L,
             scheduler = scheduler,
@@ -147,14 +139,18 @@ class TunnNetworkPathMonitorTest {
             routes = listOf("0.0.0.0/0->192.168.1.1@wlan0"),
         )
         scheduler.flush()
-        assertTrue(emitted.isEmpty())
+        assertEquals(1, emitted.size)
+        assertTrue(emitted[0].isInitial)
 
-        // Drop network: must not emit on loss.
+        // Drop network: emits LOST with isInitial = false.
         tracker.onLost(100L)
         scheduler.flush()
-        assertTrue(emitted.isEmpty())
+        assertEquals(2, emitted.size)
+        assertEquals(BridgeNetworkPathStatus.LOST, emitted[1].status)
+        assertFalse(emitted[1].isInitial)
+        assertNull(emitted[1].networkHandle)
 
-        // Reconnect to the exact same network handle/IP/gateway: must emit.
+        // Reconnect to the exact same network handle/IP/gateway: must emit SATISFIED.
         tracker.onAvailable(100L)
         tracker.onCapabilitiesChanged(100L, setOf("INTERNET", "VALIDATED", "WIFI"))
         tracker.onLinkPropertiesChanged(
@@ -164,14 +160,16 @@ class TunnNetworkPathMonitorTest {
             routes = listOf("0.0.0.0/0->192.168.1.1@wlan0"),
         )
         scheduler.flush()
-        assertEquals(1, emitted.size)
-        assertTrue(emitted[0].contains("net=100"))
+        assertEquals(3, emitted.size)
+        assertEquals(BridgeNetworkPathStatus.SATISFIED, emitted[2].status)
+        assertFalse(emitted[2].isInitial)
+        assertEquals(100L, emitted[2].networkHandle)
     }
 
     @Test
     fun debounceCoalescesBurstIntoSingleEmission() {
         val scheduler = FakeScheduler()
-        val emitted = mutableListOf<String>()
+        val emitted = mutableListOf<BridgeNetworkPathSnapshot>()
         val tracker = NetworkPathTracker(
             debounceMs = 75L,
             scheduler = scheduler,
@@ -183,6 +181,7 @@ class TunnNetworkPathMonitorTest {
         tracker.onCapabilitiesChanged(1L, setOf("WIFI", "INTERNET"))
         tracker.onLinkPropertiesChanged(1L, "wlan0", listOf("192.168.1.2/24"), emptyList())
         scheduler.flush()
+        assertEquals(1, emitted.size)
 
         // Switch to cellular: 3 callbacks arrive before debounce fires -> 1 emit.
         tracker.onAvailable(2L)
@@ -190,15 +189,16 @@ class TunnNetworkPathMonitorTest {
         tracker.onLinkPropertiesChanged(2L, "rmnet_data0", listOf("100.64.0.9/32"), emptyList())
         scheduler.flush()
 
-        assertEquals(1, emitted.size)
-        assertTrue(emitted[0].contains("CELLULAR"))
-        assertTrue(emitted[0].contains("rmnet_data0"))
+        assertEquals(2, emitted.size)
+        assertFalse(emitted[1].isInitial)
+        assertEquals(listOf("rmnet_data0"), emitted[1].interfaces)
+        assertTrue(emitted[1].capabilities.contains("CELLULAR"))
     }
 
     @Test
     fun staleOnLostForPreviousNetworkDoesNotClobberNewNetwork() {
         val scheduler = FakeScheduler()
-        val emitted = mutableListOf<String>()
+        val emitted = mutableListOf<BridgeNetworkPathSnapshot>()
         val tracker = NetworkPathTracker(
             debounceMs = 75L,
             scheduler = scheduler,
@@ -209,6 +209,7 @@ class TunnNetworkPathMonitorTest {
         tracker.onCapabilitiesChanged(100L, setOf("WIFI", "INTERNET"))
         tracker.onLinkPropertiesChanged(100L, "wlan0", listOf("192.168.1.2/24"), emptyList())
         scheduler.flush()
+        assertEquals(1, emitted.size)
 
         tracker.onAvailable(200L)
         tracker.onCapabilitiesChanged(200L, setOf("CELLULAR", "INTERNET"))
@@ -217,14 +218,15 @@ class TunnNetworkPathMonitorTest {
         tracker.onLost(100L)
         scheduler.flush()
 
-        assertEquals(1, emitted.size)
-        assertTrue(emitted[0].contains("net=200"))
+        assertEquals(2, emitted.size)
+        assertEquals(BridgeNetworkPathStatus.SATISFIED, emitted[1].status)
+        assertEquals(200L, emitted[1].networkHandle)
     }
 
     @Test
-    fun coldStartOfflineEmitsFirstOnlineTransition() {
+    fun coldStartOfflineEmitsInitialLostThenFirstOnlineTransition() {
         val scheduler = FakeScheduler()
-        val emitted = mutableListOf<String>()
+        val emitted = mutableListOf<BridgeNetworkPathSnapshot>()
         val tracker = NetworkPathTracker(
             debounceMs = 75L,
             scheduler = scheduler,
@@ -232,12 +234,18 @@ class TunnNetworkPathMonitorTest {
         )
 
         tracker.markInitiallyOffline()
+        assertEquals(1, emitted.size)
+        assertEquals(BridgeNetworkPathStatus.LOST, emitted[0].status)
+        assertTrue(emitted[0].isInitial)
+
         tracker.onAvailable(300L)
         tracker.onCapabilitiesChanged(300L, setOf("WIFI", "INTERNET"))
         tracker.onLinkPropertiesChanged(300L, "wlan0", listOf("192.168.1.2/24"), emptyList())
         scheduler.flush()
 
-        assertEquals(1, emitted.size)
-        assertTrue(emitted[0].contains("net=300"))
+        assertEquals(2, emitted.size)
+        assertEquals(BridgeNetworkPathStatus.SATISFIED, emitted[1].status)
+        assertFalse(emitted[1].isInitial)
+        assertEquals(300L, emitted[1].networkHandle)
     }
 }

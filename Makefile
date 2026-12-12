@@ -82,11 +82,14 @@ test:
 ffi-exports:
 	$(GO) generate ./cmd/libtunn
 
-## pigeon: regenerate Pigeon platform bridges (browser + push) from flutter/pigeons/
+## pigeon: regenerate all Pigeon platform bridges from flutter/pigeons/
 .PHONY: pigeon
 pigeon:
 	cd flutter && $(DART) run pigeon --input pigeons/browser_bridge.dart
 	cd flutter && $(DART) run pigeon --input pigeons/push_bridge.dart
+	cd flutter && $(DART) run pigeon --input pigeons/external_url_bridge.dart
+	cd flutter && $(DART) run pigeon --input pigeons/feedback_bridge.dart
+	cd flutter && $(DART) run pigeon --input pigeons/network_bridge.dart
 
 ## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS; override GOARCH=...)
 .PHONY: dial-lib

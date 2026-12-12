@@ -14,7 +14,6 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterFragmentActivity() {
     private val pushBridge: TunnPushBridge by lazy { TunnPushBridge(this) }
@@ -43,6 +42,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        TunnExternalUrlHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         feedbackBridge.detach()
         networkPathMonitor.detach()
         pushBridge.detach()
@@ -141,30 +141,26 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun registerExternalUrlChannel(flutterEngine: FlutterEngine) {
-        MethodChannel(
+        TunnExternalUrlHostApi.setUp(
             flutterEngine.dartExecutor.binaryMessenger,
-            "sh.tunn/external_url"
-        ).setMethodCallHandler { call, result ->
-            if (call.method != "open") {
-                result.notImplemented()
-                return@setMethodCallHandler
-            }
-            val raw = call.argument<String>("url")
-            val uri = raw?.let { runCatching { Uri.parse(it) }.getOrNull() }
-            val scheme = uri?.scheme?.lowercase()
-            if (uri == null || (scheme != "http" && scheme != "https")) {
-                result.success(false)
-                return@setMethodCallHandler
-            }
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            object : TunnExternalUrlHostApi {
+                override suspend fun open(url: String): Boolean {
+                    val uri = runCatching { Uri.parse(url) }.getOrNull()
+                    val scheme = uri?.scheme?.lowercase()
+                    if (uri == null || (scheme != "http" && scheme != "https")) {
+                        return false
+                    }
+                    return try {
+                        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
                 }
-                startActivity(intent)
-                result.success(true)
-            } catch (_: Exception) {
-                result.success(false)
-            }
-        }
+            },
+        )
     }
 }

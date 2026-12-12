@@ -1,7 +1,9 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/platform/external_url_bridge.g.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -36,19 +38,11 @@ void main() {
     WidgetTester tester,
     String output,
   ) async {
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      externalUrlChannel,
-      (call) async {
-        external.add((call.arguments as Map)['url'] as String);
-        return true;
-      },
-    );
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        externalUrlChannel,
-        null,
-      ),
-    );
+    debugExternalUrlHostApiOverride = _TestExternalUrlHostApi((url) async {
+      external.add(url);
+      return true;
+    });
+    addTearDown(() => debugExternalUrlHostApiOverride = null);
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     expect(themeController.terminalMouseInput, isTrue);
@@ -228,10 +222,7 @@ void main() {
 
   testWidgets('a refused external open says so', (tester) async {
     await pumpTerminal(tester, '${osc8(pr, '#376')}\r\n');
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      externalUrlChannel,
-      (call) async => false,
-    );
+    debugExternalUrlHostApiOverride = _TestExternalUrlHostApi((_) async => false);
 
     await tapCell(tester, const VtCellOffset(0, 0));
     await tester.tap(find.text('External'));
@@ -240,4 +231,19 @@ void main() {
     expect(find.text('Could not open link'), findsOneWidget);
     expect(opened, isEmpty);
   });
+}
+
+class _TestExternalUrlHostApi implements TunnExternalUrlHostApi {
+  _TestExternalUrlHostApi(this._onOpen);
+
+  final Future<bool> Function(String url) _onOpen;
+
+  @override
+  BinaryMessenger? get pigeonVar_binaryMessenger => null;
+
+  @override
+  String get pigeonVar_messageChannelSuffix => '';
+
+  @override
+  Future<bool> open(String url) => _onOpen(url);
 }

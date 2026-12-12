@@ -3,6 +3,7 @@ import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
   private let networkPathMonitor = TunnNetworkPathMonitor()
+  private let externalUrlBridge = TunnExternalUrlBridge()
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -12,30 +13,23 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     networkPathMonitor.register(binaryMessenger: flutterViewController.engine.binaryMessenger)
-
-    // `sh.tunn/external_url` (`lib/core/platform/external_url_opener.dart`):
-    // hands a tapped terminal link to the default browser. Only http/https.
-    let externalUrlChannel = FlutterMethodChannel(
-      name: "sh.tunn/external_url",
-      binaryMessenger: flutterViewController.engine.binaryMessenger
+    TunnExternalUrlHostApiSetup.setUp(
+      binaryMessenger: flutterViewController.engine.binaryMessenger,
+      api: externalUrlBridge
     )
-    externalUrlChannel.setMethodCallHandler { call, result in
-      guard call.method == "open" else {
-        result(FlutterMethodNotImplemented)
-        return
-      }
-      guard let args = call.arguments as? [String: Any],
-        let raw = args["url"] as? String,
-        let url = URL(string: raw),
-        let scheme = url.scheme?.lowercased(),
-        scheme == "http" || scheme == "https"
-      else {
-        result(false)
-        return
-      }
-      result(NSWorkspace.shared.open(url))
-    }
 
     super.awakeFromNib()
+  }
+}
+
+private final class TunnExternalUrlBridge: TunnExternalUrlHostApi {
+  func open(url raw: String) async throws -> Bool {
+    guard let url = URL(string: raw),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "http" || scheme == "https"
+    else {
+      return false
+    }
+    return NSWorkspace.shared.open(url)
   }
 }

@@ -111,6 +111,93 @@ void main() {
     });
   });
 
+  group('canonicalNetworkPathSnapshot', () {
+    test('produces identical canonical string to string grammar for Apple paths', () {
+      const legacy =
+          'satisfied|primary=en0:wifi|if=en0:wifi,pdp_ip0:cellular|gw=fe80::1%en0,192.168.1.1,ff02::1,::|exp=0,con=1';
+      final fromSnapshot = canonicalNetworkPathSnapshot(
+        status: 'satisfied',
+        primaryInterface: 'en0:wifi',
+        interfaces: const ['pdp_ip0:cellular', 'en0:wifi', 'en0:wifi'],
+        gateways: const ['[fe80::1%en0]:0', '192.168.1.1', 'ff02::1', '::'],
+        isExpensive: false,
+        isConstrained: true,
+      );
+
+      expect(fromSnapshot, canonicalNetworkPathFingerprint(legacy));
+      expect(
+        fromSnapshot,
+        'satisfied|con=1,exp=0|gw=192.168.1.1|if=en0:wifi,pdp_ip0:cellular|primary=en0:wifi',
+      );
+    });
+
+    test('produces identical canonical string to string grammar for Android paths', () {
+      const legacy =
+          'net=42|if=wlan0|addr=192.168.1.5/24,fe80::1/64|rt=0.0.0.0/0->192.168.1.1@wlan0|cap=VALIDATED,INTERNET';
+      final fromSnapshot = canonicalNetworkPathSnapshot(
+        status: 'satisfied',
+        networkHandle: 42,
+        interfaces: const ['wlan0'],
+        linkAddresses: const ['fe80::abcd/64', '192.168.1.5/24'],
+        routes: const ['0.0.0.0/0->192.168.1.1@wlan0'],
+        capabilities: const ['VALIDATED', 'INTERNET', 'INTERNET'],
+      );
+
+      expect(fromSnapshot, canonicalNetworkPathFingerprint(legacy));
+      expect(
+        fromSnapshot,
+        'net=42|addr=192.168.1.5/24|cap=INTERNET,VALIDATED|if=wlan0|rt=0.0.0.0/0->192.168.1.1@wlan0',
+      );
+    });
+
+    test('preserves primary interface priority while collapsing secondary reorder', () {
+      final wifiPrimary = canonicalNetworkPathSnapshot(
+        status: 'satisfied',
+        primaryInterface: 'en0:wifi',
+        interfaces: const ['en0:wifi', 'pdp_ip0:cellular', 'utun0:other'],
+        gateways: const ['192.168.1.1'],
+        isExpensive: false,
+        isConstrained: false,
+      );
+      final wifiPrimaryReordered = canonicalNetworkPathSnapshot(
+        status: 'satisfied',
+        primaryInterface: 'en0:wifi',
+        interfaces: const ['en0:wifi', 'utun0:other', 'pdp_ip0:cellular'],
+        gateways: const ['192.168.1.1'],
+        isExpensive: false,
+        isConstrained: false,
+      );
+      final cellPrimary = canonicalNetworkPathSnapshot(
+        status: 'satisfied',
+        primaryInterface: 'pdp_ip0:cellular',
+        interfaces: const ['pdp_ip0:cellular', 'en0:wifi', 'utun0:other'],
+        gateways: const ['192.168.1.1'],
+        isExpensive: false,
+        isConstrained: false,
+      );
+
+      expect(wifiPrimary, wifiPrimaryReordered);
+      expect(wifiPrimary, isNot(cellPrimary));
+    });
+
+    test('returns unsatisfied and lost markers directly regardless of extra fields', () {
+      expect(
+        canonicalNetworkPathSnapshot(
+          status: 'unsatisfied',
+          interfaces: const ['en0:wifi'],
+        ),
+        'unsatisfied',
+      );
+      expect(
+        canonicalNetworkPathSnapshot(
+          status: 'lost',
+          networkHandle: 99,
+        ),
+        'lost',
+      );
+    });
+  });
+
   group('NetworkPathChangeFilter', () {
     late DateTime now;
     late NetworkPathChangeFilter filter;
@@ -258,6 +345,23 @@ void main() {
       expect(filter.isActionable('unknown-junk'), isFalse);
       now = now.add(const Duration(milliseconds: 100));
       expect(filter.isActionable('different-junk'), isTrue);
+    });
+
+    test('seedBaseline records initial path without emitting and suppresses benign refresh', () {
+      const wifi = 'satisfied|if=en0:wifi|gw=192.168.1.1|exp=0,con=0';
+      const cell = 'satisfied|if=pdp_ip0:cellular|gw=10.0.0.1|exp=1,con=0';
+
+      filter.seedBaseline(wifi);
+      now = now.add(const Duration(milliseconds: 200));
+      expect(
+        filter.isActionable(
+          'satisfied|if=en0:wifi|gw=fe80::1%en0,192.168.1.1|con=0,exp=0',
+        ),
+        isFalse,
+      );
+
+      now = now.add(const Duration(milliseconds: 200));
+      expect(filter.isActionable(cell), isTrue);
     });
 
     test('reset clears baseline so identical canonical is immediately actionable again', () {

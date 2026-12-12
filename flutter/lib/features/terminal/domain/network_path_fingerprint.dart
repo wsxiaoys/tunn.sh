@@ -1,15 +1,88 @@
 // Canonicalization and churn filtering for native OS network path
-// fingerprints emitted over `sh.tunn/network_path`.
+// snapshots emitted over the Pigeon `TunnNetworkEventApi` channel.
 //
 // Pure Dart (no `package:flutter` imports) so the decision logic is directly
 // unit-testable on any host.
+
+/// Builds a canonical fingerprint from structured raw network path fields
+/// reported by Apple (`NWPathMonitor`) or Android (`ConnectivityManager`).
+///
+/// This is the single source of truth for network path canonicalization across
+/// iOS, macOS, and Android: native platforms emit raw snapshots via Pigeon and
+/// Dart normalizes them here using the exact same rules as
+/// [canonicalNetworkPathFingerprint] (dropping non-actionable IPv6 link-local /
+/// multicast / unspecified literals, sorting and deduping items and tokens,
+/// preserving `primary=` interface priority and `exp`/`con` flags).
+String canonicalNetworkPathSnapshot({
+  required String status,
+  int? networkHandle,
+  String? primaryInterface,
+  List<String> interfaces = const <String>[],
+  List<String> gateways = const <String>[],
+  List<String> linkAddresses = const <String>[],
+  List<String> routes = const <String>[],
+  List<String> capabilities = const <String>[],
+  bool? isExpensive,
+  bool? isConstrained,
+}) {
+  final trimmedStatus = status.trim();
+  if (trimmedStatus.isEmpty) {
+    return '';
+  }
+  if (trimmedStatus == 'unsatisfied' || trimmedStatus == 'lost') {
+    return trimmedStatus;
+  }
+
+  final firstToken =
+      networkHandle != null ? 'net=$networkHandle' : trimmedStatus;
+  final normalizedRest = <String>{};
+
+  void addToken(String prefix, Iterable<String> items) {
+    final token = _canonicalizeItems(prefix, items);
+    if (token != null) {
+      normalizedRest.add(token);
+    }
+  }
+
+  if (primaryInterface != null) {
+    addToken('primary=', <String>[primaryInterface]);
+  }
+  if (interfaces.isNotEmpty) {
+    addToken('if=', interfaces);
+  }
+  if (gateways.isNotEmpty) {
+    addToken('gw=', gateways);
+  }
+  if (linkAddresses.isNotEmpty) {
+    addToken('addr=', linkAddresses);
+  }
+  if (routes.isNotEmpty) {
+    addToken('rt=', routes);
+  }
+  if (capabilities.isNotEmpty) {
+    addToken('cap=', capabilities);
+  }
+
+  final flagItems = <String>[
+    if (isExpensive != null) 'exp=${isExpensive ? 1 : 0}',
+    if (isConstrained != null) 'con=${isConstrained ? 1 : 0}',
+  ];
+  if (flagItems.isNotEmpty) {
+    addToken('', flagItems);
+  }
+
+  if (normalizedRest.isEmpty) {
+    return firstToken;
+  }
+  final sortedRest = normalizedRest.toList()..sort();
+  return '$firstToken|${sortedRest.join('|')}';
+}
 
 /// Normalizes a raw native network path fingerprint so benign OS refreshes
 /// (interface-list reordering, duplicate entries, IPv6 link-local / multicast /
 /// unspecified gateway or address churn) compare equal to their predecessor.
 ///
-/// Both the Swift `NWPathMonitor` emitter and this Dart consumer implement the
-/// same canonicalization algorithm:
+/// Algorithm:
 /// 1. Split on `|`, trim each token, drop empty tokens.
 /// 2. Keep the first token (status / Android `net=…` marker) as-is, in place.
 /// 3. For each remaining token, split its items on `,`, trim, drop empty items
@@ -19,10 +92,10 @@
 /// 4. Sort and dedupe the remaining tokens ascending, then rejoin with `|`.
 ///
 /// Note: `if=` interface lists are treated as a set so benign secondary
-/// interface reordering is suppressed, while the Swift emitter emits the active
-/// route interface separately as `primary=<iface>` so primary Wi-Fi <->
-/// cellular handoffs always change the canonical fingerprint. `exp`/`con` flag
-/// changes remain actionable. Never throws on arbitrary input.
+/// interface reordering is suppressed, while `primary=<iface>` preserves the
+/// active route interface so primary Wi-Fi <-> cellular handoffs always change
+/// the canonical fingerprint. `exp`/`con` flag changes remain actionable.
+/// Never throws on arbitrary input.
 String canonicalNetworkPathFingerprint(String raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty) {
@@ -96,6 +169,10 @@ String? _canonicalizeToken(String token) {
     }
   }
 
+  return _canonicalizeItems(prefix, rawItems);
+}
+
+String? _canonicalizeItems(String prefix, Iterable<String> rawItems) {
   final keptItems = <String>{};
   for (final rawItem in rawItems) {
     final item = rawItem.trim();
@@ -280,6 +357,15 @@ class NetworkPathChangeFilter {
     _lastCanonical = canonical;
     _lastActionableAt = now;
     return true;
+  }
+
+  /// Seeds the remembered baseline without emitting an actionable event
+  /// (used for the initial snapshot reported when a native monitor attaches).
+  void seedBaseline(String raw) {
+    final canonical = canonicalNetworkPathFingerprint(raw);
+    _lastCanonical = canonical;
+    _previousCanonical = null;
+    _lastActionableAt = _clock();
   }
 
   /// Clears the remembered baseline (called when the native stream

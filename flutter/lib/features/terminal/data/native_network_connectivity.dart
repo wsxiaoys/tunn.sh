@@ -1,69 +1,85 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/platform/network_bridge.g.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/network_path_fingerprint.dart';
 
 /// Native OS network path monitor backed by `NWPathMonitor` on iOS/macOS and
-/// `ConnectivityManager.registerDefaultNetworkCallback` on Android via the
-/// `sh.tunn/network_path` event channel.
+/// `ConnectivityManager.registerDefaultNetworkCallback` on Android via Pigeon's
+/// `TunnNetworkEventApi`.
 ///
-/// Emits whenever the OS reports an actionable path fingerprint change
-/// (including same-type roams such as Wi-Fi AP/gateway changes, cellular IP
-/// handoffs, and VPN tunnel toggles), filtering benign refreshes (reordered
-/// interfaces, duplicate entries, IPv6 link-local/multicast/unspecified churn)
-/// via [NetworkPathChangeFilter]. Gracefully stays silent when the native
-/// channel is not registered (e.g. unit tests or unsupported platforms).
+/// Native platforms stream raw [BridgeNetworkPathSnapshot] values; this class
+/// canonicalizes them via [canonicalNetworkPathSnapshot] (single source of
+/// truth across all three platforms) and filters benign refreshes and rapid
+/// oscillations via [NetworkPathChangeFilter]. Gracefully stays silent when
+/// the native channel is not registered (e.g. unit tests or unsupported
+/// platforms).
 ///
 /// On Android 11+, where SELinux blocks Go's `net.Interfaces()`, also listens
-/// to `sh.tunn/network_interfaces` and forwards each `LinkProperties` JSON
+/// to Pigeon's `networkInterfacesEvents` and forwards each JSON-encoded
 /// snapshot to `tunn_netiface_set` in the embedded Go library.
 class NativeNetworkConnectivity implements NetworkConnectivity {
   NativeNetworkConnectivity({
-    EventChannel? channel,
-    EventChannel? interfacesChannel,
+    Stream<BridgeNetworkPathSnapshot> Function()? pathStreamFactory,
+    Stream<BridgeNetworkInterfacesSnapshot> Function()? interfacesStreamFactory,
     NetworkPathChangeFilter? filter,
     void Function(String interfacesJson)? onInterfacesChanged,
-  }) : _channel = channel ?? const EventChannel(channelName),
-       _interfacesChannel =
-           interfacesChannel ?? const EventChannel(interfacesChannelName),
+  }) : _pathStreamFactory = pathStreamFactory ?? networkPathEvents,
+       _interfacesStreamFactory =
+           interfacesStreamFactory ?? networkInterfacesEvents,
        _filter = filter ?? NetworkPathChangeFilter(),
        _onInterfacesChanged = onInterfacesChanged ?? _defaultPushInterfaces;
 
-  static const String channelName = 'sh.tunn/network_path';
-  static const String interfacesChannelName = 'sh.tunn/network_interfaces';
-
-  final EventChannel _channel;
-  final EventChannel _interfacesChannel;
+  final Stream<BridgeNetworkPathSnapshot> Function() _pathStreamFactory;
+  final Stream<BridgeNetworkInterfacesSnapshot> Function()
+  _interfacesStreamFactory;
   final NetworkPathChangeFilter _filter;
   final void Function(String interfacesJson) _onInterfacesChanged;
   StreamController<void>? _controller;
-  StreamSubscription<dynamic>? _nativeSubscription;
-  StreamSubscription<dynamic>? _interfacesSubscription;
+  StreamSubscription<BridgeNetworkPathSnapshot>? _nativeSubscription;
+  StreamSubscription<BridgeNetworkInterfacesSnapshot>? _interfacesSubscription;
+  String? _lastCanonical;
   bool _disposed = false;
 
   static void _defaultPushInterfaces(String interfacesJson) {
     TunnDialLibrary.tryLoad()?.setNetworkInterfaces(interfacesJson);
   }
 
-  /// Begins listening to `sh.tunn/network_interfaces` immediately (independent
-  /// of [onNetworkChanged] listeners) so Go's `internal/netiface` has the
-  /// platform interface snapshot before the first dial starts and keeps it
-  /// fresh across listener attach/detach cycles until [dispose]. Idempotent.
+  /// Encodes a typed [BridgeNetworkInterfacesSnapshot] into the JSON array
+  /// schema expected by Go's `tunn_netiface_set`.
+  static String encodeInterfacesSnapshot(
+    BridgeNetworkInterfacesSnapshot snapshot,
+  ) {
+    return jsonEncode(<Map<String, Object>>[
+      for (final iface in snapshot.interfaces)
+        <String, Object>{
+          'name': iface.name,
+          'addrs': iface.addrs,
+          'is_default': iface.isDefault,
+          'is_up': iface.isUp,
+          'is_loopback': iface.isLoopback,
+          'is_point_to_point': iface.isPointToPoint,
+        },
+    ]);
+  }
+
+  /// Begins listening to `networkInterfacesEvents` immediately (independent of
+  /// [onNetworkChanged] listeners) so Go's `internal/netiface` has the platform
+  /// interface snapshot before the first dial starts and keeps it fresh across
+  /// listener attach/detach cycles until [dispose]. Idempotent.
   void startInterfaceSync() {
     if (_disposed || _interfacesSubscription != null) return;
-    _interfacesSubscription = _interfacesChannel
-        .receiveBroadcastStream()
+    _interfacesSubscription = _interfacesStreamFactory()
         .handleError(
           (Object _) {},
           test: (dynamic error) => error is MissingPluginException,
         )
         .listen(
-          (Object? event) {
-            if (event is String) {
-              _onInterfacesChanged(event);
-            }
+          (BridgeNetworkInterfacesSnapshot snapshot) {
+            _onInterfacesChanged(encodeInterfacesSnapshot(snapshot));
           },
           onError: (Object _) {},
         );
@@ -90,29 +106,70 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   }
 
   void _startNativeStream() {
+    _lastCanonical = null;
     _filter.reset();
-    _nativeSubscription = _channel
-        .receiveBroadcastStream()
+    _nativeSubscription = _pathStreamFactory()
         .handleError(
           (Object _) {},
           test: (dynamic error) => error is MissingPluginException,
         )
         .listen(
-          (Object? event) {
-            final raw = event is String ? event : (event?.toString() ?? '');
-            if (_filter.isActionable(raw)) {
-              _controller?.add(null);
-            }
-          },
+          _handleSnapshot,
           onError: (Object error, StackTrace stackTrace) {
             _controller?.addError(error, stackTrace);
           },
         );
   }
 
+  void _handleSnapshot(BridgeNetworkPathSnapshot snapshot) {
+    final canonical = canonicalNetworkPathSnapshot(
+      status: _statusToken(snapshot.status),
+      networkHandle: snapshot.networkHandle,
+      primaryInterface: snapshot.primaryInterface,
+      interfaces: snapshot.interfaces,
+      gateways: snapshot.gateways,
+      linkAddresses: snapshot.linkAddresses,
+      routes: snapshot.routes,
+      capabilities: snapshot.capabilities,
+      isExpensive: snapshot.isExpensive,
+      isConstrained: snapshot.isConstrained,
+    );
+
+    if (snapshot.isInitial) {
+      _lastCanonical = canonical;
+      _filter.seedBaseline(canonical);
+      return;
+    }
+
+    if (canonical == 'unsatisfied' || canonical == 'lost') {
+      _lastCanonical = canonical;
+      _filter.isActionable(canonical);
+      return;
+    }
+
+    if (canonical != _lastCanonical) {
+      _lastCanonical = canonical;
+      if (_filter.isActionable(canonical)) {
+        _controller?.add(null);
+      }
+    }
+  }
+
+  static String _statusToken(BridgeNetworkPathStatus status) {
+    switch (status) {
+      case BridgeNetworkPathStatus.satisfied:
+        return 'satisfied';
+      case BridgeNetworkPathStatus.unsatisfied:
+        return 'unsatisfied';
+      case BridgeNetworkPathStatus.lost:
+        return 'lost';
+    }
+  }
+
   Future<void> _stopNativeStream() async {
     final sub = _nativeSubscription;
     _nativeSubscription = null;
+    _lastCanonical = null;
     _filter.reset();
     await sub?.cancel();
   }
