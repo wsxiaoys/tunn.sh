@@ -157,7 +157,8 @@ enum AppPalette {
 }
 
 /// To add a palette: add a value to [AppPalette], then add its `PaletteSpec`
-/// case to [AppPaletteDetails._spec]. The analyzer will flag the missing case.
+/// case to `_paletteSpecFor` in `app_palette_data.dart`. The analyzer will
+/// flag the missing case.
 /// Only the values here are authored per palette; lighter shades and the
 /// `*For(Brightness)` helpers in [AppPaletteDetails] are derived from them.
 @immutable
