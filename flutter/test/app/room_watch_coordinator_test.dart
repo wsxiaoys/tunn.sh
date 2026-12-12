@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -61,45 +63,49 @@ void main() {
     expect(source.handles.first.stopped, isTrue);
   });
 
-  test('reconnects with backoff on stream end and resets on valid line', () async {
-    final roomController = await readyRoomController();
-    addTearDown(roomController.dispose);
-    final source = FakeRoomWatchSource();
+  test('reconnects with backoff on stream end and resets on valid line', () {
+    fakeAsync((async) {
+      late RoomController roomController;
+      unawaited(readyRoomController().then((c) => roomController = c));
+      async.flushMicrotasks();
+      addTearDown(roomController.dispose);
+      final source = FakeRoomWatchSource();
 
-    final coordinator = RoomWatchCoordinator(
-      roomController: roomController,
-      canWatch: () => true,
-      source: source,
-      baseDelay: const Duration(milliseconds: 20),
-      maxDelay: const Duration(milliseconds: 60),
-    );
-    addTearDown(coordinator.dispose);
+      final coordinator = RoomWatchCoordinator(
+        roomController: roomController,
+        canWatch: () => true,
+        source: source,
+        baseDelay: const Duration(milliseconds: 20),
+        maxDelay: const Duration(milliseconds: 60),
+      );
+      addTearDown(coordinator.dispose);
 
-    coordinator.sync();
-    expect(source.handles, hasLength(1));
+      coordinator.sync();
+      expect(source.handles, hasLength(1));
 
-    // Close first stream -> reconnect scheduled after ~20ms.
-    await source.handles.first.controller.close();
-    await Future<void>.delayed(Duration.zero);
-    expect(coordinator.isWatching, isFalse);
-    expect(coordinator.isReconnectPending, isTrue);
+      // Close first stream -> reconnect scheduled after ~20ms.
+      unawaited(source.handles.first.controller.close());
+      async.flushMicrotasks();
+      expect(coordinator.isWatching, isFalse);
+      expect(coordinator.isReconnectPending, isTrue);
 
-    // Non-bypassing sync keeps waiting on the backoff timer.
-    coordinator.sync(allowBypassBackoff: false);
-    expect(source.handles, hasLength(1));
+      // Non-bypassing sync keeps waiting on the backoff timer.
+      coordinator.sync(allowBypassBackoff: false);
+      expect(source.handles, hasLength(1));
 
-    await Future<void>.delayed(const Duration(milliseconds: 35));
-    expect(source.handles, hasLength(2));
-    expect(coordinator.isWatching, isTrue);
+      async.elapse(const Duration(milliseconds: 20));
+      expect(source.handles, hasLength(2));
+      expect(coordinator.isWatching, isTrue);
 
-    // Close second stream -> bypass backoff reconnects immediately.
-    await source.handles[1].controller.close();
-    await Future<void>.delayed(Duration.zero);
-    expect(coordinator.isReconnectPending, isTrue);
+      // Close second stream -> bypass backoff reconnects immediately.
+      unawaited(source.handles[1].controller.close());
+      async.flushMicrotasks();
+      expect(coordinator.isReconnectPending, isTrue);
 
-    coordinator.sync();
-    expect(source.handles, hasLength(3));
-    expect(coordinator.isWatching, isTrue);
+      coordinator.sync();
+      expect(source.handles, hasLength(3));
+      expect(coordinator.isWatching, isTrue);
+    });
   });
 
   test('restarts watch when relayHostKey changes', () async {

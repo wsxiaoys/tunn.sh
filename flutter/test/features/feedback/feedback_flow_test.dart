@@ -908,193 +908,169 @@ void main() {
     return count;
   }
 
+  Future<void> pumpRoomMenuFeedback(
+    WidgetTester tester, {
+    required Widget Function({
+      required RoomController roomController,
+      required NoNetworkTerminalRepository terminalRepository,
+      required TerminalWorkspaceController workspaceController,
+      required AppLockController lockController,
+      required _FakeFeedbackService feedbackService,
+      required _FakeScreenshotSignal screenshotSignal,
+    })
+    buildRoot,
+    required String logTag,
+    bool flushAsyncBeforePump = false,
+  }) async {
+    tester.view.physicalSize = const Size(800, 1400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final signal = _FakeScreenshotSignal();
+    final service = _FakeFeedbackService();
+    addTearDown(signal.dispose);
+
+    final terminalRepo = NoNetworkTerminalRepository();
+    final workspace = TerminalWorkspaceController(terminalRepo);
+    addTearDown(workspace.dispose);
+
+    final lockController = AppLockController(AlwaysAuthenticates());
+    await lockController.unlock();
+
+    final controller = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [RoomNode(name: 'laptop', online: true)],
+        ),
+      ),
+    );
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      buildRoot(
+        roomController: controller,
+        terminalRepository: terminalRepo,
+        workspaceController: workspace,
+        lockController: lockController,
+        feedbackService: service,
+        screenshotSignal: signal,
+      ),
+    );
+    if (flushAsyncBeforePump) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    }
+    for (var i = 0; i < 15; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+
+    // Switch to the Room tab and open its ⋮ overflow menu.
+    await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+    for (var i = 0; i < 15; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(RoomPage),
+        matching: find.byType(PopupMenuButton<RoomMenuAction>),
+      ),
+    );
+    // PopupMenuButton wraps items in an IgnorePointer for ~300 ms while the
+    // menu route animates in; pump once to start the route animation, then
+    // advance >= 350 ms before tapping the item.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final sendFeedbackItem = find.byKey(
+      const ValueKey('room-menu-send-feedback'),
+    );
+    expect(sendFeedbackItem, findsOneWidget);
+    await tester.tap(sendFeedbackItem);
+
+    await _pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey('feedback-screenshot-strip')),
+    );
+
+    final screenshotCount = countScreenshotTiles();
+    debugPrint('$logTag: screenshotCount=$screenshotCount');
+
+    expect(screenshotCount, 0);
+    expect(
+      find.byKey(const ValueKey('feedback-screenshot-tile-0')),
+      findsNothing,
+    );
+    expect(find.text('0/4'), findsOneWidget);
+  }
+
   testWidgets(
     'Room ⋮ menu Send feedback opens feedback sheet with zero screenshots',
     (tester) async {
-      tester.view.physicalSize = const Size(800, 1400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
-
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
-      addTearDown(signal.dispose);
-
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      final controller = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(
-          info: const RoomInfo(
-            room: 'ab12',
-            self: 'dev',
-            nodes: [RoomNode(name: 'laptop', online: true)],
-          ),
-        ),
-      );
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
+      await pumpRoomMenuFeedback(
+        tester,
+        logTag: 'feedback-menu-path',
+        buildRoot: ({
+          required roomController,
+          required terminalRepository,
+          required workspaceController,
+          required lockController,
+          required feedbackService,
+          required screenshotSignal,
+        }) => MaterialApp(
           theme: AppTheme.build(
             brightness: Brightness.dark,
             palette: AppPalette.tunn,
           ),
           home: AppShell(
-            roomController: controller,
-            terminalRepository: NoNetworkTerminalRepository(),
-            workspaceController: workspace,
+            roomController: roomController,
+            terminalRepository: terminalRepository,
+            workspaceController: workspaceController,
             themeController: ThemeController(InMemoryThemePreferences()),
             lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             inboxRepository: KvInboxRepository(MemoryKvStore()),
-            feedbackService: service,
-            screenshotSignal: signal,
+            feedbackService: feedbackService,
+            screenshotSignal: screenshotSignal,
             clock: () => DateTime.utc(2026, 12, 5, 12),
           ),
         ),
       );
-      for (var i = 0; i < 15; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
-      }
-
-      // Switch to the Room tab and open its ⋮ overflow menu.
-      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-      for (var i = 0; i < 15; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
-      }
-      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
-
-      await tester.tap(
-        find.descendant(
-          of: find.byType(RoomPage),
-          matching: find.byType(PopupMenuButton<RoomMenuAction>),
-        ),
-      );
-      // PopupMenuButton wraps items in an IgnorePointer for ~300 ms while the
-      // menu route animates in; pump once to start the route animation, then
-      // advance >= 350 ms before tapping the item.
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
-
-      final sendFeedbackItem = find.byKey(
-        const ValueKey('room-menu-send-feedback'),
-      );
-      expect(sendFeedbackItem, findsOneWidget);
-      await tester.tap(sendFeedbackItem);
-
-      await _pumpUntilFound(
-        tester,
-        find.byKey(const ValueKey('feedback-screenshot-strip')),
-      );
-
-      final screenshotCount = countScreenshotTiles();
-      debugPrint('feedback-menu-path: screenshotCount=$screenshotCount');
-
-      expect(screenshotCount, 0);
-      expect(
-        find.byKey(const ValueKey('feedback-screenshot-tile-0')),
-        findsNothing,
-      );
-      expect(find.text('0/4'), findsOneWidget);
     },
   );
 
   testWidgets(
     'TunnApp Room ⋮ menu Send feedback opens feedback sheet with zero screenshots',
     (tester) async {
-      tester.view.physicalSize = const Size(800, 1400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
-
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
-      addTearDown(signal.dispose);
-
-      final terminalRepo = NoNetworkTerminalRepository();
-      final workspace = TerminalWorkspaceController(terminalRepo);
-      addTearDown(workspace.dispose);
-
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      final controller = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(
-          info: const RoomInfo(
-            room: 'ab12',
-            self: 'dev',
-            nodes: [RoomNode(name: 'laptop', online: true)],
-          ),
-        ),
-      );
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        TunnApp(
+      await pumpRoomMenuFeedback(
+        tester,
+        logTag: 'feedback-tunn-app-menu-path',
+        flushAsyncBeforePump: true,
+        buildRoot: ({
+          required roomController,
+          required terminalRepository,
+          required workspaceController,
+          required lockController,
+          required feedbackService,
+          required screenshotSignal,
+        }) => TunnApp(
           themeController: ThemeController(InMemoryThemePreferences()),
           lockController: lockController,
-          roomController: controller,
-          terminalRepository: terminalRepo,
-          workspaceController: workspace,
+          roomController: roomController,
+          terminalRepository: terminalRepository,
+          workspaceController: workspaceController,
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
           inboxRepository: KvInboxRepository(MemoryKvStore()),
           roomWatch: FakeRoomWatchSource(),
-          feedbackService: service,
-          screenshotSignal: signal,
+          feedbackService: feedbackService,
+          screenshotSignal: screenshotSignal,
         ),
       );
-      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-      for (var i = 0; i < 15; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
-      }
-
-      // Switch to the Room tab and open its ⋮ overflow menu so the tap flows
-      // through TunnApp._openFeedback (the production entry point).
-      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-      for (var i = 0; i < 15; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
-      }
-      expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
-
-      await tester.tap(
-        find.descendant(
-          of: find.byType(RoomPage),
-          matching: find.byType(PopupMenuButton<RoomMenuAction>),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
-
-      final sendFeedbackItem = find.byKey(
-        const ValueKey('room-menu-send-feedback'),
-      );
-      expect(sendFeedbackItem, findsOneWidget);
-      await tester.tap(sendFeedbackItem);
-
-      await _pumpUntilFound(
-        tester,
-        find.byKey(const ValueKey('feedback-screenshot-strip')),
-      );
-
-      final screenshotCount = countScreenshotTiles();
-      debugPrint(
-        'feedback-tunn-app-menu-path: screenshotCount=$screenshotCount',
-      );
-
-      expect(screenshotCount, 0);
-      expect(
-        find.byKey(const ValueKey('feedback-screenshot-tile-0')),
-        findsNothing,
-      );
-      expect(find.text('0/4'), findsOneWidget);
     },
   );
 

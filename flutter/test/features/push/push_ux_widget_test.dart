@@ -556,153 +556,203 @@ void main() {
     },
   );
 
-  testWidgets(
-    'AppShell warm resume marks room snapshot stale so drained alerts stay unread until refreshSilently delivers fresh RoomInfo',
-    (tester) async {
-      const preBackgroundRoom = RoomInfo(
-        room: 'room-1',
-        self: 'ios',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-live',
-                title: 'Build release',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:50:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-moved',
-                title: 'Lint check',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:50:00Z',
-              ),
-            ],
-          ),
-        ],
-      );
-      final resumeFetchCompleter = Completer<RoomInfo>();
-      final roomClient = _SequencedRoomClient([
-        () async => preBackgroundRoom,
-        () => resumeFetchCompleter.future,
-      ]);
-      final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
-      );
-      await pumpShell(
-        tester,
-        room: preBackgroundRoom,
-        roomClient: roomClient,
-        pushService: pushService,
-      );
-
-      expect(roomClient.fetchCount, 1);
-      expect(find.text('All caught up'), findsOneWidget);
-
-      // Background the app -> AppShell marks room snapshot stale.
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      await tester.pump();
-
-      // Queue two background push alerts that arrived while paused.
-      pushService.queuedDeliveredAlerts = [
-        DeliveredPushAlert(
-          id: 'env-resume-live',
-          room: 'room-1',
-          node: 'workstation-a',
-          tab: 'tab-live',
-          state: 'done',
-          title: 'Build release',
-          since: '2026-12-06T12:01:00Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 12, 1, 2),
-        ),
-        DeliveredPushAlert(
-          id: 'env-resume-moved',
-          room: 'room-1',
-          node: 'workstation-a',
-          tab: 'tab-moved',
-          state: 'error',
-          title: 'Lint check',
-          since: '2026-12-06T12:00:30Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 32),
-        ),
-      ];
-
-      // Resume -> drainDeliveredAlerts finishes BEFORE gated refreshSilently().
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await tester.pumpAndSettle();
-
-      expect(roomClient.fetchCount, 2);
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-moved')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('nav-inbox-badge')),
-          matching: find.text('2'),
-        ),
-        findsOneWidget,
-      );
-
-      // Fresh RoomInfo arrives: tab-live is still done, tab-moved moved back
-      // to working -> tab-live stays in Unread, tab-moved auto-reads into All.
-      resumeFetchCompleter.complete(
-        const RoomInfo(
-          room: 'room-1',
-          self: 'ios',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'tab-live',
-                  title: 'Build release',
-                  status: AgentStatus(state: AgentState.done),
-                  since: '2026-12-06T12:01:00Z',
-                ),
-                RoomAgent(
-                  tab: 'tab-moved',
-                  title: 'Lint check',
-                  status: AgentStatus(state: AgentState.working),
-                  since: '2026-12-06T12:02:00Z',
-                ),
-              ],
+  Future<void> verifyStaleSnapshotDrain(
+    WidgetTester tester, {
+    required String liveTitle,
+    required String staleTab,
+    required String staleTitle,
+    required String alertIdPrefix,
+    RoomClient Function(RoomInfo initialRoom)? buildRoomClient,
+    void Function()? onPumped,
+    required Future<void> Function(
+      RoomController roomController,
+      AppLockController lockController,
+    )
+    markStale,
+    required Future<void> Function(
+      RoomController roomController,
+      AppLockController lockController,
+    )
+    triggerDrain,
+    required Future<void> Function(
+      RoomController roomController,
+      AppLockController lockController,
+    )
+    deliverFreshRoom,
+  }) async {
+    final initialRoom = RoomInfo(
+      room: 'room-1',
+      self: 'ios',
+      nodes: [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'tab-live',
+              title: liveTitle,
+              status: const AgentStatus(state: AgentState.working),
+              since: '2026-12-06T11:50:00Z',
+            ),
+            RoomAgent(
+              tab: staleTab,
+              title: staleTitle,
+              status: const AgentStatus(state: AgentState.working),
+              since: '2026-12-06T11:50:00Z',
             ),
           ],
         ),
-      );
-      await tester.pumpAndSettle();
+      ],
+    );
+    final pushService = FakePushService(
+      status: const PushStatus(status: PushAuthorizationStatus.authorized),
+    );
+    final harness = await pumpShell(
+      tester,
+      room: initialRoom,
+      roomClient: buildRoomClient?.call(initialRoom),
+      pushService: pushService,
+    );
+    onPumped?.call();
 
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-moved')),
-        findsNothing,
-      );
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('nav-inbox-badge')),
-          matching: find.text('1'),
-        ),
-        findsOneWidget,
-      );
+    await markStale(harness.roomController, harness.lockController);
 
-      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-moved')),
-        findsOneWidget,
+    pushService.queuedDeliveredAlerts = [
+      DeliveredPushAlert(
+        id: '$alertIdPrefix-live',
+        room: 'room-1',
+        node: 'workstation-a',
+        tab: 'tab-live',
+        state: 'done',
+        title: liveTitle,
+        since: '2026-12-06T12:01:00Z',
+        receivedAt: DateTime.utc(2026, 12, 6, 12, 1, 2),
+      ),
+      DeliveredPushAlert(
+        id: '$alertIdPrefix-stale',
+        room: 'room-1',
+        node: 'workstation-a',
+        tab: staleTab,
+        state: 'error',
+        title: staleTitle,
+        since: '2026-12-06T12:00:30Z',
+        receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 32),
+      ),
+    ];
+
+    await triggerDrain(harness.roomController, harness.lockController);
+
+    expect(
+      find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(ValueKey('inbox-item:workstation-a:$staleTab')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('nav-inbox-badge')),
+        matching: find.text('2'),
+      ),
+      findsOneWidget,
+    );
+
+    await deliverFreshRoom(harness.roomController, harness.lockController);
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(ValueKey('inbox-item:workstation-a:$staleTab')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('nav-inbox-badge')),
+        matching: find.text('1'),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(ValueKey('inbox-item:workstation-a:$staleTab')),
+      findsOneWidget,
+    );
+  }
+
+  testWidgets(
+    'AppShell warm resume marks room snapshot stale so drained alerts stay unread until refreshSilently delivers fresh RoomInfo',
+    (tester) async {
+      final resumeFetchCompleter = Completer<RoomInfo>();
+      late _SequencedRoomClient roomClient;
+
+      await verifyStaleSnapshotDrain(
+        tester,
+        liveTitle: 'Build release',
+        staleTab: 'tab-moved',
+        staleTitle: 'Lint check',
+        alertIdPrefix: 'env-resume',
+        buildRoomClient: (initialRoom) {
+          roomClient = _SequencedRoomClient([
+            () async => initialRoom,
+            () => resumeFetchCompleter.future,
+          ]);
+          return roomClient;
+        },
+        onPumped: () {
+          expect(roomClient.fetchCount, 1);
+          expect(find.text('All caught up'), findsOneWidget);
+        },
+        markStale: (_, _) async {
+          // Background the app -> AppShell marks room snapshot stale.
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.paused,
+          );
+          await tester.pump();
+        },
+        triggerDrain: (_, _) async {
+          // Resume -> drainDeliveredAlerts finishes BEFORE gated refreshSilently().
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pumpAndSettle();
+          expect(roomClient.fetchCount, 2);
+        },
+        deliverFreshRoom: (_, _) async {
+          // Fresh RoomInfo arrives: tab-live is still done, tab-moved moved back
+          // to working -> tab-live stays in Unread, tab-moved auto-reads into All.
+          resumeFetchCompleter.complete(
+            const RoomInfo(
+              room: 'room-1',
+              self: 'ios',
+              nodes: [
+                RoomNode(
+                  name: 'workstation-a',
+                  online: true,
+                  agents: [
+                    RoomAgent(
+                      tab: 'tab-live',
+                      title: 'Build release',
+                      status: AgentStatus(state: AgentState.done),
+                      since: '2026-12-06T12:01:00Z',
+                    ),
+                    RoomAgent(
+                      tab: 'tab-moved',
+                      title: 'Lint check',
+                      status: AgentStatus(state: AgentState.working),
+                      since: '2026-12-06T12:02:00Z',
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
       );
     },
   );
@@ -710,134 +760,47 @@ void main() {
   testWidgets(
     'AppShell lock -> unlock marks room snapshot stale so drained alerts stay unread until fresh watch RoomInfo arrives',
     (tester) async {
-      const preLockRoom = RoomInfo(
-        room: 'room-1',
-        self: 'ios',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-live',
-                title: 'Deploy prod',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:50:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-closed',
-                title: 'Old task',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:50:00Z',
-              ),
-            ],
-          ),
-        ],
-      );
-      final pushService = FakePushService(
-        status: const PushStatus(
-          status: PushAuthorizationStatus.authorized,
-        ),
-      );
-      final harness = await pumpShell(
+      await verifyStaleSnapshotDrain(
         tester,
-        room: preLockRoom,
-        pushService: pushService,
-      );
-
-      // Lock the app -> AppShell marks room snapshot stale.
-      harness.lockController.lock();
-      await tester.pump();
-
-      pushService.queuedDeliveredAlerts = [
-        DeliveredPushAlert(
-          id: 'env-lock-live',
-          room: 'room-1',
-          node: 'workstation-a',
-          tab: 'tab-live',
-          state: 'done',
-          title: 'Deploy prod',
-          since: '2026-12-06T12:01:00Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 12, 1, 2),
-        ),
-        DeliveredPushAlert(
-          id: 'env-lock-closed',
-          room: 'room-1',
-          node: 'workstation-a',
-          tab: 'tab-closed',
-          state: 'error',
-          title: 'Old task',
-          since: '2026-12-06T12:00:30Z',
-          receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 32),
-        ),
-      ];
-
-      // Unlock triggers drainDeliveredAlerts while RoomController still holds
-      // the pre-lock snapshot -> both drained alerts remain unread.
-      await harness.lockController.unlock();
-      await tester.pumpAndSettle();
-
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-closed')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('nav-inbox-badge')),
-          matching: find.text('2'),
-        ),
-        findsOneWidget,
-      );
-
-      // Fresh watched snapshot arrives: tab-live is live done, tab-closed is
-      // gone -> tab-live stays in Unread, tab-closed auto-reads into All.
-      harness.roomController.applyWatchedRoom(
-        const RoomInfo(
-          room: 'room-1',
-          self: 'ios',
-          nodes: [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              agents: [
-                RoomAgent(
-                  tab: 'tab-live',
-                  title: 'Deploy prod',
-                  status: AgentStatus(state: AgentState.done),
-                  since: '2026-12-06T12:01:00Z',
+        liveTitle: 'Deploy prod',
+        staleTab: 'tab-closed',
+        staleTitle: 'Old task',
+        alertIdPrefix: 'env-lock',
+        markStale: (_, lockController) async {
+          // Lock the app -> AppShell marks room snapshot stale.
+          lockController.lock();
+          await tester.pump();
+        },
+        triggerDrain: (_, lockController) async {
+          // Unlock triggers drainDeliveredAlerts while RoomController still holds
+          // the pre-lock snapshot -> both drained alerts remain unread.
+          await lockController.unlock();
+          await tester.pumpAndSettle();
+        },
+        deliverFreshRoom: (roomController, _) async {
+          // Fresh watched snapshot arrives: tab-live is live done, tab-closed is
+          // gone -> tab-live stays in Unread, tab-closed auto-reads into All.
+          roomController.applyWatchedRoom(
+            const RoomInfo(
+              room: 'room-1',
+              self: 'ios',
+              nodes: [
+                RoomNode(
+                  name: 'workstation-a',
+                  online: true,
+                  agents: [
+                    RoomAgent(
+                      tab: 'tab-live',
+                      title: 'Deploy prod',
+                      status: AgentStatus(state: AgentState.done),
+                      since: '2026-12-06T12:01:00Z',
+                    ),
+                  ],
                 ),
               ],
             ),
-          ],
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-closed')),
-        findsNothing,
-      );
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('nav-inbox-badge')),
-          matching: find.text('1'),
-        ),
-        findsOneWidget,
-      );
-
-      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-closed')),
-        findsOneWidget,
+          );
+        },
       );
     },
   );
