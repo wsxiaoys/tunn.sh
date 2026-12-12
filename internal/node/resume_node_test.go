@@ -165,16 +165,22 @@ func mustOutput(t *testing.T, cl *ssh.Client, cmd string) string {
 	return string(out)
 }
 
+func newResumeServer(t *testing.T) (*innerServer, ssh.Signer) {
+	t.Helper()
+	t.Setenv("SHELL", "/bin/sh")
+	srv := newInnerServer(hostKey(t), "")
+	srv.enableResume()
+	t.Cleanup(srv.closeResume)
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	return srv, k
+}
+
 // TestResumeSSHOverStreamSSH drops a relayed StreamSSH transport mid-session and
 // proves the inner SSH session survives the reattach on a fresh stream, with a
 // large output crossing the drop delivered byte-for-byte.
 func TestResumeSSHOverStreamSSH(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	srv, k := newResumeServer(t)
 
 	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
 	cl, _ := runResumeClient(t, d)
@@ -255,12 +261,7 @@ func TestResumeSSHOverStreamSSH(t *testing.T) {
 // QUIC leg, drops it, and reattaches over the relayed StreamSSH leg — proving
 // both entry points share one SSH resume manager.
 func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	srv, k := newResumeServer(t)
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	if r := punch(t, srv, proto.PunchReq{Token: "resume-quic"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
@@ -334,12 +335,7 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 }
 
 func TestRevokeDetachedResumeSession(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	srv, k := newResumeServer(t)
 
 	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
 	cl, err := resume.NewClient(d.dial, resume.ClientDefaults())
@@ -469,12 +465,7 @@ func TestServeStreamSilentClientServed(t *testing.T) {
 // magic arrives 500ms late — a >250ms RTT the old preface-peek window missed —
 // the session opens on the first try.
 func TestResumeRelayedSlowFirstByte(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	srv, k := newResumeServer(t)
 
 	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume, slowFirstWrite: 500 * time.Millisecond}
 	cl, _ := runResumeClient(t, d)
@@ -488,12 +479,7 @@ func TestResumeRelayedSlowFirstByte(t *testing.T) {
 // flagged hello straight to the resume engine with no timer: a caller whose
 // resume magic arrives 500ms late still opens on the first try over real QUIC.
 func TestResumeDirectSlowFirstByte(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	srv, k := newResumeServer(t)
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	if r := punch(t, srv, proto.PunchReq{Token: "slow-direct"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
@@ -712,60 +698,29 @@ func TestQUICStreamConnCloseUnblocksFlowControlledWrite(t *testing.T) {
 
 func TestResumeServerConfigGraceTTLEnv(t *testing.T) {
 	defaults := resume.ServerDefaults()
-
-	t.Run("unset", func(t *testing.T) {
-		t.Setenv("TUNN_RESUME_GRACE_TTL", "")
-		cfg := resumeServerConfig()
-		if cfg.GraceTTL != defaults.GraceTTL {
-			t.Fatalf("GraceTTL = %v, want %v", cfg.GraceTTL, defaults.GraceTTL)
-		}
-		if cfg.ReapInterval != defaults.ReapInterval {
-			t.Fatalf("ReapInterval = %v, want %v", cfg.ReapInterval, defaults.ReapInterval)
-		}
-	})
-
-	t.Run("valid_short", func(t *testing.T) {
-		t.Setenv("TUNN_RESUME_GRACE_TTL", "2s")
-		cfg := resumeServerConfig()
-		if cfg.GraceTTL != 2*time.Second {
-			t.Fatalf("GraceTTL = %v, want 2s", cfg.GraceTTL)
-		}
-		if cfg.ReapInterval != 500*time.Millisecond {
-			t.Fatalf("ReapInterval = %v, want 500ms", cfg.ReapInterval)
-		}
-	})
-
-	t.Run("valid_very_short_clamps_reap", func(t *testing.T) {
-		t.Setenv("TUNN_RESUME_GRACE_TTL", "100ms")
-		cfg := resumeServerConfig()
-		if cfg.GraceTTL != 100*time.Millisecond {
-			t.Fatalf("GraceTTL = %v, want 100ms", cfg.GraceTTL)
-		}
-		if cfg.ReapInterval != 50*time.Millisecond {
-			t.Fatalf("ReapInterval = %v, want 50ms", cfg.ReapInterval)
-		}
-	})
-
-	t.Run("valid_large_keeps_default_reap", func(t *testing.T) {
-		t.Setenv("TUNN_RESUME_GRACE_TTL", "10m")
-		cfg := resumeServerConfig()
-		if cfg.GraceTTL != 10*time.Minute {
-			t.Fatalf("GraceTTL = %v, want 10m", cfg.GraceTTL)
-		}
-		if cfg.ReapInterval != defaults.ReapInterval {
-			t.Fatalf("ReapInterval = %v, want %v", cfg.ReapInterval, defaults.ReapInterval)
-		}
-	})
-
-	for _, raw := range []string{"not-a-duration", "0s", "-2s"} {
-		t.Run("invalid_"+raw, func(t *testing.T) {
-			t.Setenv("TUNN_RESUME_GRACE_TTL", raw)
+	cases := []struct {
+		name     string
+		raw      string
+		wantTTL  time.Duration
+		wantReap time.Duration
+	}{
+		{"unset", "", defaults.GraceTTL, defaults.ReapInterval},
+		{"valid_short", "2s", 2 * time.Second, 500 * time.Millisecond},
+		{"valid_very_short_clamps_reap", "100ms", 100 * time.Millisecond, 50 * time.Millisecond},
+		{"valid_large_keeps_default_reap", "10m", 10 * time.Minute, defaults.ReapInterval},
+		{"invalid_not-a-duration", "not-a-duration", defaults.GraceTTL, defaults.ReapInterval},
+		{"invalid_0s", "0s", defaults.GraceTTL, defaults.ReapInterval},
+		{"invalid_-2s", "-2s", defaults.GraceTTL, defaults.ReapInterval},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TUNN_RESUME_GRACE_TTL", tc.raw)
 			cfg := resumeServerConfig()
-			if cfg.GraceTTL != defaults.GraceTTL {
-				t.Fatalf("GraceTTL = %v, want %v", cfg.GraceTTL, defaults.GraceTTL)
+			if cfg.GraceTTL != tc.wantTTL {
+				t.Fatalf("GraceTTL = %v, want %v", cfg.GraceTTL, tc.wantTTL)
 			}
-			if cfg.ReapInterval != defaults.ReapInterval {
-				t.Fatalf("ReapInterval = %v, want %v", cfg.ReapInterval, defaults.ReapInterval)
+			if cfg.ReapInterval != tc.wantReap {
+				t.Fatalf("ReapInterval = %v, want %v", cfg.ReapInterval, tc.wantReap)
 			}
 		})
 	}

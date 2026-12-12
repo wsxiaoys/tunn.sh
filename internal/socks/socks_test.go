@@ -312,6 +312,31 @@ func startEcho(t *testing.T) string {
 	return ln.Addr().String()
 }
 
+func startEchoPort(t *testing.T) int {
+	t.Helper()
+	_, portStr, err := net.SplitHostPort(startEcho(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+// startNodeSocks wires a fake node, fake relay, loopback echo server, and
+// SOCKS5 proxy pinned to "laptop" for the .tunn routing/reset tests.
+func startNodeSocks(t *testing.T) (*Server, *fakeNode, *fakeTransport, ssh.Signer, int) {
+	t.Helper()
+	signer := testSigner(t)
+	port := startEchoPort(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	ft := routeRelay(t, fn.addr)
+	s := startSocks(t, signer, []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}})
+	return s, fn, ft, signer, port
+}
+
 // spliceChannel pipes an ssh channel to a node-side TCP connection the way
 // internal/node's forward does.
 func spliceChannel(ch ssh.Channel, c net.Conn) {
@@ -528,21 +553,8 @@ func TestDirectPassthrough(t *testing.T) {
 // TestTunnRoutesToNodeLoopback: laptop.tunn:<port> opens a direct-tcpip
 // channel to 127.0.0.1:<port> on that node and carries the payload.
 func TestTunnRoutesToNodeLoopback(t *testing.T) {
-	signer := testSigner(t)
-	echo := startEcho(t)
-	_, portStr, _ := net.SplitHostPort(echo)
-	port, _ := strconv.Atoi(portStr)
-
-	fn := startFakeNode(t, signer.PublicKey())
-	ft := routeRelay(t, fn.addr)
-	s, err := Start(Config{
-		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
-		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
-	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = s.Close() }()
+	s, fn, ft, _, port := startNodeSocks(t)
+	portStr := strconv.Itoa(port)
 
 	echoVia(t, s, "laptop.tunn", port, "through the node\n")
 
@@ -613,21 +625,7 @@ func TestNodeHostKeyMismatchRejected(t *testing.T) {
 // a connection killed underneath the pool is redialed transparently by the next
 // request.
 func TestPoolingAndTransparentRedial(t *testing.T) {
-	signer := testSigner(t)
-	echo := startEcho(t)
-	_, portStr, _ := net.SplitHostPort(echo)
-	port, _ := strconv.Atoi(portStr)
-
-	fn := startFakeNode(t, signer.PublicKey())
-	ft := routeRelay(t, fn.addr)
-	s, err := Start(Config{
-		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
-		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
-	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = s.Close() }()
+	s, fn, ft, _, port := startNodeSocks(t)
 
 	echoVia(t, s, "laptop.tunn", port, "first\n")
 	echoVia(t, s, "laptop.tunn", port, "second\n")
@@ -652,21 +650,7 @@ func TestPoolingAndTransparentRedial(t *testing.T) {
 // TestUpdateNodes: an unchanged node keeps its pool, a removed node is closed
 // and refused, and a re-keyed node drops its pool.
 func TestUpdateNodes(t *testing.T) {
-	signer := testSigner(t)
-	echo := startEcho(t)
-	_, portStr, _ := net.SplitHostPort(echo)
-	port, _ := strconv.Atoi(portStr)
-
-	fn := startFakeNode(t, signer.PublicKey())
-	ft := routeRelay(t, fn.addr)
-	s, err := Start(Config{
-		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
-		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
-	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = s.Close() }()
+	s, fn, ft, signer, port := startNodeSocks(t)
 
 	echoVia(t, s, "laptop.tunn", port, "before the update\n")
 	if got := ft.dialsDone(); got != 1 {
@@ -699,21 +683,7 @@ func TestUpdateNodes(t *testing.T) {
 // listener, and reports the same address when the old port is free, so a
 // foreground resume just redials on the web view's configured proxy.
 func TestResetKeepsListener(t *testing.T) {
-	signer := testSigner(t)
-	echo := startEcho(t)
-	_, portStr, _ := net.SplitHostPort(echo)
-	port, _ := strconv.Atoi(portStr)
-
-	fn := startFakeNode(t, signer.PublicKey())
-	ft := routeRelay(t, fn.addr)
-	s, err := Start(Config{
-		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
-		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
-	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = s.Close() }()
+	s, fn, ft, _, port := startNodeSocks(t)
 
 	addr := s.Addr()
 	echoVia(t, s, "laptop.tunn", port, "before reset\n")
@@ -740,21 +710,7 @@ func TestResetKeepsListener(t *testing.T) {
 // Reset must close the stale connections and re-listen on the same port, or the
 // browser keeps dialing nothing.
 func TestResetRebindsReclaimedListener(t *testing.T) {
-	signer := testSigner(t)
-	echo := startEcho(t)
-	_, portStr, _ := net.SplitHostPort(echo)
-	port, _ := strconv.Atoi(portStr)
-
-	fn := startFakeNode(t, signer.PublicKey())
-	ft := routeRelay(t, fn.addr)
-	s, err := Start(Config{
-		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
-		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
-	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = s.Close() }()
+	s, _, ft, _, port := startNodeSocks(t)
 
 	addr := s.Addr()
 	echoVia(t, s, "laptop.tunn", port, "before the reclaim\n")
@@ -786,21 +742,7 @@ func TestResetRebindsReclaimedListener(t *testing.T) {
 // local process grabbed it), Reset binds a fresh ephemeral port and reports it,
 // so the caller can re-point the web view instead of dialing a dead address.
 func TestResetFallsBackToFreshPort(t *testing.T) {
-	signer := testSigner(t)
-	echo := startEcho(t)
-	_, portStr, _ := net.SplitHostPort(echo)
-	port, _ := strconv.Atoi(portStr)
-
-	fn := startFakeNode(t, signer.PublicKey())
-	routeRelay(t, fn.addr)
-	s, err := Start(Config{
-		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
-		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
-	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer func() { _ = s.Close() }()
+	s, _, _, _, port := startNodeSocks(t)
 
 	addr := s.Addr()
 	// Reclaim the listener, then hold its port so it cannot be rebound.

@@ -211,61 +211,32 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 		}
 		startObserver(t, ctx, cancel, obs)
 
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
-		clientCtrl := proto.NewConn(c1)
-		serverCtrl := proto.NewConn(c2)
-
-		received := make(chan proto.Msg, 8)
-		go func() {
-			for {
-				m, err := serverCtrl.Recv()
-				if err != nil {
-					return
-				}
-				received <- m
-			}
-		}()
-
 		// Connecting sends initial empty snapshot immediately.
-		obs.setControl(clientCtrl)
-		select {
-		case m := <-received:
-			if m.Type != proto.TypeAgents || m.Seq != 1 {
-				t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
-			}
-			agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-			if len(agents) != 0 {
-				t.Fatalf("initial agents = %+v, want empty", agents)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for initial TypeAgents")
+		received, _ := attachControlPipe(t, obs)
+		m := readCtrlMsg(t, received)
+		if m.Type != proto.TypeAgents || m.Seq != 1 {
+			t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
+		}
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 0 {
+			t.Fatalf("initial agents = %+v, want empty", agents)
 		}
 
 		// No change -> no message sent.
-		select {
-		case m := <-received:
-			t.Fatalf("unexpected duplicate msg: %+v", m)
-		case <-time.After(80 * time.Millisecond):
-		}
+		expectNoCtrlMsg(t, received, 80*time.Millisecond)
 
 		// Agent appears -> debounced snapshot with seq=2.
 		mu.Lock()
 		current = []Tab{{ID: "p1", Title: "work", Status: &AgentStatus{State: "working"}}}
 		mu.Unlock()
 
-		select {
-		case m := <-received:
-			if m.Type != proto.TypeAgents || m.Seq != 2 {
-				t.Fatalf("change msg = %+v", m)
-			}
-			agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-			if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
-				t.Fatalf("change agents = %+v", agents)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for changed TypeAgents")
+		m = readCtrlMsg(t, received)
+		if m.Type != proto.TypeAgents || m.Seq != 2 {
+			t.Fatalf("change msg = %+v", m)
+		}
+		agents = openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
+			t.Fatalf("change agents = %+v", agents)
 		}
 	})
 }
@@ -334,36 +305,15 @@ func TestAgentObserverSkipsPollFailure(t *testing.T) {
 				withTabStatusClock(t, obs.now)
 				startObserver(t, ctx, cancel, obs)
 
-				c1, c2 := net.Pipe()
-				defer c1.Close()
-				defer c2.Close()
-				clientCtrl := proto.NewConn(c1)
-				serverCtrl := proto.NewConn(c2)
-
-				received := make(chan proto.Msg, 8)
-				go func() {
-					for {
-						m, err := serverCtrl.Recv()
-						if err != nil {
-							return
-						}
-						received <- m
-					}
-				}()
-
 				// Initial connect publishes p1 with Since = 12:00:00Z.
-				obs.setControl(clientCtrl)
-				select {
-				case m := <-received:
-					if m.Type != proto.TypeAgents || m.Seq != 1 {
-						t.Fatalf("initial msg = %+v", m)
-					}
-					agents := openTestBlob(t, m.Blob, hostPub, tc.roomID, recipPriv, recipFP)
-					if len(agents) != 1 || agents[0].Tab != "w1:p1" || agents[0].Since != "2026-12-04T12:00:00Z" {
-						t.Fatalf("initial agents = %+v", agents)
-					}
-				case <-time.After(time.Second):
-					t.Fatal("timed out waiting for initial TypeAgents")
+				received, _ := attachControlPipe(t, obs)
+				m := readCtrlMsg(t, received)
+				if m.Type != proto.TypeAgents || m.Seq != 1 {
+					t.Fatalf("initial msg = %+v", m)
+				}
+				agents := openTestBlob(t, m.Blob, hostPub, tc.roomID, recipPriv, recipFP)
+				if len(agents) != 1 || agents[0].Tab != "w1:p1" || agents[0].Since != "2026-12-04T12:00:00Z" {
+					t.Fatalf("initial agents = %+v", agents)
 				}
 
 				// Simulate poll failure while clock advances; must NOT publish an empty snapshot.
@@ -372,11 +322,7 @@ func TestAgentObserverSkipsPollFailure(t *testing.T) {
 				mu.Unlock()
 				failing.Store(true)
 
-				select {
-				case m := <-received:
-					t.Fatalf("unexpected msg during poll failure (%s): %+v", tc.name, m)
-				case <-time.After(120 * time.Millisecond):
-				}
+				expectNoCtrlMsg(t, received, 120*time.Millisecond)
 
 				// Recovery with a title edit must publish seq=2 and keep the original Since.
 				mu.Lock()
@@ -385,20 +331,16 @@ func TestAgentObserverSkipsPollFailure(t *testing.T) {
 				mu.Unlock()
 				failing.Store(false)
 
-				select {
-				case m := <-received:
-					if m.Seq != 2 {
-						t.Fatalf("recovered msg Seq = %d, want 2", m.Seq)
-					}
-					agents := openTestBlob(t, m.Blob, hostPub, tc.roomID, recipPriv, recipFP)
-					if len(agents) != 1 || agents[0].Title != "build-v2" {
-						t.Fatalf("recovered msg Agents = %+v", agents)
-					}
-					if agents[0].Since != "2026-12-04T12:00:00Z" {
-						t.Fatalf("Since was reset across poll failure (%s): got %q, want 2026-12-04T12:00:00Z", tc.name, agents[0].Since)
-					}
-				case <-time.After(time.Second):
-					t.Fatal("timed out waiting for recovered TypeAgents")
+				m = readCtrlMsg(t, received)
+				if m.Seq != 2 {
+					t.Fatalf("recovered msg Seq = %d, want 2", m.Seq)
+				}
+				agents = openTestBlob(t, m.Blob, hostPub, tc.roomID, recipPriv, recipFP)
+				if len(agents) != 1 || agents[0].Title != "build-v2" {
+					t.Fatalf("recovered msg Agents = %+v", agents)
+				}
+				if agents[0].Since != "2026-12-04T12:00:00Z" {
+					t.Fatalf("Since was reset across poll failure (%s): got %q, want 2026-12-04T12:00:00Z", tc.name, agents[0].Since)
 				}
 			})
 		})
@@ -504,34 +446,12 @@ func TestSetKeysSkipsNonEd25519AndRepublishesOnChange(t *testing.T) {
 	srv.agents = obs
 	startObserver(t, ctx, cancel, obs)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	clientCtrl := proto.NewConn(c1)
-	serverCtrl := proto.NewConn(c2)
-
-	received := make(chan proto.Msg, 8)
-	go func() {
-		for {
-			m, err := serverCtrl.Recv()
-			if err != nil {
-				return
-			}
-			received <- m
-		}
-	}()
-
 	// Handshake order: setRoom + setKeys BEFORE setControl.
 	obs.setRoom(roomID, "test-node")
 	srv.setKeys([]string{recip1Line, rsaLine})
-	obs.setControl(clientCtrl)
+	received, _ := attachControlPipe(t, obs)
 
-	var first proto.Msg
-	select {
-	case first = <-received:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for initial TypeAgents")
-	}
+	first := readCtrlMsg(t, received)
 	if first.Seq != 1 {
 		t.Fatalf("first seq = %d, want 1", first.Seq)
 	}
@@ -545,12 +465,7 @@ func TestSetKeysSkipsNonEd25519AndRepublishesOnChange(t *testing.T) {
 
 	// Live TypeKeys adds recip2: must republish immediately with seq=2 and both recipients.
 	srv.setKeys([]string{recip1Line, recip2Line, rsaLine})
-	var second proto.Msg
-	select {
-	case second = <-received:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for republished TypeAgents after setKeys")
-	}
+	second := readCtrlMsg(t, received)
 	if second.Seq != 2 {
 		t.Fatalf("second seq = %d, want 2 (must advance for edge CAS)", second.Seq)
 	}
@@ -782,24 +697,7 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	}
 	startObserver(t, ctx, cancel, obs)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	clientCtrl := proto.NewConn(c1)
-	serverCtrl := proto.NewConn(c2)
-
-	received := make(chan proto.Msg, 4)
-	go func() {
-		for {
-			m, err := serverCtrl.Recv()
-			if err != nil {
-				return
-			}
-			received <- m
-		}
-	}()
-
-	obs.setControl(clientCtrl)
+	received, _ := attachControlPipe(t, obs)
 
 	// Wait (bounded) for the observer's first publish attempt: it must log the
 	// seal error and deliver no TypeAgents message, because even an empty agent
@@ -831,17 +729,13 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	obs.recipients = map[string]ed25519.PublicKey{recipFP: recipPub}
 	obs.ctrlMu.Unlock()
 
-	select {
-	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 1 {
-			t.Fatalf("retried msg = %+v, want TypeAgents seq=1", m)
-		}
-		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-		if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
-			t.Fatalf("retried agents = %+v", agents)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for ticker retry after failed seal (haveSent was likely marked true)")
+	m := readCtrlMsg(t, received)
+	if m.Type != proto.TypeAgents || m.Seq != 1 {
+		t.Fatalf("retried msg = %+v, want TypeAgents seq=1", m)
+	}
+	agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+	if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
+		t.Fatalf("retried agents = %+v", agents)
 	}
 }
 
@@ -967,118 +861,45 @@ func TestAgentObserverProgressDeduplication(t *testing.T) {
 		}
 		startObserver(t, ctx, cancel, obs)
 
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
-		clientCtrl := proto.NewConn(c1)
-		serverCtrl := proto.NewConn(c2)
-
-		received := make(chan proto.Msg, 8)
-		go func() {
-			for {
-				m, err := serverCtrl.Recv()
-				if err != nil {
-					return
-				}
-				received <- m
-			}
-		}()
-
-		obs.setControl(clientCtrl)
-		select {
-		case m := <-received:
-			agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-			if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 40 {
-				t.Fatalf("initial agents = %+v, want progress=40", agents)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for initial TypeAgents")
+		received, _ := attachControlPipe(t, obs)
+		m := readCtrlMsg(t, received)
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 40 {
+			t.Fatalf("initial agents = %+v, want progress=40", agents)
 		}
 
 		// Same progress value with fresh pointers must NOT trigger a duplicate publish.
-		select {
-		case m := <-received:
-			t.Fatalf("unexpected duplicate publish for unchanged Progress value: %+v", m)
-		case <-time.After(90 * time.Millisecond):
-		}
+		expectNoCtrlMsg(t, received, 90*time.Millisecond)
 
 		// Changing progress value MUST trigger a debounced publish.
 		progress.Store(85)
-		select {
-		case m := <-received:
-			agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
-			if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 85 {
-				t.Fatalf("updated agents = %+v, want progress=85", agents)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for updated Progress publish")
+		m = readCtrlMsg(t, received)
+		agents = openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 85 {
+			t.Fatalf("updated agents = %+v, want progress=85", agents)
 		}
 	})
 }
 
 func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
-	if err != nil {
-		t.Fatalf("read golden vectors: %v", err)
-	}
-	var doc struct {
-		Identities struct {
-			Host struct {
-				Seed string `json:"seed"`
-			} `json:"host"`
-			Recipient struct {
-				Seed        string `json:"seed"`
-				Fingerprint string `json:"fingerprint"`
-			} `json:"recipient"`
-		} `json:"identities"`
-		AgentsEnvelope struct {
-			Valid []struct {
-				Name           string            `json:"name"`
-				RoomID         string            `json:"room_id"`
-				DEK            string            `json:"dek"`
-				Nonce          string            `json:"nonce"`
-				EphSeed        string            `json:"eph_seed"`
-				CT             string            `json:"ct"`
-				Sig            string            `json:"sig"`
-				Keys           map[string]string `json:"keys"`
-				ExpectedAgents []proto.Agent     `json:"expected_agents"`
-			} `json:"valid"`
-		} `json:"agents_envelope"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal golden vectors: %v", err)
-	}
+	gv := loadGoldenVectors(t)
 
-	mustHex := func(s string) []byte {
-		t.Helper()
-		b, err := hex.DecodeString(s)
-		if err != nil {
-			t.Fatalf("decode hex %q: %v", s, err)
-		}
-		return b
-	}
-
-	hostPriv := ed25519.NewKeyFromSeed(mustHex(doc.Identities.Host.Seed))
-	recipPriv := ed25519.NewKeyFromSeed(mustHex(doc.Identities.Recipient.Seed))
-	recipPub := recipPriv.Public().(ed25519.PublicKey)
-	fp := doc.Identities.Recipient.Fingerprint
-
-	if len(doc.AgentsEnvelope.Valid) == 0 {
+	if len(gv.AgentsEnvelope.Valid) == 0 {
 		t.Fatal("no agents_envelope.valid vectors found")
 	}
-	for _, vec := range doc.AgentsEnvelope.Valid {
+	for _, vec := range gv.AgentsEnvelope.Valid {
 		t.Run(vec.Name, func(t *testing.T) {
 			var rngBuf bytes.Buffer
-			rngBuf.Write(mustHex(vec.DEK))
-			rngBuf.Write(mustHex(vec.EphSeed))
-			rngBuf.Write(mustHex(vec.Nonce))
+			rngBuf.Write(mustDecodeHex(t, vec.DEK))
+			rngBuf.Write(mustDecodeHex(t, vec.EphSeed))
+			rngBuf.Write(mustDecodeHex(t, vec.Nonce))
 
 			blob, ok, err := sealAgentsBlobWithRand(
 				vec.ExpectedAgents,
-				hostPriv,
+				gv.HostPriv,
 				vec.RoomID,
-				map[string]ed25519.PublicKey{fp: recipPub},
+				map[string]ed25519.PublicKey{gv.RecipFP: gv.RecipPub},
 				&rngBuf,
 			)
 			if err != nil || !ok || blob == nil {
@@ -1090,8 +911,8 @@ func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
 			if blob.Sig != vec.Sig {
 				t.Fatalf("sig mismatch:\ngot:  %s\nwant: %s", blob.Sig, vec.Sig)
 			}
-			if blob.Keys[fp] != vec.Keys[fp] {
-				t.Fatalf("keys[%s] mismatch:\ngot:  %s\nwant: %s", fp, blob.Keys[fp], vec.Keys[fp])
+			if blob.Keys[gv.RecipFP] != vec.Keys[gv.RecipFP] {
+				t.Fatalf("keys[%s] mismatch:\ngot:  %s\nwant: %s", gv.RecipFP, blob.Keys[gv.RecipFP], vec.Keys[gv.RecipFP])
 			}
 		})
 	}
@@ -1121,77 +942,42 @@ func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
 		}
 		startObserver(t, ctx, cancel, obs)
 
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
-		clientCtrl := proto.NewConn(c1)
-		serverCtrl := proto.NewConn(c2)
-
-		received := make(chan proto.Msg, 8)
-		go func() {
-			for {
-				m, err := serverCtrl.Recv()
-				if err != nil {
-					return
-				}
-				if m.Type == proto.TypeAgents {
-					received <- m
-				}
-			}
-		}()
-
 		obs.setRoom("hazy-gecko-59", "gpu")
 		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
-		obs.setControl(clientCtrl)
+		received, _ := attachControlPipe(t, obs)
 
 		// Default off: Counts must be nil.
-		select {
-		case m := <-received:
-			if m.Seq != 1 {
-				t.Fatalf("first seq = %d, want 1", m.Seq)
-			}
-			if m.Counts != nil {
-				t.Fatalf("default liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for initial TypeAgents")
+		m := readCtrlMsg(t, received)
+		if m.Type != proto.TypeAgents || m.Seq != 1 {
+			t.Fatalf("first msg = %+v, want TypeAgents seq=1", m)
+		}
+		if m.Counts != nil {
+			t.Fatalf("default liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
 		}
 
 		// Toggle false -> true: immediately nudges and publishes accurate Counts.
 		obs.setLiveCounts(true)
-		select {
-		case m := <-received:
-			if m.Seq != 2 {
-				t.Fatalf("second seq = %d, want 2", m.Seq)
-			}
-			want := proto.AgentCounts{Working: 2, Blocked: 1, Error: 1, Done: 1}
-			if m.Counts == nil || !m.Counts.Equal(want) {
-				t.Fatalf("liveCounts on sent Counts = %+v, want %+v", m.Counts, want)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for TypeAgents after setLiveCounts(true)")
+		m = readCtrlMsg(t, received)
+		if m.Type != proto.TypeAgents || m.Seq != 2 {
+			t.Fatalf("second msg = %+v, want TypeAgents seq=2", m)
+		}
+		want := proto.AgentCounts{Working: 2, Blocked: 1, Error: 1, Done: 1}
+		if m.Counts == nil || !m.Counts.Equal(want) {
+			t.Fatalf("liveCounts on sent Counts = %+v, want %+v", m.Counts, want)
 		}
 
 		// Setting true again when already true must not spuriously republish.
 		obs.setLiveCounts(true)
-		select {
-		case extra := <-received:
-			t.Fatalf("unexpected republish on no-op setLiveCounts(true): %+v", extra)
-		case <-time.After(80 * time.Millisecond):
-		}
+		expectNoCtrlMsg(t, received, 80*time.Millisecond)
 
 		// Toggle true -> false: immediately nudges and publishes Counts == nil.
 		obs.setLiveCounts(false)
-		select {
-		case m := <-received:
-			if m.Seq != 3 {
-				t.Fatalf("third seq = %d, want 3", m.Seq)
-			}
-			if m.Counts != nil {
-				t.Fatalf("liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for TypeAgents after setLiveCounts(false)")
+		m = readCtrlMsg(t, received)
+		if m.Type != proto.TypeAgents || m.Seq != 3 {
+			t.Fatalf("third msg = %+v, want TypeAgents seq=3", m)
+		}
+		if m.Counts != nil {
+			t.Fatalf("liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
 		}
 	})
 }
@@ -1209,4 +995,146 @@ func startObserver(t *testing.T, ctx context.Context, cancel context.CancelFunc,
 		cancel()
 		<-done
 	})
+}
+
+// attachControlPipe wires an in-memory net.Pipe control connection to obs,
+// spawns a reader goroutine forwarding server-side messages to the returned
+// channel, and closes the pipe and joins the reader on test cleanup.
+func attachControlPipe(t *testing.T, obs *agentObserver) (<-chan proto.Msg, func()) {
+	t.Helper()
+	c1, c2 := net.Pipe()
+	var closeOnce sync.Once
+	closePipe := func() {
+		closeOnce.Do(func() {
+			_ = c1.Close()
+			_ = c2.Close()
+		})
+	}
+	received := make(chan proto.Msg, 16)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv := proto.NewConn(c2)
+		for {
+			m, err := srv.Recv()
+			if err != nil {
+				return
+			}
+			received <- m
+		}
+	}()
+	t.Cleanup(func() {
+		closePipe()
+		<-done
+	})
+	obs.setControl(proto.NewConn(c1))
+	return received, closePipe
+}
+
+func readCtrlMsg(t *testing.T, ch <-chan proto.Msg) proto.Msg {
+	t.Helper()
+	select {
+	case m := <-ch:
+		return m
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for control message")
+		return proto.Msg{}
+	}
+}
+
+func expectNoCtrlMsg(t *testing.T, ch <-chan proto.Msg, d time.Duration) {
+	t.Helper()
+	select {
+	case m := <-ch:
+		t.Fatalf("unexpected control message: %+v", m)
+	case <-time.After(d):
+	}
+}
+
+type goldenVectors struct {
+	HostPriv  ed25519.PrivateKey
+	RecipPriv ed25519.PrivateKey
+	RecipPub  ed25519.PublicKey
+	RecipFP   string
+
+	Identities struct {
+		Host struct {
+			Seed string `json:"seed"`
+		} `json:"host"`
+		Recipient struct {
+			Seed        string `json:"seed"`
+			Fingerprint string `json:"fingerprint"`
+		} `json:"recipient"`
+	} `json:"identities"`
+	AgentsEnvelope struct {
+		Valid []struct {
+			Name           string            `json:"name"`
+			RoomID         string            `json:"room_id"`
+			DEK            string            `json:"dek"`
+			Nonce          string            `json:"nonce"`
+			EphSeed        string            `json:"eph_seed"`
+			CT             string            `json:"ct"`
+			Sig            string            `json:"sig"`
+			Keys           map[string]string `json:"keys"`
+			ExpectedAgents []proto.Agent     `json:"expected_agents"`
+		} `json:"valid"`
+	} `json:"agents_envelope"`
+	AlertEnvelope struct {
+		Valid []struct {
+			Name          string            `json:"name"`
+			RoomID        string            `json:"room_id"`
+			NodeName      string            `json:"node_name"`
+			ID            string            `json:"id"`
+			Plaintext     string            `json:"plaintext"`
+			DEK           string            `json:"dek"`
+			Nonce         string            `json:"nonce"`
+			EphSeed       string            `json:"eph_seed"`
+			WrapNonce     string            `json:"wrap_nonce"`
+			CT            string            `json:"ct"`
+			Sig           string            `json:"sig"`
+			Keys          map[string]string `json:"keys"`
+			ExpectedAgent proto.Agent       `json:"expected_agent"`
+		} `json:"valid"`
+	} `json:"alert_envelope"`
+	AlertDismiss struct {
+		Valid []struct {
+			Name   string `json:"name"`
+			RoomID string `json:"room_id"`
+			ID     string `json:"id"`
+			Sig    string `json:"sig"`
+		} `json:"valid"`
+	} `json:"alert_dismiss"`
+}
+
+func mustDecodeHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatalf("decode hex %q: %v", s, err)
+	}
+	return b
+}
+
+func loadGoldenVectors(t *testing.T) goldenVectors {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
+	if err != nil {
+		t.Fatalf("read golden vectors: %v", err)
+	}
+	var gv goldenVectors
+	if err := json.Unmarshal(raw, &gv); err != nil {
+		t.Fatalf("unmarshal golden vectors: %v", err)
+	}
+	gv.HostPriv = ed25519.NewKeyFromSeed(mustDecodeHex(t, gv.Identities.Host.Seed))
+	gv.RecipPriv = ed25519.NewKeyFromSeed(mustDecodeHex(t, gv.Identities.Recipient.Seed))
+	gv.RecipPub = gv.RecipPriv.Public().(ed25519.PublicKey)
+	sshPub, err := ssh.NewPublicKey(gv.RecipPub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+	gv.RecipFP = ssh.FingerprintSHA256(sshPub)
+	if gv.RecipFP != gv.Identities.Recipient.Fingerprint {
+		t.Fatalf("recipient fp = %q, want %q", gv.RecipFP, gv.Identities.Recipient.Fingerprint)
+	}
+	return gv
 }
