@@ -323,14 +323,15 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
 const double _netcheckRowHeight = 32;
 
 /// The netcheck reading: NAT class, relay round-trip and region, and the
-/// mapped external endpoint, plus any notes about steps that did not complete.
+/// mapped external endpoint, plus any per-leg STUN notes.
 ///
 /// The three labelled rows are always present, so the card holds one height
 /// from "checking" through to the reading and the node list below it never
 /// moves as the first result lands. The NAT row's trailing slot is a fixed
 /// action area: a reload control in every state (the in-flight spinner stands
-/// in for the ↻ glyph while the check runs) and, only when the check failed or
-/// reported notes, a warning toggle that expands a footer with the details.
+/// in for the ↻ glyph while the check runs) and at most one footer toggle — a
+/// warning triangle when the check failed or reported an unusable NAT class, or
+/// a neutral expand chevron when an otherwise healthy reading carries notes.
 class _NetcheckCard extends StatefulWidget {
   const _NetcheckCard({
     required this.palette,
@@ -354,8 +355,8 @@ class _NetcheckCard extends StatefulWidget {
 }
 
 class _NetcheckCardState extends State<_NetcheckCard> {
-  /// Whether the warning footer is open. Only ever set while a warning shows;
-  /// a healthy card has nothing to expand.
+  /// Whether the details footer is open. Shown for failures and for any reading
+  /// that carries notes (including healthy checks with per-leg STUN lines).
   bool _notesExpanded = false;
 
   @override
@@ -370,8 +371,10 @@ class _NetcheckCardState extends State<_NetcheckCard> {
     final error = widget.error;
     final failed = !widget.loading && error != null;
     final notes = result?.notes ?? const <String>[];
-    // The warning is on demand: it exists only when there is something to say.
-    final warn = failed || notes.isNotEmpty;
+    final hasNotes = notes.isNotEmpty;
+    // Warn only on a real problem (a failed check or an unusable/unknown NAT
+    // class); informational per-leg STUN notes get a neutral expand toggle.
+    final warn = failed || (result != null && _isWarningNat(result.nat));
 
     final relayParts = <String>[
       if (result != null && result.relayRtt != null)
@@ -397,38 +400,28 @@ class _NetcheckCardState extends State<_NetcheckCard> {
               valueColor: result == null
                   ? null
                   : _natColor(brightness, result.nat),
-              // A fixed action area: the warning toggle when there is a warning
-              // to show, then the reload control, present in every state — its
-              // slot shows the in-flight spinner instead of the ↻ glyph while
-              // the check runs. Both slots are the same size, so the row's
-              // height never depends on the state.
+              // A fixed action area: at most one footer toggle (warning on a
+              // failure/problematic NAT class, or a neutral chevron when a
+              // healthy reading carries notes), then the reload control,
+              // present in every state — its slot shows the in-flight spinner
+              // instead of the ↻ glyph while the check runs. Both slots are the
+              // same size, so the row's height never depends on the state.
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   if (warn)
-                    SizedBox.square(
-                      dimension: _netcheckRowHeight,
-                      child: Center(
-                        child: IconButton(
-                          key: const ValueKey('room-info-netcheck-warning'),
-                          tooltip: _notesExpanded
-                              ? 'Hide network notes'
-                              : 'Show network notes',
-                          onPressed: () =>
-                              setState(() => _notesExpanded = !_notesExpanded),
-                          icon: Icon(
-                            Icons.warning_amber_rounded,
-                            size: 20,
-                            color: widget.palette.warningFor(brightness),
-                          ),
-                          style: IconButton.styleFrom(
-                            fixedSize: const Size.square(_netcheckRowHeight),
-                            minimumSize: const Size.square(_netcheckRowHeight),
-                            padding: EdgeInsets.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                        ),
-                      ),
+                    _buildNotesToggle(
+                      key: const ValueKey('room-info-netcheck-warning'),
+                      icon: Icons.warning_amber_rounded,
+                      color: widget.palette.warningFor(brightness),
+                    )
+                  else if (hasNotes)
+                    _buildNotesToggle(
+                      key: const ValueKey('room-info-netcheck-notes-toggle'),
+                      icon: _notesExpanded
+                          ? Icons.expand_less
+                          : Icons.expand_more,
+                      color: widget.palette.mutedForegroundFor(brightness),
                     ),
                   SizedBox.square(
                     dimension: _netcheckRowHeight,
@@ -466,9 +459,9 @@ class _NetcheckCardState extends State<_NetcheckCard> {
                   ? '—'
                   : (result.external.isEmpty ? 'unknown' : result.external),
             ),
-            // The footer does not exist while collapsed, so a healthy card and
+            // The footer does not exist while collapsed, so a settled card and
             // a loading card are the same three rows.
-            if (warn && _notesExpanded) ...[
+            if ((failed || hasNotes) && _notesExpanded) ...[
               const SizedBox(height: TunnSpace.md),
               Column(
                 key: const ValueKey('room-info-netcheck-notes'),
@@ -489,6 +482,35 @@ class _NetcheckCardState extends State<_NetcheckCard> {
               ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+
+  static bool _isWarningNat(String nat) => switch (nat) {
+    '' || 'unknown' || 'udp-blocked' || 'stun-timeout' => true,
+    _ => false,
+  };
+
+  Widget _buildNotesToggle({
+    required Key key,
+    required IconData icon,
+    required Color color,
+  }) {
+    return SizedBox.square(
+      dimension: _netcheckRowHeight,
+      child: Center(
+        child: IconButton(
+          key: key,
+          tooltip: _notesExpanded ? 'Hide network notes' : 'Show network notes',
+          onPressed: () => setState(() => _notesExpanded = !_notesExpanded),
+          icon: Icon(icon, size: 20, color: color),
+          style: IconButton.styleFrom(
+            fixedSize: const Size.square(_netcheckRowHeight),
+            minimumSize: const Size.square(_netcheckRowHeight),
+            padding: EdgeInsets.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
         ),
       ),
     );
