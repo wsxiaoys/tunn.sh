@@ -612,9 +612,13 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 	r.dbg("peer-relay: dialing %s (vni=%d, %d candidate(s))", off.Name, off.VNI, len(off.Candidates))
 	cache := r.ticketCacheFor(pub)
 	tlsx := pinTLSDirectCached(pub, off.PunchToken, r.directFlags(), cache)
-	// Only attempt 0-RTT when a cached ticket for target B actually exists and
-	// 0-RTT has not been disabled for this runner.
-	allow0RTT := cache.hasTicket() && !r.no0RTT.Load()
+	// Keep allow0RTT=false during runRace (matching all other unverified
+	// candidates): bindGeneve only proves A ↔ R reachability, not R ↔ B. Using
+	// DialEarly here would return before any packet arrives from B, letting a
+	// dead R1 → B path false-win the race over a live R2 or central relay.
+	// Keeping cache attached on tlsx still performs TLS 1.3 session resumption
+	// and refreshes B's tickets while verifying A→R→B→R→A end-to-end.
+	const allow0RTT = false
 	offerCands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, off.Candidates))
 	for _, c := range orderCandidates(offerCands) {
 		timeout, ok := peerRelayTargetTimeout(r.srflx, offerCands, c)
@@ -691,29 +695,16 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni
 		onConn(qconn)
 	}
 	rtt := time.Since(dialStart)
+	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
+		if qc != qconn {
+			_ = qc.CloseWithError(0, "")
+		}
 		return nil, err
 	}
-	w := &winner{kind: "peer-relay", rw: pipe, rtt: rtt}
-	if !qconn.ConnectionState().TLS.HandshakeComplete {
-		w.rttPending = true
-		w.handshakeDone = qconn.HandshakeComplete()
-		if pipe.early != nil {
-			w.earlySettled = pipe.early.settledCh()
-		}
-		go func() {
-			tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rttReportTimeout)
-			defer cancel()
-			select {
-			case <-qconn.HandshakeComplete():
-				r.reportRoute(&winner{kind: "peer-relay", rtt: time.Since(dialStart)})
-			case <-tctx.Done():
-			}
-		}()
-	}
-	return w, nil
+	return &winner{kind: "peer-relay", rw: pipe, rtt: rtt}, nil
 }
 
 // peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports

@@ -70,14 +70,18 @@ type relaySlot struct {
 
 	lastActivity atomic.Int64 // unix nanos; updated lock-free on the hot path
 
-	mu      sync.RWMutex
-	addrA   netip.AddrPort
-	addrB   netip.AddrPort
-	udpA    *net.UDPAddr
-	udpB    *net.UDPAddr
-	boundA  bool
-	boundB  bool
-	pending []pendingChallenge
+	mu            sync.RWMutex
+	addrA         netip.AddrPort
+	addrB         netip.AddrPort
+	udpA          *net.UDPAddr
+	udpB          *net.UDPAddr
+	boundA        bool
+	boundB        bool
+	lastNonceA    [proto.GeneveNonceLen]byte
+	hasLastNonceA bool
+	lastNonceB    [proto.GeneveNonceLen]byte
+	hasLastNonceB bool
+	pending       []pendingChallenge
 }
 
 func (s *relaySlot) isExpired(now time.Time) bool {
@@ -315,6 +319,7 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 		}
 		var (
 			matched bool
+			resend  bool
 			side    relaySide
 		)
 		slot.mu.Lock()
@@ -335,14 +340,27 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 				slot.addrA = fromAP
 				slot.udpA = net.UDPAddrFromAddrPort(fromAP)
 				slot.boundA = true
+				slot.lastNonceA = nonce
+				slot.hasLastNonceA = true
 			} else {
 				slot.addrB = fromAP
 				slot.udpB = net.UDPAddrFromAddrPort(fromAP)
 				slot.boundB = true
+				slot.lastNonceB = nonce
+				slot.hasLastNonceB = true
+			}
+		} else {
+			// If our previous BindAck was dropped in transit, the peer retries
+			// BindAnswer with the same nonce from its already-bound address.
+			// Resend the 9-byte BindAck (zero amplification) so Binder.Bind
+			// does not stall until BindLifetime.
+			if (slot.boundA && fromAP == slot.addrA && slot.hasLastNonceA && subtle.ConstantTimeCompare(slot.lastNonceA[:], nonce[:]) == 1) ||
+				(slot.boundB && fromAP == slot.addrB && slot.hasLastNonceB && subtle.ConstantTimeCompare(slot.lastNonceB[:], nonce[:]) == 1) {
+				resend = true
 			}
 		}
 		slot.mu.Unlock()
-		if !matched {
+		if !matched && !resend {
 			return true
 		}
 		slot.lastActivity.Store(now.UnixNano())

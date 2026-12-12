@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"crypto/ed25519"
 	"io"
 	"net"
 	"path/filepath"
@@ -331,5 +332,74 @@ func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
 	}
 	if elapsed >= time.Second {
 		t.Fatalf("routePeer took %s; want a fast fail well under the 4.4s stall", elapsed)
+	}
+}
+
+// TestPeerRelayWarmTicketFailsOverWhenR1TargetUnbound verifies that even when
+// caller A has a pre-warmed 0-RTT session ticket for target B, an offer R1
+// where A ↔ R1 Geneve Bind succeeds but R1 → B is unbound/dead cannot
+// false-win runRace via DialEarly: A fails over cleanly to R2 and completes
+// the end-to-end session.
+func TestPeerRelayWarmTicketFailsOverWhenR1TargetUnbound(t *testing.T) {
+	t.Parallel()
+	bKey := testHostKey(t)
+	bPub := bKey.Public().(ed25519.PublicKey)
+
+	// R2 forwards transparently to target B (echoBackend).
+	r2 := startTestNode(t, bKey, "tokB", echoBackend)
+	// R1 answers Geneve 3-way Bind (A ↔ R1 succeeds) but drops QUIC packets
+	// (modeling R1 → B unbound/dead).
+	r1Port := startFakeGeneveRelay(t, nil, false, nil)
+
+	// Pre-warm A's session-ticket cache for target B via a real 1-RTT dial.
+	cacheDir := t.TempDir()
+	ticketPath := filepath.Join(cacheDir, "ticket.json")
+	warmRunner := newPeerRelayRunner(t, Config{Target: "gpu.tunn", TicketCachePath: ticketPath}, nil)
+	cache := warmRunner.ticketCacheFor(bPub)
+	warmTLS := pinTLSDirectCached(bPub, "tokB", 0, cache)
+	wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wcancel()
+	wc, err := warmRunner.dialQUIC(wctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: r2.port}, warmTLS, quicConfig(), false)
+	if err != nil {
+		t.Fatalf("warm dial B: %v", err)
+	}
+	eventually(t, 2*time.Second, "B session ticket to populate cache", cache.hasTicket)
+	_ = wc.CloseWithError(0, "")
+
+	off1 := proto.RelayOffer{
+		Name:          "r1-unbound-b",
+		VNI:           801,
+		Token:         "bind-r1",
+		TargetHostKey: r2.hostKeyLine,
+		PunchToken:    "tokB",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: r1Port}},
+	}
+	off2 := proto.RelayOffer{
+		Name:          "r2-live",
+		VNI:           802,
+		Token:         "bind-r2",
+		TargetHostKey: r2.hostKeyLine,
+		PunchToken:    "tokB",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: r2.port}},
+	}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off1, off2}}}
+
+	var out strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = Run(ctx, Config{
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
+		CacheDir: cacheDir, TicketCachePath: ticketPath, StunPrimary: "off",
+		Stdin: strings.NewReader("failover-ok\n"), Stdout: &out, Log: io.Discard,
+		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
+		RelayTransport: tr,
+		learnPeer:      func(context.Context) (peer, error) { return peer{}, nil },
+		startRelayFn:   func(context.Context, chan<- *winner) {},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "failover-ok\n" {
+		t.Fatalf("echo = %q; want %q", out.String(), "failover-ok\n")
 	}
 }

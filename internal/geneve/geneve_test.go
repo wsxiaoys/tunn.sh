@@ -108,10 +108,10 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 	}
 
 	var (
-		binder    *Binder
-		reqCount  atomic.Int32
-		ansCount  atomic.Int32
-		closedCh  = make(chan struct{})
+		binder   *Binder
+		reqCount atomic.Int32
+		ansCount atomic.Int32
+		closedCh = make(chan struct{})
 	)
 	defer close(closedCh)
 
