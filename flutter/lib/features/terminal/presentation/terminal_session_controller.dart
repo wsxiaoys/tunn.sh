@@ -48,6 +48,7 @@ class TerminalSessionController extends ChangeNotifier {
     this.reconnectMaxDelay = const Duration(seconds: 15),
     this.maxAutoReconnectAttempts = 6,
     this.switchRedrawGrace = const Duration(milliseconds: 400),
+    this.switchResetGrace = const Duration(milliseconds: 2500),
     this.linkReconnectNoticeDelay = const Duration(milliseconds: 1500),
     this.optimisticUnblockTtl = const Duration(seconds: 3),
     this.optimisticUnblockReconcileDelay = const Duration(milliseconds: 400),
@@ -77,6 +78,7 @@ class TerminalSessionController extends ChangeNotifier {
       statePollInterval: statePollInterval,
       cpuWarmupDelay: cpuWarmupDelay,
       switchRedrawGrace: switchRedrawGrace,
+      switchResetGrace: switchResetGrace,
       branchResolver: _branchResolver,
       isConnected: () => isConnected,
       getAux: () => _aux,
@@ -197,6 +199,11 @@ class TerminalSessionController extends ChangeNotifier {
   /// Maximum time to hold the tab-switch scrim after a `selectTab` reply lands
   /// while waiting for the target tab's redraw bytes on stdout.
   final Duration switchRedrawGrace;
+
+  /// Maximum time to hold the tab-switch scrim after a `selectTab` / `newTab`
+  /// reply lands on a reset-on-switch muxer (`rex`, `hc`, `tuios`) while
+  /// waiting for the node's `protoSwitchReset` screen-clear boundary.
+  final Duration switchResetGrace;
 
   /// Grace period before surfacing [linkReconnecting] (dimmed header meta
   /// row, files link-wait state, and tab-switch link blocker) after the resume

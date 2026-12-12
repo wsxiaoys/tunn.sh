@@ -27,6 +27,7 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
@@ -1031,7 +1032,9 @@ void main() {
         expect(controller.isExpectedBlockedTab, isFalse);
         expect(controller.isActiveTabBlocked, isTrue);
 
-        reconnectedSession.emitStdout('tab-7 live frame\r\n');
+        reconnectedSession.emitStdout(
+          '${terminalSwitchResetMarker}tab-7 live frame\r\n',
+        );
         await pumpEventQueue();
         expect(controller.isSwitchingTab, isFalse);
         expect(controller.cwd, '/new');

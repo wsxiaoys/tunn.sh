@@ -172,6 +172,7 @@ class TerminalTabActionRunner {
       _switchTracker.startSelect(
         id,
         tabTitle: tabTitleForId(id, _getEffectiveTabs()),
+        hasInFlightActions: _inFlightTabActions > 0,
       );
       _cwdTracker.applyOptimisticDirectoryForTab(id, _findTab(id));
     }
@@ -216,6 +217,7 @@ class TerminalTabActionRunner {
     _switchTracker.startNewTab(
       pendingId,
       tabTitle: trimmedHarness.isEmpty ? null : trimmedHarness,
+      hasInFlightActions: _inFlightTabActions > 0,
     );
     if (_getMuxer().isNotEmpty || _isUsingSnapshotTabs()) {
       _setOptimisticTabs(
@@ -403,6 +405,7 @@ class TerminalTabActionRunner {
       _switchTracker.armPostNewTabRedraw(
         pendingTabId: id,
         resolvedTabId: activeTabIn(state.tabs)?.id,
+        expectSwitchReset: muxerEmitsSwitchReset(state.muxer),
       );
     }
     _applyState(state, applyTabs: last);
@@ -413,7 +416,10 @@ class TerminalTabActionRunner {
       // The node accepted the switch and queued the muxer retarget; hold the
       // scrim until the target tab's redraw bytes land on stdout (or the short
       // grace timer expires for quiet/already-drawn tabs).
-      _switchTracker.armPostSelectRedraw(id);
+      _switchTracker.armPostSelectRedraw(
+        id,
+        expectSwitchReset: muxerEmitsSwitchReset(state.muxer),
+      );
     }
     _emitTabAction(action, id: wireId, ok: true);
     return true;
