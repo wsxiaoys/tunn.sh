@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -78,6 +79,15 @@ internal fun pooledReuseDecision(
     !targetUrl.isNullOrEmpty() -> PooledReuse.REUSE_AND_LOAD
     else -> PooledReuse.RECREATE
 }
+
+/**
+ * One greppable line per pool transition so the pool's contract is observable
+ * from logcat (`adb logcat -s TunnPool`). Transition narration only — the
+ * tabId, the transition and the URL — no page content and no credentials.
+ */
+private const val POOL_LOG_TAG = "TunnPool"
+
+private fun poolLog(message: String) = Log.i(POOL_LOG_TAG, message)
 
 object TunnBrowserWebView {
     const val VIEW_TYPE = "sh.tunn/browser_webview"
@@ -173,6 +183,7 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
                 if (!targetUrl.isNullOrEmpty()) {
                     existing.lastUrl = targetUrl
                 }
+                poolLog("recreate tabId=$tabId reason=parked-renderer-dead")
                 return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
             }
             val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
@@ -192,6 +203,7 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
                     (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
                     (existing.webView.context as? MutableContextWrapper)?.baseContext = context
                     existing.owner = owner
+                    poolLog("reuseAsIs tabId=$tabId (zero reload)")
                     return PooledAcquire(entry = existing, reused = true, loadUrl = null)
                 }
                 PooledReuse.REUSE_AND_LOAD -> {
@@ -200,6 +212,7 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
                     existing.owner = owner
                     existing.hasLoadedOnce = false
                     existing.lastUrl = targetUrl
+                    poolLog("reuseAndLoad tabId=$tabId url=$targetUrl")
                     return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
                 }
                 PooledReuse.RECREATE -> {
@@ -210,6 +223,7 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
                     existing.released = false
                     existing.hasLoadedOnce = false
                     existing.owner = owner
+                    poolLog("recreate tabId=$tabId reason=no-committed-page")
                     return PooledAcquire(entry = existing, reused = false, loadUrl = null)
                 }
             }
@@ -223,6 +237,7 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
             owner = owner,
         )
         entries[tabId] = entry
+        poolLog("acquire tabId=$tabId fresh=true loadUrl=$initialUrl")
         return PooledAcquire(entry = entry, reused = false, loadUrl = initialUrl)
     }
 
@@ -237,6 +252,7 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
         }
         clearListeners(entry.webView)
         entry.webView.webViewClient = parkedLivenessClient(entry)
+        poolLog("park tabId=${entry.tabId} lastUrl=${entry.lastUrl}")
     }
 
     fun clearListeners(webView: WebView) {
@@ -266,13 +282,16 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
             ) {
                 if (!entry.dead) {
                     entry.dead = true
+                    poolLog("dead tabId=${entry.tabId} parkedRendererGone=true")
                     val api = flutterApi
                     if (api != null) {
                         poolScope.launch {
                             runCatching { api.onViewDead(entry.tabId) }
                         }
                     }
+                    return@onRenderProcessGone true
                 }
+                poolLog("dead tabId=${entry.tabId} alreadyFlagged=true")
             }
             return true
         }
@@ -281,6 +300,7 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
     override suspend fun releaseView(tabId: String) {
         val entry = entries.remove(tabId) ?: return
         entry.released = true
+        poolLog("release tabId=$tabId ownerless=${entry.owner == null}")
         if (entry.owner == null) {
             teardownWebView(entry.webView)
         }
@@ -296,6 +316,7 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
     override suspend fun releaseAllViews() {
         val snapshot = entries.values.toList()
         entries.clear()
+        poolLog("releaseAll count=${snapshot.size}")
         for (entry in snapshot) {
             entry.released = true
             if (entry.owner == null) {
@@ -441,6 +462,7 @@ private class TunnBrowserPlatformView(
     fun detachForHandoff() {
         if (disposed) return
         disposed = true
+        poolLog("detachForHandoff tabId=${poolEntry?.tabId}")
         pendingLoadUrl = null
         completePendingFind()
         completePendingEvals()
@@ -799,6 +821,7 @@ private class TunnBrowserPlatformView(
         // A handed-off (or torn down) view no longer owns the web view: its
         // replacement already installed its own client on it.
         if (disposed) return true
+        poolLog("attachedRendererGone tabId=${poolEntry?.tabId} -> recreate")
         val crashed = webView
         val lastUrl = crashed.url?.takeIf { it.isNotEmpty() } ?: poolEntry?.lastUrl
         swipeRefreshLayout.removeView(crashed)
@@ -951,6 +974,7 @@ private class TunnBrowserPlatformView(
                 entry.hasLoadedOnce = true
             }
         }
+        poolLog("issueLoad tabId=${poolEntry?.tabId} url=$url")
         webView.loadUrl(url)
     }
 

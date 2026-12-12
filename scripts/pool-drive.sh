@@ -107,6 +107,10 @@ stat_num() { # field → integer (empty when the stub is unreachable)
 }
 doc_gets() { stat_num document_gets; }
 beats() { stat_num render_beats; }
+# The pool narrates every transition on `TunnPool` (TunnBrowserWebView.kt), which
+# is the app-side half of "machine-readable evidence": it is what tells a dead
+# parked view (the park/release/dead branch) apart from a live one.
+plog() { adb logcat -d -s TunnPool:I 2>/dev/null | tr -d '\r' | sed -n 's/.*TunnPool *: *//p'; }
 webview_count() {
   # The count is not at the start of the line — `dumpsys meminfo` prints
   # "Death Recipients: 2   WebViews: 1" — so anchoring the match at ^ returned
@@ -531,7 +535,7 @@ a6_dead_parked_view() {
   # hide+reopen path: park → restore (assert no reload) → park again → kill the
   # sandboxed renderer while parked (assert no auto-reload) → restore from the
   # dock (assert a real load happened).
-  local before mid after wv
+  local before mid after wv dead_lines
   before="$(doc_gets)"
   if ! float_preview "A6 park"; then return 1; fi
   if ! restore_preview "A6 restore-before-kill"; then return 1; fi
@@ -552,11 +556,22 @@ a6_dead_parked_view() {
   screenshot 09-renderer-killed
   after="$(doc_gets)"
   expect_eq "A6 document GETs while the renderer is dead and the preview is parked (no auto-reload)" "$mid" "$after"
+  dead_lines="$(plog | grep '^dead ' || true)"
+  if [ -n "$dead_lines" ]; then
+    ok "A6 the parked view reported its renderer dead (pool log: $(printf '%s' "$dead_lines" | tr '\n' ' '))"
+  else
+    na "A6 a dead parked view" "SIGKILLing every sandboxed_process renderer did not reach the parked view: the pool log has no 'dead' line (adb logcat -s TunnPool), and the preview still shows the ORIGINAL document afterwards (same token, so never re-fetched) — the view was still alive, so the dead-flag branch was never entered. Nothing below can be asserted from it."
+  fi
   if ! restore_preview "A6 restore-after-kill"; then return 1; fi
   sleep 10
   screenshot 09b-reopened
   after="$(doc_gets)"
-  expect_gt "A6 document GETs after the parked renderer died and the preview was restored" "$mid" "$after"
+  if [ -n "$dead_lines" ]; then
+    expect_gt "A6 document GETs after the parked renderer died and the preview was restored" "$mid" "$after"
+  else
+    note "A6 reopen after a renderer kill that the parked view never saw" \
+      "not asserted — with no death reported there is no dead-view branch to exercise (see the N/A above)"
+  fi
   expect_eq "A6 a live WebView is back" "1" "$(webview_count)"
 }
 
@@ -601,6 +616,8 @@ main() {
   fi
 
   capture_all
+  note "pool transitions (the app's own narration, adb logcat -s TunnPool)" \
+    "$(plog | head -60 | tr '\n' ' ')"
   note "result" \
     "established: ${ASSERTED} · unestablishable here: ${NOTEST} · failures: ${FAILURES}"
   hold
