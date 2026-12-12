@@ -1,8 +1,9 @@
 // Package netmon detects userspace network changes and host sleep/wake with no
-// privileges: on Linux (AF_NETLINK / NETLINK_ROUTE) and Darwin (PF_ROUTE) it
-// listens for OS-native interface, address, and route events with brief burst
-// coalescing for sub-50ms roam detection, backed by a 2s polling fallback that
-// also compares wall vs. monotonic clocks to detect host suspend/resume.
+// privileges: on Linux (AF_NETLINK / NETLINK_ROUTE), Darwin (PF_ROUTE), and
+// Windows (NotifyIpInterfaceChange / NotifyRouteChange2) it listens for
+// OS-native interface, address, and route events with brief burst coalescing
+// for sub-50ms roam detection, backed by a 2s polling fallback that also
+// compares wall vs. monotonic clocks to detect host suspend/resume.
 package netmon
 
 import (
@@ -42,7 +43,8 @@ const DefaultWakeThreshold = 5 * time.Second
 const defaultOSDebounce = 20 * time.Millisecond
 
 // osMonitor is the platform-native event stream (AF_NETLINK on Linux, PF_ROUTE
-// on Darwin). Close unblocks and stops the underlying reader goroutine.
+// on Darwin, IP Helper notifications on Windows). Close unblocks and stops the
+// underlying reader or notification handles.
 type osMonitor interface {
 	Events() <-chan struct{}
 	Close() error
