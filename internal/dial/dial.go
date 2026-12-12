@@ -524,9 +524,24 @@ func (p *process) Kill() {
 	}
 }
 
-// dbg logs a diagnostic when TUNN_DEBUG is true (never on stdout).
+// debugEnabled is a process-wide dynamic debug switch (controlled via SetDebug)
+// that enables runner.dbg output alongside the TUNN_DEBUG environment variable.
+var debugEnabled atomic.Bool
+
+// SetDebug dynamically enables or disables diagnostic logging in runner.dbg
+// without requiring the TUNN_DEBUG environment variable.
+func SetDebug(on bool) {
+	debugEnabled.Store(on)
+}
+
+// DebugEnabled reports whether dynamic diagnostic logging is enabled.
+func DebugEnabled() bool {
+	return debugEnabled.Load()
+}
+
+// dbg logs a diagnostic when SetDebug(true) or TUNN_DEBUG is true (never on stdout).
 func (r *runner) dbg(format string, args ...any) {
-	if !env.Bool("TUNN_DEBUG", false) {
+	if !DebugEnabled() && !env.Bool("TUNN_DEBUG", false) {
 		return
 	}
 	r.logMu.Lock()

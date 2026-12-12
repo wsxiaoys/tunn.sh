@@ -191,9 +191,18 @@ void main() {
   final alertController = InAppAlertController();
   const NetcheckProbe netcheckProbe = IsolateNetcheckProbe();
   const PingProbe pingProbe = IsolatePingProbe();
+  final debugLogStore = DebugLogStore.persistent(
+    kvStore: kvStore,
+    configureNative: dialLibrary == null
+        ? null
+        : (dir, enabled) =>
+              dialLibrary.configureDebugLog(dir: dir, enabled: enabled),
+    clearNative: dialLibrary?.clearDebugLog,
+  );
 
   unawaited(themeController.load());
   unawaited(composeDraftStore.load());
+  unawaited(debugLogStore.load());
   unawaited(liveActivityController.load());
   // Load the TeX math font and prime the Mermaid registry off the UI thread,
   // so the first reply with math or a diagram does not render cold.
@@ -221,6 +230,7 @@ void main() {
       latencyTracker: latencyTracker,
       netcheckProbe: netcheckProbe,
       pingProbe: pingProbe,
+      debugLogStore: debugLogStore,
     ),
   );
 }
@@ -248,6 +258,7 @@ class TunnApp extends StatefulWidget {
     this.latencyTracker,
     this.netcheckProbe,
     this.pingProbe,
+    this.debugLogStore,
     this.feedbackService,
     this.screenshotSignal,
     super.key,
@@ -309,6 +320,10 @@ class TunnApp extends StatefulWidget {
   /// The per-node four-route probe the Room info page runs.
   final PingProbe? pingProbe;
 
+  /// Shared debug-log store for Room info and Feedback; defaults to a local
+  /// [DebugLogStore.mock] when omitted (e.g. in widget tests).
+  final DebugLogStore? debugLogStore;
+
   /// Optional feedback upload service (defaults to [HttpFeedbackService]).
   final FeedbackService? feedbackService;
 
@@ -321,13 +336,16 @@ class TunnApp extends StatefulWidget {
 
 class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
   late final AppResumeCoordinator _resumeCoordinator;
-  final DebugLogStore _debugLogStore = DebugLogStore.mock();
+  DebugLogStore? _ownedDebugLogStore;
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
       GlobalKey<FeedbackScreenshotHostState>();
   late final FeedbackService _defaultFeedbackService = HttpFeedbackService();
   late final ScreenshotSignal _defaultScreenshotSignal =
       PlatformFeedbackBridge();
+
+  DebugLogStore get _debugLogStore =>
+      widget.debugLogStore ?? (_ownedDebugLogStore ??= DebugLogStore.mock());
 
   @override
   void initState() {
@@ -386,7 +404,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     widget.themeController.removeListener(_syncTerminalPreferences);
     _resumeCoordinator.dispose();
-    _debugLogStore.dispose();
+    _ownedDebugLogStore?.dispose();
     super.dispose();
   }
 
@@ -402,7 +420,8 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
         'browserTabs=$browserTabs';
   }
 
-  DebugLogAttachment? _buildDebugLogAttachment() {
+  Future<DebugLogAttachment?> _buildDebugLogAttachment() async {
+    await _debugLogStore.refresh();
     final file = _debugLogStore.latestFile;
     if (file == null) return null;
     return DebugLogAttachment(

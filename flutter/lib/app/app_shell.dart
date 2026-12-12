@@ -438,7 +438,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _syncTerminalSnapshots();
     _attachWorkspaceTabCloseHooks(widget.workspaceController);
     unawaited(_browserWorkspace.loadPersisted());
-    widget.pushController?.attachTapHandler(_navigationCoordinator.handlePushTap);
+    widget.pushController?.attachTapHandler(
+      _navigationCoordinator.handlePushTap,
+    );
     widget.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -865,8 +867,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (switching != null) {
       return switching == tab;
     }
-    return session.activeTab?.id == tab ||
-        session.effectiveActiveTabId == tab;
+    return session.activeTab?.id == tab || session.effectiveActiveTabId == tab;
   }
 
   void _syncInAppAlerts() {
@@ -948,9 +949,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             return OnboardingPage(
               controller: controller,
               palette: widget.themeController.palette,
-              onOpenDemo: tunnDemoEnabled
-                  ? () => unawaited(_openDemo())
-                  : null,
+              onOpenDemo: tunnDemoEnabled ? () => unawaited(_openDemo()) : null,
             );
           case RoomStatus.connecting:
             final room = controller.room;
@@ -1003,7 +1002,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     );
   }
 
-  DebugLogAttachment? _buildDebugLogAttachment() {
+  Future<DebugLogAttachment?> _buildDebugLogAttachment() async {
+    await _debugLogStore.refresh();
     final file = _debugLogStore.latestFile;
     if (file == null) return null;
     return DebugLogAttachment(
@@ -1031,7 +1031,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       return;
     }
     final host =
-        _feedbackHostKey.currentState ?? FeedbackScreenshotHost.maybeOf(context);
+        _feedbackHostKey.currentState ??
+        FeedbackScreenshotHost.maybeOf(context);
     if (host != null) {
       unawaited(host.openFeedbackSheet());
     }
@@ -1106,7 +1107,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   String _formatCompactHost(String url) {
     final display = formatBrowserDisplayUrl(url);
-    return display.replaceFirst('.tunn:', ':').replaceFirst(RegExp(r'\.tunn$'), '');
+    return display
+        .replaceFirst('.tunn:', ':')
+        .replaceFirst(RegExp(r'\.tunn$'), '');
   }
 
   Future<void> _openWebHub({bool focusAddress = false}) async {
@@ -1270,8 +1273,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final previousActiveTab = workspace.activeTab;
     _transientPreviousActiveTabId =
         (previousActiveTab != null && !previousActiveTab.transient)
-            ? previousActiveTab.id
-            : null;
+        ? previousActiveTab.id
+        : null;
     workspace.newTab(url: url, transient: true);
     await _openBrowser();
     await _cleanupTransientBrowserTabs(workspace);
@@ -1393,7 +1396,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         builder: (_) => RoomInfoPage(
           roomController: widget.roomController,
           palette: widget.themeController.palette,
-          netcheckProbe: widget.netcheckProbe ?? const _UnavailableNetcheckProbe(),
+          netcheckProbe:
+              widget.netcheckProbe ?? const _UnavailableNetcheckProbe(),
           pingProbe: widget.pingProbe ?? const _UnavailablePingProbe(),
           debugLogStore: _debugLogStore,
           relayHostKey: _effectiveRelayHostKey,
@@ -1499,10 +1503,9 @@ class _UnavailableNetcheckProbe implements NetcheckProbe {
   const _UnavailableNetcheckProbe();
 
   @override
-  Future<NetcheckResult> run(String relay) =>
-      Future<NetcheckResult>.error(
-        const AppFailure('The tunn dial bridge is unavailable.'),
-      );
+  Future<NetcheckResult> run(String relay) => Future<NetcheckResult>.error(
+    const AppFailure('The tunn dial bridge is unavailable.'),
+  );
 }
 
 class _UnavailablePingProbe implements PingProbe {

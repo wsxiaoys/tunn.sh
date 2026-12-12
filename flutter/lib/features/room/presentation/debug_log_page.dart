@@ -33,6 +33,7 @@ class _DebugLogPageState extends State<DebugLogPage> {
   void initState() {
     super.initState();
     _filterController.addListener(_onFilterChanged);
+    unawaited(widget.store.refresh());
   }
 
   @override
@@ -110,6 +111,12 @@ class _DebugLogPageState extends State<DebugLogPage> {
           appBar: AppBar(
             title: const Text('Debug log'),
             actions: [
+              IconButton(
+                key: const ValueKey('debug-log-refresh'),
+                tooltip: 'Refresh logs',
+                onPressed: () => unawaited(widget.store.refresh()),
+                icon: const Icon(Icons.refresh, size: 20),
+              ),
               IconButton(
                 key: const ValueKey('debug-log-copy'),
                 tooltip: 'Copy active log',
@@ -283,7 +290,9 @@ class _LogViewerBody extends StatelessWidget {
                         child: Padding(
                           padding: const EdgeInsets.all(TunnSpace.xl),
                           child: Text(
-                            'No log lines matching "$query"',
+                            query.isEmpty
+                                ? 'This log file is empty'
+                                : 'No log lines matching "$query"',
                             key: const ValueKey('debug-log-no-matches'),
                             textAlign: TextAlign.center,
                             style: theme.textTheme.bodySmall?.copyWith(
@@ -342,25 +351,29 @@ class _FilePill extends StatelessWidget {
     final stroke = selected ? accent.withValues(alpha: 0.5) : border;
     final textColor = selected ? accent : muted;
 
-    return Material(
-      color: bg,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(TunnRadius.pill),
-        side: BorderSide(color: stroke),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-          child: Text(
-            name,
-            style: TextStyle(
-              fontFamily: kMonospaceFontFamily,
-              fontFamilyFallback: kMonospaceFontFallback,
-              fontSize: 12,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-              color: textColor,
+    return Semantics(
+      selected: selected,
+      button: true,
+      child: Material(
+        color: bg,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(TunnRadius.pill),
+          side: BorderSide(color: stroke),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            child: Text(
+              name,
+              style: TextStyle(
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
+                fontSize: 12,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                color: textColor,
+              ),
             ),
           ),
         ),
@@ -466,10 +479,7 @@ class _EmptyLogState extends StatelessWidget {
           children: [
             TunnIconWell.icon(Icons.article_outlined, size: 48),
             const SizedBox(height: TunnSpace.md),
-            Text(
-              'No debug logs yet',
-              style: theme.textTheme.titleMedium,
-            ),
+            Text('No debug logs yet', style: theme.textTheme.titleMedium),
             const SizedBox(height: TunnSpace.xs),
             Text(
               enabled

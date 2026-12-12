@@ -368,4 +368,81 @@ describe("POST /app/feedback", () => {
     assert.ok(fallbackPayload.thread_name.length <= 100);
     assert.equal(fallbackPayload.thread_name, "tunn.sh mobile feedback (ios 1.5.0)");
   });
+
+  it("attaches optional debug log to Discord multipart payload with and without screenshots", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const logContent = "12:00:00.000 [gpu.tunn] race started\n";
+    const logFile = new File([logContent], "debug.log", { type: "text/plain" });
+
+    // Without screenshots -> files[0] is debug.log
+    const respNoShot = await worker.fetch(
+      makeFeedbackRequest({ message: "log only", log: logFile }),
+      makeEnv(),
+    );
+    assert.equal(respNoShot.status, 200);
+    assert.deepEqual([...capturedForm.keys()].sort(), ["files[0]", "payload_json"]);
+    const attached0 = capturedForm.get("files[0]");
+    assert.ok(attached0 instanceof Blob);
+    assert.equal(attached0.name, "debug.log");
+    assert.equal(await attached0.text(), logContent);
+
+    // With screenshot -> files[0] is screenshot.png, files[1] is debug.log
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "shot.png", {
+      type: "image/png",
+    });
+    const logBlob = new File([logContent], "weird/path/foo.exe", {
+      type: "application/octet-stream",
+    });
+    const respWithShot = await worker.fetch(
+      makeFeedbackRequest({ message: "shot + log", screenshot: png, log: logBlob }),
+      makeEnv(),
+    );
+    assert.equal(respWithShot.status, 200);
+    assert.deepEqual([...capturedForm.keys()].sort(), ["files[0]", "files[1]", "payload_json"]);
+    const payload = JSON.parse(capturedForm.get("payload_json"));
+    assert.deepEqual(payload.embeds[0].image, { url: "attachment://screenshot.png" });
+    assert.equal(capturedForm.get("files[0]").name, "screenshot.png");
+    assert.equal(capturedForm.get("files[1]").name, "debug.log");
+  });
+
+  it("rejects oversized, non-file, multiple, or invalid-MIME log fields", async () => {
+    // > 1 MiB -> 413
+    const tooBig = new File([new Uint8Array(1 * 1024 * 1024 + 1)], "debug.log", {
+      type: "text/plain",
+    });
+    const respBig = await worker.fetch(
+      makeFeedbackRequest({ message: "big log", log: tooBig }),
+      makeEnv(),
+    );
+    assert.equal(respBig.status, 413);
+
+    // Non-file string -> 400
+    const respString = await worker.fetch(
+      makeFeedbackRequest({ message: "string log", log: "not a file" }),
+      makeEnv(),
+    );
+    assert.equal(respString.status, 400);
+
+    // Multiple log parts -> 400
+    const log1 = new File(["a"], "a.log", { type: "text/plain" });
+    const log2 = new File(["b"], "b.log", { type: "text/plain" });
+    const respMulti = await worker.fetch(
+      makeFeedbackRequest({ message: "two logs", log: [log1, log2] }),
+      makeEnv(),
+    );
+    assert.equal(respMulti.status, 400);
+
+    // Invalid MIME -> 400
+    const badMime = new File(["<html>"], "debug.log", { type: "text/html" });
+    const respMime = await worker.fetch(
+      makeFeedbackRequest({ message: "bad mime", log: badMime }),
+      makeEnv(),
+    );
+    assert.equal(respMime.status, 400);
+  });
 });

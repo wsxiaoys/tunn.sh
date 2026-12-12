@@ -15,7 +15,9 @@ class HttpFeedbackService implements FeedbackService {
     this.timeout = const Duration(seconds: 15),
   }) : endpoint = endpoint ?? defaultEndpoint;
 
-  static final Uri defaultEndpoint = Uri.parse('https://t.tunn.sh/app/feedback');
+  static final Uri defaultEndpoint = Uri.parse(
+    'https://t.tunn.sh/app/feedback',
+  );
 
   final Uri endpoint;
   final Duration timeout;
@@ -36,6 +38,7 @@ class HttpFeedbackService implements FeedbackService {
       contact: submission.contact?.trim(),
       deviceInfo: submission.deviceInfo,
       diagnostics: submission.diagnostics?.trim(),
+      debugLog: submission.debugLog,
       screenshots: submission.screenshots,
     );
 
@@ -77,9 +80,10 @@ class HttpFeedbackService implements FeedbackService {
 
   static String _generateBoundary() {
     final random = Random();
-    final suffix = List<int>.generate(16, (_) => random.nextInt(16))
-        .map((n) => n.toRadixString(16))
-        .join();
+    final suffix = List<int>.generate(
+      16,
+      (_) => random.nextInt(16),
+    ).map((n) => n.toRadixString(16)).join();
     return '----tunnFeedbackBoundary$suffix';
   }
 
@@ -89,6 +93,7 @@ class HttpFeedbackService implements FeedbackService {
     String? contact,
     DeviceFeedbackInfo? deviceInfo,
     String? diagnostics,
+    DebugLogAttachment? debugLog,
     List<Uint8List> screenshots = const <Uint8List>[],
   }) {
     final builder = BytesBuilder(copy: false);
@@ -142,8 +147,39 @@ class HttpFeedbackService implements FeedbackService {
       builder.add(utf8.encode('\r\n'));
     }
 
+    if (debugLog != null && debugLog.content.isNotEmpty) {
+      final logBytes = _tailTruncateUtf8(
+        utf8.encode(debugLog.content),
+        maxFeedbackDebugLogBytes,
+      );
+      builder.add(
+        utf8.encode(
+          '--$boundary\r\n'
+          'Content-Disposition: form-data; name="log"; filename="debug.log"\r\n'
+          'Content-Type: text/plain; charset=utf-8\r\n'
+          '\r\n',
+        ),
+      );
+      builder.add(logBytes);
+      builder.add(utf8.encode('\r\n'));
+    }
+
     builder.add(utf8.encode('--$boundary--\r\n'));
     return builder.takeBytes();
+  }
+
+  /// Keeps at most the last [maxBytes] of valid UTF-8 [bytes], advancing past
+  /// any leading UTF-8 continuation bytes (`10xxxxxx`) so multi-byte code
+  /// points are never split mid-sequence.
+  static List<int> _tailTruncateUtf8(List<int> bytes, int maxBytes) {
+    if (bytes.length <= maxBytes) {
+      return bytes;
+    }
+    var start = bytes.length - maxBytes;
+    while (start < bytes.length && (bytes[start] & 0xC0) == 0x80) {
+      start++;
+    }
+    return bytes.sublist(start);
   }
 
   static ({String mime, String ext}) _detectImageFormat(Uint8List bytes) {

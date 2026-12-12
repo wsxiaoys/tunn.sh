@@ -90,6 +90,7 @@ func dialStart(
 		Signer:     cfg.Signer,
 		HostKey:    cfg.HostKey,
 		HostKeyPin: cfg.HostKeyPin,
+		Log:        appDebugLog.writerFor(target),
 		OnData: func(chunk []byte) bool {
 			if entry.stopped.Load() {
 				return false

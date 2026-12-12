@@ -50,6 +50,45 @@ func TestRunnerDbgOff(t *testing.T) {
 	}
 }
 
+// TestRunnerDbgDynamicSwitch verifies SetDebug(true) enables runner.dbg output
+// without TUNN_DEBUG set, and SetDebug(false) disables it again.
+func TestRunnerDbgDynamicSwitch(t *testing.T) {
+	t.Setenv("TUNN_DEBUG", "")
+	t.Cleanup(func() { SetDebug(false) })
+
+	SetDebug(false)
+	if DebugEnabled() {
+		t.Fatal("DebugEnabled() = true after SetDebug(false)")
+	}
+
+	var buf bytes.Buffer
+	r := &runner{cfg: Config{Log: &buf}}
+
+	r.dbg("before enable")
+	if buf.Len() != 0 {
+		t.Fatalf("expected no output when disabled, got %q", buf.String())
+	}
+
+	SetDebug(true)
+	if !DebugEnabled() {
+		t.Fatal("DebugEnabled() = false after SetDebug(true)")
+	}
+	r.dbg("hello %s", "dynamic")
+	if !strings.Contains(buf.String(), "tunn.sh: hello dynamic\n") {
+		t.Fatalf("expected diagnostic line after SetDebug(true), got %q", buf.String())
+	}
+
+	buf.Reset()
+	SetDebug(false)
+	if DebugEnabled() {
+		t.Fatal("DebugEnabled() = true after SetDebug(false)")
+	}
+	r.dbg("after disable")
+	if buf.Len() != 0 {
+		t.Fatalf("expected no output after SetDebug(false), got %q", buf.String())
+	}
+}
+
 // TestRunnerWarnPunchDenied pins the one fallback line that has to appear at
 // default verbosity: a punch the relay refused for authorization must be
 // visible — whether the answer came from the signal path (the bare message) or

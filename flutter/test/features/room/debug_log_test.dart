@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
@@ -149,9 +152,18 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey('debug-log-file-debug.log')), findsOneWidget);
-      expect(find.byKey(const ValueKey('debug-log-file-debug.1.log')), findsOneWidget);
-      expect(find.byKey(const ValueKey('debug-log-file-debug.2.log')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('debug-log-file-debug.log')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('debug-log-file-debug.1.log')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('debug-log-file-debug.2.log')),
+        findsOneWidget,
+      );
       expect(
         find.textContaining('42 KB · 18 lines · Updated 1m ago'),
         findsOneWidget,
@@ -241,6 +253,249 @@ void main() {
         find.textContaining('Enable debug logging in Room info'),
         findsOneWidget,
       );
+    });
+
+    testWidgets(
+      'keeps filter active when switching rotated files and cancels clear dialog',
+      (tester) async {
+        final fixedNow = DateTime(2026, 12, 11, 14, 22);
+        final store = DebugLogStore.mock(enabled: true, now: fixedNow);
+        addTearDown(store.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+            home: DebugLogPage(
+              store: store,
+              palette: AppPalette.tunn,
+              clock: () => fixedNow,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Enter filter query matching lines in both debug.log and debug.1.log.
+        await tester.enterText(
+          find.byKey(const ValueKey('debug-log-filter')),
+          'peer-relay',
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('4 of 18 lines'), findsOneWidget);
+
+        // Switch to debug.1.log while filter is active.
+        await tester.tap(
+          find.byKey(const ValueKey('debug-log-file-debug.1.log')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('2 of 12 lines'), findsOneWidget);
+
+        // Open clear confirmation dialog and cancel.
+        await tester.tap(find.byKey(const ValueKey('debug-log-clear')));
+        await tester.pumpAndSettle();
+        expect(find.text('Clear debug logs?'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('debug-log-clear-cancel')));
+        await tester.pumpAndSettle();
+        expect(store.files, hasLength(3));
+        expect(find.textContaining('2 of 12 lines'), findsOneWidget);
+      },
+    );
+
+    testWidgets('empty log file with empty filter shows empty-file message', (
+      tester,
+    ) async {
+      final fixedNow = DateTime(2026, 12, 11, 14, 22);
+      final store = DebugLogStore(
+        enabled: true,
+        files: <DebugLogFile>[
+          DebugLogFile(
+            name: 'debug.log',
+            updatedAt: fixedNow,
+            sizeBytes: 0,
+            lines: const <String>[],
+          ),
+        ],
+      );
+      addTearDown(store.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          home: DebugLogPage(
+            store: store,
+            palette: AppPalette.tunn,
+            clock: () => fixedNow,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('This log file is empty'), findsOneWidget);
+    });
+
+    testWidgets('refresh button reloads updated files from disk', (
+      tester,
+    ) async {
+      final tempDir = Directory.systemTemp.createTempSync('debug_log_ui_test_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final logFile = File('${tempDir.path}/debug.log')
+        ..writeAsStringSync('14:21:03.104 INF dial: first line\n');
+      final store = DebugLogStore.persistent(
+        kvStore: MemoryKvStore(),
+        logDir: tempDir.path,
+      );
+      addTearDown(store.dispose);
+      await tester.runAsync(store.load);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.tunn,
+          ),
+          home: DebugLogPage(store: store, palette: AppPalette.tunn),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('1 lines'), findsOneWidget);
+
+      logFile.writeAsStringSync(
+        '14:21:03.104 INF dial: first line\n'
+        '14:21:04.200 INF dial: second line\n',
+      );
+
+      await tester.tap(find.byKey(const ValueKey('debug-log-refresh')));
+      for (var i = 0; i < 10 && store.files.first.lines.length < 2; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('2 lines'), findsOneWidget);
+    });
+  });
+
+  group('DebugLogStore.persistent', () {
+    test(
+      'persists enabled state across reload and calls configureNative',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync('debug_log_store_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+        final kvStore = MemoryKvStore();
+        final nativeCalls = <(String, bool)>[];
+
+        final store = DebugLogStore.persistent(
+          kvStore: kvStore,
+          logDir: tempDir.path,
+          configureNative: (dir, enabled) {
+            nativeCalls.add((dir, enabled));
+            return true;
+          },
+        );
+        addTearDown(store.dispose);
+
+        await store.load();
+        expect(store.enabled, isFalse);
+        expect(nativeCalls, <(String, bool)>[(tempDir.path, false)]);
+
+        store.setEnabled(true);
+        expect(store.enabled, isTrue);
+        expect(nativeCalls, <(String, bool)>[
+          (tempDir.path, false),
+          (tempDir.path, true),
+        ]);
+
+        // Allow unawaited kvStore.write to finish before reloading.
+        await Future<void>.delayed(Duration.zero);
+
+        final reloadedCalls = <(String, bool)>[];
+        final reloaded = DebugLogStore.persistent(
+          kvStore: kvStore,
+          logDir: tempDir.path,
+          configureNative: (dir, enabled) {
+            reloadedCalls.add((dir, enabled));
+            return true;
+          },
+        );
+        addTearDown(reloaded.dispose);
+
+        await reloaded.load();
+        expect(reloaded.enabled, isTrue);
+        expect(reloadedCalls, <(String, bool)>[(tempDir.path, true)]);
+      },
+    );
+
+    test(
+      'reads debug.log, debug.1.log, debug.2.log in newest-first order',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync('debug_log_read_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        File('${tempDir.path}/debug.2.log').writeAsStringSync('oldest line\n');
+        File(
+          '${tempDir.path}/debug.log',
+        ).writeAsStringSync('line 1\n\nline 2\r\n');
+        File('${tempDir.path}/debug.1.log').writeAsStringSync('middle line\n');
+
+        final store = DebugLogStore.persistent(
+          kvStore: MemoryKvStore(),
+          logDir: tempDir.path,
+        );
+        addTearDown(store.dispose);
+
+        await store.load();
+        expect(store.files.map((f) => f.name).toList(), <String>[
+          'debug.log',
+          'debug.1.log',
+          'debug.2.log',
+        ]);
+        expect(store.files[0].lines, <String>['line 1', 'line 2']);
+        expect(store.files[1].lines, <String>['middle line']);
+        expect(store.files[2].lines, <String>['oldest line']);
+        expect(store.totalSizeBytes, greaterThan(0));
+      },
+    );
+
+    test('clear calls clearNative and deletes rotated files on disk', () async {
+      final tempDir = Directory.systemTemp.createTempSync('debug_log_clear_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final f0 = File('${tempDir.path}/debug.log')..writeAsStringSync('a\n');
+      final f1 = File('${tempDir.path}/debug.1.log')..writeAsStringSync('b\n');
+      final f2 = File('${tempDir.path}/debug.2.log')..writeAsStringSync('c\n');
+
+      var clearNativeCount = 0;
+      final store = DebugLogStore.persistent(
+        kvStore: MemoryKvStore(),
+        logDir: tempDir.path,
+        clearNative: () {
+          clearNativeCount++;
+          return true;
+        },
+      );
+      addTearDown(store.dispose);
+
+      await store.load();
+      expect(store.files, hasLength(3));
+
+      store.clear();
+      expect(clearNativeCount, 1);
+      expect(store.files, isEmpty);
+      expect(f0.existsSync(), isFalse);
+      expect(f1.existsSync(), isFalse);
+      expect(f2.existsSync(), isFalse);
     });
   });
 }

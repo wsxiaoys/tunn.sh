@@ -14,6 +14,7 @@ const MAX_META_LENGTH = 4000;
 const MAX_SCREENSHOT_COUNT = 4;
 const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB per screenshot
 const MAX_TOTAL_SCREENSHOT_BYTES = 6 * 1024 * 1024; // 6 MiB combined
+const MAX_LOG_BYTES = 1 * 1024 * 1024; // 1 MiB
 const MAX_DISCORD_FIELD_LENGTH = 1024;
 const MAX_SHORT_FIELD_LENGTH = 128;
 const MAX_DISCORD_EMBED_TOTAL = 6000;
@@ -25,6 +26,23 @@ const ALLOWED_IMAGE_EXT: Record<string, string> = {
   "image/jpeg": "jpg",
   "image/webp": "webp",
 };
+
+const ALLOWED_LOG_MIMES = new Set(["", "text/plain", "application/octet-stream"]);
+
+function sanitizeLogFilename(rawName?: string): string {
+  if (!rawName) return "debug.log";
+  const base = rawName.split(/[/\\]/).pop() || "";
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "");
+  if (
+    cleaned.length > 0 &&
+    cleaned.length <= 64 &&
+    !cleaned.startsWith(".") &&
+    (cleaned.endsWith(".log") || cleaned.endsWith(".txt"))
+  ) {
+    return cleaned;
+  }
+  return "debug.log";
+}
 
 interface FeedbackMeta {
   platform?: string;
@@ -224,6 +242,35 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     }
   }
 
+  let debugLog: { blob: Blob; filename: string } | undefined;
+  const rawLogs = form.getAll("log");
+  if (rawLogs.length > 1) {
+    return feedbackJsonResponse(
+      { error: "at most 1 debug log file is allowed" },
+      400,
+    );
+  }
+  if (rawLogs.length === 1) {
+    const rawLog = rawLogs[0];
+    if (typeof rawLog === "string") {
+      return feedbackJsonResponse({ error: "log must be a file" }, 400);
+    }
+    if (rawLog.size > MAX_LOG_BYTES) {
+      return feedbackJsonResponse({ error: "log exceeds 1 MiB limit" }, 413);
+    }
+    if (rawLog.size > 0) {
+      const mimeType = (rawLog.type || "").split(";")[0].trim().toLowerCase();
+      if (!ALLOWED_LOG_MIMES.has(mimeType)) {
+        return feedbackJsonResponse(
+          { error: "log must be text/plain or application/octet-stream" },
+          400,
+        );
+      }
+      const rawName = "name" in rawLog && typeof rawLog.name === "string" ? rawLog.name : undefined;
+      debugLog = { blob: rawLog, filename: sanitizeLogFilename(rawName) };
+    }
+  }
+
   if (message.length === 0 && screenshots.length === 0) {
     return feedbackJsonResponse(
       { error: "message or screenshot is required" },
@@ -289,9 +336,13 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
 
   const outbound = new FormData();
   outbound.append("payload_json", JSON.stringify(payload));
+  let fileIndex = 0;
   for (let i = 0; i < screenshots.length; i++) {
     const item = screenshots[i];
-    outbound.append(`files[${i}]`, item.blob, screenshotFilename(i, item.ext));
+    outbound.append(`files[${fileIndex++}]`, item.blob, screenshotFilename(i, item.ext));
+  }
+  if (debugLog) {
+    outbound.append(`files[${fileIndex++}]`, debugLog.blob, debugLog.filename);
   }
 
   try {

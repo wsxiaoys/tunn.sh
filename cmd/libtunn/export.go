@@ -270,3 +270,23 @@ func tunn_relay_exec(cRelay, cUser, cKey, cHostKey, cCmd *C.char) *C.char {
 func tunn_relay_reset() *C.char {
 	return C.CString(relayReset())
 }
+
+// tunn_debug_log_configure enables or disables rolling debug logging into dir
+// (creating <dir>/debug.log with automatic rotation) and toggles the process-
+// wide dial debug switch. Returns {"ok":true} or {"error":"..."}. The caller
+// owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_debug_log_configure
+func tunn_debug_log_configure(dir *C.char, enabled C.int) *C.char {
+	return C.CString(debugLogConfigure(cGoString(dir), enabled != 0))
+}
+
+// tunn_debug_log_clear removes all rolling debug log files in the configured
+// directory and reopens a fresh debug.log if logging is currently enabled.
+// Returns {"ok":true} or {"error":"..."}. The caller owns the returned string
+// and frees it with tunn_dial_free.
+//
+//export tunn_debug_log_clear
+func tunn_debug_log_clear() *C.char {
+	return C.CString(debugLogClear())
+}

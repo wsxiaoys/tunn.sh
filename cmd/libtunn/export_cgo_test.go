@@ -36,6 +36,16 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
+		"tunn_debug_log_configure": func() string {
+			p := tunn_debug_log_configure(nil, 0)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_debug_log_clear": func() string {
+			p := tunn_debug_log_clear()
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
 	} {
 		if call() == "" {
 			t.Errorf("%s returned empty JSON reply", name)
