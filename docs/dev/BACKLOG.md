@@ -159,6 +159,29 @@ Related: `flutter/lib/features/terminal/presentation/terminal_session_io_bridge.
 
 ---
 
+## OS Share Extension / Android `ACTION_SEND` to Agent
+
+Allow sharing screenshots, images, files, or text snippets from any other app
+directly into a running node/tab via the native OS share sheet (iOS Share
+Extension + App Group handoff; Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE`
+intent).
+
+- **Flow:** share from Safari / Photos / Screenshot preview → pick `tunn.sh` →
+  choose target node/tab (defaulting to the most recently active tab) →
+  optionally pass images through the existing `TerminalImageMarkupPage` → upload
+  via the existing SFTP upload path and insert the remote path / text into the
+  Compose bar or active terminal.
+- **Trigger:** recurring mobile workflow of spotting a visual bug, screenshot,
+  or error snippet in another app and handing it straight to an active coding
+  agent without saving to Photos and re-picking inside `tunn.sh`.
+
+Related: `flutter/lib/features/terminal/presentation/widgets/terminal_upload_sheet.dart`,
+`flutter/lib/features/terminal/presentation/widgets/terminal_image_markup_page.dart`,
+`flutter/ios/Runner/AppDelegate.swift`,
+`flutter/android/app/src/main/kotlin/sh/tunn/app/MainActivity.kt`.
+
+---
+
 ## Technical debt backlog (2026-12-12 status)
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
@@ -175,6 +198,23 @@ Deferred items from the December 2026 codebase-wide technical debt review — wo
 
 Considered and consciously not done. Kept so they are not re-derived — each
 carries why it was dropped and what would revive it.
+
+### Built-in Voice-to-Prompt / Speech Input — dropped 2026-12-13
+
+Embedding a dedicated speech-to-text / Whisper dictation pipeline inside the
+Flutter app's Compose bar. **Dropped:** OS-level keyboard dictation (iOS/Android
+built-in dictation, Wispr Flow, etc.) already works directly inside the Compose
+input bar with zero maintenance, app-size bloat, microphone permission surface,
+or model-bundling cost.
+
+### Node Keep-Awake & Peer Wake-on-LAN — dropped 2026-12-13
+
+Adding macOS sleep-prevention (`IOPMAssertion` / `caffeinate`-style keep-awake)
+to `tunn daemon` or routing Wake-on-LAN magic packets through an online peer
+node. **Dropped:** low ROI relative to OS power-management edge cases (battery
+drain, lid-closed clamshell semantics, WoL BIOS/NIC/subnet quirks); users who
+want an always-on host already manage sleep policy at the OS level (`pmset` /
+`caffeinate` / server host).
 
 ### Signed Room Manifest — dropped 2026-12-09
 
