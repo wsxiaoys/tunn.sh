@@ -151,6 +151,18 @@ type infoOutput struct {
 	Nodes []infoNode `json:"nodes"`
 }
 
+// infoClient is an online node's reported client build plus its verdict
+// against the build the fleet serves for that platform ("current", "behind",
+// or "unknown"). A legacy node that reported no build carries only
+// Status="unknown".
+type infoClient struct {
+	Version string `json:"version,omitempty"`
+	Commit  string `json:"commit,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Status  string `json:"status"` // "current" | "behind" | "unknown"
+}
+
 // infoNode is one reachable node: its name and note always; its platform and
 // host key while it is online. HostKey is omitted when the node reported none.
 type infoNode struct {
@@ -172,6 +184,10 @@ type infoNode struct {
 	// replicated across edges. Omitted when the node reported none (an old
 	// node, or a local single-edge server).
 	Region string `json:"region,omitempty"`
+	// Client is the online node's running client build and its verdict against
+	// the served build ("current", "behind", or "unknown"). Omitted for offline
+	// nodes; an online legacy node that reported nothing carries status "unknown".
+	Client *infoClient `json:"client,omitempty"`
 	// Since is when the node's current lease began, i.e. its uptime anchor.
 	// Omitted when the node reported none (an old node or offline), so a
 	// legacy node's info line is unchanged.
@@ -233,6 +249,7 @@ func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.N
 			n.NAT = node.NAT
 			n.Shell = node.Shell
 			n.Region = node.Region
+			n.Client = buildInfoClient(node)
 			if !node.Since.IsZero() {
 				since := node.Since
 				n.Since = &since
@@ -271,9 +288,13 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 	jump := s.Public.Jump()
 	nodes := mesh.Reachable(room, me)
 	onCount := 0
+	hasClient := false
 	for _, m := range nodes {
-		if _, ok := on[m.Key]; ok {
+		if node, ok := on[m.Key]; ok {
 			onCount++
+			if node.Client != nil {
+				hasClient = true
+			}
 		}
 	}
 	if len(nodes) == 0 {
@@ -294,10 +315,10 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 	} else {
 		fmt.Fprintf(w, "room %s · you are %s · nodes you can reach (%d/%d online)\n\n", room.ID, me.Name, onCount, len(nodes))
 	}
-	nameW, statusW, netW := 0, 0, 0
+	nameW, statusW, netW, buildW := 0, 0, 0, 0
 	maxNote := 0
 	type row struct {
-		name, status, net, note, cmd string
+		name, status, net, build, note, cmd string
 	}
 	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
@@ -305,6 +326,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		if node, ok := on[m.Key]; ok {
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
+			if hasClient {
+				r.build = clientLabel(node)
+			}
 			r.cmd = mesh.JumpCmd(m.Name)
 		} else {
 			r.status = "offline"
@@ -313,6 +337,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		nameW = max(nameW, utf8.RuneCountInString(r.name))
 		statusW = max(statusW, utf8.RuneCountInString(r.status))
 		netW = max(netW, utf8.RuneCountInString(r.net))
+		buildW = max(buildW, utf8.RuneCountInString(r.build))
 		maxNote = max(maxNote, utf8.RuneCountInString(r.note))
 	}
 	// Short notes stay as an inline column (dense and scannable); a long note
@@ -329,6 +354,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		if netW > 0 {
 			indent += netW + 3
 		}
+		if buildW > 0 {
+			indent += buildW + 3
+		}
 		for i, r := range rows {
 			if i > 0 {
 				fmt.Fprintln(w)
@@ -340,6 +368,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 			line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW) + "   "
 			if netW > 0 {
 				line += padRight(r.net, netW) + "   "
+			}
+			if buildW > 0 {
+				line += padRight(r.build, buildW) + "   "
 			}
 			if r.cmd != "" {
 				line += padRight(segs[0], noteW) + "   " + r.cmd
@@ -360,6 +391,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW)
 		if netW > 0 {
 			line += "   " + padRight(r.net, netW)
+		}
+		if buildW > 0 {
+			line += "   " + padRight(r.build, buildW)
 		}
 		if r.cmd != "" {
 			line += "   " + r.cmd
@@ -388,6 +422,53 @@ func netLabel(n mesh.NodeInfo) string {
 		parts = append(parts, "up "+formatUptime(time.Since(n.Since)))
 	}
 	return strings.Join(parts, " · ")
+}
+
+// clientStatus compares a node's reported client build against the sha256 the
+// fleet serves for its platform. A node that reported nothing, or whose sha256
+// or served sha256 is empty, is "unknown" — never "behind".
+func clientStatus(c *proto.ClientBuild, served string) string {
+	if c == nil || c.SHA256 == "" || served == "" {
+		return "unknown"
+	}
+	if c.SHA256 == served {
+		return "current"
+	}
+	return "behind"
+}
+
+// buildInfoClient builds the JSON client summary for an online node.
+func buildInfoClient(n mesh.NodeInfo) *infoClient {
+	ic := &infoClient{Status: clientStatus(n.Client, n.ClientServed)}
+	if n.Client != nil {
+		ic.Version = n.Client.Version
+		ic.Commit = n.Client.Commit
+		ic.SHA256 = n.Client.SHA256
+		ic.Source = n.Client.Source
+	}
+	return ic
+}
+
+// clientLabel renders a compact build cell for an online node: its commit (or
+// the first 12 chars of sha256 when commit is empty) and its verdict against
+// client_served ("current", "behind", or "unknown"). A node that reported
+// nothing renders "unknown", never "behind".
+func clientLabel(n mesh.NodeInfo) string {
+	status := clientStatus(n.Client, n.ClientServed)
+	if n.Client == nil {
+		return status
+	}
+	id := n.Client.Commit
+	if id == "" {
+		id = n.Client.SHA256
+		if len(id) > 12 {
+			id = id[:12]
+		}
+	}
+	if id == "" {
+		return status
+	}
+	return id + " (" + status + ")"
 }
 
 // formatUptime renders a duration tersely for the net column: sub-minute as

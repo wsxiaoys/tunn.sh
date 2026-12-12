@@ -16,6 +16,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 )
@@ -250,5 +251,125 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 	pc := strings.TrimPrefix(cmd[i], "ProxyCommand=")
 	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
 		t.Fatalf("ProxyCommand = %q; want _ssh443 and wss://tunn.sh:443", pc)
+	}
+}
+
+// TestHandshakeHelloCarriesClientBuild verifies that the hello sent by
+// handshake carries Client with SHA256 from the selfBuild hook, Commit/Version
+// from buildinfo, and Source following eligible ("managed" vs "unmanaged").
+func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		managed    bool
+		sha        string
+		wantSource string
+	}{
+		{"managed", true, "aaaa1111bbbb2222", proto.ClientSourceManaged},
+		{"unmanaged", false, "cccc3333dddd4444", proto.ClientSourceUnmanaged},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cacheDir := t.TempDir()
+			managedBin := filepath.Join(cacheDir, "tunn")
+			if err := os.WriteFile(managedBin, []byte("BIN"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			otherBin := filepath.Join(t.TempDir(), "tunn")
+			if err := os.WriteFile(otherBin, []byte("BIN"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			exe := otherBin
+			if tc.managed {
+				exe = managedBin
+			}
+			dataDir := t.TempDir()
+			if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: false}); err != nil {
+				t.Fatal(err)
+			}
+
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			clientSess, err := yamux.Client(c1, yamuxConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientSess.Close()
+			serverSess, err := yamux.Server(c2, yamuxConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer serverSess.Close()
+
+			srv := newInnerServer(hostKey(t), "")
+			srv.log = &bytes.Buffer{}
+
+			cfg := Config{
+				Server:   "tunn.sh",
+				SSH:      []string{"ssh", "-i", "/keys/node"},
+				CacheDir: cacheDir,
+				StateDir: t.TempDir(),
+				DataDir:  dataDir,
+				Log:      &lockedBuf{},
+				hooks: &nodeHooks{
+					selfBuild: func() string { return tc.sha },
+					execPath:  func() (string, error) { return exe, nil },
+				},
+			}
+
+			helloCh := make(chan proto.Msg, 1)
+			go func() {
+				st, err := serverSess.AcceptStream()
+				if err != nil {
+					return
+				}
+				ctrl := proto.NewConn(st)
+				hello, err := ctrl.Recv()
+				if err != nil {
+					return
+				}
+				helloCh <- hello
+				_ = ctrl.Send(proto.Msg{Type: proto.TypeError, Error: "done"})
+			}()
+
+			var connected bool
+			hsDone := make(chan error, 1)
+			go func() {
+				hsDone <- handshake(clientSess, cfg, srv, nil, &connected, false)
+			}()
+
+			var hello proto.Msg
+			select {
+			case hello = <-helloCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("server did not receive hello")
+			}
+			_ = serverSess.Close()
+			_ = clientSess.Close()
+			select {
+			case <-hsDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handshake did not exit")
+			}
+
+			if hello.Client == nil {
+				t.Fatalf("hello.Client = nil, want populated ClientBuild")
+			}
+			if hello.Client.SHA256 != tc.sha {
+				t.Errorf("hello.Client.SHA256 = %q, want %q", hello.Client.SHA256, tc.sha)
+			}
+			if hello.Client.Source != tc.wantSource {
+				t.Errorf("hello.Client.Source = %q, want %q", hello.Client.Source, tc.wantSource)
+			}
+			if hello.Client.Commit != buildinfo.Commit() {
+				t.Errorf("hello.Client.Commit = %q, want %q", hello.Client.Commit, buildinfo.Commit())
+			}
+			if hello.Client.Version != strings.TrimSpace(buildinfo.Version) {
+				t.Errorf("hello.Client.Version = %q, want %q", hello.Client.Version, strings.TrimSpace(buildinfo.Version))
+			}
+		})
 	}
 }

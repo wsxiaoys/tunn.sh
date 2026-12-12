@@ -54,12 +54,14 @@ func unreadable(err error) error {
 
 // Node is one online node.
 type Node struct {
-	Room     string
-	Key      string // member key the tunnel authenticated with
-	HostKey  string
-	Platform string // "linux/amd64"
-	Shell    string
-	Kinds    []string // stream kinds the node serves ("ssh", "web", "punch")
+	Room         string
+	Key          string // member key the tunnel authenticated with
+	HostKey      string
+	Platform     string // "linux/amd64"
+	Shell        string
+	Client       *proto.ClientBuild // client build the node reported in its hello (nil if omitted)
+	ClientServed string             // sha256 the fleet serves for Platform ("" if unknown or Client == nil)
+	Kinds        []string           // stream kinds the node serves ("ssh", "web", "punch")
 	// PublicIP is the node's observed TCP source IP at this edge, from the
 	// node tunnel's RemoteAddr. It is what lets a peer-relay pick detect two
 	// co-located nodes behind disjoint private subnets (a sandbox/VM and its
@@ -96,7 +98,12 @@ type NodeInfo struct {
 	Kinds                               []string // stream kinds served
 	// NAT is the node's NAT classification (internal/stun taxonomy), "" when it
 	// reported none (an old node, or before its first gather).
-	NAT               string
+	NAT string
+	// Client is the client build the node reported in its hello, or nil when
+	// it reported none (an old node). ClientServed is the sha256 the fleet
+	// serves for the node's platform ("" when unknown or when Client is nil).
+	Client            *proto.ClientBuild
+	ClientServed      string
 	Since             time.Time
 	BytesIn, BytesOut int64
 	Streams           int64
@@ -107,7 +114,7 @@ type NodeInfo struct {
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
-		Kinds: n.Kinds, NAT: n.NAT(), Since: n.Since,
+		Kinds: n.Kinds, NAT: n.NAT(), Client: n.Client.Clone(), ClientServed: n.ClientServed, Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
@@ -255,18 +262,25 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		return fail(ErrNotNodeKey)
 	}
 
+	platform := cleanPlatform(hello.Platform)
+	client := cleanClientBuild(hello.Client)
+	build := ""
+	if m.ClientSum != nil {
+		build, _ = m.ClientSum(platform)
+	}
+	clientServed := ""
+	if client != nil {
+		clientServed = build
+	}
 	n := &Node{
 		Room: room.ID, Key: key,
-		HostKey: hello.HostKey, Platform: cleanPlatform(hello.Platform), Shell: hello.Shell,
+		HostKey: hello.HostKey, Platform: platform, Shell: hello.Shell,
+		Client: client, ClientServed: clientServed,
 		Kinds: cleanStreams(hello.Streams), PublicIP: cleanPublicIP(publicIP),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))
-	build := ""
-	if m.ClientSum != nil {
-		build, _ = m.ClientSum(n.Platform)
-	}
 	if err := ctrl.Send(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
 		Room: room.ID, Name: mem.Name,
@@ -416,6 +430,26 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 }
 
 func cleanPlatform(p string) string { return printable(p, 32) }
+
+// cleanClientBuild sanitizes the node's reported ClientBuild from its hello,
+// returning nil when absent or when all fields are empty after cleaning.
+func cleanClientBuild(in *proto.ClientBuild) *proto.ClientBuild {
+	if in == nil {
+		return nil
+	}
+	out := &proto.ClientBuild{
+		Version: printable(in.Version, 64),
+		Commit:  printable(in.Commit, 64),
+		SHA256:  printable(in.SHA256, 64),
+	}
+	if in.Source == proto.ClientSourceManaged || in.Source == proto.ClientSourceUnmanaged {
+		out.Source = in.Source
+	}
+	if out.Version == "" && out.Commit == "" && out.SHA256 == "" && out.Source == "" {
+		return nil
+	}
+	return out
+}
 
 // cleanStreams keeps the stream kinds this server knows.
 func cleanStreams(in []string) []string {

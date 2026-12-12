@@ -89,6 +89,7 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							Online:   true,
 							Platform: "darwin/arm64",
 							Note:     "plain shell",
+							Client:   &infoClient{Status: "unknown"},
 						},
 						{
 							Name:     "workstation-a",
@@ -99,7 +100,13 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							NAT:      stun.NATCone,
 							Shell:    "herdr",
 							Region:   "sjc",
-							Since:    &since,
+							Client: &infoClient{
+								Commit: "c3ce62f339ca",
+								SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+								Source: proto.ClientSourceManaged,
+								Status: "current",
+							},
+							Since: &since,
 							Blob: &proto.AgentsBlob{
 								CT:  "dGVzdC1jaXBoZXJ0ZXh0",
 								Sig: "dGVzdC1zaWduYXR1cmU=",
@@ -136,6 +143,7 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							NAT:      stun.NATSymmetric,
 							Shell:    "zellij attach -c tunn",
 							Region:   "fra",
+							Client:   &infoClient{Status: "unknown"},
 							Blob: &proto.AgentsBlob{
 								CT:   "dGVzdC1jaXBoZXJ0ZXh0",
 								Sig:  "dGVzdC1zaWduYXR1cmU=",
@@ -325,7 +333,13 @@ func TestRoomInfoGolden(t *testing.T) {
 			NAT:      stun.NATCone,
 			Shell:    "herdr",
 			Region:   "sjc",
-			Since:    since,
+			Client: &proto.ClientBuild{
+				Commit: "c3ce62f339ca",
+				SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+				Source: proto.ClientSourceManaged,
+			},
+			ClientServed: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			Since:        since,
 		},
 		{
 			Name:     "legacy-box",

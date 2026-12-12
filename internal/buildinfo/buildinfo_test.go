@@ -179,3 +179,28 @@ func TestStringPrefix(t *testing.T) {
 		t.Errorf("String(%q) = %q, want %q or %q...", "tunn", got, wantPrefix, wantPrefix+" (")
 	}
 }
+
+func TestVersionAndCommit(t *testing.T) {
+	origVersion := Version
+	origRevision := Revision
+	t.Cleanup(func() {
+		Version = origVersion
+		Revision = origRevision
+	})
+
+	Version = ""
+	Revision = "0123456789abcdef0123456789abcdef01234567"
+	before := String("tunn")
+
+	Version = "v1.2.3"
+	after := String("tunn")
+	if after != before {
+		t.Fatalf("setting Version changed String(): got %q, want %q", after, before)
+	}
+	if Version != "v1.2.3" {
+		t.Fatalf("Version = %q, want v1.2.3", Version)
+	}
+	if got := Commit(); got != "0123456789ab" {
+		t.Fatalf("Commit() = %q, want 0123456789ab", got)
+	}
+}

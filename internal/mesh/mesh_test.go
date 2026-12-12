@@ -3,6 +3,7 @@ package mesh
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -756,5 +757,95 @@ func TestResolveOfflineDuration(t *testing.T) {
 	waitOnline(t, f.m, f.room, 0)
 	if since, ok := f.m.nodes.lastSeen(f.mac); !ok || time.Since(since) > 10*time.Second {
 		t.Fatalf("lastSeen(mac) = (%v, %v); want recent timestamp", since, ok)
+	}
+}
+
+// A hello carrying Client lands both client and client_served in the node's
+// lease JSON (and NodeInfo), while an old-style hello with no Client omits
+// both keys from the lease JSON while still receiving the welcome's Build.
+func TestClientBuildLease(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	const servedSHA = "deadbeef1234567890abcdef"
+	f.m.ClientSum = func(platform string) (string, bool) {
+		if platform == "linux/amd64" {
+			return servedSHA, true
+		}
+		return "", false
+	}
+
+	wantClient := &proto.ClientBuild{
+		Version: "v1.2.3",
+		Commit:  "9bc0aad12083",
+		SHA256:  servedSHA,
+		Source:  proto.ClientSourceManaged,
+	}
+	mac := connectHello(t, f.m, f.mac, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+		Client:   wantClient,
+	})
+	gpu := connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	if mac.w.Build != servedSHA || gpu.w.Build != servedSHA {
+		t.Fatalf("welcome builds = (%q, %q), want %q on both", mac.w.Build, gpu.w.Build, servedSHA)
+	}
+	waitOnline(t, f.m, f.room, 2)
+
+	dir := &redisDirectory{edgeID: "e1", region: "sjc"}
+
+	// Populated hello -> raw lease JSON has both "client" and "client_served",
+	// and client.sha256 equals client_served.
+	macNode := f.m.node(f.room, f.mac)
+	if macNode == nil {
+		t.Fatal("mac node missing from mesh")
+	}
+	macRaw := dir.leaseJSON(macNode, "0001")
+	var macFields map[string]any
+	if err := json.Unmarshal(macRaw, &macFields); err != nil {
+		t.Fatalf("unmarshal mac lease JSON: %v\n%s", err, macRaw)
+	}
+	if _, ok := macFields["client"]; !ok {
+		t.Fatalf("mac lease JSON missing client key: %s", macRaw)
+	}
+	if got, ok := macFields["client_served"].(string); !ok || got != servedSHA {
+		t.Fatalf("mac lease JSON client_served = %v (ok=%v), want %q: %s", macFields["client_served"], ok, servedSHA, macRaw)
+	}
+	var macLease nodeLease
+	if err := json.Unmarshal(macRaw, &macLease); err != nil {
+		t.Fatalf("unmarshal mac nodeLease: %v", err)
+	}
+	if macLease.Client == nil || *macLease.Client != *wantClient {
+		t.Fatalf("macLease.Client = %+v, want %+v", macLease.Client, wantClient)
+	}
+	if macLease.Client.SHA256 != macLease.ClientServed {
+		t.Fatalf("macLease sha256 %q != client_served %q", macLease.Client.SHA256, macLease.ClientServed)
+	}
+	macInfo := macLease.info(f.mac, "mac")
+	if macInfo.Client == nil || *macInfo.Client != *wantClient || macInfo.ClientServed != servedSHA {
+		t.Fatalf("macLease.info() = %+v, want Client=%+v ClientServed=%q", macInfo, wantClient, servedSHA)
+	}
+
+	// Old-style hello (no Client) -> raw lease JSON omits BOTH "client" and "client_served".
+	gpuNode := f.m.node(f.room, f.gpu)
+	if gpuNode == nil {
+		t.Fatal("gpu node missing from mesh")
+	}
+	gpuRaw := dir.leaseJSON(gpuNode, "0002")
+	var gpuFields map[string]any
+	if err := json.Unmarshal(gpuRaw, &gpuFields); err != nil {
+		t.Fatalf("unmarshal gpu lease JSON: %v\n%s", err, gpuRaw)
+	}
+	if _, ok := gpuFields["client"]; ok {
+		t.Fatalf("legacy hello lease JSON must omit client key: %s", gpuRaw)
+	}
+	if _, ok := gpuFields["client_served"]; ok {
+		t.Fatalf("legacy hello lease JSON must omit client_served key: %s", gpuRaw)
 	}
 }

@@ -1189,3 +1189,52 @@ func TestAgentSinceTime(t *testing.T) {
 		}
 	}
 }
+
+// A hello carrying Client round-trips through JSON with all four sub-fields
+// intact, and a Msg with no Client marshals with no "client" key.
+func TestClientBuildJSON(t *testing.T) {
+	t.Parallel()
+	want := &ClientBuild{
+		Version: "v1.2.3",
+		Commit:  "9bc0aad12083",
+		SHA256:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		Source:  ClientSourceManaged,
+	}
+	m := Msg{
+		Type:     TypeHello,
+		Version:  Version,
+		Platform: "linux/amd64",
+		Client:   want,
+	}
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(m); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.String()
+	for _, sub := range []string{
+		`"client":{`,
+		`"version":"v1.2.3"`,
+		`"commit":"9bc0aad12083"`,
+		`"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`,
+		`"source":"managed"`,
+	} {
+		if !strings.Contains(raw, sub) {
+			t.Errorf("hello JSON missing %s: %s", sub, raw)
+		}
+	}
+	var got Msg
+	if err := json.NewDecoder(&buf).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Client == nil || *got.Client != *want {
+		t.Fatalf("round-trip Client = %+v, want %+v", got.Client, want)
+	}
+
+	b, err := json.Marshal(Msg{Type: TypeHello, Version: Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"client"`) {
+		t.Fatalf("a hello with nil Client must omit the client key: %s", b)
+	}
+}
