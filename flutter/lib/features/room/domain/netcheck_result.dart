@@ -27,8 +27,8 @@ class NetcheckResult {
   /// report one.
   final String relayRegion;
 
-  /// Reasons a step could not complete, shown as context when the report is
-  /// partial.
+  /// Per-leg STUN observations (one informational line per leg, success
+  /// included) plus any reasons a step could not complete.
   final List<String> notes;
 
   /// Parses one already-isolated JSON object. Throws [FormatException] when
