@@ -77,7 +77,7 @@ docker:
 test:
 	$(GO) test ./... -count=1
 
-## ffi-exports: regenerate iOS export list and xcconfig from cmd/libtunn/export.go
+## ffi-exports: regenerate iOS export list, xcconfig, and Dart FFI bindings from cmd/libtunn/export.go
 .PHONY: ffi-exports
 ffi-exports:
 	$(GO) generate ./cmd/libtunn

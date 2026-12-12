@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -1021,7 +1023,7 @@ func TestRelayExec(t *testing.T) {
 
 // TestFFIExportsSSOT verifies that cmd/libtunn/export.go is the single source
 // of truth for every exported tunn_* C symbol and that all derived iOS linker
-// files and Xcode configs match it without drift.
+// files, Xcode configs, and Dart FFI bindings match it without drift.
 func TestFFIExportsSSOT(t *testing.T) {
 	t.Parallel()
 	goSyms := scanGoFFIExports(t, "export.go")
@@ -1132,6 +1134,29 @@ func TestFFIExportsSSOT(t *testing.T) {
 		}
 		if !strings.Contains(src, `exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt`) {
 			t.Errorf("%s: missing exported_symbols_list reference for tunn-exports.txt", path)
+		}
+	})
+
+	t.Run("tunn_ffi_bindings.g.dart", func(t *testing.T) {
+		t.Parallel()
+		cmd := exec.Command("go", "run", "gen_exports.go", "-check")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go run gen_exports.go -check failed (run `make ffi-exports`): %v\n%s", err, out)
+		}
+
+		path := filepath.Join(repoRoot, "flutter", "lib", "core", "native", "tunn_ffi_bindings.g.dart")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v (run `make ffi-exports`)", path, err)
+		}
+		re := regexp.MustCompile(`lookupFunction<[^>]+>\('(tunn_[a-zA-Z0-9_]+)'\)`)
+		matches := re.FindAllStringSubmatch(string(data), -1)
+		got := make([]string, 0, len(matches))
+		for _, m := range matches {
+			got = append(got, m[1])
+		}
+		if !slices.Equal(goSyms, got) {
+			t.Fatalf("%s drifted from export.go (run `make ffi-exports`):\n got: %v\nwant: %v", path, got, goSyms)
 		}
 	})
 }

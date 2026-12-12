@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:tunn_app/core/native/tunn_dylib_loader.dart';
+import 'package:tunn_app/core/native/tunn_ffi_bindings.g.dart';
 
 /// The native calls the embedded Go bridge exposes. It is an interface so a test
 /// (or a future non-FFI backend) can stand in without the dylib.
@@ -120,111 +121,6 @@ abstract interface class TunnDialBackend {
   void roomWatchStop(String id);
 }
 
-typedef _StartNative =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Int64,
-      Pointer<Void>,
-    );
-typedef _StartDart =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      int,
-      Pointer<Void>,
-    );
-typedef _WriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
-typedef _WriteDart = int Function(int, Pointer<Uint8>, int);
-typedef _StopNative = Void Function(Uint64);
-typedef _StopDart = void Function(int);
-typedef _ProbeNative = Void Function(Uint64);
-typedef _ProbeDart = void Function(int);
-typedef _NetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _NetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _RoomInfoNative =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef _RoomInfoDart =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef _ResetRelayNative = Pointer<Utf8> Function();
-typedef _ResetRelayDart = Pointer<Utf8> Function();
-typedef _RelayExecNative =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef _RelayExecDart =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef _RoomWatchStartNative =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Int64,
-      Pointer<Void>,
-    );
-typedef _RoomWatchStartDart =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      int,
-      Pointer<Void>,
-    );
-typedef _RoomWatchStopNative = Void Function(Pointer<Utf8>);
-typedef _RoomWatchStopDart = void Function(Pointer<Utf8>);
-typedef _PingNative =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef _PingDart =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef _DebugLogConfigureNative = Pointer<Utf8> Function(Pointer<Utf8>, Int32);
-typedef _DebugLogConfigureDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
-typedef _DebugLogClearNative = Pointer<Utf8> Function();
-typedef _DebugLogClearDart = Pointer<Utf8> Function();
-typedef _NetifaceSetNative = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _NetifaceSetDart = Pointer<Utf8> Function(Pointer<Utf8>);
-
 const String _emptyDialReplyError =
     '{"error":"the tunn dial bridge returned nothing"}';
 
@@ -257,92 +153,60 @@ class TunnDialLibrary implements TunnDialBackend {
     this._resetRelay,
     this._roomWatchStart,
     this._roomWatchStop, {
-    _DebugLogConfigureDart? debugLogConfigure,
-    _DebugLogClearDart? debugLogClear,
-    _NetifaceSetDart? netifaceSet,
+    TunnDebugLogConfigureDart? debugLogConfigure,
+    TunnDebugLogClearDart? debugLogClear,
+    TunnNetifaceSetDart? netifaceSet,
   }) : _debugLogConfigure = debugLogConfigure,
        _debugLogClear = debugLogClear,
        _netifaceSet = netifaceSet;
 
-  final _StartDart _start;
-  final _WriteDart _write;
-  final _StopDart _stop;
-  final _ProbeDart _probe;
-  final _NetcheckDart _netcheck;
-  final _PingDart _ping;
+  final TunnDialStartDart _start;
+  final TunnDialWriteDart _write;
+  final TunnDialStopDart _stop;
+  final TunnDialProbeDart _probe;
+  final TunnNetcheckDart _netcheck;
+  final TunnPingDart _ping;
   final TunnFreeDart _free;
 
   /// The room-info / relay-reset / room-watch symbols. Release builds gate
   /// every exported symbol together, so a library without them is not one this
   /// client loads; [tryBind] returns null and the caller reports the engine as
   /// unavailable rather than falling back to a second relay client.
-  final _RoomInfoDart _roomInfo;
-  final _RelayExecDart _relayExec;
-  final _ResetRelayDart _resetRelay;
-  final _RoomWatchStartDart _roomWatchStart;
-  final _RoomWatchStopDart _roomWatchStop;
+  final TunnRoomInfoDart _roomInfo;
+  final TunnRelayExecDart _relayExec;
+  final TunnRelayResetDart _resetRelay;
+  final TunnRoomWatchStartDart _roomWatchStart;
+  final TunnRoomWatchStopDart _roomWatchStop;
 
   /// Optional debug-log & platform-netiface symbols. Resolved safely so older
   /// prebuilt binaries in dev/test builds still load when these exports are
   /// absent.
-  final _DebugLogConfigureDart? _debugLogConfigure;
-  final _DebugLogClearDart? _debugLogClear;
-  final _NetifaceSetDart? _netifaceSet;
+  final TunnDebugLogConfigureDart? _debugLogConfigure;
+  final TunnDebugLogClearDart? _debugLogClear;
+  final TunnNetifaceSetDart? _netifaceSet;
 
   /// Binds the dial bridge symbols from an already-opened [lib] using the
   /// shared [free] function pointer. Returns null when any required symbol is
   /// missing.
   static TunnDialLibrary? tryBind(DynamicLibrary lib, TunnFreeDart free) {
     try {
-      _DebugLogConfigureDart? debugLogConfigure;
-      try {
-        debugLogConfigure = lib
-            .lookupFunction<_DebugLogConfigureNative, _DebugLogConfigureDart>(
-              'tunn_debug_log_configure',
-            );
-      } catch (_) {
-        debugLogConfigure = null;
-      }
-      _DebugLogClearDart? debugLogClear;
-      try {
-        debugLogClear = lib
-            .lookupFunction<_DebugLogClearNative, _DebugLogClearDart>(
-              'tunn_debug_log_clear',
-            );
-      } catch (_) {
-        debugLogClear = null;
-      }
-      _NetifaceSetDart? netifaceSet;
-      try {
-        netifaceSet = lib
-            .lookupFunction<_NetifaceSetNative, _NetifaceSetDart>(
-              'tunn_netiface_set',
-            );
-      } catch (_) {
-        netifaceSet = null;
-      }
+      final bindings = TunnFfiBindings(lib);
       return TunnDialLibrary._(
-        lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
-        lib.lookupFunction<_WriteNative, _WriteDart>('tunn_dial_write'),
-        lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
-        lib.lookupFunction<_ProbeNative, _ProbeDart>('tunn_dial_probe'),
-        lib.lookupFunction<_NetcheckNative, _NetcheckDart>('tunn_netcheck'),
-        lib.lookupFunction<_PingNative, _PingDart>('tunn_ping'),
+        bindings.lookupTunnDialStart(),
+        bindings.lookupTunnDialWrite(),
+        bindings.lookupTunnDialStop(),
+        bindings.lookupTunnDialProbe(),
+        bindings.lookupTunnNetcheck(),
+        bindings.lookupTunnPing(),
         free,
-        lib.lookupFunction<_RoomInfoNative, _RoomInfoDart>('tunn_room_info'),
-        lib.lookupFunction<_RelayExecNative, _RelayExecDart>('tunn_relay_exec'),
-        lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>(
-          'tunn_relay_reset',
-        ),
-        lib.lookupFunction<_RoomWatchStartNative, _RoomWatchStartDart>(
-          'tunn_room_watch_start',
-        ),
-        lib.lookupFunction<_RoomWatchStopNative, _RoomWatchStopDart>(
-          'tunn_room_watch_stop',
-        ),
-        debugLogConfigure: debugLogConfigure,
-        debugLogClear: debugLogClear,
-        netifaceSet: netifaceSet,
+        bindings.lookupTunnRoomInfo(),
+        bindings.lookupTunnRelayExec(),
+        bindings.lookupTunnRelayReset(),
+        bindings.lookupTunnRoomWatchStart(),
+        bindings.lookupTunnRoomWatchStop(),
+        debugLogConfigure: bindings.tryLookupTunnDebugLogConfigure(),
+        debugLogClear: bindings.tryLookupTunnDebugLogClear(),
+        netifaceSet: bindings.tryLookupTunnNetifaceSet(),
       );
     } catch (_) {
       return null;
@@ -606,7 +470,7 @@ class TunnDialLibrary implements TunnDialBackend {
 
   /// Calls a `char* f(char*)` export, copying the returned string and freeing
   /// both it and the argument.
-  String _stringCall(_NetcheckDart fn, String arg) {
+  String _stringCall(TunnNetcheckDart fn, String arg) {
     final argC = arg.toNativeUtf8();
     try {
       return consumeNativeUtf8(

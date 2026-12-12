@@ -1,47 +1,120 @@
 //go:build ignore
 
-// gen_exports.go extracts every cgo `//export tunn_*` symbol from
-// cmd/libtunn/export.go and regenerates the derived iOS linker files:
+// gen_exports.go extracts every cgo `//export tunn_*` symbol and its C
+// signature from cmd/libtunn/export.go and regenerates the derived iOS linker
+// files and Dart FFI bindings:
 //   - flutter/ios/Runner/tunn-exports.txt
 //   - flutter/ios/Flutter/TunnExports.xcconfig
+//   - flutter/lib/core/native/tunn_ffi_bindings.g.dart
 //
 // Run via `make ffi-exports` or `go generate ./cmd/libtunn`.
+// Pass `-check` to verify all generated files are up to date without modifying
+// them.
 package main
 
 import (
 	"bytes"
+	"cmp"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 )
 
+type cgoType struct {
+	Native string
+	Dart   string
+}
+
+type exportedFunc struct {
+	Name   string
+	Params []cgoType
+	Return cgoType
+}
+
 func main() {
-	syms, err := extractExports(".")
+	check := flag.Bool("check", false, "verify generated files match export.go without modifying them")
+	flag.Parse()
+
+	exports, err := extractExports(".")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gen_exports: %v\n", err)
 		os.Exit(1)
 	}
 
-	repoRoot := filepath.Join("..", "..")
-	exportsTxtPath := filepath.Join(repoRoot, "flutter", "ios", "Runner", "tunn-exports.txt")
-	xcconfigPath := filepath.Join(repoRoot, "flutter", "ios", "Flutter", "TunnExports.xcconfig")
-
-	if err := writeFile(exportsTxtPath, renderExportsTxt(syms)); err != nil {
-		fmt.Fprintf(os.Stderr, "gen_exports: %v\n", err)
-		os.Exit(1)
+	syms := make([]string, len(exports))
+	for i, exp := range exports {
+		syms[i] = exp.Name
 	}
-	if err := writeFile(xcconfigPath, renderXcconfig(syms)); err != nil {
-		fmt.Fprintf(os.Stderr, "gen_exports: %v\n", err)
-		os.Exit(1)
+
+	repoRoot := filepath.Join("..", "..")
+	targets := []struct {
+		path string
+		want []byte
+	}{
+		{
+			path: filepath.Join(repoRoot, "flutter", "ios", "Runner", "tunn-exports.txt"),
+			want: renderExportsTxt(syms),
+		},
+		{
+			path: filepath.Join(repoRoot, "flutter", "ios", "Flutter", "TunnExports.xcconfig"),
+			want: renderXcconfig(syms),
+		},
+		{
+			path: filepath.Join(repoRoot, "flutter", "lib", "core", "native", "tunn_ffi_bindings.g.dart"),
+			want: renderDartBindings(exports),
+		},
+	}
+
+	if *check {
+		var drifted []string
+		for _, target := range targets {
+			got, err := os.ReadFile(target.path)
+			if err != nil {
+				drifted = append(drifted, fmt.Sprintf("%s: %v", target.path, err))
+				continue
+			}
+			if !bytes.Equal(got, target.want) {
+				drifted = append(drifted, fmt.Sprintf("%s: %s", target.path, firstDiffLine(got, target.want)))
+			}
+		}
+		if len(drifted) > 0 {
+			fmt.Fprintln(os.Stderr, "gen_exports: generated files are out of date (run `make ffi-exports`):")
+			for _, msg := range drifted {
+				fmt.Fprintf(os.Stderr, "  - %s\n", msg)
+			}
+			os.Exit(1)
+		}
+		return
+	}
+
+	for _, target := range targets {
+		if err := writeFile(target.path, target.want); err != nil {
+			fmt.Fprintf(os.Stderr, "gen_exports: %v\n", err)
+			os.Exit(1)
+		}
 	}
 }
 
-func extractExports(dir string) ([]string, error) {
+func firstDiffLine(got, want []byte) string {
+	gotLines := strings.Split(string(got), "\n")
+	wantLines := strings.Split(string(want), "\n")
+	n := min(len(gotLines), len(wantLines))
+	for i := 0; i < n; i++ {
+		if gotLines[i] != wantLines[i] {
+			return fmt.Sprintf("differs at line %d\n    got:  %q\n    want: %q", i+1, gotLines[i], wantLines[i])
+		}
+	}
+	return fmt.Sprintf("line count differs (got %d, want %d)", len(gotLines), len(wantLines))
+}
+
+func extractExports(dir string) ([]exportedFunc, error) {
 	exportPath := filepath.Join(dir, "export.go")
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, exportPath, nil, parser.ParseComments)
@@ -57,7 +130,7 @@ func extractExports(dir string) ([]string, error) {
 	}
 
 	seen := make(map[string]token.Pos)
-	var syms []string
+	var exports []exportedFunc
 	for _, cg := range f.Comments {
 		for _, c := range cg.List {
 			sym, isDir, err := parseExportComment(c.Text)
@@ -82,7 +155,12 @@ func extractExports(dir string) ([]string, error) {
 				return nil, fmt.Errorf("%s: duplicate //export %s (previous at %s)", pos, sym, fset.Position(prev))
 			}
 			seen[sym] = c.Pos()
-			syms = append(syms, sym)
+
+			exp, err := extractSignature(fset, sym, fn)
+			if err != nil {
+				return nil, err
+			}
+			exports = append(exports, exp)
 		}
 	}
 
@@ -116,11 +194,115 @@ func extractExports(dir string) ([]string, error) {
 		}
 	}
 
-	if len(syms) == 0 {
+	if len(exports) == 0 {
 		return nil, fmt.Errorf("no //export symbols found in %s", exportPath)
 	}
-	slices.Sort(syms)
-	return syms, nil
+	slices.SortFunc(exports, func(a, b exportedFunc) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return exports, nil
+}
+
+func extractSignature(fset *token.FileSet, sym string, fn *ast.FuncDecl) (exportedFunc, error) {
+	var params []cgoType
+	if fn.Type.Params != nil {
+		for _, field := range fn.Type.Params.List {
+			ct, err := mapCgoType(field.Type)
+			if err != nil {
+				return exportedFunc{}, fmt.Errorf("%s: //export %s parameter: %w", fset.Position(field.Type.Pos()), sym, err)
+			}
+			count := len(field.Names)
+			if count == 0 {
+				count = 1
+			}
+			for range count {
+				params = append(params, ct)
+			}
+		}
+	}
+
+	ret := cgoType{Native: "Void", Dart: "void"}
+	if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+		resultCount := 0
+		for _, field := range fn.Type.Results.List {
+			if len(field.Names) == 0 {
+				resultCount++
+			} else {
+				resultCount += len(field.Names)
+			}
+		}
+		if resultCount > 1 {
+			return exportedFunc{}, fmt.Errorf("%s: //export %s has %d return values; C exports support at most 1", fset.Position(fn.Type.Results.Pos()), sym, resultCount)
+		}
+		ct, err := mapCgoType(fn.Type.Results.List[0].Type)
+		if err != nil {
+			return exportedFunc{}, fmt.Errorf("%s: //export %s return type: %w", fset.Position(fn.Type.Results.List[0].Type.Pos()), sym, err)
+		}
+		ret = ct
+	}
+
+	return exportedFunc{
+		Name:   sym,
+		Params: params,
+		Return: ret,
+	}, nil
+}
+
+func mapCgoType(expr ast.Expr) (cgoType, error) {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		if pkg, sel, ok := selectorName(t.X); ok && pkg == "C" {
+			switch sel {
+			case "char":
+				return cgoType{Native: "Pointer<Utf8>", Dart: "Pointer<Utf8>"}, nil
+			case "uint8_t":
+				return cgoType{Native: "Pointer<Uint8>", Dart: "Pointer<Uint8>"}, nil
+			}
+		}
+	case *ast.SelectorExpr:
+		if pkg, sel, ok := selectorName(t); ok {
+			switch pkg {
+			case "C":
+				switch sel {
+				case "int32_t":
+					return cgoType{Native: "Int32", Dart: "int"}, nil
+				case "int64_t":
+					return cgoType{Native: "Int64", Dart: "int"}, nil
+				case "uint64_t":
+					return cgoType{Native: "Uint64", Dart: "int"}, nil
+				}
+			case "unsafe":
+				if sel == "Pointer" {
+					return cgoType{Native: "Pointer<Void>", Dart: "Pointer<Void>"}, nil
+				}
+			}
+		}
+	}
+	return cgoType{}, fmt.Errorf("unsupported cgo type %q (update mapCgoType in cmd/libtunn/gen_exports.go)", types.ExprString(expr))
+}
+
+func selectorName(expr ast.Expr) (pkg, sel string, ok bool) {
+	se, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return "", "", false
+	}
+	id, ok := se.X.(*ast.Ident)
+	if !ok {
+		return "", "", false
+	}
+	return id.Name, se.Sel.Name, true
+}
+
+func snakeToPascal(s string) string {
+	var b strings.Builder
+	for _, part := range strings.Split(s, "_") {
+		if part == "" {
+			continue
+		}
+		b.WriteString(strings.ToUpper(part[:1]))
+		b.WriteString(part[1:])
+	}
+	return b.String()
 }
 
 func parseExportComment(text string) (sym string, isDirective bool, err error) {
@@ -227,6 +409,86 @@ TUNN_EXPORT_LDFLAGS =`)
 	}
 	b.WriteByte('\n')
 	return b.Bytes()
+}
+
+func renderDartBindings(exports []exportedFunc) []byte {
+	usesUtf8 := false
+	for _, exp := range exports {
+		if exp.Return.Native == "Pointer<Utf8>" || exp.Return.Dart == "Pointer<Utf8>" {
+			usesUtf8 = true
+			break
+		}
+		for _, p := range exp.Params {
+			if p.Native == "Pointer<Utf8>" || p.Dart == "Pointer<Utf8>" {
+				usesUtf8 = true
+				break
+			}
+		}
+		if usesUtf8 {
+			break
+		}
+	}
+
+	var b bytes.Buffer
+	b.WriteString("// GENERATED CODE - DO NOT MODIFY BY HAND\n")
+	b.WriteString("//\n")
+	b.WriteString("// Generated from cmd/libtunn/export.go by `make ffi-exports`\n")
+	b.WriteString("// (`go generate ./cmd/libtunn`).\n\n")
+	b.WriteString("import 'dart:ffi';\n")
+	if usesUtf8 {
+		b.WriteString("\nimport 'package:ffi/ffi.dart';\n")
+	}
+	b.WriteByte('\n')
+
+	for _, exp := range exports {
+		pascal := snakeToPascal(exp.Name)
+		nativeParams := make([]string, len(exp.Params))
+		dartParams := make([]string, len(exp.Params))
+		for i, p := range exp.Params {
+			nativeParams[i] = p.Native
+			dartParams[i] = p.Dart
+		}
+		writeDartTypedef(&b, pascal+"Native", exp.Return.Native, nativeParams)
+		writeDartTypedef(&b, pascal+"Dart", exp.Return.Dart, dartParams)
+	}
+
+	b.WriteString("\nclass TunnFfiBindings {\n")
+	b.WriteString("  const TunnFfiBindings(this._lib);\n\n")
+	b.WriteString("  final DynamicLibrary _lib;\n")
+
+	for _, exp := range exports {
+		pascal := snakeToPascal(exp.Name)
+		nativeType := pascal + "Native"
+		dartType := pascal + "Dart"
+		fmt.Fprintf(&b, "\n  %s lookup%s() =>\n", dartType, pascal)
+		fmt.Fprintf(&b, "      _lib.lookupFunction<%s, %s>('%s');\n", nativeType, dartType, exp.Name)
+		fmt.Fprintf(&b, "\n  %s? tryLookup%s() => _tryLookup(lookup%s);\n", dartType, pascal, pascal)
+	}
+
+	b.WriteString("\n  T? _tryLookup<T>(T Function() lookup) {\n")
+	b.WriteString("    try {\n")
+	b.WriteString("      return lookup();\n")
+	b.WriteString("    } catch (_) {\n")
+	b.WriteString("      return null;\n")
+	b.WriteString("    }\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+
+	return b.Bytes()
+}
+
+func writeDartTypedef(b *bytes.Buffer, name, ret string, params []string) {
+	singleLine := fmt.Sprintf("typedef %s = %s Function(%s);", name, ret, strings.Join(params, ", "))
+	if len(singleLine) <= 80 || len(params) == 0 {
+		b.WriteString(singleLine)
+		b.WriteByte('\n')
+		return
+	}
+	fmt.Fprintf(b, "typedef %s =\n    %s Function(\n", name, ret)
+	for _, p := range params {
+		fmt.Fprintf(b, "      %s,\n", p)
+	}
+	b.WriteString("    );\n")
 }
 
 func writeFile(path string, data []byte) error {
