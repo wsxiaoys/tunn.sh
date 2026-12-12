@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
@@ -10,45 +13,110 @@ import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../support/test_doubles.dart';
 
 void main() {
-  test('selectTab and exitBrowserToHub update tab and focus state', () async {
+  Future<
+    ({
+      ShellNavigationCoordinator coordinator,
+      RoomController roomController,
+      TerminalWorkspaceController workspace,
+      InAppAlertController alerts,
+      int Function() popToRootCalls,
+      int Function() popToTerminalCalls,
+      int Function() openTerminalCalls,
+      int Function() preparedCallbacks,
+    })
+  >
+  createCoordinator({
+    List<RoomNode> nodes = const [RoomNode(name: 'mac', online: false)],
+    SshTerminalRepository? terminalRepository,
+    bool Function()? isUnlocked,
+    bool Function()? isTerminalOpen,
+    Future<void> Function(
+      RoomNode node, {
+      String? initialTabId,
+      bool expectBlocked,
+      String? previewSnippet,
+      String? previewTimestamp,
+      AgentState? previewAlertState,
+    })?
+    openTerminal,
+    void Function(String nodeName, String tab)? onAgentTargetOpened,
+    Duration tabJumpTimeout = const Duration(seconds: 15),
+  }) async {
     final roomController = RoomController(
       InMemoryRoomRepository(paired: true),
-      FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'me', nodes: [])),
+      FakeRoomClient(
+        info: RoomInfo(room: 'r1', self: 'me', nodes: nodes),
+      ),
     );
     addTearDown(roomController.dispose);
     await roomController.init();
 
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    final workspace = TerminalWorkspaceController(
+      terminalRepository ?? NoNetworkTerminalRepository(),
+    );
     addTearDown(workspace.dispose);
     final alerts = InAppAlertController();
     addTearDown(alerts.dispose);
 
-    var popToRootCalls = 0;
+    var popCalls = 0;
+    var popTerminalCalls = 0;
+    var openCalls = 0;
+    var preparedCalls = 0;
     final coordinator = ShellNavigationCoordinator(
       roomController: roomController,
       workspaceController: workspace,
       alertController: alerts,
       isActive: () => true,
-      isUnlocked: () => true,
-      isTerminalOpen: () => false,
-      popToRoot: () => popToRootCalls += 1,
-      popToTerminalRoute: () {},
+      isUnlocked: isUnlocked ?? () => true,
+      isTerminalOpen: isTerminalOpen ?? () => false,
+      popToRoot: () => popCalls += 1,
+      popToTerminalRoute: () => popTerminalCalls += 1,
       openTerminal: (
-        _, {
+        node, {
         String? initialTabId,
         bool expectBlocked = false,
         String? previewSnippet,
         String? previewTimestamp,
         AgentState? previewAlertState,
-      }) async {},
-      onTerminalTargetPrepared: () {},
+      }) async {
+        openCalls += 1;
+        if (openTerminal != null) {
+          await openTerminal(
+            node,
+            initialTabId: initialTabId,
+            expectBlocked: expectBlocked,
+            previewSnippet: previewSnippet,
+            previewTimestamp: previewTimestamp,
+            previewAlertState: previewAlertState,
+          );
+        }
+      },
+      onTerminalTargetPrepared: () => preparedCalls += 1,
+      onAgentTargetOpened: onAgentTargetOpened,
+      tabJumpTimeout: tabJumpTimeout,
     );
     addTearDown(coordinator.dispose);
+    return (
+      coordinator: coordinator,
+      roomController: roomController,
+      workspace: workspace,
+      alerts: alerts,
+      popToRootCalls: () => popCalls,
+      popToTerminalCalls: () => popTerminalCalls,
+      openTerminalCalls: () => openCalls,
+      preparedCallbacks: () => preparedCalls,
+    );
+  }
+
+  test('selectTab and exitBrowserToHub update tab and focus state', () async {
+    final harness = await createCoordinator(nodes: const []);
+    final coordinator = harness.coordinator;
 
     expect(coordinator.selectedTab, 0);
     coordinator.selectTab(1);
@@ -57,44 +125,24 @@ void main() {
     coordinator.exitBrowserToHub(focusAddress: true);
     expect(coordinator.selectedTab, 1);
     expect(coordinator.pendingBrowserHubFocus, isTrue);
-    expect(popToRootCalls, 1);
+    expect(harness.popToRootCalls(), 1);
 
     coordinator.consumeBrowserHubFocus();
     expect(coordinator.pendingBrowserHubFocus, isFalse);
 
     coordinator.navigateToInboxTab();
     expect(coordinator.selectedTab, 0);
-    expect(popToRootCalls, 2);
+    expect(harness.popToRootCalls(), 2);
   });
 
   test('queues push tap while locked and routes once unlocked and ready', () async {
     const onlineNode = RoomNode(name: 'mac', online: true);
-    final roomController = RoomController(
-      InMemoryRoomRepository(paired: true),
-      FakeRoomClient(
-        info: const RoomInfo(room: 'r1', self: 'me', nodes: [onlineNode]),
-      ),
-    );
-    addTearDown(roomController.dispose);
-    await roomController.init();
-
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
-    addTearDown(workspace.dispose);
-    final alerts = InAppAlertController();
-    addTearDown(alerts.dispose);
-
     var unlocked = false;
     final opened = <(String, String?, String?, String?, AgentState?)>[];
 
-    final coordinator = ShellNavigationCoordinator(
-      roomController: roomController,
-      workspaceController: workspace,
-      alertController: alerts,
-      isActive: () => true,
+    final harness = await createCoordinator(
+      nodes: const [onlineNode],
       isUnlocked: () => unlocked,
-      isTerminalOpen: () => false,
-      popToRoot: () {},
-      popToTerminalRoute: () {},
       openTerminal: (
         node, {
         String? initialTabId,
@@ -111,9 +159,8 @@ void main() {
           previewAlertState,
         ));
       },
-      onTerminalTargetPrepared: () {},
     );
-    addTearDown(coordinator.dispose);
+    final coordinator = harness.coordinator;
 
     coordinator.handlePushTap(
       const PushTapPayload(
@@ -142,48 +189,8 @@ void main() {
   });
 
   test('falls back to Inbox when alert or push targets an offline/missing node', () async {
-    final roomController = RoomController(
-      InMemoryRoomRepository(paired: true),
-      FakeRoomClient(
-        info: const RoomInfo(
-          room: 'r1',
-          self: 'me',
-          nodes: [RoomNode(name: 'mac', online: false)],
-        ),
-      ),
-    );
-    addTearDown(roomController.dispose);
-    await roomController.init();
-
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
-    addTearDown(workspace.dispose);
-    final alerts = InAppAlertController();
-    addTearDown(alerts.dispose);
-
-    var popToRootCalls = 0;
-    var openedTerminal = false;
-    final coordinator = ShellNavigationCoordinator(
-      roomController: roomController,
-      workspaceController: workspace,
-      alertController: alerts,
-      isActive: () => true,
-      isUnlocked: () => true,
-      isTerminalOpen: () => false,
-      popToRoot: () => popToRootCalls += 1,
-      popToTerminalRoute: () {},
-      openTerminal: (
-        _, {
-        String? initialTabId,
-        bool expectBlocked = false,
-        String? previewSnippet,
-        String? previewTimestamp,
-        AgentState? previewAlertState,
-      }) async {
-        openedTerminal = true;
-      },
-      onTerminalTargetPrepared: () {},
-    );
-    addTearDown(coordinator.dispose);
+    final harness = await createCoordinator();
+    final coordinator = harness.coordinator;
 
     coordinator.selectTab(2);
     coordinator.handleAlertTap(
@@ -196,9 +203,9 @@ void main() {
       ),
     );
 
-    expect(openedTerminal, isFalse);
+    expect(harness.openTerminalCalls(), 0);
     expect(coordinator.selectedTab, 0);
-    expect(popToRootCalls, 1);
+    expect(harness.popToRootCalls(), 1);
   });
 
   test('navigateToAgentTarget reuses open terminal route and prepares session', () async {
@@ -213,66 +220,30 @@ void main() {
         ),
       ],
     );
-    final roomController = RoomController(
-      InMemoryRoomRepository(paired: true),
-      FakeRoomClient(
-        info: const RoomInfo(room: 'r1', self: 'me', nodes: [targetNode]),
-      ),
-    );
-    addTearDown(roomController.dispose);
-    await roomController.init();
-
-    final workspace = TerminalWorkspaceController(
-      CompletingTerminalRepository(),
-    );
-    addTearDown(workspace.dispose);
-    final alerts = InAppAlertController();
-    addTearDown(alerts.dispose);
-
-    var popToRootCalls = 0;
-    var popToTerminalCalls = 0;
-    var openTerminalCalls = 0;
-    var preparedCallbacks = 0;
     final openedTargets = <(String, String)>[];
 
-    final coordinator = ShellNavigationCoordinator(
-      roomController: roomController,
-      workspaceController: workspace,
-      alertController: alerts,
-      isActive: () => true,
-      isUnlocked: () => true,
+    final harness = await createCoordinator(
+      nodes: const [targetNode],
+      terminalRepository: CompletingTerminalRepository(),
       isTerminalOpen: () => true,
-      popToRoot: () => popToRootCalls += 1,
-      popToTerminalRoute: () => popToTerminalCalls += 1,
-      openTerminal: (
-        _, {
-        String? initialTabId,
-        bool expectBlocked = false,
-        String? previewSnippet,
-        String? previewTimestamp,
-        AgentState? previewAlertState,
-      }) async {
-        openTerminalCalls += 1;
-      },
-      onTerminalTargetPrepared: () => preparedCallbacks += 1,
       onAgentTargetOpened: (nodeName, tab) =>
           openedTargets.add((nodeName, tab)),
     );
-    addTearDown(coordinator.dispose);
+    final coordinator = harness.coordinator;
 
     coordinator.navigateToAgentTarget(nodeName: 'mac', tab: 't-2');
 
-    expect(popToTerminalCalls, 1);
-    expect(popToRootCalls, 0);
-    expect(openTerminalCalls, 0);
-    expect(preparedCallbacks, 1);
+    expect(harness.popToTerminalCalls(), 1);
+    expect(harness.popToRootCalls(), 0);
+    expect(harness.openTerminalCalls(), 0);
+    expect(harness.preparedCallbacks(), 1);
     expect(openedTargets, [('mac', 't-2')]);
-    expect(workspace.activeSession?.host.name, 'mac');
-    expect(workspace.activeSession?.switchingTabId, 't-2');
+    expect(harness.workspace.activeSession?.host.name, 'mac');
+    expect(harness.workspace.activeSession?.switchingTabId, 't-2');
     expect(coordinator.isPreparingTerminalSession, isFalse);
   });
 
-  test('scheduleTabJump clears switching state on timeout and on disconnect', () async {
+  test('scheduleTabJump clears switching state on timeout and on disconnect', () {
     const targetNode = RoomNode(
       name: 'mac',
       online: true,
@@ -284,114 +255,44 @@ void main() {
         ),
       ],
     );
-    final roomController = RoomController(
-      InMemoryRoomRepository(paired: true),
-      FakeRoomClient(
-        info: const RoomInfo(room: 'r1', self: 'me', nodes: [targetNode]),
-      ),
-    );
-    addTearDown(roomController.dispose);
-    await roomController.init();
 
-    final workspace = TerminalWorkspaceController(
-      CompletingTerminalRepository(),
-    );
-    addTearDown(workspace.dispose);
-    final alerts = InAppAlertController();
-    addTearDown(alerts.dispose);
+    fakeAsync((async) {
+      late ShellNavigationCoordinator coordinator;
+      late RoomController roomController;
+      late TerminalWorkspaceController workspace;
+      unawaited(
+        createCoordinator(
+          nodes: const [targetNode],
+          terminalRepository: CompletingTerminalRepository(),
+          tabJumpTimeout: const Duration(milliseconds: 25),
+        ).then((harness) {
+          coordinator = harness.coordinator;
+          roomController = harness.roomController;
+          workspace = harness.workspace;
+        }),
+      );
+      async.flushMicrotasks();
 
-    final coordinator = ShellNavigationCoordinator(
-      roomController: roomController,
-      workspaceController: workspace,
-      alertController: alerts,
-      isActive: () => true,
-      isUnlocked: () => true,
-      isTerminalOpen: () => false,
-      popToRoot: () {},
-      popToTerminalRoute: () {},
-      openTerminal: (
-        _, {
-        String? initialTabId,
-        bool expectBlocked = false,
-        String? previewSnippet,
-        String? previewTimestamp,
-        AgentState? previewAlertState,
-      }) async {},
-      onTerminalTargetPrepared: () {},
-      tabJumpTimeout: const Duration(milliseconds: 25),
-    );
-    addTearDown(coordinator.dispose);
+      final session = workspace.open(roomController.hostFor(targetNode));
+      unawaited(session.connect());
+      async.flushMicrotasks();
 
-    final session = workspace.open(roomController.hostFor(targetNode));
-    await session.connect();
+      // 1. Timeout clears switching state when target tab never appears.
+      coordinator.scheduleTabJump(session, 't-missing', title: 'Missing');
+      expect(session.isSwitchingTab, isTrue);
+      async.elapse(const Duration(milliseconds: 25));
+      expect(session.isSwitchingTab, isFalse);
 
-    // 1. Timeout clears switching state when target tab never appears.
-    coordinator.scheduleTabJump(session, 't-missing', title: 'Missing');
-    expect(session.isSwitchingTab, isTrue);
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    expect(session.isSwitchingTab, isFalse);
-
-    // 2. Disconnect clears switching state immediately without waiting for timeout.
-    coordinator.scheduleTabJump(session, 't-missing', title: 'Missing');
-    expect(session.isSwitchingTab, isTrue);
-    await session.disconnect();
-    expect(session.isSwitchingTab, isFalse);
+      // 2. Disconnect clears switching state immediately without waiting for timeout.
+      coordinator.scheduleTabJump(session, 't-missing', title: 'Missing');
+      expect(session.isSwitchingTab, isTrue);
+      unawaited(session.disconnect());
+      async.flushMicrotasks();
+      expect(session.isSwitchingTab, isFalse);
+    });
   });
 
   group('transient inboxFilter', () {
-    Future<
-      ({
-        ShellNavigationCoordinator coordinator,
-        InAppAlertController alerts,
-        int Function() popToRootCalls,
-      })
-    >
-    createCoordinator({
-      List<RoomNode> nodes = const [RoomNode(name: 'mac', online: false)],
-    }) async {
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(
-          info: RoomInfo(room: 'r1', self: 'me', nodes: nodes),
-        ),
-      );
-      addTearDown(roomController.dispose);
-      await roomController.init();
-
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-      final alerts = InAppAlertController();
-      addTearDown(alerts.dispose);
-
-      var popCalls = 0;
-      final coordinator = ShellNavigationCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        alertController: alerts,
-        isActive: () => true,
-        isUnlocked: () => true,
-        isTerminalOpen: () => false,
-        popToRoot: () => popCalls += 1,
-        popToTerminalRoute: () {},
-        openTerminal: (
-          _, {
-          String? initialTabId,
-          bool expectBlocked = false,
-          String? previewSnippet,
-          String? previewTimestamp,
-          AgentState? previewAlertState,
-        }) async {},
-        onTerminalTargetPrepared: () {},
-      );
-      addTearDown(coordinator.dispose);
-      return (
-        coordinator: coordinator,
-        alerts: alerts,
-        popToRootCalls: () => popCalls,
-      );
-    }
 
     test('defaults to unread and notifies only on actual filter changes', () async {
       final harness = await createCoordinator();
@@ -525,15 +426,6 @@ void main() {
 
   test('prepareTerminalSession probes a live session whose resume link is down', () async {
     const onlineNode = RoomNode(name: 'mac', online: true);
-    final roomController = RoomController(
-      InMemoryRoomRepository(paired: true),
-      FakeRoomClient(
-        info: const RoomInfo(room: 'r1', self: 'me', nodes: [onlineNode]),
-      ),
-    );
-    addTearDown(roomController.dispose);
-    await roomController.init();
-
     final route = ValueNotifier<TunnelRoute?>(
       const TunnelRoute(
         kind: TunnelRouteKind.direct,
@@ -543,41 +435,21 @@ void main() {
     );
     addTearDown(route.dispose);
     final roamingSession = _ProbingTerminalSession(tunnelRoute: route);
-    final workspace = TerminalWorkspaceController(
-      CountingTerminalRepository((_) => roamingSession),
-    );
-    addTearDown(workspace.dispose);
-    final alerts = InAppAlertController();
-    addTearDown(alerts.dispose);
 
-    final coordinator = ShellNavigationCoordinator(
-      roomController: roomController,
-      workspaceController: workspace,
-      alertController: alerts,
-      isActive: () => true,
-      isUnlocked: () => true,
-      isTerminalOpen: () => false,
-      popToRoot: () {},
-      popToTerminalRoute: () {},
-      openTerminal: (
-        _, {
-        String? initialTabId,
-        bool expectBlocked = false,
-        String? previewSnippet,
-        String? previewTimestamp,
-        AgentState? previewAlertState,
-      }) async {},
-      onTerminalTargetPrepared: () {},
+    final harness = await createCoordinator(
+      nodes: const [onlineNode],
+      terminalRepository: CountingTerminalRepository((_) => roamingSession),
     );
-    addTearDown(coordinator.dispose);
 
     // Open and connect the session first.
-    final session = workspace.open(roomController.hostFor(onlineNode));
+    final session = harness.workspace.open(
+      harness.roomController.hostFor(onlineNode),
+    );
     await session.connect();
     expect(roamingSession.rehomeCount, 0);
 
     // Tapping into the node while linkDown is true should trigger probeLink().
-    coordinator.prepareTerminalSession(onlineNode);
+    harness.coordinator.prepareTerminalSession(onlineNode);
     expect(roamingSession.rehomeCount, 1);
 
     // Once link is back up, tapping again should not spuriously probe.
@@ -586,7 +458,7 @@ void main() {
       rtt: Duration(milliseconds: 5),
       link: TunnelLink.up,
     );
-    coordinator.prepareTerminalSession(onlineNode);
+    harness.coordinator.prepareTerminalSession(onlineNode);
     expect(roamingSession.rehomeCount, 1);
   });
 }

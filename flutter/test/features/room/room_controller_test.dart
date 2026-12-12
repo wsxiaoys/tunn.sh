@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
@@ -796,39 +797,41 @@ void main() {
 
     test(
       'closed-tab tombstone expires after TTL and restores agent if still present',
-      () async {
-        var now = DateTime.utc(2026, 12, 11, 12);
-        final repository = InMemoryRoomRepository(paired: true);
-        final client = FakeRoomClient(info: roomWithAgents);
-        final controller = RoomController(
-          repository,
-          client,
-          clock: () => now,
-          closedTabTombstoneTtl: const Duration(milliseconds: 40),
-        );
-        addTearDown(controller.dispose);
-        await controller.init();
+      () {
+        final baseTime = DateTime.utc(2026, 12, 11, 12);
+        fakeAsync((async) {
+          final repository = InMemoryRoomRepository(paired: true);
+          final client = FakeRoomClient(info: roomWithAgents);
+          final controller = RoomController(
+            repository,
+            client,
+            clock: () => async.getClock(baseTime).now(),
+            closedTabTombstoneTtl: const Duration(milliseconds: 40),
+          );
+          addTearDown(controller.dispose);
+          unawaited(controller.init());
+          async.flushMicrotasks();
 
-        controller.markTabClosedOptimistically('laptop', 'p-1');
-        expect(
-          controller.room!.nodes
-              .firstWhere((n) => n.name == 'laptop')
-              .agents
-              .map((a) => a.tab),
-          ['p-2'],
-        );
+          controller.markTabClosedOptimistically('laptop', 'p-1');
+          expect(
+            controller.room!.nodes
+                .firstWhere((n) => n.name == 'laptop')
+                .agents
+                .map((a) => a.tab),
+            ['p-2'],
+          );
 
-        // Advance clock past TTL and let expiry timer fire.
-        now = now.add(const Duration(milliseconds: 50));
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+          // Advance fake clock past TTL and let expiry timer fire.
+          async.elapse(const Duration(milliseconds: 40));
 
-        expect(
-          controller.room!.nodes
-              .firstWhere((n) => n.name == 'laptop')
-              .agents
-              .map((a) => a.tab),
-          ['p-1', 'p-2'],
-        );
+          expect(
+            controller.room!.nodes
+                .firstWhere((n) => n.name == 'laptop')
+                .agents
+                .map((a) => a.tab),
+            ['p-1', 'p-2'],
+          );
+        });
       },
     );
 

@@ -39,6 +39,50 @@ class _StubPing implements PingProbe {
   }) async => PingResult(target: target, routes: const [], verdict: '');
 }
 
+Future<void> _pumpDebugLogPage(
+  WidgetTester tester,
+  DebugLogStore store, {
+  DateTime Function()? clock,
+  bool settle = true,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: AppTheme.build(
+        brightness: Brightness.dark,
+        palette: AppPalette.tunn,
+      ),
+      home: DebugLogPage(
+        store: store,
+        palette: AppPalette.tunn,
+        clock: clock ?? DateTime.now,
+      ),
+    ),
+  );
+  if (settle) {
+    await tester.pumpAndSettle();
+  }
+}
+
+({Directory tempDir, DebugLogStore store}) _createPersistentStore({
+  Directory? tempDir,
+  KvStore? kvStore,
+  bool Function(String logDir, bool enabled)? configureNative,
+  bool Function()? clearNative,
+}) {
+  final dir = tempDir ?? Directory.systemTemp.createTempSync('debug_log_store_');
+  if (tempDir == null) {
+    addTearDown(() => dir.deleteSync(recursive: true));
+  }
+  final store = DebugLogStore.persistent(
+    kvStore: kvStore ?? MemoryKvStore(),
+    logDir: dir.path,
+    configureNative: configureNative,
+    clearNative: clearNative,
+  );
+  addTearDown(store.dispose);
+  return (tempDir: dir, store: store);
+}
+
 void main() {
   Future<RoomController> readyController() async {
     final repo = InMemoryRoomRepository(paired: true);
@@ -137,20 +181,7 @@ void main() {
             .setMockMethodCallHandler(SystemChannels.platform, null);
       });
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: AppTheme.build(
-            brightness: Brightness.dark,
-            palette: AppPalette.tunn,
-          ),
-          home: DebugLogPage(
-            store: store,
-            palette: AppPalette.tunn,
-            clock: () => fixedNow,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpDebugLogPage(tester, store, clock: () => fixedNow);
 
       expect(
         find.byKey(const ValueKey('debug-log-file-debug.log')),
@@ -234,16 +265,7 @@ void main() {
       final store = DebugLogStore();
       addTearDown(store.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: AppTheme.build(
-            brightness: Brightness.dark,
-            palette: AppPalette.tunn,
-          ),
-          home: DebugLogPage(store: store, palette: AppPalette.tunn),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpDebugLogPage(tester, store);
 
       expect(
         find.byKey(const ValueKey('debug-log-empty-state')),
@@ -262,20 +284,7 @@ void main() {
         final store = DebugLogStore.mock(enabled: true, now: fixedNow);
         addTearDown(store.dispose);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(
-              brightness: Brightness.dark,
-              palette: AppPalette.tunn,
-            ),
-            home: DebugLogPage(
-              store: store,
-              palette: AppPalette.tunn,
-              clock: () => fixedNow,
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await _pumpDebugLogPage(tester, store, clock: () => fixedNow);
 
         // Enter filter query matching lines in both debug.log and debug.1.log.
         await tester.enterText(
@@ -321,20 +330,7 @@ void main() {
       );
       addTearDown(store.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: AppTheme.build(
-            brightness: Brightness.dark,
-            palette: AppPalette.tunn,
-          ),
-          home: DebugLogPage(
-            store: store,
-            palette: AppPalette.tunn,
-            clock: () => fixedNow,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpDebugLogPage(tester, store, clock: () => fixedNow);
 
       expect(find.text('This log file is empty'), findsOneWidget);
     });
@@ -342,27 +338,12 @@ void main() {
     testWidgets('refresh button reloads updated files from disk', (
       tester,
     ) async {
-      final tempDir = Directory.systemTemp.createTempSync('debug_log_ui_test_');
-      addTearDown(() => tempDir.deleteSync(recursive: true));
-
+      final (:tempDir, :store) = _createPersistentStore();
       final logFile = File('${tempDir.path}/debug.log')
         ..writeAsStringSync('14:21:03.104 INF dial: first line\n');
-      final store = DebugLogStore.persistent(
-        kvStore: MemoryKvStore(),
-        logDir: tempDir.path,
-      );
-      addTearDown(store.dispose);
       await tester.runAsync(store.load);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: AppTheme.build(
-            brightness: Brightness.dark,
-            palette: AppPalette.tunn,
-          ),
-          home: DebugLogPage(store: store, palette: AppPalette.tunn),
-        ),
-      );
+      await _pumpDebugLogPage(tester, store, settle: false);
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 20)),
       );
@@ -391,20 +372,15 @@ void main() {
     test(
       'persists enabled state across reload and calls configureNative',
       () async {
-        final tempDir = Directory.systemTemp.createTempSync('debug_log_store_');
-        addTearDown(() => tempDir.deleteSync(recursive: true));
         final kvStore = MemoryKvStore();
         final nativeCalls = <(String, bool)>[];
-
-        final store = DebugLogStore.persistent(
+        final (:tempDir, :store) = _createPersistentStore(
           kvStore: kvStore,
-          logDir: tempDir.path,
           configureNative: (dir, enabled) {
             nativeCalls.add((dir, enabled));
             return true;
           },
         );
-        addTearDown(store.dispose);
 
         await store.load();
         expect(store.enabled, isFalse);
@@ -421,15 +397,14 @@ void main() {
         await Future<void>.delayed(Duration.zero);
 
         final reloadedCalls = <(String, bool)>[];
-        final reloaded = DebugLogStore.persistent(
+        final reloaded = _createPersistentStore(
+          tempDir: tempDir,
           kvStore: kvStore,
-          logDir: tempDir.path,
           configureNative: (dir, enabled) {
             reloadedCalls.add((dir, enabled));
             return true;
           },
-        );
-        addTearDown(reloaded.dispose);
+        ).store;
 
         await reloaded.load();
         expect(reloaded.enabled, isTrue);
@@ -440,20 +415,13 @@ void main() {
     test(
       'reads debug.log, debug.1.log, debug.2.log in newest-first order',
       () async {
-        final tempDir = Directory.systemTemp.createTempSync('debug_log_read_');
-        addTearDown(() => tempDir.deleteSync(recursive: true));
+        final (:tempDir, :store) = _createPersistentStore();
 
         File('${tempDir.path}/debug.2.log').writeAsStringSync('oldest line\n');
         File(
           '${tempDir.path}/debug.log',
         ).writeAsStringSync('line 1\n\nline 2\r\n');
         File('${tempDir.path}/debug.1.log').writeAsStringSync('middle line\n');
-
-        final store = DebugLogStore.persistent(
-          kvStore: MemoryKvStore(),
-          logDir: tempDir.path,
-        );
-        addTearDown(store.dispose);
 
         await store.load();
         expect(store.files.map((f) => f.name).toList(), <String>[
@@ -471,25 +439,19 @@ void main() {
     test(
       'clear falls back to deleting rotated files when clearNative returns false',
       () async {
-        final tempDir = Directory.systemTemp.createTempSync('debug_log_clear_');
-        addTearDown(() => tempDir.deleteSync(recursive: true));
+        var clearNativeCount = 0;
+        final (:tempDir, :store) = _createPersistentStore(
+          clearNative: () {
+            clearNativeCount++;
+            return false;
+          },
+        );
 
         final f0 = File('${tempDir.path}/debug.log')..writeAsStringSync('a\n');
         final f1 = File('${tempDir.path}/debug.1.log')
           ..writeAsStringSync('b\n');
         final f2 = File('${tempDir.path}/debug.2.log')
           ..writeAsStringSync('c\n');
-
-        var clearNativeCount = 0;
-        final store = DebugLogStore.persistent(
-          kvStore: MemoryKvStore(),
-          logDir: tempDir.path,
-          clearNative: () {
-            clearNativeCount++;
-            return false;
-          },
-        );
-        addTearDown(store.dispose);
 
         await store.load();
         expect(store.files, hasLength(3));
@@ -506,23 +468,15 @@ void main() {
     test(
       'clear delegates disk removal to native when clearNative returns true',
       () async {
-        final tempDir = Directory.systemTemp.createTempSync(
-          'debug_log_native_clear_',
-        );
-        addTearDown(() => tempDir.deleteSync(recursive: true));
-
-        final f0 = File('${tempDir.path}/debug.log')..writeAsStringSync('a\n');
-
         var clearNativeCount = 0;
-        final store = DebugLogStore.persistent(
-          kvStore: MemoryKvStore(),
-          logDir: tempDir.path,
+        final (:tempDir, :store) = _createPersistentStore(
           clearNative: () {
             clearNativeCount++;
             return true;
           },
         );
-        addTearDown(store.dispose);
+
+        final f0 = File('${tempDir.path}/debug.log')..writeAsStringSync('a\n');
 
         await store.load();
         expect(store.files, hasLength(1));
@@ -536,18 +490,11 @@ void main() {
     );
 
     test('latestFile is null when active debug.log is empty', () async {
-      final tempDir = Directory.systemTemp.createTempSync('debug_log_empty_');
-      addTearDown(() => tempDir.deleteSync(recursive: true));
-
-      File('${tempDir.path}/debug.log').writeAsStringSync('');
       final kvStore = MemoryKvStore();
       await kvStore.write(DebugLogStore.enabledPreferenceKey, 'true');
+      final (:tempDir, :store) = _createPersistentStore(kvStore: kvStore);
 
-      final store = DebugLogStore.persistent(
-        kvStore: kvStore,
-        logDir: tempDir.path,
-      );
-      addTearDown(store.dispose);
+      File('${tempDir.path}/debug.log').writeAsStringSync('');
 
       await store.load();
       expect(store.enabled, isTrue);
