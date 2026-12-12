@@ -1718,5 +1718,64 @@ void main() {
         }
       });
     });
+
+    test(
+      'second switch during post-reply redraw wait ignores prior tab reset on rex',
+      () async {
+        final (session, controller) = await _connectSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one', active: true),
+              TerminalTab(id: 'tab2', title: 'two'),
+              TerminalTab(id: 'tab3', title: 'three'),
+            ],
+          ),
+        );
+
+        // First switch RPC returns immediately while tab2's protoSwitchReset +
+        // replay is still in flight on stdout.
+        expect(await controller.selectTab('tab2'), isTrue);
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.isAwaitingSwitchRedraw, isTrue);
+        expect(controller.switchingTabId, 'tab2');
+
+        // User switches to tab3 (via beginTabSwitch + selectTab) before tab2's
+        // reset lands.
+        session.holdTabActions = true;
+        controller.beginTabSwitch('tab3', title: 'three');
+        final third = controller.selectTab('tab3');
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.switchingTabId, 'tab3');
+
+        // tab2's queued protoSwitchReset + replay arrives while selectTab(tab3)
+        // is in flight: it must NOT satisfy tab3's redraw.
+        session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.isSwitchingTab, isTrue);
+
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab3',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one'),
+              TerminalTab(id: 'tab2', title: 'two'),
+              TerminalTab(id: 'tab3', title: 'three', active: true),
+            ],
+          ),
+        );
+        expect(await third, isTrue);
+
+        // Overlay must remain up until tab3's own reset + replay arrives.
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.switchingTabId, 'tab3');
+
+        session.emitStdout('${terminalSwitchResetMarker}tab3 replay\r\n');
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.isSwitchingTab, isFalse);
+      },
+    );
   });
 }
