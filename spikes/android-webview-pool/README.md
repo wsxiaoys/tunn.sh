@@ -13,10 +13,10 @@ Throwaway spike probing whether Android `WebView` instances owned by Flutter `An
 
 ```bash
 # Default boot (AVD default RAM): runs Probes D, A (immediate + 65s idle), and B (adb root + SIGKILL renderer)
-./driver.sh --probe DAB --idle-sec 65
+sh spikes/android-webview-pool/driver.sh --probe DAB --idle-sec 65
 
 # Probe C (16 views, cap 15) with raised RAM via emulator -memory 4096
-./driver.sh --probe C --memory 4096
+sh spikes/android-webview-pool/driver.sh --probe C --memory 4096
 ```
 
 ## Summary of Measurements
@@ -27,7 +27,7 @@ Throwaway spike probing whether Android `WebView` instances owned by Flutter `An
   (guest `MemTotal: 2531956 kB`)
 - **Emulator flags (Probe C)**:
   `-avd tunn_api35 -no-window -no-snapshot -no-audio -gpu swiftshader_indirect -no-boot-anim -memory 4096`
-  (raised RAM via `-memory 4096` CLI flag without modifying `~/.android/avd/tunn_api35.avd/config.ini`; guest `MemTotal: 4013940 kB`).
+  (raised RAM via `-memory 4096` CLI flag without modifying `~/.android/avd/tunn_api35.avd/config.ini`; guest `MemTotal: 4013928 kB`).
 - **Probe D (Composition mode)**: **Texture-Layer Hybrid Composition (TLHC)**.
   - Flutter `AndroidView` calls `PlatformViewsService.initAndroidView(...)` → `TextureAndroidViewController`.
   - Runtime parent chain: `android.widget.FrameLayout` → `io.flutter.plugin.platform.PlatformViewWrapper` → `io.flutter.embedding.android.FlutterView` → `android.widget.FrameLayout` → `android.widget.LinearLayout` → `com.android.internal.policy.DecorView` → `android.view.ViewRootImpl`.
@@ -41,5 +41,5 @@ Throwaway spike probing whether Android `WebView` instances owned by Flutter `An
   - On re-attach (`viewId 0 -> 1`), `renderProcessGone=true` was readable on the Dart side and `evaluateJavascript("window.__PROBE_TOKEN__")` returned `raw=null` (no crash, no hang).
   - On-demand reload recreated the `WebView`, triggered a 2nd server GET, and returned fresh token `tok-probeB-5-62764221` (vs original `tok-probeB-4-1be42563`).
 - **Probe C (Cap of 15 hidden views, 16 created & hidden)**:
-  - `cap_0` was evicted and destroyed on hiding `cap_15`; `cap_1..cap_15` remained alive (`WebViews: 15` in `dumpsys meminfo`, `cap1TokenMatch=true`, `cap15TokenMatch=true`).
-  - App process `VmRSS`: `350,784 kB` baseline → `358,136 kB` after 1st WebView (`+7,352 kB`, includes WebView init) → `366,704 kB` at 15 views (`+8,568 kB` over 14 incremental views ≈ `612 kB/view`) → `367,448 kB` after 16th view + eviction (`dumpsys meminfo`: `TOTAL PSS: 221,803 kB`, `TOTAL RSS: 368,040 kB`; shared sandboxed renderer RSS: `172,456 kB`).
+  - `cap_0` was evicted and destroyed on hiding `cap_15`; `cap_1..cap_15` remained alive (`WebViews: 15` in `dumpsys meminfo`, `cap1TokenMatch=true`, `cap15TokenMatch=true`); HTTP server logged exactly 1 GET per path (`total_document_gets: 16`, `path_gets=1` for `/page/cap_0`..`/page/cap_15`, `am start -W` `Status: ok`).
+  - App process `VmRSS`: `270,068 kB` baseline (`rssFileKb=127,164 kB`, zero WebViews created) → `347,556 kB` after 1st WebView (`+77,488 kB` total, including `+61,384 kB` file-backed one-time WebView/Chromium bootstrap to `rssFileKb=188,548 kB`) → `360,752 kB` at 15 views (`+13,196 kB` over 14 incremental views ≈ `~943 kB/view`) → `362,540 kB` after 16th view + eviction (`final_after_verify`: `359,484 kB`; `dumpsys meminfo`: `TOTAL PSS: 214,319 kB`, `TOTAL RSS: 359,904 kB`; separate sandboxed Chromium renderer RSS: `171,032 kB`).

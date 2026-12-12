@@ -15,6 +15,8 @@
 #   ./driver.sh --probe C --memory 4096
 #   ./driver.sh --probe D
 
+[ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,7 +86,8 @@ export ANDROID_SDK_ROOT="$HOME/opt/android-sdk"
 export JAVA_HOME="$HOME/opt/jdk-17"
 export PATH="$HOME/opt/flutter/bin:$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 
-WORK_DIR="$HOME/spike-android-webview-pool"
+WORK_DIR="${REMOTE_DIR:-$HOME/spike-android-webview-pool}"
+WORK_DIR="${WORK_DIR/#\~/$HOME}"
 APP_DIR="$WORK_DIR/probe_app"
 RES_DIR="$WORK_DIR/results"
 mkdir -p "$RES_DIR"

@@ -6,7 +6,7 @@
 |---|---|---|---|
 | **A** | Re-parent without reload (immediate + ≥60s idle) under a NEW platform-view id | **VALIDATED** | Immediate (`viewId 0→1`): token `tok-probeA_immediate-2-f3ee270c` unchanged, server GETs=`1`. Idle 65s (`viewId 2→3`): token `tok-probeA_idle60s-3-f24a4930` unchanged, server GETs=`1`. |
 | **B** | Sandboxed renderer killed (`SIGKILL`) while detached/pooled; detectable death + clean reload | **VALIDATED** | `adb root` + `kill -9` on `sandboxed_process0` fired `onRenderProcessGone(whileDetached=true, didCrash=false, priority=2)` immediately while pooled; host app survived; re-attach saw `renderProcessGone=true` and `evalValue=null`; on-demand recreate+reload produced fresh token `tok-probeB-5-62764221` (server GETs=`2`). |
-| **C** | Native cap of 15 hidden views with 16 created/hidden; oldest evicted, RSS bounded | **VALIDATED** | With `-memory 4096` (`MemTotal: 4013940 kB`), `cap_0` was evicted & destroyed on hiding `cap_15`; `cap_1..cap_15` stayed alive (`dumpsys meminfo` `WebViews: 15`); app `VmRSS` went `350,784 kB` → `367,448 kB` (`~612 kB/view` incremental after initial WebView load; `dumpsys` `TOTAL RSS: 368,040 kB`). |
+| **C** | Native cap of 15 hidden views with 16 created/hidden; oldest evicted, RSS bounded | **VALIDATED** | With `-memory 4096` (`MemTotal: 4013928 kB`), `cap_0` was evicted & destroyed on hiding `cap_15`; `cap_1..cap_15` stayed alive (`dumpsys meminfo` `WebViews: 15`); server logged exactly 1 GET per path (`16` document GETs total); app `VmRSS` went `270,068 kB` → `347,556 kB` (1st WebView, `+77,488 kB` incl. `+61,384 kB` file-backed bootstrap) → `360,752 kB` at 15 views (`~943 kB/view` incremental) → `362,540 kB` post-eviction (`dumpsys` `TOTAL RSS: 359,904 kB`). |
 | **D** | Actual Flutter platform-view composition mode for `AndroidView` | **VALIDATED** | **Texture-Layer Hybrid Composition (TLHC)**: `AndroidView` uses `TextureAndroidViewController`, attaches under `io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView`, and `PlatformViewFactory.create()` receives `android.content.MutableContextWrapper`. |
 
 ### Environment & Emulator Flags Used
@@ -17,7 +17,7 @@
   `/home/meng/opt/android-sdk/emulator/emulator -avd tunn_api35 -no-window -no-snapshot -no-audio -gpu swiftshader_indirect -no-boot-anim`
 - **Emulator flags (Probe C)**:
   `/home/meng/opt/android-sdk/emulator/emulator -avd tunn_api35 -no-window -no-snapshot -no-audio -gpu swiftshader_indirect -no-boot-anim -memory 4096`
-- **RAM method for Probe C**: Emulator CLI flag `-memory 4096` (left `~/.android/avd/tunn_api35.avd/config.ini` untouched; confirmed inside guest via `/proc/meminfo` `MemTotal: 4013940 kB` vs `2531956 kB` default).
+- **RAM method for Probe C**: Emulator CLI flag `-memory 4096` (left `~/.android/avd/tunn_api35.avd/config.ini` untouched; confirmed inside guest via `/proc/meminfo` `MemTotal: 4013928 kB`, `MemAvailable: 3003508 kB` vs `2531956 kB` default).
 
 ---
 
@@ -231,81 +231,84 @@ u0_a210       4341   382   41770492 327828 do_epoll_wait       0 S sh.tunn.probe
 
 ## Probe C — Native Cap of 15 Hidden Views (16 Created & Hidden)
 
-- **RAM method**: Emulator `-memory 4096` CLI flag (`MemTotal: 4013940 kB`, `MemAvailable: 2977928 kB`).
+- **RAM method**: Emulator `-memory 4096` CLI flag (`MemTotal: 4013928 kB`, `MemAvailable: 3003508 kB`; `~/.android/avd/tunn_api35.avd/config.ini` untouched).
 - **Eviction**: Creating and hiding `cap_0..cap_15` in order with `cap=15` evicted and destroyed `cap_0` (`evict poolKey=cap_0 reason=cap cap=15 remainingHidden=15 totalEntries=15`), leaving `cap_1..cap_15` alive (`cap0Exists=false cap0Destroyed=true`, `cap1TokenMatch=true`, `cap15TokenMatch=true`). Android's own `dumpsys meminfo` Objects section independently confirmed `WebViews: 15`.
+- **Clean launch & HTTP server counts**: `am start -W` returned `Status: ok` (`LaunchState: COLD`, `TotalTime: 11058`), and the HTTP server recorded exactly 16 document GETs — one per path (`/page/cap_0` `seq=1` … `/page/cap_15` `seq=16`, `path_gets=1` each, `total_document_gets: 16`) with no document GET before `START probe=C`.
 - **App process RSS progression** (`/proc/self/status` `VmRSS`):
-  - Baseline (0 WebViews): `350,784 kB`
-  - After hiding `cap_0` (1 WebView, includes one-time WebView/Chromium init): `358,136 kB` (`+7,352 kB`)
-  - After hiding `cap_14` (15 WebViews): `366,704 kB` (`+15,920 kB` vs baseline; `+8,568 kB` over 14 incremental views ≈ **`+612 kB/view`** average)
-  - After hiding `cap_15` (evicting `cap_0`, 15 WebViews): `367,448 kB` (`final_after_verify`: `367,832 kB`)
-  - End-of-run `dumpsys meminfo sh.tunn.probe.probe_app`: `TOTAL PSS: 221,803 kB`, `TOTAL RSS: 368,040 kB`, `WebViews: 15`.
-  - End-of-run `/proc/2408/status`: `VmRSS: 367,544 kB`, `RssAnon: 160,120 kB`, `RssFile: 189,376 kB`, `RssShmem: 18,048 kB`.
-  - Shared sandboxed Chromium renderer (`PID 3058`, `com.google.android.webview:sandboxed_process0:...`): `172,456 kB` RSS.
+  - Baseline (0 WebViews, `rssFileKb=127,164 kB`): `270,068 kB`
+  - After hiding `cap_0` (1 WebView, `rssFileKb=188,548 kB`): `347,556 kB` (`+77,488 kB` total, including `+61,384 kB` file-backed one-time WebView/Chromium bootstrap)
+  - After hiding `cap_14` (15 WebViews): `360,752 kB` (`+90,684 kB` vs baseline; `+13,196 kB` over 14 incremental views ≈ **`~943 kB/view`** average)
+  - After hiding `cap_15` (evicting `cap_0`, 15 WebViews): `362,540 kB` (`final_after_verify`: `359,484 kB`)
+  - End-of-run `dumpsys meminfo sh.tunn.probe.probe_app`: `TOTAL PSS: 214,319 kB`, `TOTAL RSS: 359,904 kB`, `WebViews: 15`.
+  - End-of-run `/proc/2476/status`: `VmRSS: 359,884 kB`, `RssAnon: 153,288 kB`, `RssFile: 189,316 kB`, `RssShmem: 17,280 kB`.
+  - Shared sandboxed Chromium renderer (`PID 2808`, `com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0`): `171,032 kB` RSS.
 
 ### Raw Output (Probe C)
 
 ```text
+--- server.py listening on 0.0.0.0:8765 (pid=3623653) ---
 EMULATOR_CMD: /home/meng/opt/android-sdk/emulator/emulator -avd tunn_api35 -no-window -no-snapshot -no-audio -gpu swiftshader_indirect -no-boot-anim -memory 4096
 --- Waiting for emulator boot ---
 --- Guest /proc/meminfo (MemTotal) ---
-MemTotal:        4013940 kB
-MemAvailable:    2977928 kB
+MemTotal:        4013928 kB
+MemAvailable:    3003508 kB
 --- Installing APK ---
 Performing Streamed Install
 Success
 
 ================ PROBE C ================
 Starting: Intent { cmp=sh.tunn.probe.probe_app/.MainActivity (has extras) }
-Status: timeout
-LaunchState: UNKNOWN (-1)
+Status: ok
+LaunchState: COLD
 Activity: sh.tunn.probe.probe_app/.MainActivity
-WaitTime: 11629
+TotalTime: 11058
+WaitTime: 11060
 Complete
 --- Probe C: dumpsys meminfo sh.tunn.probe.probe_app ---
 Applications Memory Usage (in Kilobytes):
-Uptime: 91990 Realtime: 91990
+Uptime: 94183 Realtime: 94183
 
-** MEMINFO in pid 2408 [sh.tunn.probe.probe_app] **
+** MEMINFO in pid 2476 [sh.tunn.probe.probe_app] **
                    Pss  Private  Private     Swap      Rss     Heap     Heap     Heap
                  Total    Dirty    Clean    Dirty    Total     Size    Alloc     Free
                 ------   ------   ------   ------   ------   ------   ------   ------
-  Native Heap    38882    38828        0        0    42840    60568    51121     4815
-  Dalvik Heap     2929     2808        0        0    10496     6804     3402     3402
- Dalvik Other     7615     2348        0        0    13512                           
-        Stack     1400     1400        0        0     1408                           
-       Ashmem      335      216        0        0     1036                           
+  Native Heap    31202    31148        0        0    35188    52144    42917     4474
+  Dalvik Heap     2205     2088        0        0     9780     6749     3375     3374
+ Dalvik Other     7440     2312        0        0    13196                           
+        Stack     1452     1452        0        0     1460                           
+       Ashmem      339      224        0        0     1036                           
     Other dev       17        0       16        0      332                           
-     .so mmap     2081      196       72        0    36744                           
-    .jar mmap     2164        0       68        0    43428                           
-    .apk mmap    49012     1044    31784        0    70872                           
-    .ttf mmap    10104        0     9940        0    10524                           
-    .dex mmap       57        4        0        0     1032                           
+     .so mmap     2238      276       72        0    36864                           
+    .jar mmap     2141        0       68        0    43264                           
+    .apk mmap    49704     1044    32648        0    71328                           
+    .ttf mmap     9956        0     9792        0    10380                           
+    .dex mmap       62        4        0        0     1032                           
     .oat mmap       22        0        0        0     1468                           
-    .art mmap     8322     7972        0        0    29532                           
-   Other mmap    32191      276    27940        0    37316                           
-      Unknown    66672    66668        0        0    67500                           
-        TOTAL   221803   121760    69820        0   368040    67372    54523     8217
+    .art mmap     8314     7964        0        0    29532                           
+   Other mmap    31975    23272     4932        0    36956                           
+      Unknown    67252    67248        0        0    68088                           
+        TOTAL   214319   137032    47528        0   359904    58893    46292     7848
  
  App Summary
                        Pss(KB)                        Rss(KB)
                         ------                         ------
-           Java Heap:    10780                          40028
-         Native Heap:    38828                          42840
-                Code:    43340                         174828
-               Stack:     1400                           1408
+           Java Heap:    10052                          39312
+         Native Heap:    31148                          35188
+                Code:    44056                         174736
+               Stack:     1452                           1460
             Graphics:        0                              0
-       Private Other:    97232
-              System:    30223
-             Unknown:                                  108936
+       Private Other:    97852
+              System:    29759
+             Unknown:                                  109208
  
-           TOTAL PSS:   221803            TOTAL RSS:   368040      TOTAL SWAP (KB):        0
+           TOTAL PSS:   214319            TOTAL RSS:   359904      TOTAL SWAP (KB):        0
  
  Objects
                Views:       21         ViewRootImpl:        1
          AppContexts:        6           Activities:        1
               Assets:       25        AssetManagers:        0
-       Local Binders:       53        Proxy Binders:       59
-       Parcel memory:       49         Parcel count:       82
+       Local Binders:       40        Proxy Binders:       67
+       Parcel memory:       12         Parcel count:       48
     Death Recipients:        2             WebViews:       15
  
  SQL
@@ -313,54 +316,217 @@ Uptime: 91990 Realtime: 91990
   PAGECACHE_OVERFLOW:        0          MALLOC_SIZE:        0
  
 --- Probe C: /proc/<pid>/status (VmRSS/VmSize/RssAnon/RssFile) ---
-APP_PID=2408
+APP_PID=2476
 Name:	probe.probe_app
-Pid:	2408
-VmSize:	41207300 kB
-VmRSS:	  367544 kB
-RssAnon:	  160120 kB
-RssFile:	  189376 kB
-RssShmem:	   18048 kB
+Pid:	2476
+VmSize:	41273636 kB
+VmRSS:	  359884 kB
+RssAnon:	  153288 kB
+RssFile:	  189316 kB
+RssShmem:	   17280 kB
 --- Probe C: WebView/app processes ---
- 2408 367544 41207300 sh.tunn.probe.probe_app
- 3058 172456 245356444 com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:1
+ 2476 359884 41273636 sh.tunn.probe.probe_app
+ 2808 171032 245408736 com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0
+/sdcard/Android/data/sh.tunn.probe.probe_app/files/probe_results.log: 1 file pulled, 0 skipped. 15.1 MB/s (20935 bytes in 0.001s)
+--- Probe C app result log ---
+[2026-12-12T05:16:42.601Z] START probe=C server=http://10.0.2.2:8765 idleSec=65 cap=15
+[2026-12-12T05:16:42.607Z] PROBE_C_START cap=15 totalViews=16
+[2026-12-12T05:16:42.619Z] rss label=baseline_before_views vmRssKb=270068 rssAnonKb=132408 rssFileKb=127164 vmSizeKb=24835312 poolEntries=0 hiddenCount=0
+[2026-12-12T05:16:44.660Z] create viewId=0 poolKey=cap_0 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:46.626Z] attach viewId=0 poolKey=cap_0 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:47.986Z] page_finished poolKey=cap_0 attachedViewId=0 count=1 url=http://10.0.2.2:8765/page/cap_0
+[2026-12-12T05:16:49.587Z] token poolKey=cap_0 status=ok raw="tok-cap_0-1-c385b604" value=tok-cap_0-1-c385b604
+[2026-12-12T05:16:49.588Z] PROBE_C_CREATED idx=0 poolKey=cap_0 loaded=true token=tok-cap_0-1-c385b604
+[2026-12-12T05:16:49.613Z] detach_window viewId=0 poolKey=cap_0
+[2026-12-12T05:16:49.614Z] dispose viewId=0 poolKey=cap_0 renderProcessGone=false
+[2026-12-12T05:16:50.100Z] rss label=after_hide_0 vmRssKb=347556 rssAnonKb=143008 rssFileKb=188548 vmSizeKb=41275756 poolEntries=1 hiddenCount=1
+[2026-12-12T05:16:50.117Z] create viewId=1 poolKey=cap_1 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:50.200Z] attach viewId=1 poolKey=cap_1 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:50.502Z] page_finished poolKey=cap_1 attachedViewId=1 count=1 url=http://10.0.2.2:8765/page/cap_1
+[2026-12-12T05:16:50.666Z] token poolKey=cap_1 status=ok raw="tok-cap_1-2-f2601fa7" value=tok-cap_1-2-f2601fa7
+[2026-12-12T05:16:50.667Z] PROBE_C_CREATED idx=1 poolKey=cap_1 loaded=true token=tok-cap_1-2-f2601fa7
+[2026-12-12T05:16:50.708Z] detach_window viewId=1 poolKey=cap_1
+[2026-12-12T05:16:50.708Z] dispose viewId=1 poolKey=cap_1 renderProcessGone=false
+[2026-12-12T05:16:51.170Z] rss label=after_hide_1 vmRssKb=348816 rssAnonKb=144012 rssFileKb=188548 vmSizeKb=41275784 poolEntries=2 hiddenCount=2
+[2026-12-12T05:16:51.185Z] create viewId=2 poolKey=cap_2 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:51.205Z] attach viewId=2 poolKey=cap_2 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:51.876Z] page_finished poolKey=cap_2 attachedViewId=2 count=1 url=http://10.0.2.2:8765/page/cap_2
+[2026-12-12T05:16:52.030Z] token poolKey=cap_2 status=ok raw="tok-cap_2-3-7818c6c5" value=tok-cap_2-3-7818c6c5
+[2026-12-12T05:16:52.030Z] PROBE_C_CREATED idx=2 poolKey=cap_2 loaded=true token=tok-cap_2-3-7818c6c5
+[2026-12-12T05:16:52.041Z] detach_window viewId=2 poolKey=cap_2
+[2026-12-12T05:16:52.041Z] dispose viewId=2 poolKey=cap_2 renderProcessGone=false
+[2026-12-12T05:16:52.534Z] rss label=after_hide_2 vmRssKb=350056 rssAnonKb=145252 rssFileKb=188548 vmSizeKb=41273572 poolEntries=3 hiddenCount=3
+[2026-12-12T05:16:52.550Z] create viewId=3 poolKey=cap_3 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:52.600Z] attach viewId=3 poolKey=cap_3 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:53.315Z] page_finished poolKey=cap_3 attachedViewId=3 count=1 url=http://10.0.2.2:8765/page/cap_3
+[2026-12-12T05:16:53.322Z] token poolKey=cap_3 status=ok raw="tok-cap_3-4-8b546dd7" value=tok-cap_3-4-8b546dd7
+[2026-12-12T05:16:53.323Z] PROBE_C_CREATED idx=3 poolKey=cap_3 loaded=true token=tok-cap_3-4-8b546dd7
+[2026-12-12T05:16:53.334Z] detach_window viewId=3 poolKey=cap_3
+[2026-12-12T05:16:53.338Z] dispose viewId=3 poolKey=cap_3 renderProcessGone=false
+[2026-12-12T05:16:53.828Z] rss label=after_hide_3 vmRssKb=350848 rssAnonKb=145916 rssFileKb=188548 vmSizeKb=41273600 poolEntries=4 hiddenCount=4
+[2026-12-12T05:16:54.819Z] create viewId=4 poolKey=cap_4 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:54.842Z] attach viewId=4 poolKey=cap_4 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:55.473Z] page_finished poolKey=cap_4 attachedViewId=4 count=1 url=http://10.0.2.2:8765/page/cap_4
+[2026-12-12T05:16:55.477Z] token poolKey=cap_4 status=ok raw="tok-cap_4-5-4ecc19cd" value=tok-cap_4-5-4ecc19cd
+[2026-12-12T05:16:55.479Z] PROBE_C_CREATED idx=4 poolKey=cap_4 loaded=true token=tok-cap_4-5-4ecc19cd
+[2026-12-12T05:16:55.485Z] detach_window viewId=4 poolKey=cap_4
+[2026-12-12T05:16:55.486Z] dispose viewId=4 poolKey=cap_4 renderProcessGone=false
+[2026-12-12T05:16:55.983Z] rss label=after_hide_4 vmRssKb=352384 rssAnonKb=147068 rssFileKb=188676 vmSizeKb=41273628 poolEntries=5 hiddenCount=5
+[2026-12-12T05:16:56.002Z] create viewId=5 poolKey=cap_5 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:56.022Z] attach viewId=5 poolKey=cap_5 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:56.279Z] page_finished poolKey=cap_5 attachedViewId=5 count=1 url=http://10.0.2.2:8765/page/cap_5
+[2026-12-12T05:16:56.366Z] token poolKey=cap_5 status=ok raw="tok-cap_5-6-e911c026" value=tok-cap_5-6-e911c026
+[2026-12-12T05:16:56.368Z] PROBE_C_CREATED idx=5 poolKey=cap_5 loaded=true token=tok-cap_5-6-e911c026
+[2026-12-12T05:16:56.384Z] detach_window viewId=5 poolKey=cap_5
+[2026-12-12T05:16:56.386Z] dispose viewId=5 poolKey=cap_5 renderProcessGone=false
+[2026-12-12T05:16:56.872Z] rss label=after_hide_5 vmRssKb=353792 rssAnonKb=148476 rssFileKb=188676 vmSizeKb=41274776 poolEntries=6 hiddenCount=6
+[2026-12-12T05:16:56.885Z] create viewId=6 poolKey=cap_6 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:56.905Z] attach viewId=6 poolKey=cap_6 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:57.002Z] page_finished poolKey=cap_6 attachedViewId=6 count=1 url=http://10.0.2.2:8765/page/cap_6
+[2026-12-12T05:16:57.120Z] token poolKey=cap_6 status=ok raw="tok-cap_6-7-afcbef2f" value=tok-cap_6-7-afcbef2f
+[2026-12-12T05:16:57.121Z] PROBE_C_CREATED idx=6 poolKey=cap_6 loaded=true token=tok-cap_6-7-afcbef2f
+[2026-12-12T05:16:57.134Z] detach_window viewId=6 poolKey=cap_6
+[2026-12-12T05:16:57.134Z] dispose viewId=6 poolKey=cap_6 renderProcessGone=false
+[2026-12-12T05:16:57.624Z] rss label=after_hide_6 vmRssKb=352168 rssAnonKb=146724 rssFileKb=188676 vmSizeKb=41274644 poolEntries=7 hiddenCount=7
+[2026-12-12T05:16:57.636Z] create viewId=7 poolKey=cap_7 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:57.653Z] attach viewId=7 poolKey=cap_7 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:57.758Z] page_finished poolKey=cap_7 attachedViewId=7 count=1 url=http://10.0.2.2:8765/page/cap_7
+[2026-12-12T05:16:57.865Z] token poolKey=cap_7 status=ok raw="tok-cap_7-8-8328747b" value=tok-cap_7-8-8328747b
+[2026-12-12T05:16:57.866Z] PROBE_C_CREATED idx=7 poolKey=cap_7 loaded=true token=tok-cap_7-8-8328747b
+[2026-12-12T05:16:57.903Z] detach_window viewId=7 poolKey=cap_7
+[2026-12-12T05:16:57.905Z] dispose viewId=7 poolKey=cap_7 renderProcessGone=false
+[2026-12-12T05:16:58.369Z] rss label=after_hide_7 vmRssKb=353448 rssAnonKb=147876 rssFileKb=188676 vmSizeKb=41273536 poolEntries=8 hiddenCount=8
+[2026-12-12T05:16:58.385Z] create viewId=8 poolKey=cap_8 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:58.404Z] attach viewId=8 poolKey=cap_8 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:58.474Z] page_finished poolKey=cap_8 attachedViewId=8 count=1 url=http://10.0.2.2:8765/page/cap_8
+[2026-12-12T05:16:58.590Z] token poolKey=cap_8 status=ok raw="tok-cap_8-9-ab0fb2b8" value=tok-cap_8-9-ab0fb2b8
+[2026-12-12T05:16:58.592Z] PROBE_C_CREATED idx=8 poolKey=cap_8 loaded=true token=tok-cap_8-9-ab0fb2b8
+[2026-12-12T05:16:58.600Z] detach_window viewId=8 poolKey=cap_8
+[2026-12-12T05:16:58.601Z] dispose viewId=8 poolKey=cap_8 renderProcessGone=false
+[2026-12-12T05:16:59.096Z] rss label=after_hide_8 vmRssKb=354472 rssAnonKb=148644 rssFileKb=188676 vmSizeKb=41273564 poolEntries=9 hiddenCount=9
+[2026-12-12T05:16:59.102Z] create viewId=9 poolKey=cap_9 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:59.122Z] attach viewId=9 poolKey=cap_9 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:16:59.222Z] page_finished poolKey=cap_9 attachedViewId=9 count=1 url=http://10.0.2.2:8765/page/cap_9
+[2026-12-12T05:16:59.327Z] token poolKey=cap_9 status=ok raw="tok-cap_9-10-ae7c4dc3" value=tok-cap_9-10-ae7c4dc3
+[2026-12-12T05:16:59.329Z] PROBE_C_CREATED idx=9 poolKey=cap_9 loaded=true token=tok-cap_9-10-ae7c4dc3
+[2026-12-12T05:16:59.335Z] detach_window viewId=9 poolKey=cap_9
+[2026-12-12T05:16:59.336Z] dispose viewId=9 poolKey=cap_9 renderProcessGone=false
+[2026-12-12T05:16:59.832Z] rss label=after_hide_9 vmRssKb=355412 rssAnonKb=149584 rssFileKb=188676 vmSizeKb=41273656 poolEntries=10 hiddenCount=10
+[2026-12-12T05:16:59.852Z] create viewId=10 poolKey=cap_10 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:16:59.869Z] attach viewId=10 poolKey=cap_10 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:17:00.392Z] page_finished poolKey=cap_10 attachedViewId=10 count=1 url=http://10.0.2.2:8765/page/cap_10
+[2026-12-12T05:17:00.509Z] token poolKey=cap_10 status=ok raw="tok-cap_10-11-8a785c64" value=tok-cap_10-11-8a785c64
+[2026-12-12T05:17:00.511Z] PROBE_C_CREATED idx=10 poolKey=cap_10 loaded=true token=tok-cap_10-11-8a785c64
+[2026-12-12T05:17:00.518Z] detach_window viewId=10 poolKey=cap_10
+[2026-12-12T05:17:00.520Z] dispose viewId=10 poolKey=cap_10 renderProcessGone=false
+[2026-12-12T05:17:01.015Z] rss label=after_hide_10 vmRssKb=357076 rssAnonKb=151248 rssFileKb=188676 vmSizeKb=41273684 poolEntries=11 hiddenCount=11
+[2026-12-12T05:17:01.035Z] create viewId=11 poolKey=cap_11 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:17:01.054Z] attach viewId=11 poolKey=cap_11 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:17:01.576Z] page_finished poolKey=cap_11 attachedViewId=11 count=1 url=http://10.0.2.2:8765/page/cap_11
+[2026-12-12T05:17:01.668Z] token poolKey=cap_11 status=ok raw="tok-cap_11-12-c973d4b8" value=tok-cap_11-12-c973d4b8
+[2026-12-12T05:17:01.671Z] PROBE_C_CREATED idx=11 poolKey=cap_11 loaded=true token=tok-cap_11-12-c973d4b8
+[2026-12-12T05:17:01.685Z] detach_window viewId=11 poolKey=cap_11
+[2026-12-12T05:17:01.686Z] dispose viewId=11 poolKey=cap_11 renderProcessGone=false
+[2026-12-12T05:17:02.175Z] rss label=after_hide_11 vmRssKb=358092 rssAnonKb=152264 rssFileKb=188676 vmSizeKb=41273712 poolEntries=12 hiddenCount=12
+[2026-12-12T05:17:02.185Z] create viewId=12 poolKey=cap_12 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:17:02.205Z] attach viewId=12 poolKey=cap_12 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:17:02.726Z] page_finished poolKey=cap_12 attachedViewId=12 count=1 url=http://10.0.2.2:8765/page/cap_12
+[2026-12-12T05:17:02.845Z] token poolKey=cap_12 status=ok raw="tok-cap_12-13-500150cd" value=tok-cap_12-13-500150cd
+[2026-12-12T05:17:02.847Z] PROBE_C_CREATED idx=12 poolKey=cap_12 loaded=true token=tok-cap_12-13-500150cd
+[2026-12-12T05:17:02.852Z] detach_window viewId=12 poolKey=cap_12
+[2026-12-12T05:17:02.853Z] dispose viewId=12 poolKey=cap_12 renderProcessGone=false
+[2026-12-12T05:17:03.350Z] rss label=after_hide_12 vmRssKb=358720 rssAnonKb=152892 rssFileKb=188676 vmSizeKb=41273740 poolEntries=13 hiddenCount=13
+[2026-12-12T05:17:03.369Z] create viewId=13 poolKey=cap_13 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:17:03.386Z] attach viewId=13 poolKey=cap_13 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:17:03.907Z] page_finished poolKey=cap_13 attachedViewId=13 count=1 url=http://10.0.2.2:8765/page/cap_13
+[2026-12-12T05:17:04.026Z] token poolKey=cap_13 status=ok raw="tok-cap_13-14-e560c167" value=tok-cap_13-14-e560c167
+[2026-12-12T05:17:04.028Z] PROBE_C_CREATED idx=13 poolKey=cap_13 loaded=true token=tok-cap_13-14-e560c167
+[2026-12-12T05:17:04.036Z] detach_window viewId=13 poolKey=cap_13
+[2026-12-12T05:17:04.037Z] dispose viewId=13 poolKey=cap_13 renderProcessGone=false
+[2026-12-12T05:17:04.531Z] rss label=after_hide_13 vmRssKb=359856 rssAnonKb=153900 rssFileKb=188676 vmSizeKb=41273768 poolEntries=14 hiddenCount=14
+[2026-12-12T05:17:04.552Z] create viewId=14 poolKey=cap_14 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:17:04.567Z] attach viewId=14 poolKey=cap_14 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:17:05.088Z] page_finished poolKey=cap_14 attachedViewId=14 count=1 url=http://10.0.2.2:8765/page/cap_14
+[2026-12-12T05:17:05.204Z] token poolKey=cap_14 status=ok raw="tok-cap_14-15-975507c4" value=tok-cap_14-15-975507c4
+[2026-12-12T05:17:05.205Z] PROBE_C_CREATED idx=14 poolKey=cap_14 loaded=true token=tok-cap_14-15-975507c4
+[2026-12-12T05:17:05.218Z] detach_window viewId=14 poolKey=cap_14
+[2026-12-12T05:17:05.220Z] dispose viewId=14 poolKey=cap_14 renderProcessGone=false
+[2026-12-12T05:17:05.709Z] rss label=after_hide_14 vmRssKb=360752 rssAnonKb=154796 rssFileKb=188676 vmSizeKb=41273796 poolEntries=15 hiddenCount=15
+[2026-12-12T05:17:05.719Z] create viewId=15 poolKey=cap_15 reused=false contextClass=android.content.MutableContextWrapper isMutableContextWrapper=true contextChain=android.content.MutableContextWrapper -> sh.tunn.probe.probe_app.MainActivity -> android.app.ContextImpl
+[2026-12-12T05:17:05.737Z] attach viewId=15 poolKey=cap_15 containerClass=android.widget.FrameLayout parentChain=io.flutter.plugin.platform.PlatformViewWrapper -> io.flutter.embedding.android.FlutterView -> android.widget.FrameLayout -> android.widget.LinearLayout -> com.android.internal.policy.DecorView -> android.view.ViewRootImpl
+[2026-12-12T05:17:06.259Z] page_finished poolKey=cap_15 attachedViewId=15 count=1 url=http://10.0.2.2:8765/page/cap_15
+[2026-12-12T05:17:06.375Z] token poolKey=cap_15 status=ok raw="tok-cap_15-16-c53c31bb" value=tok-cap_15-16-c53c31bb
+[2026-12-12T05:17:06.377Z] PROBE_C_CREATED idx=15 poolKey=cap_15 loaded=true token=tok-cap_15-16-c53c31bb
+[2026-12-12T05:17:06.383Z] detach_window viewId=15 poolKey=cap_15
+[2026-12-12T05:17:06.384Z] dispose viewId=15 poolKey=cap_15 renderProcessGone=false
+[2026-12-12T05:17:06.403Z] evict poolKey=cap_0 reason=cap cap=15 remainingHidden=15 totalEntries=15
+[2026-12-12T05:17:06.880Z] rss label=after_hide_15 vmRssKb=362540 rssAnonKb=156200 rssFileKb=189060 vmSizeKb=41273816 poolEntries=15 hiddenCount=15
+[2026-12-12T05:17:06.891Z] PROBE_C_POOL_SUMMARY cap=15 aliveCount=15 hiddenCount=15 destroyedKeys=[cap_0] aliveKeys=[cap_1, cap_2, cap_3, cap_4, cap_5, cap_6, cap_7, cap_8, cap_9, cap_10, cap_11, cap_12, cap_13, cap_14, cap_15]
+[2026-12-12T05:17:06.898Z] token poolKey=cap_1 status=ok raw="tok-cap_1-2-f2601fa7" value=tok-cap_1-2-f2601fa7
+[2026-12-12T05:17:06.900Z] token poolKey=cap_15 status=ok raw="tok-cap_15-16-c53c31bb" value=tok-cap_15-16-c53c31bb
+[2026-12-12T05:17:06.902Z] PROBE_C_VERIFY cap0Exists=false cap0Destroyed=true cap1EvalStatus=ok cap1TokenMatch=true cap15EvalStatus=ok cap15TokenMatch=true
+[2026-12-12T05:17:06.904Z] rss label=final_after_verify vmRssKb=359484 rssAnonKb=153144 rssFileKb=189060 vmSizeKb=41273636 poolEntries=15 hiddenCount=15
+[2026-12-12T05:17:06.905Z] PROBE_C_END
+[2026-12-12T05:17:06.906Z] DONE probe=C status=ok
+
+================ HTTP SERVER REQUEST LOG ================
+[2026-12-12T05:16:48.467701Z] GET /page/cap_0 seq=1 path_gets=1 token=tok-cap_0-1-c385b604
+[2026-12-12T05:16:48.678340Z] GET /favicon.ico status=404
+[2026-12-12T05:16:51.113604Z] GET /page/cap_1 seq=2 path_gets=1 token=tok-cap_1-2-f2601fa7
+[2026-12-12T05:16:51.218265Z] GET /favicon.ico status=404
+[2026-12-12T05:16:51.927691Z] GET /page/cap_2 seq=3 path_gets=1 token=tok-cap_2-3-7818c6c5
+[2026-12-12T05:16:52.603795Z] GET /favicon.ico status=404
+[2026-12-12T05:16:53.316702Z] GET /page/cap_3 seq=4 path_gets=1 token=tok-cap_3-4-8b546dd7
+[2026-12-12T05:16:54.029755Z] GET /favicon.ico status=404
+[2026-12-12T05:16:55.553738Z] GET /page/cap_4 seq=5 path_gets=1 token=tok-cap_4-5-4ecc19cd
+[2026-12-12T05:16:56.182416Z] GET /favicon.ico status=404
+[2026-12-12T05:16:56.734892Z] GET /page/cap_5 seq=6 path_gets=1 token=tok-cap_5-6-e911c026
+[2026-12-12T05:16:56.988663Z] GET /favicon.ico status=404
+[2026-12-12T05:16:57.617566Z] GET /page/cap_6 seq=7 path_gets=1 token=tok-cap_6-7-afcbef2f
+[2026-12-12T05:16:57.711843Z] GET /favicon.ico status=404
+[2026-12-12T05:16:58.367563Z] GET /page/cap_7 seq=8 path_gets=1 token=tok-cap_7-8-8328747b
+[2026-12-12T05:16:58.468873Z] GET /favicon.ico status=404
+[2026-12-12T05:16:59.117119Z] GET /page/cap_8 seq=9 path_gets=1 token=tok-cap_8-9-ab0fb2b8
+[2026-12-12T05:16:59.184776Z] GET /favicon.ico status=404
+[2026-12-12T05:16:59.850180Z] GET /page/cap_9 seq=10 path_gets=1 token=tok-cap_9-10-ae7c4dc3
+[2026-12-12T05:16:59.931892Z] GET /favicon.ico status=404
+[2026-12-12T05:17:00.582397Z] GET /page/cap_10 seq=11 path_gets=1 token=tok-cap_10-11-8a785c64
+[2026-12-12T05:17:01.100671Z] GET /favicon.ico status=404
+[2026-12-12T05:17:01.766010Z] GET /page/cap_11 seq=12 path_gets=1 token=tok-cap_11-12-c973d4b8
+[2026-12-12T05:17:02.285008Z] GET /favicon.ico status=404
+[2026-12-12T05:17:02.916772Z] GET /page/cap_12 seq=13 path_gets=1 token=tok-cap_12-13-500150cd
+[2026-12-12T05:17:03.434532Z] GET /favicon.ico status=404
+[2026-12-12T05:17:04.097391Z] GET /page/cap_13 seq=14 path_gets=1 token=tok-cap_13-14-e560c167
+[2026-12-12T05:17:04.616052Z] GET /favicon.ico status=404
+[2026-12-12T05:17:05.279656Z] GET /page/cap_14 seq=15 path_gets=1 token=tok-cap_14-15-975507c4
+[2026-12-12T05:17:05.796575Z] GET /favicon.ico status=404
+[2026-12-12T05:17:06.448933Z] GET /page/cap_15 seq=16 path_gets=1 token=tok-cap_15-16-c53c31bb
+[2026-12-12T05:17:06.967960Z] GET /favicon.ico status=404
+================ HTTP SERVER STATS ================
+{
+  "total_document_gets": 16,
+  "path_counts": {
+    "/page/cap_0": 1,
+    "/page/cap_1": 1,
+    "/page/cap_2": 1,
+    "/page/cap_3": 1,
+    "/page/cap_4": 1,
+    "/page/cap_5": 1,
+    "/page/cap_6": 1,
+    "/page/cap_7": 1,
+    "/page/cap_8": 1,
+    "/page/cap_9": 1,
+    "/page/cap_10": 1,
+    "/page/cap_11": 1,
+    "/page/cap_12": 1,
+    "/page/cap_13": 1,
+    "/page/cap_14": 1,
+    "/page/cap_15": 1
+  }
+}
 ```
 
-Selected per-view RSS and eviction lines from `probe_C_results.log`:
-
-```text
-[2026-12-12T04:43:02.872Z] START probe=C server=http://10.0.2.2:8765 idleSec=65 cap=15
-[2026-12-12T04:43:02.897Z] PROBE_C_START cap=15 totalViews=16
-[2026-12-12T04:43:02.922Z] rss label=baseline_before_views vmRssKb=350784 rssAnonKb=146944 rssFileKb=187328 vmSizeKb=41208176 poolEntries=0 hiddenCount=0
-[2026-12-12T04:43:08.228Z] rss label=after_hide_0 vmRssKb=358136 rssAnonKb=152120 rssFileKb=189120 vmSizeKb=41214032 poolEntries=1 hiddenCount=1
-[2026-12-12T04:43:09.537Z] rss label=after_hide_1 vmRssKb=359256 rssAnonKb=153112 rssFileKb=189120 vmSizeKb=41211820 poolEntries=2 hiddenCount=2
-[2026-12-12T04:43:11.019Z] rss label=after_hide_2 vmRssKb=360752 rssAnonKb=154608 rssFileKb=189120 vmSizeKb=41211848 poolEntries=3 hiddenCount=3
-[2026-12-12T04:43:12.168Z] rss label=after_hide_3 vmRssKb=361728 rssAnonKb=155456 rssFileKb=189120 vmSizeKb=41210740 poolEntries=4 hiddenCount=4
-[2026-12-12T04:43:13.344Z] rss label=after_hide_4 vmRssKb=360340 rssAnonKb=153812 rssFileKb=189120 vmSizeKb=41210628 poolEntries=5 hiddenCount=5
-[2026-12-12T04:43:14.520Z] rss label=after_hide_5 vmRssKb=361236 rssAnonKb=154580 rssFileKb=189120 vmSizeKb=41210656 poolEntries=6 hiddenCount=6
-[2026-12-12T04:43:15.401Z] rss label=after_hide_6 vmRssKb=362172 rssAnonKb=155388 rssFileKb=189120 vmSizeKb=41210684 poolEntries=7 hiddenCount=7
-[2026-12-12T04:43:16.173Z] rss label=after_hide_7 vmRssKb=362940 rssAnonKb=156156 rssFileKb=189120 vmSizeKb=41210712 poolEntries=8 hiddenCount=8
-[2026-12-12T04:43:16.894Z] rss label=after_hide_8 vmRssKb=363812 rssAnonKb=157028 rssFileKb=189120 vmSizeKb=41210740 poolEntries=9 hiddenCount=9
-[2026-12-12T04:43:17.668Z] rss label=after_hide_9 vmRssKb=364708 rssAnonKb=157924 rssFileKb=189120 vmSizeKb=41210768 poolEntries=10 hiddenCount=10
-[2026-12-12T04:43:18.476Z] rss label=after_hide_10 vmRssKb=366628 rssAnonKb=159716 rssFileKb=189120 vmSizeKb=41210796 poolEntries=11 hiddenCount=11
-[2026-12-12T04:43:19.659Z] rss label=after_hide_11 vmRssKb=367524 rssAnonKb=160612 rssFileKb=189120 vmSizeKb=41210824 poolEntries=12 hiddenCount=12
-[2026-12-12T04:43:20.843Z] rss label=after_hide_12 vmRssKb=368304 rssAnonKb=161264 rssFileKb=189120 vmSizeKb=41210852 poolEntries=13 hiddenCount=13
-[2026-12-12T04:43:22.023Z] rss label=after_hide_13 vmRssKb=365684 rssAnonKb=158644 rssFileKb=189120 vmSizeKb=41210700 poolEntries=14 hiddenCount=14
-[2026-12-12T04:43:23.185Z] rss label=after_hide_14 vmRssKb=366704 rssAnonKb=159664 rssFileKb=189120 vmSizeKb=41210728 poolEntries=15 hiddenCount=15
-[2026-12-12T04:43:23.864Z] detach_window viewId=15 poolKey=cap_15
-[2026-12-12T04:43:23.865Z] dispose viewId=15 poolKey=cap_15 renderProcessGone=false
-[2026-12-12T04:43:23.904Z] evict poolKey=cap_0 reason=cap cap=15 remainingHidden=15 totalEntries=15
-[2026-12-12T04:43:24.359Z] rss label=after_hide_15 vmRssKb=367448 rssAnonKb=160280 rssFileKb=189120 vmSizeKb=41210748 poolEntries=15 hiddenCount=15
-[2026-12-12T04:43:24.365Z] PROBE_C_POOL_SUMMARY cap=15 aliveCount=15 hiddenCount=15 destroyedKeys=[cap_0] aliveKeys=[cap_1, cap_2, cap_3, cap_4, cap_5, cap_6, cap_7, cap_8, cap_9, cap_10, cap_11, cap_12, cap_13, cap_14, cap_15]
-[2026-12-12T04:43:24.368Z] token poolKey=cap_1 status=ok raw="tok-cap_1-3-08a421a7" value=tok-cap_1-3-08a421a7
-[2026-12-12T04:43:24.370Z] token poolKey=cap_15 status=ok raw="tok-cap_15-17-2d2d2923" value=tok-cap_15-17-2d2d2923
-[2026-12-12T04:43:24.371Z] PROBE_C_VERIFY cap0Exists=false cap0Destroyed=true cap1EvalStatus=ok cap1TokenMatch=true cap15EvalStatus=ok cap15TokenMatch=true
-[2026-12-12T04:43:24.373Z] rss label=final_after_verify vmRssKb=367832 rssAnonKb=160664 rssFileKb=189120 vmSizeKb=41210768 poolEntries=15 hiddenCount=15
-[2026-12-12T04:43:24.374Z] PROBE_C_END
-[2026-12-12T04:43:24.375Z] DONE probe=C status=ok
-```
-
-*(Note: in the Probe C HTTP server log, `/page/cap_0` recorded 2 GETs because cold-start activity launch timed out once at `04:42:59` before `START probe=C` / `resetPool` ran at `04:43:02.872Z`; `cap_1..cap_15` each recorded exactly 1 GET.)*
+This clean re-run (`Status: ok`, `LaunchState: COLD`, `TotalTime: 11058`) recorded exactly one document GET per path (`/page/cap_0` `seq=1` … `/page/cap_15` `seq=16`, `path_gets=1` each, `total_document_gets: 16`) with no document GET before `START probe=C` (`05:16:42.601Z`), confirming the baseline was taken with zero WebViews ever created in that app process. Reconciling with the earlier round-1 run: in this clean run, baseline `rssFileKb` is `127,164 kB` (WebView APK/native libraries not yet mapped) and jumps to `188,548 kB` after the first WebView (`+61,384 kB` file-backed out of the `+77,488 kB` first-view total delta), directly demonstrating the one-time WebView/Chromium bootstrap; in round 1, the baseline already read `rssFileKb=187,328 kB` because its timed-out cold start had already loaded `/page/cap_0`, which is why round 1's first-view delta appeared to be only `+7,352 kB`.
 
 ## Verdict: VALIDATED
 
@@ -373,11 +539,11 @@ Selected per-view RSS and eviction lines from `probe_C_results.log`:
 1. **Zero-reload re-parenting across `PlatformView` lifecycles**: Removing a `WebView` from its `PlatformView` container on `dispose()` and adding it to a new `PlatformView`'s container on a subsequent `create()` with a new `viewId` preserves the live DOM/JS instance with zero network reloads, both immediately and after ≥60s detached.
 2. **TLHC + `MutableContextWrapper` re-pointing**: Flutter 3.50.2 `AndroidView` uses Texture-Layer Hybrid Composition (`PlatformViewWrapper`) and passes a `MutableContextWrapper` to `PlatformViewFactory.create()`. Wrapping the pooled `WebView` in a `MutableContextWrapper` and updating `baseContext` on re-attach works cleanly across `PlatformView` recreations.
 3. **Detached `onRenderProcessGone` delivery**: Android delivers `WebViewClient.onRenderProcessGone` to a detached/pooled `WebView` immediately when the sandboxed renderer is killed (with `didCrash=false` for external/LMK SIGKILL). Keeping the `WebViewClient` bound to the pooled entry (not the ephemeral `PlatformView` wrapper) lets the pool mark the entry dead immediately and recreate+reload it cleanly on reopen without ever showing a silent blank view or crashing the host app.
-4. **Native FIFO eviction of oldest hidden views**: Calling `stopLoading()` + `destroy()` on the evicted `WebView` genuinely releases the native `WebView` object (`dumpsys meminfo` confirms `WebViews: 15`) and keeps app-process RSS bounded (`~612 kB/view` incremental for minimal pages).
+4. **Native FIFO eviction of oldest hidden views**: Calling `stopLoading()` + `destroy()` on the evicted `WebView` genuinely releases the native `WebView` object (`dumpsys meminfo` confirms `WebViews: 15`) and keeps app-process RSS bounded (`~943 kB/view` incremental for minimal pages).
 
 ### What the implementation MUST STILL NOT assume
 
-1. **Shared renderer memory is outside the app process**: All pooled `WebView`s share Android WebView's sandboxed renderer process (`com.google.android.webview:sandboxed_process0:...`, `172 MB` RSS even for 15 tiny HTML pages). Heavy real-world web apps will grow the sandboxed renderer RSS far more than the `~612 kB/view` app-process delta measured here; a renderer LMK kill will terminate **all** pooled views sharing that renderer at once.
+1. **Shared renderer memory is outside the app process**: All pooled `WebView`s share Android WebView's sandboxed Chromium renderer, which is a **separate process** (`com.google.android.webview:sandboxed_process0:...`, `~171 MB` / `171,032 kB` RSS even for 15 tiny HTML pages) whose RSS is **not** part of the app-process delta. Heavy real-world web apps will grow the sandboxed renderer RSS far more than the `~943 kB/view` app-process delta measured here; a renderer LMK kill will terminate **all** pooled views sharing that renderer at once.
 2. **Do not rely on `evaluateJavascript` throwing on a dead renderer**: After renderer death, `evaluateJavascript` returned `raw=null` rather than throwing or timing out. Always gate liveness on `onRenderProcessGone` (stored on the pool entry) rather than treating a non-throwing `evaluateJavascript` as alive.
 3. **Do not assume a single `Activity` lifetime**: While this spike tested re-parenting within a single `MainActivity` instance, an Android configuration change or Activity recreation requires updating the `MutableContextWrapper.baseContext` (and clearing/destroying the pool if the FlutterEngine is torn down).
 4. **No assumption about OS background freezing**: Probe A tested 65s detached while the app remained in the foreground; long OS backgrounding or Doze may still trigger LMK kills of the sandboxed renderer, which is why the `onRenderProcessGone` → recreate-on-reopen path validated in Probe B is mandatory.
