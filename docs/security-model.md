@@ -2,7 +2,7 @@
 
 This document describes the security architecture, cryptographic primitives, trust
 boundaries, and known limitations of `tunn.sh`. Every claim below maps directly
-to the implementation in this repository; see [Verify It Yourself](#5-verify-it-yourself-code-map)
+to the implementation in this repository; see [Verify It Yourself](#6-verify-it-yourself-code-map)
 at the end for exact file paths.
 
 ---
@@ -239,7 +239,44 @@ We prefer to be explicit about where trust still exists today:
 
 ---
 
-## 5. Verify It Yourself (Code Map)
+## 5. Post-Quantum Readiness & Migration Path
+
+`tunn.sh` separates **session confidentiality** (which is exposed to
+harvest-now-decrypt-later attacks today) from **identity signatures** (where
+forgery requires a live cryptographically relevant quantum computer, **but**
+long-lived trust anchors still require early migration planning because client
+rollouts and old-key retirement take time):
+
+- **Key exchange (already hybrid PQ on the wire):**
+  - Outer **QUIC / `:443` TLS 1.3** links (Go `crypto/tls`) negotiate hybrid
+    **`X25519MLKEM768`** by default.
+  - Inner **SSH** sessions negotiate hybrid **`mlkem768x25519-sha256`** when
+    connecting from OpenSSH 9.9+ to the node's embedded `sshd`
+    (`golang.org/x/crypto/ssh`).
+  - **E2EE push alerts** (`tunn-alert-v1`) currently wrap DEKs with classical
+    X25519; because envelopes are explicitly versioned, they can migrate
+    cleanly to a hybrid `X25519 + ML-KEM-768` envelope (`tunn-alert-v2`) once
+    mobile crypto toolchains standardize it.
+- **Identity & signatures (tracking OpenSSH + TLS 1.3 / QUIC):**
+  - CLI SSH authentication accepts standard OpenSSH `authorized_keys` rather
+    than locking callers to a custom format.
+  - Today, node host keys (`host_ed25519`), QUIC leaf-certificate pinning
+    (`pinTLS`), app device pairing, and push alert signatures reuse Ed25519 so
+    a single host identity covers both inner SSH and outer QUIC.
+  - Upstream support for **ML-DSA** and hybrid/composite signatures (such as
+    **Ed25519 + ML-DSA**) is actively landing across Go `crypto/tls` and
+    OpenSSH; once `golang.org/x/crypto/ssh` and TLS 1.3 / QUIC converge on a
+    shared standard algorithm that preserves unified SSH + QUIC node identity,
+    `tunn.sh` will adopt it.
+  - Because rotating long-lived trust anchors across deployed clients has a
+    long tail, migration readiness prioritizes **multi-key room membership**,
+    **host-key rotation**, and explicit **legacy-key retirement/lockout**—and
+    any future long-lived configuration or binary signing roots should adopt
+    hybrid PQ signatures from the start.
+
+---
+
+## 6. Verify It Yourself (Code Map)
 
 | Security Property | Source Files |
 | --- | --- |
