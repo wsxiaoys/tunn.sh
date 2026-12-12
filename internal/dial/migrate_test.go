@@ -456,3 +456,56 @@ func TestTeardownUDPCleansUpRetiredTransports(t *testing.T) {
 		t.Fatal("retired socket was not closed by shutdownUDP")
 	}
 }
+
+// TestActiveMigrateGateRejectReturnsMeasuredProbeRTT verifies that when
+// tryActiveMigrateGate rejects a path via its RTT gate, it returns the
+// measured probeRTT (> 0) alongside ok=false so callers log the real RTT
+// rather than 0s.
+func TestActiveMigrateGateRejectReturnsMeasuredProbeRTT(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+
+	r := &runner{
+		cfg: Config{
+			Log:                  io.Discard,
+			ActiveMigrateTimeout: 2 * time.Second,
+		},
+		udpTransport: udpTransport{
+			newSocket: func() (net.PacketConn, error) {
+				return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			},
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+	defer r.shutdownUDP()
+
+	pub := key.Public().(ed25519.PublicKey)
+	qconn, err := r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}, pinTLSDirect(pub, newToken(), 0), quicConfig())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer qconn.CloseWithError(0, "")
+
+	r.setPathTier(pathDirect)
+	r.setActiveDirect(&winner{kind: "direct", rw: &quicPipe{conn: qconn}})
+
+	var seenRTT time.Duration
+	gotRTT, ok := r.tryActiveMigrateGate(ctx, func(probeRTT time.Duration) bool {
+		seenRTT = probeRTT
+		return false
+	})
+	if ok {
+		t.Fatal("tryActiveMigrateGate returned ok=true despite rejecting gate")
+	}
+	if seenRTT <= 0 {
+		t.Fatalf("gate observed probeRTT = %s, want > 0", seenRTT)
+	}
+	if gotRTT != seenRTT {
+		t.Fatalf("tryActiveMigrateGate returned probeRTT = %s, want %s", gotRTT, seenRTT)
+	}
+}

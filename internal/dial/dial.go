@@ -263,6 +263,7 @@ type Config struct {
 	learnPeer       func(ctx context.Context) (peer, error)
 	startRelayFn    func(ctx context.Context, ch chan<- *winner)
 	hasPublicV6     func() bool
+	hasLocalV6      func() bool
 	mdnsTransports  []mdns.Transport
 	now             func() time.Time
 	newTimer        func(time.Duration) (<-chan time.Time, func() bool)
@@ -318,7 +319,7 @@ func Run(ctx context.Context, cfg Config) error {
 		port:         port,
 		upgradeKick:  make(chan struct{}, 1),
 		degradeWake:  make(chan struct{}, 1),
-		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6},
+		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
 	}
 	return r.run(ctx)
 }

@@ -586,7 +586,8 @@ func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
 			routeKinds = append(routeKinds, rt.Kind)
 			mu.Unlock()
 		},
-		newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+		newSocket:   func() (net.PacketConn, error) { return callerEP, nil },
+		hasPublicV6: func() bool { return true },
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{
 				wan:     false, // IPv4 symmetric NAT disables IPv4 srflx punching
@@ -777,7 +778,8 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 					}
 				}
 			},
-			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			newSocket:   func() (net.PacketConn, error) { return callerEP, nil },
+			hasPublicV6: func() bool { return true },
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					wan:     false, // IPv4 symmetric NAT disables IPv4 srflx punching

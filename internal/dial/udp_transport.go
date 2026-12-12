@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -104,6 +105,7 @@ func (b udpBundle) abort() {
 type udpTransport struct {
 	udpMu       sync.RWMutex
 	udpShutdown bool
+	udpDead     atomic.Bool
 	pc          net.PacketConn
 	stunPC      *stun.ChanConn
 	stunCh      chan stun.Datagram
@@ -120,6 +122,7 @@ type udpTransport struct {
 	// Test seams copied from the owner's config at construction.
 	newSocket   func() (net.PacketConn, error)
 	hasPublicV6 func() bool
+	hasLocalV6  func() bool
 }
 
 // bind returns the caller's local UDP socket: the shared transport for STUN,
@@ -145,6 +148,7 @@ func (u *udpTransport) installLocked(b udpBundle) {
 	u.udpCtx = b.ctx
 	u.udpCancel = b.cancel
 	u.srflxAlt = nil
+	u.udpDead.Store(false)
 }
 
 // initUDP binds a local UDP socket, installs quic.Transport + STUN channel
@@ -208,6 +212,7 @@ func (u *udpTransport) teardownUDP(markShutdown bool) {
 	u.stunCh = nil
 	u.retired = nil
 	u.srflxAlt = nil
+	u.udpDead.Store(false)
 	u.udpMu.Unlock()
 
 	if cancel != nil {
@@ -320,6 +325,12 @@ func (u *udpTransport) quicTransport() *quic.Transport {
 	return tr
 }
 
+// transportDead reports whether the active QUIC UDP transport is absent or
+// has asynchronously closed (e.g. OS socket invalidation / ENOTCONN).
+func (u *udpTransport) transportDead() bool {
+	return u.udpDead.Load() || u.quicTransport() == nil
+}
+
 func (u *udpTransport) stunChanConn() *stun.ChanConn {
 	u.udpMu.RLock()
 	sp := u.stunPC
@@ -362,6 +373,13 @@ func (u *udpTransport) readNonQUIC(ctx context.Context, tr *quic.Transport, stun
 	for {
 		n, addr, err := tr.ReadNonQUICPacket(ctx, buf)
 		if err != nil {
+			if ctx.Err() == nil {
+				u.udpMu.RLock()
+				if u.tr == tr {
+					u.udpDead.Store(true)
+				}
+				u.udpMu.RUnlock()
+			}
 			return
 		}
 		b := buf[:n]
@@ -392,6 +410,68 @@ func (u *udpTransport) hasPublicIPv6() bool {
 		return u.hasPublicV6()
 	}
 	return netiface.HasPublicIPv6(netiface.List())
+}
+
+// hasLocalIPv6 reports whether the local host has any non-loopback IPv6
+// interface address (ULA or global unicast) capable of routing private/ULA
+// IPv6 candidates.
+func (u *udpTransport) hasLocalIPv6() bool {
+	if u.hasLocalV6 != nil {
+		return u.hasLocalV6()
+	}
+	if u.hasPublicV6 != nil && u.hasPublicV6() {
+		return true
+	}
+	for _, a := range netiface.List() {
+		if a.IP.Unmap().Is6() {
+			return true
+		}
+	}
+	return false
+}
+
+// canRouteCandidate reports whether the local host can plausibly route c.
+// IPv4, non-IP hosts, and loopback IPv6 (::1) are always allowed. Global
+// unicast IPv6 requires hasPublicIPv6(); private/ULA or link-local IPv6
+// requires hasLocalIPv6().
+func (u *udpTransport) canRouteCandidate(c proto.Candidate) bool {
+	ip, err := netip.ParseAddr(c.Host)
+	if err != nil {
+		return true
+	}
+	ip = ip.Unmap()
+	if !ip.Is6() || ip.IsLoopback() {
+		return true
+	}
+	if netiface.IsPublic(ip) {
+		return u.hasPublicIPv6()
+	}
+	return u.hasLocalIPv6()
+}
+
+// filterRoutableCandidates drops candidates the local host cannot route (e.g.
+// IPv6 candidates on an IPv4-only host) while preserving input order.
+func (u *udpTransport) filterRoutableCandidates(cands []proto.Candidate) []proto.Candidate {
+	if len(cands) == 0 {
+		return cands
+	}
+	var out []proto.Candidate
+	for i, c := range cands {
+		if !u.canRouteCandidate(c) {
+			if out == nil {
+				out = make([]proto.Candidate, 0, len(cands)-1)
+				out = append(out, cands[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, c)
+		}
+	}
+	if out == nil {
+		return cands
+	}
+	return out
 }
 
 func disabledStun(s string) bool { return s == "" || s == "off" }
@@ -545,6 +625,7 @@ func (u *udpTransport) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Co
 // opens while the peer does the same. Used for WAN candidates and in-room peer
 // relays.
 func (u *udpTransport) spray(ctx context.Context, cands []proto.Candidate, token string, dur time.Duration) {
+	cands = u.filterRoutableCandidates(cands)
 	tr := u.quicTransport()
 	if u.packetConn() == nil || tr == nil || len(cands) == 0 {
 		return

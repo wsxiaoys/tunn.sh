@@ -38,9 +38,16 @@ const (
 	// DirectDowngradeMinGain is the minimum RTT improvement required to
 	// downgrade an RTT-only-degraded direct path.
 	DirectDowngradeMinGain = 100 * time.Millisecond
-	// DirectDowngradeMaxRatio requires an RTT-only downgrade candidate to be
-	// at least 2x faster (candRTT*2 <= directRTT) to prevent oscillation.
-	DirectDowngradeMaxRatio = 2
+	// DirectDowngradeMaxCandRTT caps the candidate relay/peer-relay RTT
+	// allowed for an active downgrade: high enough to admit healthy
+	// trans-oceanic relays (300–450ms) when direct degrades severely, while
+	// still rejecting genuinely slow or broken relays (>= 500ms).
+	DirectDowngradeMaxCandRTT = DirectDegradeHardRTT
+	// DirectDowngradeRatioNum and DirectDowngradeRatioDen require an RTT-only
+	// downgrade candidate to be at least 1.5x faster
+	// (candRTT*3 <= directRTT*2) to prevent oscillation.
+	DirectDowngradeRatioNum = 3
+	DirectDowngradeRatioDen = 2
 	// DirectRecoverRTTCeiling caps the REATTACH RTT allowed when recovering back
 	// to direct after a degradation downgrade.
 	DirectRecoverRTTCeiling = 240 * time.Millisecond
@@ -473,13 +480,13 @@ func (r *runner) confirmDirectDegradation(ctx context.Context, cl *resume.Client
 // acceptDowngrade decides whether a candidate relay/peer-relay with end-to-end
 // REATTACH RTT candRTT is materially better than the degraded direct link.
 func acceptDowngrade(info directDegradeInfo, candRTT time.Duration) bool {
-	if candRTT <= 0 || candRTT >= DirectDegradeRTTThreshold {
+	if candRTT <= 0 || candRTT >= DirectDowngradeMaxCandRTT {
 		return false
 	}
 	if info.lossDegraded {
 		return candRTT <= info.rtt || (candRTT <= 150*time.Millisecond && candRTT <= info.rtt+50*time.Millisecond)
 	}
-	return info.rtt-candRTT >= DirectDowngradeMinGain && candRTT*DirectDowngradeMaxRatio <= info.rtt
+	return info.rtt-candRTT >= DirectDowngradeMinGain && candRTT*DirectDowngradeRatioNum <= info.rtt*DirectDowngradeRatioDen
 }
 
 // acceptDirectRecoveryPolicy decides whether a direct candidate after a
@@ -502,7 +509,7 @@ func acceptDirectRecoveryPolicy(
 		return false
 	}
 	if degraded.rtt > 0 && (!degraded.lossDegraded || degraded.rtt >= DirectDegradeRTTThreshold) {
-		if degraded.rtt-reattachRTT < DirectDowngradeMinGain && reattachRTT*DirectDowngradeMaxRatio > degraded.rtt {
+		if degraded.rtt-reattachRTT < DirectDowngradeMinGain && reattachRTT*DirectDowngradeRatioNum > degraded.rtt*DirectDowngradeRatioDen {
 			return false
 		}
 	}
