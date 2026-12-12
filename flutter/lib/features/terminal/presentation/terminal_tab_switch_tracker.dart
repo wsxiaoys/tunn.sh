@@ -96,15 +96,20 @@ class TerminalTabSwitchTracker {
     final resolvedAlertState = resolvedSnippet == null
         ? null
         : previewAlertState;
+    final sameTarget = _switchingTabId == tabId;
+    final ignoreInFlightReset =
+        (_awaitingSwitchRedraw && _expectSwitchReset && !_sawSwitchReset) ||
+        (!sameTarget && _switchingTabId != null) ||
+        (sameTarget && _ignoreInFlightReset);
     final switchChanged =
-        _switchingTabId != tabId ||
+        !sameTarget ||
         _switchingTabTitle != resolvedTitle ||
         _isCreatingTab ||
         _switchingPreviewSnippet != resolvedSnippet ||
         _switchingPreviewTimestamp != resolvedTimestamp ||
         _switchingPreviewAlertState != resolvedAlertState ||
         _awaitingSwitchRedraw;
-    if (_switchingTabId != tabId || _switchStopwatch == null) {
+    if (!sameTarget || _switchStopwatch == null) {
       _switchStopwatch = Stopwatch()..start();
     }
     _switchingTabId = tabId;
@@ -119,7 +124,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
-    _ignoreInFlightReset = false;
+    _ignoreInFlightReset = ignoreInFlightReset;
     _resetMarkerTail = '';
     _switchRedrawTimer?.cancel();
     _switchRedrawTimer = null;
@@ -133,6 +138,10 @@ class TerminalTabSwitchTracker {
     bool hasInFlightActions = false,
   }) {
     final sameTarget = _switchingTabId == id;
+    final hadPendingReset =
+        (_awaitingSwitchRedraw && _expectSwitchReset && !_sawSwitchReset) ||
+        (!sameTarget && _switchingTabId != null) ||
+        (sameTarget && _ignoreInFlightReset);
     final preservedTitle = sameTarget ? _switchingTabTitle : null;
     final preservedSnippet = sameTarget ? _switchingPreviewSnippet : null;
     final preservedTimestamp = sameTarget ? _switchingPreviewTimestamp : null;
@@ -152,7 +161,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
-    _ignoreInFlightReset = hasInFlightActions;
+    _ignoreInFlightReset = hasInFlightActions || hadPendingReset;
     _resetMarkerTail = '';
     _switchRedrawTimer?.cancel();
     _switchRedrawTimer = null;
@@ -167,6 +176,9 @@ class TerminalTabSwitchTracker {
     bool hasInFlightActions = false,
   }) {
     final trimmedTitle = tabTitle?.trim() ?? '';
+    final hadPendingReset =
+        (_awaitingSwitchRedraw && _expectSwitchReset && !_sawSwitchReset) ||
+        _switchingTabId != null;
     _switchingTabId = pendingTabId;
     _switchingTabTitle = trimmedTitle.isEmpty ? null : trimmedTitle;
     _isCreatingTab = true;
@@ -179,7 +191,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
-    _ignoreInFlightReset = hasInFlightActions;
+    _ignoreInFlightReset = hasInFlightActions || hadPendingReset;
     _resetMarkerTail = '';
     _switchStopwatch = Stopwatch()..start();
     _switchRedrawTimer?.cancel();
@@ -201,21 +213,7 @@ class TerminalTabSwitchTracker {
     if (resolvedTabId != null && resolvedTabId.isNotEmpty) {
       _switchingTabId = resolvedTabId;
     }
-    _expectSwitchReset = expectSwitchReset;
-    _ignoreInFlightReset = false;
-    if (expectSwitchReset && _sawPostResetOutput) {
-      clear(notify: true, readyReason: 'redraw');
-      return;
-    }
-    _awaitingSwitchRedraw = true;
-    _initialTabRedraw = false;
-    _switchRedrawTimer?.cancel();
-    _switchRedrawTimer = Timer(
-      expectSwitchReset && !_sawSwitchReset
-          ? switchResetGrace
-          : switchRedrawGrace,
-      () => clear(notify: true, readyReason: 'grace_timeout'),
-    );
+    _armPostActionRedraw(expectSwitchReset: expectSwitchReset);
   }
 
   /// Arms the redraw wait immediately after connect when the remote server
@@ -247,6 +245,10 @@ class TerminalTabSwitchTracker {
     if (_disposed || _switchingTabId != tabId) {
       return;
     }
+    _armPostActionRedraw(expectSwitchReset: expectSwitchReset);
+  }
+
+  void _armPostActionRedraw({required bool expectSwitchReset}) {
     _expectSwitchReset = expectSwitchReset;
     _ignoreInFlightReset = false;
     if (expectSwitchReset && _sawPostResetOutput) {
