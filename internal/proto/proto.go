@@ -114,12 +114,6 @@ type AlertDismiss struct {
 	Sig string `json:"sig"` // base64(ed25519.Sign(hostPriv, "tunn-alert-dismiss-v1:"+roomID+":"+id))
 }
 
-// ClientBuild.Source values.
-const (
-	ClientSourceManaged   = "managed"
-	ClientSourceUnmanaged = "unmanaged"
-)
-
 // ClientBuild identifies the client build a node is RUNNING. Sent in the hello only;
 // additive and omitempty, like Candidates and NAT: an old server ignores it, an old
 // node omits it.
@@ -127,7 +121,6 @@ type ClientBuild struct {
 	Version string `json:"version,omitempty"` // release semver; "" = untagged build
 	Commit  string `json:"commit,omitempty"`  // buildinfo revision, e.g. "9bc0aad12083"
 	SHA256  string `json:"sha256,omitempty"`  // sha256 of the running binary
-	Source  string `json:"source,omitempty"`  // "managed" | "unmanaged"
 }
 
 // Clone returns a shallow copy of c, or nil when c is nil.

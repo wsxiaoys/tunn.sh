@@ -50,7 +50,6 @@ func TestClientBuildFields(t *testing.T) {
 		CacheDir: t.TempDir(),
 		hooks: &nodeHooks{
 			selfBuild: func() string { return "deadbeef" },
-			execPath:  func() (string, error) { return "/usr/bin/tunn", nil },
 		},
 	}
 	c := clientBuild(cfg)
@@ -65,9 +64,6 @@ func TestClientBuildFields(t *testing.T) {
 	}
 	if c.SHA256 != "deadbeef" {
 		t.Errorf("Client.SHA256 = %q, want %q (from the selfBuild hook, never a fresh hash)", c.SHA256, "deadbeef")
-	}
-	if c.Source != proto.ClientSourceUnmanaged {
-		t.Errorf("Client.Source = %q, want %q (a temp-dir binary is not the managed <cache>/tunn)", c.Source, proto.ClientSourceUnmanaged)
 	}
 }
 

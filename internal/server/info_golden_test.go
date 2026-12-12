@@ -103,7 +103,6 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							Client: &infoClient{
 								Commit: "c3ce62f339ca",
 								SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-								Source: proto.ClientSourceManaged,
 								Status: "current",
 							},
 							Since: &since,
@@ -346,7 +345,6 @@ func TestRoomInfoGolden(t *testing.T) {
 			Client: &proto.ClientBuild{
 				Commit: "c3ce62f339ca",
 				SHA256: wsSHA,
-				Source: proto.ClientSourceManaged,
 			},
 			Since: since,
 		},

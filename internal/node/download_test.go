@@ -255,35 +255,20 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 }
 
 // TestHandshakeHelloCarriesClientBuild verifies that the hello sent by
-// handshake carries Client with SHA256 from the selfBuild hook, Commit/Version
-// from buildinfo, and Source following eligible ("managed" vs "unmanaged").
+// handshake carries Client with SHA256 from the selfBuild hook and
+// Commit/Version from buildinfo.
 func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name       string
-		managed    bool
-		sha        string
-		wantSource string
+		name string
+		sha  string
 	}{
-		{"managed", true, "aaaa1111bbbb2222", proto.ClientSourceManaged},
-		{"unmanaged", false, "cccc3333dddd4444", proto.ClientSourceUnmanaged},
+		{"reports_running_build", "aaaa1111bbbb2222"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cacheDir := t.TempDir()
-			managedBin := filepath.Join(cacheDir, "tunn")
-			if err := os.WriteFile(managedBin, []byte("BIN"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			otherBin := filepath.Join(t.TempDir(), "tunn")
-			if err := os.WriteFile(otherBin, []byte("BIN"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			exe := otherBin
-			if tc.managed {
-				exe = managedBin
-			}
 			dataDir := t.TempDir()
 			if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: false}); err != nil {
 				t.Fatal(err)
@@ -316,7 +301,6 @@ func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
 				Log:      &lockedBuf{},
 				hooks: &nodeHooks{
 					selfBuild: func() string { return tc.sha },
-					execPath:  func() (string, error) { return exe, nil },
 				},
 			}
 
@@ -360,9 +344,6 @@ func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
 			}
 			if hello.Client.SHA256 != tc.sha {
 				t.Errorf("hello.Client.SHA256 = %q, want %q", hello.Client.SHA256, tc.sha)
-			}
-			if hello.Client.Source != tc.wantSource {
-				t.Errorf("hello.Client.Source = %q, want %q", hello.Client.Source, tc.wantSource)
 			}
 			if hello.Client.Commit != buildinfo.Commit() {
 				t.Errorf("hello.Client.Commit = %q, want %q", hello.Client.Commit, buildinfo.Commit())

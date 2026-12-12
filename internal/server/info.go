@@ -159,7 +159,6 @@ type infoClient struct {
 	Version string `json:"version,omitempty"`
 	Commit  string `json:"commit,omitempty"`
 	SHA256  string `json:"sha256,omitempty"`
-	Source  string `json:"source,omitempty"`
 	Status  string `json:"status"` // "current" | "behind" | "unknown"
 }
 
@@ -466,7 +465,6 @@ func buildInfoClient(n mesh.NodeInfo, served string) *infoClient {
 		ic.Version = n.Client.Version
 		ic.Commit = n.Client.Commit
 		ic.SHA256 = n.Client.SHA256
-		ic.Source = n.Client.Source
 	}
 	return ic
 }

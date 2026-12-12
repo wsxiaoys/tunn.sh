@@ -781,7 +781,6 @@ func TestClientBuildLease(t *testing.T) {
 		Version: "v1.2.3",
 		Commit:  "9bc0aad12083",
 		SHA256:  servedSHA,
-		Source:  proto.ClientSourceManaged,
 	}
 	mac := connectHello(t, f.m, f.mac, proto.Msg{
 		Type:     proto.TypeHello,
@@ -853,8 +852,8 @@ func TestClientBuildLease(t *testing.T) {
 
 // TestCleanClientBuild pins the hello sanitizer. A node's reported build is
 // untrusted input, so: control and ANSI bytes are stripped, every field is
-// capped, Source is an allowlist, and a report that is empty after cleaning
-// collapses to nil (so the lease omits "client" rather than emitting {}).
+// capped, and a report that is empty after cleaning collapses to nil (so the
+// lease omits "client" rather than emitting {}).
 func TestCleanClientBuild(t *testing.T) {
 	t.Parallel()
 	long := strings.Repeat("f", 70)
@@ -864,26 +863,24 @@ func TestCleanClientBuild(t *testing.T) {
 		want *proto.ClientBuild
 	}{
 		{name: "nil", in: nil, want: nil},
-		{name: "empty_struct", in: &proto.ClientBuild{}, want: nil},
-		{name: "bogus_source_only", in: &proto.ClientBuild{Source: "root"}, want: nil},
+		{name: "all_empty_collapses_to_nil", in: &proto.ClientBuild{}, want: nil},
 		{
-			name: "valid_managed_kept_verbatim",
-			in:   &proto.ClientBuild{Version: "v1.2.3", Commit: "c3ce62f339ca", SHA256: strings.Repeat("a", 64), Source: proto.ClientSourceManaged},
-			want: &proto.ClientBuild{Version: "v1.2.3", Commit: "c3ce62f339ca", SHA256: strings.Repeat("a", 64), Source: proto.ClientSourceManaged},
+			name: "valid_kept_verbatim",
+			in:   &proto.ClientBuild{Version: "v1.2.3", Commit: "c3ce62f339ca", SHA256: strings.Repeat("a", 64)},
+			want: &proto.ClientBuild{Version: "v1.2.3", Commit: "c3ce62f339ca", SHA256: strings.Repeat("a", 64)},
 		},
 		{
-			name: "ansi_and_control_bytes_stripped_caps_applied_foreign_source_dropped",
+			name: "ansi_and_control_bytes_stripped_caps_applied",
 			in: &proto.ClientBuild{
 				Version: "v1.2.3\x1b[31mRED\x07",
 				Commit:  long,
 				SHA256:  "  bad sha  ",
-				Source:  "MANAGED",
 			},
 			want: &proto.ClientBuild{Version: "v1.2.331mRED", Commit: long[:64], SHA256: "badsha"},
 		},
 		{
 			name: "everything_invalid_collapses_to_nil",
-			in:   &proto.ClientBuild{Version: "\x1b[\x07", Commit: "\x00", Source: "nope"},
+			in:   &proto.ClientBuild{Version: "\x1b[\x07", Commit: "\x00"},
 			want: nil,
 		},
 	}

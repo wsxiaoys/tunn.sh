@@ -35,7 +35,6 @@
             "client": {
               "commit": "c3ce62f339ca",
               "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-              "source": "managed",
               "status": "current"
             },
             "since": "2026-12-06T09:30:00Z",

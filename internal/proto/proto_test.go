@@ -1190,7 +1190,7 @@ func TestAgentSinceTime(t *testing.T) {
 	}
 }
 
-// A hello carrying Client round-trips through JSON with all four sub-fields
+// A hello carrying Client round-trips through JSON with all three sub-fields
 // intact, and a Msg with no Client marshals with no "client" key.
 func TestClientBuildJSON(t *testing.T) {
 	t.Parallel()
@@ -1198,7 +1198,6 @@ func TestClientBuildJSON(t *testing.T) {
 		Version: "v1.2.3",
 		Commit:  "9bc0aad12083",
 		SHA256:  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		Source:  ClientSourceManaged,
 	}
 	m := Msg{
 		Type:     TypeHello,
@@ -1216,7 +1215,6 @@ func TestClientBuildJSON(t *testing.T) {
 		`"version":"v1.2.3"`,
 		`"commit":"9bc0aad12083"`,
 		`"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`,
-		`"source":"managed"`,
 	} {
 		if !strings.Contains(raw, sub) {
 			t.Errorf("hello JSON missing %s: %s", sub, raw)

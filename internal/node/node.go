@@ -832,19 +832,13 @@ func eligible(cfg Config) bool {
 }
 
 // clientBuild returns the hello's ClientBuild describing the binary this node
-// is running: release version and VCS commit from buildinfo, binary sha256 from
-// the selfBuild hook, and whether the binary is eligible for self-upgrade
-// ("managed" vs "unmanaged").
+// is running: release version and VCS commit from buildinfo, and binary sha256
+// from the selfBuild hook.
 func clientBuild(cfg Config) *proto.ClientBuild {
-	source := proto.ClientSourceUnmanaged
-	if eligible(cfg) {
-		source = proto.ClientSourceManaged
-	}
 	return &proto.ClientBuild{
 		Version: strings.TrimSpace(buildinfo.Version),
 		Commit:  buildinfo.Commit(),
 		SHA256:  cfg.hooks.build(),
-		Source:  source,
 	}
 }
 

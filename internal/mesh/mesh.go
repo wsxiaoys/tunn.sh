@@ -441,10 +441,7 @@ func cleanClientBuild(in *proto.ClientBuild) *proto.ClientBuild {
 		Commit:  printable(in.Commit, 64),
 		SHA256:  printable(in.SHA256, 64),
 	}
-	if in.Source == proto.ClientSourceManaged || in.Source == proto.ClientSourceUnmanaged {
-		out.Source = in.Source
-	}
-	if out.Version == "" && out.Commit == "" && out.SHA256 == "" && out.Source == "" {
+	if out.Version == "" && out.Commit == "" && out.SHA256 == "" {
 		return nil
 	}
 	return out

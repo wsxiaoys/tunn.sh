@@ -709,7 +709,7 @@ func TestClientLabelAndStatus(t *testing.T) {
 		{
 			name: "current_with_commit",
 			node: mesh.NodeInfo{
-				Client: &proto.ClientBuild{Commit: "c3ce62f339ca", SHA256: shaA, Source: proto.ClientSourceManaged},
+				Client: &proto.ClientBuild{Commit: "c3ce62f339ca", SHA256: shaA},
 			},
 			served:     shaA,
 			wantStatus: "current",
@@ -718,7 +718,7 @@ func TestClientLabelAndStatus(t *testing.T) {
 		{
 			name: "behind_with_commit",
 			node: mesh.NodeInfo{
-				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB, Source: proto.ClientSourceManaged},
+				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB},
 			},
 			served:     shaA,
 			wantStatus: "behind",
@@ -727,7 +727,7 @@ func TestClientLabelAndStatus(t *testing.T) {
 		{
 			name: "no_commit_falls_back_to_sha256_prefix",
 			node: mesh.NodeInfo{
-				Client: &proto.ClientBuild{SHA256: shaB, Source: proto.ClientSourceUnmanaged},
+				Client: &proto.ClientBuild{SHA256: shaB},
 			},
 			served:     shaA,
 			wantStatus: "behind",
@@ -736,7 +736,7 @@ func TestClientLabelAndStatus(t *testing.T) {
 		{
 			name: "no_served_sha_is_unknown",
 			node: mesh.NodeInfo{
-				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB, Source: proto.ClientSourceManaged},
+				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB},
 			},
 			served:     "",
 			wantStatus: "unknown",
@@ -782,11 +782,11 @@ func TestWriteInfoAndJSONClientBuild(t *testing.T) {
 	online := []mesh.NodeInfo{
 		{
 			Name: "box-a", Key: "ka", Platform: "linux/amd64",
-			Client: &proto.ClientBuild{Version: "v1.0.0", Commit: "c3ce62f339ca", SHA256: served, Source: proto.ClientSourceManaged},
+			Client: &proto.ClientBuild{Version: "v1.0.0", Commit: "c3ce62f339ca", SHA256: served},
 		},
 		{
 			Name: "box-b", Key: "kb", Platform: "linux/amd64",
-			Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: older, Source: proto.ClientSourceUnmanaged},
+			Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: older},
 		},
 		{
 			Name: "box-c", Key: "kc", Platform: "darwin/arm64",
@@ -821,13 +821,13 @@ box-d   offline
 	for _, n := range out.Nodes {
 		byName[n.Name] = n
 	}
-	if c := byName["box-a"].Client; c == nil || c.Version != "v1.0.0" || c.Commit != "c3ce62f339ca" || c.SHA256 != served || c.Source != proto.ClientSourceManaged || c.Status != "current" {
+	if c := byName["box-a"].Client; c == nil || c.Version != "v1.0.0" || c.Commit != "c3ce62f339ca" || c.SHA256 != served || c.Status != "current" {
 		t.Errorf("box-a client = %+v", c)
 	}
-	if c := byName["box-b"].Client; c == nil || c.Commit != "9bc0aad12083" || c.SHA256 != older || c.Source != proto.ClientSourceUnmanaged || c.Status != "behind" {
+	if c := byName["box-b"].Client; c == nil || c.Commit != "9bc0aad12083" || c.SHA256 != older || c.Status != "behind" {
 		t.Errorf("box-b client = %+v", c)
 	}
-	if c := byName["box-c"].Client; c == nil || c.Status != "unknown" || c.Commit != "" || c.SHA256 != "" || c.Source != "" {
+	if c := byName["box-c"].Client; c == nil || c.Status != "unknown" || c.Commit != "" || c.SHA256 != "" {
 		t.Errorf("box-c client = %+v, want status=unknown only", c)
 	}
 	if byName["box-d"].Client != nil {
