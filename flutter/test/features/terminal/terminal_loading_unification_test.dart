@@ -17,7 +17,6 @@ import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
@@ -33,20 +32,6 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switchi
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import '../../support/test_doubles.dart';
-
-class _FnTerminalRepo implements SshTerminalRepository {
-  _FnTerminalRepo(this._fn);
-  final Future<SshTerminalSession> Function(RoomTarget host) _fn;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) => _fn(host);
-}
 
 class _HangingConnectSftpRepo implements SftpRepository {
   @override
@@ -97,7 +82,7 @@ void main() {
           ),
         );
         final workspace = TerminalWorkspaceController(
-          _FnTerminalRepo((_) async => session),
+          ImmediateTerminalRepository(session),
         );
         addTearDown(workspace.dispose);
         final ctrl = workspace.open(buildHost('workstation-a'));
@@ -172,7 +157,7 @@ void main() {
         late TrackableTerminalSession first;
         final hangSecond = Completer<SshTerminalSession>();
         final workspace = TerminalWorkspaceController(
-          _FnTerminalRepo((_) {
+          CallbackTerminalRepository((_, _, _) {
             attempts += 1;
             if (attempts == 1) {
               first = TrackableTerminalSession();
@@ -246,7 +231,7 @@ void main() {
           state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
         );
         final workspace = TerminalWorkspaceController(
-          _FnTerminalRepo((_) async => session),
+          ImmediateTerminalRepository(session),
         );
         addTearDown(workspace.dispose);
         workspace.open(buildHost('workstation-a'));
@@ -278,7 +263,7 @@ void main() {
         await theme.load();
 
         final connectGate = Completer<SshTerminalSession>();
-        final repo = _FnTerminalRepo((_) => connectGate.future);
+        final repo = CallbackTerminalRepository((_, _, _) => connectGate.future);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final ctrl = workspace.open(buildHost('workstation-a'));
@@ -316,7 +301,7 @@ void main() {
         addTearDown(tester.view.reset);
 
         final connectGate = Completer<SshTerminalSession>();
-        final repo = _FnTerminalRepo((_) => connectGate.future);
+        final repo = CallbackTerminalRepository((_, _, _) => connectGate.future);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final roomController = RoomController(
@@ -383,7 +368,7 @@ void main() {
           state: const TermState(muxer: 'herdr'),
         );
         final workspace = TerminalWorkspaceController(
-          _FnTerminalRepo((_) async => session),
+          ImmediateTerminalRepository(session),
         );
         addTearDown(workspace.dispose);
         final ctrl = workspace.open(
@@ -515,7 +500,7 @@ void main() {
         );
         final ctrl = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: _FnTerminalRepo((_) async => session),
+          repository: ImmediateTerminalRepository(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
         );
@@ -594,7 +579,7 @@ void main() {
         );
         final ctrl = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: _FnTerminalRepo((_) async => session),
+          repository: ImmediateTerminalRepository(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
         );

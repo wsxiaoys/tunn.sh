@@ -11,21 +11,12 @@ import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_section.dart';
 import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
-import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
 import 'push_controller_test.dart';
-
-class _StubRoomClient implements RoomClient {
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) async => const RoomInfo(room: 'room-1', self: 'phone', nodes: []);
-}
 
 RoomIdentity _testIdentity() {
   final generated = const Dartssh2SshKeyService().generateEd25519(
@@ -46,7 +37,12 @@ void main() {
         identity: _testIdentity(),
         paired: true,
       );
-      final roomController = RoomController(repo, _StubRoomClient());
+      final roomController = RoomController(
+        repo,
+        FakeRoomClient(
+          info: const RoomInfo(room: 'room-1', self: 'phone', nodes: []),
+        ),
+      );
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
@@ -136,7 +132,12 @@ void main() {
         identity: _testIdentity(),
         paired: true,
       );
-      final roomController = RoomController(repo, _StubRoomClient());
+      final roomController = RoomController(
+        repo,
+        FakeRoomClient(
+          info: const RoomInfo(room: 'room-1', self: 'phone', nodes: []),
+        ),
+      );
       final themeController = ThemeController(InMemoryThemePreferences());
       final pushService = FakePushService(
         status: const PushStatus(
@@ -234,7 +235,12 @@ void main() {
         identity: _testIdentity(),
         paired: true,
       );
-      final roomController = RoomController(repo, _StubRoomClient());
+      final roomController = RoomController(
+        repo,
+        FakeRoomClient(
+          info: const RoomInfo(room: 'room-1', self: 'phone', nodes: []),
+        ),
+      );
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.denied,

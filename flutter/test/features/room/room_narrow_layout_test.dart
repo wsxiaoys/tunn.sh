@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,29 +17,6 @@ import '../../support/test_doubles.dart';
 const _iphonePortraitPhysical = Size(390 * 3, 844 * 3);
 
 const _link = 'https://tunn.sh/app#t=secret123';
-
-/// A relay pairing socket the test scripts.
-class _ScriptedSocket implements PairingSocket {
-  final StreamController<Object?> server = StreamController<Object?>();
-
-  @override
-  Stream<Object?> get messages => server.stream;
-
-  @override
-  void send(String text) {}
-
-  @override
-  Future<void> close() async {
-    if (!server.isClosed) unawaited(server.close());
-  }
-
-  void push(Map<String, Object?> m) => server.add(jsonEncode(m));
-
-  void challenge() => push({
-    'type': 'challenge',
-    'nonce': base64.encode(List<int>.filled(32, 7)),
-  });
-}
 
 void _setIphonePortrait(WidgetTester tester, {double keyboardInset = 0}) {
   tester.view.physicalSize = _iphonePortraitPhysical;
@@ -208,7 +184,7 @@ void main() {
         );
         addTearDown(tester.view.reset);
 
-        final sockets = <_ScriptedSocket>[];
+        final sockets = <ScriptedPairingSocket>[];
         final client = FakeRoomClient(
           info: const RoomInfo(room: 'ab12', self: 'iphone', nodes: []),
         );
@@ -217,7 +193,7 @@ void main() {
           client,
           pairingClient: SocketPairingClient(
             connect: (uri, {required origin}) async {
-              final s = _ScriptedSocket();
+              final s = ScriptedPairingSocket();
               sockets.add(s);
               return s;
             },

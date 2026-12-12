@@ -44,23 +44,6 @@ class _HangingPingProbe implements PingProbe {
   }) => Completer<PingResult>().future;
 }
 
-class _ScriptedSocket implements PairingSocket {
-  final StreamController<Object?> server = StreamController<Object?>();
-
-  @override
-  Stream<Object?> get messages => server.stream;
-
-  @override
-  void send(String text) {}
-
-  @override
-  Future<void> close() async {
-    if (!server.isClosed) unawaited(server.close());
-  }
-
-  void push(Map<String, Object?> m) => server.add(jsonEncode(m));
-}
-
 class _HangingRoomRepository extends InMemoryRoomRepository {
   @override
   Future<RelayConfig> loadRelay() => Completer<RelayConfig>().future;
@@ -267,7 +250,7 @@ void main() {
             nodes: [RoomNode(name: 'workstation-a', online: true)],
           ),
         )..gate = Completer<void>();
-        final socket = _ScriptedSocket();
+        final socket = ScriptedPairingSocket();
         final controller = RoomController(
           InMemoryRoomRepository(),
           client,

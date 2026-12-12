@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -309,99 +310,136 @@ void main() {
     // Each case parks a state poll that left before the tab mutation, lets it
     // resolve while the tab action is still unanswered, and checks the
     // optimistic tab list survives it.
-    Future<(TerminalSessionController, _GatedAuxSession)> withStalePoll({
+    (TerminalSessionController, _GatedAuxSession) withStalePoll(
+      FakeAsync async, {
       String cwdValue = '',
-    }) async {
+    }) {
       final session = _GatedAuxSession(
         muxer: 'zellij',
         cwdValue: cwdValue,
         tabs: _threeTabs(),
       );
-      final controller = await _connected(
+      final controller = _connectedSync(
+        async,
         session,
         cpuWarmupDelay: const Duration(milliseconds: 40),
       );
       session.holdState = true;
-      await Future<void>.delayed(const Duration(milliseconds: 80));
+      async.elapse(const Duration(milliseconds: 40));
       expect(session.pendingStates, hasLength(1));
       session.holdTabs = true;
       return (controller, session);
     }
 
-    test('does not revert selectTab', () async {
-      final (controller, session) = await withStalePoll();
-      unawaited(controller.selectTab('@3'));
-      session.releaseState();
-      await _settle();
-      expect(controller.activeTab?.id, '@3');
-      session.releaseAllTabs();
-      await _settle();
-      expect(controller.activeTab?.id, '@3');
+    test('does not revert selectTab', () {
+      fakeAsync((async) {
+        final (controller, session) = withStalePoll(async);
+        try {
+          unawaited(controller.selectTab('@3'));
+          session.releaseState();
+          async.flushMicrotasks();
+          expect(controller.activeTab?.id, '@3');
+          session.releaseAllTabs();
+          async.flushMicrotasks();
+          expect(controller.activeTab?.id, '@3');
+        } finally {
+          controller.dispose();
+        }
+      });
     });
 
-    test('does not revert closeTab', () async {
-      final (controller, session) = await withStalePoll();
-      unawaited(controller.closeTab('@2'));
-      session.releaseState();
-      await _settle();
-      expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
-      session.releaseAllTabs();
-      await _settle();
-      expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
+    test('does not revert closeTab', () {
+      fakeAsync((async) {
+        final (controller, session) = withStalePoll(async);
+        try {
+          unawaited(controller.closeTab('@2'));
+          session.releaseState();
+          async.flushMicrotasks();
+          expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
+          session.releaseAllTabs();
+          async.flushMicrotasks();
+          expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
+        } finally {
+          controller.dispose();
+        }
+      });
     });
 
-    test('does not revert newTab or optimistic cwd/placeholder', () async {
-      final (controller, session) = await withStalePoll(cwdValue: '/work/old');
-      unawaited(controller.newTab());
-      expect(controller.cwd, isNull);
-      expect(controller.cwdPlaceholder, '~');
-      session.releaseState();
-      await _settle();
-      expect(controller.tabs, hasLength(4));
-      expect(
-        TerminalSessionController.isPendingTabId(controller.activeTab!.id),
-        isTrue,
-      );
-      expect(controller.cwd, isNull);
-      expect(controller.cwdPlaceholder, '~');
-      session.releaseAllTabs();
-      await _settle();
-      expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3', '4']);
+    test('does not revert newTab or optimistic cwd/placeholder', () {
+      fakeAsync((async) {
+        final (controller, session) = withStalePoll(
+          async,
+          cwdValue: '/work/old',
+        );
+        try {
+          unawaited(controller.newTab());
+          expect(controller.cwd, isNull);
+          expect(controller.cwdPlaceholder, '~');
+          session.releaseState();
+          async.flushMicrotasks();
+          expect(controller.tabs, hasLength(4));
+          expect(
+            TerminalSessionController.isPendingTabId(controller.activeTab!.id),
+            isTrue,
+          );
+          expect(controller.cwd, isNull);
+          expect(controller.cwdPlaceholder, '~');
+          session.releaseAllTabs();
+          async.flushMicrotasks();
+          expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3', '4']);
+        } finally {
+          controller.dispose();
+        }
+      });
     });
 
-    test('still applies the non-tab fields without reverting optimistic cwd', () async {
-      final (controller, session) = await withStalePoll();
-      unawaited(controller.selectTab('@3'));
-      session.muxer = 'zellij';
-      const stats = NodeStats(cpu: 42, mem: 55, disk: 66);
-      session.pendingStates.single.$2.complete(
-        TermState(
-          cwd: '/srv',
-          stats: stats,
-          muxer: 'zellij',
-          tabs: _threeTabs(),
-        ),
-      );
-      session.pendingStates.clear();
-      await _settle();
-      expect(controller.nodeStats, stats);
-      expect(controller.cwd, isNull);
-      expect(controller.activeTab?.id, '@3');
-      session.releaseAllTabs();
-      await _settle();
+    test('still applies the non-tab fields without reverting optimistic cwd', () {
+      fakeAsync((async) {
+        final (controller, session) = withStalePoll(async);
+        try {
+          unawaited(controller.selectTab('@3'));
+          session.muxer = 'zellij';
+          const stats = NodeStats(cpu: 42, mem: 55, disk: 66);
+          session.pendingStates.single.$2.complete(
+            TermState(
+              cwd: '/srv',
+              stats: stats,
+              muxer: 'zellij',
+              tabs: _threeTabs(),
+            ),
+          );
+          session.pendingStates.clear();
+          async.flushMicrotasks();
+          expect(controller.nodeStats, stats);
+          expect(controller.cwd, isNull);
+          expect(controller.activeTab?.id, '@3');
+          session.releaseAllTabs();
+          async.flushMicrotasks();
+        } finally {
+          controller.dispose();
+        }
+      });
     });
 
-    test('a stale poll after a refusal still reconciles', () async {
-      final (controller, session) = await withStalePoll();
-      final done = controller.closeTab('@2');
-      session.releaseTab(refuse: true);
-      expect(await done, isFalse);
-      // The poll on the wire left before the close; it must not count as the
-      // rollback, and a fresh one follows it.
-      session.holdState = false;
-      session.releaseState();
-      await _settle();
-      expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3']);
+    test('a stale poll after a refusal still reconciles', () {
+      fakeAsync((async) {
+        final (controller, session) = withStalePoll(async);
+        try {
+          bool? ok;
+          unawaited(controller.closeTab('@2').then((v) => ok = v));
+          session.releaseTab(refuse: true);
+          async.flushMicrotasks();
+          expect(ok, isFalse);
+          // The poll on the wire left before the close; it must not count as
+          // the rollback, and a fresh one follows it.
+          session.holdState = false;
+          session.releaseState();
+          async.flushMicrotasks();
+          expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3']);
+        } finally {
+          controller.dispose();
+        }
+      });
     });
 
     test('disconnect clears outstanding tab actions', () async {
@@ -1400,8 +1438,24 @@ Future<TerminalSessionController> _connected(
   return controller;
 }
 
-Future<void> _settle() =>
-    Future<void>.delayed(const Duration(milliseconds: 20));
+TerminalSessionController _connectedSync(
+  FakeAsync async,
+  _GatedAuxSession session, {
+  Duration cpuWarmupDelay = const Duration(hours: 1),
+}) {
+  final controller = TerminalSessionController(
+    host: buildHost('optimistic'),
+    repository: ImmediateTerminalRepository(session),
+    statePollInterval: const Duration(hours: 1),
+    cpuWarmupDelay: cpuWarmupDelay,
+  );
+  unawaited(controller.connect());
+  async.flushMicrotasks();
+  expect(controller.tabs, isNotEmpty);
+  return controller;
+}
+
+Future<void> _settle() => pumpEventQueue();
 
 /// A node whose state polls and tab actions can be parked and released one by
 /// one, to stage the races between them. A parked poll answers with the

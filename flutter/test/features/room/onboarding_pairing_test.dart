@@ -1,6 +1,3 @@
-import 'dart:async';
-import 'dart:convert';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -24,34 +21,6 @@ import '../push/push_controller_test.dart';
 
 const _link = 'https://tunn.sh/app#t=secret123';
 
-/// A relay pairing socket the test scripts: it answers the hello with what the
-/// test pushes next.
-class _ScriptedSocket implements PairingSocket {
-  final StreamController<Object?> server = StreamController<Object?>();
-  final List<Map<String, Object?>> sent = [];
-  bool closed = false;
-
-  @override
-  Stream<Object?> get messages => server.stream;
-
-  @override
-  void send(String text) =>
-      sent.add((jsonDecode(text) as Map).cast<String, Object?>());
-
-  @override
-  Future<void> close() async {
-    closed = true;
-    if (!server.isClosed) unawaited(server.close());
-  }
-
-  void push(Map<String, Object?> m) => server.add(jsonEncode(m));
-
-  void challenge() => push({
-    'type': 'challenge',
-    'nonce': base64.encode(List<int>.filled(32, 7)),
-  });
-}
-
 class _Harness {
   _Harness._(this.controller, this.repository, this.client, this.sockets);
 
@@ -64,13 +33,13 @@ class _Harness {
         nodes: [RoomNode(name: 'laptop', online: true)],
       ),
     );
-    final sockets = <_ScriptedSocket>[];
+    final sockets = <ScriptedPairingSocket>[];
     final controller = RoomController(
       repository,
       client,
       pairingClient: SocketPairingClient(
         connect: (uri, {required origin}) async {
-          final s = _ScriptedSocket();
+          final s = ScriptedPairingSocket();
           sockets.add(s);
           return s;
         },
@@ -85,7 +54,7 @@ class _Harness {
   final RoomController controller;
   final InMemoryRoomRepository repository;
   final FakeRoomClient client;
-  final List<_ScriptedSocket> sockets;
+  final List<ScriptedPairingSocket> sockets;
 }
 
 Widget _page(RoomController controller, {PairingQrScanner? scanQr}) {
