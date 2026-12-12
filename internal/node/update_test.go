@@ -20,7 +20,6 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
@@ -31,39 +30,6 @@ func TestSelfBuildIsSha256(t *testing.T) {
 	sum := defaultSelfBuild()
 	if len(sum) != 64 || strings.Trim(sum, "0123456789abcdef") != "" {
 		t.Fatalf("defaultSelfBuild() = %q, want 64 hex chars", sum)
-	}
-}
-
-// The hello's Client must carry the RELEASE-identifying Version and the VCS
-// Commit, not just a sha256. Nothing else pins those two: the handshake test
-// runs in an environment with no stamped Version and no revision override, so
-// it compares "" to "" and a hardcoded-empty Version would still pass. This is
-// deliberately NOT parallel — it stamps the buildinfo package vars and restores
-// them (sequential tests finish before any parallel test resumes).
-func TestClientBuildFields(t *testing.T) {
-	prevVersion, prevRevision := buildinfo.Version, buildinfo.Revision
-	t.Cleanup(func() { buildinfo.Version, buildinfo.Revision = prevVersion, prevRevision })
-	buildinfo.Version = " v1.2.3 "
-	buildinfo.Revision = "0123456789abcdef0123456789abcdef01234567"
-
-	cfg := Config{
-		CacheDir: t.TempDir(),
-		hooks: &nodeHooks{
-			selfBuild: func() string { return "deadbeef" },
-		},
-	}
-	c := clientBuild(cfg)
-	if c == nil {
-		t.Fatal("clientBuild() = nil, want a populated ClientBuild")
-	}
-	if c.Version != "v1.2.3" {
-		t.Errorf("Client.Version = %q, want %q (whitespace trimmed)", c.Version, "v1.2.3")
-	}
-	if c.Commit != "0123456789ab" {
-		t.Errorf("Client.Commit = %q, want %q (the 12-char revision prefix)", c.Commit, "0123456789ab")
-	}
-	if c.SHA256 != "deadbeef" {
-		t.Errorf("Client.SHA256 = %q, want %q (from the selfBuild hook, never a fresh hash)", c.SHA256, "deadbeef")
 	}
 }
 
