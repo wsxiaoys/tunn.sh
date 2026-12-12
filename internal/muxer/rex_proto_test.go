@@ -1375,8 +1375,9 @@ func TestRexStreamReplayDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Replay: %v", err)
 	}
-	if string(replay) != "REPLAY_SNAPSHOT\r\n" {
-		t.Fatalf("Replay = %q, want REPLAY_SNAPSHOT\\r\\n", string(replay))
+	wantReplay := syncOutputBegin + "REPLAY_SNAPSHOT\r\n" + syncOutputEnd
+	if string(replay) != wantReplay {
+		t.Fatalf("Replay = %q, want %q", string(replay), wantReplay)
 	}
 
 	// Now release post-format live bytes and verify Read sees ONLY POST_FORMAT_LIVE.

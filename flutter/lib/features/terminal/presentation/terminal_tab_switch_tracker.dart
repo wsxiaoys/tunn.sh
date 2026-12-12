@@ -31,6 +31,7 @@ class TerminalTabSwitchTracker {
     required this._onNotifyStatus,
     this._onTabSwitchReady,
     this._onCleared,
+    this._isSynchronizedOutputActive,
   });
 
   final Duration switchRedrawGrace;
@@ -39,6 +40,7 @@ class TerminalTabSwitchTracker {
   final void Function(String tabId, String reason, int elapsedMs)?
   _onTabSwitchReady;
   final VoidCallback? _onCleared;
+  final bool Function()? _isSynchronizedOutputActive;
 
   // Target tab id while a switch (from Room/Inbox or the in-terminal tab
   // selector) is in flight or waiting for the new tab's first redraw bytes.
@@ -57,6 +59,7 @@ class TerminalTabSwitchTracker {
   bool _expectSwitchReset = false;
   bool _sawSwitchReset = false;
   bool _sawPostResetOutput = false;
+  bool _sawSyncOutputRedraw = false;
   bool _ignoreInFlightReset = false;
   String _resetMarkerTail = '';
   Stopwatch? _switchStopwatch;
@@ -124,6 +127,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
+    _sawSyncOutputRedraw = false;
     _ignoreInFlightReset = ignoreInFlightReset;
     _resetMarkerTail = '';
     _switchRedrawTimer?.cancel();
@@ -161,6 +165,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
+    _sawSyncOutputRedraw = false;
     _ignoreInFlightReset = hasInFlightActions || hadPendingReset;
     _resetMarkerTail = '';
     _switchRedrawTimer?.cancel();
@@ -191,6 +196,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
+    _sawSyncOutputRedraw = false;
     _ignoreInFlightReset = hasInFlightActions || hadPendingReset;
     _resetMarkerTail = '';
     _switchStopwatch = Stopwatch()..start();
@@ -229,6 +235,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
+    _sawSyncOutputRedraw = false;
     _ignoreInFlightReset = false;
     _resetMarkerTail = '';
     _awaitingSwitchRedraw = true;
@@ -251,7 +258,8 @@ class TerminalTabSwitchTracker {
   void _armPostActionRedraw({required bool expectSwitchReset}) {
     _expectSwitchReset = expectSwitchReset;
     _ignoreInFlightReset = false;
-    if (expectSwitchReset && _sawPostResetOutput) {
+    final syncActive = _isSynchronizedOutputActive?.call() ?? false;
+    if (expectSwitchReset && _sawPostResetOutput && !syncActive) {
       clear(notify: true, readyReason: 'redraw');
       return;
     }
@@ -281,6 +289,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
+    _sawSyncOutputRedraw = false;
     _ignoreInFlightReset = false;
     _resetMarkerTail = '';
     _needsReconnectTabSelect = _switchingTabId != null;
@@ -344,7 +353,12 @@ class TerminalTabSwitchTracker {
       return;
     }
     if (_awaitingSwitchRedraw) {
+      final syncActive = _isSynchronizedOutputActive?.call() ?? false;
       if (!_expectSwitchReset) {
+        if (syncActive) {
+          _sawSyncOutputRedraw = true;
+          return;
+        }
         clear(
           notify: true,
           readyReason: _initialTabRedraw ? 'initial_tab_redraw' : 'redraw',
@@ -353,7 +367,7 @@ class TerminalTabSwitchTracker {
       }
       final hadReset = _sawSwitchReset;
       _recordSwitchResetChunk(data);
-      if (_sawPostResetOutput) {
+      if (_sawPostResetOutput && !syncActive) {
         clear(notify: true, readyReason: 'redraw');
         return;
       }
@@ -368,6 +382,27 @@ class TerminalTabSwitchTracker {
     }
     if (_switchingTabId != null && !_ignoreInFlightReset) {
       _recordSwitchResetChunk(data);
+    }
+  }
+
+  /// Dismisses the tab-switch scrim immediately when DEC Mode 2026
+  /// synchronized output ends after post-reset or redraw output was already
+  /// observed.
+  void onSynchronizedOutputEnded() {
+    if (_disposed || !_awaitingSwitchRedraw) {
+      return;
+    }
+    if (_expectSwitchReset) {
+      if (_sawPostResetOutput) {
+        clear(notify: true, readyReason: 'redraw');
+      }
+      return;
+    }
+    if (_sawSyncOutputRedraw) {
+      clear(
+        notify: true,
+        readyReason: _initialTabRedraw ? 'initial_tab_redraw' : 'redraw',
+      );
     }
   }
 
@@ -418,6 +453,7 @@ class TerminalTabSwitchTracker {
     _expectSwitchReset = false;
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
+    _sawSyncOutputRedraw = false;
     _ignoreInFlightReset = false;
     _resetMarkerTail = '';
     _switchStopwatch = null;

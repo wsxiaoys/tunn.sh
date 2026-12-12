@@ -1,4 +1,4 @@
-import 'dart:async' show Timer;
+import 'dart:async' show Timer, scheduleMicrotask;
 import 'dart:convert' show utf8;
 import 'dart:math' as math;
 import 'dart:ui' show Picture, PictureRecorder;
@@ -200,6 +200,7 @@ class VtTerminalView extends StatefulWidget {
     this.scrollToBottomSignal,
     this.repaint,
     this.resizeHoldController,
+    this.synchronizedOutputTimeout = const Duration(milliseconds: 1000),
     this.optionAsAlt = OptionAsAlt.none,
     this.selectionMode = VtSelectionMode.line,
     this.onResize,
@@ -318,6 +319,10 @@ class VtTerminalView extends StatefulWidget {
   /// dispatch and immediate hold release with the terminal viewport.
   final TerminalResizeHoldController? resizeHoldController;
 
+  /// Safety timeout after which a DEC Mode 2026 (`?2026h`) synchronized-output
+  /// render hold is automatically released if no matching `?2026l` arrives.
+  final Duration synchronizedOutputTimeout;
+
   /// macOS/iOS Option-as-Alt policy forwarded to [VtKeyboard] and
   /// [VtKeyEventMapper].
   final OptionAsAlt optionAsAlt;
@@ -419,6 +424,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
   Timer? _selectionToolbarTimer;
   Timer? _autoScrollTimer;
   bool _renderHoldActive = false;
+  bool _pendingSyncReleaseRefresh = false;
   void Function(bool held)? _previousOnRenderHold;
   void Function(bool held)? _installedOnRenderHold;
   final Set<int> _activePointers = <int>{};
@@ -454,6 +460,11 @@ class VtTerminalViewState extends State<VtTerminalView> {
   /// Whether the viewport is currently presenting a retained pre-resize frame
   /// while waiting for the remote application's redraw to settle.
   bool get isHoldingResizeFrame => _renderBox?.isHoldingResizeFrame ?? false;
+
+  /// Whether the viewport is currently presenting a held frame because DEC
+  /// Mode 2026 (Synchronized Output) is active.
+  bool get isHoldingSyncOutput =>
+      _renderBox?.isHoldingSyncOutput ?? _renderHoldActive;
 
   /// Current active selection in the terminal engine, or `null` if none.
   VtSelection? get selection => widget.terminal.selection;
@@ -515,16 +526,31 @@ class VtTerminalViewState extends State<VtTerminalView> {
   void _attachRenderHoldCallback(VtTerminal terminal) {
     if (terminal.isDisposed) return;
     _renderHoldActive = terminal.isModeEnabled(TerminalMode.synchronizedOutput);
+    _pendingSyncReleaseRefresh = false;
     final previous = terminal.onRenderHold;
     _previousOnRenderHold = previous;
     void handler(bool held) {
+      final wasHeld = _renderHoldActive;
       _renderHoldActive = held;
       _renderBox?.setSynchronizedOutputActive(held);
+      if (wasHeld && !held) {
+        _pendingSyncReleaseRefresh = true;
+        scheduleMicrotask(() {
+          if (!mounted || !_pendingSyncReleaseRefresh) return;
+          _pendingSyncReleaseRefresh = false;
+          refresh();
+        });
+      }
       previous?.call(held);
     }
 
     _installedOnRenderHold = handler;
     terminal.onRenderHold = handler;
+  }
+
+  void _handleSyncHoldTimeout() {
+    if (!mounted) return;
+    refresh();
   }
 
   void _detachRenderHoldCallback(VtTerminal terminal) {
@@ -640,7 +666,9 @@ class VtTerminalViewState extends State<VtTerminalView> {
       _selectionMode = widget.selectionMode;
     }
 
-    _frame = _viewport.update();
+    if (terminalChanged || !isHoldingSyncOutput) {
+      _frame = _viewport.update();
+    }
   }
 
   @override
@@ -673,6 +701,10 @@ class VtTerminalViewState extends State<VtTerminalView> {
   /// pin when armed, and schedules a repaint.
   void refresh() {
     if (!mounted) return;
+    if (isHoldingSyncOutput) {
+      return;
+    }
+    _pendingSyncReleaseRefresh = false;
     if (_stickToBottom && !_viewport.scrollbar.isAtBottom) {
       _viewport.scrollToBottom();
     }
@@ -1937,11 +1969,13 @@ class VtTerminalViewState extends State<VtTerminalView> {
             stickToBottom: _stickToBottom,
             hasOnResize: widget.onResize != null,
             synchronizedOutputActive: _renderHoldActive,
+            synchronizedOutputTimeout: widget.synchronizedOutputTimeout,
             resizeHoldController: widget.resizeHoldController,
             scrollbarProvider: _readScrollbar,
             onScrollPixelsChanged: _handleViewportScrollPixels,
             onViewportResize: _handleViewportResize,
             onHoldReleased: _handleHoldReleased,
+            onSyncHoldTimeout: _handleSyncHoldTimeout,
             onStickToBottomChanged: _handleStickToBottomChanged,
           );
         },
@@ -2076,11 +2110,13 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
     required this.stickToBottom,
     required this.hasOnResize,
     required this.synchronizedOutputActive,
+    required this.synchronizedOutputTimeout,
     required this.resizeHoldController,
     required this.scrollbarProvider,
     required this.onScrollPixelsChanged,
     required this.onViewportResize,
     required this.onHoldReleased,
+    required this.onSyncHoldTimeout,
     required this.onStickToBottomChanged,
   });
 
@@ -2097,6 +2133,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
   final bool stickToBottom;
   final bool hasOnResize;
   final bool synchronizedOutputActive;
+  final Duration synchronizedOutputTimeout;
   final TerminalResizeHoldController? resizeHoldController;
   final ViewportScrollbar Function() scrollbarProvider;
   final ValueChanged<double> onScrollPixelsChanged;
@@ -2110,6 +2147,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
   )
   onViewportResize;
   final ValueChanged<bool> onHoldReleased;
+  final VoidCallback onSyncHoldTimeout;
   final ValueChanged<bool> onStickToBottomChanged;
 
   @override
@@ -2128,11 +2166,13 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       stickToBottom: stickToBottom,
       hasOnResize: hasOnResize,
       synchronizedOutputActive: synchronizedOutputActive,
+      synchronizedOutputTimeout: synchronizedOutputTimeout,
       resizeHoldController: resizeHoldController,
       scrollbarProvider: scrollbarProvider,
       onScrollPixelsChanged: onScrollPixelsChanged,
       onViewportResize: onViewportResize,
       onHoldReleased: onHoldReleased,
+      onSyncHoldTimeout: onSyncHoldTimeout,
       onStickToBottomChanged: onStickToBottomChanged,
     );
   }
@@ -2155,12 +2195,14 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       ..devicePixelRatio = devicePixelRatio
       ..stickToBottom = stickToBottom
       ..hasOnResize = hasOnResize
+      ..synchronizedOutputTimeout = synchronizedOutputTimeout
       ..setSynchronizedOutputActive(synchronizedOutputActive)
       ..resizeHoldController = resizeHoldController
       ..scrollbarProvider = scrollbarProvider
       ..onScrollPixelsChanged = onScrollPixelsChanged
       ..onViewportResize = onViewportResize
       ..onHoldReleased = onHoldReleased
+      ..onSyncHoldTimeout = onSyncHoldTimeout
       ..onStickToBottomChanged = onStickToBottomChanged;
   }
 }
@@ -2180,11 +2222,13 @@ class _VtViewportRenderBox extends RenderBox {
     required this._stickToBottom,
     required this._hasOnResize,
     required this._synchronizedOutputActive,
+    required this._synchronizedOutputTimeout,
     required this._resizeHoldController,
     required this.scrollbarProvider,
     required this.onScrollPixelsChanged,
     required this.onViewportResize,
     required this.onHoldReleased,
+    required this.onSyncHoldTimeout,
     required this.onStickToBottomChanged,
   }) : _lastCellSize = _painter.cellSize,
        _lastScreen = _terminal.isDisposed
@@ -2202,6 +2246,8 @@ class _VtViewportRenderBox extends RenderBox {
   set terminal(VtTerminal value) {
     if (identical(_terminal, value)) return;
     _clearResizeHoldState();
+    _clearSyncHoldState();
+    _syncHoldTimedOut = false;
     _terminal = value;
     _stickToBottom = true;
     _lastScreen = value.isDisposed
@@ -2238,6 +2284,7 @@ class _VtViewportRenderBox extends RenderBox {
   VtFrame _frame;
   set frame(VtFrame value) {
     if (identical(_frame, value)) return;
+    if (isHoldingSyncOutput) return;
     _frame = value;
     markNeedsPaint();
   }
@@ -2321,10 +2368,32 @@ class _VtViewportRenderBox extends RenderBox {
     _hasOnResize = value;
   }
 
+  Duration _synchronizedOutputTimeout;
+  set synchronizedOutputTimeout(Duration value) {
+    _synchronizedOutputTimeout = value;
+  }
+
   bool _synchronizedOutputActive;
+  bool _syncHoldTimedOut = false;
+  Picture? _syncHeldPicture;
+  Timer? _syncHoldSafetyTimer;
+
+  bool get isHoldingSyncOutput =>
+      _synchronizedOutputActive && !_syncHoldTimedOut;
+
   void setSynchronizedOutputActive(bool held) {
-    if (_synchronizedOutputActive == held) return;
-    _synchronizedOutputActive = held;
+    if (held) {
+      if (_synchronizedOutputActive) return;
+      _synchronizedOutputActive = true;
+      _syncHoldTimedOut = false;
+      _beginSyncHold();
+    } else {
+      final wasActive = _synchronizedOutputActive;
+      _synchronizedOutputActive = false;
+      _syncHoldTimedOut = false;
+      _clearSyncHoldState();
+      if (!wasActive) return;
+    }
     if (_resizeHoldPhase == _ResizeHoldPhase.awaitingRemoteRedraw) {
       if (held) {
         _armHoldQuietTimer(_degradedSettleGap);
@@ -2336,7 +2405,39 @@ class _VtViewportRenderBox extends RenderBox {
     }
     if (!held && attached && !_inPerformLayout) {
       markNeedsLayout();
+      markNeedsPaint();
     }
+  }
+
+  void _beginSyncHold() {
+    if (_syncHeldPicture == null && hasSize && !size.isEmpty) {
+      _syncHeldPicture = _captureHeldPicture();
+    }
+    _syncHoldSafetyTimer?.cancel();
+    _syncHoldSafetyTimer = Timer(
+      _synchronizedOutputTimeout,
+      _onSyncHoldSafetyTimeout,
+    );
+  }
+
+  void _onSyncHoldSafetyTimeout() {
+    _syncHoldSafetyTimer = null;
+    if (!_synchronizedOutputActive) return;
+    _syncHoldTimedOut = true;
+    _syncHeldPicture?.dispose();
+    _syncHeldPicture = null;
+    onSyncHoldTimeout();
+    if (attached && !_inPerformLayout) {
+      markNeedsLayout();
+      markNeedsPaint();
+    }
+  }
+
+  void _clearSyncHoldState() {
+    _syncHoldSafetyTimer?.cancel();
+    _syncHoldSafetyTimer = null;
+    _syncHeldPicture?.dispose();
+    _syncHeldPicture = null;
   }
 
   TerminalResizeHoldController? _resizeHoldController;
@@ -2361,6 +2462,7 @@ class _VtViewportRenderBox extends RenderBox {
   )
   onViewportResize;
   ValueChanged<bool> onHoldReleased;
+  VoidCallback onSyncHoldTimeout;
   ValueChanged<bool> onStickToBottomChanged;
 
   ({int cols, int rows})? _viewportSize;
@@ -2392,9 +2494,10 @@ class _VtViewportRenderBox extends RenderBox {
       _terminal.activeScreen == TerminalScreen.alternate;
 
   bool get _isSynchronizedOutputActive =>
-      _synchronizedOutputActive ||
-      (!_terminal.isDisposed &&
-          _terminal.isModeEnabled(TerminalMode.synchronizedOutput));
+      !_syncHoldTimedOut &&
+      (_synchronizedOutputActive ||
+          (!_terminal.isDisposed &&
+              _terminal.isModeEnabled(TerminalMode.synchronizedOutput)));
 
   void _attachResizeHoldController() {
     _resizeHoldController?.attach(
@@ -2686,6 +2789,9 @@ class _VtViewportRenderBox extends RenderBox {
     bool fromTerminalOutput = false,
     LocalEchoOverlay? localEchoOverlay,
   }) {
+    if (isHoldingSyncOutput) {
+      return;
+    }
     _frame = newFrame;
     _localEchoOverlay = localEchoOverlay;
     _stickToBottom = stickToBottom;
@@ -2708,11 +2814,17 @@ class _VtViewportRenderBox extends RenderBox {
     super.attach(owner);
     _attachResizeHoldController();
     _offset.addListener(_handleOffsetChanged);
+    if (_synchronizedOutputActive &&
+        !_syncHoldTimedOut &&
+        _syncHoldSafetyTimer == null) {
+      _beginSyncHold();
+    }
   }
 
   @override
   void detach() {
     _clearResizeHoldState();
+    _clearSyncHoldState();
     _resizeHoldController?.detach(this);
     _offset.removeListener(_handleOffsetChanged);
     super.detach();
@@ -2721,6 +2833,7 @@ class _VtViewportRenderBox extends RenderBox {
   @override
   void dispose() {
     _clearResizeHoldState();
+    _clearSyncHoldState();
     _resizeHoldController?.detach(this);
     super.dispose();
   }
@@ -2955,7 +3068,7 @@ class _VtViewportRenderBox extends RenderBox {
   void paint(PaintingContext context, Offset offset) {
     final intraScrollY = _intraScrollY(_painter.cellSize.height);
     _lastIntraScrollY = intraScrollY;
-    final held = _heldPicture;
+    final held = _heldPicture ?? _syncHeldPicture;
     if (held != null) {
       final canvas = context.canvas;
       canvas.save();

@@ -31,6 +31,7 @@ class TerminalCtrlCoordinator {
     this._onCtrlDegraded,
     this._onTabCloseStarted,
     this._onTabCloseRolledBack,
+    bool Function()? isSynchronizedOutputActive,
     this.optimisticUnblockTtl = const Duration(seconds: 3),
     this.optimisticUnblockReconcileDelay = const Duration(milliseconds: 400),
     this.clock = DateTime.now,
@@ -51,6 +52,7 @@ class TerminalCtrlCoordinator {
       onNotifyStatus: _onNotifyStatus,
       onTabSwitchReady: _onTabSwitchReady,
       onCleared: _cwdTracker.clearPreSwitchCwd,
+      isSynchronizedOutputActive: isSynchronizedOutputActive,
     );
     _tabActions = TerminalTabActionRunner(
       cwdTracker: _cwdTracker,
@@ -552,6 +554,12 @@ class TerminalCtrlCoordinator {
   /// Clears the tab-switch scrim once the target tab's redraw bytes arrive.
   void onTerminalOutput(String data) {
     _switchTracker.onTerminalOutput(data);
+  }
+
+  /// Dismisses the tab-switch scrim when DEC Mode 2026 synchronized output
+  /// ends after redraw output has already arrived.
+  void onSynchronizedOutputEnded() {
+    _switchTracker.onSynchronizedOutputEnded();
   }
 
   /// Resets control-channel backoff and re-polls if degraded when returning to

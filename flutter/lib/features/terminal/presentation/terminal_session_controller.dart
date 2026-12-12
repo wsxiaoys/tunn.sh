@@ -98,6 +98,9 @@ class TerminalSessionController extends ChangeNotifier {
       },
       onTabCloseStarted: onTabCloseStarted,
       onTabCloseRolledBack: onTabCloseRolledBack,
+      isSynchronizedOutputActive: () =>
+          !terminal.isDisposed &&
+          terminal.isModeEnabled(TerminalMode.synchronizedOutput),
       optimisticUnblockTtl: optimisticUnblockTtl,
       optimisticUnblockReconcileDelay: optimisticUnblockReconcileDelay,
       clock: clock,
@@ -173,6 +176,15 @@ class TerminalSessionController extends ChangeNotifier {
       onPrepareResumeReconnect: _focus.prepareForResumeReconnect,
     );
     _io.configureTerminal();
+    if (!terminal.isDisposed) {
+      final previousOnRenderHold = terminal.onRenderHold;
+      terminal.onRenderHold = (held) {
+        previousOnRenderHold?.call(held);
+        if (!held && !_disposed) {
+          _ctrl.onSynchronizedOutputEnded();
+        }
+      };
+    }
   }
 
   final RoomTarget host;
@@ -760,6 +772,9 @@ class TerminalSessionController extends ChangeNotifier {
     vtKeyboard.dispose();
     imageLayer.dispose();
     viewport.dispose();
+    if (!terminal.isDisposed) {
+      terminal.onRenderHold = null;
+    }
     terminal.dispose();
     _terminalRepaint.dispose();
     super.dispose();
