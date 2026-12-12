@@ -7,13 +7,10 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -23,7 +20,6 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
-	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
 )
@@ -189,67 +185,12 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 
 func TestSealAlertEnvelopeMatchesGoldenVectors(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
-	if err != nil {
-		t.Fatalf("read golden vectors: %v", err)
-	}
-	var doc struct {
-		Identities struct {
-			Host struct {
-				Seed string `json:"seed"`
-			} `json:"host"`
-			Recipient struct {
-				Seed        string `json:"seed"`
-				Fingerprint string `json:"fingerprint"`
-			} `json:"recipient"`
-		} `json:"identities"`
-		AlertEnvelope struct {
-			Valid []struct {
-				Name          string            `json:"name"`
-				RoomID        string            `json:"room_id"`
-				NodeName      string            `json:"node_name"`
-				ID            string            `json:"id"`
-				Plaintext     string            `json:"plaintext"`
-				DEK           string            `json:"dek"`
-				Nonce         string            `json:"nonce"`
-				EphSeed       string            `json:"eph_seed"`
-				WrapNonce     string            `json:"wrap_nonce"`
-				CT            string            `json:"ct"`
-				Sig           string            `json:"sig"`
-				Keys          map[string]string `json:"keys"`
-				ExpectedAgent proto.Agent       `json:"expected_agent"`
-			} `json:"valid"`
-		} `json:"alert_envelope"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal golden vectors: %v", err)
-	}
+	gv := loadGoldenVectors(t)
 
-	mustHex := func(s string) []byte {
-		t.Helper()
-		b, err := hex.DecodeString(s)
-		if err != nil {
-			t.Fatalf("decode hex %q: %v", s, err)
-		}
-		return b
-	}
-
-	hostPriv := ed25519.NewKeyFromSeed(mustHex(doc.Identities.Host.Seed))
-	recipPriv := ed25519.NewKeyFromSeed(mustHex(doc.Identities.Recipient.Seed))
-	recipPub := recipPriv.Public().(ed25519.PublicKey)
-	sshPub, err := ssh.NewPublicKey(recipPub)
-	if err != nil {
-		t.Fatalf("ssh.NewPublicKey: %v", err)
-	}
-	fp := ssh.FingerprintSHA256(sshPub)
-	if fp != doc.Identities.Recipient.Fingerprint {
-		t.Fatalf("recipient fp = %q, want %q", fp, doc.Identities.Recipient.Fingerprint)
-	}
-
-	if len(doc.AlertEnvelope.Valid) == 0 {
+	if len(gv.AlertEnvelope.Valid) == 0 {
 		t.Fatal("no alert_envelope.valid vectors found")
 	}
-	for _, vec := range doc.AlertEnvelope.Valid {
+	for _, vec := range gv.AlertEnvelope.Valid {
 		t.Run(vec.Name, func(t *testing.T) {
 			var payload proto.AlertPayload
 			if err := json.Unmarshal([]byte(vec.Plaintext), &payload); err != nil {
@@ -257,18 +198,18 @@ func TestSealAlertEnvelopeMatchesGoldenVectors(t *testing.T) {
 			}
 
 			var rngBuf bytes.Buffer
-			rngBuf.Write(mustHex(vec.DEK))
-			rngBuf.Write(mustHex(vec.Nonce))
-			rngBuf.Write(mustHex(vec.EphSeed))
-			rngBuf.Write(mustHex(vec.WrapNonce))
+			rngBuf.Write(mustDecodeHex(t, vec.DEK))
+			rngBuf.Write(mustDecodeHex(t, vec.Nonce))
+			rngBuf.Write(mustDecodeHex(t, vec.EphSeed))
+			rngBuf.Write(mustDecodeHex(t, vec.WrapNonce))
 
 			env, ok, err := sealAlertEnvelopeWithRand(
 				payload.Agent,
 				payload.Snippet,
-				hostPriv,
+				gv.HostPriv,
 				vec.RoomID,
 				vec.NodeName,
-				map[string]ed25519.PublicKey{fp: recipPub},
+				map[string]ed25519.PublicKey{gv.RecipFP: gv.RecipPub},
 				&rngBuf,
 			)
 			if err != nil || !ok || env == nil {
@@ -283,8 +224,8 @@ func TestSealAlertEnvelopeMatchesGoldenVectors(t *testing.T) {
 			if env.Sig != vec.Sig {
 				t.Fatalf("sig mismatch:\ngot:  %s\nwant: %s", env.Sig, vec.Sig)
 			}
-			if env.Keys[fp] != vec.Keys[fp] {
-				t.Fatalf("keys[%s] mismatch:\ngot:  %s\nwant: %s", fp, env.Keys[fp], vec.Keys[fp])
+			if env.Keys[gv.RecipFP] != vec.Keys[gv.RecipFP] {
+				t.Fatalf("keys[%s] mismatch:\ngot:  %s\nwant: %s", gv.RecipFP, env.Keys[gv.RecipFP], vec.Keys[gv.RecipFP])
 			}
 		})
 	}
@@ -361,41 +302,15 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 		startObserver(t, ctx, cancel, obs)
 
 		// Connection 1: cold start seeds baseline (no TypeAlert emitted).
-		c1a, c1b := net.Pipe()
-		defer c1a.Close()
-		defer c1b.Close()
-		ctrl1 := proto.NewConn(c1a)
-		srv1 := proto.NewConn(c1b)
-		recv1 := make(chan proto.Msg, 8)
-		go func() {
-			for {
-				m, err := srv1.Recv()
-				if err != nil {
-					return
-				}
-				recv1 <- m
-			}
-		}()
-
-		obs.setControl(ctrl1)
-		select {
-		case m := <-recv1:
-			if m.Type != proto.TypeAgents {
-				t.Fatalf("conn1 first msg = %+v, want TypeAgents", m)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for conn1 initial TypeAgents")
+		recv1, close1 := attachControlPipe(t, obs)
+		if m := readCtrlMsg(t, recv1); m.Type != proto.TypeAgents {
+			t.Fatalf("conn1 first msg = %+v, want TypeAgents", m)
 		}
-		select {
-		case m := <-recv1:
-			t.Fatalf("unexpected msg on conn1 cold start: %+v", m)
-		case <-time.After(80 * time.Millisecond):
-		}
+		expectNoCtrlMsg(t, recv1, 80*time.Millisecond)
 
 		// Disconnect (drain control stream) and transition p1 to blocked while offline.
 		obs.setControl(nil)
-		_ = c1a.Close()
-		_ = c1b.Close()
+		close1()
 
 		mu.Lock()
 		current = []Tab{
@@ -409,23 +324,7 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 
 		// Connection 2: reconnect must NOT re-baseline; p1's offline transition
 		// must be emitted once, while p-base stays deduplicated.
-		c2a, c2b := net.Pipe()
-		defer c2a.Close()
-		defer c2b.Close()
-		ctrl2 := proto.NewConn(c2a)
-		srv2 := proto.NewConn(c2b)
-		recv2 := make(chan proto.Msg, 8)
-		go func() {
-			for {
-				m, err := srv2.Recv()
-				if err != nil {
-					return
-				}
-				recv2 <- m
-			}
-		}()
-
-		obs.setControl(ctrl2)
+		recv2, _ := attachControlPipe(t, obs)
 
 		var gotAlert *proto.AlertEnvelope
 		deadline := time.After(time.Second)
@@ -599,17 +498,13 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 	obs.setControl(proto.NewConn(partA))
 	obs.sendAlerts(t.Context(), alerts)
 
-	select {
-	case m := <-firstMsg:
-		if m.Type != proto.TypeAlert {
-			t.Fatalf("partial first msg = %+v, want TypeAlert", m)
-		}
-		got := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
-		if got.Agent.Tab != "p1" {
-			t.Fatalf("partial first alert tab = %q, want p1", got.Agent.Tab)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for first alert on partial pipe")
+	m := readCtrlMsg(t, firstMsg)
+	if m.Type != proto.TypeAlert {
+		t.Fatalf("partial first msg = %+v, want TypeAlert", m)
+	}
+	got := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+	if got.Agent.Tab != "p1" {
+		t.Fatalf("partial first alert tab = %q, want p1", got.Agent.Tab)
 	}
 
 	// Next collectAlerts must return only p2 (p1 stayed marked).
@@ -619,34 +514,16 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 	}
 
 	// 4. Healthy reconnect: p2 is emitted once and its marker stays.
-	okA, okB := net.Pipe()
-	defer okA.Close()
-	defer okB.Close()
-	okSrv := proto.NewConn(okB)
-	okMsg := make(chan proto.Msg, 2)
-	go func() {
-		for {
-			m, err := okSrv.Recv()
-			if err != nil {
-				return
-			}
-			okMsg <- m
-		}
-	}()
-	obs.setControl(proto.NewConn(okA))
+	okMsg, _ := attachControlPipe(t, obs)
 	obs.sendAlerts(t.Context(), alerts)
 
-	select {
-	case m := <-okMsg:
-		if m.Type != proto.TypeAlert {
-			t.Fatalf("reconnect msg = %+v, want TypeAlert", m)
-		}
-		got := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
-		if got.Agent.Tab != "p2" || got.Agent.Since != "2026-12-04T12:02:00Z" {
-			t.Fatalf("reconnect alert payload = %+v, want p2@12:02:00Z", got)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for p2 alert on healthy reconnect")
+	m = readCtrlMsg(t, okMsg)
+	if m.Type != proto.TypeAlert {
+		t.Fatalf("reconnect msg = %+v, want TypeAlert", m)
+	}
+	got = openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+	if got.Agent.Tab != "p2" || got.Agent.Since != "2026-12-04T12:02:00Z" {
+		t.Fatalf("reconnect alert payload = %+v, want p2@12:02:00Z", got)
 	}
 
 	// Marker stayed after successful send: identical snapshot emits nothing.
@@ -785,37 +662,21 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 		}
 		return "Bash: git push origin main\n❯ 1. Yes\n2. No"
 	}
-	go obs.serve(ctx)
-
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	clientCtrl := proto.NewConn(c1)
-	serverCtrl := proto.NewConn(c2)
-
-	alertsCh := make(chan *proto.AlertEnvelope, 8)
-	agentsCh := make(chan uint64, 8)
-	go func() {
-		for {
-			m, err := serverCtrl.Recv()
-			if err != nil {
-				return
-			}
-			switch m.Type {
-			case proto.TypeAlert:
-				alertsCh <- m.Alert
-			case proto.TypeAgents:
-				agentsCh <- m.Seq
-			}
-		}
-	}()
+	startObserver(t, ctx, cancel, obs)
 
 	// Initial connect seeds p-seed silently: capture must NOT run.
-	obs.setControl(clientCtrl)
-	select {
-	case <-agentsCh:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for initial TypeAgents")
+	received, _ := attachControlPipe(t, obs)
+	readNextAlert := func() *proto.AlertEnvelope {
+		t.Helper()
+		for {
+			m := readCtrlMsg(t, received)
+			if m.Type == proto.TypeAlert {
+				return m.Alert
+			}
+		}
+	}
+	if m := readCtrlMsg(t, received); m.Type != proto.TypeAgents {
+		t.Fatalf("initial msg = %+v, want TypeAgents", m)
 	}
 	mu.Lock()
 	baseSamples := samples
@@ -836,18 +697,13 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	}
 	mu.Unlock()
 
-	select {
-	case env := <-alertsCh:
-		payload := openTestAlert(t, env, hostPub, roomID, recipPriv, recipFP)
-		if payload.Agent.Tab != "p1" {
-			t.Fatalf("alert tab = %q, want p1", payload.Agent.Tab)
-		}
-		wantSnippet := "Bash: git push origin main\n❯ 1. Yes\n2. No"
-		if payload.Snippet != wantSnippet {
-			t.Fatalf("snippet = %q, want %q", payload.Snippet, wantSnippet)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for p1 alert")
+	payload := openTestAlert(t, readNextAlert(), hostPub, roomID, recipPriv, recipFP)
+	if payload.Agent.Tab != "p1" {
+		t.Fatalf("alert tab = %q, want p1", payload.Agent.Tab)
+	}
+	wantSnippet := "Bash: git push origin main\n❯ 1. Yes\n2. No"
+	if payload.Snippet != wantSnippet {
+		t.Fatalf("snippet = %q, want %q", payload.Snippet, wantSnippet)
 	}
 
 	// Steady polls must not re-capture p1.
@@ -872,17 +728,12 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	})
 	mu.Unlock()
 
-	select {
-	case env := <-alertsCh:
-		payload := openTestAlert(t, env, hostPub, roomID, recipPriv, recipFP)
-		if payload.Agent.Tab != "p2" || payload.Agent.State != "error" {
-			t.Fatalf("p2 payload = %+v", payload)
-		}
-		if payload.Snippet != "" {
-			t.Fatalf("timed-out capture produced snippet %q, want empty", payload.Snippet)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for p2 alert after capture timeout")
+	payload = openTestAlert(t, readNextAlert(), hostPub, roomID, recipPriv, recipFP)
+	if payload.Agent.Tab != "p2" || payload.Agent.State != "error" {
+		t.Fatalf("p2 payload = %+v", payload)
+	}
+	if payload.Snippet != "" {
+		t.Fatalf("timed-out capture produced snippet %q, want empty", payload.Snippet)
 	}
 }
 
@@ -926,35 +777,20 @@ func TestSendAlertsOversizedEnvelopeRetriesWithoutSnippet(t *testing.T) {
 	obs.setRecipients(recipients)
 	obs.captureSnippet = func(context.Context, string) string { return bigSnippet }
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	obs.setControl(proto.NewConn(c1))
-
-	gotCh := make(chan proto.Msg, 1)
-	go func() {
-		m, err := proto.NewConn(c2).Recv()
-		if err == nil {
-			gotCh <- m
-		}
-	}()
+	gotCh, _ := attachControlPipe(t, obs)
 
 	obs.sendAlerts(t.Context(), []proto.Agent{agent})
 
-	select {
-	case m := <-gotCh:
-		if m.Type != proto.TypeAlert {
-			t.Fatalf("got msg type %q, want TypeAlert", m.Type)
-		}
-		payload := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
-		if payload.Agent.Tab != "p1" {
-			t.Fatalf("alert tab = %q, want p1", payload.Agent.Tab)
-		}
-		if payload.Snippet != "" {
-			t.Fatalf("expected fallback empty snippet, got %q", payload.Snippet)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for fallback alert without snippet")
+	m := readCtrlMsg(t, gotCh)
+	if m.Type != proto.TypeAlert {
+		t.Fatalf("got msg type %q, want TypeAlert", m.Type)
+	}
+	payload := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+	if payload.Agent.Tab != "p1" {
+		t.Fatalf("alert tab = %q, want p1", payload.Agent.Tab)
+	}
+	if payload.Snippet != "" {
+		t.Fatalf("expected fallback empty snippet, got %q", payload.Snippet)
 	}
 }
 
@@ -1005,38 +841,12 @@ func TestSealAlertDismissRoundTripGoldenAndInvalid(t *testing.T) {
 	}
 
 	// Golden vector verification.
-	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
-	if err != nil {
-		t.Fatalf("read golden vectors: %v", err)
-	}
-	var doc struct {
-		Identities struct {
-			Host struct {
-				Seed string `json:"seed"`
-			} `json:"host"`
-		} `json:"identities"`
-		AlertDismiss struct {
-			Valid []struct {
-				Name   string `json:"name"`
-				RoomID string `json:"room_id"`
-				ID     string `json:"id"`
-				Sig    string `json:"sig"`
-			} `json:"valid"`
-		} `json:"alert_dismiss"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal golden vectors: %v", err)
-	}
-	seed, err := hex.DecodeString(doc.Identities.Host.Seed)
-	if err != nil {
-		t.Fatalf("decode host seed: %v", err)
-	}
-	goldenPriv := ed25519.NewKeyFromSeed(seed)
-	if len(doc.AlertDismiss.Valid) == 0 {
+	gv := loadGoldenVectors(t)
+	if len(gv.AlertDismiss.Valid) == 0 {
 		t.Fatal("no alert_dismiss.valid vectors found")
 	}
-	for _, vec := range doc.AlertDismiss.Valid {
-		got, ok := sealAlertDismiss(vec.ID, goldenPriv, vec.RoomID)
+	for _, vec := range gv.AlertDismiss.Valid {
+		got, ok := sealAlertDismiss(vec.ID, gv.HostPriv, vec.RoomID)
 		if !ok || got == nil {
 			t.Fatalf("sealAlertDismiss(%s) failed", vec.Name)
 		}
@@ -1087,43 +897,16 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 		nodeName = "workstation-a"
 	)
 
-	newWiredObs := func(t *testing.T) (*agentObserver, chan proto.Msg) {
+	newWiredObs := func(t *testing.T) (*agentObserver, <-chan proto.Msg) {
 		t.Helper()
 		obs := newAgentObserver("herdr", hostPriv, io.Discard)
 		obs.captureSnippet = nil
 		obs.now = func() time.Time { return time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC) }
 		obs.setRoom(roomID, nodeName)
 		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
-		c1, c2 := net.Pipe()
-		t.Cleanup(func() {
-			_ = c1.Close()
-			_ = c2.Close()
-		})
-		obs.setControl(proto.NewConn(c1))
-		msgs := make(chan proto.Msg, 16)
-		go func() {
-			srv := proto.NewConn(c2)
-			for {
-				m, err := srv.Recv()
-				if err != nil {
-					return
-				}
-				msgs <- m
-			}
-		}()
+		msgs, _ := attachControlPipe(t, obs)
 		obs.collectAlerts(nil) // seed empty baseline
 		return obs, msgs
-	}
-
-	readMsg := func(t *testing.T, ch chan proto.Msg) proto.Msg {
-		t.Helper()
-		select {
-		case m := <-ch:
-			return m
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for control message")
-			return proto.Msg{}
-		}
 	}
 
 	// 1. blocked -> working / idle / done / closed; error -> working / idle / closed.
@@ -1176,7 +959,7 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 				obs.sendDismisses()
 				obs.sendAlerts(t.Context(), alerts)
 
-				m1 := readMsg(t, msgs)
+				m1 := readCtrlMsg(t, msgs)
 				if m1.Type != proto.TypeAlert || m1.Alert == nil {
 					t.Fatalf("first msg = %+v, want TypeAlert", m1)
 				}
@@ -1186,7 +969,7 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 				obs.sendDismisses()
 				obs.sendAlerts(t.Context(), alerts)
 
-				m2 := readMsg(t, msgs)
+				m2 := readCtrlMsg(t, msgs)
 				if m2.Type != proto.TypeAlertDismiss {
 					t.Fatalf("second msg = %+v, want TypeAlertDismiss", m2)
 				}
@@ -1196,11 +979,7 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 				alerts = obs.collectAlerts(tc.nextSnap)
 				obs.sendDismisses()
 				obs.sendAlerts(t.Context(), alerts)
-				select {
-				case extra := <-msgs:
-					t.Fatalf("unexpected duplicate msg: %+v", extra)
-				case <-time.After(30 * time.Millisecond):
-				}
+				expectNoCtrlMsg(t, msgs, 30*time.Millisecond)
 			})
 		})
 	}
@@ -1214,7 +993,7 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 			alerts := obs.collectAlerts([]proto.Agent{a1})
 			obs.sendDismisses()
 			obs.sendAlerts(t.Context(), alerts)
-			m1 := readMsg(t, msgs)
+			m1 := readCtrlMsg(t, msgs)
 			if m1.Type != proto.TypeAlert {
 				t.Fatalf("msg1 = %+v, want TypeAlert", m1)
 			}
@@ -1224,8 +1003,8 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 			alerts = obs.collectAlerts([]proto.Agent{a2})
 			obs.sendDismisses()
 			obs.sendAlerts(t.Context(), alerts)
-			d1 := readMsg(t, msgs)
-			m2 := readMsg(t, msgs)
+			d1 := readCtrlMsg(t, msgs)
+			m2 := readCtrlMsg(t, msgs)
 			if d1.Type != proto.TypeAlertDismiss {
 				t.Fatalf("expected dismiss before new alert, got %+v", d1)
 			}
@@ -1239,8 +1018,8 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 			alerts = obs.collectAlerts([]proto.Agent{a3})
 			obs.sendDismisses()
 			obs.sendAlerts(t.Context(), alerts)
-			d2 := readMsg(t, msgs)
-			m3 := readMsg(t, msgs)
+			d2 := readCtrlMsg(t, msgs)
+			m3 := readCtrlMsg(t, msgs)
 			if d2.Type != proto.TypeAlertDismiss {
 				t.Fatalf("expected dismiss for id2 before error alert, got %+v", d2)
 			}
@@ -1289,27 +1068,14 @@ func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
 	}
 
 	// 2. Failed TypeAlertDismiss retains pendingDismisses and delivers on reconnect.
-	c1, c2 := net.Pipe()
-	obs.setControl(proto.NewConn(c1))
-	got1 := make(chan proto.Msg, 4)
-	go func() {
-		srv := proto.NewConn(c2)
-		for {
-			m, err := srv.Recv()
-			if err != nil {
-				return
-			}
-			got1 <- m
-		}
-	}()
+	got1, close1 := attachControlPipe(t, obs)
 	alerts = obs.collectAlerts([]proto.Agent{
 		{Tab: "p1", State: "blocked", Kind: "permission", Since: "2026-12-04T12:02:00Z"},
 	})
 	obs.sendAlerts(t.Context(), alerts)
-	mAlert := <-got1
+	mAlert := readCtrlMsg(t, got1)
 	alertID := mAlert.Alert.ID
-	_ = c1.Close()
-	_ = c2.Close()
+	close1()
 
 	// Resolve while pipe is broken -> sendDismisses fails and retains entry.
 	obs.collectAlerts([]proto.Agent{
@@ -1321,31 +1087,13 @@ func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
 	}
 
 	// Reconnect on healthy pipe -> dismiss is delivered.
-	ok1, ok2 := net.Pipe()
-	defer ok1.Close()
-	defer ok2.Close()
-	obs.setControl(proto.NewConn(ok1))
-	got2 := make(chan proto.Msg, 16)
-	go func() {
-		srv := proto.NewConn(ok2)
-		for {
-			m, err := srv.Recv()
-			if err != nil {
-				return
-			}
-			got2 <- m
-		}
-	}()
+	got2, _ := attachControlPipe(t, obs)
 	obs.sendDismisses()
-	select {
-	case m := <-got2:
-		if m.Type != proto.TypeAlertDismiss {
-			t.Fatalf("reconnect msg = %+v, want TypeAlertDismiss", m)
-		}
-		verifyTestDismiss(t, m.Dismiss, hostPub, roomID, alertID)
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for retried TypeAlertDismiss")
+	m := readCtrlMsg(t, got2)
+	if m.Type != proto.TypeAlertDismiss {
+		t.Fatalf("reconnect msg = %+v, want TypeAlertDismiss", m)
 	}
+	verifyTestDismiss(t, m.Dismiss, hostPub, roomID, alertID)
 	if len(obs.pendingDismisses) != 0 {
 		t.Fatalf("pendingDismisses not cleared after delivery: %+v", obs.pendingDismisses)
 	}
@@ -1418,33 +1166,13 @@ func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
 		copy(cp, current)
 		return cp, nil
 	}
-	go obs.serve(ctx)
+	startObserver(t, ctx, cancel, obs)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-	obs.setControl(proto.NewConn(c1))
-
-	received := make(chan proto.Msg, 16)
-	go func() {
-		srv := proto.NewConn(c2)
-		for {
-			m, err := srv.Recv()
-			if err != nil {
-				return
-			}
-			received <- m
-		}
-	}()
+	received, _ := attachControlPipe(t, obs)
 
 	// Wait for initial TypeAgents (no TypeAlert).
-	select {
-	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 1 {
-			t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for initial TypeAgents")
+	if m := readCtrlMsg(t, received); m.Type != proto.TypeAgents || m.Seq != 1 {
+		t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
 	}
 
 	// Transition p1 to blocked -> TypeAlert and updated TypeAgents arrive.
@@ -1523,42 +1251,19 @@ func TestSendDismissesDropsRoomMismatchAndClearsWhenNoRecipients(t *testing.T) {
 		obs.setRoom("room-new", "workstation-a")
 		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
-		obs.setControl(proto.NewConn(c1))
-
-		got := make(chan proto.Msg, 4)
-		go func() {
-			srv := proto.NewConn(c2)
-			for {
-				m, err := srv.Recv()
-				if err != nil {
-					return
-				}
-				got <- m
-			}
-		}()
+		got, _ := attachControlPipe(t, obs)
 
 		// Queue one dismiss for an old room and one for the current room.
 		obs.queueDismiss("id-old-room", "room-old")
 		obs.queueDismiss("id-new-room", "room-new")
 		obs.sendDismisses()
 
-		select {
-		case m := <-got:
-			if m.Type != proto.TypeAlertDismiss {
-				t.Fatalf("got %q, want TypeAlertDismiss", m.Type)
-			}
-			verifyTestDismiss(t, m.Dismiss, hostPub, "room-new", "id-new-room")
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for room-new dismiss")
+		m := readCtrlMsg(t, got)
+		if m.Type != proto.TypeAlertDismiss {
+			t.Fatalf("got %q, want TypeAlertDismiss", m.Type)
 		}
-		select {
-		case extra := <-got:
-			t.Fatalf("unexpected dismiss for mismatched room: %+v", extra)
-		case <-time.After(30 * time.Millisecond):
-		}
+		verifyTestDismiss(t, m.Dismiss, hostPub, "room-new", "id-new-room")
+		expectNoCtrlMsg(t, got, 30*time.Millisecond)
 		if len(obs.pendingDismisses) != 0 {
 			t.Fatalf("pendingDismisses not drained: %+v", obs.pendingDismisses)
 		}
@@ -1570,11 +1275,7 @@ func TestSendDismissesDropsRoomMismatchAndClearsWhenNoRecipients(t *testing.T) {
 		if len(obs.pendingDismisses) != 0 {
 			t.Fatalf("pendingDismisses not cleared when len(recipients)==0: %+v", obs.pendingDismisses)
 		}
-		select {
-		case extra := <-got:
-			t.Fatalf("unexpected dismiss when len(recipients)==0: %+v", extra)
-		case <-time.After(30 * time.Millisecond):
-		}
+		expectNoCtrlMsg(t, got, 30*time.Millisecond)
 	})
 }
 
@@ -1660,37 +1361,29 @@ func TestCollectAlertsDwellExtendedWindow(t *testing.T) {
 		}
 	})
 
-	t.Run("host_inactive_uses_base_floor", func(t *testing.T) {
-		t.Parallel()
-		now := base.Add(15 * time.Second)
-		obs := newAgentObserver("herdr", hostPriv, io.Discard)
-		obs.now = func() time.Time { return now }
-		obs.hostActive = func() bool { return false }
-		obs.collectAlerts(nil)
+	for _, tc := range []struct {
+		name       string
+		hostActive func() bool
+	}{
+		{name: "host_inactive_uses_base_floor", hostActive: func() bool { return false }},
+		{name: "nil_probe_uses_base_floor", hostActive: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			now := base.Add(15 * time.Second)
+			obs := newAgentObserver("herdr", hostPriv, io.Discard)
+			obs.now = func() time.Time { return now }
+			obs.hostActive = tc.hostActive
+			obs.collectAlerts(nil)
 
-		got := obs.collectAlerts([]proto.Agent{
-			{Tab: "p-15s", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+			got := obs.collectAlerts([]proto.Agent{
+				{Tab: "p-15s", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+			})
+			if len(got) != 1 || got[0].Tab != "p-15s" {
+				t.Fatalf("collectAlerts(%s) at 15s = %+v, want [p-15s]", tc.name, got)
+			}
 		})
-		if len(got) != 1 || got[0].Tab != "p-15s" {
-			t.Fatalf("collectAlerts(hostActive=false) at 15s = %+v, want [p-15s]", got)
-		}
-	})
-
-	t.Run("nil_probe_uses_base_floor", func(t *testing.T) {
-		t.Parallel()
-		now := base.Add(15 * time.Second)
-		obs := newAgentObserver("herdr", hostPriv, io.Discard)
-		obs.now = func() time.Time { return now }
-		obs.hostActive = nil
-		obs.collectAlerts(nil)
-
-		got := obs.collectAlerts([]proto.Agent{
-			{Tab: "p-15s", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
-		})
-		if len(got) != 1 || got[0].Tab != "p-15s" {
-			t.Fatalf("collectAlerts(hostActive=nil) at 15s = %+v, want [p-15s]", got)
-		}
-	})
+	}
 }
 
 func TestCollectAlertsDwellApprovalNoAlertNoDismiss(t *testing.T) {
@@ -1698,71 +1391,49 @@ func TestCollectAlertsDwellApprovalNoAlertNoDismiss(t *testing.T) {
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 
-	t.Run("leaves_blocked_inside_window", func(t *testing.T) {
-		t.Parallel()
-		now := base.Add(15 * time.Second)
-		obs := newAgentObserver("herdr", hostPriv, io.Discard)
-		obs.now = func() time.Time { return now }
-		obs.hostActive = func() bool { return true }
-		obs.collectAlerts(nil)
+	for _, tc := range []struct {
+		name string
+		next proto.Agent
+	}{
+		{
+			name: "leaves_blocked_inside_window",
+			next: proto.Agent{Tab: "p1", State: "working", Since: base.Add(18 * time.Second).Format(time.RFC3339)},
+		},
+		{
+			name: "moves_to_new_tuple_inside_window",
+			next: proto.Agent{Tab: "p1", State: "error", Since: base.Add(16 * time.Second).Format(time.RFC3339)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			now := base.Add(15 * time.Second)
+			obs := newAgentObserver("herdr", hostPriv, io.Discard)
+			obs.now = func() time.Time { return now }
+			obs.hostActive = func() bool { return true }
+			obs.collectAlerts(nil)
 
-		// Held under active window.
-		if got := obs.collectAlerts([]proto.Agent{
-			{Tab: "p1", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
-		}); got != nil {
-			t.Fatalf("held collectAlerts = %+v, want nil", got)
-		}
-		if _, seen := obs.seenAlerts["p1"]; seen {
-			t.Fatalf("held p1 in seenAlerts: %+v", obs.seenAlerts)
-		}
+			// Held under active window.
+			if got := obs.collectAlerts([]proto.Agent{
+				{Tab: "p1", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+			}); got != nil {
+				t.Fatalf("held collectAlerts = %+v, want nil", got)
+			}
+			if _, seen := obs.seenAlerts["p1"]; seen {
+				t.Fatalf("held p1 in seenAlerts: %+v", obs.seenAlerts)
+			}
 
-		// User approves prompt -> agent leaves blocked.
-		now = base.Add(18 * time.Second)
-		if got := obs.collectAlerts([]proto.Agent{
-			{Tab: "p1", State: "working", Since: now.Format(time.RFC3339)},
-		}); got != nil {
-			t.Fatalf("resolved collectAlerts = %+v, want nil", got)
-		}
-		if len(obs.pendingDismisses) != 0 {
-			t.Fatalf("pendingDismisses = %+v, want empty", obs.pendingDismisses)
-		}
-		if len(obs.emittedAlerts) != 0 {
-			t.Fatalf("emittedAlerts = %+v, want empty", obs.emittedAlerts)
-		}
-	})
-
-	t.Run("moves_to_new_tuple_inside_window", func(t *testing.T) {
-		t.Parallel()
-		now := base.Add(15 * time.Second)
-		obs := newAgentObserver("herdr", hostPriv, io.Discard)
-		obs.now = func() time.Time { return now }
-		obs.hostActive = func() bool { return true }
-		obs.collectAlerts(nil)
-
-		// Held under active window.
-		if got := obs.collectAlerts([]proto.Agent{
-			{Tab: "p1", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
-		}); got != nil {
-			t.Fatalf("held collectAlerts = %+v, want nil", got)
-		}
-		if _, seen := obs.seenAlerts["p1"]; seen {
-			t.Fatalf("held p1 in seenAlerts: %+v", obs.seenAlerts)
-		}
-
-		// Tab transitions to a new (state, since) tuple that is also inside the window.
-		now = base.Add(18 * time.Second)
-		if got := obs.collectAlerts([]proto.Agent{
-			{Tab: "p1", State: "error", Since: base.Add(16 * time.Second).Format(time.RFC3339)},
-		}); got != nil {
-			t.Fatalf("replacement collectAlerts = %+v, want nil", got)
-		}
-		if len(obs.pendingDismisses) != 0 {
-			t.Fatalf("pendingDismisses = %+v, want empty", obs.pendingDismisses)
-		}
-		if len(obs.emittedAlerts) != 0 {
-			t.Fatalf("emittedAlerts = %+v, want empty", obs.emittedAlerts)
-		}
-	})
+			now = base.Add(18 * time.Second)
+			if got := obs.collectAlerts([]proto.Agent{tc.next}); got != nil {
+				t.Fatalf("%s collectAlerts = %+v, want nil", tc.name, got)
+			}
+			if len(obs.pendingDismisses) != 0 {
+				t.Fatalf("pendingDismisses = %+v, want empty", obs.pendingDismisses)
+			}
+			if len(obs.emittedAlerts) != 0 {
+				t.Fatalf("emittedAlerts = %+v, want empty", obs.emittedAlerts)
+			}
+		})
+	}
 }
 
 func TestCollectAlertsHostActiveProbeCallCount(t *testing.T) {
