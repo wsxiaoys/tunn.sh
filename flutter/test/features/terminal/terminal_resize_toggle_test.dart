@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
@@ -42,51 +45,55 @@ void main() {
   group('TerminalSessionController autoResize lock', () {
     test(
       'connects with 120-col pty-req, suppresses remote window-change while autoResize is false, and immediately fits when toggled true',
-      () async {
-        final wire = ControllableAuxSession();
-        final repo = _RecordingTerminalRepository(wire);
-        final controller = TerminalSessionController(
-          host: buildHost('wide-node'),
-          repository: repo,
-          autoResize: false,
-        );
-        addTearDown(controller.dispose);
+      () {
+        fakeAsync((async) {
+          final wire = ControllableAuxSession();
+          final repo = _RecordingTerminalRepository(wire);
+          final controller = TerminalSessionController(
+            host: buildHost('wide-node'),
+            repository: repo,
+            autoResize: false,
+          );
+          addTearDown(controller.dispose);
 
-        expect(controller.autoResize, isFalse);
-        expect(controller.lockedColumns, defaultLockedTerminalColumns);
-        expect(controller.terminal.cols, defaultLockedTerminalColumns);
+          expect(controller.autoResize, isFalse);
+          expect(controller.lockedColumns, defaultLockedTerminalColumns);
+          expect(controller.terminal.cols, defaultLockedTerminalColumns);
 
-        await controller.connect();
+          unawaited(controller.connect());
+          async.flushMicrotasks();
 
-        expect(repo.connectSizes, hasLength(1));
-        expect(repo.connectSizes.single.columns, defaultLockedTerminalColumns);
-        expect(repo.connectSizes.single.keepSize, isTrue);
-        expect(wire.resizes, isEmpty);
+          expect(repo.connectSizes, hasLength(1));
+          expect(repo.connectSizes.single.columns, defaultLockedTerminalColumns);
+          expect(repo.connectSizes.single.keepSize, isTrue);
+          expect(wire.resizes, isEmpty);
 
-        // Suppresses remote window-change across viewport resize, flush,
-        // forceResize, and app resume while autoResize is false.
-        controller.handleViewportResize(44, 28, 780, 1200);
-        await Future<void>.delayed(const Duration(milliseconds: 300));
-        expect(wire.resizes, isEmpty);
-        expect(controller.terminal.cols, defaultLockedTerminalColumns);
+          // Suppresses remote window-change across viewport resize, flush,
+          // forceResize, and app resume while autoResize is false.
+          controller.handleViewportResize(44, 28, 780, 1200);
+          async.elapse(const Duration(milliseconds: 300));
+          expect(wire.resizes, isEmpty);
+          expect(controller.terminal.cols, defaultLockedTerminalColumns);
 
-        controller.forceResize();
-        expect(wire.resizes, isEmpty);
+          controller.forceResize();
+          expect(wire.resizes, isEmpty);
 
-        await controller.handleAppResumed();
-        expect(wire.resizes, isEmpty);
+          unawaited(controller.handleAppResumed());
+          async.flushMicrotasks();
+          expect(wire.resizes, isEmpty);
 
-        // Record latest phone viewport while locked, then toggle back ON:
-        // must resize locally and dispatch immediately (no 250ms wait).
-        controller.handleViewportResize(45, 30, 780, 1200);
-        expect(wire.resizes, isEmpty);
-        expect(controller.terminal.cols, defaultLockedTerminalColumns);
+          // Record latest phone viewport while locked, then toggle back ON:
+          // must resize locally and dispatch immediately (no 250ms wait).
+          controller.handleViewportResize(45, 30, 780, 1200);
+          expect(wire.resizes, isEmpty);
+          expect(controller.terminal.cols, defaultLockedTerminalColumns);
 
-        controller.autoResize = true;
-        expect(controller.terminal.cols, 45);
-        expect(controller.terminal.rows, 30);
-        expect(wire.resizes, hasLength(1));
-        expect(wire.resizes.single, (45, 30, 780, 1200));
+          controller.autoResize = true;
+          expect(controller.terminal.cols, 45);
+          expect(controller.terminal.rows, 30);
+          expect(wire.resizes, hasLength(1));
+          expect(wire.resizes.single, (45, 30, 780, 1200));
+        });
       },
     );
 

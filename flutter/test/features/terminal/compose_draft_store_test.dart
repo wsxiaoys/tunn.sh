@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
@@ -179,78 +180,96 @@ void main() {
       },
     );
 
-    test('coalesces rapid edits within debounce window', () async {
-      final repo = _GatedDraftRepository();
-      final store = ComposeDraftStore(
-        repository: repo,
-        debounceDuration: const Duration(milliseconds: 60),
-      );
-      addTearDown(store.dispose);
-      await store.load();
+    test('coalesces rapid edits within debounce window', () {
+      fakeAsync((async) {
+        final repo = _GatedDraftRepository();
+        const debounce = Duration(milliseconds: 60);
+        final store = ComposeDraftStore(
+          repository: repo,
+          debounceDuration: debounce,
+        );
+        addTearDown(store.dispose);
+        unawaited(store.load());
+        async.flushMicrotasks();
 
-      store.setDraft('host-1:t1', 'g');
-      store.setDraft('host-1:t1', 'gi');
-      store.setDraft('host-1:t1', 'git');
-      store.setDraft('host-1:t1', 'git status');
+        store.setDraft('host-1:t1', 'g');
+        store.setDraft('host-1:t1', 'gi');
+        store.setDraft('host-1:t1', 'git');
+        store.setDraft('host-1:t1', 'git status');
 
-      expect(repo.saveCalls, 0);
-      await Future<void>.delayed(const Duration(milliseconds: 110));
-      expect(repo.saveCalls, 1);
-      expect(repo.stored, <String, String>{'host-1:t1': 'git status'});
+        expect(repo.saveCalls, 0);
+        async.elapse(debounce);
+        async.flushMicrotasks();
+        expect(repo.saveCalls, 1);
+        expect(repo.stored, <String, String>{'host-1:t1': 'git status'});
+      });
     });
 
     test(
       'deleteImmediately writes right away and cancels pending debounce',
-      () async {
-        final repo = _GatedDraftRepository(
-          initial: <String, String>{'host-1:t1': 'persisted'},
-        );
-        final store = ComposeDraftStore(
-          repository: repo,
-          debounceDuration: const Duration(milliseconds: 200),
-        );
-        addTearDown(store.dispose);
-        await store.load();
+      () {
+        fakeAsync((async) {
+          final repo = _GatedDraftRepository(
+            initial: <String, String>{'host-1:t1': 'persisted'},
+          );
+          const debounce = Duration(milliseconds: 200);
+          final store = ComposeDraftStore(
+            repository: repo,
+            debounceDuration: debounce,
+          );
+          addTearDown(store.dispose);
+          unawaited(store.load());
+          async.flushMicrotasks();
 
-        store.setDraft('host-1:t1', 'persisted edited');
-        await store.deleteImmediately('host-1:t1');
+          store.setDraft('host-1:t1', 'persisted edited');
+          unawaited(store.deleteImmediately('host-1:t1'));
+          async.flushMicrotasks();
 
-        expect(store.draftFor('host-1:t1'), isNull);
-        expect(repo.saveCalls, 1);
-        expect(repo.stored, isEmpty);
+          expect(store.draftFor('host-1:t1'), isNull);
+          expect(repo.saveCalls, 1);
+          expect(repo.stored, isEmpty);
 
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-        // Debounce timer was cancelled, so no redundant follow-up save fired.
-        expect(repo.saveCalls, 1);
+          async.elapse(debounce + const Duration(milliseconds: 50));
+          async.flushMicrotasks();
+          // Debounce timer was cancelled, so no redundant follow-up save fired.
+          expect(repo.saveCalls, 1);
+        });
       },
     );
 
     test(
       'flush writes immediately, cancels debounce, and clear wipes without resurrection',
-      () async {
-        final repo = _GatedDraftRepository();
-        final store = ComposeDraftStore(
-          repository: repo,
-          debounceDuration: const Duration(milliseconds: 200),
-        );
-        addTearDown(store.dispose);
-        await store.load();
+      () {
+        fakeAsync((async) {
+          final repo = _GatedDraftRepository();
+          const debounce = Duration(milliseconds: 200);
+          final store = ComposeDraftStore(
+            repository: repo,
+            debounceDuration: debounce,
+          );
+          addTearDown(store.dispose);
+          unawaited(store.load());
+          async.flushMicrotasks();
 
-        store.setDraft('host-1:t1', 'hello');
-        await store.flush();
-        expect(repo.saveCalls, 1);
-        expect(repo.stored, <String, String>{'host-1:t1': 'hello'});
+          store.setDraft('host-1:t1', 'hello');
+          unawaited(store.flush());
+          async.flushMicrotasks();
+          expect(repo.saveCalls, 1);
+          expect(repo.stored, <String, String>{'host-1:t1': 'hello'});
 
-        // Queue a new debounced edit then clear before it fires.
-        store.setDraft('host-1:t2', 'secret');
-        await store.clear();
-        expect(store.drafts, isEmpty);
-        expect(repo.clearCalls, 1);
-        expect(repo.stored, isEmpty);
+          // Queue a new debounced edit then clear before it fires.
+          store.setDraft('host-1:t2', 'secret');
+          unawaited(store.clear());
+          async.flushMicrotasks();
+          expect(store.drafts, isEmpty);
+          expect(repo.clearCalls, 1);
+          expect(repo.stored, isEmpty);
 
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-        expect(repo.saveCalls, 1);
-        expect(repo.stored, isEmpty);
+          async.elapse(debounce + const Duration(milliseconds: 50));
+          async.flushMicrotasks();
+          expect(repo.saveCalls, 1);
+          expect(repo.stored, isEmpty);
+        });
       },
     );
 
@@ -414,23 +433,27 @@ void main() {
 
     test(
       'removeDraft before load avoids unnecessary save when key absent on disk',
-      () async {
-        final gate = Completer<Map<String, String>>();
-        final repo = _GatedDraftRepository()..loadGate = gate;
-        final store = ComposeDraftStore(
-          repository: repo,
-          debounceDuration: const Duration(milliseconds: 30),
-        );
-        addTearDown(store.dispose);
+      () {
+        fakeAsync((async) {
+          final gate = Completer<Map<String, String>>();
+          final repo = _GatedDraftRepository()..loadGate = gate;
+          const debounce = Duration(milliseconds: 30);
+          final store = ComposeDraftStore(
+            repository: repo,
+            debounceDuration: debounce,
+          );
+          addTearDown(store.dispose);
 
-        final loadFuture = store.load();
-        store.removeDraft('host-1:');
-        gate.complete(<String, String>{'host-1:tab-1': 'kept'});
-        await loadFuture;
-        await Future<void>.delayed(const Duration(milliseconds: 80));
+          unawaited(store.load());
+          store.removeDraft('host-1:');
+          gate.complete(<String, String>{'host-1:tab-1': 'kept'});
+          async.flushMicrotasks();
+          async.elapse(debounce + const Duration(milliseconds: 50));
+          async.flushMicrotasks();
 
-        expect(repo.saveCalls, 0);
-        expect(store.draftFor('host-1:tab-1'), 'kept');
+          expect(repo.saveCalls, 0);
+          expect(store.draftFor('host-1:tab-1'), 'kept');
+        });
       },
     );
 
