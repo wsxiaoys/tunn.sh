@@ -201,11 +201,9 @@ class _TerminalPageState extends State<TerminalPage>
   String? _lastScopeKey;
   TerminalSessionController? _lastSnapSession;
   int _lastSnapToBottomRevision = 0;
-  // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
-  // while reading/scrolling, and a dedicated field composes lines. ON by default
-  // so opening a terminal never pops the keyboard; the Compose key and the
-  // header toggle switch to Direct keyboard mode.
-  bool _inputLineMode = true;
+  // Transiently opens the Compose Bar when queueing a TUI inline comment while
+  // the user's persisted Input line preference is OFF, without mutating it.
+  bool _temporaryInputLineMode = false;
   // Set when the user explicitly toggles Input line mode back ON while viewing
   // a blocked agent; resets as soon as the agent unblocks or the focused
   // session/tab changes, so any blocked agent automatically yields the bottom
@@ -469,7 +467,9 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   bool _effectiveInputLineMode(TerminalSessionController? session) {
-    if (!_inputLineMode) {
+    final enabled =
+        widget.themeController.terminalInputLineMode || _temporaryInputLineMode;
+    if (!enabled) {
       return false;
     }
     final blocked = session?.isActiveTabBlocked ?? false;
@@ -1215,18 +1215,20 @@ class _TerminalPageState extends State<TerminalPage>
     final blocked = active?.isActiveTabBlocked ?? false;
     if (_effectiveInputLineMode(active)) {
       setState(() {
-        _inputLineMode = false;
         _allowInputLineWhileBlocked = false;
         _blockedScopeKey = null;
+        _temporaryInputLineMode = false;
       });
+      unawaited(widget.themeController.setTerminalInputLineMode(false));
     } else {
       setState(() {
-        _inputLineMode = true;
         _allowInputLineWhileBlocked = blocked;
         _blockedScopeKey = blocked && active != null
             ? TerminalComposeDraftBinder.scopeKeyOf(active)
             : null;
+        _temporaryInputLineMode = false;
       });
+      unawaited(widget.themeController.setTerminalInputLineMode(true));
       _dismissKeyboard();
     }
   }
@@ -1760,7 +1762,7 @@ class _TerminalPageState extends State<TerminalPage>
     if (result.addedNew && !_effectiveInputLineMode(session)) {
       final blocked = session.isActiveTabBlocked;
       setState(() {
-        _inputLineMode = true;
+        _temporaryInputLineMode = true;
         _allowInputLineWhileBlocked = blocked;
         _blockedScopeKey = blocked ? scopeKey : null;
       });

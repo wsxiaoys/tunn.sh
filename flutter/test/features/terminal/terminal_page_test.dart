@@ -4,8 +4,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/platform/external_url_bridge.g.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -178,6 +180,78 @@ void main() {
       'draft text',
     );
   });
+
+  testWidgets(
+    'input-line toggle persists across TerminalPage recreation and app restart',
+    (tester) async {
+      final storage = MemoryKvStore();
+      final repository = ThemePreferencesRepository(storage);
+      final themeController = ThemeController(repository);
+      await themeController.load();
+      expect(themeController.terminalInputLineMode, isTrue);
+
+      final session = TrackableTerminalSession();
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('persist-input-line'));
+
+      Future<void> pumpWithController(
+        ThemeController controller, {
+        required Key pageKey,
+      }) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              key: pageKey,
+              workspace: workspace,
+              themeController: controller,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await pumpWithController(
+        themeController,
+        pageKey: const ValueKey('page-1'),
+      );
+      expect(find.byType(TextField), findsOneWidget);
+
+      // Turn OFF Input line mode.
+      await tester.tap(find.byTooltip('Hide input line'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsNothing);
+      expect(themeController.terminalInputLineMode, isFalse);
+      expect((await repository.load()).terminalInputLineMode, isFalse);
+
+      // Recreate TerminalPage with a fresh ThemeController reloaded from the
+      // same KvStore (simulating app restart) -> Input line stays OFF.
+      final restartedController = ThemeController(repository);
+      await restartedController.load();
+      expect(restartedController.terminalInputLineMode, isFalse);
+
+      await pumpWithController(
+        restartedController,
+        pageKey: const ValueKey('page-2'),
+      );
+      expect(find.byType(TextField), findsNothing);
+      expect(
+        tester.widget<VtTerminalView>(find.byType(VtTerminalView)).readOnly,
+        isFalse,
+      );
+
+      // Turn Input line back ON -> persists true.
+      await tester.tap(find.byTooltip('Input line'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+      expect(restartedController.terminalInputLineMode, isTrue);
+      expect((await repository.load()).terminalInputLineMode, isTrue);
+    },
+  );
 
   testWidgets('the header keeps the Input line toggle while the keyboard is up', (
     tester,
