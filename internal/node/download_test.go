@@ -355,10 +355,10 @@ func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
 	}
 }
 
-// TestClientBuildFields pins the hello's Version and Commit, which the handshake
-// test above cannot: it runs in an environment with no stamped Version and no
-// revision override, so it compares "" to "". The hello's Client must carry the
-// RELEASE-identifying Version and the VCS Commit, not just a sha256. This is
+// The hello's Client must carry the RELEASE-identifying Version and the VCS
+// Commit, not just a sha256. Nothing else pins those two: the handshake test
+// runs in an environment with no stamped Version and no revision override, so
+// it compares "" to "" and a hardcoded-empty Version would still pass. This is
 // deliberately NOT parallel — it stamps the buildinfo package vars and restores
 // them (sequential tests finish before any parallel test resumes).
 func TestClientBuildFields(t *testing.T) {
