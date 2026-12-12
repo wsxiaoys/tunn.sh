@@ -41,6 +41,29 @@ class TerminalDevPreviewComment {
       screenshotBytes: screenshotBytes,
     );
   }
+
+  factory TerminalDevPreviewComment.fromInlineComment(
+    TerminalInlineComment item,
+  ) {
+    return TerminalDevPreviewComment(
+      id: item.id,
+      selectedText: item.targetLabel,
+      selector: item.anchor,
+      comment: item.comment,
+      targetKind: switch (item.kind) {
+        TerminalInlineCommentKind.element =>
+          TerminalDevPreviewCommentTargetKind.element,
+        TerminalInlineCommentKind.screenshot =>
+          TerminalDevPreviewCommentTargetKind.screenshot,
+        TerminalInlineCommentKind.text ||
+        TerminalInlineCommentKind.line ||
+        TerminalInlineCommentKind.hunk ||
+        TerminalInlineCommentKind.quote =>
+          TerminalDevPreviewCommentTargetKind.text,
+      },
+      screenshotBytes: item.screenshotBytes,
+    );
+  }
 }
 
 /// Pure Dart domain model for the in-terminal Dev Preview overlay mock.
