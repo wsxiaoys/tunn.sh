@@ -131,39 +131,98 @@ func echoAndOwn(m *resume.Manager, owner string) {
 	}()
 }
 
+// connRecorder records transports accepted by a test node and exposes the first
+// one so tests can sever it mid-session.
+type connRecorder struct {
+	mu    sync.Mutex
+	conns []net.Conn
+	onAdd func(n int)
+}
+
+func (r *connRecorder) add(c net.Conn) {
+	r.mu.Lock()
+	r.conns = append(r.conns, c)
+	n := len(r.conns)
+	r.mu.Unlock()
+	if r.onAdd != nil {
+		r.onAdd(n)
+	}
+}
+
+func (r *connRecorder) serve(m *resume.Manager, c net.Conn) { r.add(c); _ = m.Serve(c) }
+
+func (r *connRecorder) first() net.Conn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.conns) == 0 {
+		return nil
+	}
+	return r.conns[0]
+}
+
+func (r *connRecorder) len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.conns)
+}
+
+type resumeRunHarness struct {
+	mgr    *resume.Manager
+	node   *testNode
+	out    *bufWriter
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan error
+}
+
+// startResumeRun builds the shared resume Run() fixture. cfg carries the
+// per-test overrides (Stdin, HeadStart, RelayTransport, newSocket, Probe,
+// startRelayFn, OnLink, ...); the helper fills the fields every test shares.
+func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.Conn), cfg Config) *resumeRunHarness {
+	t.Helper()
+	key := testHostKey(t)
+	mgr := resume.NewManager(resume.ServerDefaults())
+	t.Cleanup(func() { _ = mgr.Close() })
+	echoAndOwn(mgr, owner)
+	if serve == nil {
+		serve = func(m *resume.Manager, c net.Conn) { _ = m.Serve(c) }
+	}
+	node := startTestNode(t, key, "", func(c net.Conn) { serve(mgr, c) })
+
+	out := &bufWriter{}
+	cfg.Relay, cfg.Target, cfg.Port = "relay", "gpu.tunn", "22"
+	cfg.SSH = []string{"false"}
+	cfg.CacheDir, cfg.StunPrimary = t.TempDir(), "off"
+	cfg.Stdout, cfg.Log = out, io.Discard
+	cfg.learnPeer = resumePeerSeam(key, node.port, true)
+	if cfg.startRelayFn == nil && cfg.RelayTransport == nil {
+		cfg.startRelayFn = func(context.Context, chan<- *winner) {}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	return &resumeRunHarness{mgr: mgr, node: node, out: out, ctx: ctx, cancel: cancel, done: done}
+}
+
 // TestRunResumeEcho drives the resume path end to end over the direct QUIC leg:
 // the caller's bytes are carried inside a resume session (its magic written on
 // the raced transport) and the node's resume engine echoes them back. It proves
 // the wiring from PunchResp.Resume to resume.Client to the byte pipe.
 func TestRunResumeEcho(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })
+	h := startResumeRun(t, "", nil, Config{
+		Stdin:     strings.NewReader("hello-resume\n"),
+		HeadStart: 3 * time.Second,
+	})
 
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: strings.NewReader("hello-resume\n"), Stdout: out, Log: io.Discard,
-			HeadStart:    3 * time.Second,
-			learnPeer:    resumePeerSeam(key, node.port, true),
-			startRelayFn: func(context.Context, chan<- *winner) {},
-		})
-	}()
-
-	if !out.waitFor(len("hello-resume\n"), 8*time.Second) {
-		t.Fatalf("no resume echo; got %q", out.String())
+	if !h.out.waitFor(len("hello-resume\n"), 8*time.Second) {
+		t.Fatalf("no resume echo; got %q", h.out.String())
 	}
-	cancel()
-	<-done
-	if got := out.String(); got != "hello-resume\n" {
+	h.cancel()
+	<-h.done
+	if got := h.out.String(); got != "hello-resume\n" {
 		t.Fatalf("resume echo = %q, want %q", got, "hello-resume\n")
 	}
 }
@@ -173,54 +232,27 @@ func TestRunResumeEcho(t *testing.T) {
 // keeps flowing and the node's manager still holds exactly one session.
 func TestRunResumeReconnect(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
-	var mu sync.Mutex
-	var conns []net.Conn
 	reattached := make(chan struct{})
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		mu.Lock()
-		conns = append(conns, c)
-		if len(conns) == 2 {
+	rec := &connRecorder{onAdd: func(n int) {
+		if n == 2 {
 			close(reattached)
 		}
-		mu.Unlock()
-		_ = mgr.Serve(c)
-	})
-
+	}}
 	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:    3 * time.Second,
-			learnPeer:    resumePeerSeam(key, node.port, true),
-			startRelayFn: func(context.Context, chan<- *winner) {},
-		})
-	}()
+	h := startResumeRun(t, "", rec.serve, Config{
+		Stdin:     pr,
+		HeadStart: 3 * time.Second,
+	})
 
 	if _, err := pw.Write([]byte("first\n")); err != nil {
 		t.Fatal(err)
 	}
-	if !out.waitFor(len("first\n"), 8*time.Second) {
-		t.Fatalf("no first echo; got %q", out.String())
+	if !h.out.waitFor(len("first\n"), 8*time.Second) {
+		t.Fatalf("no first echo; got %q", h.out.String())
 	}
 
 	// Sever the live transport; the resume engine must reconnect and reattach.
-	mu.Lock()
-	var first net.Conn
-	if len(conns) > 0 {
-		first = conns[0]
-	}
-	mu.Unlock()
+	first := rec.first()
 	if first == nil {
 		t.Fatal("no transport was recorded")
 	}
@@ -235,14 +267,14 @@ func TestRunResumeReconnect(t *testing.T) {
 	if _, err := pw.Write([]byte("second\n")); err != nil {
 		t.Fatal(err)
 	}
-	if !out.waitFor(len("first\nsecond\n"), 8*time.Second) {
-		t.Fatalf("no post-reconnect echo; got %q", out.String())
+	if !h.out.waitFor(len("first\nsecond\n"), 8*time.Second) {
+		t.Fatalf("no post-reconnect echo; got %q", h.out.String())
 	}
-	if n := mgr.SessionCount(); n != 1 {
+	if n := h.mgr.SessionCount(); n != 1 {
 		t.Fatalf("node holds %d sessions, want 1 (reattach, not a fresh session)", n)
 	}
-	cancel()
-	<-done
+	h.cancel()
+	<-h.done
 }
 
 // TestRunResumeDisabled proves TUNN_RESUME forces the exact legacy raw pipe
@@ -281,73 +313,45 @@ func TestRunResumeDisabled(t *testing.T) {
 func TestRunResumeReattachRevoked(t *testing.T) {
 	t.Parallel()
 	const owner = "ssh:revoked"
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, owner)
-
-	var mu sync.Mutex
-	var conns []net.Conn
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		mu.Lock()
-		conns = append(conns, c)
-		mu.Unlock()
+	rec := &connRecorder{}
+	pr, pw := io.Pipe()
+	h := startResumeRun(t, owner, func(m *resume.Manager, c net.Conn) {
+		rec.add(c)
 		// Serve over a wrapper whose Close half-closes the stream instead of
 		// resetting the whole QUIC connection: the sim's own Close tears the
 		// connection down, which would discard the manager's frameInvalid
 		// rejection before the client can read it.
-		_ = mgr.Serve(softClose{c})
+		_ = m.Serve(softClose{c})
+	}, Config{
+		Stdin:     pr,
+		HeadStart: 3 * time.Second,
 	})
-
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:    3 * time.Second,
-			learnPeer:    resumePeerSeam(key, node.port, true),
-			startRelayFn: func(context.Context, chan<- *winner) {},
-		})
-	}()
 
 	if _, err := pw.Write([]byte("first\n")); err != nil {
 		t.Fatal(err)
 	}
-	if !out.waitFor(len("first\n"), 8*time.Second) {
-		t.Fatalf("no first echo; got %q", out.String())
+	if !h.out.waitFor(len("first\n"), 8*time.Second) {
+		t.Fatalf("no first echo; got %q", h.out.String())
 	}
 
 	// Sever the transport and, before the client's ~200ms reconnect, revoke the
 	// session the way setKeys does.
-	mu.Lock()
-	var first net.Conn
-	if len(conns) > 0 {
-		first = conns[0]
-	}
-	mu.Unlock()
+	first := rec.first()
 	if first == nil {
 		t.Fatal("no transport was recorded")
 	}
 	_ = first.Close()
-	if n := mgr.CloseByOwner(owner); n != 1 {
+	if n := h.mgr.CloseByOwner(owner); n != 1 {
 		t.Fatalf("CloseByOwner closed %d sessions, want 1", n)
 	}
 
 	select {
-	case err := <-done:
+	case err := <-h.done:
 		if !errors.Is(err, resume.ErrInvalidSession) {
 			t.Fatalf("Run after revocation = %v, want ErrInvalidSession", err)
 		}
 	case <-time.After(6 * time.Second):
-		mu.Lock()
-		n := len(conns)
-		mu.Unlock()
-		t.Fatalf("Run did not exit promptly after revocation; got %q (transports=%d, sessions=%d)", out.String(), n, mgr.SessionCount())
+		t.Fatalf("Run did not exit promptly after revocation; got %q (transports=%d, sessions=%d)", h.out.String(), rec.len(), h.mgr.SessionCount())
 	}
 }
 
@@ -384,19 +388,7 @@ func (failingRelayTransport) Relay(context.Context, proto.RelayReq) (proto.Relay
 // direct QUIC instead of staying wedged on the broken socket forever.
 func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
-	var mu sync.Mutex
-	var conns []net.Conn
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		mu.Lock()
-		conns = append(conns, c)
-		mu.Unlock()
-		_ = mgr.Serve(c)
-	})
+	rec := &connRecorder{}
 
 	var (
 		sockCount atomic.Int32
@@ -420,27 +412,18 @@ func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
 	}
 
 	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:      300 * time.Millisecond,
-			RelayTransport: failingRelayTransport{},
-			newSocket:      newSocket,
-			learnPeer:      resumePeerSeam(key, node.port, true),
-		})
-	}()
+	h := startResumeRun(t, "", rec.serve, Config{
+		Stdin:          pr,
+		HeadStart:      300 * time.Millisecond,
+		RelayTransport: failingRelayTransport{},
+		newSocket:      newSocket,
+	})
 
 	if _, err := pw.Write([]byte("before-break\n")); err != nil {
 		t.Fatal(err)
 	}
-	if !out.waitFor(len("before-break\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
+	if !h.out.waitFor(len("before-break\n"), 6*time.Second) {
+		t.Fatalf("no initial echo; got %q", h.out.String())
 	}
 
 	// Simulate the UDP socket turning defunct (ENOTCONN) and severing the
@@ -451,12 +434,7 @@ func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
 	if bp == nil {
 		t.Fatal("first socket was never created")
 	}
-	mu.Lock()
-	var firstConn net.Conn
-	if len(conns) > 0 {
-		firstConn = conns[0]
-	}
-	mu.Unlock()
+	firstConn := rec.first()
 	if firstConn == nil {
 		t.Fatal("no transport was recorded")
 	}
@@ -466,17 +444,17 @@ func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
 	if _, err := pw.Write([]byte("after-rebind\n")); err != nil {
 		t.Fatal(err)
 	}
-	if !out.waitFor(len("before-break\nafter-rebind\n"), 5*time.Second) {
-		t.Fatalf("failed to reattach over direct QUIC after UDP socket broke (newSocket calls=%d, got=%q)", sockCount.Load(), out.String())
+	if !h.out.waitFor(len("before-break\nafter-rebind\n"), 5*time.Second) {
+		t.Fatalf("failed to reattach over direct QUIC after UDP socket broke (newSocket calls=%d, got=%q)", sockCount.Load(), h.out.String())
 	}
 	if got := sockCount.Load(); got < 2 {
 		t.Fatalf("newSocket calls = %d, want >= 2 (UDP socket must be rebound)", got)
 	}
-	if n := mgr.SessionCount(); n != 1 {
+	if n := h.mgr.SessionCount(); n != 1 {
 		t.Fatalf("node holds %d sessions, want 1", n)
 	}
-	cancel()
-	<-done
+	h.cancel()
+	<-h.done
 }
 
 // blackholeDuplex wraps a duplex so once blackholed it silently drops writes
@@ -536,110 +514,140 @@ type pipeDuplexResume struct{ net.Conn }
 
 func (pipeDuplexResume) CloseWrite() error { return nil }
 
+// dummyPacketConn is an in-memory net.PacketConn whose ReadFrom blocks on a
+// channel instead of an OS socket, keeping quic.Transport durably blocked in
+// synctest bubbles and unblocking promptly on Close or SetReadDeadline.
+type dummyPacketConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (d *dummyPacketConn) unblock() { d.once.Do(func() { close(d.closed) }) }
+func (d *dummyPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-d.closed
+	return 0, nil, net.ErrClosed
+}
+func (d *dummyPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (d *dummyPacketConn) Close() error                              { d.unblock(); return nil }
+func (d *dummyPacketConn) LocalAddr() net.Addr                       { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+func (d *dummyPacketConn) SetDeadline(t time.Time) error             { return d.SetReadDeadline(t) }
+func (d *dummyPacketConn) SetWriteDeadline(time.Time) error          { return nil }
+func (d *dummyPacketConn) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() {
+		d.unblock()
+	}
+	return nil
+}
+
 // TestRunResumeBlackholeRecoveryWithProbe (R3) proves that a silently
 // blackholed live resume transport (no FIN/RST, no interface change) does NOT
 // detach on its own quickly, and requires an explicit Probe trigger to sever
 // within ProbeTimeout (~2s) and reattach well under DeadTimeout (15s).
 func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
-	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
+	synctest.Test(t, func(t *testing.T) {
+		key := testHostKey(t)
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		echoAndOwn(mgr, "")
 
-	var (
-		mu      sync.Mutex
-		firstBH *blackholeDuplex
-		dials   int
-	)
-	startRelay := func(ctx context.Context, ch chan<- *winner) {
-		c1, c2 := net.Pipe()
-		go func() { _ = mgr.Serve(c2) }()
-		mu.Lock()
-		dials++
-		n := dials
-		var d duplex = pipeDuplexResume{c1}
-		if n == 1 {
-			bh := newBlackholeDuplex(d)
-			firstBH = bh
-			d = bh
+		var (
+			mu      sync.Mutex
+			firstBH *blackholeDuplex
+			dials   int
+		)
+		startRelay := func(ctx context.Context, ch chan<- *winner) {
+			c1, c2 := net.Pipe()
+			go func() { _ = mgr.Serve(c2) }()
+			mu.Lock()
+			dials++
+			n := dials
+			var d duplex = pipeDuplexResume{c1}
+			if n == 1 {
+				bh := newBlackholeDuplex(d)
+				firstBH = bh
+				d = bh
+			}
+			mu.Unlock()
+			ch <- &winner{kind: "relay", rw: d}
 		}
-		mu.Unlock()
-		ch <- &winner{kind: "relay", rw: d}
-	}
 
-	linkCh := make(chan bool, 16)
-	probeCh := make(chan struct{})
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart: 10 * time.Millisecond,
-			OnLink:    func(up bool) { linkCh <- up },
-			Probe:     probeCh,
-			learnPeer: func(context.Context) (peer, error) {
-				return peer{resume: true, hostPub: key.Public().(ed25519.PublicKey)}, nil
-			},
-			startRelayFn: startRelay,
-		})
-	}()
+		linkCh := make(chan bool, 16)
+		probeCh := make(chan struct{})
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		defer pr.Close()
+		out := &bufWriter{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(ctx, Config{
+				Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+				CacheDir: t.TempDir(), StunPrimary: "off",
+				Stdin: pr, Stdout: out, Log: io.Discard,
+				HeadStart:      10 * time.Millisecond,
+				OnLink:         func(up bool) { linkCh <- up },
+				Probe:          probeCh,
+				RelayTransport: failingRelayTransport{},
+				newSocket:      func() (net.PacketConn, error) { return &dummyPacketConn{closed: make(chan struct{})}, nil },
+				learnPeer: func(context.Context) (peer, error) {
+					return peer{resume: true, hostPub: key.Public().(ed25519.PublicKey)}, nil
+				},
+				startRelayFn: startRelay,
+			})
+		}()
 
-	if _, err := pw.Write([]byte("live\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("live\n"), 5*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
-	}
-	// Drain initial link up.
-	select {
-	case up := <-linkCh:
-		if !up {
-			t.Fatal("initial OnLink = false, want true")
+		if _, err := pw.Write([]byte("live\n")); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for initial OnLink(true)")
-	}
+		if !out.waitFor(len("live\n"), 5*time.Second) {
+			t.Fatalf("no initial echo; got %q", out.String())
+		}
+		// Drain initial link up.
+		select {
+		case up := <-linkCh:
+			if !up {
+				t.Fatal("initial OnLink = false, want true")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial OnLink(true)")
+		}
 
-	// Silently blackhole transport #1 (no FIN/RST, no interface change).
-	mu.Lock()
-	bh := firstBH
-	mu.Unlock()
-	if bh == nil {
-		t.Fatal("first transport not recorded")
-	}
-	bh.blackhole()
-
-	// Without probing, a silent blackhole does NOT detach on its own quickly.
-	select {
-	case up := <-linkCh:
-		t.Fatalf("unexpected OnLink(%v) before Probe on silent blackhole", up)
-	case <-time.After(400 * time.Millisecond):
-	}
-
-	// Trigger Probe -> resume.Client.ProbeNow() severs after ProbeTimeout (~2s)
-	// and redials a working transport well under DeadTimeout (15s).
-	if _, err := pw.Write([]byte("after-blackhole\n")); err != nil {
-		t.Fatal(err)
-	}
-	probeCh <- struct{}{}
-
-	if !out.waitFor(len("live\nafter-blackhole\n"), 5*time.Second) {
+		// Silently blackhole transport #1 (no FIN/RST, no interface change).
 		mu.Lock()
-		n := dials
+		bh := firstBH
 		mu.Unlock()
-		t.Fatalf("silently blackholed transport did not recover after Probe within 5s (dials=%d, got=%q)", n, out.String())
-	}
-	if n := mgr.SessionCount(); n != 1 {
-		t.Fatalf("node holds %d sessions, want 1", n)
-	}
-	cancel()
-	<-done
+		if bh == nil {
+			t.Fatal("first transport not recorded")
+		}
+		bh.blackhole()
+
+		// Without probing, a silent blackhole does NOT detach on its own quickly.
+		select {
+		case up := <-linkCh:
+			t.Fatalf("unexpected OnLink(%v) before Probe on silent blackhole", up)
+		case <-time.After(400 * time.Millisecond):
+		}
+
+		// Trigger Probe -> resume.Client.ProbeNow() severs after ProbeTimeout (~2s)
+		// and redials a working transport well under DeadTimeout (15s).
+		if _, err := pw.Write([]byte("after-blackhole\n")); err != nil {
+			t.Fatal(err)
+		}
+		probeCh <- struct{}{}
+
+		if !out.waitFor(len("live\nafter-blackhole\n"), 5*time.Second) {
+			mu.Lock()
+			n := dials
+			mu.Unlock()
+			t.Fatalf("silently blackholed transport did not recover after Probe within 5s (dials=%d, got=%q)", n, out.String())
+		}
+		if n := mgr.SessionCount(); n != 1 {
+			t.Fatalf("node holds %d sessions, want 1", n)
+		}
+		cancel()
+		<-done
+	})
 }
 
 // TestRunResumeRebindUDPFailsFallsBackToRelay proves that if rebindUDP fails
@@ -647,24 +655,11 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 // (no nil-pointer panic) and falls back to the relay cleanly.
 func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
+	rec := &connRecorder{}
 	var (
-		mu       sync.Mutex
-		conns    []net.Conn
 		sockNum  atomic.Int32
 		relayCnt atomic.Int32
 	)
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		mu.Lock()
-		conns = append(conns, c)
-		mu.Unlock()
-		_ = mgr.Serve(c)
-	})
-
 	newSocket := func() (net.PacketConn, error) {
 		if sockNum.Add(1) == 1 {
 			return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -672,37 +667,34 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 		return nil, errors.New("simulated bind failure")
 	}
 
+	var h *resumeRunHarness
+	ready := make(chan struct{})
 	startRelay := func(ctx context.Context, ch chan<- *winner) {
 		relayCnt.Add(1)
 		c1, c2 := net.Pipe()
-		go func() { _ = mgr.Serve(c2) }()
+		go func() {
+			<-ready
+			_ = h.mgr.Serve(c2)
+		}()
 		ch <- &winner{kind: "relay", rw: pipeDuplexResume{c1}}
 	}
 
 	probeCh := make(chan struct{})
 	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:    200 * time.Millisecond,
-			Probe:        probeCh,
-			newSocket:    newSocket,
-			learnPeer:    resumePeerSeam(key, node.port, true),
-			startRelayFn: startRelay,
-		})
-	}()
+	h = startResumeRun(t, "", rec.serve, Config{
+		Stdin:        pr,
+		HeadStart:    200 * time.Millisecond,
+		Probe:        probeCh,
+		newSocket:    newSocket,
+		startRelayFn: startRelay,
+	})
+	close(ready)
 
 	if _, err := pw.Write([]byte("one\n")); err != nil {
 		t.Fatal(err)
 	}
-	if !out.waitFor(len("one\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
+	if !h.out.waitFor(len("one\n"), 6*time.Second) {
+		t.Fatalf("no initial echo; got %q", h.out.String())
 	}
 
 	// Arm rebindNeeded via Probe. Sending twice on the unbuffered channel
@@ -715,12 +707,7 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 			t.Fatalf("timed out sending probe signal %d", i+1)
 		}
 	}
-	mu.Lock()
-	var first net.Conn
-	if len(conns) > 0 {
-		first = conns[0]
-	}
-	mu.Unlock()
+	first := rec.first()
 	if first == nil {
 		t.Fatal("no initial direct transport recorded")
 	}
@@ -729,14 +716,14 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 	if _, err := pw.Write([]byte("two\n")); err != nil {
 		t.Fatal(err)
 	}
-	if !out.waitFor(len("one\ntwo\n"), 6*time.Second) {
-		t.Fatalf("did not recover via relay after failed UDP rebind (got=%q, relayCnt=%d)", out.String(), relayCnt.Load())
+	if !h.out.waitFor(len("one\ntwo\n"), 6*time.Second) {
+		t.Fatalf("did not recover via relay after failed UDP rebind (got=%q, relayCnt=%d)", h.out.String(), relayCnt.Load())
 	}
 	if relayCnt.Load() == 0 {
 		t.Fatal("expected relay fallback after UDP rebind failure")
 	}
-	cancel()
-	<-done
+	h.cancel()
+	<-h.done
 }
 
 // TestRedialEarlyWinnerReportsRoute proves that when redial takes an early
@@ -958,6 +945,48 @@ func (g *gatedRelayTransport) Relay(context.Context, proto.RelayReq) (proto.Rela
 func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 	t.Setenv("TUNN_PEER_RELAY", "0")
 
+	newGatedCall := func(rw duplex, err error) *gatedRelayCall {
+		return &gatedRelayCall{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			exited:  make(chan struct{}),
+			rw:      rw,
+			err:     err,
+		}
+	}
+	waitCh := func(t *testing.T, ch <-chan struct{}, msg string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal(msg)
+		}
+	}
+	waitErr := func(t *testing.T, ch <-chan error, msg string) error {
+		t.Helper()
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(2 * time.Second):
+			t.Fatal(msg)
+			return nil
+		}
+	}
+	startAndCancelRace1 := func(t *testing.T, r *runner, call1 *gatedRelayCall) {
+		t.Helper()
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, err := r.race(ctx1, peer{})
+			err1Ch <- err
+		}()
+		waitCh(t, call1.entered, "race 1 DialRelay never started")
+		cancel1()
+		if err := waitErr(t, err1Ch, "race 1 did not exit on cancel"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("race 1 err = %v, want context.Canceled", err)
+		}
+	}
+
 	for _, lateWin := range []bool{false, true} {
 		name := "late_finish_error"
 		if lateWin {
@@ -971,23 +1000,13 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			defer winC1.Close()
 			defer winC2.Close()
 
-			call1 := &gatedRelayCall{
-				entered: make(chan struct{}),
-				release: make(chan struct{}),
-				exited:  make(chan struct{}),
-				err:     errors.New("late dial error"),
-			}
+			call1 := newGatedCall(nil, errors.New("late dial error"))
 			if lateWin {
 				call1.rw = pipeDuplexResume{lateC1}
 				call1.err = nil
 			}
 			win2 := pipeDuplexResume{winC1}
-			call2 := &gatedRelayCall{
-				entered: make(chan struct{}),
-				release: make(chan struct{}),
-				exited:  make(chan struct{}),
-				rw:      win2,
-			}
+			call2 := newGatedCall(win2, nil)
 
 			tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
 			r := &runner{
@@ -996,26 +1015,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			}
 
 			// Race 1 enters DialRelay (launched=1, relayStarted=true), then cancels.
-			ctx1, cancel1 := context.WithCancel(context.Background())
-			err1Ch := make(chan error, 1)
-			go func() {
-				_, err := r.race(ctx1, peer{})
-				err1Ch <- err
-			}()
-			select {
-			case <-call1.entered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 1 DialRelay never started")
-			}
-			cancel1()
-			select {
-			case err := <-err1Ch:
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("race 1 err = %v, want context.Canceled", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 1 did not exit on cancel")
-			}
+			startAndCancelRace1(t, r, call1)
 
 			// Start Race 2 while Race 1's DialRelay goroutine is still blocked.
 			type raceRes struct {
@@ -1029,20 +1029,12 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 				w, err := r.race(ctx2, peer{})
 				res2Ch <- raceRes{w: w, err: err}
 			}()
-			select {
-			case <-call2.entered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 2 DialRelay never started")
-			}
+			waitCh(t, call2.entered, "race 2 DialRelay never started")
 
 			// Release Race 1's delayed goroutine after Race 2 has fired relayStarted()
 			// and has its own attempt in flight.
 			close(call1.release)
-			select {
-			case <-call1.exited:
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 1 DialRelay did not exit")
-			}
+			waitCh(t, call1.exited, "race 1 DialRelay did not exit")
 
 			// Race 2 must NOT exit prematurely with "no path" or accept the stale winner.
 			select {
@@ -1059,13 +1051,8 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 					_, err := lateC2.Read(b[:])
 					closedCh <- err
 				}()
-				select {
-				case err := <-closedCh:
-					if err == nil {
-						t.Fatal("expected late winner from race 1 to be closed")
-					}
-				case <-time.After(2 * time.Second):
-					t.Fatal("late winner from race 1 was not closed")
+				if err := waitErr(t, closedCh, "late winner from race 1 was not closed"); err == nil {
+					t.Fatal("expected late winner from race 1 to be closed")
 				}
 			}
 
@@ -1098,18 +1085,8 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			probeEntered := make(chan struct{})
 			probeRelease := make(chan struct{})
-			call1 := &gatedRelayCall{
-				entered: make(chan struct{}),
-				release: make(chan struct{}),
-				exited:  make(chan struct{}),
-				err:     context.Canceled,
-			}
-			call2 := &gatedRelayCall{
-				entered: make(chan struct{}),
-				release: make(chan struct{}),
-				exited:  make(chan struct{}),
-				err:     errors.New("target offline"),
-			}
+			call1 := newGatedCall(nil, context.Canceled)
+			call2 := newGatedCall(nil, errors.New("target offline"))
 			tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
 			r := &runner{
 				cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
@@ -1124,26 +1101,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 				},
 			}
 
-			ctx1, cancel1 := context.WithCancel(context.Background())
-			err1Ch := make(chan error, 1)
-			go func() {
-				_, err := r.race(ctx1, peer{})
-				err1Ch <- err
-			}()
-			select {
-			case <-call1.entered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 1 DialRelay never started")
-			}
-			cancel1()
-			select {
-			case err := <-err1Ch:
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("race 1 err = %v, want context.Canceled", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 1 did not exit on cancel")
-			}
+			startAndCancelRace1(t, r, call1)
 
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel2()
@@ -1153,25 +1111,13 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 				err2Ch <- err
 			}()
 
-			select {
-			case <-probeEntered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 2 probe never started")
-			}
-			select {
-			case <-call2.entered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 2 DialRelay never started")
-			}
+			waitCh(t, probeEntered, "race 2 probe never started")
+			waitCh(t, call2.entered, "race 2 DialRelay never started")
 
 			// Race 2's DialRelay fails first with "target offline" while its probe is
 			// still in flight; wait for its raceRun to record relayErr.
 			close(call2.release)
-			select {
-			case <-call2.exited:
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 2 DialRelay did not exit")
-			}
+			waitCh(t, call2.exited, "race 2 DialRelay did not exit")
 			eventually(t, 2*time.Second, "race 2 relayErr recorded", func() bool {
 				run := r.curRun.Load()
 				return run != nil && run.relayFailure() != nil
@@ -1180,21 +1126,12 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			// Now Race 1's delayed DialRelay exits with context.Canceled: it must not
 			// clobber Race 2's "target offline" error.
 			close(call1.release)
-			select {
-			case <-call1.exited:
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 1 DialRelay did not exit")
-			}
+			waitCh(t, call1.exited, "race 1 DialRelay did not exit")
 			synctest.Wait()
 
 			close(probeRelease)
-			select {
-			case err := <-err2Ch:
-				if err == nil || err.Error() != "target offline" {
-					t.Fatalf("race 2 err = %v, want %q", err, "target offline")
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("race 2 did not finish")
+			if err := waitErr(t, err2Ch, "race 2 did not finish"); err == nil || err.Error() != "target offline" {
+				t.Fatalf("race 2 err = %v, want %q", err, "target offline")
 			}
 		})
 	})

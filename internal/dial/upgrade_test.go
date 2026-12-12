@@ -95,18 +95,21 @@ func TestProbeUpgradeFindsDirect(t *testing.T) {
 	}
 }
 
+func peerRelayOffer(name, token string, node *testNode) proto.RelayOffer {
+	return proto.RelayOffer{
+		Name:       name,
+		HostKey:    node.hostKeyLine,
+		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+		Token:      token,
+	}
+}
+
 // TestProbeUpgradeFindsPeerRelay: with no direct candidate the probe races the
 // in-room peer relay the signaling offers and returns it (kind peer-relay).
 func TestProbeUpgradeFindsPeerRelay(t *testing.T) {
 	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
-	off := proto.RelayOffer{
-		Name:       "r1",
-		HostKey:    relay.hostKeyLine,
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
-		Token:      "tokA",
-	}
-	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{peerRelayOffer("r1", "tokA", relay)}}}
 
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: time.Second,
@@ -638,13 +641,7 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 		// The candidate peer relay serves the SAME session manager, so the
 		// swap's REATTACH lands on the live session.
 		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) { _ = mgr.Serve(c) })
-		off := proto.RelayOffer{
-			Name:       "r2",
-			HostKey:    prNode.hostKeyLine,
-			Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
-			Token:      "tok",
-		}
-		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{peerRelayOffer("r2", "tok", prNode)}}}
 
 		routes := make(chan Route, 8)
 		r := newPeerRelayRunner(t, Config{
@@ -741,13 +738,7 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
 			_ = mgr.Serve(&slowConn{Conn: c, d: 60 * time.Millisecond})
 		})
-		off := proto.RelayOffer{
-			Name:       "near-r-slow-b",
-			HostKey:    prNode.hostKeyLine,
-			Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
-			Token:      "tok",
-		}
-		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{peerRelayOffer("near-r-slow-b", "tok", prNode)}}}
 		routes := make(chan Route, 8)
 		var logBuf syncLogBuf
 		r := newPeerRelayRunner(t, Config{
@@ -802,13 +793,7 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
 			_ = mgr.Serve(&slowConn{Conn: c, d: targetHopDelay})
 		})
-		off := proto.RelayOffer{
-			Name:       "near-r-mid-b",
-			HostKey:    prNode.hostKeyLine,
-			Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
-			Token:      "tok",
-		}
-		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{peerRelayOffer("near-r-mid-b", "tok", prNode)}}}
 		routes := make(chan Route, 8)
 		r := newPeerRelayRunner(t, Config{
 			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
@@ -1076,6 +1061,21 @@ func TestDirectHealthTracker(t *testing.T) {
 	})
 }
 
+func pipeRelayFn(serve func(net.Conn), calls *atomic.Int32) func(context.Context, chan<- *winner) {
+	return func(rctx context.Context, ch chan<- *winner) {
+		if calls != nil {
+			calls.Add(1)
+		}
+		c, srv := net.Pipe()
+		go serve(srv)
+		select {
+		case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
+		case <-rctx.Done():
+			_ = c.Close()
+		}
+	}
+}
+
 func TestUpgradeLoopDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 	t.Parallel()
 	cl, mgr := loopbackResumeClientDelayed(t, 200*time.Millisecond)
@@ -1093,15 +1093,7 @@ func TestUpgradeLoopDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 	}, tr)
 	r.resumeMode = true
 	r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
-	r.cfg.startRelayFn = func(rctx context.Context, ch chan<- *winner) {
-		c, srv := net.Pipe()
-		go func() { _ = mgr.Serve(softClose{srv}) }()
-		select {
-		case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
-		case <-rctx.Done():
-			_ = c.Close()
-		}
-	}
+	r.cfg.startRelayFn = pipeRelayFn(func(srv net.Conn) { _ = mgr.Serve(softClose{srv}) }, nil)
 	r.setPathTier(pathDirect)
 	r.setRouteKind("direct")
 	r.resetDirectHealth(nil, 10*time.Millisecond, false)
@@ -1203,19 +1195,28 @@ func TestUpgradeLoopDirectSoftDegradeTransientSpikeIgnored(t *testing.T) {
 func TestUpgradeLoopDirectSoftDegradePrefersPeerRelayAndFallsBackToRelayOnReject(t *testing.T) {
 	t.Parallel()
 
-	t.Run("prefers-peer-relay", func(t *testing.T) {
+	type softDegradeCase struct {
+		offerName     string
+		peerDelay     time.Duration
+		relayDelay    time.Duration
+		wantKind      string
+		wantKindLabel string
+		wantTier      pathTier
+		wantTierLabel string
+		timeoutMsg    string
+		check         func(t *testing.T, tr *prTransport, relayCalls int32)
+	}
+	runSoftDegradePrefersPeerRelay := func(t *testing.T, tc softDegradeCase) {
+		t.Helper()
 		t.Parallel()
 		cl, mgr := loopbackResumeClientDelayed(t, 200*time.Millisecond)
-		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) { _ = mgr.Serve(c) })
-		tr := &prTransport{resp: proto.RelayResp{
-			OK: true,
-			Relays: []proto.RelayOffer{{
-				Name:       "r-fast",
-				HostKey:    prNode.hostKeyLine,
-				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
-				Token:      "tok",
-			}},
-		}}
+		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
+			if tc.peerDelay > 0 {
+				c = &slowConn{Conn: c, d: tc.peerDelay}
+			}
+			_ = mgr.Serve(c)
+		})
+		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{peerRelayOffer(tc.offerName, "tok", prNode)}}}
 
 		routes := make(chan Route, 8)
 		var relayCalls atomic.Int32
@@ -1231,16 +1232,12 @@ func TestUpgradeLoopDirectSoftDegradePrefersPeerRelayAndFallsBackToRelayOnReject
 		}, tr)
 		r.resumeMode = true
 		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
-		r.cfg.startRelayFn = func(rctx context.Context, ch chan<- *winner) {
-			relayCalls.Add(1)
-			c, srv := net.Pipe()
-			go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 10 * time.Millisecond}}) }()
-			select {
-			case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
-			case <-rctx.Done():
-				_ = c.Close()
+		r.cfg.startRelayFn = pipeRelayFn(func(srv net.Conn) {
+			if tc.relayDelay > 0 {
+				srv = &slowConn{Conn: srv, d: tc.relayDelay}
 			}
-		}
+			_ = mgr.Serve(softClose{srv})
+		}, &relayCalls)
 		r.setPathTier(pathDirect)
 		r.setRouteKind("direct")
 		r.resetDirectHealth(nil, 10*time.Millisecond, false)
@@ -1252,82 +1249,51 @@ func TestUpgradeLoopDirectSoftDegradePrefersPeerRelayAndFallsBackToRelayOnReject
 
 		select {
 		case rt := <-routes:
-			if rt.Kind != "peer-relay" {
-				t.Fatalf("downgraded to %q, want peer-relay", rt.Kind)
+			if rt.Kind != tc.wantKind {
+				t.Fatalf("downgraded to %q, want %s", rt.Kind, tc.wantKindLabel)
 			}
-			if got := r.currentTier(); got != pathPeerRelay {
-				t.Fatalf("tier = %v, want peer-relay", got)
+			if got := r.currentTier(); got != tc.wantTier {
+				t.Fatalf("tier = %v, want %s", got, tc.wantTierLabel)
 			}
-			if n := relayCalls.Load(); n != 0 {
-				t.Fatalf("central relay was called %d time(s) despite fast peer-relay", n)
-			}
+			tc.check(t, tr, relayCalls.Load())
 		case <-time.After(6 * time.Second):
-			t.Fatal("upgradeLoop did not downgrade degraded direct to peer-relay")
+			t.Fatal(tc.timeoutMsg)
 		}
+	}
+
+	t.Run("prefers-peer-relay", func(t *testing.T) {
+		runSoftDegradePrefersPeerRelay(t, softDegradeCase{
+			offerName:     "r-fast",
+			relayDelay:    10 * time.Millisecond,
+			wantKind:      "peer-relay",
+			wantKindLabel: "peer-relay",
+			wantTier:      pathPeerRelay,
+			wantTierLabel: "peer-relay",
+			timeoutMsg:    "upgradeLoop did not downgrade degraded direct to peer-relay",
+			check: func(t *testing.T, _ *prTransport, relayCalls int32) {
+				if relayCalls != 0 {
+					t.Fatalf("central relay was called %d time(s) despite fast peer-relay", relayCalls)
+				}
+			},
+		})
 	})
 
 	t.Run("falls-back-to-relay-on-peer-relay-reject", func(t *testing.T) {
-		t.Parallel()
-		cl, mgr := loopbackResumeClientDelayed(t, 200*time.Millisecond)
 		// Slow peer relay (~320ms RTT >= DirectDegradeRTTThreshold) is rejected by acceptDowngrade.
-		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
-			_ = mgr.Serve(&slowConn{Conn: c, d: 160 * time.Millisecond})
+		runSoftDegradePrefersPeerRelay(t, softDegradeCase{
+			offerName:     "r-slow",
+			peerDelay:     160 * time.Millisecond,
+			wantKind:      "relay",
+			wantKindLabel: "relay fallback",
+			wantTier:      pathRelay,
+			wantTierLabel: "relay",
+			timeoutMsg:    "upgradeLoop did not fall back to central relay after peer-relay rejection",
+			check: func(t *testing.T, tr *prTransport, _ int32) {
+				if tr.calls.Load() == 0 {
+					t.Fatal("peer-relay was never probed before falling back to central relay")
+				}
+			},
 		})
-		tr := &prTransport{resp: proto.RelayResp{
-			OK: true,
-			Relays: []proto.RelayOffer{{
-				Name:       "r-slow",
-				HostKey:    prNode.hostKeyLine,
-				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
-				Token:      "tok",
-			}},
-		}}
-
-		routes := make(chan Route, 8)
-		r := newPeerRelayRunner(t, Config{
-			Target:               "x",
-			UpgradeDelay:         10 * time.Millisecond,
-			UpgradeWindow:        2 * time.Second,
-			UpgradeCooldown:      50 * time.Millisecond,
-			PeerRelayWindow:      time.Second,
-			DegradeCheckInterval: 20 * time.Millisecond,
-			DegradeConfirmDelay:  30 * time.Millisecond,
-			OnRoute:              func(rt Route) { routes <- rt },
-		}, tr)
-		r.resumeMode = true
-		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
-		r.cfg.startRelayFn = func(rctx context.Context, ch chan<- *winner) {
-			c, srv := net.Pipe()
-			go func() { _ = mgr.Serve(softClose{srv}) }()
-			select {
-			case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
-			case <-rctx.Done():
-				_ = c.Close()
-			}
-		}
-		r.setPathTier(pathDirect)
-		r.setRouteKind("direct")
-		r.resetDirectHealth(nil, 10*time.Millisecond, false)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go r.upgradeLoop(ctx, cl)
-		r.observeDirectRTT(400 * time.Millisecond)
-
-		select {
-		case rt := <-routes:
-			if rt.Kind != "relay" {
-				t.Fatalf("downgraded to %q, want relay fallback", rt.Kind)
-			}
-			if got := r.currentTier(); got != pathRelay {
-				t.Fatalf("tier = %v, want relay", got)
-			}
-			if tr.calls.Load() == 0 {
-				t.Fatal("peer-relay was never probed before falling back to central relay")
-			}
-		case <-time.After(6 * time.Second):
-			t.Fatal("upgradeLoop did not fall back to central relay after peer-relay rejection")
-		}
 	})
 }
 

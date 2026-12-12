@@ -85,17 +85,105 @@ type pipeDuplex struct {
 
 func (p pipeDuplex) CloseWrite() error { return nil }
 
+func withTransport(t *testing.T, tr dial.RelayTransport) {
+	t.Helper()
+	old := newTransport
+	newTransport = func(Config) dial.RelayTransport { return tr }
+	t.Cleanup(func() { newTransport = old })
+}
+
+func newResumeEchoManager(t *testing.T) (*resume.Manager, string) {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	t.Cleanup(func() { mgr.Close() })
+	go func() {
+		vc, err := mgr.Accept()
+		if err != nil {
+			return
+		}
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := vc.Read(buf)
+			if n > 0 {
+				_, _ = vc.Write(buf[:n])
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	return mgr, hostKeyLine
+}
+
+type outputCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	ch  chan struct{}
+}
+
+func newOutputCapture() *outputCapture {
+	return &outputCapture{ch: make(chan struct{}, 1)}
+}
+
+func (o *outputCapture) write(chunk []byte) bool {
+	o.mu.Lock()
+	o.buf.Write(chunk)
+	o.mu.Unlock()
+	select {
+	case o.ch <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (o *outputCapture) waitFor(t *testing.T, want string, timeout time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		o.mu.Lock()
+		got := o.buf.String()
+		o.mu.Unlock()
+		if got == want {
+			return
+		}
+		select {
+		case <-o.ch:
+		case <-timer.C:
+			o.mu.Lock()
+			got = o.buf.String()
+			o.mu.Unlock()
+			if got == want {
+				return
+			}
+			t.Fatalf("output = %q, want %q", got, want)
+		}
+	}
+}
+
 // fakeResumeTransport wires dial.Run (with resumeMode=true) to an in-process
 // resume.Manager whose relay connections can be dropped on demand and gated on
 // redial so tests can deterministically observe detached/reattached states.
 type fakeResumeTransport struct {
-	hostKey string
-	mgr     *resume.Manager
+	hostKey        string
+	mgr            *resume.Manager
+	blackholeFirst bool
 
 	mu          sync.Mutex
 	conns       []net.Conn
 	dialCount   int
 	blockRedial <-chan struct{}
+	firstBH     *blackholeablePipeDuplex
 }
 
 func (t *fakeResumeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
@@ -118,11 +206,17 @@ func (t *fakeResumeTransport) DialRelay(ctx context.Context) (dial.Duplex, error
 	}
 
 	c1, c2 := net.Pipe()
+	var d dial.Duplex = pipeDuplex{c1}
 	t.mu.Lock()
 	t.conns = append(t.conns, c2)
+	if t.blackholeFirst && n == 1 {
+		bh := newBlackholeablePipeDuplex(c1)
+		t.firstBH = bh
+		d = bh
+	}
 	t.mu.Unlock()
 	go func() { _ = t.mgr.Serve(c2) }()
-	return pipeDuplex{c1}, nil
+	return d, nil
 }
 
 func (t *fakeResumeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
@@ -171,34 +265,7 @@ func (blockingTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp
 // buffered non-blocking writes -> REATTACH -> OnLink(true) with zero OnClose,
 // ordered replay of buffered writes, and clean teardown on Close.
 func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
-
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	go func() {
-		vc, err := mgr.Accept()
-		if err != nil {
-			return
-		}
-		buf := make([]byte, 4096)
-		for {
-			n, rerr := vc.Read(buf)
-			if n > 0 {
-				_, _ = vc.Write(buf[:n])
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
+	mgr, hostKeyLine := newResumeEchoManager(t)
 
 	redialGate := make(chan struct{})
 	tr := &fakeResumeTransport{
@@ -206,17 +273,13 @@ func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 		mgr:         mgr,
 		blockRedial: redialGate,
 	}
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return tr }
-	defer func() { newTransport = old }()
+	withTransport(t, tr)
 
 	var (
-		outMu     sync.Mutex
-		outBuf    bytes.Buffer
 		closedCnt atomic.Int32
 		dataAfter atomic.Bool
 	)
-	outCh := make(chan struct{}, 1)
+	out := newOutputCapture()
 	linkCh := make(chan bool, 16)
 	closedCh := make(chan error, 1)
 
@@ -226,14 +289,7 @@ func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 			if closedCnt.Load() > 0 {
 				dataAfter.Store(true)
 			}
-			outMu.Lock()
-			outBuf.Write(chunk)
-			outMu.Unlock()
-			select {
-			case outCh <- struct{}{}:
-			default:
-			}
-			return true
+			return out.write(chunk)
 		},
 		OnLink: func(up bool) {
 			linkCh <- up
@@ -250,27 +306,7 @@ func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 
 	waitOutput := func(want string) {
 		t.Helper()
-		timer := time.NewTimer(8 * time.Second)
-		defer timer.Stop()
-		for {
-			outMu.Lock()
-			got := outBuf.String()
-			outMu.Unlock()
-			if got == want {
-				return
-			}
-			select {
-			case <-outCh:
-			case <-timer.C:
-				outMu.Lock()
-				got = outBuf.String()
-				outMu.Unlock()
-				if got == want {
-					return
-				}
-				t.Fatalf("output = %q, want %q", got, want)
-			}
-		}
+		out.waitFor(t, want, 8*time.Second)
 	}
 
 	waitLink := func(want bool) {
@@ -357,9 +393,7 @@ func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 // CloseWrite gets the relay path echo back through OnData, followed by OnClose.
 func TestSessionServesRelayPath(t *testing.T) {
 	ft := &fakeTransport{echoAddr: startEcho(t)}
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return ft }
-	defer func() { newTransport = old }()
+	withTransport(t, ft)
 
 	var (
 		mu        sync.Mutex
@@ -437,9 +471,7 @@ func TestSessionServesRelayPath(t *testing.T) {
 // closed consumer port, stopping dial.Run and invoking OnClose once.
 func TestSessionOnDataFalseStopsSession(t *testing.T) {
 	ft := &fakeTransport{echoAddr: startEcho(t)}
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return ft }
-	defer func() { newTransport = old }()
+	withTransport(t, ft)
 
 	var closedCnt atomic.Int32
 	done := make(chan error, 1)
@@ -478,9 +510,7 @@ func TestSessionOnDataFalseStopsSession(t *testing.T) {
 // TestSessionCloseIsIdempotentAndRejectsWrites: Close stops the session
 // cleanly, tolerates repeated calls, and rejects subsequent writes.
 func TestSessionCloseIsIdempotentAndRejectsWrites(t *testing.T) {
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return blockingTransport{} }
-	defer func() { newTransport = old }()
+	withTransport(t, blockingTransport{})
 
 	var closedCnt atomic.Int32
 	s, err := Start(Config{
@@ -509,9 +539,7 @@ func TestSessionCloseIsIdempotentAndRejectsWrites(t *testing.T) {
 // started draining Stdin, and returns ErrWriteBufferFull once the 4 MiB cap
 // would be exceeded.
 func TestSessionWriteBufferFull(t *testing.T) {
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return blockingTransport{} }
-	defer func() { newTransport = old }()
+	withTransport(t, blockingTransport{})
 
 	s, err := Start(Config{
 		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
@@ -539,9 +567,7 @@ func TestSessionWriteBufferFull(t *testing.T) {
 // TestSessionLinkReportsState: the dial engine reports the resume transport's
 // state through Config.OnLink; the session caches it and forwards it.
 func TestSessionLinkReportsState(t *testing.T) {
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return blockingTransport{} }
-	defer func() { newTransport = old }()
+	withTransport(t, blockingTransport{})
 
 	var (
 		mu       sync.Mutex
@@ -630,9 +656,7 @@ func (blackholeRelayTransport) Relay(context.Context, proto.RelayReq) (proto.Rel
 // cancels a non-resume dial.Run even when the remote connection ignores
 // CloseWrite and only unblocks Read on Close.
 func TestSessionCloseUnblocksBlackholedNonResumePipe(t *testing.T) {
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return blackholeRelayTransport{} }
-	defer func() { newTransport = old }()
+	withTransport(t, blackholeRelayTransport{})
 
 	routeCh := make(chan dial.Route, 1)
 	s, err := Start(Config{
@@ -714,95 +738,22 @@ func (b *blackholeablePipeDuplex) Close() error {
 	return b.Conn.Close()
 }
 
-type blackholeResumeTransport struct {
-	hostKey string
-	mgr     *resume.Manager
-
-	mu      sync.Mutex
-	dials   int
-	firstBH *blackholeablePipeDuplex
-}
-
-func (t *blackholeResumeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
-	return fakeResumePunch{hostKey: t.hostKey}, nil
-}
-
-func (t *blackholeResumeTransport) DialRelay(context.Context) (dial.Duplex, error) {
-	c1, c2 := net.Pipe()
-	go func() { _ = t.mgr.Serve(c2) }()
-	t.mu.Lock()
-	t.dials++
-	n := t.dials
-	var d dial.Duplex = pipeDuplex{c1}
-	if n == 1 {
-		bh := newBlackholeablePipeDuplex(c1)
-		t.firstBH = bh
-		d = bh
-	}
-	t.mu.Unlock()
-	return d, nil
-}
-
-func (t *blackholeResumeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay available"}, nil
-}
-
 // TestSessionProbeRecoversBlackholedTransport (R3) verifies that Session.Probe()
 // is non-blocking and wakes a silently blackholed live resume transport to
 // detach within ProbeTimeout (~2s) and reattach well under DeadTimeout (15s).
 func TestSessionProbeRecoversBlackholedTransport(t *testing.T) {
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	mgr, hostKeyLine := newResumeEchoManager(t)
 
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	go func() {
-		vc, err := mgr.Accept()
-		if err != nil {
-			return
-		}
-		buf := make([]byte, 4096)
-		for {
-			n, rerr := vc.Read(buf)
-			if n > 0 {
-				_, _ = vc.Write(buf[:n])
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
+	tr := &fakeResumeTransport{hostKey: hostKeyLine, mgr: mgr, blackholeFirst: true}
+	withTransport(t, tr)
 
-	tr := &blackholeResumeTransport{hostKey: hostKeyLine, mgr: mgr}
-	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return tr }
-	defer func() { newTransport = old }()
-
-	var (
-		outMu  sync.Mutex
-		outBuf bytes.Buffer
-	)
-	outCh := make(chan struct{}, 1)
+	out := newOutputCapture()
 	linkCh := make(chan bool, 16)
 	s, err := Start(Config{
-		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
-		OnData: func(chunk []byte) bool {
-			outMu.Lock()
-			outBuf.Write(chunk)
-			outMu.Unlock()
-			select {
-			case outCh <- struct{}{}:
-			default:
-			}
-			return true
-		},
+		Relay:  "127.0.0.1:2222",
+		Target: "gpu.tunn",
+		Port:   "22",
+		OnData: out.write,
 		OnLink: func(up bool) { linkCh <- up },
 	})
 	if err != nil {
@@ -810,35 +761,10 @@ func TestSessionProbeRecoversBlackholedTransport(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 
-	waitOutput := func(want string, timeout time.Duration) {
-		t.Helper()
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		for {
-			outMu.Lock()
-			got := outBuf.String()
-			outMu.Unlock()
-			if got == want {
-				return
-			}
-			select {
-			case <-outCh:
-			case <-timer.C:
-				outMu.Lock()
-				got = outBuf.String()
-				outMu.Unlock()
-				if got == want {
-					return
-				}
-				t.Fatalf("output = %q, want %q", got, want)
-			}
-		}
-	}
-
 	if err := s.Write([]byte("before-bh\n")); err != nil {
 		t.Fatalf("Write(before-bh): %v", err)
 	}
-	waitOutput("before-bh\n", 5*time.Second)
+	out.waitFor(t, "before-bh\n", 5*time.Second)
 
 	// Drain initial link=true.
 	select {
@@ -872,7 +798,7 @@ func TestSessionProbeRecoversBlackholedTransport(t *testing.T) {
 	s.Probe()
 	s.Probe()
 
-	waitOutput("before-bh\nafter-probe\n", 5*time.Second)
+	out.waitFor(t, "before-bh\nafter-probe\n", 5*time.Second)
 	if got := mgr.SessionCount(); got != 1 {
 		t.Fatalf("mgr.SessionCount() = %d, want 1", got)
 	}
