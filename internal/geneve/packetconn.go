@@ -230,6 +230,7 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		buf = buf[:total]
 		pooled = true
 	} else {
+		writeBufPool.Put(bp)
 		buf = make([]byte, total)
 	}
 

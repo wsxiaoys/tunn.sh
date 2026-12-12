@@ -195,8 +195,11 @@ phase1:
 		}
 		// Return immediately so caller A can pipeline QUIC ClientHello behind
 		// BindAnswer, while retrying BindAnswer briefly in the background in
-		// case the first BindAnswer datagram was lost.
-		go b.retryAnswerBG(ctx, key, att, cleanup)
+		// case the first BindAnswer datagram was lost. Do not bind this retry
+		// to the Bind call's ctx (which may be cancelled right after Bind
+		// returns); it is strictly bounded by bgAnswerMaxRetries, att.acked,
+		// and b.closed.
+		go b.retryAnswerBG(att, cleanup)
 		return nil
 	}
 
@@ -233,7 +236,7 @@ phase1:
 	}
 }
 
-func (b *Binder) retryAnswerBG(ctx context.Context, _ bindKey, att *bindAttempt, cleanup func()) {
+func (b *Binder) retryAnswerBG(att *bindAttempt, cleanup func()) {
 	defer cleanup()
 	backoff := 50 * time.Millisecond
 	timer := time.NewTimer(backoff)
@@ -241,8 +244,6 @@ func (b *Binder) retryAnswerBG(ctx context.Context, _ bindKey, att *bindAttempt,
 	for i := 0; i < bgAnswerMaxRetries; i++ {
 		select {
 		case <-att.acked:
-			return
-		case <-ctx.Done():
 			return
 		case <-b.closed:
 			return

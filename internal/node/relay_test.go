@@ -2,9 +2,11 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -467,4 +469,64 @@ func TestRelayTableConcurrentRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// If R's first BindAck datagram is lost in transit, retrying BindAnswer with
+// the same nonce from the already-bound address must elicit a resent BindAck
+// so Binder.Bind(..., waitAck=true) recovers cleanly instead of hanging until
+// BindLifetime.
+func TestRelayTableDroppedBindAckRecovery(t *testing.T) {
+	t.Parallel()
+	tt := newRelayTable(5*time.Second, 10*time.Second, 8)
+	defer tt.Close()
+
+	const vni = uint32(0x654321)
+	const tokB = "fedcba9876543210fedcba9876543210"
+	if _, ok := tt.install(vni, "0123456789abcdef0123456789abcdef", tokB, nil, nil, 0, 0); !ok {
+		t.Fatal("install failed")
+	}
+
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 49100}
+	peerAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 49200}
+
+	closed := make(chan struct{})
+	defer close(closed)
+
+	var (
+		binder   *geneve.Binder
+		ackCount atomic.Int32
+	)
+	relayWrite := func(p []byte, _ net.Addr) (int, error) {
+		et, gotVNI, ok := proto.ParseGeneveHeader(p)
+		if !ok || et != proto.GeneveProtoControl || gotVNI != vni {
+			return len(p), nil
+		}
+		payload := append([]byte(nil), p[proto.GeneveHeaderLen:]...)
+		// Drop the very first BindAck from R to simulate UDP loss.
+		if proto.IsGeneveBindAck(payload) && ackCount.Add(1) == 1 {
+			return len(p), nil
+		}
+		go binder.HandleControl(vni, relayAddr, payload)
+		return len(p), nil
+	}
+	peerWrite := func(p []byte, _ net.Addr) (int, error) {
+		et, gotVNI, ok := proto.ParseGeneveHeader(p)
+		if !ok || et != proto.GeneveProtoControl || gotVNI != vni {
+			return len(p), nil
+		}
+		payload := append([]byte(nil), p[proto.GeneveHeaderLen:]...)
+		go tt.handleControl(vni, peerAddr, payload, relayWrite)
+		return len(p), nil
+	}
+
+	binder = geneve.NewBinder(peerWrite, closed)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := binder.Bind(ctx, relayAddr, vni, tokB, true); err != nil {
+		t.Fatalf("Bind(waitAck=true) after dropped BindAck: %v", err)
+	}
+	if ackCount.Load() < 2 {
+		t.Fatalf("ackCount = %d; want >= 2 (first dropped, second recovered)", ackCount.Load())
+	}
 }

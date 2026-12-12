@@ -450,10 +450,10 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			swapErr error
 		)
 		if w.kind == "peer-relay" {
-			// A peer-relay DirectAck only proves caller ↔ R pairing (when the
-			// target attached first, it never traverses R ↔ target). Judge the
-			// candidate on the true 1-RTT end-to-end PING → PONG round trip to
-			// the target before freezing and committing frameReattach.
+			// Verify the candidate peer-relay path with a live 1-RTT end-to-end
+			// resume PING → PONG round trip to the target before freezing and
+			// committing frameReattach, so lateral/upgrade hysteresis compares
+			// like-for-like live RTT against curRTT.
 			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
 				return acceptUpgradeForTier(tier, w.kind, rtt, curRTT, ok)
 			})
