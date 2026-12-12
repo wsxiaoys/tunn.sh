@@ -18,6 +18,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/netiface"
@@ -66,6 +67,15 @@ const (
 	// stunRefreshTimeout bounds one STUN gather so an unreachable server never
 	// wedges the keepalive loop (and never blocks the relay connect).
 	stunRefreshTimeout = 4 * time.Second
+
+	// defaultVerifyRate and defaultVerifyBurst bound incoming unvalidated QUIC
+	// handshakes before Transport.VerifySourceAddress triggers QUIC Retry.
+	defaultVerifyRate  = 32
+	defaultVerifyBurst = 64
+
+	// defaultMaxUnauthHandshakes caps concurrent QUIC connections that have not
+	// yet completed authentication (AcceptStream + token/ticket/relay match).
+	defaultMaxUnauthHandshakes = 64
 )
 
 // StunConfig configures the node's STUN gather/keepalive: Primary is leg 0,
@@ -241,6 +251,25 @@ type directLink struct {
 	keepaliveInterval time.Duration
 	// stunRefreshCount counts refreshStun invocations (observable seam for tests).
 	stunRefreshCount atomic.Int64
+	// stunKeepaliveCount counts lightweight keepaliveStun probes (observable seam for tests).
+	stunKeepaliveCount atomic.Int64
+
+	// Steady-state STUN keepalive state (owned by keepaliveLoop).
+	stunPrimaryV4      *net.UDPAddr
+	stunPrimaryV6      *net.UDPAddr
+	stunLastV4Mapped   netip.AddrPort
+	stunLastV6Mapped   netip.AddrPort
+	stunKeepaliveFails int
+
+	// verifyLimiter rate-limits unvalidated QUIC handshakes; when Allow()
+	// returns false, Transport.VerifySourceAddress triggers QUIC Retry.
+	// Guarded by mu so tests can override it safely.
+	verifyLimiter *rate.Limiter
+
+	// maxUnauthHandshakes caps concurrent unauthenticated QUIC handshakes via
+	// Transport.ConnContext; <= 0 uses defaultMaxUnauthHandshakes. Guarded by mu.
+	maxUnauthHandshakes int
+	unauthHandshakes    atomic.Int64
 
 	closed    chan struct{}
 	closeOnce sync.Once

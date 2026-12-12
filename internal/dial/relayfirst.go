@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"crypto/tls"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,6 +102,8 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 	tlsx := r.tlsx
 
 	cands := synthesizeNAT64Candidates(ctx, p.cands)
+	punchCh, unwatchPunch := r.acquirePunchWatch(token)
+
 	lan := lanHostCandidates(cands)
 	lanLocal := hasLocalLan(netiface.List(), lan)
 	wanDirect := wanDirectCandidates(cands)
@@ -112,20 +115,77 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 	carry := make(chan *winner, 1)
 	directDone := make(chan struct{})
 	var (
-		directWG  sync.WaitGroup
-		carrySent atomic.Bool
+		directMu     sync.Mutex
+		directActive int
+		directClosed bool
+		carrySent    atomic.Bool
 	)
+	tryAddDirect := func() bool {
+		directMu.Lock()
+		defer directMu.Unlock()
+		if directClosed {
+			return false
+		}
+		directActive++
+		return true
+	}
+	doneDirect := func() {
+		directMu.Lock()
+		directActive--
+		if directActive == 0 && !directClosed {
+			directClosed = true
+			close(directDone)
+			close(carry)
+		}
+		directMu.Unlock()
+	}
 	if !wantWan {
 		// No WAN path is possible: there is nothing to carry over, so a closed
 		// carry tells pipeResume to use the upgrade loop's own schedule.
+		directClosed = true
 		close(carry)
 		close(directDone)
+		defer unwatchPunch()
 	}
 	cnt := newCounter()
 	run := r.newRace()
 
+	var (
+		launchedMu sync.Mutex
+		launched   = make(map[netip.AddrPort]struct{})
+	)
+	markLaunched := func(ap netip.AddrPort) bool {
+		launchedMu.Lock()
+		defer launchedMu.Unlock()
+		if _, exists := launched[ap]; exists {
+			return false
+		}
+		launched[ap] = struct{}{}
+		return true
+	}
+	filterNewCands := func(cands []proto.Candidate) []proto.Candidate {
+		out := make([]proto.Candidate, 0, len(cands))
+		for _, c := range cands {
+			if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
+				continue
+			}
+			out = append(out, c)
+		}
+		return out
+	}
+
 	for _, c := range orderCandidates(lan) {
+		if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
+			continue
+		}
 		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, run)
+	}
+
+	if wantWan {
+		// Hold one count until the escalation goroutine has either launched
+		// trackB (wanPunch) or exited without launching it, so directDone and
+		// carry close strictly after every active direct track finishes.
+		tryAddDirect()
 	}
 
 	// Launch public-unicast host candidates (global IPv6 / public IPv4) and
@@ -133,11 +193,92 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 	// waiting on lanLocal head start or IPv4 NAT gates.
 	if len(wanDirect) > 0 {
 		r.spray(directCtx, wanDirect, token, r.wanWindow())
-		directWG.Add(1)
-		go func() {
-			defer directWG.Done()
-			r.directTrack(directCtx, wanDirect, token, tlsx, run, ch, carry, &carrySent)
-		}()
+		if fresh := filterNewCands(wanDirect); len(fresh) > 0 && tryAddDirect() {
+			go func() {
+				defer doneDirect()
+				r.directTrack(directCtx, fresh, token, tlsx, run, ch, carry, &carrySent)
+			}()
+		}
+	}
+
+	// Keep watchPunch(token) active for directCtx (including carryover) when
+	// wantWan is true, or for raceCtx when !wantWan, dynamically dialing any
+	// new peer-reflexive (prflx) addresses observed from incoming PunchPings.
+	if punchCh != nil {
+		if wantWan {
+			go func() {
+				defer unwatchPunch()
+				if tlsx == nil {
+					select {
+					case <-directCtx.Done():
+					case <-directDone:
+					}
+					return
+				}
+				prflxCount := 0
+				for {
+					if prflxCount >= maxDynamicPrflxProbes {
+						select {
+						case <-directCtx.Done():
+						case <-directDone:
+						}
+						return
+					}
+					select {
+					case <-directCtx.Done():
+						return
+					case <-directDone:
+						return
+					case from := <-punchCh:
+						ap, ok := validPrflxAddr(from)
+						if !ok || !markLaunched(ap) {
+							continue
+						}
+						if !tryAddDirect() {
+							return
+						}
+						prflxCount++
+						cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+						kind := directKindFor(cand)
+						r.dbg("prflx punch from %s -> dialing (%s, relay-first)", ap, kind)
+						go func(cand proto.Candidate, kind string) {
+							defer doneDirect()
+							actx, acancel := context.WithTimeout(directCtx, candidateDialTimeout)
+							defer acancel()
+							w, err := r.dialWinner(actx, cand, kind, token, tlsx, nil, false)
+							if err != nil {
+								r.dbg("probe prflx %s: %v", cand.Host, err)
+								return
+							}
+							r.deliverDirectWinner(directCtx, w, run, ch, carry, &carrySent)
+						}(cand, kind)
+					}
+				}
+			}()
+		} else if tlsx != nil {
+			go func() {
+				prflxCount := 0
+				for prflxCount < maxDynamicPrflxProbes {
+					select {
+					case <-raceCtx.Done():
+						return
+					case from := <-punchCh:
+						if run.chosen.Load() != nil {
+							return
+						}
+						ap, ok := validPrflxAddr(from)
+						if !ok || !markLaunched(ap) {
+							continue
+						}
+						prflxCount++
+						cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+						kind := directKindFor(cand)
+						r.dbg("prflx punch from %s -> dialing (%s)", ap, kind)
+						r.launchProbeOpts(raceCtx, cand, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
+					}
+				}
+			}()
+		}
 	}
 
 	// Track C's signaling is fired immediately — before the LAN head start and
@@ -153,21 +294,9 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		go r.signalPeerRelay(raceCtx, prCh, r.callerCandidates(r.srflx, r.srflx6))
 	}
 
-	if wantWan {
-		// Hold one count until the escalation goroutine has either launched
-		// trackB (wanPunch) or exited without launching it, so directDone and
-		// carry close strictly after every active direct track finishes.
-		directWG.Add(1)
-		go func() {
-			directWG.Wait()
-			close(directDone)
-			close(carry)
-		}()
-	}
-
 	go func() {
 		if wantWan {
-			defer directWG.Done()
+			defer doneDirect()
 		}
 		// Give the LAN candidates a head start only when one is on the caller's
 		// own link; a LAN win here returns without ever touching the relay.
@@ -185,10 +314,13 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 				return
 			}
 			r.spray(directCtx, wanPunch, token, r.wanWindow())
-			directWG.Add(1)
+			fresh := filterNewCands(wanPunch)
+			if len(fresh) == 0 || !tryAddDirect() {
+				return
+			}
 			go func() {
-				defer directWG.Done()
-				r.directTrack(directCtx, wanPunch, token, tlsx, run, ch, carry, &carrySent)
+				defer doneDirect()
+				r.directTrack(directCtx, fresh, token, tlsx, run, ch, carry, &carrySent)
 			}()
 		}
 		if !peerRelay {
@@ -327,6 +459,13 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 	if first == nil {
 		return
 	}
+	r.deliverDirectWinner(ctx, first, run, ch, carry, carrySent)
+}
+
+// deliverDirectWinner claims the session race on ch for a settled direct
+// winner or, when a relay or peer-relay already won, publishes it on carry for
+// the carryover swap. Any losing, late, or superseded winner is closed.
+func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) {
 	// If this race was already aborted without a winner, or superseded by a
 	// later race (e.g. after a session reconnect), refuse to claim run.chosen
 	// or publish a carryover winner onto the session-long carry channel.

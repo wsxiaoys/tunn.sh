@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -23,6 +24,18 @@ import (
 // attempt is closed.
 func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 	return r.raceMode(ctx, p, true, true, false)
+}
+
+// maxDynamicPrflxProbes caps how many peer-reflexive (prflx) addresses observed
+// via incoming PunchPing probes a single race will dynamically dial.
+const maxDynamicPrflxProbes = 8
+
+func validPrflxAddr(from net.Addr) (netip.AddrPort, bool) {
+	ap, ok := udpAddrPort(from)
+	if !ok || !ap.IsValid() || ap.Addr().IsUnspecified() || ap.Addr().IsMulticast() {
+		return netip.AddrPort{}, false
+	}
+	return ap, true
 }
 
 // raceMode is race with an explicit policy: allowRelay false omits the central
@@ -50,6 +63,26 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 
 	cands := synthesizeNAT64Candidates(ctx, p.cands)
 
+	// Keep watchPunch(token) active for the full race (reusing any watcher
+	// already armed in learnPeerOpts so PunchPings arriving before raceMode
+	// starts are answered with PunchPong and buffered for prflx dialing).
+	punchCh, unwatchPunch := r.acquirePunchWatch(token)
+	defer unwatchPunch()
+
+	var (
+		launchedMu sync.Mutex
+		launched   = make(map[netip.AddrPort]struct{})
+	)
+	markLaunched := func(ap netip.AddrPort) bool {
+		launchedMu.Lock()
+		defer launchedMu.Unlock()
+		if _, exists := launched[ap]; exists {
+			return false
+		}
+		launched[ap] = struct{}{}
+		return true
+	}
+
 	lan := lanHostCandidates(cands)
 	// Whether any LAN candidate is one the caller can actually reach on its own
 	// link (same subnet, or loopback for a same-host node). A node on another
@@ -57,6 +90,9 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// always non-empty; only a local match justifies the head start below.
 	lanLocal := hasLocalLan(netiface.List(), lan)
 	for _, c := range orderCandidates(lan) {
+		if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
+			continue
+		}
 		r.launchProbeOpts(ctx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, run)
 	}
 
@@ -68,8 +104,38 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	if len(wanDirect) > 0 {
 		r.spray(ctx, wanDirect, token, r.wanWindow())
 		for _, c := range orderCandidates(wanDirect) {
+			if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
+				continue
+			}
 			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
 		}
+	}
+
+	// Dynamically dial peer-reflexive (prflx) addresses observed from incoming
+	// node PunchPings that were not already launched as static candidates.
+	if punchCh != nil && tlsx != nil {
+		go func() {
+			prflxCount := 0
+			for prflxCount < maxDynamicPrflxProbes {
+				select {
+				case <-ctx.Done():
+					return
+				case from := <-punchCh:
+					if run.chosen.Load() != nil {
+						return
+					}
+					ap, ok := validPrflxAddr(from)
+					if !ok || !markLaunched(ap) {
+						continue
+					}
+					prflxCount++
+					cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+					kind := directKindFor(cand)
+					r.dbg("prflx punch from %s -> dialing (%s)", ap, kind)
+					r.launchProbeOpts(ctx, cand, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
+				}
+			}
+		}()
 	}
 
 	// The caller's own candidates for the peer-relay signaling, snapshotted on
@@ -120,6 +186,9 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 		if wanUsable {
 			r.spray(ctx, wan, token, r.wanWindow())
 			for _, c := range orderCandidates(wan) {
+				if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
+					continue
+				}
 				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
 			}
 		}
@@ -707,6 +776,12 @@ func (r *runner) earlyDirectRaceFlags(ctx context.Context, cands []proto.Candida
 	case from = <-seen:
 	case <-ctx.Done():
 		return nil
+	}
+	if from != nil {
+		// Preserve from on the shared punchWaiter channel so a subsequent race
+		// can still learn it as a prflx candidate if this early race does not
+		// win before PunchResp arrives.
+		r.waiter.signalPunch(tok, from)
 	}
 	allow0RTT := !r.no0RTT.Load()
 	targets := earlyDirectTargets(cands, from, allow0RTT)

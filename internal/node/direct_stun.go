@@ -228,7 +228,7 @@ func (d *directLink) keepaliveLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tickC:
-			d.refreshStun(ctx, false)
+			d.keepaliveStun(ctx)
 		case <-changes:
 			d.networkChanged(ctx)
 		}
@@ -243,6 +243,7 @@ func (d *directLink) keepaliveLoop(ctx context.Context) {
 // (stunKeepalive = 25s) or a relay drop and reconnect.
 func (d *directLink) networkChanged(ctx context.Context) {
 	if !d.stun.disabled() {
+		d.clearStunKeepaliveCache()
 		d.refreshStun(ctx, false)
 	}
 	d.publish()
@@ -254,6 +255,65 @@ func (d *directLink) networkChanged(ctx context.Context) {
 // refresh so an IPv6 UDP blackhole cannot stall candidate refresh for the full
 // STUN retry timeout.
 const stunV6Grace = 150 * time.Millisecond
+
+// stunKeepaliveFailThreshold is the number of consecutive lightweight STUN
+// keepalive failures before clearing cached primary addresses and falling back
+// to a full refreshStun (DNS re-resolution + multi-leg NAT classification).
+const stunKeepaliveFailThreshold = 2
+
+func (d *directLink) clearStunKeepaliveCache() {
+	d.stunPrimaryV4 = nil
+	d.stunPrimaryV6 = nil
+	d.stunLastV4Mapped = netip.AddrPort{}
+	d.stunLastV6Mapped = netip.AddrPort{}
+	d.stunKeepaliveFails = 0
+}
+
+// keepaliveStun performs a lightweight steady-state STUN keepalive against the
+// cached primary STUN IP(s) without DNS resolution or secondary probes. It
+// falls back to a full refreshStun when no primary is cached yet, when the
+// observed mapping changes, or after stunKeepaliveFailThreshold consecutive
+// failures.
+func (d *directLink) keepaliveStun(ctx context.Context) {
+	if d.stunPrimaryV4 == nil || !d.stunLastV4Mapped.IsValid() || d.natClass() == "" {
+		d.refreshStun(ctx, false)
+		return
+	}
+	d.stunKeepaliveCount.Add(1)
+	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
+	defer cancel()
+	mappedV4, err := stun.Bind(rctx, d.stunPC, d.stunPrimaryV4)
+	if err != nil {
+		d.stunKeepaliveFails++
+		if d.stunKeepaliveFails >= stunKeepaliveFailThreshold {
+			d.clearStunKeepaliveCache()
+			d.refreshStun(ctx, false)
+		}
+		return
+	}
+	if mappedV4 != d.stunLastV4Mapped {
+		d.stunKeepaliveFails = 0
+		d.refreshStun(ctx, false)
+		return
+	}
+	if d.stunPrimaryV6 != nil && d.stunLastV6Mapped.IsValid() {
+		mappedV6, v6err := stun.Bind(rctx, d.stunPC, d.stunPrimaryV6)
+		if v6err != nil {
+			d.stunKeepaliveFails++
+			if d.stunKeepaliveFails >= stunKeepaliveFailThreshold {
+				d.clearStunKeepaliveCache()
+				d.refreshStun(ctx, false)
+			}
+			return
+		}
+		if mappedV6 != d.stunLastV6Mapped {
+			d.stunKeepaliveFails = 0
+			d.refreshStun(ctx, false)
+			return
+		}
+	}
+	d.stunKeepaliveFails = 0
+}
 
 // refreshStun re-learns the node's IPv4 srflx mapping, IPv4 symmetric-NAT
 // verdict, and (when a global IPv6 address is present locally) IPv6 srflx
@@ -276,6 +336,16 @@ func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	if err != nil {
 		return
 	}
+	if len(v4Legs) > 0 && v4Legs[0].Addr != nil {
+		d.stunPrimaryV4 = v4Legs[0].Addr
+	} else {
+		d.stunPrimaryV4 = nil
+	}
+	d.stunPrimaryV6 = v6s
+	d.stunLastV4Mapped = res.V4.Mapped
+	d.stunLastV6Mapped = res.V6
+	d.stunKeepaliveFails = 0
+
 	changed := false
 	if res.V4.Class != "" && d.setNAT(res.V4.Class) {
 		changed = true

@@ -163,6 +163,27 @@ func TestTuneDirectionForceOnlyAtTopTarget(t *testing.T) {
 	}
 }
 
+// When the kernel silently clamps setsockopt to a lower cap (as Linux does with
+// net.core.rmem_max), tuneDirection reads back the actual granted size via get
+// and returns it divided by readbackFactor instead of blindly returning the
+// requested target.
+func TestTuneDirectionReadsBackClampedSize(t *testing.T) {
+	t.Parallel()
+	const clampedEffective = 212992
+	curRaw := 106496 * readbackFactor
+	got := tuneDirection(
+		func() (int, error) { return curRaw, nil },
+		func(size int, force bool) error {
+			// Simulate Linux silently clamping the 7 MiB request to rmem_max.
+			curRaw = clampedEffective * readbackFactor
+			return nil
+		},
+	)
+	if got != clampedEffective {
+		t.Errorf("tuneDirection = %d, want %d (readback clamped size)", got, clampedEffective)
+	}
+}
+
 // On a real socket the buffer seen by the kernel never shrinks: SO_RCVBUF and
 // SO_SNDBUF after TuneUDPBuffers are >= their pre-call values.
 func TestTuneUDPBuffersRealSocketGrowOnly(t *testing.T) {

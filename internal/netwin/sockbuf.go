@@ -69,6 +69,11 @@ func tuneDirection(get func() (int, error), set func(size int, force bool) error
 			return cur
 		}
 		if set(t, i == 0) == nil {
+			if get != nil {
+				if v, err := get(); err == nil && v > 0 {
+					return v / readbackFactor
+				}
+			}
 			return t
 		}
 	}

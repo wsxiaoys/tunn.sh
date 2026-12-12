@@ -543,6 +543,7 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 	r.token = newToken()
 	r.earlyW = nil
 	r.curRun.Store(nil)
+	defer r.clearPendingPunch()
 	lctx, lcancel := context.WithTimeout(ctx, r.upgradeWindow())
 	p, err := r.learnNoEarly(lctx)
 	lcancel()
