@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-12
+Last updated: 2026-12-13
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -122,6 +122,40 @@ Related: `cmd/tunn/connect.go`, `internal/node/sshd.go`,
 
 Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
 `internal/edgehttp/edgehttp.go`.
+
+---
+
+## Zero-wait blocked-agent reply during cold start & cross-tab jump
+
+When a user taps a push notification for a blocked agent, the app already opens
+`TerminalPage` immediately via speculative cold start (`_trySpeculativeColdStartPush`),
+renders `previewSnippet`, and surfaces `TerminalBlockedKeypad` (`1 2 3 4 5 y n`),
+while `TUNN_INITIAL_TAB` skips the post-attach `selectTab` round-trip on fresh
+connects. Two edge windows still break "tap immediately without waiting":
+
+1. **Cold start / first connect before SSH session is live**: while the SSH
+   handshake and `shell` channel are still establishing (`_getSession() == null`),
+   tapping a key on `TerminalBlockedKeypad` drops the input in
+   `TerminalSessionIOBridge._sendUserInputString` (`_reportNoLiveSession`), yet
+   `TerminalBlockedKeypad` still calls `markActiveTabOptimisticallyUnblocked()`,
+   hiding the keypad as if the reply succeeded.
+2. **Warm resume with cross-tab jump (`selectTab` in flight)**: `resume` orders
+   raw bytes beneath SSH, but `ctrl` (`selectTab`) and `shell` (PTY input) are
+   separate SSH channels served by independent goroutines on the node. Sending
+   a keystroke before `selectTab(targetTab)` finishes switching the muxer can
+   deliver bytes into the previously focused tab.
+
+**Open design question (not yet settled):** whether this is best solved by
+(a) a thin, short-TTL app-layer pending input queue gated on `session != null`
+and `activeTab == targetTab`, (b) a tab-addressed `sendInput(tabId, text)` on
+the `ctrl` channel (for muxers that support direct tab addressing) so cross-tab
+misdelivery is structurally impossible, or (c) revisiting how session/resume
+layering handles pre-live input.
+
+Related: `flutter/lib/features/terminal/presentation/terminal_session_io_bridge.dart`,
+`flutter/lib/features/terminal/presentation/widgets/terminal_blocked_keypad.dart`,
+`flutter/lib/app/shell_navigation_coordinator.dart`,
+`internal/node/session_env.go`.
 
 ---
 
