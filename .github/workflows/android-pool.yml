@@ -1,0 +1,254 @@
+name: android-pool
+
+# Dev Preview WebView pool — the Android acceptance run, on a GitHub-hosted
+# emulator and a GitHub-hosted room node.
+#
+# Dispatch-only ON PURPOSE: this job carries a room credential
+# (`TUNN_CI_KEY_B64`) and joins the runner to the tunn room, so on a public
+# repository it must be unreachable from `push`, `pull_request` or a fork PR
+# (a fork PR executes workflow code). `workflow_dispatch` is the only trigger
+# and the job only ever reads the repository.
+#
+# ── what this run is, in one line ──────────────────────────────────────────
+# ONE hosted runner is the whole world: it is the room node `ci-android`, it
+# runs the counting stub dev server, and it runs the app under test (in the
+# emulator) which opens `http://ci-android.tunn:5173` as a Dev Preview. The
+# spike validated the same single-machine shape: `spikes/android-webview-pool`
+# (PR #866, branch `spike/android-webview-pool` @ 23637d44, verdict.md).
+#
+# The assertions themselves live in `scripts/pool-drive.sh` (they are shell, not
+# YAML, so they can be reviewed and shell-linted) and the counting server in
+# `scripts/pool-stub.py`. Every verdict there comes from machine-readable
+# evidence: the stub's request log, `dumpsys meminfo`, and the app's own
+# on-device state; screenshots are supporting artifacts only. An assertion that
+# cannot be established fails the job.
+#
+# ── inspecting a run live (the hold window) ────────────────────────────────
+# The emulator step holds at the end, so the machine stays up while someone
+# looks at it. From a host holding the CI room's controller key
+# (`~/.ssh/tunn-ci-admin`, room `quiet-panda-10`):
+#
+#   ssh-keygen -R ci-android                      # every run has a fresh host key
+#   K=$HOME/.ssh/tunn-ci-admin
+#   ssh -F /dev/null -o BatchMode=yes -i $K -o IdentitiesOnly=yes \
+#     -o "ProxyCommand=ssh -F /dev/null -o BatchMode=yes -i $K -o IdentitiesOnly=yes -W %h:%p tunn.sh" \
+#     ci-android 'adb devices -l'
+#
+# `-J`/ProxyJump is NOT equivalent: OpenSSH does not forward `-i`/`-o` to the
+# jump hop. From there `adb shell`, `adb exec-out screencap -p` and
+# `adb logcat` are the live handles on the app under test.
+#
+# ── the one manual step: enrolling the app ─────────────────────────────────
+# The app under test is itself a room member and its identity lives in
+# flutter_secure_storage (Android: ciphertext in SharedPreferences whose key is
+# wrapped by an unexportable AndroidKeyStore RSA key), so a pre-authorized key
+# can NOT be injected through adb: pairing is the only enrolment path. While the
+# job holds, the outside controller pairs it:
+#
+#   ssh -tt -i ~/.ssh/tunn-ci-admin -o IdentitiesOnly=yes tunn.sh
+#     [2] devices → a → (paired device) → copy the `https://tunn.sh/app#t=…` link
+#   ssh ci-android.tunn "adb shell am start -a android.intent.action.VIEW \
+#     -d 'https://tunn.sh/app#t=…' -n sh.tunn.app/.MainActivity"
+#   # …and approve the fingerprint the TUI shows with `y`.
+#
+# The driver waits for that enrolment (polling the app's own prefs.json) and
+# fails loudly if it does not happen — an unpaired run must never be able to
+# report a green "the pool is fine".
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "probe = boot/install/hold only; assert = the six pool assertions"
+        required: true
+        type: choice
+        options:
+          - probe
+          - assert
+        default: probe
+      api_level:
+        description: "Android API level for the AVD (the spike used android-35)"
+        required: true
+        type: string
+        default: "35"
+      hold_seconds:
+        description: "How long the machine stays up after the driver, for live inspection"
+        required: true
+        type: string
+        default: "1800"
+      pair_timeout_seconds:
+        description: "How long the driver waits for the outside controller to enrol the app"
+        required: true
+        type: string
+        default: "900"
+
+permissions:
+  contents: read
+
+# One run at a time: the node name is fixed per identity (the room derives it
+# from the key's comment), so two concurrent runs would offer the room the same
+# member twice.
+concurrency:
+  group: android-pool
+  cancel-in-progress: false
+
+jobs:
+  pool:
+    name: dev-preview pool on an emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MODE: ${{ inputs.mode }}
+      API_LEVEL: ${{ inputs.api_level }}
+      HOLD_SECONDS: ${{ inputs.hold_seconds }}
+      PAIR_TIMEOUT: ${{ inputs.pair_timeout_seconds }}
+      NODE_NAME: ci-android
+      STUB_PORT: "5173"
+      STUB_LOG: /tmp/pool-stub-requests.log
+      APK: /tmp/tunn-debug.apk
+      EVID: /tmp/pool-evidence.md
+      APP_ID: sh.tunn.app
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+
+      # Masked before it is touched, and nothing here ever prints a key value —
+      # only the key's fingerprint.
+      - name: mask the room key before touching it
+        env:
+          TUNN_CI_KEY_B64: ${{ secrets.TUNN_CI_KEY_B64 }}
+        run: |
+          set -u
+          if [ -n "${TUNN_CI_KEY_B64:-}" ]; then
+            echo "::add-mask::$TUNN_CI_KEY_B64"
+            echo "TUNN_CI_KEY_B64: present"
+          else
+            echo "::error::TUNN_CI_KEY_B64 is not set — the runner has no room identity"
+            exit 1
+          fi
+
+      # The runner joins as a NODE — the machine that gets controlled, never a
+      # controller. The key is pre-authorized in the room TUI (no invite code,
+      # no per-run human action). This is spikes/tunn-on-ci/README.md's 4-step
+      # recipe, verified in PR #910 @ 2411a349.
+      - name: join the room as node ${{ env.NODE_NAME }}
+        env:
+          TUNN_CI_KEY_B64: ${{ secrets.TUNN_CI_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s' "$TUNN_CI_KEY_B64" | base64 -d > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keygen -lf ~/.ssh/id_ed25519 | tee -a "$EVID"
+          curl -fsSL https://tunn.sh/install.sh | sh
+          ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new tunn.sh connect | sh
+          # `connect` returns before the daemon is up, so poll the node state
+          # instead of trusting its exit code.
+          for _ in $(seq 1 60); do
+            "$HOME/.cache/tunn.sh/tunn" status 2>&1 | grep -q "node: connected" && break
+            sleep 2
+          done
+          "$HOME/.cache/tunn.sh/tunn" status | tee -a "$EVID"
+          "$HOME/.cache/tunn.sh/tunn" status | grep -q "node: connected" || {
+            echo "::error::the runner did not join the room as a node"; exit 1; }
+
+      # /dev/kvm exists on hosted Linux runners; the runner user needs access to
+      # it (GitHub changelog 2024-04-02 plus the documented udev rule).
+      - name: enable KVM for the emulator
+        run: |
+          set -eu
+          ls -l /dev/kvm || true
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+
+      # libtunn.so (the embedded dial + SOCKS engine) is what lets the app dial
+      # the room at all; the NDK version is the one Flutter pins.
+      - name: install the Flutter-pinned Android NDK
+        run: |
+          set -eu
+          flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
+          gradle_utils="$flutter_root/packages/flutter_tools/lib/src/android/gradle_utils.dart"
+          ndk_ver=$(sed -nE "/ndkVersion[[:space:]]*=[[:space:]]*['\"][0-9]/{s/.*ndkVersion[[:space:]]*=[[:space:]]*['\"]([0-9][0-9.]*)['\"].*/\1/p;q}" "$gradle_utils")
+          : "${ndk_ver:?failed to determine the Flutter ndkVersion}"
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          : "${sdk_root:?ANDROID_SDK_ROOT is not set}"
+          ndk_home="$sdk_root/ndk/$ndk_ver"
+          if [ ! -d "$ndk_home" ]; then
+            sdkmanager=$(command -v sdkmanager || echo "$sdk_root/cmdline-tools/latest/bin/sdkmanager")
+            { yes || true; } | "$sdkmanager" "ndk;$ndk_ver"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
+
+      - name: build the debug APK
+        run: |
+          set -euo pipefail
+          make dial-lib-android
+          cd flutter
+          flutter pub get
+          flutter build apk --debug
+          cp build/app/outputs/flutter-apk/app-debug.apk "$APK"
+          ls -l "$APK"
+
+      - name: check the harness scripts
+        run: |
+          set -eu
+          bash -n scripts/pool-drive.sh
+          python3 -m py_compile scripts/pool-stub.py
+          echo "harness scripts parse"
+
+      - name: run the pool acceptance on the emulator
+        uses: ReactiveCircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.api_level }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          avd-name: tunn_pool_api${{ inputs.api_level }}
+          emulator-options: >-
+            -no-window -no-audio -no-boot-anim -no-snapshot
+            -gpu swiftshader_indirect -memory 4096
+          disable-animations: true
+          # `script` runs on the host with the emulator up and ANDROID_SERIAL
+          # set. The screen recording is a supporting artifact; the verdict is
+          # the driver's.
+          script: |
+            adb shell screenrecord --time-limit 900 --bit-rate 2000000 /sdcard/pool-screenrecord.mp4 &
+            REC=$!
+            bash "$GITHUB_WORKSPACE/scripts/pool-drive.sh"
+            RC=$?
+            wait "$REC" 2>/dev/null || true
+            adb pull /sdcard/pool-screenrecord.mp4 /tmp/pool-screenrecord.mp4 2>/dev/null || true
+            exit "$RC"
+
+      - name: upload the run evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-pool-${{ github.run_id }}
+          path: |
+            /tmp/pool-evidence.md
+            /tmp/pool-stub-requests.log
+            /tmp/pool-logcat.txt
+            /tmp/pool-dumpsys-*.txt
+            /tmp/pool-ui-dump.xml
+            /tmp/pool-shot-*.png
+            /tmp/pool-screenrecord.mp4
+          if-no-files-found: warn
+          retention-days: 30
