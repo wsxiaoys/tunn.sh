@@ -10,9 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -132,10 +133,20 @@ func DefaultRelayPool() *RelayPool { return &defaultRelayPool }
 
 var defaultRelayPool RelayPool
 
+var unkeyedHostKeySeq atomic.Uint64
+
+// hasUnkeyedHostKey reports whether cfg supplies a custom HostKey callback
+// without a canonical HostKeyPin. Such callers cannot safely share a pooled
+// connection because distinct closures (such as ssh.FixedHostKey for different
+// keys) share the same function code pointer.
+func hasUnkeyedHostKey(cfg RelayClientConfig) bool {
+	return cfg.HostKeyPin == "" && cfg.HostKey != nil
+}
+
 // relayPoolKey identifies a pooled connection. Two clients that would
 // authenticate to the same relay as the same principal and pin the same host key
 // share one connection; anything else (a second relay, a second caller key, a
-// different host-key callback) gets its own.
+// different host-key pin, or an unkeyed custom HostKey callback) gets its own.
 //
 // The relay address and username are normalized to the SAME form RelayClient
 // actually dials and authenticates with (see RelayClient.addr / user): a default
@@ -152,9 +163,17 @@ func relayPoolKey(cfg RelayClientConfig) string {
 	if user == "" {
 		user = "tunn"
 	}
-	pin := hostKeyPinID(cfg.HostKey)
-	if cfg.HostKeyPin != "" {
+	var pin string
+	switch {
+	case cfg.HostKeyPin != "":
 		pin = "pin:" + cfg.HostKeyPin
+	case cfg.HostKey != nil:
+		// No canonical pin was provided for this custom HostKey callback:
+		// mint a unique key so this caller never collides with another caller's
+		// callback (e.g. two ssh.FixedHostKey closures for different keys).
+		pin = "unkeyed:" + strconv.FormatUint(unkeyedHostKeySeq.Add(1), 10)
+	default:
+		pin = "any"
 	}
 	return strings.Join([]string{
 		net.JoinHostPort(host, port),
@@ -172,20 +191,6 @@ func signerFingerprint(s ssh.Signer) string {
 	}
 	sum := sha256.Sum256(s.PublicKey().Marshal())
 	return hex.EncodeToString(sum[:8])
-}
-
-// hostKeyPinID is a best-effort identity for a host-key callback. A nil callback
-// is "accept any" (the app must pin, so this is only the test/no-pin case). For
-// a custom callback we key on its code pointer, which distinguishes a
-// known-hosts verifier from ssh.FixedHostKey; ssh.FixedHostKey's own closures
-// all share one code pointer, so two pins of the same relay (which is the pin's
-// whole point — the relay's key) collide, which is intended: a given relay has
-// one pinned key.
-func hostKeyPinID(cb ssh.HostKeyCallback) string {
-	if cb == nil {
-		return "any"
-	}
-	return fmt.Sprintf("%x", reflect.ValueOf(cb).Pointer())
 }
 
 // errRelayConnStalled marks a relay connection whose setup or signaling RPC
@@ -515,6 +520,36 @@ func (p *RelayPool) runDial(ctx context.Context, cfg RelayClientConfig, key stri
 	close(call.done)
 }
 
+// dialUnpooled opens a dedicated relay connection outside p.entries/p.inflight
+// for one-shot calls with an unkeyed custom HostKey callback (HostKey != nil,
+// HostKeyPin == ""). The caller owns rc and must call rc.close() when done so
+// no idle connection or pool entry is left behind.
+func (p *RelayPool) dialUnpooled(ctx context.Context, cfg RelayClientConfig) (*relayConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p != nil {
+		p.mu.Lock()
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return nil, errRelayPoolClosed
+		}
+	}
+	client, hostKey, err := dialRelayClient(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	now := p.clockNow()
+	return &relayConn{
+		pool:      p,
+		client:    client,
+		hostKey:   hostKey,
+		createdAt: now,
+		lastUsed:  now,
+	}, nil
+}
+
 // cached returns the pooled connection for key without dialing, or nil.
 func (p *RelayPool) cached(key string) *relayConn {
 	p.mu.Lock()
@@ -661,14 +696,17 @@ func RelayExec(ctx context.Context, cfg RelayClientConfig, cmd string) ([]byte, 
 	return out, err
 }
 
-func preparePooledCfg(cfg RelayClientConfig) (RelayClientConfig, string, error) {
+func preparePooledCfg(cfg RelayClientConfig) (RelayClientConfig, string, bool, error) {
 	if cfg.Pool == nil {
 		cfg.Pool = DefaultRelayPool()
 	}
 	if cfg.Signer == nil {
-		return cfg, "", errors.New("relay: no caller key")
+		return cfg, "", false, errors.New("relay: no caller key")
 	}
-	return cfg, relayPoolKey(cfg), nil
+	if hasUnkeyedHostKey(cfg) {
+		return cfg, "", true, nil
+	}
+	return cfg, relayPoolKey(cfg), false, nil
 }
 
 func execSessionErr(errb *syncBuffer, err error) error {
@@ -692,14 +730,21 @@ func (n notifyReader) Read(p []byte) (int, error) {
 }
 
 func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string) ([]byte, string, error) {
-	cfg, key, err := preparePooledCfg(cfg)
+	cfg, key, unkeyed, err := preparePooledCfg(cfg)
 	if err != nil {
 		return nil, "", err
 	}
 	run := func() (rc *relayConn, out []byte, hostKey string, err error) {
-		rc, err = cfg.Pool.get(ctx, cfg, key)
+		if unkeyed {
+			rc, err = cfg.Pool.dialUnpooled(ctx, cfg)
+		} else {
+			rc, err = cfg.Pool.get(ctx, cfg, key)
+		}
 		if err != nil {
 			return nil, nil, "", err
+		}
+		if unkeyed {
+			defer rc.close()
 		}
 		rc.acquire()
 		defer rc.release()
@@ -884,14 +929,21 @@ func startPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn, ses
 // nil, and retries once if the pooled connection was already dead before any
 // line arrived.
 func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []byte)) error {
-	cfg, key, err := preparePooledCfg(cfg)
+	cfg, key, unkeyed, err := preparePooledCfg(cfg)
 	if err != nil {
 		return err
 	}
 	run := func() (rc *relayConn, gotLine bool, err error) {
-		rc, err = cfg.Pool.get(ctx, cfg, key)
+		if unkeyed {
+			rc, err = cfg.Pool.dialUnpooled(ctx, cfg)
+		} else {
+			rc, err = cfg.Pool.get(ctx, cfg, key)
+		}
 		if err != nil {
 			return nil, false, err
+		}
+		if unkeyed {
+			defer rc.close()
 		}
 		rc.acquire()
 		defer rc.release()

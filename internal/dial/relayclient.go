@@ -75,8 +75,9 @@ type RelayClientConfig struct {
 // invalidate) and the operation is retried once on a fresh connection. A healthy
 // connection is kept, so one client still serves a whole session.
 type RelayClient struct {
-	cfg RelayClientConfig
-	key string
+	cfg     RelayClientConfig
+	key     string
+	unkeyed bool
 
 	// resumeFallback is set by the runner when the node supports resume, so
 	// DialRelay marks the target to open the resume stream kind.
@@ -103,7 +104,11 @@ func NewRelayClient(cfg RelayClientConfig) *RelayClient {
 	if cfg.Pool == nil {
 		cfg.Pool = DefaultRelayPool()
 	}
-	return &RelayClient{cfg: cfg, key: relayPoolKey(cfg)}
+	return &RelayClient{
+		cfg:     cfg,
+		key:     relayPoolKey(cfg),
+		unkeyed: hasUnkeyedHostKey(cfg),
+	}
 }
 
 func (c *RelayClient) addr() string {
@@ -322,11 +327,20 @@ func (c *RelayClient) dialAuto(ctx context.Context, url string) (net.Conn, error
 	return nil, tcpErr
 }
 
-// Close is a no-op: the relay connection is owned by the shared RelayPool and
-// serves every client keyed to the same relay/identity/pin, so one client may
-// not tear it down under the others. A foreground resume or network switch
-// calls RelayPool.Reset instead.
-func (c *RelayClient) Close() error { return nil }
+// Close is a no-op for shared pooled clients: the relay connection is owned by
+// the shared RelayPool and serves every client keyed to the same
+// relay/identity/pin, so one client may not tear it down under the others. A
+// foreground resume or network switch calls RelayPool.Reset instead.
+//
+// For a client with an unkeyed custom HostKey callback (HostKey != nil with
+// HostKeyPin == ""), its private pool entry is never shared and is retired
+// here (closing immediately if idle, or once any active stream closes).
+func (c *RelayClient) Close() error {
+	if c.unkeyed && c.cfg.Pool != nil {
+		c.cfg.Pool.retireStale(c.key, time.Time{})
+	}
+	return nil
+}
 
 // errSessionAbandoned marks an operation cut short by the caller's context
 // ending or the request's bound elapsing, as opposed to the relay connection

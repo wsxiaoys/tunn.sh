@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,7 +15,6 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/hkdf"
 
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/proto"
@@ -162,8 +162,8 @@ func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed255
 		salt := make([]byte, 0, 64)
 		salt = append(salt, ephPub...)
 		salt = append(salt, recipXPub[:]...)
-		wrapKey := make([]byte, chacha20poly1305.KeySize)
-		if _, err := io.ReadFull(hkdf.New(sha256.New, shared, salt, []byte(alertDEKInfo)), wrapKey); err != nil {
+		wrapKey, err := hkdf.Key(sha256.New, shared, salt, alertDEKInfo, chacha20poly1305.KeySize)
+		if err != nil {
 			return nil, false, err
 		}
 		wrapAEAD, err := chacha20poly1305.New(wrapKey)
