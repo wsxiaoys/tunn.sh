@@ -6,6 +6,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
 
 const String _monoFontFamily = 'AtkynsonMonoNerdFontMono';
@@ -72,8 +73,10 @@ Future<bool> showTerminalDevPreview({
   ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
   ValueChanged<String>? onNavigateUrl,
   ValueChanged<MaterialPageRoute<bool>>? onRouteCreated,
+  Alignment Function()? floatTargetAlignment,
 }) async {
-  final route = MaterialPageRoute<bool>(
+  final route = TerminalFloatablePageRoute<bool>(
+    floatTargetAlignment: floatTargetAlignment,
     builder: (_) => TerminalDevPreviewPage(
       sessionListenable: sessionListenable,
       palette: palette,

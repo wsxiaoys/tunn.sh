@@ -30,6 +30,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/empty_terminal_state.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
@@ -795,6 +796,7 @@ class _TerminalPageState extends State<TerminalPage>
         }
       },
       onRouteCreated: (route) => _devPreviewRoute = route,
+      floatTargetAlignment: _floatingTargetAlignment,
     );
     _devPreviewRoute = null;
     _devPreviewRouteOpen = false;
@@ -991,6 +993,9 @@ class _TerminalPageState extends State<TerminalPage>
       _devPreviewFloatingItemId = nextId;
       final route = _devPreviewRoute;
       if (_devPreviewRouteOpen && route != null && route.isCurrent && mounted) {
+        if (route is TerminalFloatablePageRoute<bool>) {
+          route.markPopAsFloat();
+        }
         Navigator.of(context).pop(true);
       } else {
         _focusTerminalIfDirect();
@@ -1875,6 +1880,14 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
+  Alignment _floatingTargetAlignment() {
+    final floating = widget.workspace.floatingWindows;
+    return terminalFloatingTargetAlignment(
+      floating.edge,
+      floating.verticalFraction,
+    );
+  }
+
   Future<void> _openFilesPanel(
     TerminalSessionController session, {
     String? initialDirectory,
@@ -1899,6 +1912,7 @@ class _TerminalPageState extends State<TerminalPage>
       onCommentsChanged: (itemId, comments) =>
           _syncFloatingItemComments(session.host.id, itemId, comments),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
+      floatTargetAlignment: _floatingTargetAlignment,
     );
     if (openTabDir != null && mounted) {
       await _openNewTabInDirectory(session, openTabDir!);
@@ -1934,6 +1948,7 @@ class _TerminalPageState extends State<TerminalPage>
         comments,
       ),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
+      floatTargetAlignment: _floatingTargetAlignment,
     );
     _focusTerminalIfDirect();
   }
@@ -1962,6 +1977,7 @@ class _TerminalPageState extends State<TerminalPage>
         comments,
       ),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
+      floatTargetAlignment: _floatingTargetAlignment,
     );
     _focusTerminalIfDirect();
   }
