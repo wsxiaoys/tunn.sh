@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -145,6 +146,9 @@ func TestRuntimeDir(t *testing.T) {
 	t.Setenv("TUNN_RUNTIME", "")
 
 	fallback := filepath.Join("/tmp", "tunn-"+strconv.Itoa(os.Getuid()))
+	if runtime.GOOS == "windows" {
+		fallback = filepath.Join(os.TempDir(), "tunn")
+	}
 	for _, v := range []string{"", "relative/dir", "  "} {
 		t.Setenv("XDG_RUNTIME_DIR", v)
 		if got := runtimeDir(); got != fallback {
@@ -462,16 +466,11 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 
 	// A stand-in ssh that outlives the test: the proxy holds its upstream open
 	// until the netmon event tears it down.
-	script := filepath.Join(t.TempDir(), "ssh.sh")
-	if err := os.WriteFile(script, []byte("exec sleep 30\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	fw := newFakeSignalNetWatch()
 	relay := "netchange.example"
 	cfg := SignalProxyConfig{
 		Relay:           relay,
-		SSH:             []string{"/bin/sh", script},
+		SSH:             []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
 		runtimeDir:      rtDir,
 		subscribeNetmon: fw.subscribe,
 		disableSSH443:   true,
@@ -632,17 +631,12 @@ func TestServeSignalMuxNoIdleTimeout(t *testing.T) {
 	})
 }
 
-// signalStub writes a stand-in ssh that appends one line to logPath on every
-// invocation and then, via exec, becomes a single `sleep` process so the
-// supervisor's teardown kills it outright (no orphaned sleep child).
-func signalStub(t *testing.T, logPath, sleepFor string) string {
+// signalStub returns a stand-in ssh command that appends one line to logPath on
+// every invocation and then sleeps for sleepFor as a single process so the
+// supervisor's teardown kills it outright (no orphaned child).
+func signalStub(t *testing.T, logPath, sleepFor string) []string {
 	t.Helper()
-	script := filepath.Join(t.TempDir(), "ssh.sh")
-	body := "printf '%s\\n' start >> " + shQuote(logPath) + "\nexec sleep " + sleepFor + "\n"
-	if err := os.WriteFile(script, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return script
+	return []string{testExe(t), dialCLITestHelperArg + "signal-stub", logPath, sleepFor, "--"}
 }
 
 // signalStarts counts upstream starts recorded by the stand-in ssh.
@@ -685,7 +679,7 @@ func waitSignalStarts(t *testing.T, path string, want int, within time.Duration)
 // rebuilds the upstream stream immediately (not after reconnectDelay)
 // when RunSignalProxy returns ErrSignalNetChanged. The reconnect delay is set
 // to 10s, so only an immediate rebuild can produce the second upstream inside
-// the 500ms window; a wake or interface switch is a deliberately torn-down
+// the 2s window; a wake or interface switch is a deliberately torn-down
 // stream, and the caller must not be left without a warm socket for seconds.
 func TestRunSignalProxyPersistentRebuildsNowOnNetChange(t *testing.T) {
 	t.Parallel()
@@ -695,12 +689,12 @@ func TestRunSignalProxyPersistentRebuildsNowOnNetChange(t *testing.T) {
 	fw := newFakeSignalNetWatch()
 
 	// An upstream that stays alive until the netmon teardown kills it.
-	script := signalStub(t, logPath, "30")
+	sshCmd := signalStub(t, logPath, "30s")
 
 	relay := "127.0.0.1:9"
 	cfg := SignalProxyConfig{
 		Relay:           relay,
-		SSH:             []string{"/bin/sh", script},
+		SSH:             sshCmd,
 		runtimeDir:      rtDir,
 		reconnectDelay:  10 * time.Second,
 		subscribeNetmon: fw.subscribe,
@@ -725,11 +719,11 @@ func TestRunSignalProxyPersistentRebuildsNowOnNetChange(t *testing.T) {
 	// must rebuild at once, well inside the 10s reconnect delay.
 	start := time.Now()
 	fw.fire(netmon.ReasonWake)
-	if !waitSignalStarts(t, logPath, 2, 500*time.Millisecond) {
-		t.Fatalf("second upstream did not start within 500ms of the net change (waited reconnectDelay?)")
+	if !waitSignalStarts(t, logPath, 2, 2*time.Second) {
+		t.Fatalf("second upstream did not start within 2s of the net change (waited reconnectDelay?)")
 	}
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Fatalf("second upstream started after %v, want < 500ms", d)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("second upstream started after %v, want < 2s", d)
 	}
 
 	cancel()
@@ -756,12 +750,12 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 
 	// An upstream that exits on its own: RunSignalProxy returns a plain
 	// "upstream ended" error, not ErrSignalNetChanged.
-	script := signalStub(t, logPath, "0.05")
+	sshCmd := signalStub(t, logPath, "50ms")
 
 	relay := "127.0.0.1:9"
 	cfg := SignalProxyConfig{
 		Relay:          relay,
-		SSH:            []string{"/bin/sh", script},
+		SSH:            sshCmd,
 		runtimeDir:     rtDir,
 		reconnectDelay: delay,
 		disableSSH443:  true,

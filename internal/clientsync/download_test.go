@@ -18,12 +18,12 @@ func stageBinary(t *testing.T, body []byte) ([]string, string, string) {
 	if err := os.WriteFile(payload, body, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ssh := writeSyncSSH(t, dir, "cat "+shQuote(payload))
+	ssh := []string{testExe(t), syncTestHelperArg + "cat", payload, "--"}
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD-CACHE-BINARY"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return []string{ssh}, dir, bin
+	return ssh, dir, bin
 }
 
 func assertNoTempLeft(t *testing.T, dir string) {
@@ -44,6 +44,9 @@ func assertNoTempLeft(t *testing.T, dir string) {
 // rejected before the rename, leaving the existing $cache/tunn untouched. A
 // working binary passes.
 func TestDownloadBinaryPreflight(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX #!/bin/sh scripts; Windows preflight is exercised via selfupdate")
+	}
 	// Keep sequential: downloadBinary writes and directly execs a temp binary,
 	// which can hit Linux ETXTBSY (golang/go#22315) under concurrent forks.
 	platform := runtime.GOOS + "/" + runtime.GOARCH

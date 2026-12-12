@@ -196,10 +196,10 @@ jobs:
           cache: true
       - name: go vet (windows)
         shell: pwsh
-        run: go vet ./cmd/tunn
+        run: go vet ./cmd/tunn ./internal/buildinfo ./internal/clientsync ./internal/diag ./internal/dial ./internal/dialcli ./internal/env ./internal/geneve ./internal/mdns ./internal/naming ./internal/netcheck ./internal/netiface ./internal/netmon ./internal/netwin ./internal/prefs ./internal/proto ./internal/resume ./internal/selfupdate ./internal/skill ./internal/ssh443 ./internal/ssh443/sshresolve ./internal/sshconfig ./internal/stun ./internal/sysproxy ./internal/usersvc ./internal/webproxy
       - name: go test (windows caller packages)
         shell: pwsh
-        run: go test -v -count=1 ./internal/netmon ./internal/netwin ./internal/ssh443 ./internal/sshconfig ./internal/skill ./internal/selfupdate ./internal/usersvc ./internal/sysproxy ./internal/webproxy ./cmd/tunn
+        run: go test -v -count=1 ./cmd/tunn ./internal/buildinfo ./internal/clientsync ./internal/diag ./internal/dial ./internal/dialcli ./internal/env ./internal/geneve ./internal/mdns ./internal/naming ./internal/netcheck ./internal/netiface ./internal/netmon ./internal/netwin ./internal/prefs ./internal/proto ./internal/resume ./internal/selfupdate ./internal/skill ./internal/ssh443 ./internal/ssh443/sshresolve ./internal/sshconfig ./internal/stun ./internal/sysproxy ./internal/usersvc ./internal/webproxy
       - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
         shell: pwsh
         run: go test -v -count=1 ./internal/server -run 'TestWindowsPS1|TestParseClientName|TestDialSnippetPS1|TestCmdSkill'

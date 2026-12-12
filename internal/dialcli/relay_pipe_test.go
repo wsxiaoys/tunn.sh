@@ -6,38 +6,28 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-// exitFakeSSH writes a stand-in ssh that prints payload to stdout and exits 0
+// exitFakeSSH returns a stand-in ssh that prints payload to stdout and exits 0
 // at once, regardless of its args. It models a short-lived `ssh -W` relay (or
 // `ssh <relay> diag`) whose remote side closes the stream immediately — the
 // shape that races the background reaper against the caller's drain.
 func exitFakeSSH(t *testing.T, payload string) []string {
 	t.Helper()
-	dir := t.TempDir()
-	ssh := filepath.Join(dir, "ssh.sh")
-	body := "printf '%s' " + shQuote(payload) + "\nexit 0\n"
-	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return []string{"/bin/sh", ssh}
+	return []string{testExe(t), dialCLITestHelperArg + "exit", payload, "--"}
 }
 
-// stderrFakeSSH writes a stand-in ssh that prints msg to stderr and exits 1 with
+// stderrFakeSSH returns a stand-in ssh that prints msg to stderr and exits 1 with
 // no stdout — the shape of a refused `ssh -W` (an unknown/offline/denied target),
 // whose only useful output is the server's own line.
 func stderrFakeSSH(t *testing.T, msg string) []string {
 	t.Helper()
-	dir := t.TempDir()
-	ssh := filepath.Join(dir, "ssh.sh")
-	body := "printf '%s\\n' " + shQuote(msg) + " >&2\nexit 1\n"
-	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return []string{"/bin/sh", ssh}
+	return []string{testExe(t), dialCLITestHelperArg + "stderr", msg, "--"}
 }
 
 // drain bounds the read so a hang (a stream that never reaches EOF) fails the
@@ -198,22 +188,12 @@ func TestBaseArgsForOS(t *testing.T) {
 	}
 }
 
-// stallFakeSSH writes a stand-in ssh that optionally writes a line to stderr
+// stallFakeSSH returns a stand-in ssh that optionally writes a line to stderr
 // and then sleeps without writing anything to stdout. ControlMaster probes
 // (`-O ...`) exit 0 at once so the test exercises a stalled `ssh -W` child.
 func stallFakeSSH(t *testing.T, stderrMsg string) []string {
 	t.Helper()
-	dir := t.TempDir()
-	ssh := filepath.Join(dir, "ssh.sh")
-	body := "case \" $* \" in *\" -O \"*) exit 0 ;; esac\n"
-	if stderrMsg != "" {
-		body += "printf '%s\\n' " + shQuote(stderrMsg) + " >&2\n"
-	}
-	body += "exec sleep 30\n"
-	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return []string{"/bin/sh", ssh}
+	return []string{testExe(t), dialCLITestHelperArg + "stall", stderrMsg, "--"}
 }
 
 // TestDialRelayReadinessTimeoutWithoutPipeDeadline pins that DialRelay's
@@ -303,11 +283,12 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 
 	// 1. DialRelay
 	relayDump := filepath.Join(dir, "relay.env")
-	relayScript := filepath.Join(dir, "relay_ssh.sh")
-	if err := os.WriteFile(relayScript, []byte("env > "+shQuote(relayDump)+"\nprintf 'SSH-2.0-test\\n'\n"), 0o644); err != nil {
-		t.Fatal(err)
+	cli := &Transport{
+		sshCmd: []string{testExe(t), dialCLITestHelperArg + "env-dump", relayDump, "SSH-2.0-test\n", "--"},
+		relay:  "relay",
+		target: "node-a.tunn",
+		port:   "22",
 	}
-	cli := &Transport{sshCmd: []string{"/bin/sh", relayScript}, relay: "relay", target: "node-a.tunn", port: "22"}
 	rw, err := cli.DialRelay(context.Background())
 	if err != nil {
 		t.Fatalf("DialRelay: %v", err)
@@ -317,13 +298,9 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 
 	// 2. startSignalUpstream
 	sigDump := filepath.Join(dir, "signal_up.env")
-	sigScript := filepath.Join(dir, "signal_ssh.sh")
-	if err := os.WriteFile(sigScript, []byte("env > "+shQuote(sigDump)+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	cmd, up, err := startSignalUpstream(SignalProxyConfig{
 		Relay:         "relay",
-		SSH:           []string{"/bin/sh", sigScript},
+		SSH:           []string{testExe(t), dialCLITestHelperArg + "env-dump", sigDump, "", "--"},
 		disableSSH443: true,
 	})
 	if err != nil {
@@ -336,13 +313,12 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	// 3. signalClient.launch
 	launchDump := filepath.Join(dir, "launch.env")
 	launchDone := filepath.Join(dir, "launch.done")
-	launchScript := filepath.Join(dir, "fake_tunn.sh")
-	scriptBody := "#!/bin/sh\nenv > " + shQuote(launchDump) + "\n: > " + shQuote(launchDone) + "\n"
-	if err := os.WriteFile(launchScript, []byte(scriptBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv(dialCLITestHelperEnv, "launch-env-dump")
+	t.Setenv(dialCLITestDumpPath, launchDump)
+	t.Setenv(dialCLITestDonePath, launchDone)
+	exe := testExe(t)
 	sc := signalClient{
-		execFn: func() (string, error) { return launchScript, nil },
+		execFn: func() (string, error) { return exe, nil },
 	}
 	if err := sc.launch("relay", filepath.Join(dir, "test.sock")); err != nil {
 		t.Fatalf("signalClient.launch: %v", err)
@@ -370,32 +346,13 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	}
 }
 
-// recordControlMasterFakeSSH writes a stand-in ssh that records each invocation's
+// recordControlMasterFakeSSH returns a stand-in ssh that records each invocation's
 // argv to a log file, exits with checkExit on `-O check`, exits 0 on `-O exit`,
 // and prints an SSH banner and exits 0 for `-W` relay dials.
 func recordControlMasterFakeSSH(t *testing.T, checkExit int) ([]string, string) {
 	t.Helper()
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "argv.log")
-	ssh := filepath.Join(dir, "ssh.sh")
-	exitCode := "0"
-	if checkExit != 0 {
-		exitCode = "1"
-	}
-	body := strings.Join([]string{
-		"printf '%s\\n' \"$*\" >> " + shQuote(logPath),
-		"case \" $* \" in",
-		"  *\" -O check \"*) exit " + exitCode + " ;;",
-		"  *\" -O exit \"*) exit 0 ;;",
-		"esac",
-		"printf 'SSH-2.0-test\\n'",
-		"exit 0",
-		"",
-	}, "\n")
-	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return []string{"/bin/sh", ssh}, logPath
+	logPath := filepath.Join(t.TempDir(), "argv.log")
+	return []string{testExe(t), dialCLITestHelperArg + "controlmaster", logPath, strconv.Itoa(checkExit), "--"}, logPath
 }
 
 func readArgvLog(t *testing.T, logPath string) []string {
@@ -415,6 +372,9 @@ func readArgvLog(t *testing.T, logPath string) []string {
 // reports a dead ControlMaster socket, DialRelay tears it down with `ssh -O exit`
 // on the exact same ControlPath before starting `ssh -W`.
 func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
+	}
 	t.Parallel()
 	ssh, logPath := recordControlMasterFakeSSH(t, 1)
 	cli := &Transport{sshCmd: ssh, relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
@@ -453,6 +413,9 @@ func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
 // succeeds, DialRelay does not invoke `ssh -O exit` and proceeds straight to
 // `ssh -W`.
 func TestDialRelayControlMasterLiveSocketUntouched(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
+	}
 	t.Parallel()
 	ssh, logPath := recordControlMasterFakeSSH(t, 0)
 	cli := &Transport{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
@@ -529,6 +492,9 @@ func TestSSHArgOrder(t *testing.T) {
 // 104-byte Unix domain socket limit once ssh expands %C (40 chars) and appends
 // its temporary bind suffix (~17 chars).
 func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
+	}
 	t.Setenv("TMPDIR", "/var/folders/ab/cdef0123456789abcdefghijklmnop/T/")
 	c := &Transport{}
 	got := c.controlPath()
