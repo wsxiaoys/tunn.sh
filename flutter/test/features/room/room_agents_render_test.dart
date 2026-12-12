@@ -1,14 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:tunn_app/features/room/data/room_agents_codec.dart';
+import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -17,26 +14,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 
 import '../../support/test_doubles.dart';
 
-Uint8List _hexDecode(String hex) {
-  final out = Uint8List(hex.length ~/ 2);
-  for (var i = 0; i < out.length; i++) {
-    out[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
-  }
-  return out;
-}
-
-String _openSshAuthorizedKey(Uint8List pub32) {
-  const keyType = 'ssh-ed25519';
-  final keyTypeBytes = ascii.encode(keyType);
-  final out = Uint8List(4 + keyTypeBytes.length + 4 + pub32.length);
-  final view = ByteData.sublistView(out);
-  view.setUint32(0, keyTypeBytes.length);
-  out.setRange(4, 4 + keyTypeBytes.length, keyTypeBytes);
-  view.setUint32(4 + keyTypeBytes.length, pub32.length);
-  out.setRange(4 + keyTypeBytes.length + 4, out.length, pub32);
-  return '$keyType ${base64Encode(out)}';
-}
-
 void main() {
   final fixtureFile = File('../testdata/envelopes/vectors.json');
   final fixture =
@@ -44,34 +21,26 @@ void main() {
 
   final identities = fixture['identities']! as Map<String, Object?>;
   final hostIdentity = identities['host']! as Map<String, Object?>;
-  final recipientIdentityMap = identities['recipient']! as Map<String, Object?>;
   final agentsEnvelope = fixture['agents_envelope']! as Map<String, Object?>;
   final firstValid =
       (agentsEnvelope['valid']! as List<Object?>).first!
           as Map<String, Object?>;
 
-  final recipientSeed = _hexDecode(recipientIdentityMap['seed']! as String);
   final roomId = firstValid['room_id']! as String;
-  final ct = firstValid['ct']! as String;
-  final sig = firstValid['sig']! as String;
-  final keys = (firstValid['keys']! as Map<String, Object?>).map(
-    (k, v) => MapEntry(k, v! as String),
-  );
   final hostKeyLine = hostIdentity['ssh_pub']! as String;
+  final expectedAgents = (firstValid['expected_agents']! as List<Object?>)
+      .cast<Map<String, Object?>>();
 
-  final recipientSigning = ed.SigningKey.fromSeed(recipientSeed);
-  final recipientPub = Uint8List.fromList(
-    recipientSigning.verifyKey.asTypedList,
-  );
-  final recipientSecret64 = Uint8List.fromList(recipientSigning.asTypedList);
+  final generated = const Dartssh2SshKeyService().generateEd25519();
   final recipientIdentity = RoomIdentity(
-    privateKeyPem: OpenSSHEd25519KeyPair(
-      recipientPub,
-      recipientSecret64,
-      '',
-    ).toPem(),
-    publicKeyOpenSsh: _openSshAuthorizedKey(recipientPub),
-    fingerprintSha256: recipientIdentityMap['fingerprint']! as String,
+    privateKeyPem: generated.privateKeyPem,
+    publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
+    fingerprintSha256: generated.details.fingerprintSha256,
+  );
+  final validBlob = fakeAgentsBlobJson(
+    roomId: roomId,
+    agents: expectedAgents,
+    keyFingerprint: recipientIdentity.fingerprintSha256,
   );
 
   BrowserWorkspaceController browserWorkspace() {
@@ -116,7 +85,7 @@ void main() {
           'name': 'laptop',
           'online': true,
           'host_key': hostKeyLine,
-          'blob': {'ct': ct, 'sig': sig, 'keys': keys},
+          'blob': validBlob,
         },
       ],
     });
@@ -128,7 +97,7 @@ void main() {
     final controller = RoomController(
       repository,
       FakeRoomClient(info: parsed),
-      agentsDecoder: const CryptoRoomAgentsDecoder(),
+      agentsDecoder: const FakeRoomAgentsDecoder(),
     );
     await controller.init();
 
@@ -154,8 +123,6 @@ void main() {
   testWidgets('tampered blob fails closed with no agent row and no crash', (
     tester,
   ) async {
-    final tamperedCtBytes = Uint8List.fromList(base64Decode(ct));
-    tamperedCtBytes[tamperedCtBytes.length - 1] ^= 0xff;
     final parsed = RoomInfo.fromJson({
       'room': roomId,
       'self': 'me',
@@ -164,11 +131,12 @@ void main() {
           'name': 'laptop',
           'online': true,
           'host_key': hostKeyLine,
-          'blob': {
-            'ct': base64Encode(tamperedCtBytes),
-            'sig': sig,
-            'keys': keys,
-          },
+          'blob': fakeAgentsBlobJson(
+            roomId: roomId,
+            agents: expectedAgents,
+            keyFingerprint: recipientIdentity.fingerprintSha256,
+            sig: 'tampered-sig',
+          ),
         },
       ],
     });
@@ -180,7 +148,7 @@ void main() {
     final controller = RoomController(
       repository,
       FakeRoomClient(info: parsed),
-      agentsDecoder: const CryptoRoomAgentsDecoder(),
+      agentsDecoder: const FakeRoomAgentsDecoder(),
     );
     await controller.init();
 

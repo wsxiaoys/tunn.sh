@@ -17,6 +17,9 @@ import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart'
+    as agents_codec;
+import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -1153,6 +1156,8 @@ class FakeTunnDialBackend implements TunnDialBackend {
     this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
     this.relayExecReply = '{"ok":true,"stdout":""}',
     this.roomWatchStartReply = '{"id":"w1"}',
+    this.openRoomAgentsBlobReply = '{"ok":false}',
+    this.onOpenRoomAgentsBlob,
   });
 
   final String reply;
@@ -1165,6 +1170,14 @@ class FakeTunnDialBackend implements TunnDialBackend {
   String roomInfoReply;
   String relayExecReply;
   String roomWatchStartReply;
+  String openRoomAgentsBlobReply;
+  final String Function({
+    required String blobJson,
+    required String roomId,
+    required String hostKey,
+    required String recipientSeedB64,
+  })?
+  onOpenRoomAgentsBlob;
   final starts = <Map<String, Object?>>[];
   final writes = <({int id, Uint8List data})>[];
   final stops = <int>[];
@@ -1176,6 +1189,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
   final resets = <int>[];
   final roomWatchStarts = <Map<String, Object?>>[];
   final roomWatchStops = <String>[];
+  final openRoomAgentsBlobCalls = <Map<String, String>>[];
 
   @override
   String start({
@@ -1307,6 +1321,138 @@ class FakeTunnDialBackend implements TunnDialBackend {
   @override
   void roomWatchStop(String id) {
     roomWatchStops.add(id);
+  }
+
+  @override
+  String openRoomAgentsBlob({
+    required String blobJson,
+    required String roomId,
+    required String hostKey,
+    required String recipientSeedB64,
+  }) {
+    openRoomAgentsBlobCalls.add({
+      'blobJson': blobJson,
+      'roomId': roomId,
+      'hostKey': hostKey,
+      'recipientSeedB64': recipientSeedB64,
+    });
+    final handler = onOpenRoomAgentsBlob;
+    if (handler != null) {
+      return handler(
+        blobJson: blobJson,
+        roomId: roomId,
+        hostKey: hostKey,
+        recipientSeedB64: recipientSeedB64,
+      );
+    }
+    return openRoomAgentsBlobReply;
+  }
+}
+
+/// Builds a synthetic `blob` JSON object accepted by [FakeRoomAgentsDecoder].
+Map<String, Object?> fakeAgentsBlobJson({
+  required String roomId,
+  required List<Map<String, Object?>> agents,
+  String keyFingerprint = 'SHA256:test',
+  String? sig,
+}) {
+  return {
+    'ct': base64Encode(utf8.encode(jsonEncode({'agents': agents}))),
+    'sig': sig ?? 'fake-sig:$roomId',
+    'keys': {keyFingerprint: 'fake-wrapped-dek'},
+  };
+}
+
+/// Pure-Dart [RoomAgentsDecoder] test double for unit/widget tests that do not
+/// load `libtunn.so`.
+class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
+  const FakeRoomAgentsDecoder({this.onOpen});
+
+  final List<RoomAgent>? Function({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required Uint8List recipientSeed,
+  })?
+  onOpen;
+
+  @override
+  Uint8List? identitySeed32(RoomIdentity identity) =>
+      agents_codec.identitySeed32(identity);
+
+  @override
+  List<RoomAgent>? tryOpenRoomAgentsBlob({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required Uint8List recipientSeed,
+  }) {
+    final handler = onOpen;
+    if (handler != null) {
+      return handler(
+        blob: blob,
+        roomId: roomId,
+        hostKey: hostKey,
+        recipientSeed: recipientSeed,
+      );
+    }
+    if (roomId.isEmpty ||
+        recipientSeed.length != 32 ||
+        blob.ct.isEmpty ||
+        blob.sig != 'fake-sig:$roomId' ||
+        blob.keys.length != 1) {
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(utf8.decode(base64Decode(blob.ct)));
+      if (decoded is! Map) return null;
+      final rawList = decoded['agents'];
+      if (rawList is! List) return null;
+      final agents = <RoomAgent>[];
+      for (final raw in rawList) {
+        if (raw is! Map) continue;
+        final tab = raw['tab'];
+        if (tab is! String || tab.isEmpty) continue;
+        final state = AgentState.fromWire(raw['state']);
+        if (state == null) continue;
+        final rawKind = raw['kind'];
+        final kind = rawKind is String && rawKind.isNotEmpty
+            ? AgentBlockedKind.fromWire(rawKind)
+            : null;
+        final msg = raw['msg'] is String ? raw['msg']! as String : '';
+        final since = raw['since'] is String ? raw['since']! as String : '';
+        final progress = raw['progress'] is int ? raw['progress']! as int : null;
+        agents.add(
+          RoomAgent(
+            tab: tab,
+            status: AgentStatus(
+              state: state,
+              kind: kind,
+              msg: msg,
+              prevMsg: msg.isNotEmpty && raw['prev_msg'] == true,
+              progress: progress,
+              since: since,
+            ),
+            title: raw['title'] is String ? raw['title']! as String : '',
+            app: raw['app'] is String ? raw['app']! as String : '',
+            workspace: raw['workspace'] is String
+                ? raw['workspace']! as String
+                : '',
+            workspaceLabel: raw['workspace_label'] is String
+                ? raw['workspace_label']! as String
+                : '',
+            cwd: raw['cwd'] is String ? raw['cwd']! as String : '',
+            cwdLabel: raw['cwd_label'] is String
+                ? raw['cwd_label']! as String
+                : '',
+            since: since,
+          ),
+        );
+      }
+      return List<RoomAgent>.unmodifiable(agents);
+    } catch (_) {
+      return null;
+    }
   }
 }
 

@@ -5,10 +5,11 @@ import 'dart:io';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pinenacl/ed25519.dart' as ed25519;
+import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
+import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 import '../../../support/test_doubles.dart';
@@ -21,21 +22,31 @@ Uint8List _hex(String s) => Uint8List.fromList([
 String _toHex(List<int> b) =>
     b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
 
-/// An app identity from a raw Ed25519 seed, stored as the app stores it (an
-/// OpenSSH PEM).
-RoomIdentity _identityFromSeed(Uint8List seed) {
-  final signing = ed25519.SigningKey.fromSeed(seed);
-  final pub = Uint8List.fromList(signing.verifyKey.asTypedList);
-  final pair = OpenSSHEd25519KeyPair(
-    pub,
-    Uint8List.fromList(signing.asTypedList),
-    '',
-  );
+/// Builds an app identity from a raw 32-byte Ed25519 seed and its OpenSSH
+/// public key line, stored as an OpenSSH PEM.
+RoomIdentity _identityFromSeedAndPublicKey(
+  Uint8List seed,
+  String publicKeyOpenSsh,
+) {
+  final pub = parseEd25519HostKey(publicKeyOpenSsh)!;
+  final secret64 = Uint8List(64)
+    ..setRange(0, 32, seed)
+    ..setRange(32, 64, pub);
+  final pair = OpenSSHEd25519KeyPair(pub, secret64, '');
   return RoomIdentity(
     privateKeyPem: pair.toPem(),
     publicKeyOpenSsh:
         'ssh-ed25519 ${base64.encode(pair.toPublicKey().encode())}',
     fingerprintSha256: '',
+  );
+}
+
+RoomIdentity _generateIdentity() {
+  final generated = const Dartssh2SshKeyService().generateEd25519();
+  return RoomIdentity(
+    privateKeyPem: generated.privateKeyPem,
+    publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
+    fingerprintSha256: generated.details.fingerprintSha256,
   );
 }
 
@@ -57,7 +68,10 @@ void main() {
       );
       expect(_toHex(message), v['message']);
 
-      final identity = _identityFromSeed(_hex(v['seed']! as String));
+      final identity = _identityFromSeedAndPublicKey(
+        _hex(v['seed']! as String),
+        v['key']! as String,
+      );
       expect(identity.publicKeyOpenSsh, v['key']);
       final sig = signWithIdentity(identity, message);
       expect(_toHex(sig), v['sig']);
@@ -75,8 +89,7 @@ void main() {
   });
 
   group('PairingClient', () {
-    final seed = Uint8List.fromList(List<int>.generate(32, (i) => i));
-    final identity = _identityFromSeed(seed);
+    final identity = _generateIdentity();
     final link = PairingLink.parse(
       'https://tunn.sh/app#t=secret123&relay=wss%3A%2F%2Frelay.example.com%3A8443',
     );
@@ -120,20 +133,17 @@ void main() {
       expect(hello['token'], 'secret123');
       expect(hello['label'], 'iphone');
       // The signature verifies over the relay's own Host (port kept).
-      final verify = ed25519.VerifyKey(
-        ed25519.SigningKey.fromSeed(seed).verifyKey.asTypedList,
-      );
+      final pair =
+          SSHKeyPair.fromPem(identity.privateKeyPem).first
+              as OpenSSHEd25519KeyPair;
       final expected = signInMessage(
         nonce,
         'https://tunn.sh',
         'relay.example.com:8443',
       );
       expect(
-        verify.verify(
-          signature: ed25519.Signature(base64.decode(hello['sig']! as String)),
-          message: expected,
-        ),
-        isTrue,
+        base64.decode(hello['sig']! as String),
+        pair.sign(expected).signature,
       );
 
       socket.push({'type': 'pending', 'fingerprint': 'SHA256:abc'});
@@ -253,8 +263,7 @@ void main() {
     // tolerates the relay closing immediately after, which the real relay does.
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
-    final seed = Uint8List.fromList(List<int>.generate(32, (i) => i * 3));
-    final identity = _identityFromSeed(seed);
+    final identity = _generateIdentity();
     final nonce = Uint8List.fromList(List<int>.generate(32, (i) => i + 7));
     final seen = Completer<Map<String, Object?>>();
     final relayClosed = Completer<void>();
@@ -266,13 +275,15 @@ void main() {
       ws.listen((data) {
         final hello = (jsonDecode(data as String) as Map)
             .cast<String, Object?>();
-        final pubB64 = (hello['key']! as String).split(' ')[1];
-        final blob = base64.decode(pubB64);
-        final pub = blob.sublist(blob.length - 32);
-        final ok = ed25519.VerifyKey(pub).verify(
-          signature: ed25519.Signature(base64.decode(hello['sig']! as String)),
-          message: signInMessage(nonce, origin ?? '', host),
-        );
+        final pair =
+            SSHKeyPair.fromPem(identity.privateKeyPem).first
+                as OpenSSHEd25519KeyPair;
+        final expectedSig = pair
+            .sign(signInMessage(nonce, origin ?? '', host))
+            .signature;
+        final ok =
+            hello['key'] == identity.publicKeyOpenSsh &&
+            listEquals(base64.decode(hello['sig']! as String), expectedSig);
         seen.complete({...hello, 'origin': origin, 'verified': ok});
         ws
           ..add(jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:x'}))

@@ -5,7 +5,6 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
-import 'package:pinenacl/ed25519.dart' as ed25519;
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/features/room/domain/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
@@ -29,7 +28,7 @@ Uint8List signInMessage(List<int> nonce, String origin, String host) {
   return builder.toBytes();
 }
 
-/// Signs [message] with the identity's Ed25519 key (pinenacl), returning the
+/// Signs [message] with the identity's Ed25519 key (`dartssh2`), returning the
 /// raw 64-byte signature.
 Uint8List signWithIdentity(RoomIdentity identity, Uint8List message) {
   final pairs = SSHKeyPair.fromPem(identity.privateKeyPem);
@@ -37,8 +36,7 @@ Uint8List signWithIdentity(RoomIdentity identity, Uint8List message) {
   if (pair is! OpenSSHEd25519KeyPair) {
     throw const AppFailure('The app key is not an Ed25519 key.');
   }
-  final signer = ed25519.SigningKey.fromValidBytes(pair.privateKey);
-  return Uint8List.fromList(signer.sign(message).signature.asTypedList);
+  return Uint8List.fromList(pair.sign(message).signature);
 }
 
 /// The device label suggested to the room (the relay normalizes it into the

@@ -189,7 +189,7 @@ func tunn_socks_stop(cAddr *C.char) {
 
 // tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
 // tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_relay_exec,
-// tunn_relay_reset or any tunn_socks_* call.
+// tunn_relay_reset, tunn_open_room_agents_blob or any tunn_socks_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
@@ -302,4 +302,22 @@ func tunn_debug_log_clear() *C.char {
 //export tunn_netiface_set
 func tunn_netiface_set(cJSON *C.char) *C.char {
 	return C.CString(netifaceSet(cGoString(cJSON)))
+}
+
+// tunn_open_room_agents_blob verifies, unseals, decrypts, and validates a
+// node's sealed AgentsBlob JSON for the given roomID, pinned OpenSSH Ed25519
+// hostKey, and standard-base64-encoded 32-byte recipient Ed25519 seed.
+// Returns:
+//
+//	{"ok":true,"agents":[...]}   on success
+//	{"ok":false}                 on failure
+//
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_open_room_agents_blob
+func tunn_open_room_agents_blob(cBlobJSON, cRoomID, cHostKey, cRecipientSeedB64 *C.char) *C.char {
+	return C.CString(openRoomAgentsBlob(
+		cGoString(cBlobJSON), cGoString(cRoomID),
+		cGoString(cHostKey), cGoString(cRecipientSeedB64),
+	))
 }

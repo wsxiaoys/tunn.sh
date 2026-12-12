@@ -200,7 +200,6 @@ Deferred items from the December 2026 codebase-wide technical debt review — wo
 
 - **Split remaining large Go packages & Flutter files on demand**: `internal/muxer` (`rex_stream.go` ~1.3k LOC, `rex_hub.go` ~1.1k LOC), `internal/dial` (`race.go` vs `relayfirst.go` and dual CLI/embedded relay & signal stacks), and large Flutter files (`app_shell.dart` ~1.3k LOC, `app_palette.dart` ~1.7k LOC).
 - **Dart DL ABI verification for `cmd/libtunn/dart_dl.go`**: PR #880 implemented Dart FFI binding generation and drift verification by extending `cmd/libtunn/gen_exports.go` (`flutter/lib/core/native/tunn_ffi_bindings.g.dart` + `cmd/libtunn/export_test.go`); only Dart DL ABI verification for `cmd/libtunn/dart_dl.go` remains as a low-priority optional item.
-- **Move `RoomAgentsBlob` unsealing into `cmd/libtunn`**: Optional cleanup to move `RoomAgentsBlob` unsealing/validation into `cmd/libtunn` (dropping `features/room/data/room_agents_codec.dart` and evaluating alternatives for `pinenacl`'s remaining Ed25519 call sites).
 - **Basic server metrics**: Expose basic runtime/splice/cache metrics via `expvar` or `/metrics`.
 - **Third-party fork hygiene & build scripts**: Document/upstream `dartssh2_conduit` fork deltas, and remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream.
 - **Flutter `material_ui` migration**: Migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
