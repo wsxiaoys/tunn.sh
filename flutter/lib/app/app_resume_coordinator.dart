@@ -72,6 +72,7 @@ class AppResumeCoordinator {
 
   VoidCallback? _onBackground;
   VoidCallback? _onResumedAfterReset;
+  VoidCallback? _onForegroundNetworkReset;
   void Function(TunnSocksEndpoint endpoint)? _onSocksEndpointChanged;
 
   /// Whether the app is currently foregrounded and past any post-background
@@ -165,7 +166,7 @@ class AppResumeCoordinator {
     }
 
     unawaited(roomController.refreshSilently());
-    _onResumedAfterReset?.call();
+    (_onForegroundNetworkReset ?? _onResumedAfterReset)?.call();
   }
 
   /// Attaches shell hooks so `AppShell` stops its watch on background, updates
@@ -175,9 +176,11 @@ class AppResumeCoordinator {
     required VoidCallback onBackground,
     required VoidCallback onResumedAfterReset,
     required void Function(TunnSocksEndpoint endpoint) onSocksEndpointChanged,
+    VoidCallback? onForegroundNetworkReset,
   }) {
     _onBackground = onBackground;
     _onResumedAfterReset = onResumedAfterReset;
+    _onForegroundNetworkReset = onForegroundNetworkReset;
     _onSocksEndpointChanged = onSocksEndpointChanged;
   }
 
@@ -185,12 +188,16 @@ class AppResumeCoordinator {
     required VoidCallback onBackground,
     required VoidCallback onResumedAfterReset,
     required void Function(TunnSocksEndpoint endpoint) onSocksEndpointChanged,
+    VoidCallback? onForegroundNetworkReset,
   }) {
     if (identical(_onBackground, onBackground)) {
       _onBackground = null;
     }
     if (identical(_onResumedAfterReset, onResumedAfterReset)) {
       _onResumedAfterReset = null;
+    }
+    if (identical(_onForegroundNetworkReset, onForegroundNetworkReset)) {
+      _onForegroundNetworkReset = null;
     }
     if (identical(_onSocksEndpointChanged, onSocksEndpointChanged)) {
       _onSocksEndpointChanged = null;
@@ -320,6 +327,7 @@ class AppResumeCoordinator {
     _subscribedConnectivity = null;
     _onBackground = null;
     _onResumedAfterReset = null;
+    _onForegroundNetworkReset = null;
     _onSocksEndpointChanged = null;
   }
 }

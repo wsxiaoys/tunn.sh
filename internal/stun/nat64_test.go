@@ -30,6 +30,12 @@ func TestResolveDualNAT64(t *testing.T) {
 			return nil, errors.New("no A record on DNS64-only resolver")
 		case network == "udp6" && address == "stun-dns64.example:3478":
 			return &net.UDPAddr{IP: net.ParseIP("64:ff9b::203.0.113.5"), Port: 3478}, nil
+		case network == "udp4" && address == "stun-native-v6.example:3478":
+			return nil, errors.New("no A record")
+		case network == "udp6" && address == "stun-native-v6.example:3478":
+			// Native IPv6 AAAA outside the discovered NAT64 prefix must NOT be
+			// accepted as a v4 leg.
+			return &net.UDPAddr{IP: net.ParseIP("2001:4860:4860::8888"), Port: 3478}, nil
 		case network == "udp6" && address == "192.0.2.10:3478":
 			return nil, errors.New("no AAAA")
 		default:
@@ -40,12 +46,13 @@ func TestResolveDualNAT64(t *testing.T) {
 	v4, _, err := ResolveDual("192.0.2.10:3478", []string{
 		"stun-a.example:3478",
 		"stun-dns64.example:3478",
+		"stun-native-v6.example:3478",
 	}, false)
 	if err != nil {
 		t.Fatalf("ResolveDual: %v", err)
 	}
-	if len(v4) != 3 {
-		t.Fatalf("len(v4) = %d, want 3: %+v", len(v4), v4)
+	if len(v4) != 4 {
+		t.Fatalf("len(v4) = %d, want 4: %+v", len(v4), v4)
 	}
 	want := []string{
 		"[64:ff9b::c000:20a]:3478",
@@ -56,6 +63,9 @@ func TestResolveDualNAT64(t *testing.T) {
 		if v4[i].Addr == nil || v4[i].Addr.String() != w {
 			t.Errorf("v4[%d].Addr = %v, want %s (err=%v)", i, v4[i].Addr, w, v4[i].ResolveErr)
 		}
+	}
+	if v4[3].Addr != nil || !errors.Is(v4[3].ResolveErr, ErrResolve) {
+		t.Errorf("native-v6 AAAA outside NAT64 prefix should be rejected as v4 leg: got Addr=%v ResolveErr=%v", v4[3].Addr, v4[3].ResolveErr)
 	}
 }
 

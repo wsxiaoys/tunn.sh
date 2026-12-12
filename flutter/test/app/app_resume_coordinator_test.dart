@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
+import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -254,5 +255,64 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(relayResetCalls, 1);
     });
+
+    test(
+      'tears down and restarts active RoomWatchCoordinator watch on foreground roam',
+      () async {
+        final roomClient = FakeRoomClient(
+          info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+        );
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          roomClient,
+        );
+        addTearDown(roomController.dispose);
+        await roomController.init();
+
+        final workspace = TerminalWorkspaceController(
+          NoNetworkTerminalRepository(),
+        );
+        addTearDown(workspace.dispose);
+
+        final watchSource = FakeRoomWatchSource();
+        final watchCoordinator = RoomWatchCoordinator(
+          roomController: roomController,
+          canWatch: () => true,
+          source: watchSource,
+        );
+        addTearDown(watchCoordinator.dispose);
+        watchCoordinator.sync();
+        expect(watchSource.handles, hasLength(1));
+        expect(watchSource.handles.first.stopped, isFalse);
+
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+
+        var backgroundCalls = 0;
+        final coordinator = AppResumeCoordinator(
+          roomController: roomController,
+          workspaceController: workspace,
+          resetRelay: () async {},
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(coordinator.dispose);
+        coordinator.attachShell(
+          onBackground: () => backgroundCalls += 1,
+          onResumedAfterReset: watchCoordinator.sync,
+          onForegroundNetworkReset: watchCoordinator.restart,
+          onSocksEndpointChanged: (_) {},
+        );
+
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(backgroundCalls, 0);
+        expect(watchSource.handles, hasLength(2));
+        expect(watchSource.handles.first.stopped, isTrue);
+        expect(watchSource.handles.last.stopped, isFalse);
+        expect(watchCoordinator.isWatching, isTrue);
+      },
+    );
   });
 }

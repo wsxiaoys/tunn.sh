@@ -792,8 +792,10 @@ func resolveV4Leg(server string, nat64 netiface.NAT64Prefix) (*net.UDPAddr, erro
 		if a, err := resolveUDPAddr("udp4", server); err == nil && a != nil {
 			return synthesizeUDPAddrForNAT64(a, nat64), nil
 		}
-		if a6, err := resolveUDPAddr("udp6", server); err == nil && a6 != nil {
-			return a6, nil
+		if a6, err := resolveUDPAddr("udp6", server); err == nil && a6 != nil && a6.IP != nil {
+			if ip, ok := netip.AddrFromSlice(a6.IP); ok && nat64.Prefix().Contains(ip.Unmap()) {
+				return a6, nil
+			}
 		}
 	}
 	return resolveUDPAddr("udp4", server)

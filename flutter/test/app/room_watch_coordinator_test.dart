@@ -135,4 +135,32 @@ void main() {
     expect(source.handles.first.stopped, isTrue);
     expect(source.relayHostKeys, ['ssh-ed25519 AAAA1', 'ssh-ed25519 AAAA2']);
   });
+
+  test('restart tears down active watch and starts a fresh handle for the same target', () async {
+    final roomController = await readyRoomController();
+    addTearDown(roomController.dispose);
+    final source = FakeRoomWatchSource();
+
+    final coordinator = RoomWatchCoordinator(
+      roomController: roomController,
+      canWatch: () => true,
+      source: source,
+    );
+    addTearDown(coordinator.dispose);
+
+    coordinator.sync();
+    expect(source.handles, hasLength(1));
+    expect(source.handles.first.stopped, isFalse);
+
+    // sync() alone is a no-op for the same target, whereas restart() forces
+    // teardown and re-subscription (used on foreground network roam).
+    coordinator.sync();
+    expect(source.handles, hasLength(1));
+
+    coordinator.restart();
+    expect(source.handles, hasLength(2));
+    expect(source.handles.first.stopped, isTrue);
+    expect(source.handles.last.stopped, isFalse);
+    expect(coordinator.isWatching, isTrue);
+  });
 }

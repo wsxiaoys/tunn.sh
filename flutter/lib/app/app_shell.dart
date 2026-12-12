@@ -321,11 +321,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         onAttach: (coordinator) => coordinator.attachShell(
           onBackground: _handleAppBackground,
           onResumedAfterReset: _handleAppResumedAfterReset,
+          onForegroundNetworkReset: _handleForegroundNetworkReset,
           onSocksEndpointChanged: _onSocksEndpointChanged,
         ),
         onDetach: (coordinator) => coordinator.detachShell(
           onBackground: _handleAppBackground,
           onResumedAfterReset: _handleAppResumedAfterReset,
+          onForegroundNetworkReset: _handleForegroundNetworkReset,
           onSocksEndpointChanged: _onSocksEndpointChanged,
         ),
         disposeOwned: (coordinator) {
@@ -676,6 +678,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _handleAppResumedAfterReset() {
     _watchCoordinator.sync();
+    unawaited(_inboxCoordinator.drainDeliveredAlerts());
+  }
+
+  void _handleForegroundNetworkReset() {
+    _watchCoordinator.restart();
     unawaited(_inboxCoordinator.drainDeliveredAlerts());
   }
 
