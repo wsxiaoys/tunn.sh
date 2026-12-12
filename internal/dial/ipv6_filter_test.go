@@ -13,6 +13,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
 
@@ -177,18 +178,26 @@ func TestRelayFirstAndPeerRelaySkipUnreachableIPv6(t *testing.T) {
 			dialed = map[string]bool{}
 		)
 		r.dialFn = func(ctx context.Context, addr net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
-			ua := addr.(*net.UDPAddr)
+			var ip string
+			switch a := addr.(type) {
+			case *net.UDPAddr:
+				ip = a.IP.String()
+			case geneve.Addr:
+				ip = a.Relay.Addr().String()
+			}
 			mu.Lock()
-			dialed[ua.IP.String()] = true
+			dialed[ip] = true
 			mu.Unlock()
 			return nil, errors.New("probe done")
 		}
 
 		off := proto.RelayOffer{
-			Name:       "r1",
-			HostKey:    string(ssh.MarshalAuthorizedKey(sshPub)),
-			Token:      "pr-tok",
-			Candidates: cands,
+			Name:          "r1",
+			VNI:           42,
+			Token:         "pr-tok",
+			TargetHostKey: string(ssh.MarshalAuthorizedKey(sshPub)),
+			PunchToken:    "punch-tok",
+			Candidates:    cands,
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()

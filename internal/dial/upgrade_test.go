@@ -97,10 +97,12 @@ func TestProbeUpgradeFindsDirect(t *testing.T) {
 
 func peerRelayOffer(name, token string, node *testNode) proto.RelayOffer {
 	return proto.RelayOffer{
-		Name:       name,
-		HostKey:    node.hostKeyLine,
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
-		Token:      token,
+		Name:          name,
+		VNI:           401,
+		Token:         "bind-" + token,
+		TargetHostKey: node.hostKeyLine,
+		PunchToken:    token,
+		Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 	}
 }
 
@@ -356,10 +358,12 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	// A peer-relay offer with no reachable candidate: the stage runs but cannot
 	// win, so the direct path is what lands.
 	off := proto.RelayOffer{
-		Name:       "r1",
-		HostKey:    authKeyLine(t, testHostKey(t)),
-		Candidates: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
-		Token:      "tok",
+		Name:          "r1",
+		VNI:           402,
+		Token:         "tok",
+		TargetHostKey: authKeyLine(t, testHostKey(t)),
+		PunchToken:    "punch-tok",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
 
@@ -453,10 +457,12 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 
 	prAddr := natAddr(prEP.PublicAddr())
 	off := proto.RelayOffer{
-		Name:       "r1",
-		HostKey:    authKeyLine(t, prKey),
-		Candidates: []proto.Candidate{{Type: "host", Host: prAddr.IP.String(), Port: prAddr.Port}},
-		Token:      "tok",
+		Name:          "r1",
+		VNI:           403,
+		Token:         "bind-tok",
+		TargetHostKey: authKeyLine(t, prKey),
+		PunchToken:    "tok",
+		Candidates:    []proto.Candidate{{Type: "host", Host: prAddr.IP.String(), Port: prAddr.Port}},
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
 

@@ -217,10 +217,12 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
 	off := proto.RelayOffer{
-		Name:       "r1",
-		HostKey:    relay.hostKeyLine,
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
-		Token:      "tokA",
+		Name:          "r1",
+		VNI:           201,
+		Token:         "bindA",
+		TargetHostKey: relay.hostKeyLine,
+		PunchToken:    "tokA",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
 	r := newPeerRelayRunner(t, Config{
@@ -258,10 +260,12 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 func TestRelayFirstOfferedButDeadWaitsWindow(t *testing.T) {
 	t.Parallel()
 	off := proto.RelayOffer{
-		Name:       "r1",
-		HostKey:    authKeyLine(t, testHostKey(t)),
-		Candidates: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
-		Token:      "tok",
+		Name:          "r1",
+		VNI:           202,
+		Token:         "tok",
+		TargetHostKey: authKeyLine(t, testHostKey(t)),
+		PunchToken:    "punch-tok",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
 	r := newPeerRelayRunner(t, Config{

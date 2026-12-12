@@ -20,6 +20,16 @@ import (
 // caller races them and keeps the first that works.
 const maxRelays = 2
 
+const (
+	// relayBindLifetimeMs is the Geneve bind window (in milliseconds) for R
+	// and B to complete their 3-way anti-amplification bind before an unbound
+	// slot is reclaimed.
+	relayBindLifetimeMs = 15000
+	// relaySteadyStateLifetimeMs is the idle timeout (in milliseconds) for a
+	// bound Geneve forwarding slot on R.
+	relaySteadyStateLifetimeMs = 600000
+)
+
 // relayTimeout bounds one relay setup (signaling R and B, both ways). A relay
 // or a target that never answers must not pin a node stream. It is a variable
 // so a test can shorten it.
@@ -49,15 +59,30 @@ func clientIP(addr net.Addr) string {
 	return ip.Unmap().String()
 }
 
-// newRelayToken is a one-time, unpredictable pairing token for a peer relay,
-// exchanged over the relay-authenticated signaling path and required on R's
-// splice legs. It is short enough for the direct-link preface (MaxDirectToken).
+// newRelayToken is a one-time, unpredictable token for a peer relay (either a
+// Geneve bind token for R or a tunn-direct/3 punch token admitted by B). It is
+// short enough for both Geneve BindReq and DirectSNI (MaxDirectSNIToken).
 func newRelayToken() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		return ""
 	}
 	return hex.EncodeToString(b)
+}
+
+// newRelayVNI generates a random non-zero 24-bit Geneve VNI (1..GeneveMaxVNI).
+func newRelayVNI() uint32 {
+	var b [3]byte
+	for i := 0; i < 8; i++ {
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0
+		}
+		v := uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2])
+		if v != 0 {
+			return v
+		}
+	}
+	return 1
 }
 
 // cmdRelay is `ssh tunn.sh relay <target>`: the in-room peer-relay signaling
@@ -215,8 +240,9 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 	if err != nil {
 		return proto.RelayOffer{}, false
 	}
-	tokA, tokB := newRelayToken(), newRelayToken()
-	if tokA == "" || tokB == "" {
+	vni := newRelayVNI()
+	tokA, tokB, punchTok := newRelayToken(), newRelayToken(), newRelayToken()
+	if vni == 0 || tokA == "" || tokB == "" || punchTok == "" {
 		return proto.RelayOffer{}, false
 	}
 	// Read the bound once, here in setupRelay's own goroutine: a test that
@@ -230,26 +256,48 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 	// it never leaks whether or not R confirms; a B that fails or is torn down
 	// leaves R's slot unused and the caller simply never uses that token.
 	go func() {
-		stB, err := s.openRelay(tB, proto.RelayControl{Role: "target",
-			RelayHostKey: tR.HostKey(), RelayCands: tR.Candidates(), Token: tokB}, timeout)
+		stB, err := s.openRelay(tB, proto.RelayControl{
+			Role:           "target",
+			VNI:            vni,
+			RelayCands:     tR.Candidates(),
+			Token:          tokB,
+			PunchToken:     punchTok,
+			BindLifetimeMs: relayBindLifetimeMs,
+		}, timeout)
 		if err == nil {
 			stB.Close()
 		}
 	}()
 
-	stR, err := s.openRelay(tR, proto.RelayControl{Role: "relay", TokenA: tokA, TokenB: tokB,
-		PeerACands: aCands, PeerBCands: tB.Candidates()}, timeout)
+	stR, err := s.openRelay(tR, proto.RelayControl{
+		Role:                  "relay",
+		VNI:                   vni,
+		TokenA:                tokA,
+		TokenB:                tokB,
+		PeerACands:            aCands,
+		PeerBCands:            tB.Candidates(),
+		BindLifetimeMs:        relayBindLifetimeMs,
+		SteadyStateLifetimeMs: relaySteadyStateLifetimeMs,
+	}, timeout)
 	if err != nil {
-		// R is the pairing authority, so without it the B leg is moot; B's
+		// R is the forwarding authority, so without it the B leg is moot; B's
 		// goroutine terminates on its own bound and closes its stream.
 		return proto.RelayOffer{}, false
 	}
-	// The relay control stream carries only the arm/ack; the pairing lives on
-	// R's slot table, so the stream is closed here, not held for B.
+	// The relay control stream carries only the arm/ack; the forwarding slot
+	// lives on R's table, so the stream is closed here, not held for B.
 	stR.Close()
 
-	// B dials R with tok_b; the caller dials R with tok_a and pins R's host key.
-	return proto.RelayOffer{Name: p.Name, HostKey: tR.HostKey(), Candidates: tR.Candidates(), Token: tokA}, true
+	// Caller A binds with R using (vni, tokA) and then handshakes tunn-direct/3
+	// end-to-end with B using (TargetHostKey, PunchToken).
+	return proto.RelayOffer{
+		Name:          p.Name,
+		Candidates:    tR.Candidates(),
+		VNI:           vni,
+		Token:         tokA,
+		TargetHostKey: tB.HostKey(),
+		PunchToken:    punchTok,
+	}, true
 }
 
 // openRelay opens a StreamRelay to t with its one RelayControl line pipelined

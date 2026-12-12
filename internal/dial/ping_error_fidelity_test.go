@@ -13,66 +13,142 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
 
-// startFakeRelayQUIC spins up a loopback tunn-direct/3 QUIC listener that
-// accepts one connection and hands its first stream to handle.
-func startFakeRelayQUIC(t *testing.T, key ed25519.PrivateKey, handle func(*quic.Stream, *quic.Conn)) int {
+// startFakeGeneveRelay spins up a loopback UDP socket that answers Geneve
+// 3-way Bind handshakes. When targetKey is non-nil it also runs a virtual
+// Geneve QUIC listener (modeling target B) and hands accepted streams to
+// handle; when targetKey is nil it drops GeneveProtoQUIC packets (modeling a
+// target B that never bound to R).
+func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS bool, handle func(*quic.Stream, *quic.Conn)) int {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := &quic.Transport{Conn: pc}
-	cert, err := selfSignedCert(key)
-	if err != nil {
-		_ = tr.Close()
-		_ = pc.Close()
-		t.Fatal(err)
+	stop := make(chan struct{})
+	var (
+		gpc     *geneve.PacketConn
+		relayTr *quic.Transport
+		ln      *quic.EarlyListener
+	)
+	if targetKey != nil {
+		cert, err := selfSignedCert(targetKey)
+		if err != nil {
+			_ = pc.Close()
+			t.Fatal(err)
+		}
+		gpc = geneve.NewPacketConn(pc.WriteTo, pc.LocalAddr, stop)
+		relayTr = &quic.Transport{Conn: gpc}
+		tlsConf := &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{proto.DirectALPN3},
+			MinVersion:   tls.VersionTLS13,
+		}
+		if rejectTLS {
+			tlsConf.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				return nil, errors.New("rejected")
+			}
+		}
+		ln, err = relayTr.ListenEarly(tlsConf, &quic.Config{Allow0RTT: true, DisablePathMTUDiscovery: true, InitialPacketSize: 1200})
+		if err != nil {
+			_ = relayTr.Close()
+			_ = gpc.Close()
+			_ = pc.Close()
+			t.Fatal(err)
+		}
 	}
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
-		MinVersion:   tls.VersionTLS13,
-	}
-	ln, err := tr.ListenEarly(tlsConf, &quic.Config{Allow0RTT: true})
-	if err != nil {
-		_ = tr.Close()
-		_ = pc.Close()
-		t.Fatal(err)
-	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		cancel()
-		_ = ln.Close()
-		_ = tr.Close()
+		close(stop)
+		if ln != nil {
+			_ = ln.Close()
+		}
+		if relayTr != nil {
+			_ = relayTr.Close()
+		}
+		if gpc != nil {
+			_ = gpc.Close()
+		}
 		_ = pc.Close()
 	})
+
+	// Serve Geneve control + optional QUIC delivery.
 	go func() {
+		buf := make([]byte, 65535)
+		var nonce [proto.GeneveNonceLen]byte
+		for i := range nonce {
+			nonce[i] = byte(i + 1)
+		}
 		for {
-			conn, err := ln.Accept(ctx)
+			n, addr, err := pc.ReadFrom(buf)
 			if err != nil {
 				return
 			}
-			go func(c *quic.Conn) {
-				defer c.CloseWithError(0, "")
-				st, err := c.AcceptStream(ctx)
+			raw := buf[:n]
+			et, vni, ok := proto.ParseGeneveHeader(raw)
+			if !ok {
+				continue
+			}
+			switch et {
+			case proto.GeneveProtoControl:
+				payload := raw[proto.GeneveHeaderLen:]
+				if len(payload) == 0 {
+					continue
+				}
+				switch payload[0] {
+				case proto.GeneveBindReq:
+					if _, ok := proto.DecodeGeneveBindReq(payload); ok {
+						_, _ = pc.WriteTo(proto.EncodeGeneveBindChallenge(vni, nonce), addr)
+					}
+				case proto.GeneveBindAnswer:
+					if got, ok := proto.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+						_, _ = pc.WriteTo(proto.EncodeGeneveBindAck(vni), addr)
+					}
+				}
+			case proto.GeneveProtoQUIC:
+				if gpc != nil {
+					if ap, ok := geneve.UDPAddrPort(addr); ok {
+						gpc.Deliver(vni, ap, raw[proto.GeneveHeaderLen:])
+					}
+				}
+			}
+		}
+	}()
+
+	if ln != nil {
+		go func() {
+			for {
+				conn, err := ln.Accept(ctx)
 				if err != nil {
 					return
 				}
-				handle(st, c)
-			}(conn)
-		}
-	}()
+				go func(c *quic.Conn) {
+					defer c.CloseWithError(0, "")
+					st, err := c.AcceptStream(ctx)
+					if err != nil {
+						return
+					}
+					if handle != nil {
+						handle(st, c)
+					}
+				}(conn)
+			}
+		}()
+	}
+
 	return pc.LocalAddr().(*net.UDPAddr).Port
 }
 
-// TestPeerRelayErrorFidelityDistinguishesSurfaces verifies that dialCandidate
-// and raceCandidates report the true phase that ended a peer-relay dial
-// (Surface 1 connect timeout, Surface 2 pairing timeout vs refusal, Surface 3
-// target diag probe timeout, and unsupported) rather than leaking a local QUIC
-// stream cancel ("Application error 0x0 (local)").
+// TestPeerRelayErrorFidelityDistinguishesSurfaces verifies that
+// dialCandidateTarget and raceCandidates report the true phase that ended a
+// Geneve peer-relay dial (Surface 1 relay bind timeout, Surface 2 target
+// handshake timeout vs refusal, Surface 3 target diag probe timeout) rather
+// than leaking a local QUIC stream cancel ("Application error 0x0 (local)").
 func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 	t.Parallel()
 	const shortTimeout = 250 * time.Millisecond
@@ -83,69 +159,25 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		key := testHostKey(t)
 		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-s1", proto.DirectFlagDiag)
 
-		// Blackhole UDP port: never answers QUIC Initial.
+		// Blackhole UDP port: never answers Geneve BindReq.
 		bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = bh.Close() })
-		cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port}
+		tg := dialTarget{
+			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
+			token:     "tok-s1",
+			bindToken: "bind-s1",
+			vni:       701,
+			tlsx:      tlsx,
+			timeout:   shortTimeout,
+			relay:     true,
+		}
 
-		_, err = p.dialCandidateDetail(context.Background(), cand, "tok-s1", tlsx, shortTimeout, false, true, "via relayR")
+		_, err = p.dialCandidateTarget(context.Background(), tg, "via relayR")
 		if err == nil {
-			t.Fatal("dialCandidate succeeded against blackhole")
-		}
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v; want DeadlineExceeded", err)
-		}
-		if got := err.Error(); got != "via relayR: connecting to peer relay: timeout" {
-			t.Fatalf("err = %q; want %q", got, "via relayR: connecting to peer relay: timeout")
-		}
-	})
-
-	t.Run("surface1_0rtt_connect_timeout_not_local_cancel", func(t *testing.T) {
-		t.Parallel()
-		p := newTestPinger(t, &fakePingTransport{})
-		key := testHostKey(t)
-		pub := key.Public().(ed25519.PublicKey)
-		// Warm a real session ticket into p's cache so DialEarly sends 0-RTT.
-		livePort := startFakeRelayQUIC(t, key, func(st *quic.Stream, c *quic.Conn) {
-			_ = proto.ReadRelayLegOpen(st)
-			<-c.Context().Done()
-		})
-		cache := p.ticketCacheFor(pub)
-		warmTLS := pinTLSDirectCached(pub, "tok-warm", proto.DirectFlagDiag, cache)
-		warmAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: livePort}
-		wctx, wcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer wcancel()
-		wc, err := p.dialQUIC(wctx, warmAddr, warmTLS, quicConfig(), false)
-		if err != nil {
-			t.Fatalf("warm dial: %v", err)
-		}
-		// Wait briefly for the server's NewSessionTicket to populate cache.
-		deadline := time.Now().Add(time.Second)
-		for !cache.hasTicket() && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
-		_ = wc.CloseWithError(0, "")
-		if !cache.hasTicket() {
-			t.Fatal("session ticket cache stayed empty")
-		}
-
-		// Now dial a blackhole with allow0RTT=true: DialEarly returns before
-		// handshake completes, then dctx expires. Must report Surface 1 connect
-		// timeout, never Surface 2 pairing timeout or local cancel.
-		bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = bh.Close() })
-		cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port}
-		tlsx := pinTLSDirectCached(pub, "tok-s1-0rtt", proto.DirectFlagDiag, cache)
-
-		_, err = p.dialCandidateDetail(context.Background(), cand, "tok-s1-0rtt", tlsx, shortTimeout, true, true, "via relayR")
-		if err == nil {
-			t.Fatal("0-RTT dialCandidate succeeded against blackhole")
+			t.Fatal("dialCandidateTarget succeeded against blackhole")
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v; want DeadlineExceeded", err)
@@ -159,20 +191,22 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		t.Parallel()
 		p := newTestPinger(t, &fakePingTransport{})
 		key := testHostKey(t)
-		block := make(chan struct{})
-		t.Cleanup(func() { close(block) })
-		port := startFakeRelayQUIC(t, key, func(st *quic.Stream, _ *quic.Conn) {
-			// Accept caller's leg-open marker, then hold without sending DirectAck
-			// (modeling a target B that never attached to R's slot).
-			_ = proto.ReadRelayLegOpen(st)
-			<-block
-		})
+		// Relay answers Geneve Bind, then drops QUIC (target B never bound).
+		port := startFakeGeneveRelay(t, nil, false, nil)
 		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-s2", proto.DirectFlagDiag)
-		cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port}
+		tg := dialTarget{
+			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
+			token:     "tok-s2",
+			bindToken: "bind-s2",
+			vni:       702,
+			tlsx:      tlsx,
+			timeout:   shortTimeout,
+			relay:     true,
+		}
 
-		_, err := p.dialCandidateDetail(context.Background(), cand, "tok-s2", tlsx, shortTimeout, false, true, "via relayR")
+		_, err := p.dialCandidateTarget(context.Background(), tg, "via relayR")
 		if err == nil {
-			t.Fatal("dialCandidate succeeded when relay never paired")
+			t.Fatal("dialCandidateTarget succeeded when target never bound")
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v; want DeadlineExceeded", err)
@@ -190,19 +224,24 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		t.Parallel()
 		p := newTestPinger(t, &fakePingTransport{})
 		key := testHostKey(t)
-		port := startFakeRelayQUIC(t, key, func(st *quic.Stream, _ *quic.Conn) {
-			_ = proto.ReadRelayLegOpen(st)
-			_ = st.Close() // R closes the stream without sending DirectAck
-		})
+		port := startFakeGeneveRelay(t, key, true, nil)
 		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-s2r", proto.DirectFlagDiag)
-		cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port}
+		tg := dialTarget{
+			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
+			token:     "tok-s2r",
+			bindToken: "bind-s2r",
+			vni:       703,
+			tlsx:      tlsx,
+			timeout:   2 * time.Second,
+			relay:     true,
+		}
 
-		_, err := p.dialCandidateDetail(context.Background(), cand, "tok-s2r", tlsx, 2*time.Second, false, true, "via relayR")
+		_, err := p.dialCandidateTarget(context.Background(), tg, "via relayR")
 		if err == nil {
-			t.Fatal("dialCandidate succeeded when relay closed stream")
+			t.Fatal("dialCandidateTarget succeeded when target refused TLS")
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("peer close misclassified as timeout: %v", err)
+			t.Fatalf("peer refusal misclassified as timeout: %v", err)
 		}
 		if got := err.Error(); !strings.HasPrefix(got, "via relayR: relay pairing: ") {
 			t.Fatalf("err = %q; want prefix %q", got, "via relayR: relay pairing: ")
@@ -215,45 +254,30 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		key := testHostKey(t)
 		block := make(chan struct{})
 		t.Cleanup(func() { close(block) })
-		port := startFakeRelayQUIC(t, key, func(st *quic.Stream, _ *quic.Conn) {
-			_ = proto.ReadRelayLegOpen(st)
-			_ = proto.WriteDirectAck(st, proto.DirectFlagDiag)
-			// Paired, but target B never answers the warmup diag.Ping.
+		port := startFakeGeneveRelay(t, key, false, func(_ *quic.Stream, _ *quic.Conn) {
+			// Connected end-to-end, but target B never answers warmup diag.Ping.
 			<-block
 		})
 		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-s3", proto.DirectFlagDiag)
-		cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port}
+		tg := dialTarget{
+			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
+			token:     "tok-s3",
+			bindToken: "bind-s3",
+			vni:       704,
+			tlsx:      tlsx,
+			timeout:   shortTimeout,
+			relay:     true,
+		}
 
-		_, err := p.dialCandidateDetail(context.Background(), cand, "tok-s3", tlsx, shortTimeout, false, true, "via relayR")
+		_, err := p.dialCandidateTarget(context.Background(), tg, "via relayR")
 		if err == nil {
-			t.Fatal("dialCandidate succeeded when target never answered diag")
+			t.Fatal("dialCandidateTarget succeeded when target never answered diag")
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v; want DeadlineExceeded", err)
 		}
 		if got := err.Error(); got != "via relayR: target diag probe: timeout" {
 			t.Fatalf("err = %q; want %q", got, "via relayR: target diag probe: timeout")
-		}
-	})
-
-	t.Run("unsupported_flag_preserved", func(t *testing.T) {
-		t.Parallel()
-		p := newTestPinger(t, &fakePingTransport{})
-		key := testHostKey(t)
-		port := startFakeRelayQUIC(t, key, func(st *quic.Stream, c *quic.Conn) {
-			_ = proto.ReadRelayLegOpen(st)
-			_ = proto.WriteDirectAck(st, 0) // target does not advertise DirectFlagDiag
-			<-c.Context().Done()
-		})
-		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-old", proto.DirectFlagDiag)
-		cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port}
-
-		_, err := p.dialCandidateDetail(context.Background(), cand, "tok-old", tlsx, 2*time.Second, false, true, "via relayR")
-		if !errors.Is(err, errUnsupported) {
-			t.Fatalf("err = %v; want errUnsupported", err)
-		}
-		if got := failureText(err); got != "unsupported (old node)" {
-			t.Fatalf("failureText = %q; want %q", got, "unsupported (old node)")
 		}
 	})
 }
@@ -266,10 +290,7 @@ func TestRaceCandidatesPrefersDeepestPhase(t *testing.T) {
 	t.Parallel()
 	p := newTestPinger(t, &fakePingTransport{})
 	key := testHostKey(t)
-	port := startFakeRelayQUIC(t, key, func(st *quic.Stream, _ *quic.Conn) {
-		_ = proto.ReadRelayLegOpen(st)
-		_ = st.Close() // fast pairing refusal
-	})
+	port := startFakeGeneveRelay(t, key, true, nil)
 	bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -281,20 +302,24 @@ func TestRaceCandidatesPrefersDeepestPhase(t *testing.T) {
 		{
 			// Blackhole finishes LAST (400ms), after the reachable candidate already
 			// failed in pairing (~5ms).
-			cand:    proto.Candidate{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
-			token:   "tok-race",
-			tlsx:    tlsx,
-			detail:  "via relayR",
-			timeout: 400 * time.Millisecond,
-			relay:   true,
+			cand:      proto.Candidate{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
+			token:     "tok-race",
+			bindToken: "bind-race",
+			vni:       705,
+			tlsx:      tlsx,
+			detail:    "via relayR",
+			timeout:   400 * time.Millisecond,
+			relay:     true,
 		},
 		{
-			cand:    proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
-			token:   "tok-race",
-			tlsx:    tlsx,
-			detail:  "via relayR",
-			timeout: 400 * time.Millisecond,
-			relay:   true,
+			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
+			token:     "tok-race",
+			bindToken: "bind-race",
+			vni:       705,
+			tlsx:      tlsx,
+			detail:    "via relayR",
+			timeout:   400 * time.Millisecond,
+			relay:     true,
 		},
 	}
 

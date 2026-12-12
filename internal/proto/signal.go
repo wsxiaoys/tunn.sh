@@ -247,16 +247,21 @@ func ReadRelayLine(r io.Reader, v any) error { return readLine(r, v) }
 //   - Caller ↔ server (`ssh tunn.sh relay <target>`, a RelayReq and RelayResp
 //     on the command session): the caller names its target and offers its own
 //     candidates; the server answers with the in-room relays it picked, each
-//     with its full candidates, its host key and a one-time token.
+//     with R's candidates, the 24-bit Geneve VNI, caller's Geneve bind token,
+//     target B's host key for end-to-end TLS pinning, and a one-time punch
+//     token admitted by B.
 //   - Server → relay node R (a StreamRelay stream, RelayControl Role "relay"):
-//     the two one-time tokens and both peers' candidates, so R can spray punch
-//     probes and later splice the two callers onto each other.
+//     the VNI, the two one-time Geneve bind tokens, both peers' candidates,
+//     and slot lifetimes, so R can open NAT pinholes, run the 3-way bind, and
+//     forward Geneve-encapsulated UDP datagrams in place without terminating QUIC.
 //   - Server → target node B (a StreamRelay stream, RelayControl Role
-//     "target"): R's host key and candidates and B's token, so B dials R.
+//     "target"): the VNI, R's candidates, B's Geneve bind token, and the
+//     one-time punch token B admits for A's end-to-end tunn-direct/3 QUIC
+//     handshake over the Geneve virtual transport.
 //
 // No line carries key material. The tokens only prove the pairing was
-// authorized over the relay-authenticated path; R stays a blind forwarder and
-// the inner SSH session stays end to end.
+// authorized over the relay-authenticated path; R stays a blind UDP forwarder
+// and both QUIC+TLS and the inner SSH session stay end to end between A and B.
 
 // RelayReq is the caller's line on a relay command session.
 type RelayReq struct {
@@ -267,13 +272,16 @@ type RelayReq struct {
 	Version int `json:"version,omitempty"`
 }
 
-// RelayOffer is one picked in-room relay R: how the caller reaches it and the
-// one-time token it presents to R.
+// RelayOffer is one picked in-room relay R: how the caller reaches R, the
+// Geneve VNI and bind token for R, and the target B's host key + punch token
+// for the end-to-end tunn-direct/3 QUIC handshake through R.
 type RelayOffer struct {
-	Name       string      `json:"name"`
-	HostKey    string      `json:"host_key,omitempty"`
-	Candidates []Candidate `json:"candidates,omitempty"`
-	Token      string      `json:"token"`
+	Name          string      `json:"name"`
+	Candidates    []Candidate `json:"candidates,omitempty"`
+	VNI           uint32      `json:"vni"`
+	Token         string      `json:"token"`
+	TargetHostKey string      `json:"target_host_key,omitempty"`
+	PunchToken    string      `json:"punch_token,omitempty"`
 }
 
 // RelayResp is the server's line on a relay command session.
@@ -289,16 +297,24 @@ type RelayResp struct {
 type RelayControl struct {
 	Role string `json:"role"`
 
-	// Role "relay" (R): the two one-time tokens and both peers' candidates.
-	TokenA     string      `json:"token_a,omitempty"`
-	TokenB     string      `json:"token_b,omitempty"`
-	PeerACands []Candidate `json:"peer_a_candidates,omitempty"`
-	PeerBCands []Candidate `json:"peer_b_candidates,omitempty"`
+	// VNI is the 24-bit Geneve Virtual Network Identifier (1..GeneveMaxVNI)
+	// shared by A, R, and B for this relayed session.
+	VNI uint32 `json:"vni,omitempty"`
 
-	// Role "target" (B): R's host key and candidates, and B's token.
-	RelayHostKey string      `json:"relay_host_key,omitempty"`
-	RelayCands   []Candidate `json:"relay_candidates,omitempty"`
-	Token        string      `json:"token,omitempty"` // tok_b
+	// Role "relay" (R): the two one-time Geneve bind tokens, both peers'
+	// candidates, and slot lifetime bounds.
+	TokenA                string      `json:"token_a,omitempty"`
+	TokenB                string      `json:"token_b,omitempty"`
+	PeerACands            []Candidate `json:"peer_a_candidates,omitempty"`
+	PeerBCands            []Candidate `json:"peer_b_candidates,omitempty"`
+	BindLifetimeMs        int         `json:"bind_lifetime_ms,omitempty"`
+	SteadyStateLifetimeMs int         `json:"steady_state_lifetime_ms,omitempty"`
+
+	// Role "target" (B): R's candidates, B's Geneve bind token (tokB), and
+	// the one-time tunn-direct/3 punch token B admits from A.
+	RelayCands []Candidate `json:"relay_candidates,omitempty"`
+	Token      string      `json:"token,omitempty"`       // tok_b
+	PunchToken string      `json:"punch_token,omitempty"` // admitted by B for A's QUIC handshake
 }
 
 // RelayControlResp is the node's answer to a RelayControl: whether the pairing

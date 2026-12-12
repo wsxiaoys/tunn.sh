@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/crypto/ssh"
 	"golang.org/x/time/rate"
 
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
@@ -33,13 +33,6 @@ const (
 	// finish its preface exchange before the node hangs up, so a port scanner
 	// or a stray service cannot pin a goroutine.
 	directPrefaceTimeout = 5 * time.Second
-
-	// directRelayArmGrace is how long a rung-3 ClientHello carrying a token
-	// that is not (yet) a direct punch token waits for a matching peer-relay
-	// pairing slot to appear. The server signals a relay R and its target B in
-	// parallel, so B's leg can reach R a few milliseconds before armRelaySlot
-	// installs the slot's tokens.
-	directRelayArmGrace = 500 * time.Millisecond
 
 	// punchTokenTTL is how long a recorded punch token admits a probe or a
 	// QUIC session. Short: it is spent within the race window, and a stale
@@ -186,8 +179,12 @@ type directLink struct {
 
 	stunCh chan stun.Datagram
 
-	quicTr *quic.Transport
-	quicLn *quic.EarlyListener
+	quicTr       *quic.Transport
+	quicLn       *quic.EarlyListener
+	genevePC     *geneve.PacketConn
+	geneveBinder *geneve.Binder
+	relayTr      *quic.Transport
+	relayLn      *quic.EarlyListener
 	// ticketConf is the rung-3 (tunn-direct/3) TLS config, kept so
 	// rotateTicketKey can install a fresh session-ticket key when a caller key
 	// is revoked. Set in startQUIC before the listener serves; guarded by
@@ -197,18 +194,8 @@ type directLink struct {
 
 	tokens *tokenTable
 
-	// relays holds the in-room peer-relay pairing slots this node arms as R
-	// (rung 3): a slot pairs a caller's leg with a target's leg and splices
-	// them. relayIdle bounds a spliced pair that has gone quiet.
-	relays    *relayTable
-	relayIdle time.Duration
-
-	// relayTicketMu guards relayTickets: one in-memory TLS session-ticket cache
-	// per relay host key R that this node dialed as a target B, so a repeat
-	// pairing to the same R resumes its peer-relay leg in 0-RTT (rung 3).
-	// Keyed by R's ed25519 public key.
-	relayTicketMu sync.Mutex
-	relayTickets  map[string]*relaySessionCache
+	// relays holds the Geneve VNI forwarding slots this node arms as R.
+	relays *relayTable
 
 	mu       sync.Mutex
 	srflx    *proto.Candidate // IPv4 srflx; nil when absent or symmetric NAT
@@ -292,8 +279,7 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		port:           port,
 		stunCh:         make(chan stun.Datagram, 32),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
-		relays:         newRelayTable(relaySlotTTL, relayMaxPairs),
-		relayIdle:      relayIdleTimeout,
+		relays:         newRelayTable(relayBindLifetime, relaySteadyStateLifetime, relayMaxPairs),
 		punchSeen:      map[string]chan struct{}{},
 		punchPrflx:     map[string]proto.Candidate{},
 		prefaceTimeout: directPrefaceTimeout,
@@ -507,9 +493,10 @@ func (d *directLink) serve(ctx context.Context) {
 }
 
 // readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
-// leading bits of the first byte clear) — STUN messages and punch probes — and
-// dispatches them. QUIC packets never reach here: the transport owns the raw
-// socket and decodes them itself. The loop ends when the transport is closed.
+// leading bits of the first byte clear) — Geneve relay datagrams, STUN
+// messages, and punch probes — and dispatches them. QUIC packets never reach
+// here: the transport owns the raw socket and decodes them itself. The loop
+// ends when the transport is closed.
 func (d *directLink) readNonQUIC(ctx context.Context) {
 	buf := make([]byte, 65535)
 	for {
@@ -517,8 +504,41 @@ func (d *directLink) readNonQUIC(ctx context.Context) {
 		if err != nil {
 			return
 		}
+		raw := buf[:n]
+		if et, vni, ok := proto.ParseGeneveHeader(raw); ok {
+			switch et {
+			case proto.GeneveProtoQUIC:
+				// Hot path on R: forward in place without copying or rewriting
+				// the 8-byte Geneve header.
+				if d.relays != nil && d.relays.forward(vni, addr, raw, d.quicTr.WriteTo) {
+					continue
+				}
+				// Target B role: strip the 8-byte Geneve header and deliver to
+				// the virtual Geneve PacketConn feeding d.relayTr.
+				if d.genevePC != nil {
+					if ap, ok := geneve.UDPAddrPort(addr); ok {
+						d.genevePC.Deliver(vni, ap, raw[proto.GeneveHeaderLen:])
+					}
+				}
+			case proto.GeneveProtoControl:
+				payload := raw[proto.GeneveHeaderLen:]
+				if len(payload) > 0 {
+					switch payload[0] {
+					case proto.GeneveBindReq, proto.GeneveBindAnswer:
+						if d.relays != nil {
+							d.relays.handleControl(vni, addr, payload, d.quicTr.WriteTo)
+						}
+					case proto.GeneveBindChallenge, proto.GeneveBindAck:
+						if d.geneveBinder != nil {
+							d.geneveBinder.HandleControl(vni, addr, payload)
+						}
+					}
+				}
+			}
+			continue
+		}
 		b := make([]byte, n)
-		copy(b, buf[:n])
+		copy(b, raw)
 		switch classifyNonQUIC(b) {
 		case packetSTUN:
 			d.enqueue(d.stunCh, stun.Datagram{Data: b, Addr: addr})
@@ -572,6 +592,18 @@ func (d *directLink) Close() error {
 			_ = svc.Close()
 		}
 		close(d.closed)
+		if d.relays != nil {
+			d.relays.Close()
+		}
+		if d.relayLn != nil {
+			_ = d.relayLn.Close()
+		}
+		if d.relayTr != nil {
+			_ = d.relayTr.Close()
+		}
+		if d.genevePC != nil {
+			_ = d.genevePC.Close()
+		}
 		if d.quicLn != nil {
 			_ = d.quicLn.Close()
 		}
@@ -585,20 +617,9 @@ func (d *directLink) Close() error {
 
 // ── QUIC server ─────────────────────────────────────────────────────────────
 
-// filterSrflx returns only the server-reflexive candidates of cands.
-func filterSrflx(cands []proto.Candidate) []proto.Candidate {
-	var out []proto.Candidate
-	for _, c := range cands {
-		if c.Type == "srflx" {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
-// directClientTLS builds the QUIC client TLS config for a direct or relayed
-// leg: the cert's ed25519 public key must equal hostPub (the peer's host key
-// learned over the relay), so a foreign QUIC service on the port is refused.
+// directClientTLS builds the QUIC client TLS config for a direct leg: the
+// cert's ed25519 public key must equal hostPub (the peer's host key learned
+// over the relay), so a foreign QUIC service on the port is refused.
 func directClientTLS(hostPub ed25519.PublicKey) *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: true,
@@ -637,71 +658,3 @@ func directClientTLS3(hostPub ed25519.PublicKey, token string, flags byte, cache
 	}
 	return c
 }
-
-// relayTicketCache returns the in-memory session-ticket cache this node uses
-// when dialing relay R (hostPub) as a target B, creating it on first use. One
-// cache per R, so 0-RTT resumption works across repeat pairings through the
-// same relay.
-func (d *directLink) relayTicketCache(hostPub ed25519.PublicKey) *relaySessionCache {
-	key := string(hostPub)
-	d.relayTicketMu.Lock()
-	defer d.relayTicketMu.Unlock()
-	if d.relayTickets == nil {
-		d.relayTickets = map[string]*relaySessionCache{}
-	}
-	c := d.relayTickets[key]
-	if c == nil {
-		c = &relaySessionCache{}
-		d.relayTickets[key] = c
-	}
-	return c
-}
-
-// parseEd25519HostKey parses an authorized_keys line into its ed25519 public key.
-func parseEd25519HostKey(line string) (ed25519.PublicKey, error) {
-	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
-	if err != nil {
-		return nil, err
-	}
-	cp, ok := pk.(ssh.CryptoPublicKey)
-	if !ok {
-		return nil, errors.New("relay host key is not a crypto key")
-	}
-	pub, ok := cp.CryptoPublicKey().(ed25519.PublicKey)
-	if !ok {
-		return nil, errors.New("relay host key is not ed25519")
-	}
-	return pub, nil
-}
-
-// activityConn stamps the last read/write time on a wrapped conn, so a spliced
-// relayed pair can be reclaimed after an idle period.
-type activityConn struct {
-	net.Conn
-	last atomic.Int64
-}
-
-func newActivityConn(c net.Conn) *activityConn {
-	a := &activityConn{Conn: c}
-	a.touch()
-	return a
-}
-
-func (a *activityConn) Read(b []byte) (int, error) {
-	n, err := a.Conn.Read(b)
-	if n > 0 {
-		a.touch()
-	}
-	return n, err
-}
-
-func (a *activityConn) Write(b []byte) (int, error) {
-	n, err := a.Conn.Write(b)
-	if n > 0 {
-		a.touch()
-	}
-	return n, err
-}
-
-func (a *activityConn) touch()                { a.last.Store(time.Now().UnixNano()) }
-func (a *activityConn) lastActive() time.Time { return time.Unix(0, a.last.Load()) }

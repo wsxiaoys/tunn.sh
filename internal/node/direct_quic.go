@@ -18,6 +18,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/time/rate"
 
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
 
@@ -144,14 +145,6 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 				if d.validLANToken(tok, remote) {
 					return v3, nil
 				}
-				// The server signals a relay R and its target B in parallel
-				// (P2), so B's ClientHello can reach R a few milliseconds
-				// before armRelaySlot installs the pairing tokens. Give a
-				// relay token a brief grace to appear instead of aborting B's
-				// handshake and making it redial.
-				if d.relays.await(hello.Context(), tok, directRelayArmGrace) {
-					return v3, nil
-				}
 			}
 			if _, ok := proto.ParseDirectTicketSNI(hello.ServerName); ok {
 				return v3, nil
@@ -194,6 +187,25 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		return err
 	}
 	d.quicLn = ln
+
+	// Second quic.Transport over the virtual Geneve PacketConn so relayed
+	// peers handshake tunn-direct/3 end-to-end with this node (reusing the
+	// exact same tlsConf / 0-RTT ticket key) while direct paths keep full
+	// GSO/ECN/DF on d.quicTr.
+	d.genevePC = geneve.NewPacketConn(d.quicTr.WriteTo, d.quicTr.Conn.LocalAddr, d.closed)
+	d.geneveBinder = geneve.NewBinder(d.quicTr.WriteTo, d.closed)
+	d.relayTr = &quic.Transport{
+		Conn:                d.genevePC,
+		StatelessResetKey:   &resetKey,
+		TokenGeneratorKey:   &tokenKey,
+		VerifySourceAddress: d.quicTr.VerifySourceAddress,
+		ConnContext:         d.quicTr.ConnContext,
+	}
+	relayLn, err := d.relayTr.ListenEarly(tlsConf, relayQUICListenerConfig())
+	if err != nil {
+		return err
+	}
+	d.relayLn = relayLn
 	return nil
 }
 
@@ -207,10 +219,18 @@ func offersProto(protos []string, want string) bool {
 	return false
 }
 
-// acceptQUIC accepts QUIC connections until ctx is done.
+// acceptQUIC accepts QUIC connections from both the direct and Geneve relay
+// listeners until ctx is done.
 func (d *directLink) acceptQUIC(ctx context.Context) {
+	if d.relayLn != nil {
+		go d.acceptQUICListener(ctx, d.relayLn)
+	}
+	d.acceptQUICListener(ctx, d.quicLn)
+}
+
+func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListener) {
 	for {
-		conn, err := d.quicLn.Accept(ctx)
+		conn, err := ln.Accept(ctx)
 		if err != nil {
 			return
 		}
@@ -269,17 +289,6 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 			d.signalPunch(tok)
 		} else if d.validLANToken(tok, conn.RemoteAddr()) {
 			d.signalPunch(tok)
-		} else if slot, side, ok := d.relays.match(tok); ok {
-			// Release the unauthenticated handshake slot once authentication
-			// succeeds so established peer-relay legs do not consume handshake
-			// capacity.
-			releaseUnauthSlot(conn.Context())
-			// A peer-relay leg (the caller A, or the target B): the SNI
-			// carried its token and flags and there is no stream preface. R
-			// pairs the two legs and splices them, answering each with the
-			// partner's flags.
-			d.serveRelayLeg(slot, side, stream, conn, flags)
-			return
 		} else {
 			_ = stream.Close()
 			return

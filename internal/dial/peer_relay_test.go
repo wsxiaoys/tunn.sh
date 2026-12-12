@@ -10,10 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
 )
 
 // prTransport is a scripted RelayTransport for the peer-relay race tests: it
@@ -66,7 +63,6 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
 		upgradeKick: make(chan struct{}, 1),
 		degradeWake: make(chan struct{}, 1),
 	}
-	r.pc = pc
 	// Hermetic session-ticket cache: a peer-relay probe may attach one (0-RTT),
 	// and without an override it would resolve to the user's real
 	// $TUNN_CACHE/ticket.json, letting one test's ticket affect another (and
@@ -74,15 +70,11 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
 	if r.cfg.TicketCachePath == "" {
 		r.cfg.TicketCachePath = filepath.Join(t.TempDir(), "ticket.json")
 	}
-	r.tr = &quic.Transport{Conn: pc}
-	ctx, cancel := context.WithCancel(context.Background())
-	r.stunCh = make(chan stun.Datagram, 32)
-	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, make(chan struct{}))
-	go r.readNonQUIC(ctx, r.tr, r.stunCh, &r.waiter)
+	b := wireUDP(context.Background(), pc, nil)
+	r.installLocked(b)
+	go r.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &r.waiter)
 	t.Cleanup(func() {
-		cancel()
-		_ = r.tr.Close()
-		_ = pc.Close()
+		r.shutdownUDP()
 	})
 	return r
 }
@@ -142,10 +134,12 @@ func TestRaceSkipsPeerRelayWhenDisabled(t *testing.T) {
 func TestRaceHoldsWindowWhenRelayOffered(t *testing.T) {
 	t.Parallel()
 	off := proto.RelayOffer{
-		Name:       "r1",
-		HostKey:    authKeyLine(t, testHostKey(t)),
-		Candidates: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
-		Token:      "tok",
+		Name:          "r1",
+		VNI:           101,
+		Token:         "tok",
+		TargetHostKey: authKeyLine(t, testHostKey(t)),
+		PunchToken:    "punch-tok",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond}, tr)
@@ -187,10 +181,12 @@ func TestRunPeerRelayWins(t *testing.T) {
 	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
 	off := proto.RelayOffer{
-		Name:       "r1",
-		HostKey:    relay.hostKeyLine,
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
-		Token:      "tokA",
+		Name:          "r1",
+		VNI:           102,
+		Token:         "bindA",
+		TargetHostKey: relay.hostKeyLine,
+		PunchToken:    "tokA",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
 
@@ -219,16 +215,20 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokB", echoBackend)
 	dead := proto.RelayOffer{
-		Name:       "dead",
-		HostKey:    authKeyLine(t, testHostKey(t)),
-		Candidates: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
-		Token:      "tokDead",
+		Name:          "dead",
+		VNI:           103,
+		Token:         "tokDead",
+		TargetHostKey: authKeyLine(t, testHostKey(t)),
+		PunchToken:    "punchDead",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 	}
 	live := proto.RelayOffer{
-		Name:       "live",
-		HostKey:    relay.hostKeyLine,
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
-		Token:      "tokB",
+		Name:          "live",
+		VNI:           104,
+		Token:         "bindB",
+		TargetHostKey: relay.hostKeyLine,
+		PunchToken:    "tokB",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{dead, live}}}
 
@@ -314,10 +314,12 @@ func TestPeerRelayTargetTimeoutFastFail(t *testing.T) {
 func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
 	t.Parallel()
 	tr := &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{
-		Name:       "coneR",
-		HostKey:    testHostKeyLine(t),
-		Token:      "tok",
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "198.51.100.7", Port: 9}},
+		Name:          "coneR",
+		VNI:           105,
+		Token:         "tok",
+		TargetHostKey: testHostKeyLine(t),
+		PunchToken:    "punchConeR",
+		Candidates:    []proto.Candidate{{Type: "srflx", Host: "198.51.100.7", Port: 9}},
 	}}}}
 	p := newTestPinger(t, tr)
 

@@ -182,10 +182,12 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 		_ = mgr.Serve(&slowConn{Conn: c, d: targetHopDelay})
 	})
 	off := proto.RelayOffer{
-		Name:       "near-r",
-		HostKey:    prNode.hostKeyLine,
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
-		Token:      "tok",
+		Name:          "near-r",
+		VNI:           301,
+		Token:         "bind-tok",
+		TargetHostKey: prNode.hostKeyLine,
+		PunchToken:    "tok",
+		Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
 
@@ -207,14 +209,15 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 	if err != nil {
 		t.Fatalf("race: %v", err)
 	}
-	// Initial race report for peer-relay must have RTT == 0 (never caller ↔ R).
+	// Initial race report for Geneve peer-relay measures the end-to-end QUIC
+	// handshake to target B, so RTT > 0.
 	select {
 	case rt := <-routes:
 		if rt.Kind != "peer-relay" {
 			t.Fatalf("initial OnRoute kind = %q, want peer-relay", rt.Kind)
 		}
-		if rt.RTT != 0 {
-			t.Fatalf("initial peer-relay OnRoute RTT = %s, want 0 (must not report caller↔R)", rt.RTT)
+		if rt.RTT <= 0 {
+			t.Fatalf("initial peer-relay OnRoute RTT = %s, want > 0", rt.RTT)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("OnRoute never reported initial peer-relay winner")

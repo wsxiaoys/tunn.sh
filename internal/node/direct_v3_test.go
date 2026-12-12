@@ -16,6 +16,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -130,8 +131,7 @@ func startDirectOn(t *testing.T, srv *innerServer, pc net.PacketConn) *directLin
 		port:           pc.LocalAddr().(*net.UDPAddr).Port,
 		stunCh:         make(chan stun.Datagram, 32),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
-		relays:         newRelayTable(relaySlotTTL, relayMaxPairs),
-		relayIdle:      relayIdleTimeout,
+		relays:         newRelayTable(relayBindLifetime, relaySteadyStateLifetime, relayMaxPairs),
 		punchSeen:      map[string]chan struct{}{},
 		prefaceTimeout: directPrefaceTimeout,
 		stun:           StunConfig{Primary: "off"},
@@ -622,92 +622,158 @@ func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
 	}
 }
 
-// ── rung-3 peer-relay leg helpers ────────────────────────────────────────────
+// ── Geneve peer-relay test client helpers ────────────────────────────────────
 
-// attachRelayLeg dials R over rung-3 (no preface) and opens the first stream,
-// returning the connection, stream and the DirectAck R wrote (the partner leg's
-// flags). It blocks until the pairing completes, so callers that need both legs
-// open first must open both streams before reading their acks (see openLeg).
-func attachRelayLeg(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) (*quic.Conn, *quic.Stream, byte) {
-	t.Helper()
-	conn := quicDial(t, dl, hostPriv, token, flags)
-	st := openLeg(t, conn)
-	_ = st.SetReadDeadline(time.Now().Add(8 * time.Second))
-	ack, err := proto.ReadDirectAck(st)
-	if err != nil {
-		t.Fatalf("relay ack: %v", err)
-	}
-	_ = st.SetReadDeadline(time.Time{})
-	return conn, st, ack
+// geneveTestClient is a lightweight caller A endpoint with a raw UDP socket,
+// Geneve Binder, virtual geneve.PacketConn, and relay quic.Transport.
+type geneveTestClient struct {
+	pc      net.PacketConn
+	tr      *quic.Transport
+	gpc     *geneve.PacketConn
+	binder  *geneve.Binder
+	relayTr *quic.Transport
+	closed  chan struct{}
 }
 
-// openLeg opens the first bidirectional stream on a rung-3 relay connection and
-// writes the one-byte leg-open marker R consumes before pairing.
-func openLeg(t *testing.T, conn *quic.Conn) *quic.Stream {
+func newGeneveTestClient(t *testing.T, pc net.PacketConn) *geneveTestClient {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if pc == nil {
+		pc = loopbackPacketConn(t)
+	}
+	closed := make(chan struct{})
+	tr := &quic.Transport{Conn: pc}
+	gpc := geneve.NewPacketConn(tr.WriteTo, pc.LocalAddr, closed)
+	binder := geneve.NewBinder(tr.WriteTo, closed)
+	relayTr := &quic.Transport{Conn: gpc}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := tr.ReadNonQUICPacket(ctx, buf)
+			if err != nil {
+				return
+			}
+			raw := buf[:n]
+			et, vni, ok := proto.ParseGeneveHeader(raw)
+			if !ok {
+				continue
+			}
+			switch et {
+			case proto.GeneveProtoControl:
+				binder.HandleControl(vni, addr, raw[proto.GeneveHeaderLen:])
+			case proto.GeneveProtoQUIC:
+				if ap, ok := geneve.UDPAddrPort(addr); ok {
+					gpc.Deliver(vni, ap, raw[proto.GeneveHeaderLen:])
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		close(closed)
+		_ = relayTr.Close()
+		_ = gpc.Close()
+		_ = tr.Close()
+		_ = pc.Close()
+	})
+	return &geneveTestClient{
+		pc:      pc,
+		tr:      tr,
+		gpc:     gpc,
+		binder:  binder,
+		relayTr: relayTr,
+		closed:  closed,
+	}
+}
+
+// dialGeneveRelay binds caller A with R on (vni, tokA) and dials target B
+// end-to-end over Geneve with B's host key, punchTok, and flags.
+func (c *geneveTestClient) dial(ctx context.Context, rAddr *net.UDPAddr, vni uint32, tokA string, targetPriv ed25519.PrivateKey, punchTok string, flags byte, cache tls.ClientSessionCache, early bool) (*quic.Conn, error) {
+	if err := c.binder.Bind(ctx, rAddr, vni, tokA, false); err != nil {
+		return nil, err
+	}
+	ap, _ := geneve.UDPAddrPort(rAddr)
+	gaddr := geneve.NewAddr(ap, vni)
+	tlsx := directClientTLS3(targetPriv.Public().(ed25519.PublicKey), punchTok, flags, cache)
+	qconf := relayQUICListenerConfig()
+	if early && cache != nil {
+		return c.relayTr.DialEarly(ctx, gaddr, tlsx, qconf)
+	}
+	return c.relayTr.Dial(ctx, gaddr, tlsx, qconf)
+}
+
+// dialGeneveSSH binds A with R, dials B end-to-end over Geneve, opens a stream,
+// and completes the inner SSH handshake with key.
+func dialGeneveSSH(t *testing.T, dlR *directLink, vni uint32, tokA string, b *innerServer, punchTok string, flags byte, key ssh.Signer) (*ssh.Client, error) {
+	t.Helper()
+	cl := newGeneveTestClient(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.port}
+	conn, err := cl.dial(ctx, rAddr, vni, tokA, b.hostPriv, punchTok, flags, nil, false)
+	if err != nil {
+		return nil, err
+	}
 	st, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		t.Fatalf("open stream: %v", err)
+		_ = conn.CloseWithError(0, "")
+		return nil, err
 	}
-	if err := proto.WriteRelayLegOpen(st); err != nil {
-		t.Fatalf("leg-open marker: %v", err)
-	}
-	return st
-}
-
-// quicSSH3 dials R over rung-3 as the caller leg (token + flags in the SNI),
-// reads R's DirectAck (the target's flags), and completes the inner SSH
-// handshake with key.
-func quicSSH3(t *testing.T, dl *directLink, token string, flags byte, hostPub ssh.PublicKey, key ssh.Signer) (*ssh.Client, error) {
-	t.Helper()
-	conn, st, _ := attachRelayLeg(t, dl, dl.srv.hostPriv, token, flags)
 	sc, chans, reqs, err := ssh.NewClientConn(&quicStreamConn{Stream: st, conn: conn}, "tunn.sh", &ssh.ClientConfig{
 		User:            "x",
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(key)},
-		HostKeyCallback: ssh.FixedHostKey(hostPub),
+		HostKeyCallback: ssh.FixedHostKey(b.hostKey.PublicKey()),
 	})
 	if err != nil {
 		_ = st.Close()
+		_ = conn.CloseWithError(0, "")
 		return nil, err
 	}
-	cl := ssh.NewClient(sc, chans, reqs)
-	t.Cleanup(func() { cl.Close() })
-	return cl, nil
+	sshCl := ssh.NewClient(sc, chans, reqs)
+	t.Cleanup(func() { _ = sshCl.Close() })
+	return sshCl, nil
 }
 
-// TestRelayLeg0RTTResume proves a peer-relay leg (the token and flags in the TLS
-// SNI, no stream preface) resumes in 0-RTT: after one relay leg warms a session
-// ticket, a second leg with a fresh relay token (hence a new SNI) resumes from
-// that ticket and the node accepts the early data. It fails if the node serves
-// relay legs over a config that disables session tickets, or drops ListenEarly /
-// Allow0RTT for a relay-token ClientHello.
+// TestRelayLeg0RTTResume proves that end-to-end tunn-direct/3 over the Geneve
+// peer relay resumes in 0-RTT directly with target B: after one Geneve-relayed
+// handshake warms B's session ticket, a second Geneve-relayed connection on a
+// fresh VNI + punch token resumes from that ticket and B accepts 0-RTT early
+// data on its virtual Geneve listener.
 func TestRelayLeg0RTTResume(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	for _, toks := range [][2]string{{"rl0warm", "rl0warm-b"}, {"rl0early", "rl0early-b"}} {
-		if _, ok := dl.relays.install(toks[0], toks[1], nil, nil); !ok {
-			t.Fatalf("install relay slot %v", toks)
+	r := newInnerServer(hostKey(t), "")
+	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
+	b := newInnerServer(hostKey(t), "")
+	dlB := startDirect2(t, b, StunConfig{Primary: "off"})
+
+	armPair := func(vni uint32, tokA, tokB, punchTok string) {
+		if _, ok := dlR.relays.install(vni, tokA, tokB, nil, nil, 0, 0); !ok {
+			t.Fatalf("install relay slot vni=%d", vni)
 		}
+		dlB.tokens.add(punchTok)
+		go dlB.bindRelay(proto.RelayControl{
+			Role:       "target",
+			VNI:        vni,
+			RelayCands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
+			Token:      tokB,
+			PunchToken: punchTok,
+		})
 	}
 
-	pc := loopbackPacketConn(t)
-	tr := &quic.Transport{Conn: pc}
-	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
-	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+	armPair(101, "rl0warmA", "rl0warmB", "rl0punch1")
+	armPair(102, "rl0earlyA", "rl0earlyB", "rl0punch2")
+
+	cl := newGeneveTestClient(t, nil)
+	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.port}
 	cache := &constSessionCache{}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Warm: a plain 1-RTT rung-3 relay leg that receives the session ticket.
-	warmTLS := clientTLS3(t, srv.hostPriv, "rl0warm", proto.DirectFlagResume)
-	warmTLS.ClientSessionCache = cache
-	warm, err := tr.Dial(ctx, addr, warmTLS, testQUICConfig())
+	// Warm: 1-RTT end-to-end QUIC handshake with B through R that receives B's ticket.
+	warm, err := cl.dial(ctx, rAddr, 101, "rl0warmA", b.hostPriv, "rl0punch1", proto.DirectFlagDiag, cache, false)
 	if err != nil {
-		t.Fatalf("warm relay leg: %v", err)
+		t.Fatalf("warm geneve relay dial: %v", err)
 	}
 	if got := warm.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN3 {
 		t.Fatalf("warm relay leg negotiated %q; want tunn-direct/3", got)
@@ -715,27 +781,29 @@ func TestRelayLeg0RTTResume(t *testing.T) {
 	if warm.ConnectionState().Used0RTT {
 		t.Fatal("the warm relay leg used 0-RTT (a ticket cannot exist yet)")
 	}
-	eventually(t, 3*time.Second, "the node to issue a session ticket on a relay leg", cache.loaded)
+	eventually(t, 3*time.Second, "B to issue a session ticket over Geneve", cache.loaded)
 	_ = warm.CloseWithError(0, "")
 
-	// 0-RTT: a NEW relay token (new SNI) resumed from the cached ticket.
-	earlyTLS := clientTLS3(t, srv.hostPriv, "rl0early", proto.DirectFlagDiag)
-	earlyTLS.ClientSessionCache = cache
-	conn, err := tr.DialEarly(ctx, addr, earlyTLS, testQUICConfig())
+	// 0-RTT: a NEW VNI + punch token resumed from B's cached ticket.
+	conn, err := cl.dial(ctx, rAddr, 102, "rl0earlyA", b.hostPriv, "rl0punch2", proto.DirectFlagDiag, cache, true)
 	if err != nil {
-		t.Fatalf("0-RTT relay leg: %v", err)
+		t.Fatalf("0-RTT geneve relay dial: %v", err)
 	}
 	defer conn.CloseWithError(0, "")
-	_ = openLeg(t, conn) // the marker rides the 0-RTT data
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("OpenStreamSync: %v", err)
+	}
+	_, _ = st.Write([]byte{0}) // trigger 0-RTT early data on the wire
 	select {
 	case <-conn.HandshakeComplete():
 	case <-time.After(5 * time.Second):
-		t.Fatal("the 0-RTT relay-leg handshake never completed")
+		t.Fatal("the 0-RTT geneve relay handshake never completed")
 	}
 	if !conn.ConnectionState().TLS.DidResume {
-		t.Fatal("the relay leg did not resume a cached session")
+		t.Fatal("the geneve relay leg did not resume B's cached session")
 	}
 	if !conn.ConnectionState().Used0RTT {
-		t.Fatal("the node did not accept 0-RTT early data on a relay leg")
+		t.Fatal("B did not accept 0-RTT early data over Geneve")
 	}
 }

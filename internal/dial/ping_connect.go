@@ -10,7 +10,10 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -137,10 +140,12 @@ type dialTarget struct {
 	detail    string
 	timeout   time.Duration
 	allow0RTT bool
-	// relay marks an in-room peer-relay leg (A → R): after a rung-3 stream
-	// opens, R writes the partner B's DirectAck once both legs pair, and the
-	// caller must read it before the diagnostic exchange.
-	relay bool
+	// relay marks an in-room Geneve peer-relay leg (A → R → B): A first runs
+	// the 3-way Geneve bind with R using (vni, bindToken), then handshakes
+	// tunn-direct/3 end-to-end with B over the virtual Geneve transport.
+	relay     bool
+	vni       uint32
+	bindToken string
 }
 
 // raceResult is one raced dial's outcome.
@@ -305,7 +310,7 @@ func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liv
 			if tg.relay {
 				errDetail = tg.detail
 			}
-			live, err := p.dialCandidateDetail(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout, tg.allow0RTT, tg.relay, errDetail)
+			live, err := p.dialCandidateTarget(ctx, tg, errDetail)
 			ch <- raceResult{live: live, detail: tg.detail, err: err}
 		}(tg)
 	}
@@ -352,23 +357,41 @@ func (p *pinger) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 // key, exchanges the rung-3 preface (which carries the token and DirectFlagDiag)
 // and returns the diagnostic session.
 func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT, relay bool) (*liveDiag, error) {
-	return p.dialCandidateDetail(ctx, c, token, tlsx, timeout, allow0RTT, relay, "")
+	return p.dialCandidateTarget(ctx, dialTarget{
+		cand: c, token: token, tlsx: tlsx, timeout: timeout, allow0RTT: allow0RTT, relay: relay,
+	}, "")
 }
 
-func (p *pinger) dialCandidateDetail(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT, relay bool, detail string) (*liveDiag, error) {
-	if p.quicTransport() == nil || tlsx == nil {
+func (p *pinger) dialCandidateTarget(ctx context.Context, tg dialTarget, detail string) (*liveDiag, error) {
+	if p.quicTransport() == nil || tg.tlsx == nil {
 		return nil, errors.New("no direct transport")
 	}
-	host := net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+	host := net.JoinHostPort(tg.cand.Host, strconv.Itoa(tg.cand.Port))
 	addr, err := net.ResolveUDPAddr("udp", host)
 	if err != nil {
 		return nil, err
 	}
-	dctx, cancel := context.WithTimeout(ctx, timeout)
+	dctx, cancel := context.WithTimeout(ctx, tg.timeout)
 	defer cancel()
-	qconn, err := p.dialQUIC(dctx, addr, tlsx, quicConfig(), allow0RTT)
-	if err != nil {
-		return nil, wrapDialError(ctx, dctx, phaseConnect, relay, detail, err)
+
+	var qconn *quic.Conn
+	if tg.relay {
+		ap, ok := geneve.UDPAddrPort(addr)
+		if !ok {
+			return nil, errors.New("invalid relay address")
+		}
+		if err := p.bindGeneve(dctx, addr, tg.vni, tg.bindToken); err != nil {
+			return nil, wrapDialError(ctx, dctx, phaseConnect, true, detail, err)
+		}
+		qconn, err = p.dialRelayQUIC(dctx, geneve.NewAddr(ap, tg.vni), tg.tlsx, relayQUICConfig(), tg.allow0RTT)
+		if err != nil {
+			return nil, wrapDialError(ctx, dctx, phasePair, true, detail, err)
+		}
+	} else {
+		qconn, err = p.dialQUIC(dctx, addr, tg.tlsx, quicConfig(), tg.allow0RTT)
+		if err != nil {
+			return nil, wrapDialError(ctx, dctx, phaseConnect, false, detail, err)
+		}
 	}
 	// Bound the stream setup + warmup ping by dctx (not only the parent ctx):
 	// DialEarly (allow0RTT) returns before any packet arrives from the peer, so
@@ -379,10 +402,10 @@ func (p *pinger) dialCandidateDetail(ctx context.Context, c proto.Candidate, tok
 		dialDeadline = dl
 	}
 	// If another candidate wins or timeout elapses while this one is blocked
-	// opening the stream or awaiting the ack, close the dialed conn immediately
-	// so drainRaces does not wait out prefaceTimeout. Bind qc into a local so
-	// the closure closes this conn deterministically instead of reading qconn,
-	// which openDirectRung3 below reassigns.
+	// opening the stream or awaiting the warmup ping, close the dialed conn
+	// immediately so drainRaces does not wait out prefaceTimeout. Bind qc into
+	// a local so the closure closes this conn deterministically instead of
+	// reading qconn, which openDirectRung3 below reassigns.
 	qc := qconn
 	stopCancel := context.AfterFunc(dctx, func() { _ = qc.CloseWithError(0, "") })
 	// Rung 3: the TLS handshake carried the token and DirectFlagDiag, so
@@ -390,7 +413,7 @@ func (p *pinger) dialCandidateDetail(ctx context.Context, c proto.Candidate, tok
 	// with no preface. A rejected 0-RTT attempt falls back to the 1-RTT
 	// connection (see openDirectRung3).
 	var pipe *quicPipe
-	qconn, pipe, err = openDirectRung3(dctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
+	qconn, pipe, err = openDirectRung3(dctx, qconn, tg.allow0RTT && tg.tlsx.ClientSessionCache != nil)
 	if err != nil {
 		stopCancel()
 		// openDirectRung3 may have swapped in a 1-RTT conn before failing;
@@ -399,46 +422,15 @@ func (p *pinger) dialCandidateDetail(ctx context.Context, c proto.Candidate, tok
 		if qc != qconn {
 			_ = qc.CloseWithError(0, "")
 		}
-		return nil, wrapDialError(ctx, dctx, phaseConnect, relay, detail, err)
+		phase := phaseConnect
+		if tg.relay {
+			phase = phasePair
+		}
+		return nil, wrapDialError(ctx, dctx, phase, tg.relay, detail, err)
 	}
 	stopCancel()
 	// pipe is never reassigned after openDirectRung3, so capturing it here is race-free.
 	stopPipe := context.AfterFunc(dctx, func() { _ = pipe.Close() })
-	if relay {
-		// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
-		// accepts the stream, then read the partner B's DirectAck, which R
-		// writes once both legs attach to the slot. Reading it proves the
-		// pairing end-to-end and clears it off the session stream. The ack
-		// carries B's flags, so a clear diag bit means B does not serve
-		// diagnostics.
-		_ = pipe.SetDeadline(dialDeadline)
-		if err := proto.WriteRelayLegOpen(pipe); err != nil {
-			hsDone := pipe.handshakeComplete()
-			stopPipe()
-			_ = pipe.Close()
-			phase := phasePair
-			if !hsDone {
-				phase = phaseConnect
-			}
-			return nil, wrapDialError(ctx, dctx, phase, relay, detail, err)
-		}
-		flags, err := proto.ReadDirectAck(pipe)
-		if err != nil {
-			hsDone := pipe.handshakeComplete()
-			stopPipe()
-			_ = pipe.Close()
-			phase := phasePair
-			if !hsDone {
-				phase = phaseConnect
-			}
-			return nil, wrapDialError(ctx, dctx, phase, relay, detail, err)
-		}
-		if flags&proto.DirectFlagDiag == 0 {
-			stopPipe()
-			_ = pipe.Close()
-			return nil, fmt.Errorf("%w: the node does not serve diagnostics", errUnsupported)
-		}
-	}
 	// QUIC OpenStreamSync is local: no STREAM frame goes on the wire until
 	// the first write. Send a zero-byte diag ping now so the node's
 	// AcceptStream(directPrefaceTimeout) completes and enters diag.Serve
@@ -454,14 +446,18 @@ func (p *pinger) dialCandidateDetail(ctx context.Context, c proto.Candidate, tok
 		_ = pipe.Close()
 		phase := phaseDiag
 		if !hsDone {
-			phase = phaseConnect
+			if tg.relay {
+				phase = phasePair
+			} else {
+				phase = phaseConnect
+			}
 		}
-		return nil, wrapDialError(ctx, dctx, phase, relay, detail, err)
+		return nil, wrapDialError(ctx, dctx, phase, tg.relay, detail, err)
 	}
 	_ = pipe.SetDeadline(time.Time{})
 	if !stopPipe() {
 		_ = pipe.Close()
-		return nil, wrapDialError(ctx, dctx, phaseDiag, relay, detail, dctx.Err())
+		return nil, wrapDialError(ctx, dctx, phaseDiag, tg.relay, detail, dctx.Err())
 	}
 	return &liveDiag{c: dc, cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
 }

@@ -132,21 +132,21 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 		_ = path.Close()
 		// Probe registered qconn in newTR.handlers; closing newTR immediately
 		// would destroy qconn. Retire it tied to qconn's lifetime instead.
-		r.retireUDP(qconn, newTR, newPC)
+		r.retireUDP(qconn, newTR, nil, nil, newPC)
 		return 0, false
 	}
 
 	if gate != nil && !gate(probeRTT) {
 		r.dbg("resume: active migrate rejected by rtt gate (probe=%s)", probeRTT)
 		_ = path.Close()
-		r.retireUDP(qconn, newTR, newPC)
+		r.retireUDP(qconn, newTR, nil, nil, newPC)
 		return probeRTT, false
 	}
 
 	if err := path.Switch(); err != nil {
 		r.dbg("resume: active migrate switch failed: %v", err)
 		_ = path.Close()
-		r.retireUDP(qconn, newTR, newPC)
+		r.retireUDP(qconn, newTR, nil, nil, newPC)
 		return 0, false
 	}
 	r.resetDirectHealth(qconn, 0, false)

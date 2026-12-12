@@ -26,3 +26,14 @@ func quicConfig() *quic.Config {
 		TokenStore:                     defaultTokenStore,
 	}
 }
+
+// relayQUICConfig is quicConfig tuned for the virtual Geneve PacketConn
+// (relayTr): the 8-byte Geneve header shrinks path MTU by 8 bytes and the
+// virtual PacketConn cannot set DF or run kernel PMTUD, so PMTUD is disabled
+// and InitialPacketSize is capped conservatively at 1200 bytes.
+func relayQUICConfig() *quic.Config {
+	c := quicConfig()
+	c.DisablePathMTUDiscovery = true
+	c.InitialPacketSize = 1200
+	return c
+}
