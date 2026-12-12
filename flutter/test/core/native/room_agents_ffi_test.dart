@@ -38,7 +38,7 @@ void main() {
   final hostKeyLine = hostIdentity['ssh_pub']! as String;
 
   CryptoRoomAgentsDecoder? openNativeDecoder() {
-    final existingDylib = findBuiltLibtunnDylib();
+    final existingDylib = requireOrSkipBuiltLibtunnDylib();
     if (existingDylib == null) {
       return null;
     }
@@ -49,7 +49,7 @@ void main() {
     );
     final dial = native?.dial;
     if (dial == null) {
-      return null;
+      fail('Failed to load libtunn dial symbols from $existingDylib');
     }
     return CryptoRoomAgentsDecoder(backend: dial);
   }
@@ -59,7 +59,6 @@ void main() {
       test('valid vector: ${vec['name']}', () {
         final decoder = openNativeDecoder();
         if (decoder == null) {
-          markTestSkipped('libtunn is not built in this environment');
           return;
         }
 
@@ -111,7 +110,6 @@ void main() {
       test('invalid vector fails closed: ${vec['name']}', () {
         final decoder = openNativeDecoder();
         if (decoder == null) {
-          markTestSkipped('libtunn is not built in this environment');
           return;
         }
 
@@ -136,7 +134,6 @@ void main() {
     test('RoomInfo.withDecodedAgents end-to-end through real libtunn FFI', () {
       final decoder = openNativeDecoder();
       if (decoder == null) {
-        markTestSkipped('libtunn is not built in this environment');
         return;
       }
 

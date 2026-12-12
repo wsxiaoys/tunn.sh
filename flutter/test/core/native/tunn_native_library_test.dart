@@ -138,9 +138,8 @@ void main() {
 
     test('explicit overridePath takes precedence over iOS processLibrary when '
         'valid', () {
-      final existingDylib = findBuiltLibtunnDylib();
+      final existingDylib = requireOrSkipBuiltLibtunnDylib();
       if (existingDylib == null) {
-        markTestSkipped('libtunn.dylib is not built in this environment');
         return;
       }
 
@@ -185,9 +184,8 @@ void main() {
     test(
       'NativeTunnDial pushes closed event over real Dart_PostCObject when dialing an unreachable loopback relay',
       () async {
-        final existingDylib = findBuiltLibtunnDylib();
+        final existingDylib = requireOrSkipBuiltLibtunnDylib();
         if (existingDylib == null) {
-          markTestSkipped('libtunn.dylib is not built in this environment');
           return;
         }
 
@@ -291,9 +289,8 @@ void main() {
 
     test('returns null when bind returns null for every candidate and falls '
         'through when an earlier candidate declines', () {
-      final existingDylib = findBuiltLibtunnDylib();
+      final existingDylib = requireOrSkipBuiltLibtunnDylib();
       if (existingDylib == null) {
-        markTestSkipped('libtunn.dylib is not built in this environment');
         return;
       }
 
