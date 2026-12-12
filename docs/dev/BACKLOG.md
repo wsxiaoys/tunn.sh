@@ -11,14 +11,6 @@ scope and phases, and is removed once shipped (git history keeps the record).
 
 ## Transport, NAT traversal & mobile resilience candidates
 
-Remaining candidate in this layer:
-
-- **Speculative local echo in Flutter terminal**: Mosh-style
-  lightweight local echo prediction for printable keystrokes on high-RTT links
-  (200–400 ms), auto-disabling on no-echo (password) and alt-screen TUI modes
-  and reconciling against server output. *Trigger:* high-RTT mobile typing
-  latency complaints.
-
 **Consciously excluded from this layer** (so they are not re-derived):
 - **Corporate proxy auth (NTLM / Kerberos / SPNEGO) & `SOCKS5` tunneling on `ssh443`** —
   standard `HTTP_PROXY` / `HTTPS_PROXY` (`HTTP CONNECT` + Basic auth) is supported
@@ -64,9 +56,6 @@ Remaining candidate in this layer:
   no punch token, so returning early from `DialEarly` lets a blackholed cached
   IP or a node with a rotated ticket key false-win `ticketDirectRace` and skip
   cold-start signaling.
-
-Related: `flutter/lib/features/terminal/presentation/terminal_session_io_bridge.dart`,
-`flutter/lib/features/terminal/presentation/terminal_session_controller.dart`.
 
 ---
 
