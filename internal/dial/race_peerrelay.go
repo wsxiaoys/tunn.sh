@@ -1,0 +1,267 @@
+package dial
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"strconv"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/geneve"
+	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/proto"
+)
+
+// peerRelayResp is the in-room relay signaling result, delivered on a buffered
+// channel so the signaling goroutine never blocks when the stage has already
+// moved on to the central relay.
+type peerRelayResp struct {
+	resp proto.RelayResp
+	err  error
+}
+
+// signalPeerRelay runs the in-room peer-relay signaling over the transport and
+// delivers the answer on out. It offers the caller's own candidates so the
+// server can rank relays by proximity and R can spray its probes back.
+func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, cands []proto.Candidate) {
+	if r.transport == nil {
+		out <- peerRelayResp{err: errors.New("no relay transport")}
+		return
+	}
+	req := proto.RelayReq{Version: 1, Candidates: cands}
+	resp, err := r.transport.Relay(ctx, req)
+	out <- peerRelayResp{resp: resp, err: err}
+}
+
+// peerRelayStage runs the in-room peer-relay stage: it waits for the signaling
+// answer (fired in parallel with the LAN/WAN stages), dials the top relays it
+// named, and holds the stage open for the rest of the window so a peer relay
+// gets its chance before the central relay starts. A room with no eligible
+// relay — an error, !OK, or no offers — returns at once, so the caller falls
+// straight back to the central relay with no extra wait.
+func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, ch chan<- *winner, cnt *counter, run *raceRun) {
+	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh)
+	if !ok {
+		return
+	}
+	r.dialPeerRelays(ctx, offers, ch, cnt, run)
+	r.holdPeerRelay(ctx, deadline)
+}
+
+// resolvePeerRelay waits (bounded by peerRelayWindow) for the in-room peer-relay
+// signaling answer and reports the offers to dial. ok=false means the room
+// offers no relay — an error, !OK, or no offers — or the answer did not arrive
+// in the window, so the caller falls back to the central relay at once.
+// deadline is when the peer relay's hold ends (the window measured from this
+// call), so a caller that launches other tracks between the answer and the dial
+// still holds the peer relay for the same total budget.
+func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp) (offers []proto.RelayOffer, deadline time.Time, ok bool) {
+	deadline = time.Now().Add(r.peerRelayWindow())
+	timer := time.NewTimer(r.peerRelayWindow())
+	defer timer.Stop()
+	select {
+	case pr := <-prCh:
+		if pr.err != nil || !pr.resp.OK || len(pr.resp.Relays) == 0 {
+			if pr.err != nil {
+				r.dbg("peer-relay: signaling: %v (using the relay)", pr.err)
+			} else {
+				r.dbg("peer-relay: no relay offered (using the relay)")
+			}
+			return nil, deadline, false
+		}
+		offers = pr.resp.Relays
+		if len(offers) > maxPeerRelays {
+			offers = offers[:maxPeerRelays]
+		}
+		return offers, deadline, true
+	case <-timer.C:
+		r.dbg("peer-relay: no signaling answer within %s (using the relay)", r.peerRelayWindow())
+		return nil, deadline, false
+	case <-ctx.Done():
+		return nil, deadline, false
+	}
+}
+
+// dialPeerRelays dials every offered in-room relay in parallel (each on its own
+// leg), so the first one to answer wins the race.
+func (r *runner) dialPeerRelays(ctx context.Context, offers []proto.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) {
+	for _, off := range offers {
+		r.launchPeerRelay(ctx, off, ch, cnt, run)
+	}
+}
+
+// holdPeerRelay keeps the peer-relay stage open until deadline (its window),
+// giving the relays the rest of the window to answer before the central relay
+// starts, so a working peer relay keeps the relay data-plane empty.
+func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
+	wait := time.Until(deadline)
+	if wait <= 0 {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// launchPeerRelay dials one in-room relay R in parallel: for each usable
+// candidate of R it completes the 3-way anti-amplification Geneve bind
+// (BindReq → BindChallenge → BindAnswer) and immediately pipelines an
+// end-to-end rung-3 QUIC handshake to target B over the virtual Geneve
+// transport (pinning B's host key, presenting B's one-time PunchToken, and
+// reusing B's 0-RTT session ticket when cached). A host candidate is bounded
+// by lanDialTimeout, and a blind srflx dial that cannot plausibly land is
+// skipped (see peerRelayTargetTimeout) so an unreachable relay fails fast.
+func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) {
+	pub, err := parseHostKey(off.TargetHostKey)
+	if err != nil || off.VNI == 0 || off.VNI > proto.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
+		r.dbg("peer-relay %s: bad offer: %v", off.Name, err)
+		return
+	}
+	r.dbg("peer-relay: dialing %s (vni=%d, %d candidate(s))", off.Name, off.VNI, len(off.Candidates))
+	cache := r.ticketCacheFor(pub)
+	tlsx := pinTLSDirectCached(pub, off.PunchToken, r.directFlags(), cache)
+	// Keep allow0RTT=false during runRace (matching all other unverified
+	// candidates): bindGeneve only proves A ↔ R reachability, not R ↔ B. Using
+	// DialEarly here would return before any packet arrives from B, letting a
+	// dead R1 → B path false-win the race over a live R2 or central relay.
+	// Keeping cache attached on tlsx still performs TLS 1.3 session resumption
+	// and refreshes B's tickets while verifying A→R→B→R→A end-to-end.
+	const allow0RTT = false
+	offerCands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, off.Candidates))
+	for _, c := range orderCandidates(offerCands) {
+		timeout, ok := peerRelayTargetTimeout(r.srflx, offerCands, c)
+		if !ok {
+			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
+			continue
+		}
+		r.launchPeerRelayCandidate(ctx, c, off.VNI, off.Token, tlsx, timeout, allow0RTT, ch, cnt, run)
+	}
+}
+
+func (r *runner) launchPeerRelayCandidate(ctx context.Context, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
+	actx, acancel := context.WithTimeout(ctx, timeout)
+	a := run.register(acancel)
+	if cnt != nil {
+		cnt.launch()
+	}
+	go r.probePeerRelay(actx, a, c, vni, bindToken, tlsx, allow0RTT, ch, cnt, run)
+}
+
+func (r *runner) probePeerRelay(ctx context.Context, a *attempt, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
+	if cnt != nil {
+		defer cnt.finish()
+	}
+	w, err := r.dialPeerRelayWinner(ctx, c, vni, bindToken, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
+	if err != nil {
+		r.dbg("probe peer-relay %s: %v", c.Host, err)
+		return
+	}
+	if run.chosen.Load() != nil {
+		_ = w.rw.Close()
+		return
+	}
+	run.mu.Lock()
+	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
+		run.mu.Unlock()
+		_ = w.rw.Close()
+		return
+	}
+	a.w.Store(w)
+	run.mu.Unlock()
+	ch <- w
+}
+
+func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
+	if (r.relayQUICTransport() == nil && r.dialFn == nil) || tlsx == nil {
+		return nil, errors.New("no transport")
+	}
+	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	if err != nil {
+		return nil, err
+	}
+	ap, ok := geneve.UDPAddrPort(addr)
+	if !ok {
+		return nil, errors.New("invalid relay address")
+	}
+	if r.dialFn == nil {
+		if err := r.bindGeneve(ctx, addr, vni, bindToken); err != nil {
+			return nil, err
+		}
+	}
+	gaddr := geneve.NewAddr(ap, vni)
+	dialStart := time.Now()
+	var qconn *quic.Conn
+	if r.dialFn != nil {
+		qconn, err = r.dialFn(ctx, gaddr, tlsx, relayQUICConfig())
+	} else {
+		qconn, err = r.dialRelayQUIC(ctx, gaddr, tlsx, relayQUICConfig(), allow0RTT)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if onConn != nil {
+		onConn(qconn)
+	}
+	rtt := time.Since(dialStart)
+	qc := qconn
+	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
+	if err != nil {
+		_ = qconn.CloseWithError(0, "")
+		if qc != qconn {
+			_ = qc.CloseWithError(0, "")
+		}
+		return nil, err
+	}
+	return &winner{kind: "peer-relay", rw: pipe, rtt: rtt}, nil
+}
+
+// peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports
+// whether it is worth attempting at all. A host candidate uses the short LAN
+// timeout: a same-LAN R answers in milliseconds, so waiting the full 4s WAN
+// timeout per candidate only stalls the route. A blind srflx dial is skipped
+// (ok=false) when it cannot plausibly land: the caller has no srflx of its own,
+// is not on R's subnet, and R advertises no public IP (its host IP is not one of
+// its srflx IPs) — an unreachable cone-NAT relay then fails fast instead of
+// stalling ~4.4s. Everything else keeps the standard candidate timeout.
+func peerRelayTargetTimeout(callerSrflx *proto.Candidate, offerCands []proto.Candidate, c proto.Candidate) (time.Duration, bool) {
+	switch c.Type {
+	case "host":
+		if isPublicCandidate(c) {
+			return candidateDialTimeout, true
+		}
+		return lanDialTimeout, true
+	case "srflx":
+		if isIPv6Candidate(c) {
+			return candidateDialTimeout, true
+		}
+		if callerSrflx == nil && !isLocalCandidate(netiface.List(), c) && !relayHasPublicIP(offerCands) {
+			return 0, false
+		}
+	}
+	return candidateDialTimeout, true
+}
+
+// relayHasPublicIP reports whether R advertises a public mapping: a srflx
+// candidate whose IP also appears as one of R's host candidates, so R sits on a
+// public address rather than behind a NAT and a blind srflx dial toward it can
+// still land.
+func relayHasPublicIP(cands []proto.Candidate) bool {
+	hosts := map[string]bool{}
+	for _, h := range cands {
+		if h.Type == "host" {
+			hosts[h.Host] = true
+		}
+	}
+	for _, s := range cands {
+		if s.Type == "srflx" && hosts[s.Host] {
+			return true
+		}
+	}
+	return false
+}
