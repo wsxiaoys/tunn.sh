@@ -100,6 +100,17 @@ hop, so the hop authenticates with whatever key the controller machine happens t
 have (`Permission denied (publickey)` on a machine with its own identity). Hand the
 key to the hop explicitly, as above.
 
+Each run's node also presents a **fresh SSH host key** — it lives in the ephemeral
+DataDir (`~/.local/share/tunn.sh/host_ed25519`), which a hosted runner throws away —
+so a controller that remembers the previous run hits `Host key verification failed`.
+`StrictHostKeyChecking=accept-new` is not enough: it accepts a host it has never seen
+but refuses a *changed* key. Drop the stale entry before dialling, or persist the
+node's DataDir if a stable host key matters:
+
+```sh
+ssh-keygen -f ~/.ssh/known_hosts -R ci-ubuntu
+```
+
 ## Reusing it in another workflow
 
 A job becomes an in-room node in four steps — this is the whole recipe, and it is what
@@ -134,7 +145,10 @@ node name are room-side and keyed by the SSH identity key.
   human-minted invite per run; that is a new requirement, not something this harness
   can fix.
 - **Ephemeral by construction**: the node disappears with the job; anything that must
-  outlive it has to be pushed as an artifact.
+  outlive it has to be pushed as an artifact. The node's **SSH host key** is ephemeral
+  too (DataDir `~/.local/share/tunn.sh/host_ed25519`), so each run presents a new one —
+  the controller must drop the stale `known_hosts` entry (`ssh-keygen -R <node>`) or
+  pin nothing; membership and the node *name* are unaffected, they are room-side.
 - **Revocation**: select the node in the room TUI → `d revoke`, then authorize a new
   public key. Nothing about a revoked key is cached room-side.
 - **Platform facts measured on these runners** (they matter for a node in CI, and for
