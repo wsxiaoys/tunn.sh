@@ -101,8 +101,11 @@ func ssh443Proxy(cfg Config) (string, bool) {
 }
 
 // probeRelay22 reports whether a direct TCP :22 connect to the relay succeeds
-// within the probe timeout.
-func probeRelay22(relay string) bool {
+// within the probe timeout. It is a var so tests can stub reachability without
+// waiting for real TCP timeouts.
+var probeRelay22 = defaultProbeRelay22
+
+func defaultProbeRelay22(relay string) bool {
 	host, port := splitRelay(relay)
 	if port == "" {
 		port = "22"

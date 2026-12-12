@@ -58,12 +58,13 @@ type RelayTransport interface {
 // target directly.
 type resumeFallbackTransport interface{ SetResumeFallback(bool) }
 
-// stalePoolRetirer is implemented by a RelayTransport backed by a shared
-// RelayPool (RelayClient). Calling RetireStalePool retires this transport's
-// cached connection if it predates the current detach cutoff without cancelling
-// in-flight dials or touching other pool keys, so a resume redial after a
-// network switch dials fresh instead of stalling on a half-open TCP socket
-// while concurrent reconnects coalesce onto one fresh dial.
+// stalePoolRetirer is implemented by RelayClient (to retire its cached
+// RelayPool connection if it predates the current detach cutoff without
+// cancelling in-flight dials or touching other pool keys, so a resume redial
+// after a network switch dials fresh instead of stalling on a half-open TCP
+// socket while concurrent reconnects coalesce onto one fresh dial) and by
+// sshCLI (to re-evaluate :22 vs :443 ProxyCommand reachability on roam and
+// tear down any stale ControlMaster when the transport mode changes).
 type stalePoolRetirer interface{ RetireStalePool(before time.Time) }
 
 // DiagTransport is the optional relay-side capability the diagnostic runner
@@ -134,8 +135,12 @@ type sshCLI struct {
 
 	// proxyCmd, when set, is an ssh ProxyCommand that tunnels every relay ssh
 	// through the relay's :443 SSH-over-HTTPS endpoint (a network that blocks
-	// outbound :22). Empty means a direct TCP connection to the relay.
-	proxyCmd string
+	// outbound :22). Empty means a direct TCP connection to the relay. Guarded
+	// by proxyMu so resume roaming can re-evaluate :22 reachability across
+	// network changes without racing baseArgs/DialRelay.
+	proxyMu            sync.Mutex
+	proxyCmd           string
+	resetControlMaster bool
 
 	// resumeFallback is set by the runner when the node supports resume: the
 	// fallback stream is then marked to open the resume stream kind and offered
@@ -161,6 +166,31 @@ func (t *sshCLI) readinessTimeout() time.Duration {
 
 // SetResumeFallback implements resumeFallbackTransport.
 func (t *sshCLI) SetResumeFallback(v bool) { t.resumeFallback.Store(v) }
+
+// RetireStalePool implements stalePoolRetirer: on a transport drop / network
+// roam, re-evaluate whether :22 is reachable or the :443 ProxyCommand is
+// needed, and mark any existing ControlMaster for teardown if the mode changed.
+func (t *sshCLI) RetireStalePool(time.Time) {
+	t.refreshProxyCmd()
+}
+
+func (t *sshCLI) currentProxyCmd() string {
+	t.proxyMu.Lock()
+	pc := t.proxyCmd
+	t.proxyMu.Unlock()
+	return pc
+}
+
+func (t *sshCLI) refreshProxyCmd() string {
+	pc, _ := ssh443Proxy(Config{Relay: t.relay, SSH: t.sshCmd})
+	t.proxyMu.Lock()
+	if pc != t.proxyCmd {
+		t.proxyCmd = pc
+		t.resetControlMaster = true
+	}
+	t.proxyMu.Unlock()
+	return pc
+}
 
 // newSSHCLI builds the desktop transport from a Config.
 func newSSHCLI(cfg Config, port string) *sshCLI {
@@ -347,8 +377,8 @@ func (t *sshCLI) baseArgsFor(goos string, batch bool) []string {
 			"-o", "ControlPersist=300",
 		)
 	}
-	if t.proxyCmd != "" {
-		args = append(args, "-o", "ProxyCommand="+t.proxyCmd)
+	if pc := t.currentProxyCmd(); pc != "" {
+		args = append(args, "-o", "ProxyCommand="+pc)
 	} else {
 		args = append(args, "-o", "ProxyCommand=none")
 	}
@@ -396,6 +426,11 @@ func (t *sshCLI) ensureControlMasterFor(goos string, ctx context.Context) {
 		if len(t.sshCmd) == 0 {
 			return
 		}
+		t.proxyMu.Lock()
+		forceReset := t.resetControlMaster
+		t.resetControlMaster = false
+		t.proxyMu.Unlock()
+
 		ctrlPath := t.controlPath()
 		host, port := splitRelay(t.relay)
 		run := func(op string) error {
@@ -411,6 +446,10 @@ func (t *sshCLI) ensureControlMasterFor(goos string, ctx context.Context) {
 			cmd := exec.CommandContext(pctx, t.sshCmd[0], args...)
 			cmd.Env = env.SubprocessEnv()
 			return cmd.Run()
+		}
+		if forceReset {
+			_ = run("exit")
+			return
 		}
 		if err := run("check"); err != nil {
 			_ = run("exit")

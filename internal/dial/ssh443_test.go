@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 
@@ -329,5 +331,64 @@ func TestDialSSH443ModePrefs(t *testing.T) {
 	t.Setenv(dialSSH443Env, "auto")
 	if got := dialSSH443Mode(); got != "auto" {
 		t.Fatalf("ssh_443=true, env=auto = %q, want auto", got)
+	}
+}
+
+// TestSSH443CLIRefreshesProxyOnRoam verifies that a desktop sshCLI initialized
+// when :22 is reachable starts direct (ProxyCommand=none), and after roaming to
+// a :22-unreachable network (RetireStalePool) refreshes its ProxyCommand to use
+// :443 — and switches back to direct when :22 becomes reachable again.
+func TestSSH443CLIRefreshesProxyOnRoam(t *testing.T) {
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
+
+	var reachable22 atomic.Bool
+	reachable22.Store(true)
+	origProbe := probeRelay22
+	probeRelay22 = func(string) bool { return reachable22.Load() }
+	t.Cleanup(func() { probeRelay22 = origProbe })
+
+	cli := newSSHCLI(Config{
+		Relay:  "tunn.sh",
+		Target: "gpu.tunn",
+		SSH:    []string{"ssh", "-i", "/keys/caller"},
+	}, "22")
+
+	// Initially :22 is reachable -> direct (ProxyCommand=none).
+	if args := cli.baseArgs(false); !slices.Contains(args, "ProxyCommand=none") {
+		t.Fatalf("initial baseArgs = %v, want ProxyCommand=none", args)
+	}
+	if args := cli.relayArgs(); !slices.Contains(args, "ProxyCommand=none") {
+		t.Fatalf("initial relayArgs = %v, want ProxyCommand=none", args)
+	}
+
+	// Roam to a :443-only network where :22 is unreachable.
+	reachable22.Store(false)
+	retirer, ok := any(cli).(stalePoolRetirer)
+	if !ok {
+		t.Fatal("sshCLI does not implement stalePoolRetirer")
+	}
+	retirer.RetireStalePool(time.Now())
+
+	hasProxy := func(args []string) bool {
+		return slices.ContainsFunc(args, func(s string) bool {
+			return strings.HasPrefix(s, "ProxyCommand=") && strings.Contains(s, "_ssh443") && strings.Contains(s, "wss://tunn.sh:443")
+		})
+	}
+	if args := cli.baseArgs(false); !hasProxy(args) {
+		t.Fatalf("post-roam baseArgs = %v, want :443 ProxyCommand", args)
+	}
+	if args := cli.relayArgs(); !hasProxy(args) {
+		t.Fatalf("post-roam relayArgs = %v, want :443 ProxyCommand", args)
+	}
+
+	// Roam back to a network where :22 is reachable again.
+	reachable22.Store(true)
+	retirer.RetireStalePool(time.Now())
+	if args := cli.baseArgs(false); !slices.Contains(args, "ProxyCommand=none") {
+		t.Fatalf("restored baseArgs = %v, want ProxyCommand=none", args)
+	}
+	if args := cli.relayArgs(); !slices.Contains(args, "ProxyCommand=none") {
+		t.Fatalf("restored relayArgs = %v, want ProxyCommand=none", args)
 	}
 }
