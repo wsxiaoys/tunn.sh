@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -124,7 +125,11 @@ void main() {
       identity: recipientIdentity,
       paired: true,
     );
-    final controller = RoomController(repository, FakeRoomClient(info: parsed));
+    final controller = RoomController(
+      repository,
+      FakeRoomClient(info: parsed),
+      agentsDecoder: const CryptoRoomAgentsDecoder(),
+    );
     await controller.init();
 
     await tester.pumpWidget(wrap(controller));
@@ -172,7 +177,11 @@ void main() {
       identity: recipientIdentity,
       paired: true,
     );
-    final controller = RoomController(repository, FakeRoomClient(info: parsed));
+    final controller = RoomController(
+      repository,
+      FakeRoomClient(info: parsed),
+      agentsDecoder: const CryptoRoomAgentsDecoder(),
+    );
     await controller.init();
 
     await tester.pumpWidget(wrap(controller));

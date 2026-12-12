@@ -18,8 +18,8 @@ import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
-import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -280,7 +280,11 @@ void main() {
         identity: id,
         paired: paired,
       );
-      final roomController = RoomController(repo, FakeRoomClient(info: room));
+      final roomController = RoomController(
+        repo,
+        FakeRoomClient(info: room),
+        agentsDecoder: const CryptoRoomAgentsDecoder(),
+      );
       final pushService = FakePushService(
         status: status,
         permissionResult: permissionResult,
@@ -313,6 +317,7 @@ void main() {
         pushService: pushService,
         relayClient: relayClient,
         roomController: roomController,
+        agentsDecoder: const CryptoRoomAgentsDecoder(),
       );
       addTearDown(() {
         pushController.dispose();
@@ -821,7 +826,10 @@ void main() {
             ),
           ],
         );
-        final decodedRoom = rawRoom.withDecodedAgents(identity);
+        final decodedRoom = rawRoom.withDecodedAgents(
+          identity,
+          decoder: const CryptoRoomAgentsDecoder(),
+        );
         expect(
           decodedRoom.nodes
               .firstWhere((n) => n.name == 'node-no-blob')

@@ -8,7 +8,7 @@ import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/push/domain/push_keychain_material.dart';
-import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
@@ -176,7 +176,10 @@ void main() {
           );
           expect(identitySeed32(identity), seed, reason: '$label seed');
           expect(
-            deriveX25519PrivHex(identity),
+            deriveX25519PrivHex(
+              identity,
+              decoder: const CryptoRoomAgentsDecoder(),
+            ),
             map['x25519_priv_unclamped'],
             reason: '$label x25519_priv_unclamped',
           );
@@ -284,7 +287,10 @@ void main() {
       });
 
       expect(info.nodes.single.agents, isEmpty);
-      final decoded = info.withDecodedAgents(identity);
+      final decoded = info.withDecodedAgents(
+        identity,
+        decoder: const CryptoRoomAgentsDecoder(),
+      );
       expect(decoded.nodes.single.agents, hasLength(1));
       expect(decoded.nodes.single.agents.single.title, 'fix bug');
     });
@@ -397,7 +403,17 @@ void main() {
 
         expect(info.nodes.single.agentsBlob, isNull);
         expect(info.nodes.single.agents, isEmpty);
-        expect(info.withDecodedAgents(identity).nodes.single.agents, isEmpty);
+        expect(
+          info
+              .withDecodedAgents(
+                identity,
+                decoder: const CryptoRoomAgentsDecoder(),
+              )
+              .nodes
+              .single
+              .agents,
+          isEmpty,
+        );
       },
     );
   });

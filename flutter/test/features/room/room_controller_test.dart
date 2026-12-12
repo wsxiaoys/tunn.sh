@@ -7,7 +7,7 @@ import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -73,7 +73,11 @@ void main() {
     InMemoryRoomRepository repository,
     FakeRoomClient client,
   ) {
-    return RoomController(repository, client);
+    return RoomController(
+      repository,
+      client,
+      agentsDecoder: const CryptoRoomAgentsDecoder(),
+    );
   }
 
   test('a fresh install generates a key and shows onboarding', () async {

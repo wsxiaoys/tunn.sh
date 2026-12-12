@@ -42,6 +42,7 @@ import 'package:tunn_app/features/room/data/native_room_watch.dart';
 import 'package:tunn_app/features/room/data/netcheck_probe.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/ping_probe.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
@@ -122,6 +123,7 @@ void main() {
     // fails loudly rather than falling back to a cold SSH handshake.
     NativeRoomClient(),
     pairingClient: SocketPairingClient(),
+    agentsDecoder: const CryptoRoomAgentsDecoder(),
   );
   final pushService = PigeonPushService();
   final pushRelayClient = NativePushRelayClient();
@@ -130,6 +132,7 @@ void main() {
     relayClient: pushRelayClient,
     roomController: roomController,
     latencyTracker: latencyTracker,
+    agentsDecoder: const CryptoRoomAgentsDecoder(),
   );
   liveActivityController = LiveActivityController(
     pushService: pushService,

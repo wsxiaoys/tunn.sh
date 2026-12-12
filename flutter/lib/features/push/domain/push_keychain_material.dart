@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
@@ -11,8 +11,11 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 /// Matches the shared Keychain contract read by the iOS NotificationService
 /// extension (`PushKeychainStore`). Returns null if the identity cannot be
 /// parsed as an Ed25519 key.
-String? deriveX25519PrivHex(RoomIdentity identity) {
-  final seed = identitySeed32(identity);
+String? deriveX25519PrivHex(
+  RoomIdentity identity, {
+  required RoomAgentsDecoder decoder,
+}) {
+  final seed = decoder.identitySeed32(identity);
   if (seed == null || seed.length != 32) {
     return null;
   }

@@ -6,6 +6,8 @@ import 'package:tunn_app/features/demo/presentation/demo_terminal_page.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
+import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import '../../support/test_doubles.dart';
@@ -48,7 +50,11 @@ void main() {
         home: DemoTerminalPage(
           themeController: themeController,
           // Throws on any use: the demo must never route a connect through it.
-          sshRepository: NoNetworkTerminalRepository(),
+          terminalRepository: DemoSshTerminalRepository(
+            fallback: NoNetworkTerminalRepository(),
+          ),
+          sftpRepository: const DemoSftpRepository(),
+          target: demoRoomTarget,
         ),
       ),
     );
@@ -64,7 +70,14 @@ void main() {
   testWidgets('the demo terminal answers a typed command', (tester) async {
     final themeController = await loadedThemeController();
     await tester.pumpWidget(
-      MaterialApp(home: DemoTerminalPage(themeController: themeController)),
+      MaterialApp(
+        home: DemoTerminalPage(
+          themeController: themeController,
+          terminalRepository: DemoSshTerminalRepository(),
+          sftpRepository: const DemoSftpRepository(),
+          target: demoRoomTarget,
+        ),
+      ),
     );
     await settleDemo(tester);
 
@@ -95,7 +108,12 @@ void main() {
             palette: AppPalette.catppuccin,
             onOpenDemo: () => Navigator.of(context).push(
               MaterialPageRoute<void>(
-                builder: (_) => DemoTerminalPage(themeController: themeController),
+                builder: (_) => DemoTerminalPage(
+                  themeController: themeController,
+                  terminalRepository: DemoSshTerminalRepository(),
+                  sftpRepository: const DemoSftpRepository(),
+                  target: demoRoomTarget,
+                ),
               ),
             ),
           ),

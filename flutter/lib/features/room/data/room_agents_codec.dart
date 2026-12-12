@@ -4,13 +4,16 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+
+export 'package:tunn_app/features/room/domain/room_agents_decoder.dart'
+    show RoomAgentsDecoder, parseEd25519HostKey;
 
 const int _maxAgents = 32;
 const int _maxFieldBytes = 120;
 const int _maxSinceBytes = 64;
-const String _ed25519KeyType = 'ssh-ed25519';
 const String _payloadAgentsKey = 'agents';
 
 /// RFC3339 shape matching Go's `time.RFC3339` layout: uppercase `T`, a
@@ -21,9 +24,33 @@ final RegExp _rfc3339Pattern = RegExp(
   r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$',
 );
 
+/// Concrete [RoomAgentsDecoder] backed by `dartssh2` and `pinenacl`.
+class CryptoRoomAgentsDecoder implements RoomAgentsDecoder {
+  const CryptoRoomAgentsDecoder();
+
+  @override
+  Uint8List? identitySeed32(RoomIdentity identity) =>
+      _identitySeed32(identity);
+
+  @override
+  List<RoomAgent>? tryOpenRoomAgentsBlob({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required Uint8List recipientSeed,
+  }) => _tryOpenRoomAgentsBlob(
+    blob: blob,
+    roomId: roomId,
+    hostKey: hostKey,
+    recipientSeed: recipientSeed,
+  );
+}
+
 /// Extracts the 32-byte Ed25519 seed from [identity]'s unencrypted OpenSSH
 /// private key PEM, or null if the PEM cannot be parsed as an Ed25519 key.
-Uint8List? identitySeed32(RoomIdentity identity) {
+Uint8List? identitySeed32(RoomIdentity identity) => _identitySeed32(identity);
+
+Uint8List? _identitySeed32(RoomIdentity identity) {
   try {
     final pairs = SSHKeyPair.fromPem(identity.privateKeyPem);
     if (pairs.isEmpty) return null;
@@ -37,39 +64,6 @@ Uint8List? identitySeed32(RoomIdentity identity) {
   }
 }
 
-/// Parses an OpenSSH `authorized_keys` line (`ssh-ed25519 <base64> [comment]`)
-/// into its raw 32-byte Ed25519 public key, or null on any format error.
-Uint8List? parseEd25519HostKey(String hostKey) {
-  final parts = hostKey.trim().split(RegExp(r'\s+'));
-  if (parts.length < 2 || parts[0] != _ed25519KeyType) {
-    return null;
-  }
-  final Uint8List wire;
-  try {
-    wire = base64Decode(parts[1]);
-  } catch (_) {
-    return null;
-  }
-  // OpenSSH wire blob: uint32(11) || "ssh-ed25519" || uint32(32) || pub(32).
-  if (wire.length != 4 + 11 + 4 + 32) {
-    return null;
-  }
-  final view = ByteData.sublistView(wire);
-  if (view.getUint32(0) != 11) {
-    return null;
-  }
-  final keyTypeBytes = ascii.encode(_ed25519KeyType);
-  for (var i = 0; i < 11; i++) {
-    if (wire[4 + i] != keyTypeBytes[i]) {
-      return null;
-    }
-  }
-  if (view.getUint32(15) != 32) {
-    return null;
-  }
-  return Uint8List.fromList(wire.sublist(19, 51));
-}
-
 /// Verifies, unseals, decrypts, and validates a node's sealed [RoomAgentsBlob].
 ///
 /// Returns `null` on any signature, key-unseal, decryption, or outer JSON
@@ -78,6 +72,18 @@ Uint8List? parseEd25519HostKey(String hostKey) {
 /// decrypted, entries are validated individually (at most 32 entries; invalid
 /// entries are dropped while valid ones are kept).
 List<RoomAgent>? tryOpenRoomAgentsBlob({
+  required RoomAgentsBlob blob,
+  required String roomId,
+  required String hostKey,
+  required Uint8List recipientSeed,
+}) => _tryOpenRoomAgentsBlob(
+  blob: blob,
+  roomId: roomId,
+  hostKey: hostKey,
+  recipientSeed: recipientSeed,
+);
+
+List<RoomAgent>? _tryOpenRoomAgentsBlob({
   required RoomAgentsBlob blob,
   required String roomId,
   required String hostKey,

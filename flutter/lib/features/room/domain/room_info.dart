@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 /// The tunn.sh room as `ssh tunn.sh info --json` reports it.
@@ -107,8 +107,11 @@ class RoomInfo {
   /// Any node whose blob fails verification/decryption or is not addressed to
   /// [identity] yields an empty agent list (fail closed). Nodes without a blob
   /// keep their existing [RoomNode.agents] (empty for JSON-parsed nodes).
-  RoomInfo withDecodedAgents(RoomIdentity identity) {
-    final seed = identitySeed32(identity);
+  RoomInfo withDecodedAgents(
+    RoomIdentity identity, {
+    required RoomAgentsDecoder decoder,
+  }) {
+    final seed = decoder.identitySeed32(identity);
     return RoomInfo(
       room: room,
       self: self,
@@ -116,18 +119,22 @@ class RoomInfo {
       nodes: [
         for (final node in nodes)
           if (node.agentsBlob != null)
-            _decodeNodeAgents(node, seed)
+            _decodeNodeAgents(node, seed, decoder)
           else
             node,
       ],
     );
   }
 
-  RoomNode _decodeNodeAgents(RoomNode node, Uint8List? seed) {
+  RoomNode _decodeNodeAgents(
+    RoomNode node,
+    Uint8List? seed,
+    RoomAgentsDecoder decoder,
+  ) {
     if (seed == null) {
       return node.withAgents(const <RoomAgent>[], verified: false);
     }
-    final decoded = tryOpenRoomAgentsBlob(
+    final decoded = decoder.tryOpenRoomAgentsBlob(
       blob: node.agentsBlob!,
       roomId: room,
       hostKey: node.hostKey,
@@ -157,8 +164,8 @@ class RoomInfo {
 /// `Agent`.
 ///
 /// It is never parsed straight from `info --json`: the relay carries the agent
-/// list sealed inside [RoomAgentsBlob], so instances are produced only by
-/// [openRoomAgentsBlob], after the blob has been verified and decrypted.
+/// list sealed inside [RoomAgentsBlob], so instances are produced only by a
+/// [RoomAgentsDecoder], after the blob has been verified and decrypted.
 class RoomAgent {
   const RoomAgent({
     required this.tab,

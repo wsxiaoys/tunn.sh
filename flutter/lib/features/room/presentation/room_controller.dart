@@ -6,6 +6,7 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/features/room/domain/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
+import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -44,6 +45,7 @@ class RoomController extends ChangeNotifier {
     this._repository,
     this._client, {
     this._pairingClient,
+    this._agentsDecoder,
     this._onUnpair,
     this._clock = DateTime.now,
     this._closedTabTombstoneTtl = const Duration(seconds: 10),
@@ -52,6 +54,7 @@ class RoomController extends ChangeNotifier {
   final RoomRepository _repository;
   final RoomClient _client;
   final PairingClient? _pairingClient;
+  final RoomAgentsDecoder? _agentsDecoder;
   Future<void> Function(RoomIdentity? identity, RelayConfig relay)? _onUnpair;
   final DateTime Function() _clock;
   final Duration _closedTabTombstoneTtl;
@@ -645,8 +648,9 @@ class RoomController extends ChangeNotifier {
 
   RoomInfo _decodeAgents(RoomInfo room) {
     final identity = _identity;
-    if (identity == null) return room;
-    return room.withDecodedAgents(identity);
+    final decoder = _agentsDecoder;
+    if (identity == null || decoder == null) return room;
+    return room.withDecodedAgents(identity, decoder: decoder);
   }
 
   Future<void> _pinRelayHostKeyIfNeeded(RoomInfo room) async {
