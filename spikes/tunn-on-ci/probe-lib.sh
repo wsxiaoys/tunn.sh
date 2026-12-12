@@ -74,8 +74,9 @@ write_ci_key() {
     ev_note "TUNN_CI_KEY_B64 is NOT set on this repository" \
       "The room-authorized half of this phase cannot run. This is the credential
 the probe is blocked on: a room member private key minted for the probe and
-authorized in the room TUI ([2] devices -> a for a device key, or [1] nodes -> i
-plus an approval for a node-only key). See spikes/tunn-on-ci/README.md."
+authorized in the room TUI ([1] nodes -> a for a node-only key, [2] devices -> a
+for a device key, or [1] nodes -> i plus an approval for an invite-based join).
+See spikes/tunn-on-ci/README.md."
     return 1
   fi
   chmod 700 "$RUNNER_TMP" 2>/dev/null || true
@@ -145,7 +146,7 @@ probe_phase_d() {
     "ssh-keygen -t ed25519 -N '' -C throwaway -f $RUNNER_TMP/throwaway -q; ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i $RUNNER_TMP/throwaway $RELAY info"
   ev "relay-only jump to an in-room node with a throwaway key (expect publickey refusal)" sh -c \
     "ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i $RUNNER_TMP/throwaway -J $RELAY laptop 'hostname'"
-  ev "pull the relay edge over UDP/QUIC signalling (throwaway key: expect an auth refusal, not a timeout)" sh -c \
+  ev "raw TCP probe of relay :443 (non-SSH/TLS port, not QUIC; expect banner error)" sh -c \
     "ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i $RUNNER_TMP/throwaway -p 443 $RELAY info"
 
   probe_dl_vs_installer
@@ -180,7 +181,20 @@ probe_phase_a() {
     ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i "$CI_KEY" "$RELAY" info
   ev "room info --json over the relay" \
     ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i "$CI_KEY" "$RELAY" info --json
-  ev "run a command on an in-room node over the relay-only -J path" \
+  ev "relay-only jump to an in-room node with explicit ProxyCommand key (corrected -J path)" \
+    ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i "$CI_KEY" \
+      -o "ProxyCommand=ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i $CI_KEY -W %h:%p $RELAY" \
+      laptop 'hostname; id; uname -srm'
+  ev "raw single-hop relay forward (-W laptop:22) with explicit key" \
+    ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i "$CI_KEY" -W laptop:22 "$RELAY"
+  ev_note "naive \`-J\` on a bare runner is a harness artifact" \
+    "OpenSSH \`-J\` / ProxyJump does NOT forward \`-i\` or \`-o\` to the jump hop;
+it spawns a bare \`ssh -F /dev/null -W '[target]:22' tunn.sh\`. On a hosted
+runner with an empty \`~/.ssh\`, the hop offers no identity and fails at the
+relay's userauth (\`Permission denied (publickey)\`), masking the room-layer
+result. The ProxyCommand and \`-W\` commands above hand the key to the hop
+explicitly; the naive \`-J\` form is kept below only to document that artifact."
+  ev "naive -J path (harness artifact: fails at jump-hop userauth, not at the room)" \
     ssh -F /dev/null $SSHOPTS -o IdentitiesOnly=yes -i "$CI_KEY" -J "$RELAY" laptop 'hostname; id; uname -srm'
   ev_note "the card's literal command \`ssh -J tunn.sh info\`" \
     "With -J, OpenSSH parses \`info\` as the TARGET host, not as a relay-side
@@ -225,10 +239,10 @@ probe_phase_c() {
 
   mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
   if [ -n "${TUNN_CI_NODE_STATE_B64:-}" ]; then
-    ev "restore the node state tarball from the secret" sh -c \
-      "printf '%s' \"\$TUNN_CI_NODE_STATE_B64\" | base64 --decode >\"$RUNNER_TMP/state.tgz\" 2>/dev/null || printf '%s' \"\$TUNN_CI_NODE_STATE_B64\" | base64 -D >\"$RUNNER_TMP/state.tgz\"; mkdir -p \"\$HOME/.local/state/tunn.sh\"; tar xzf \"$RUNNER_TMP/state.tgz\" -C \"\$HOME/.local/state/tunn.sh\"; ls -l \"\$HOME/.local/state/tunn.sh\""
+    ev "restore the node data dir (~/.local/share/tunn.sh, host_ed25519) from the secret" sh -c \
+      "printf '%s' \"\$TUNN_CI_NODE_STATE_B64\" | base64 --decode >\"$RUNNER_TMP/state.tgz\" 2>/dev/null || printf '%s' \"\$TUNN_CI_NODE_STATE_B64\" | base64 -D >\"$RUNNER_TMP/state.tgz\"; mkdir -p \"\$HOME/.local/share/tunn.sh\"; tar xzf \"$RUNNER_TMP/state.tgz\" -C \"\$HOME/.local/share/tunn.sh\"; ls -l \"\$HOME/.local/share/tunn.sh\""
   else
-    ev_note "no node state secret" "TUNN_CI_NODE_STATE_B64 is unset: only the key identity is being restored."
+    ev_note "no node data-dir secret" "TUNN_CI_NODE_STATE_B64 is unset: only the key identity is being restored."
   fi
 
   write_ci_key || return 0
