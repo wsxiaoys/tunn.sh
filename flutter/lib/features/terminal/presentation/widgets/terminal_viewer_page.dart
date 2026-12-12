@@ -11,6 +11,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dar
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 
 /// Opens [TerminalFileViewerPage] as a standalone full-screen route.
 ///
@@ -30,9 +31,11 @@ Future<bool> showTerminalFileViewer({
   FutureOr<bool> Function(String prompt, int commentCount)? onSendComments,
   ValueChanged<List<TerminalInlineComment>>? onCommentsChanged,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
+  Alignment Function()? floatTargetAlignment,
 }) async {
   final result = await Navigator.of(context).push<bool>(
-    MaterialPageRoute<bool>(
+    TerminalFloatablePageRoute<bool>(
+      floatTargetAlignment: floatTargetAlignment,
       builder: (_) => TerminalFileViewerPage(
         session: session,
         palette: palette,
@@ -231,7 +234,7 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
         floatedAt: DateTime.now(),
       ),
     );
-    _pop();
+    TerminalFloatablePageRoute.popAsFloat<bool>(context, result: false);
   }
 
   @override
@@ -351,11 +354,13 @@ Future<bool> showTerminalDiffViewer({
   FutureOr<bool> Function(String prompt, int commentCount)? onSendComments,
   ValueChanged<List<TerminalInlineComment>>? onCommentsChanged,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
+  Alignment Function()? floatTargetAlignment,
 }) async {
   final resolvedRelative =
       relativePath ?? _relativePathFromRepo(path: path, repo: repo);
   final result = await Navigator.of(context).push<bool>(
-    MaterialPageRoute<bool>(
+    TerminalFloatablePageRoute<bool>(
+      floatTargetAlignment: floatTargetAlignment,
       builder: (_) => TerminalDiffViewerPage(
         session: session,
         palette: palette,
@@ -572,7 +577,7 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
         floatedAt: DateTime.now(),
       ),
     );
-    _pop();
+    TerminalFloatablePageRoute.popAsFloat<bool>(context, result: false);
   }
 
   @override

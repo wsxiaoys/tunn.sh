@@ -42,6 +42,7 @@ Future<void> showTerminalFilesPanel({
   void Function(String itemId, List<TerminalInlineComment> comments)?
   onCommentsChanged,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
+  Alignment Function()? floatTargetAlignment,
 }) {
   Widget buildPanel({ScrollController? scrollController}) => TerminalFilesPanel(
     session: session,
@@ -55,6 +56,7 @@ Future<void> showTerminalFilesPanel({
     onSendComments: onSendComments,
     onCommentsChanged: onCommentsChanged,
     onFloatItem: onFloatItem,
+    floatTargetAlignment: floatTargetAlignment,
   );
 
   final wide = MediaQuery.sizeOf(context).width >= filesPanelDrawerBreakpoint;
@@ -119,6 +121,7 @@ class TerminalFilesPanel extends StatefulWidget {
     this.onSendComments,
     this.onCommentsChanged,
     this.onFloatItem,
+    this.floatTargetAlignment,
     super.key,
   });
 
@@ -158,6 +161,10 @@ class TerminalFilesPanel extends StatefulWidget {
   /// Minimizes a standalone file or diff viewer opened from this panel into an
   /// edge-docked floating window.
   final ValueChanged<TerminalFloatingItem>? onFloatItem;
+
+  /// Resolves the floating dock target alignment for shrink-to-float viewer
+  /// pops.
+  final Alignment Function()? floatTargetAlignment;
 
   @override
   State<TerminalFilesPanel> createState() => _TerminalFilesPanelState();
@@ -220,6 +227,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
               comments,
             ),
       onFloatItem: widget.onFloatItem,
+      floatTargetAlignment: widget.floatTargetAlignment,
     );
     if (inserted && mounted) {
       _close();
@@ -261,6 +269,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
               comments,
             ),
       onFloatItem: widget.onFloatItem,
+      floatTargetAlignment: widget.floatTargetAlignment,
     );
     if (inserted && mounted) {
       _close();
