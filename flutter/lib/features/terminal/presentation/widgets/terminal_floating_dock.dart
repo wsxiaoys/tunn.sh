@@ -135,20 +135,22 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
     return _dismissHitRect(viewport).contains(center);
   }
 
-  double _fractionForTop({
-    required double top,
-    required Size viewport,
-    required TerminalFloatingDockEdge edge,
-    required double itemHeight,
-  }) {
-    final bottomMargin = _bottomMarginFor(edge);
-    final trackSpan = math.max(
+  double _baseTrackSpan(Size viewport, double itemHeight) {
+    return math.max(
       0.0,
       viewport.height -
           TerminalFloatingDock.topMargin -
-          bottomMargin -
+          TerminalFloatingDock.defaultBottomMargin -
           itemHeight,
     );
+  }
+
+  double _fractionForTop({
+    required double top,
+    required Size viewport,
+    required double itemHeight,
+  }) {
+    final trackSpan = _baseTrackSpan(viewport, itemHeight);
     if (trackSpan <= 0) {
       return 0.0;
     }
@@ -242,7 +244,6 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
         final nextFraction = _fractionForTop(
           top: current.dy,
           viewport: viewport,
-          edge: widget.edge,
           itemHeight: activeHeight,
         );
         widget.onDockPositionChanged(widget.edge, nextFraction);
@@ -257,7 +258,6 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
       final nextFraction = _fractionForTop(
         top: current.dy,
         viewport: viewport,
-        edge: nextEdge,
         itemHeight: activeHeight,
       );
       widget.onDockPositionChanged(nextEdge, nextFraction);
@@ -285,7 +285,6 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
       final nextFraction = _fractionForTop(
         top: current.dy,
         viewport: viewport,
-        edge: nextEdge,
         itemHeight: activeHeight,
       );
       widget.onDockPositionChanged(nextEdge, nextFraction);
@@ -300,7 +299,6 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
     final nextFraction = _fractionForTop(
       top: current.dy,
       viewport: viewport,
-      edge: nextEdge,
       itemHeight: activeHeight,
     );
     widget.onDockPositionChanged(nextEdge, nextFraction);
@@ -365,12 +363,10 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
             ? TerminalFloatingDock.handleHeight
             : effectiveCardHeight;
 
-        final trackSpan = math.max(
-          0.0,
-          viewport.height -
-              TerminalFloatingDock.topMargin -
-              bottomMargin -
-              activeHeight,
+        final baseTrackSpan = _baseTrackSpan(viewport, activeHeight);
+        final maxDockedTop = math.max(
+          TerminalFloatingDock.topMargin,
+          viewport.height - bottomMargin - activeHeight,
         );
         final double dockedLeft;
         if (widget.tucked) {
@@ -387,9 +383,10 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
                       rowWidth,
                 );
         }
-        final dockedTop =
+        final desiredTop =
             TerminalFloatingDock.topMargin +
-            widget.verticalFraction.clamp(0.0, 1.0) * trackSpan;
+            widget.verticalFraction.clamp(0.0, 1.0) * baseTrackSpan;
+        final dockedTop = math.min(desiredTop, maxDockedTop);
 
         final effectiveLeft = _dragging && _dragOffset != null
             ? _dragOffset!.dx
