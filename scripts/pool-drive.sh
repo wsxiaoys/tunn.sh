@@ -89,8 +89,12 @@ doc_gets() {
   stub_stats | tr -d ' \n' | grep -o '"document_gets":[0-9]*' | grep -o '[0-9]*' | head -1
 }
 webview_count() {
+  # The count is not at the start of the line — `dumpsys meminfo` prints
+  # "Death Recipients: 2   WebViews: 1" — so anchoring the match at ^ returned
+  # an empty string and every WebViews assertion passed or failed vacuously
+  # (run 49026806234: A4 "expected '1', got ''").
   adb shell dumpsys meminfo "$APP_ID" 2>/dev/null | tr -d '\r' \
-    | sed -n 's/^ *WebViews: *#\? *\([0-9][0-9]*\).*/\1/p' | head -1
+    | sed -n 's/.*WebViews: *#\? *\([0-9][0-9]*\).*/\1/p' | head -1
 }
 # The app writes NO prefs file on Android: `find /data /sdcard /storage -name
 # prefs.json` is empty even with the app paired and running, so an enrolment
@@ -365,14 +369,20 @@ a2_node_switch() {
 
 a3_tab_switch() {
   note "assertion 3 — zero reload on tab switch"
-  local before after
+  local before after switched=0
   before="$(doc_gets)"
-  # The terminal's tab strip: open the tab selector, pick another tab, come back.
-  tap_text "new tab" 6 >/dev/null 2>&1 || press KEYCODE_TAB
+  # Switch away and back. If the app offers no tab affordance the assertion
+  # cannot be established, and an unestablished assertion FAILS the run rather
+  # than passing because nothing happened.
+  if tap_text "new tab" 6 >/dev/null 2>&1; then switched=1; fi
   sleep 6
   screenshot 07-other-tab
-  tap_text "new tab" 6 >/dev/null 2>&1 || press KEYCODE_TAB
-  sleep 12
+  if [ "$switched" = 1 ] && tap_text "new tab" 6 >/dev/null 2>&1; then
+    sleep 12
+  else
+    bad "A3: no tab affordance ('new tab') in the terminal page, so the tab switch could not be driven"
+    return 1
+  fi
   after="$(doc_gets)"
   expect_eq "A3 document GETs across a tab switch" "$before" "$after"
 }
