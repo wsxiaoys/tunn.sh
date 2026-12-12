@@ -51,9 +51,10 @@ name: android-pool
 #     -d 'https://tunn.sh/app#t=…' -n sh.tunn.app/.MainActivity"
 #   # …and approve the fingerprint the TUI shows with `y`.
 #
-# The driver waits for that enrolment (polling the app's own prefs.json) and
-# fails loudly if it does not happen — an unpaired run must never be able to
-# report a green "the pool is fine".
+# The driver waits for that enrolment (looking for the app's own Room page,
+# "you are <device>" plus this node, in the accessibility tree — the app writes
+# no prefs file on Android) and fails loudly if it does not happen — an unpaired
+# run must never be able to report a green "the pool is fine".
 
 on:
   workflow_dispatch:
