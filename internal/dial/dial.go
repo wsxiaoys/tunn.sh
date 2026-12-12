@@ -324,6 +324,16 @@ func Run(ctx context.Context, cfg Config) error {
 	return r.run(ctx)
 }
 
+// runner holds the state for one `tunn dial` invocation.
+//
+// Lock hierarchy:
+//   - Outer lock: raceMu (serializes transport races, upgrades, migrations, and
+//     downgrades).
+//   - Leaf locks (never nested with each other, never call back into runner or
+//     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu.
+//   - Per-race lock: raceRun.mu (independent per-race state).
+//   - Lock-free atomics: activeDirect, routeKind, pathTier, portHops,
+//     rebindNeeded, detachAt, curRun, no0RTT, noHairpin.
 type runner struct {
 	cfg       Config
 	transport RelayTransport
@@ -331,10 +341,9 @@ type runner struct {
 	token     string
 
 	udpTransport
-	// activeDirectMu guards activeDirect, the live pathDirect *quicPipe (nil
-	// when the session is on relay/peer-relay or detached).
-	activeDirectMu sync.Mutex
-	activeDirect   *quicPipe
+	// activeDirect holds the live pathDirect *quicPipe (nil when the session is
+	// on relay/peer-relay or detached).
+	activeDirect atomic.Pointer[quicPipe]
 	// portHops counts source-port hops attempted on the current direct-path
 	// lifetime, bounding the degrade-time hop before the relay downgrade.
 	portHops atomic.Int32
@@ -348,10 +357,8 @@ type runner struct {
 	detachAt atomic.Int64
 	// waiter signals a route's goroutine when the node's direct PunchPing
 	// arrives on the shared socket, before the relay's PunchResp returns.
-	waiter         punchWaiter
-	pendingPunchMu sync.Mutex
-	pendingPunch   *activePunchWatch
-	tlsx           *tls.Config
+	waiter punchWaiter
+	tlsx   *tls.Config
 	// dialFn overrides the QUIC dial in probeQUIC; nil uses tr.Dial. It exists
 	// so a test can inject a slow handshake and pin the RTT measurement window
 	// to the preface exchange that follows it.
@@ -378,12 +385,11 @@ type runner struct {
 	// redial and every successful swap update it. It replaces the old
 	// upgraded bool: a fall back to a slower tier is what re-arms the probe.
 	pathTier atomic.Int32
-	// routeMu guards routeKind: the kind of the live session's active route
-	// ("direct", "direct-wan", "peer-relay", "relay"), used by reportLiveRTT
-	// to publish updated end-to-end RTT samples from the resume engine alongside
-	// the current route kind.
-	routeMu   sync.Mutex
-	routeKind string
+	// routeKind is the kind of the live session's active route ("direct",
+	// "direct-wan", "peer-relay", "relay"), used by reportLiveRTT to publish
+	// updated end-to-end RTT samples from the resume engine alongside the
+	// current route kind.
+	routeKind atomic.Pointer[string]
 	// upgradeKick wakes the background upgrade loop immediately (buffered 1)
 	// when the live path falls back to a slower tier, so the re-probe does not
 	// wait out the loop's current backoff or cooldown. Nil when no loop is
@@ -392,11 +398,9 @@ type runner struct {
 	// degradeWake wakes upgradeLoop immediately (buffered 1) when
 	// observeDirectRTT sees a degraded RTT sample on pathDirect. Nil-safe.
 	degradeWake chan struct{}
-	// healthMu is strictly a leaf lock protecting health (direct link quality
-	// tracking and persistent post-downgrade state). Never acquire other runner
-	// locks or call into resume.Client while holding healthMu.
-	healthMu sync.Mutex
-	health   directHealth
+	// health tracks direct link quality and persistent post-downgrade state
+	// (internally guarded by health.mu, strictly a leaf lock).
+	health directHealth
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and

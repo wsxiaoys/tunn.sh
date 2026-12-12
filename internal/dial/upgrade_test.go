@@ -940,9 +940,9 @@ func TestDirectHealthTracker(t *testing.T) {
 		// Marginal RTT (140ms) stays below 300ms threshold.
 		r.observeDirectRTT(20 * time.Millisecond)
 		r.observeDirectRTT(140 * time.Millisecond)
-		r.healthMu.Lock()
+		r.health.mu.Lock()
 		suspect := r.health.suspect
-		r.healthMu.Unlock()
+		r.health.mu.Unlock()
 		if suspect {
 			t.Fatal("140ms RTT unexpectedly marked suspect")
 		}
@@ -955,16 +955,16 @@ func TestDirectHealthTracker(t *testing.T) {
 		// High transpacific baseline (350ms) does not false-trigger, while >=500ms does.
 		r.resetDirectHealth(nil, 0, false)
 		r.observeDirectRTT(350 * time.Millisecond)
-		r.healthMu.Lock()
+		r.health.mu.Lock()
 		suspect = r.health.suspect
-		r.healthMu.Unlock()
+		r.health.mu.Unlock()
 		if suspect {
 			t.Fatal("350ms baseline RTT falsely marked suspect")
 		}
 		r.observeDirectRTT(DirectDegradeHardRTT)
-		r.healthMu.Lock()
+		r.health.mu.Lock()
 		suspect = r.health.suspect
-		r.healthMu.Unlock()
+		r.health.mu.Unlock()
 		if !suspect {
 			t.Fatal("500ms hard RTT not marked suspect")
 		}
@@ -977,9 +977,9 @@ func TestDirectHealthTracker(t *testing.T) {
 		// 180ms baseline doubling to 360ms (>= 300ms && >= 2x) turns suspect.
 		r.resetDirectHealth(nil, 180*time.Millisecond, false)
 		r.observeDirectRTT(360 * time.Millisecond)
-		r.healthMu.Lock()
+		r.health.mu.Lock()
 		suspect = r.health.suspect
-		r.healthMu.Unlock()
+		r.health.mu.Unlock()
 		if !suspect {
 			t.Fatal("360ms (2x 180ms baseline) not marked suspect")
 		}
@@ -1006,9 +1006,9 @@ func TestDirectHealthTracker(t *testing.T) {
 		if res := r.handleDirectHealth(ctx, cl); res != directHealthOK {
 			t.Fatalf("handleDirectHealth on clean transport after single spike = %v, want directHealthOK", res)
 		}
-		r.healthMu.Lock()
+		r.health.mu.Lock()
 		suspect := r.health.suspect
-		r.healthMu.Unlock()
+		r.health.mu.Unlock()
 		if suspect {
 			t.Fatal("suspect remained true after clean confirmation SampleRTT")
 		}
@@ -1061,10 +1061,10 @@ func TestDirectHealthTracker(t *testing.T) {
 		}
 
 		eventually(t, 4*time.Second, "ConnectionStats loss to trigger suspect", func() bool {
-			r.healthMu.Lock()
+			r.health.mu.Lock()
 			r.pollStatsLocked()
 			ok := r.health.suspect && r.health.lossSuspect
-			r.healthMu.Unlock()
+			r.health.mu.Unlock()
 			return ok
 		})
 	})
@@ -1171,9 +1171,9 @@ func TestUpgradeLoopDirectSoftDegradeTransientSpikeIgnored(t *testing.T) {
 
 	// Just before DegradeConfirmDelay expires, suspect must still be pending.
 	clock.Advance(39 * time.Millisecond)
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	suspectBefore := r.health.suspect
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 	if !suspectBefore {
 		t.Fatal("suspect cleared before DegradeConfirmDelay elapsed")
 	}
@@ -1184,9 +1184,9 @@ func TestUpgradeLoopDirectSoftDegradeTransientSpikeIgnored(t *testing.T) {
 	clock.Advance(1 * time.Millisecond)
 	clock.WaitForDuration(t, 20*time.Millisecond)
 
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	suspectAfter := r.health.suspect
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 	if suspectAfter {
 		t.Fatal("suspect remained set after clean confirmation SampleRTT")
 	}

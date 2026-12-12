@@ -19,8 +19,9 @@ const punchWatchBuf = 16
 // waiting for the relay's PunchResp to travel all the way back. It is safe for
 // concurrent use, and its zero value is ready.
 type punchWaiter struct {
-	mu    sync.Mutex
-	watch map[string]chan net.Addr
+	mu      sync.Mutex
+	watch   map[string]chan net.Addr
+	pending *activePunchWatch
 }
 
 // watchPunchCleanup registers tok and returns both a buffered channel signaled
@@ -106,34 +107,34 @@ func (r *runner) watchPunchCleanup(tok string) (<-chan net.Addr, func()) {
 	return r.waiter.watchPunchCleanup(tok)
 }
 
-func (r *runner) setPendingPunch(tok string, ch <-chan net.Addr, unwatch func()) {
-	r.pendingPunchMu.Lock()
-	prev := r.pendingPunch
-	r.pendingPunch = &activePunchWatch{token: tok, ch: ch, unwatch: unwatch}
-	r.pendingPunchMu.Unlock()
+func (w *punchWaiter) setPending(tok string, ch <-chan net.Addr, unwatch func()) {
+	w.mu.Lock()
+	prev := w.pending
+	w.pending = &activePunchWatch{token: tok, ch: ch, unwatch: unwatch}
+	w.mu.Unlock()
 	if prev != nil && prev.unwatch != nil {
 		prev.unwatch()
 	}
 }
 
-func (r *runner) clearPendingPunch() {
-	r.pendingPunchMu.Lock()
-	prev := r.pendingPunch
-	r.pendingPunch = nil
-	r.pendingPunchMu.Unlock()
+func (w *punchWaiter) clearPending() {
+	w.mu.Lock()
+	prev := w.pending
+	w.pending = nil
+	w.mu.Unlock()
 	if prev != nil && prev.unwatch != nil {
 		prev.unwatch()
 	}
 }
 
-// acquirePunchWatch returns an active watcher channel and idempotent cleanup
-// function for token, reusing any watcher handed off by learnPeerOpts when its
-// token matches, or registering a fresh watcher otherwise.
-func (r *runner) acquirePunchWatch(token string) (<-chan net.Addr, func()) {
-	r.pendingPunchMu.Lock()
-	pending := r.pendingPunch
-	r.pendingPunch = nil
-	r.pendingPunchMu.Unlock()
+// acquire returns an active watcher channel and idempotent cleanup function for
+// token, reusing any pending watcher armed during peer discovery when its token
+// matches, or registering a fresh watcher otherwise.
+func (w *punchWaiter) acquire(token string) (<-chan net.Addr, func()) {
+	w.mu.Lock()
+	pending := w.pending
+	w.pending = nil
+	w.mu.Unlock()
 	if pending != nil {
 		if pending.token == token && token != "" {
 			return pending.ch, pending.unwatch
@@ -145,5 +146,20 @@ func (r *runner) acquirePunchWatch(token string) (<-chan net.Addr, func()) {
 	if token == "" {
 		return nil, func() {}
 	}
-	return r.watchPunchCleanup(token)
+	return w.watchPunchCleanup(token)
+}
+
+func (r *runner) setPendingPunch(tok string, ch <-chan net.Addr, unwatch func()) {
+	r.waiter.setPending(tok, ch, unwatch)
+}
+
+func (r *runner) clearPendingPunch() {
+	r.waiter.clearPending()
+}
+
+// acquirePunchWatch returns an active watcher channel and idempotent cleanup
+// function for token, reusing any watcher handed off by learnPeerOpts when its
+// token matches, or registering a fresh watcher otherwise.
+func (r *runner) acquirePunchWatch(token string) (<-chan net.Addr, func()) {
+	return r.waiter.acquire(token)
 }
