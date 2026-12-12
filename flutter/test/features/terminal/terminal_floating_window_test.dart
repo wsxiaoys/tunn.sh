@@ -1470,4 +1470,56 @@ void main() {
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsNothing);
     },
   );
+
+  testWidgets(
+    'tapping a floated file card expands to full screen from the dock',
+    (tester) async {
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        home: '/home/u',
+        tree: {
+          '/home/u/repo': [_file('/home/u/repo/README.md', 'README.md')],
+        },
+        files: {
+          '/home/u/repo/README.md': Uint8List.fromList(
+            utf8.encode('# Expand From Float\n'),
+          ),
+        },
+      );
+      final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u/repo');
+      await pumpPage(tester, sessions: {'node-a': aux});
+
+      // Open file normally from Files panel, then minimize to floating dock.
+      await tester.tap(find.byTooltip('Files'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('terminal-file-viewer-minimize')),
+      );
+      await tester.pumpAndSettle();
+
+      // Reveal the floating card from the edge handle, then tap the card.
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(TerminalFloatingDock.cardKey), findsOneWidget);
+
+      await tester.tap(find.byKey(TerminalFloatingDock.cardKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(
+        find.byKey(TerminalFloatablePageRoute.expandTransitionKey),
+        findsOneWidget,
+      );
+
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(TerminalFloatablePageRoute.expandTransitionKey),
+        findsNothing,
+      );
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+    },
+  );
 }

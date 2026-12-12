@@ -75,9 +75,11 @@ Future<bool> showTerminalDevPreview({
   ValueChanged<String>? onNavigateUrl,
   ValueChanged<MaterialPageRoute<bool>>? onRouteCreated,
   Alignment Function()? floatTargetAlignment,
+  bool expandFromFloat = false,
 }) async {
   final route = TerminalFloatablePageRoute<bool>(
     floatTargetAlignment: floatTargetAlignment,
+    expandFromFloat: expandFromFloat,
     builder: (_) => TerminalDevPreviewPage(
       sessionListenable: sessionListenable,
       palette: palette,

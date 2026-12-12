@@ -18,28 +18,45 @@ Alignment terminalFloatingTargetAlignment(
 
 /// A [MaterialPageRoute] that keeps the platform's standard push and back
 /// transitions (including iOS edge swipe-back and Android system back), while
-/// supporting an opt-in shrink-toward-dock pop transition when the user
-/// minimizes the page to a floating window.
+/// supporting a faster shrink-toward-dock pop transition when minimizing to a
+/// floating window and a matching expand-from-dock push transition when
+/// restoring a floating card.
 class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
   TerminalFloatablePageRoute({
     required super.builder,
     this.floatTargetAlignment,
+    this.expandFromFloat = false,
     super.settings,
     super.maintainState,
     super.fullscreenDialog,
     super.allowSnapshotting,
     super.barrierDismissible,
-  });
+  }) : _resolvedExpandAlignment = expandFromFloat
+           ? (floatTargetAlignment?.call() ?? _defaultFloatAlignment)
+           : _defaultFloatAlignment;
+
+  /// Duration used for both shrinking into the floating dock and expanding
+  /// back out of a floating card to full screen.
+  static const Duration floatTransitionDuration = Duration(milliseconds: 200);
 
   /// Key applied to the [Transform] performing the shrink-to-float transition.
   static const Key shrinkTransitionKey = Key('terminal_float_shrink_transition');
+
+  /// Key applied to the [Transform] performing the expand-from-float transition.
+  static const Key expandTransitionKey = Key('terminal_float_expand_transition');
 
   /// Default dock anchor when [floatTargetAlignment] is omitted.
   static final Alignment _defaultFloatAlignment =
       terminalFloatingTargetAlignment(TerminalFloatingDockEdge.right, 0.38);
 
-  /// Resolves the target alignment on the viewport edge at pop time.
+  /// Resolves the target alignment on the viewport edge at push/pop time.
   final Alignment Function()? floatTargetAlignment;
+
+  /// Whether pushing this route animates by expanding from the floating dock
+  /// instead of using the standard platform push transition.
+  final bool expandFromFloat;
+
+  final Alignment _resolvedExpandAlignment;
 
   bool _popAsFloat = false;
   Alignment _resolvedFloatAlignment = _defaultFloatAlignment;
@@ -48,10 +65,19 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
   /// transition.
   bool get isPoppingAsFloat => _popAsFloat;
 
+  @override
+  Duration get transitionDuration =>
+      expandFromFloat ? floatTransitionDuration : super.transitionDuration;
+
+  @override
+  Duration get reverseTransitionDuration =>
+      _popAsFloat ? floatTransitionDuration : super.reverseTransitionDuration;
+
   /// Marks this route so the upcoming pop animates as a shrink toward the
   /// floating dock instead of the standard platform back transition.
   void markPopAsFloat({Alignment? targetAlignment}) {
     _popAsFloat = true;
+    controller?.reverseDuration = floatTransitionDuration;
     _resolvedFloatAlignment =
         targetAlignment ??
         floatTargetAlignment?.call() ??
@@ -61,6 +87,9 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
   /// Clears a previously set float-pop flag (e.g. if `maybePop` was vetoed).
   void resetPopAsFloat() {
     _popAsFloat = false;
+    if (navigator != null) {
+      controller?.reverseDuration = super.reverseTransitionDuration;
+    }
   }
 
   /// Marks the enclosing [TerminalFloatablePageRoute] (if any) to pop as a
@@ -101,6 +130,43 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
   @override
   bool canTransitionFrom(TransitionRoute<dynamic> previousRoute) => false;
 
+  Widget _buildFloatScaleFrame({
+    required Key transitionKey,
+    required Alignment alignment,
+    required double scale,
+    required double radius,
+    required double opacity,
+    required double shadowAlpha,
+    required double shadowBlur,
+    required double shadowOffsetY,
+    required Widget child,
+  }) {
+    final borderRadius = BorderRadius.circular(radius);
+    final content = Transform.scale(
+      key: transitionKey,
+      scale: scale,
+      alignment: alignment,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: borderRadius,
+          boxShadow: shadowAlpha > 0
+              ? <BoxShadow>[
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: shadowAlpha),
+                    blurRadius: shadowBlur,
+                    offset: Offset(0, shadowOffsetY),
+                  ),
+                ]
+              : const <BoxShadow>[],
+        ),
+        child: ClipRRect(borderRadius: borderRadius, child: child),
+      ),
+    );
+    return IgnorePointer(
+      child: Opacity(opacity: opacity, child: content),
+    );
+  }
+
   @override
   Widget buildTransitions(
     BuildContext context,
@@ -108,9 +174,14 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    if (!_popAsFloat ||
-        animation.status == AnimationStatus.forward ||
-        animation.status == AnimationStatus.completed) {
+    final isExpandingFromFloat =
+        expandFromFloat && animation.status == AnimationStatus.forward;
+    final isShrinkingToFloat =
+        _popAsFloat &&
+        animation.status != AnimationStatus.forward &&
+        animation.status != AnimationStatus.completed;
+
+    if (!isExpandingFromFloat && !isShrinkingToFloat) {
       return super.buildTransitions(
         context,
         animation,
@@ -120,6 +191,34 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
     }
     if (MediaQuery.disableAnimationsOf(context)) {
       return FadeTransition(opacity: animation, child: child);
+    }
+    if (isExpandingFromFloat) {
+      return AnimatedBuilder(
+        animation: animation,
+        child: child,
+        builder: (context, child) {
+          final p = animation.value.clamp(0.0, 1.0);
+          final curved = Curves.easeOutCubic.transform(p);
+          final scale = lerpDouble(0.14, 1.0, curved)!;
+          final radius = lerpDouble(44.0, 0.0, curved)!;
+          final fadeProgress = (p / 0.35).clamp(0.0, 1.0);
+          final opacity = Curves.easeOut
+              .transform(fadeProgress)
+              .clamp(0.0, 1.0);
+          final shadowAlpha = (0.24 * (1.0 - curved)).clamp(0.0, 1.0);
+          return _buildFloatScaleFrame(
+            transitionKey: expandTransitionKey,
+            alignment: _resolvedExpandAlignment,
+            scale: scale,
+            radius: radius,
+            opacity: opacity,
+            shadowAlpha: shadowAlpha,
+            shadowBlur: lerpDouble(28.0, 0.0, curved)!,
+            shadowOffsetY: lerpDouble(10.0, 0.0, curved)!,
+            child: child!,
+          );
+        },
+      );
     }
     return AnimatedBuilder(
       animation: animation,
@@ -135,31 +234,16 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
           1.0,
         );
         final shadowAlpha = (0.24 * (1.0 - fadeProgress)).clamp(0.0, 1.0);
-        final borderRadius = BorderRadius.circular(radius);
-
-        Widget content = Transform.scale(
-          key: shrinkTransitionKey,
-          scale: scale,
+        return _buildFloatScaleFrame(
+          transitionKey: shrinkTransitionKey,
           alignment: _resolvedFloatAlignment,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: borderRadius,
-              boxShadow: shadowAlpha > 0
-                  ? <BoxShadow>[
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: shadowAlpha),
-                        blurRadius: lerpDouble(0.0, 28.0, curved)!,
-                        offset: Offset(0, lerpDouble(0.0, 10.0, curved)!),
-                      ),
-                    ]
-                  : const <BoxShadow>[],
-            ),
-            child: ClipRRect(borderRadius: borderRadius, child: child),
-          ),
-        );
-
-        return IgnorePointer(
-          child: Opacity(opacity: opacity, child: content),
+          scale: scale,
+          radius: radius,
+          opacity: opacity,
+          shadowAlpha: shadowAlpha,
+          shadowBlur: lerpDouble(0.0, 28.0, curved)!,
+          shadowOffsetY: lerpDouble(0.0, 10.0, curved)!,
+          child: child!,
         );
       },
     );

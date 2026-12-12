@@ -619,5 +619,201 @@ void main() {
         expect(find.text('Open Preview'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'expandFromFloat zooms from dock anchor with matching float speed',
+      (tester) async {
+        final expectedAlignment = terminalFloatingTargetAlignment(
+          TerminalFloatingDockEdge.right,
+          0.3,
+        );
+        late TerminalFloatablePageRoute<String> pushedRoute;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () {
+                    pushedRoute = TerminalFloatablePageRoute<String>(
+                      floatTargetAlignment: () => expectedAlignment,
+                      expandFromFloat: true,
+                      builder: (pageContext) => Scaffold(
+                        body: TextButton(
+                          onPressed: () {
+                            TerminalFloatablePageRoute.popAsFloat<String>(
+                              pageContext,
+                              result: 'floated',
+                            );
+                          },
+                          child: const Text('Float again'),
+                        ),
+                      ),
+                    );
+                    unawaited(Navigator.of(context).push<String>(pushedRoute));
+                  },
+                  child: const Text('Restore card'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Restore card'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(
+          pushedRoute.transitionDuration,
+          TerminalFloatablePageRoute.floatTransitionDuration,
+        );
+        expect(
+          pushedRoute.transitionDuration,
+          lessThan(const Duration(milliseconds: 300)),
+        );
+
+        final expandFinder = find.byKey(
+          TerminalFloatablePageRoute.expandTransitionKey,
+        );
+        expect(expandFinder, findsOneWidget);
+
+        final transform = tester.widget<Transform>(expandFinder);
+        expect(transform.alignment, expectedAlignment);
+        final scaleX = transform.transform.storage[0];
+        final scaleY = transform.transform.storage[5];
+        expect(scaleX, lessThan(1.0));
+        expect(scaleX, greaterThan(0.14));
+        expect(scaleY, closeTo(scaleX, 1e-6));
+
+        final clip = tester.widget<ClipRRect>(
+          find.descendant(of: expandFinder, matching: find.byType(ClipRRect)),
+        );
+        final resolvedRadius = clip.borderRadius.resolve(TextDirection.ltr);
+        expect(resolvedRadius.topLeft.x, greaterThan(0.0));
+
+        // Finishes within floatTransitionDuration (200ms).
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(expandFinder, findsNothing);
+        expect(find.text('Float again'), findsOneWidget);
+
+        // Shrinking back uses the exact same floatTransitionDuration.
+        await tester.tap(find.text('Float again'));
+        await tester.pump();
+        expect(
+          pushedRoute.reverseTransitionDuration,
+          TerminalFloatablePageRoute.floatTransitionDuration,
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey),
+          findsOneWidget,
+        );
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(
+          find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey),
+          findsNothing,
+        );
+        expect(find.text('Restore card'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'expandFromFloat skips scale transform when disableAnimations is true',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(disableAnimations: true),
+              child: child!,
+            ),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () {
+                    unawaited(
+                      Navigator.of(context).push<void>(
+                        TerminalFloatablePageRoute<void>(
+                          expandFromFloat: true,
+                          builder: (_) => const Scaffold(
+                            body: Text('Reduced motion restored'),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('Restore reduced'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Restore reduced'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(
+          find.byKey(TerminalFloatablePageRoute.expandTransitionKey),
+          findsNothing,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Reduced motion restored'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'expandFromFloat keeps standard back duration and transition on normal pop',
+      (tester) async {
+        late TerminalFloatablePageRoute<String> pushedRoute;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () {
+                    pushedRoute = TerminalFloatablePageRoute<String>(
+                      expandFromFloat: true,
+                      builder: (pageContext) => Scaffold(
+                        body: TextButton(
+                          onPressed: () =>
+                              Navigator.of(pageContext).pop('backed'),
+                          child: const Text('Back'),
+                        ),
+                      ),
+                    );
+                    unawaited(Navigator.of(context).push<String>(pushedRoute));
+                  },
+                  child: const Text('Restore'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Restore'));
+        await tester.pumpAndSettle();
+
+        expect(
+          pushedRoute.reverseTransitionDuration,
+          greaterThan(TerminalFloatablePageRoute.floatTransitionDuration),
+        );
+
+        await tester.tap(find.text('Back'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        expect(
+          find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey),
+          findsNothing,
+        );
+        expect(
+          find.byKey(TerminalFloatablePageRoute.expandTransitionKey),
+          findsNothing,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Restore'), findsOneWidget);
+      },
+    );
   });
 }

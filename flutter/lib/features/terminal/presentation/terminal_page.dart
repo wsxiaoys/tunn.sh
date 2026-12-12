@@ -719,6 +719,7 @@ class _TerminalPageState extends State<TerminalPage>
     String? floatingItemId,
     String? browserTabId,
     bool forceReload = false,
+    bool expandFromFloat = false,
   }) {
     final activeSession = widget.workspace.activeSession;
     final factory = widget.devPreviewBridgeFactory;
@@ -768,7 +769,7 @@ class _TerminalPageState extends State<TerminalPage>
         path: parsed.path,
         scheme: parsed.scheme,
       );
-      unawaited(_pushDevPreviewRoute());
+      unawaited(_pushDevPreviewRoute(expandFromFloat: expandFromFloat));
       return;
     }
     _releaseDevPreviewBridge();
@@ -791,10 +792,10 @@ class _TerminalPageState extends State<TerminalPage>
       initialSession,
     );
     _devPreviewBridge = bridge;
-    unawaited(_pushDevPreviewRoute());
+    unawaited(_pushDevPreviewRoute(expandFromFloat: expandFromFloat));
   }
 
-  Future<void> _pushDevPreviewRoute() async {
+  Future<void> _pushDevPreviewRoute({bool expandFromFloat = false}) async {
     final notifier = _devPreviewSessionNotifier;
     if (notifier == null || _devPreviewRouteOpen || !mounted) {
       return;
@@ -839,6 +840,7 @@ class _TerminalPageState extends State<TerminalPage>
       },
       onRouteCreated: (route) => _devPreviewRoute = route,
       floatTargetAlignment: _floatingTargetAlignment,
+      expandFromFloat: expandFromFloat,
     );
     _devPreviewRoute = null;
     _devPreviewRouteOpen = false;
@@ -1896,6 +1898,7 @@ class _TerminalPageState extends State<TerminalPage>
     TerminalSessionController session,
     String path, {
     TerminalFloatingItem? initialFloatingItem,
+    bool expandFromFloat = false,
   }) async {
     _tapResolutionGeneration += 1;
     await showTerminalFileViewer(
@@ -1920,14 +1923,16 @@ class _TerminalPageState extends State<TerminalPage>
       ),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
       floatTargetAlignment: _floatingTargetAlignment,
+      expandFromFloat: expandFromFloat,
     );
     _focusTerminalIfDirect();
   }
 
   Future<void> _openDiffViewer(
     TerminalSessionController session,
-    TerminalFloatingItem item,
-  ) async {
+    TerminalFloatingItem item, {
+    bool expandFromFloat = false,
+  }) async {
     _tapResolutionGeneration += 1;
     final repo = item.diffRepo ?? dirName(item.path);
     await showTerminalDiffViewer(
@@ -1949,6 +1954,7 @@ class _TerminalPageState extends State<TerminalPage>
       ),
       onFloatItem: widget.workspace.floatingWindows.floatItem,
       floatTargetAlignment: _floatingTargetAlignment,
+      expandFromFloat: expandFromFloat,
     );
     _focusTerminalIfDirect();
   }
@@ -1980,22 +1986,28 @@ class _TerminalPageState extends State<TerminalPage>
               ? _devPreviewBridge!.tabId == tabId
               : _devPreviewFloatingItemId == found.id);
       if (matchesCurrent) {
-        unawaited(_pushDevPreviewRoute());
+        unawaited(_pushDevPreviewRoute(expandFromFloat: true));
       } else if (found.previewUrl != null && found.previewUrl!.isNotEmpty) {
         _openDevPreview(
           found.previewUrl!,
           floatingItemId: found.id,
           browserTabId: tabId,
           forceReload: wasDead,
+          expandFromFloat: true,
         );
       }
       return;
     }
     if (found.isDiff) {
-      await _openDiffViewer(session, found);
+      await _openDiffViewer(session, found, expandFromFloat: true);
       return;
     }
-    await _openFileViewer(session, found.path, initialFloatingItem: found);
+    await _openFileViewer(
+      session,
+      found.path,
+      initialFloatingItem: found,
+      expandFromFloat: true,
+    );
   }
 
   Future<void> _openFloatingSwitcher(TerminalSessionController session) async {

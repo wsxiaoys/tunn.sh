@@ -32,10 +32,12 @@ Future<bool> showTerminalFileViewer({
   ValueChanged<List<TerminalInlineComment>>? onCommentsChanged,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
   Alignment Function()? floatTargetAlignment,
+  bool expandFromFloat = false,
 }) async {
   final result = await Navigator.of(context).push<bool>(
     TerminalFloatablePageRoute<bool>(
       floatTargetAlignment: floatTargetAlignment,
+      expandFromFloat: expandFromFloat,
       builder: (_) => TerminalFileViewerPage(
         session: session,
         palette: palette,
@@ -355,12 +357,14 @@ Future<bool> showTerminalDiffViewer({
   ValueChanged<List<TerminalInlineComment>>? onCommentsChanged,
   ValueChanged<TerminalFloatingItem>? onFloatItem,
   Alignment Function()? floatTargetAlignment,
+  bool expandFromFloat = false,
 }) async {
   final resolvedRelative =
       relativePath ?? _relativePathFromRepo(path: path, repo: repo);
   final result = await Navigator.of(context).push<bool>(
     TerminalFloatablePageRoute<bool>(
       floatTargetAlignment: floatTargetAlignment,
+      expandFromFloat: expandFromFloat,
       builder: (_) => TerminalDiffViewerPage(
         session: session,
         palette: palette,
