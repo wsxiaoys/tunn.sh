@@ -13,7 +13,6 @@ import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 import '../../support/native_test_helpers.dart';
@@ -947,8 +946,8 @@ void main() {
           onRehome: socket.probe,
         );
 
-        final connectivity = _ManualConnectivity();
-        addTearDown(connectivity.dispose);
+        final connectivity = FakeNetworkConnectivity();
+        addTearDown(connectivity.close);
         final controller = TerminalSessionController(
           host: buildHost('roam-node'),
           repository: ImmediateTerminalRepository(session),
@@ -957,7 +956,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        connectivity.emitChange();
+        connectivity.emit();
         await Future<void>.delayed(Duration.zero);
         expect(backend.probes, ['d-roam-1']);
 
@@ -981,17 +980,6 @@ void main() {
       await expectLater(session.rehome(), completes);
     });
   });
-}
-
-class _ManualConnectivity implements NetworkConnectivity {
-  final StreamController<void> _controller = StreamController<void>.broadcast();
-
-  @override
-  Stream<void> get onNetworkChanged => _controller.stream;
-
-  void emitChange() => _controller.add(null);
-
-  Future<void> dispose() => _controller.close();
 }
 
 class _StubSshClient implements SSHClient {

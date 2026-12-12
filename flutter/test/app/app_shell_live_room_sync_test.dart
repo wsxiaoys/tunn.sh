@@ -1,11 +1,9 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
@@ -13,10 +11,6 @@ import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -34,32 +28,35 @@ void main() {
   test(
     'buildLiveNodeAgentsMap maps connected muxer sessions, skips pending/plain tabs, and keeps empty list when last tab closed',
     () async {
-      final muxedSession = _GatedAuxSession(
-        muxer: 'herdr',
-        tabs: const [
-          TerminalTab(
-            id: 'p-1',
-            title: 'approve-pr',
-            app: 'claude',
-            workspace: 'w1',
-            workspaceLabel: 'web',
-            cwd: '~/Projects/tunn.sh',
-            cwdLabel: 'tunn.sh',
-            active: true,
-            status: AgentStatus(
-              state: AgentState.blocked,
-              kind: AgentBlockedKind.permission,
-              since: '2026-12-11T10:00:00Z',
+      final muxedSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'p-1',
+              title: 'approve-pr',
+              app: 'claude',
+              workspace: 'w1',
+              workspaceLabel: 'web',
+              cwd: '~/Projects/tunn.sh',
+              cwdLabel: 'tunn.sh',
+              active: true,
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                since: '2026-12-11T10:00:00Z',
+              ),
             ),
-          ),
-          TerminalTab(id: 'p-shell', title: 'zsh'),
-        ],
+            TerminalTab(id: 'p-shell', title: 'zsh'),
+          ],
+        ),
       );
-      final emptyMuxedSession = _GatedAuxSession(
-        muxer: 'zellij',
-        tabs: const [],
+      final emptyMuxedSession = ControllableAuxSession(
+        state: const TermState(muxer: 'zellij'),
       );
-      final plainSession = _GatedAuxSession(muxer: '', tabs: const []);
+      final plainSession = ControllableAuxSession(
+        state: const TermState(),
+      );
 
       final s1 = TerminalSessionController(
         host: const RoomTarget(
@@ -131,13 +128,81 @@ void main() {
     },
   );
 
-  testWidgets(
-    'closing a tab in Terminal immediately removes the agent from RoomPage and Inbox badge, resists stale room_watch, and rolls back on failure',
-    (tester) async {
+  Future<
+    ({
+      ControllableAuxSession auxSession,
+      TerminalWorkspaceController workspace,
+      RoomController roomController,
+      TerminalSessionController session,
+    })
+  >
+  pumpSyncShell(
+    WidgetTester tester, {
+    required RoomInfo initialRoom,
+    required List<TerminalTab> tabs,
+    bool tallViewport = false,
+    VoidCallback? beforeRoomTab,
+    VoidCallback? beforeOpenAgent,
+  }) async {
+    if (tallViewport) {
       tester.view.physicalSize = const Size(800, 1400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
+    }
 
+    final auxSession = ControllableAuxSession(
+      state: TermState(muxer: 'herdr', tabs: tabs),
+    );
+    final terminalRepo = ImmediateTerminalRepository(auxSession);
+    final workspace = TerminalWorkspaceController(terminalRepo);
+    addTearDown(workspace.dispose);
+
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(info: initialRoom),
+    );
+    addTearDown(roomController.dispose);
+
+    final lockController = AppLockController(AlwaysAuthenticates());
+    addTearDown(lockController.dispose);
+    await lockController.unlock();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AppShell(
+          roomController: roomController,
+          terminalRepository: terminalRepo,
+          workspaceController: workspace,
+          themeController: ThemeController(InMemoryThemePreferences()),
+          lockController: lockController,
+          sftpRepository: NoNetworkSftpRepository(),
+          browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          clock: () => DateTime.utc(2026, 12, 11, 12),
+        ),
+      ),
+    );
+    await settle(tester);
+    beforeRoomTab?.call();
+
+    await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+    await settle(tester);
+    beforeOpenAgent?.call();
+
+    await tester.tap(find.text('approve-pr'));
+    await settle(tester);
+
+    return (
+      auxSession: auxSession,
+      workspace: workspace,
+      roomController: roomController,
+      session: workspace.activeSession!,
+    );
+  }
+
+  testWidgets(
+    'closing a tab in Terminal immediately removes the agent from RoomPage and Inbox badge, resists stale room_watch, and rolls back on failure',
+    (tester) async {
       const initialRoom = RoomInfo(
         room: 'ab12',
         self: 'dev',
@@ -162,8 +227,10 @@ void main() {
         ],
       );
 
-      final auxSession = _GatedAuxSession(
-        muxer: 'herdr',
+      final shell = await pumpSyncShell(
+        tester,
+        initialRoom: initialRoom,
+        tallViewport: true,
         tabs: const [
           TerminalTab(
             id: 'p-blk',
@@ -177,67 +244,33 @@ void main() {
             ),
           ),
         ],
+        beforeRoomTab: () {
+          // Initially Inbox badge shows 1 unread blocked agent.
+          expect(find.byKey(const ValueKey('nav-inbox-badge')), findsOneWidget);
+          expect(
+            find.descendant(
+              of: find.byKey(const ValueKey('nav-inbox-badge')),
+              matching: find.text('1'),
+            ),
+            findsOneWidget,
+          );
+        },
+        beforeOpenAgent: () {
+          expect(find.text('approve-pr'), findsOneWidget);
+        },
       );
-      final terminalRepo = ImmediateTerminalRepository(auxSession);
-      final workspace = TerminalWorkspaceController(terminalRepo);
-      addTearDown(workspace.dispose);
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: initialRoom),
-      );
-      addTearDown(roomController.dispose);
-
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: roomController,
-            terminalRepository: terminalRepo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
-            clock: () => DateTime.utc(2026, 12, 11, 12),
-          ),
-        ),
-      );
-      await settle(tester);
-
-      // Initially Inbox badge shows 1 unread blocked agent.
-      expect(find.byKey(const ValueKey('nav-inbox-badge')), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('nav-inbox-badge')),
-          matching: find.text('1'),
-        ),
-        findsOneWidget,
-      );
-
-      // Switch to Room tab: approve-pr is shown under laptop.
-      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-      await settle(tester);
-      expect(find.text('approve-pr'), findsOneWidget);
-
-      // Tap approve-pr to open Terminal and connect live session.
-      await tester.tap(find.text('approve-pr'));
-      await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
-      final session = workspace.activeSession!;
+      final session = shell.session;
       expect(session.isConnected, isTrue);
       expect(session.tabs.map((t) => t.id), ['p-blk']);
 
       // Hold the closeTab RPC in flight and close the tab optimistically.
-      auxSession.holdTabs = true;
+      shell.auxSession.holdTabActions = true;
       final closeFuture = session.closeTab('p-blk');
       await settle(tester);
 
       // Immediately: RoomController has no agents on laptop.
-      expect(roomController.room!.nodes.single.agents, isEmpty);
+      expect(shell.roomController.room!.nodes.single.agents, isEmpty);
 
       // Navigate back to RoomPage while closeTab is still in flight.
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
@@ -255,7 +288,7 @@ void main() {
       );
 
       // A stale room_watch snapshot still listing p-blk must NOT flicker it back.
-      roomController.applyWatchedRoom(initialRoom);
+      shell.roomController.applyWatchedRoom(initialRoom);
       await settle(tester);
       expect(find.text('approve-pr'), findsNothing);
       expect(
@@ -266,7 +299,7 @@ void main() {
       );
 
       // Now refuse the closeTab RPC so it rolls back.
-      auxSession.releaseTab(refuse: true);
+      shell.auxSession.releaseNextTabAction(refuse: true);
       expect(await closeFuture, isFalse);
       await settle(tester);
 
@@ -291,24 +324,7 @@ void main() {
   testWidgets(
     'AppShell keeps closed tab suppressed via tombstone even if terminal session closes immediately',
     (tester) async {
-      final auxSession = _GatedAuxSession(
-        muxer: 'herdr',
-        tabs: [
-          TerminalTab(
-            id: 'p-blk',
-            title: 'approve-pr',
-            app: 'claude',
-            active: true,
-            status: const AgentStatus(
-              state: AgentState.blocked,
-              kind: AgentBlockedKind.permission,
-              msg: 'Approve?',
-              since: '2026-12-11T10:00:00Z',
-            ),
-          ),
-        ],
-      );
-      final initialRoom = RoomInfo(
+      const initialRoom = RoomInfo(
         room: 'room-1',
         self: 'user',
         nodes: [
@@ -321,7 +337,7 @@ void main() {
                 tab: 'p-blk',
                 title: 'approve-pr',
                 app: 'claude',
-                status: const AgentStatus(
+                status: AgentStatus(
                   state: AgentState.blocked,
                   kind: AgentBlockedKind.permission,
                   msg: 'Approve?',
@@ -335,51 +351,33 @@ void main() {
         ],
       );
 
-      final terminalRepo = ImmediateTerminalRepository(auxSession);
-      final workspace = TerminalWorkspaceController(terminalRepo);
-      addTearDown(workspace.dispose);
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: initialRoom),
-      );
-      addTearDown(roomController.dispose);
-
-      final lockController = AppLockController(AlwaysAuthenticates());
-      addTearDown(lockController.dispose);
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: roomController,
-            terminalRepository: terminalRepo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
-            clock: () => DateTime.utc(2026, 12, 11, 12),
+      final shell = await pumpSyncShell(
+        tester,
+        initialRoom: initialRoom,
+        tabs: const [
+          TerminalTab(
+            id: 'p-blk',
+            title: 'approve-pr',
+            app: 'claude',
+            active: true,
+            status: AgentStatus(
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+              msg: 'Approve?',
+              since: '2026-12-11T10:00:00Z',
+            ),
           ),
-        ),
+        ],
       );
-      await settle(tester);
 
-      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-      await settle(tester);
-      await tester.tap(find.text('approve-pr'));
-      await settle(tester);
-
-      final session = workspace.activeSession!;
-      final closeFuture = session.closeTab('p-blk');
+      final closeFuture = shell.session.closeTab('p-blk');
       await settle(tester);
       expect(await closeFuture, isTrue);
 
       // Immediately close the terminal session and pop back to RoomPage.
-      unawaited(workspace.close(session));
+      unawaited(shell.workspace.close(shell.session));
       await settle(tester);
-      expect(workspace.sessions, isEmpty);
+      expect(shell.workspace.sessions, isEmpty);
       if (find.byType(TerminalPage).evaluate().isNotEmpty) {
         Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       }
@@ -389,7 +387,7 @@ void main() {
       // Even with no live session open, tombstone suppresses approve-pr and
       // stale room_watch snapshots do not flicker it back.
       expect(find.text('approve-pr'), findsNothing);
-      roomController.applyWatchedRoom(initialRoom);
+      shell.roomController.applyWatchedRoom(initialRoom);
       await settle(tester);
       expect(find.text('approve-pr'), findsNothing);
       expect(
@@ -400,111 +398,4 @@ void main() {
       );
     },
   );
-}
-
-class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
-  _GatedAuxSession({
-    required this.muxer,
-    required List<TerminalTab> tabs,
-  }) : tabs = List.of(tabs);
-
-  final String muxer;
-  List<TerminalTab> tabs;
-  bool holdTabs = false;
-
-  final List<(TerminalTabAction, String?, Completer<TermState?>)> pendingTabs =
-      [];
-
-  TermState get _state => TermState(muxer: muxer, tabs: List.of(tabs));
-
-  void releaseTab({bool refuse = false}) {
-    final (action, id, completer) = pendingTabs.removeAt(0);
-    if (refuse) {
-      completer.complete(null);
-      return;
-    }
-    if (action == TerminalTabAction.close && id != null) {
-      tabs = [
-        for (final tab in tabs)
-          if (tab.id != id) tab,
-      ];
-    }
-    completer.complete(_state);
-  }
-
-  @override
-  Future<TermState?> fetchState() async => _state;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) {
-    if (!holdTabs) {
-      if (action == TerminalTabAction.close && id != null) {
-        tabs = [
-          for (final tab in tabs)
-            if (tab.id != id) tab,
-        ];
-      }
-      return Future.value(_state);
-    }
-    final completer = Completer<TermState?>();
-    pendingTabs.add((action, id, completer));
-    return completer.future;
-  }
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  final Completer<void> _done = Completer<void>();
-
-  @override
-  Stream<List<int>> get stdout => const Stream.empty();
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> close() async {
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-  }
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-
-  @override
-  Future<SftpSession> openSftp() async => throw UnimplementedError();
 }

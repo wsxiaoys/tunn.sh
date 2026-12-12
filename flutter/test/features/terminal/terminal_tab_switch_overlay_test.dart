@@ -14,7 +14,6 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -32,6 +31,73 @@ ControllableAuxSession _switchableSession({required TermState state}) =>
       defaultExecOutput: const ExecOutput(exitCode: 1, stdout: '', stderr: ''),
     );
 
+(ControllableAuxSession, TerminalSessionController) _createSwitchController({
+  required TermState state,
+  Duration? switchRedrawGrace,
+  List<RoomAgent> snapshotAgents = const [],
+  SshTerminalRepository? repository,
+  bool registerTearDown = true,
+}) {
+  final session = _switchableSession(state: state);
+  final controller = TerminalSessionController(
+    host: buildHost('box'),
+    repository: repository ?? ImmediateTerminalRepository(session),
+    statePollInterval: const Duration(hours: 1),
+    cpuWarmupDelay: const Duration(hours: 1),
+    switchRedrawGrace: switchRedrawGrace ?? const Duration(milliseconds: 200),
+    snapshotAgents: snapshotAgents,
+  );
+  if (registerTearDown) {
+    addTearDown(controller.dispose);
+  }
+  return (session, controller);
+}
+
+Future<(ControllableAuxSession, TerminalSessionController)>
+_connectSwitchController({
+  required TermState state,
+  Duration? switchRedrawGrace,
+  List<RoomAgent> snapshotAgents = const [],
+  SshTerminalRepository? repository,
+}) async {
+  final (session, controller) = _createSwitchController(
+    state: state,
+    switchRedrawGrace: switchRedrawGrace,
+    snapshotAgents: snapshotAgents,
+    repository: repository,
+  );
+  await controller.connect();
+  await Future<void>.delayed(Duration.zero);
+  return (session, controller);
+}
+
+Future<void> _pumpSwitchingOverlay(
+  WidgetTester tester, {
+  String? tabTitle,
+  TerminalSwitchBlocker blocker = TerminalSwitchBlocker.none,
+  bool isCreating = false,
+  String? previewSnippet,
+  String? previewTimestamp,
+  AgentState? previewAlertState,
+  DateTime Function() clock = DateTime.now,
+}) => tester.pumpWidget(
+  MaterialApp(
+    home: Scaffold(
+      body: TerminalSwitchingOverlay(
+        palette: AppPalette.catppuccin,
+        brightness: Brightness.dark,
+        tabTitle: tabTitle,
+        blocker: blocker,
+        isCreating: isCreating,
+        previewSnippet: previewSnippet,
+        previewTimestamp: previewTimestamp,
+        previewAlertState: previewAlertState,
+        clock: clock,
+      ),
+    ),
+  ),
+);
+
 void main() {
   Future<void> settle(WidgetTester tester) async {
     for (var i = 0; i < 15; i++) {
@@ -41,7 +107,7 @@ void main() {
 
   group('TerminalSessionController tab-switch state', () {
     test('holds switching state until selectTab completes and stdout redraws', () async {
-      final session = _switchableSession(
+      final (session, controller) = await _connectSwitchController(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -51,17 +117,6 @@ void main() {
           ],
         ),
       );
-      final controller = TerminalSessionController(
-        host: buildHost('box'),
-        repository: ImmediateTerminalRepository(session),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
-        switchRedrawGrace: const Duration(milliseconds: 200),
-      );
-      addTearDown(controller.dispose);
-
-      await controller.connect();
-      await Future<void>.delayed(Duration.zero);
       expect(controller.activeTab?.id, 'tab1');
       expect(controller.isSwitchingTab, isFalse);
 
@@ -102,7 +157,7 @@ void main() {
 
     test('clears switching state after switchRedrawGrace for a quiet tab', () {
       fakeAsync((async) {
-        final session = _switchableSession(
+        final (_, controller) = _createSwitchController(
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'zellij',
@@ -111,13 +166,8 @@ void main() {
               TerminalTab(id: 'tab3', title: 'quiet'),
             ],
           ),
-        );
-        final controller = TerminalSessionController(
-          host: buildHost('box'),
-          repository: ImmediateTerminalRepository(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
           switchRedrawGrace: const Duration(milliseconds: 60),
+          registerTearDown: false,
         );
         try {
           unawaited(controller.connect());
@@ -141,7 +191,7 @@ void main() {
     });
 
     test('clears switching state immediately when selectTab is refused', () async {
-      final session = _switchableSession(
+      final (session, controller) = await _connectSwitchController(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -151,16 +201,6 @@ void main() {
           ],
         ),
       );
-      final controller = TerminalSessionController(
-        host: buildHost('box'),
-        repository: ImmediateTerminalRepository(session),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
-      );
-      addTearDown(controller.dispose);
-
-      await controller.connect();
-      await Future<void>.delayed(Duration.zero);
 
       session.refuseTabActions = true;
       expect(await controller.selectTab('tab3'), isFalse);
@@ -168,7 +208,7 @@ void main() {
     });
 
     test('rapid double switch keeps scrim until the final switch finishes', () async {
-      final session = _switchableSession(
+      final (session, controller) = await _connectSwitchController(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -179,17 +219,6 @@ void main() {
           ],
         ),
       );
-      final controller = TerminalSessionController(
-        host: buildHost('box'),
-        repository: ImmediateTerminalRepository(session),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
-        switchRedrawGrace: const Duration(milliseconds: 200),
-      );
-      addTearDown(controller.dispose);
-
-      await controller.connect();
-      await Future<void>.delayed(Duration.zero);
 
       session.holdTabActions = true;
       final first = controller.selectTab('tab2');
@@ -236,7 +265,7 @@ void main() {
     });
 
     test('beginTabSwitch while connecting preserves target dir across wrong-tab initial poll and resolves branch after connect', () async {
-      final session = _switchableSession(
+      final (session, controller) = _createSwitchController(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -254,15 +283,6 @@ void main() {
             ),
           ],
         ),
-      );
-      session.execResults[gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')] =
-          const ExecOutput(exitCode: 0, stdout: 'release\n', stderr: '');
-
-      final controller = TerminalSessionController(
-        host: buildHost('box'),
-        repository: ImmediateTerminalRepository(session),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
         snapshotAgents: const [
           RoomAgent(
             tab: 'tab1',
@@ -278,7 +298,8 @@ void main() {
           ),
         ],
       );
-      addTearDown(controller.dispose);
+      session.execResults[gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(exitCode: 0, stdout: 'release\n', stderr: '');
 
       // Jump starts before connect: shows target tab3's path immediately.
       controller.beginTabSwitch('tab3', title: 'deploy');
@@ -328,7 +349,7 @@ void main() {
     });
 
     test('beginTabSwitch when initial poll already has target tab active keeps cwd on cancelTabSwitch', () async {
-      final session = _switchableSession(
+      final (session, controller) = _createSwitchController(
         state: const TermState(
           cwd: '/repo/tab3',
           muxer: 'herdr',
@@ -342,15 +363,6 @@ void main() {
             ),
           ],
         ),
-      );
-      session.execResults[gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')] =
-          const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
-
-      final controller = TerminalSessionController(
-        host: buildHost('box'),
-        repository: ImmediateTerminalRepository(session),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
         snapshotAgents: const [
           RoomAgent(
             tab: 'tab3',
@@ -360,7 +372,8 @@ void main() {
           ),
         ],
       );
-      addTearDown(controller.dispose);
+      session.execResults[gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
 
       controller.beginTabSwitch('tab3', title: 'deploy');
       await controller.connect();
@@ -378,7 +391,7 @@ void main() {
     });
 
     test('cancelTabSwitch restores previous cwd and branch when switch never completed', () async {
-      final session = _switchableSession(
+      final (session, controller) = _createSwitchController(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -399,14 +412,6 @@ void main() {
       );
       session.execResults[gitCmd('/repo/tab1', 'rev-parse --abbrev-ref HEAD')] =
           const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
-
-      final controller = TerminalSessionController(
-        host: buildHost('box'),
-        repository: ImmediateTerminalRepository(session),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
-      );
-      addTearDown(controller.dispose);
 
       await controller.connect();
       await Future<void>.delayed(Duration.zero);
@@ -741,21 +746,14 @@ void main() {
         const snippet =
             'Bash: git push origin main\n❯ 1. Yes\n2. Allow during this session';
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalSwitchingOverlay(
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                tabTitle: 'fix-auth',
-                blocker: TerminalSwitchBlocker.connecting,
-                previewSnippet: snippet,
-                previewTimestamp: '2026-12-05T11:58:00Z',
-                previewAlertState: AgentState.blocked,
-                clock: () => fixedNow,
-              ),
-            ),
-          ),
+        await _pumpSwitchingOverlay(
+          tester,
+          tabTitle: 'fix-auth',
+          blocker: TerminalSwitchBlocker.connecting,
+          previewSnippet: snippet,
+          previewTimestamp: '2026-12-05T11:58:00Z',
+          previewAlertState: AgentState.blocked,
+          clock: () => fixedNow,
         );
 
         expect(
@@ -780,17 +778,10 @@ void main() {
         );
 
         // Without previewSnippet, the preview card is omitted.
-        await tester.pumpWidget(
-          const MaterialApp(
-            home: Scaffold(
-              body: TerminalSwitchingOverlay(
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                tabTitle: 'fix-auth',
-                blocker: TerminalSwitchBlocker.connecting,
-              ),
-            ),
-          ),
+        await _pumpSwitchingOverlay(
+          tester,
+          tabTitle: 'fix-auth',
+          blocker: TerminalSwitchBlocker.connecting,
         );
         expect(
           find.byKey(const ValueKey('terminal-switching-preview')),
@@ -873,7 +864,7 @@ void main() {
     test(
       'newTab sets isSwitchingTab and isCreatingTab, resolves created tab id and live cwd, and dismisses on first stdout',
       () async {
-        final session = _switchableSession(
+        final (session, controller) = await _connectSwitchController(
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'herdr',
@@ -882,17 +873,6 @@ void main() {
             ],
           ),
         );
-        final controller = TerminalSessionController(
-          host: buildHost('box'),
-          repository: ImmediateTerminalRepository(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-          switchRedrawGrace: const Duration(milliseconds: 200),
-        );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        await Future<void>.delayed(Duration.zero);
         expect(controller.isSwitchingTab, isFalse);
         expect(controller.isCreatingTab, isFalse);
 
@@ -951,7 +931,7 @@ void main() {
       'plain-shell newTab leaves switchingTabTitle null and clears after switchRedrawGrace when quiet',
       () {
         fakeAsync((async) {
-          final session = _switchableSession(
+          final (session, controller) = _createSwitchController(
             state: const TermState(
               cwd: '/repo/tab1',
               muxer: 'zellij',
@@ -959,13 +939,8 @@ void main() {
                 TerminalTab(id: 'tab1', title: 'api', active: true),
               ],
             ),
-          );
-          final controller = TerminalSessionController(
-            host: buildHost('box'),
-            repository: ImmediateTerminalRepository(session),
-            statePollInterval: const Duration(hours: 1),
-            cpuWarmupDelay: const Duration(hours: 1),
             switchRedrawGrace: const Duration(milliseconds: 60),
+            registerTearDown: false,
           );
           try {
             unawaited(controller.connect());
@@ -1014,7 +989,7 @@ void main() {
     test(
       'refused newTab clears overlay immediately along with tab and cwd rollback',
       () async {
-        final session = _switchableSession(
+        final (session, controller) = await _connectSwitchController(
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'herdr',
@@ -1023,16 +998,6 @@ void main() {
             ],
           ),
         );
-        final controller = TerminalSessionController(
-          host: buildHost('box'),
-          repository: ImmediateTerminalRepository(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-        );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        await Future<void>.delayed(Duration.zero);
 
         session.holdTabActions = true;
         final done = controller.newTab(cwd: '/repo/other', harness: 'codex');
@@ -1053,7 +1018,7 @@ void main() {
     test(
       'pipelined newTab followed by selectTab hands overlay cleanly to selectTab',
       () async {
-        final session = _switchableSession(
+        final (session, controller) = await _connectSwitchController(
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'herdr',
@@ -1063,17 +1028,6 @@ void main() {
             ],
           ),
         );
-        final controller = TerminalSessionController(
-          host: buildHost('box'),
-          repository: ImmediateTerminalRepository(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-          switchRedrawGrace: const Duration(milliseconds: 200),
-        );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        await Future<void>.delayed(Duration.zero);
 
         session.holdTabActions = true;
         final created = controller.newTab(harness: 'claude');
@@ -1139,20 +1093,9 @@ void main() {
     test(
       'non-muxer fallback newTab engages overlay, applies live cwd, and lifts on stdout',
       () async {
-        final session = _switchableSession(
+        final (session, controller) = await _connectSwitchController(
           state: const TermState(cwd: '/repo/old'),
         );
-        final controller = TerminalSessionController(
-          host: buildHost('box'),
-          repository: ImmediateTerminalRepository(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-          switchRedrawGrace: const Duration(milliseconds: 200),
-        );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        await Future<void>.delayed(Duration.zero);
 
         session.holdTabActions = true;
         final done = controller.newTab(harness: 'pi');
@@ -1178,45 +1121,21 @@ void main() {
     testWidgets(
       'TerminalSwitchingOverlay renders Opening copy when isCreating is true',
       (tester) async {
-        await tester.pumpWidget(
-          const MaterialApp(
-            home: Scaffold(
-              body: TerminalSwitchingOverlay(
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                tabTitle: 'claude',
-                isCreating: true,
-              ),
-            ),
-          ),
+        await _pumpSwitchingOverlay(
+          tester,
+          tabTitle: 'claude',
+          isCreating: true,
         );
         expect(find.text('Opening claude…'), findsOneWidget);
 
-        await tester.pumpWidget(
-          const MaterialApp(
-            home: Scaffold(
-              body: TerminalSwitchingOverlay(
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                isCreating: true,
-              ),
-            ),
-          ),
-        );
+        await _pumpSwitchingOverlay(tester, isCreating: true);
         expect(find.text('Opening new tab…'), findsOneWidget);
 
-        await tester.pumpWidget(
-          const MaterialApp(
-            home: Scaffold(
-              body: TerminalSwitchingOverlay(
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                tabTitle: 'claude',
-                blocker: TerminalSwitchBlocker.linkReconnecting,
-                isCreating: true,
-              ),
-            ),
-          ),
+        await _pumpSwitchingOverlay(
+          tester,
+          tabTitle: 'claude',
+          blocker: TerminalSwitchBlocker.linkReconnecting,
+          isCreating: true,
         );
         expect(find.text('Reconnecting…'), findsOneWidget);
         expect(
@@ -1224,17 +1143,10 @@ void main() {
           findsOneWidget,
         );
 
-        await tester.pumpWidget(
-          const MaterialApp(
-            home: Scaffold(
-              body: TerminalSwitchingOverlay(
-                palette: AppPalette.catppuccin,
-                brightness: Brightness.dark,
-                blocker: TerminalSwitchBlocker.linkReconnecting,
-                isCreating: true,
-              ),
-            ),
-          ),
+        await _pumpSwitchingOverlay(
+          tester,
+          blocker: TerminalSwitchBlocker.linkReconnecting,
+          isCreating: true,
         );
         expect(
           find.text('Will open a new tab once the link returns.'),
@@ -1335,7 +1247,7 @@ void main() {
     test(
       'selectTab on pending tab id while newTab is in flight returns false without cancelling newTab overlay',
       () async {
-        final session = _switchableSession(
+        final (session, controller) = await _connectSwitchController(
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'herdr',
@@ -1344,16 +1256,6 @@ void main() {
             ],
           ),
         );
-        final controller = TerminalSessionController(
-          host: buildHost('box'),
-          repository: ImmediateTerminalRepository(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-        );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        await Future<void>.delayed(Duration.zero);
 
         session.holdTabActions = true;
         final created = controller.newTab(harness: 'claude');
@@ -1393,48 +1295,23 @@ void main() {
     test(
       'silent reconnect while newTab is in flight clears pending placeholder instead of sending it as initialTabId',
       () async {
-        final firstSession = _switchableSession(
-          state: const TermState(
-            cwd: '/repo/tab1',
-            muxer: 'herdr',
-            tabs: [
-              TerminalTab(id: 'tab1', title: 'api', active: true),
-            ],
-          ),
+        const initialState = TermState(
+          cwd: '/repo/tab1',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api', active: true),
+          ],
         );
-        final secondSession = _switchableSession(
-          state: const TermState(
-            cwd: '/repo/tab1',
-            muxer: 'herdr',
-            tabs: [
-              TerminalTab(id: 'tab1', title: 'api', active: true),
-            ],
-          ),
+        final firstSession = _switchableSession(state: initialState);
+        final secondSession = _switchableSession(state: initialState);
+        final repo = CallbackTerminalRepository(
+          (_, _, callIndex) => callIndex == 0 ? firstSession : secondSession,
         );
-        final requestedInitialTabs = <String?>[];
-        var connects = 0;
-        final repo = _RecordingConnectRepository((
-          host, {
-          required int columns,
-          required int rows,
-          String? initialTabId,
-          bool keepSize = false,
-        }) async {
-          requestedInitialTabs.add(initialTabId);
-          connects += 1;
-          return connects == 1 ? firstSession : secondSession;
-        });
 
-        final controller = TerminalSessionController(
-          host: buildHost('box'),
+        final (_, controller) = await _connectSwitchController(
+          state: initialState,
           repository: repo,
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
         );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        await Future<void>.delayed(Duration.zero);
         expect(controller.activeTab?.id, 'tab1');
 
         firstSession.holdTabActions = true;
@@ -1455,7 +1332,7 @@ void main() {
         expect(controller.isSwitchingTab, isFalse);
         expect(controller.isCreatingTab, isFalse);
         // Must fall back to lastKnownActiveTabId ('tab1'), never a pending id.
-        expect(requestedInitialTabs, [null, 'tab1']);
+        expect(repo.connects.map((c) => c.initialTabId), [null, 'tab1']);
 
         // Settling the aborted newTab future after reconnect is a clean no-op.
         firstSession.releaseNextTabAction(refuse: true);
@@ -1463,32 +1340,4 @@ void main() {
       },
     );
   });
-}
-
-class _RecordingConnectRepository implements SshTerminalRepository {
-  _RecordingConnectRepository(this._connect);
-
-  final Future<SshTerminalSession> Function(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize,
-  })
-  _connect;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) => _connect(
-    host,
-    columns: columns,
-    rows: rows,
-    initialTabId: initialTabId,
-    keepSize: keepSize,
-  );
 }

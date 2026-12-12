@@ -298,7 +298,7 @@ void main() {
       final plainSession = _FakePlainSession();
       final fallbackController = TerminalSessionController(
         host: buildHost('fallback'),
-        repository: _SingleSessionRepository(plainSession),
+        repository: ImmediateTerminalRepository(plainSession),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         eventSink: fallbackEvents.add,
@@ -479,26 +479,11 @@ TerminalSessionController _controllerFor(
 }) {
   return TerminalSessionController(
     host: buildHost('node'),
-    repository: _SingleSessionRepository(session),
+    repository: ImmediateTerminalRepository(session),
     statePollInterval: const Duration(hours: 1),
     cpuWarmupDelay: const Duration(hours: 1),
     eventSink: eventSink,
   );
-}
-
-class _SingleSessionRepository implements SshTerminalRepository {
-  _SingleSessionRepository(this.session);
-
-  final SshTerminalSession session;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async => session;
 }
 
 class _FailingRepository implements SshTerminalRepository {

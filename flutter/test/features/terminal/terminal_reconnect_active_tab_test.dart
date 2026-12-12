@@ -2,12 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -102,27 +100,6 @@ class _ReconnectFakeSession
   }
 }
 
-class _RecordingRepository implements SshTerminalRepository {
-  _RecordingRepository(this._onConnect);
-
-  final SshTerminalSession Function(int attempt, String? initialTabId)
-  _onConnect;
-  final List<String?> requestedInitialTabs = <String?>[];
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    final attempt = requestedInitialTabs.length;
-    requestedInitialTabs.add(initialTabId);
-    return _onConnect(attempt, initialTabId);
-  }
-}
-
 void main() {
   test(
     'unexpected disconnect auto-reconnect passes lastKnownActiveTabId as initialTabId without arming tab-switch scrim',
@@ -131,7 +108,7 @@ void main() {
       late _ReconnectFakeSession secondSession;
       final reconnected = Completer<void>();
 
-      final repo = _RecordingRepository((attempt, initialTabId) {
+      final repo = CallbackTerminalRepository((_, initialTabId, attempt) {
         if (attempt == 0) {
           firstSession = _ReconnectFakeSession(
             initialTabAccepted: false,
@@ -179,7 +156,7 @@ void main() {
       await controller.connect();
       await Future<void>.delayed(Duration.zero);
 
-      expect(repo.requestedInitialTabs, <String?>[null]);
+      expect(repo.connects.map((c) => c.initialTabId), <String?>[null]);
       expect(controller.activeTab?.id, 't2');
       expect(controller.isSwitchingTab, isFalse);
 
@@ -190,7 +167,7 @@ void main() {
 
       // Auto-reconnect must request previously active tab `t2` without arming
       // the tab-switch scrim.
-      expect(repo.requestedInitialTabs, <String?>[null, 't2']);
+      expect(repo.connects.map((c) => c.initialTabId), <String?>[null, 't2']);
       expect(controller.isConnected, isTrue);
       expect(controller.activeTab?.id, 't2');
       expect(controller.isSwitchingTab, isFalse);

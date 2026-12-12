@@ -11,6 +11,8 @@ import 'package:tunn_app/features/room/domain/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 
+import '../../../support/test_doubles.dart';
+
 Uint8List _hex(String s) => Uint8List.fromList([
   for (var i = 0; i < s.length; i += 2)
     int.parse(s.substring(i, i + 2), radix: 16),
@@ -42,33 +44,6 @@ Map<String, Object?> _vectors() {
   // repository root.
   final file = File('../testdata/relayproto/vectors.json');
   return (jsonDecode(file.readAsStringSync()) as Map).cast<String, Object?>();
-}
-
-/// A scripted relay socket: the test pushes server messages and reads what
-/// the client sent.
-class _FakeSocket implements PairingSocket {
-  final StreamController<Object?> server = StreamController<Object?>();
-  final List<Map<String, Object?>> sent = [];
-  final Completer<void> sentHello = Completer<void>();
-  bool closed = false;
-
-  @override
-  Stream<Object?> get messages => server.stream;
-
-  @override
-  void send(String text) {
-    final m = (jsonDecode(text) as Map).cast<String, Object?>();
-    sent.add(m);
-    if (m['type'] == 'hello' && !sentHello.isCompleted) sentHello.complete();
-  }
-
-  @override
-  Future<void> close() async {
-    closed = true;
-    if (!server.isClosed) unawaited(server.close());
-  }
-
-  void push(Map<String, Object?> m) => server.add(jsonEncode(m));
 }
 
 void main() {
@@ -107,12 +82,12 @@ void main() {
     );
     final nonce = Uint8List.fromList(List<int>.generate(32, (i) => 255 - i));
 
-    late _FakeSocket socket;
+    late ScriptedPairingSocket socket;
     late List<(Uri, String)> connects;
     late PairingClient client;
 
     setUp(() {
-      socket = _FakeSocket();
+      socket = ScriptedPairingSocket();
       connects = [];
       client = SocketPairingClient(
         connect: (uri, {required origin}) async {

@@ -16,6 +16,7 @@ import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
+import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -298,6 +299,39 @@ class ImmediateTerminalRepository implements SshTerminalRepository {
   }
 }
 
+/// A repository that delegates each connect to a callback and records every
+/// connect call (host name, host key, and requested [initialTabId]).
+class CallbackTerminalRepository implements SshTerminalRepository {
+  CallbackTerminalRepository(this._onConnect);
+
+  final FutureOr<SshTerminalSession> Function(
+    RoomTarget host,
+    String? initialTabId,
+    int callIndex,
+  )
+  _onConnect;
+
+  final List<({String host, String hostKey, String? initialTabId})> connects =
+      [];
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+    String? initialTabId,
+    bool keepSize = false,
+  }) async {
+    final index = connects.length;
+    connects.add((
+      host: host.name,
+      hostKey: host.hostKey,
+      initialTabId: initialTabId,
+    ));
+    return _onConnect(host, initialTabId, index);
+  }
+}
+
 /// A repository that hands out a session per connect and counts the calls, so
 /// tests can observe silent reconnects.
 class CountingTerminalRepository implements SshTerminalRepository {
@@ -364,6 +398,8 @@ class FakeNetworkConnectivity implements NetworkConnectivity {
   final StreamController<void> _controller = StreamController<void>.broadcast();
 
   void emit() => _controller.add(null);
+
+  Future<void> close() => _controller.close();
 
   @override
   Stream<void> get onNetworkChanged => _controller.stream;
@@ -960,6 +996,17 @@ class ControllableAuxSession
           for (final tab in current.tabs) tab.copyWith(active: tab.id == id),
         ],
       );
+    } else if (action == TerminalTabAction.close &&
+        id != null &&
+        current != null) {
+      state = TermState(
+        cwd: current.cwd,
+        muxer: current.muxer,
+        tabs: [
+          for (final tab in current.tabs)
+            if (tab.id != id) tab,
+        ],
+      );
     }
     return state;
   }
@@ -1307,5 +1354,41 @@ class NoopPushRelayClient implements PushRelayClient {
     bool clearUpdateToken = false,
     bool armed = false,
   }) async {}
+}
+
+/// Scripted [PairingSocket] that records client JSON frames and lets tests
+/// push server messages (including a standard challenge frame).
+class ScriptedPairingSocket implements PairingSocket {
+  final StreamController<Object?> server = StreamController<Object?>();
+  final List<Map<String, Object?>> sent = <Map<String, Object?>>[];
+  final Completer<void> sentHello = Completer<void>();
+  bool closed = false;
+
+  @override
+  Stream<Object?> get messages => server.stream;
+
+  @override
+  void send(String text) {
+    final decoded = (jsonDecode(text) as Map).cast<String, Object?>();
+    sent.add(decoded);
+    if (decoded['type'] == 'hello' && !sentHello.isCompleted) {
+      sentHello.complete();
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    if (!server.isClosed) {
+      unawaited(server.close());
+    }
+  }
+
+  void push(Map<String, Object?> message) => server.add(jsonEncode(message));
+
+  void challenge() => push({
+    'type': 'challenge',
+    'nonce': base64.encode(List<int>.filled(32, 7)),
+  });
 }
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
@@ -19,11 +20,9 @@ import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
-import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -33,45 +32,12 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import '../../support/test_doubles.dart';
 import '../push/push_controller_test.dart';
 
-class _CapturingTerminalRepository implements SshTerminalRepository {
-  _CapturingTerminalRepository(this._factory);
-
-  final Future<SshTerminalSession> Function(
-    RoomTarget host,
-    String? initialTabId,
-    int callIndex,
-  )
-  _factory;
-
-  final List<({String host, String hostKey, String? initialTabId})> connects =
-      [];
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) {
-    final index = connects.length;
-    connects.add((
-      host: host.name,
-      hostKey: host.hostKey,
-      initialTabId: initialTabId,
-    ));
-    return _factory(host, initialTabId, index);
+Future<void> _pumpFakeMicrotasks(FakeAsync fake) async {
+  for (var i = 0; i < 8; i++) {
+    fake.flushMicrotasks();
+    await Future<void>.value();
   }
-}
-
-class _CompleterRoomClient implements RoomClient {
-  final Completer<RoomInfo> completer = Completer<RoomInfo>();
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) => completer.future;
+  fake.flushMicrotasks();
 }
 
 RoomIdentity _makeIdentity() {
@@ -156,6 +122,7 @@ void main() {
     test(
       'blocked push state enables expectedBlockedTab even with empty node.agents and survives silent reconnect',
       () async {
+        final fake = FakeAsync();
         // Node snapshot has NO agents (empty/stale).
         const node = RoomNode(name: 'gpu', online: true);
         final roomController = RoomController(
@@ -168,7 +135,7 @@ void main() {
         await roomController.init();
 
         final sessions = <ControllableAuxSession>[];
-        final repo = _CapturingTerminalRepository((host, initialTabId, _) async {
+        final repo = CallbackTerminalRepository((host, initialTabId, _) async {
           final session = ControllableAuxSession(
             state: TermState(
               muxer: 'rex',
@@ -189,15 +156,17 @@ void main() {
         });
 
         final workspace = TerminalWorkspaceController(repo);
-        addTearDown(workspace.dispose);
+        addTearDown(() => fake.run((_) => workspace.dispose()));
         final alerts = InAppAlertController();
         addTearDown(alerts.dispose);
 
         // Existing session was previously connected, then OS killed the socket
         // while backgrounded.
-        final existing = workspace.open(roomController.hostFor(node));
-        await existing.connect();
-        await Future<void>.delayed(Duration.zero);
+        final existing = fake.run(
+          (_) => workspace.open(roomController.hostFor(node)),
+        );
+        fake.run((_) => unawaited(existing.connect()));
+        await _pumpFakeMicrotasks(fake);
         sessions.first.alive = false;
 
         late ShellNavigationCoordinator nav;
@@ -224,8 +193,10 @@ void main() {
 
         // Push arrives with state: 'blocked' while node.agents is empty and
         // existing session is dead -> triggers silent reconnect automatically.
-        nav.handlePushTap(
-          const PushTapPayload(node: 'gpu', tab: 'tab-7', state: 'blocked'),
+        fake.run(
+          (_) => nav.handlePushTap(
+            const PushTapPayload(node: 'gpu', tab: 'tab-7', state: 'blocked'),
+          ),
         );
 
         // Frame 0: blocked keypad hint & switching state set immediately.
@@ -235,7 +206,7 @@ void main() {
         expect(existing.switchingTabId, 'tab-7');
 
         // Let silent reconnect complete.
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await _pumpFakeMicrotasks(fake);
 
         // Silent reconnect preserved switchingTabId across _closeSession and
         // passed initialTabId: 'tab-7' to repository.connect!
@@ -252,13 +223,14 @@ void main() {
     test(
       'active session resumes immediately without waiting for slow inactive session, and slow active does not stall inactive sessions past head start',
       () async {
+        final fake = FakeAsync();
         final slowInactiveGate = Completer<void>();
         final slowActiveGate = Completer<void>();
         final slowInactive2Gate = Completer<void>();
         final started = <String>[];
 
         final initialByHost = <String, TrackableTerminalSession>{};
-        final repo = _CapturingTerminalRepository((host, _, index) async {
+        final repo = CallbackTerminalRepository((host, _, index) async {
           if (index < 3) {
             final s = TrackableTerminalSession();
             initialByHost[host.id] = s;
@@ -279,14 +251,23 @@ void main() {
           repo,
           inactiveResumeHeadStart: const Duration(milliseconds: 40),
         );
-        addTearDown(workspace.dispose);
+        addTearDown(() => fake.run((_) => workspace.dispose()));
 
-        final inactive1 = workspace.open(buildHost('inactive-1'));
-        final inactive2 = workspace.open(buildHost('inactive-2'));
-        final active = workspace.open(buildHost('active-node'));
-        await inactive1.connect();
-        await inactive2.connect();
-        await active.connect();
+        final inactive1 = fake.run(
+          (_) => workspace.open(buildHost('inactive-1')),
+        );
+        final inactive2 = fake.run(
+          (_) => workspace.open(buildHost('inactive-2')),
+        );
+        final active = fake.run(
+          (_) => workspace.open(buildHost('active-node')),
+        );
+        fake.run((_) {
+          unawaited(inactive1.connect());
+          unawaited(inactive2.connect());
+          unawaited(active.connect());
+        });
+        await _pumpFakeMicrotasks(fake);
         expect(workspace.activeSession, same(active));
 
         // Mark all three dead (background suspend).
@@ -294,29 +275,40 @@ void main() {
           s.alive = false;
         }
 
-        final resumeFuture = workspace.handleAppResumed();
-        await Future<void>.delayed(const Duration(milliseconds: 5));
+        final resumeFuture = fake.run((_) => workspace.handleAppResumed());
+        await _pumpFakeMicrotasks(fake);
 
         // Active session started FIRST; inactive sessions wait during head start.
         expect(started, ['active-node']);
 
         // After head start elapses (40ms), BOTH inactive sessions start
         // CONCURRENTLY even though active-node is still blocked!
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        fake.run((async) => async.elapse(const Duration(milliseconds: 40)));
+        await _pumpFakeMicrotasks(fake);
         expect(started, ['active-node', 'inactive-1', 'inactive-2']);
 
         // Unblock active-node: active becomes connected while inactive sessions
         // are still blocked!
         slowActiveGate.complete();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await _pumpFakeMicrotasks(fake);
         expect(active.status, TerminalConnectionStatus.connected);
         expect(inactive1.status, TerminalConnectionStatus.connecting);
         expect(inactive2.status, TerminalConnectionStatus.connecting);
 
         // Unblock inactive sessions so handleAppResumed completes cleanly.
+        var resumeCompleted = false;
+        Object? resumeError;
+        unawaited(
+          resumeFuture.then(
+            (_) => resumeCompleted = true,
+            onError: (Object error, StackTrace _) => resumeError = error,
+          ),
+        );
         slowInactiveGate.complete();
         slowInactive2Gate.complete();
-        await resumeFuture;
+        await _pumpFakeMicrotasks(fake);
+        expect(resumeError, isNull);
+        expect(resumeCompleted, isTrue);
         expect(inactive1.status, TerminalConnectionStatus.connected);
         expect(inactive2.status, TerminalConnectionStatus.connected);
       },
@@ -327,7 +319,7 @@ void main() {
       () async {
         final started = <String>[];
         final initialByHost = <String, TrackableTerminalSession>{};
-        final repo = _CapturingTerminalRepository((host, _, index) async {
+        final repo = CallbackTerminalRepository((host, _, index) async {
           if (index < 2) {
             final s = TrackableTerminalSession();
             initialByHost[host.id] = s;
@@ -382,7 +374,7 @@ void main() {
             tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
           ),
         );
-        final repo = _CapturingTerminalRepository((_, _, _) async => auxSession);
+        final repo = CallbackTerminalRepository((_, _, _) async => auxSession);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final alerts = InAppAlertController();
@@ -489,8 +481,8 @@ void main() {
         TerminalWorkspaceController workspaceController,
         PushController pushController,
         FakePushService pushService,
-        _CompleterRoomClient roomClient,
-        _CapturingTerminalRepository terminalRepo,
+        FakeRoomClient roomClient,
+        CallbackTerminalRepository terminalRepo,
         List<TerminalEvent> events,
       })
     >
@@ -507,7 +499,7 @@ void main() {
     }) async {
       final events = <TerminalEvent>[];
       final tracker = ResumeLatencyTracker(eventSink: events.add);
-      final roomClient = _CompleterRoomClient();
+      final roomClient = FakeRoomClient()..gate = Completer<void>();
       final roomController = RoomController(
         InMemoryRoomRepository(
           identity: _makeIdentity(),
@@ -516,7 +508,7 @@ void main() {
         ),
         roomClient,
       );
-      final terminalRepo = _CapturingTerminalRepository(connectFactory);
+      final terminalRepo = CallbackTerminalRepository(connectFactory);
       final workspaceController = TerminalWorkspaceController(
         terminalRepo,
         latencyTracker: tracker,
@@ -627,13 +619,12 @@ void main() {
 
         // Even if live room reports gpu offline, an already-connected session
         // is kept open.
-        harness.roomClient.completer.complete(
-          const RoomInfo(
-            room: 'room-1',
-            self: 'ios',
-            nodes: [RoomNode(name: 'gpu', online: false)],
-          ),
+        harness.roomClient.info = const RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [RoomNode(name: 'gpu', online: false)],
         );
+        harness.roomClient.gate!.complete();
         await tester.pumpAndSettle();
 
         expect(find.byType(TerminalPage), findsOneWidget);
@@ -683,13 +674,12 @@ void main() {
 
         // Live room settles and reports gpu is offline -> rolls back to Inbox
         // and closes the speculative session.
-        harness.roomClient.completer.complete(
-          const RoomInfo(
-            room: 'room-1',
-            self: 'ios',
-            nodes: [RoomNode(name: 'gpu', online: false)],
-          ),
+        harness.roomClient.info = const RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [RoomNode(name: 'gpu', online: false)],
         );
+        harness.roomClient.gate!.complete();
         await tester.pumpAndSettle();
 
         expect(find.byType(TerminalPage), findsNothing);
@@ -753,13 +743,12 @@ void main() {
         // Live room arrives with a rotated hostKey while speculative connect
         // has not yet succeeded -> must close stale session and re-dial with
         // newKey, preserving target tab and expectBlocked.
-        harness.roomClient.completer.complete(
-          const RoomInfo(
-            room: 'room-1',
-            self: 'ios',
-            nodes: [RoomNode(name: 'gpu', online: true, hostKey: newKey)],
-          ),
+        harness.roomClient.info = const RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [RoomNode(name: 'gpu', online: true, hostKey: newKey)],
         );
+        harness.roomClient.gate!.complete();
         await tester.pumpAndSettle();
 
         expect(find.byType(TerminalPage), findsOneWidget);
@@ -835,20 +824,19 @@ void main() {
 
         // Live room settles with gpu offline and mac online -> must NOT yank
         // the user back to Inbox while they are viewing mac!
-        harness.roomClient.completer.complete(
-          const RoomInfo(
-            room: 'room-1',
-            self: 'ios',
-            nodes: [
-              RoomNode(name: 'gpu', online: false),
-              RoomNode(
-                name: 'mac',
-                online: true,
-                hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMACKEY',
-              ),
-            ],
-          ),
+        harness.roomClient.info = const RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [
+            RoomNode(name: 'gpu', online: false),
+            RoomNode(
+              name: 'mac',
+              online: true,
+              hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMACKEY',
+            ),
+          ],
         );
+        harness.roomClient.gate!.complete();
         await tester.pumpAndSettle();
 
         expect(find.byType(TerminalPage), findsOneWidget);
@@ -867,7 +855,7 @@ void main() {
       () async {
         final closeGate = Completer<void>();
         final sessions = <ControllableAuxSession>[];
-        final repo = _CapturingTerminalRepository((host, initialTabId, index) async {
+        final repo = CallbackTerminalRepository((host, initialTabId, index) async {
           final session = ControllableAuxSession(
             state: TermState(
               muxer: 'rex',
@@ -942,7 +930,7 @@ void main() {
             tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
           ),
         );
-        final repo = _CapturingTerminalRepository((_, _, _) async => auxSession);
+        final repo = CallbackTerminalRepository((_, _, _) async => auxSession);
         final controller = TerminalSessionController(
           host: buildHost('mac'),
           repository: repo,
@@ -1006,7 +994,7 @@ void main() {
             ],
           ),
         );
-        final repo = _CapturingTerminalRepository((_, _, callIndex) async {
+        final repo = CallbackTerminalRepository((_, _, callIndex) async {
           return callIndex == 0 ? initialSession : reconnectedSession;
         });
         final controller = TerminalSessionController(
@@ -1068,7 +1056,7 @@ void main() {
         final degradedSession = ControllableAuxSession(
           state: const TermState(muxer: 'rex'),
         )..failFetchState = true;
-        final repo = _CapturingTerminalRepository((_, _, callIndex) async {
+        final repo = CallbackTerminalRepository((_, _, callIndex) async {
           return callIndex == 0 ? initialSession : degradedSession;
         });
         final controller = TerminalSessionController(
