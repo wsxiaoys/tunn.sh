@@ -1,5 +1,3 @@
-// ignore_for_file: avoid_print
-
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -24,6 +22,7 @@ Widget _buildApp({
   required double devicePixelRatio,
   required void Function(int cols, int rows, int pxW, int pxH) onResize,
   Size size = const Size(400, 300),
+  bool autoResize = true,
   bool lockMainBufferHeight = false,
   double keyboardInset = 0.0,
   GlobalKey<VtTerminalViewState>? viewKey,
@@ -40,6 +39,7 @@ Widget _buildApp({
       key: viewKey,
       scrollController: scrollController,
       readOnly: true,
+      autoResize: autoResize,
       lockMainBufferHeight: lockMainBufferHeight,
       keyboardInset: keyboardInset,
       repaint: repaint,
@@ -168,11 +168,6 @@ void main() {
       expect(at2.pixelHeight, (at2.rows * cell2.height * 2.0).round());
       expect(at2.pixelWidth, greaterThan(at2.columns));
       expect(at2.pixelHeight, greaterThan(at2.rows));
-      print(
-        'onResize DPR=2.0: cols=${at2.columns} rows=${at2.rows} '
-        'pixelWidth=${at2.pixelWidth} pixelHeight=${at2.pixelHeight} '
-        'cell=${cell2.width}x${cell2.height}',
-      );
 
       final resizes3 = <_ResizeEvent>[];
       final term3 = VtTerminal(cols: 80, rows: 24);
@@ -204,11 +199,6 @@ void main() {
       expect(at3.pixelHeight, (at3.rows * cell3.height * 3.0).round());
       expect(at3.pixelWidth, greaterThan(at2.pixelWidth));
       expect(at3.pixelHeight, greaterThan(at2.pixelHeight));
-      print(
-        'onResize DPR=3.0: cols=${at3.columns} rows=${at3.rows} '
-        'pixelWidth=${at3.pixelWidth} pixelHeight=${at3.pixelHeight} '
-        'cell=${cell3.width}x${cell3.height}',
-      );
 
       // Live DPR-only change with an unchanged grid must re-emit once, and
       // repeated identical layouts must not re-emit.
@@ -255,11 +245,6 @@ void main() {
       expect(second.rows, first.rows);
       expect(second.pixelWidth, (first.columns * liveCell.width * 3.0).round());
       expect(second.pixelHeight, (first.rows * liveCell.height * 3.0).round());
-      print(
-        'onResize DPR-only change (2.0 -> 3.0): '
-        'before=${first.columns}x${first.rows} (${first.pixelWidth}x${first.pixelHeight}) '
-        'after=${second.columns}x${second.rows} (${second.pixelWidth}x${second.pixelHeight})',
-      );
 
       // Subsequent pump with nothing changed: must not re-emit.
       await tester.pump();
@@ -441,13 +426,6 @@ void main() {
         yStart: bottomBandStart,
         yEnd: bottomBandEnd,
       );
-      print(
-        'pre-scroll (pixels=${scrollController.position.pixels}): '
-        'bottom-strip tap -> cell=(${preScrollCell.x}, ${preScrollCell.y}) '
-        'rowText="$preScrollText" '
-        'paintedBottomBand=(litCells=${preScrollBand.litCells}, '
-        'maxLitCol=${preScrollBand.maxLitCol})',
-      );
       expect(preScrollCell.y, lessThan(promptRow));
       expect(preScrollText, isNot(bottomPrompt));
       expect(preScrollBand.litCells, lessThanOrEqualTo(10));
@@ -469,14 +447,6 @@ void main() {
         cols: terminal.cols,
         yStart: bottomBandStart,
         yEnd: bottomBandEnd,
-      );
-      print(
-        'post-scroll (pixels=${scrollController.position.pixels}, '
-        'maxScrollExtent=$maxExtent, promptRow=$promptRow): '
-        'bottom-strip tap -> cell=(${postScrollCell.x}, ${postScrollCell.y}) '
-        'rowText="$postScrollText" '
-        'paintedBottomBand=(litCells=${postScrollBand.litCells}, '
-        'maxLitCol=${postScrollBand.maxLitCol})',
       );
       expect(postScrollCell.y, promptRow);
       expect(postScrollText, bottomPrompt);
@@ -597,7 +567,6 @@ void main() {
       expect(inkInside, greaterThan(0));
 
       var nonBlackBelow = 0;
-      var maxOverflowY = -1;
       for (var y = shrunkSize.height.toInt(); y < img.height; y++) {
         for (var x = 0; x < img.width; x++) {
           final i = (y * img.width + x) * 4;
@@ -605,16 +574,9 @@ void main() {
               img.rgba[i + 1] != 0 ||
               img.rgba[i + 2] != 0) {
             nonBlackBelow++;
-            maxOverflowY = y;
           }
         }
       }
-      print(
-        'clip check (shrunkHeight=${shrunkSize.height.toInt()}, '
-        'parentHeight=${img.height}): '
-        'inkInside=$inkInside nonBlackBelow=$nonBlackBelow '
-        'maxOverflowY=$maxOverflowY',
-      );
       expect(nonBlackBelow, 0);
     },
   );
@@ -661,12 +623,168 @@ void main() {
       final daReply = utf8.decode(ptyWrites.last);
       expect(daReply, startsWith('\x1b[?'));
       expect(daReply, endsWith('c'));
+    },
+  );
 
-      print(
-        'onWritePty round-trip: plain="$plainDecoded" '
-        'bracketed=${jsonEncode(bracketedDecoded)} '
-        'daReply=${jsonEncode(daReply)}',
+  for (final autoResize in const [false, true]) {
+    testWidgets(
+      'non-keyboard pane height shrink reflows rows with autoResize $autoResize '
+      'while keeping ${autoResize ? 'columns unchanged' : 'locked columns'}',
+      (tester) async {
+        const initialSize = Size(858, 650);
+        const shrunkSize = Size(858, 215);
+        final initialTerminalCols = autoResize ? 80 : 120;
+
+        final resizes = <_ResizeEvent>[];
+        final terminal = VtTerminal(cols: initialTerminalCols, rows: 24);
+        final viewKey = GlobalKey<VtTerminalViewState>();
+        final sizeNotifier = ValueNotifier<Size>(initialSize);
+        addTearDown(() {
+          sizeNotifier.dispose();
+          terminal.dispose();
+        });
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<Size>(
+            valueListenable: sizeNotifier,
+            builder: (_, size, _) => _buildApp(
+              terminal: terminal,
+              devicePixelRatio: 2.0,
+              size: size,
+              autoResize: autoResize,
+              lockMainBufferHeight: true,
+              viewKey: viewKey,
+              onResize: (c, r, pw, ph) => resizes.add((
+                columns: c,
+                rows: r,
+                pixelWidth: pw,
+                pixelHeight: ph,
+              )),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final cellSize = viewKey.currentState!.cellSize;
+        if (autoResize) {
+          expect(resizes.length, 1);
+        }
+        final initialCols = terminal.cols;
+        final initialRows = terminal.rows;
+        if (!autoResize) {
+          expect(initialCols, initialTerminalCols);
+        }
+        expect(initialRows * cellSize.height, greaterThan(shrunkSize.height));
+        resizes.clear();
+
+        // Non-keyboard height shrink (keyboardInset == 0, e.g. rotation to landscape).
+        sizeNotifier.value = shrunkSize;
+        await tester.pump();
+
+        expect(resizes.length, 1);
+        expect(resizes.single.columns, initialCols);
+        expect(terminal.cols, initialCols);
+        expect(resizes.single.rows, terminal.rows);
+        expect(
+          resizes.single.rows * cellSize.height,
+          lessThanOrEqualTo(shrunkSize.height),
+        );
+        expect(
+          terminal.rows * cellSize.height,
+          lessThanOrEqualTo(shrunkSize.height),
+        );
+        expect(terminal.rows, lessThan(initialRows));
+
+        // Re-pumping with no further geometry change must not re-emit.
+        await tester.pump();
+        expect(resizes.length, 1);
+      },
+    );
+  }
+
+  testWidgets(
+    'keyboardInset keeps PTY rows invariant when mounted with keyboard up and then dismissed',
+    (tester) async {
+      const paneWidth = 400.0;
+      const fullHeight = 300.0;
+      const keyboardHeight = 120.0;
+      const shrunkHeight = fullHeight - keyboardHeight;
+
+      // 1. Reference mount, keyboard down (H = 300, keyboardInset = 0).
+      //    Record R_ref (18 rows at 13x16 test cell metrics; floor(300/16)=18,
+      //    whereas uncompensated H'=180 yields floor(180/16)=11) and the
+      //    measured cell size, then dispose the widget.
+      final refTerminal = VtTerminal(cols: 80, rows: 24);
+      final refViewKey = GlobalKey<VtTerminalViewState>();
+      addTearDown(refTerminal.dispose);
+
+      await tester.pumpWidget(
+        _buildApp(
+          terminal: refTerminal,
+          devicePixelRatio: 2.0,
+          lockMainBufferHeight: true,
+          viewKey: refViewKey,
+          onResize: (_, _, _, _) {},
+        ),
       );
+      await tester.pump();
+
+      final rRef = refTerminal.rows;
+      final cellSize = refViewKey.currentState!.cellSize;
+      expect((shrunkHeight / cellSize.height).floor(), lessThan(rRef));
+
+      // Dispose the reference mount before mounting the test instance.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+
+      // 2. Mount with the keyboard already UP (H' = H - K = 180,
+      //    keyboardInset = K = 120). _viewportSize starts null, so without
+      //    inset compensation the view would latch the short row count.
+      final resizes = <_ResizeEvent>[];
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final layoutNotifier = ValueNotifier<({double height, double inset})>((
+        height: shrunkHeight,
+        inset: keyboardHeight,
+      ));
+      addTearDown(() {
+        layoutNotifier.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<({double height, double inset})>(
+          valueListenable: layoutNotifier,
+          builder: (_, layout, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: Size(paneWidth, layout.height),
+            keyboardInset: layout.inset,
+            lockMainBufferHeight: true,
+            onResize: (c, r, pw, ph) => resizes.add((
+              columns: c,
+              rows: r,
+              pixelWidth: pw,
+              pixelHeight: ph,
+            )),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Clear the expected initial-mount resize before asserting post-mount
+      // invariance.
+      resizes.clear();
+
+      expect(terminal.rows, rRef);
+      expect(resizes, isEmpty);
+
+      // 3. Dismiss the keyboard (H = 300, keyboardInset = 0): rows must stay
+      //    at R_ref and no onResize event may be emitted.
+      layoutNotifier.value = (height: fullHeight, inset: 0.0);
+      await tester.pump();
+
+      expect(terminal.rows, rRef);
+      expect(resizes, isEmpty);
     },
   );
 }
