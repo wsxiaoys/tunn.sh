@@ -54,14 +54,13 @@ func unreadable(err error) error {
 
 // Node is one online node.
 type Node struct {
-	Room         string
-	Key          string // member key the tunnel authenticated with
-	HostKey      string
-	Platform     string // "linux/amd64"
-	Shell        string
-	Client       *proto.ClientBuild // client build the node reported in its hello (nil if omitted)
-	ClientServed string             // sha256 the fleet serves for Platform ("" if unknown or Client == nil)
-	Kinds        []string           // stream kinds the node serves ("ssh", "web", "punch")
+	Room     string
+	Key      string // member key the tunnel authenticated with
+	HostKey  string
+	Platform string // "linux/amd64"
+	Shell    string
+	Client   *proto.ClientBuild // client build the node reported in its hello (nil if omitted)
+	Kinds    []string           // stream kinds the node serves ("ssh", "web", "punch")
 	// PublicIP is the node's observed TCP source IP at this edge, from the
 	// node tunnel's RemoteAddr. It is what lets a peer-relay pick detect two
 	// co-located nodes behind disjoint private subnets (a sandbox/VM and its
@@ -100,10 +99,10 @@ type NodeInfo struct {
 	// reported none (an old node, or before its first gather).
 	NAT string
 	// Client is the client build the node reported in its hello, or nil when
-	// it reported none (an old node). ClientServed is the sha256 the fleet
-	// serves for the node's platform ("" when unknown or when Client is nil).
+	// it reported none (an old node). Its verdict against the build the fleet
+	// serves is computed at RENDER time from Platform, never stored here: the
+	// served sha256 is a fleet constant for a (release, platform).
 	Client            *proto.ClientBuild
-	ClientServed      string
 	Since             time.Time
 	BytesIn, BytesOut int64
 	Streams           int64
@@ -114,7 +113,7 @@ type NodeInfo struct {
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
-		Kinds: n.Kinds, NAT: n.NAT(), Client: n.Client.Clone(), ClientServed: n.ClientServed, Since: n.Since,
+		Kinds: n.Kinds, NAT: n.NAT(), Client: n.Client.Clone(), Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
@@ -264,19 +263,19 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 
 	platform := cleanPlatform(hello.Platform)
 	client := cleanClientBuild(hello.Client)
+	// build is the welcome's Build only: the sha256 this edge serves for the
+	// platform, which the node compares against its own binary to self-upgrade.
+	// The lease records the node's OWN report (client) and no served copy — the
+	// verdict against the served build is computed where info is rendered.
 	build := ""
 	if m.ClientSum != nil {
 		build, _ = m.ClientSum(platform)
 	}
-	clientServed := ""
-	if client != nil {
-		clientServed = build
-	}
 	n := &Node{
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: platform, Shell: hello.Shell,
-		Client: client, ClientServed: clientServed,
-		Kinds: cleanStreams(hello.Streams), PublicIP: cleanPublicIP(publicIP),
+		Client: client,
+		Kinds:  cleanStreams(hello.Streams), PublicIP: cleanPublicIP(publicIP),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))

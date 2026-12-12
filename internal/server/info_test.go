@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -492,7 +496,7 @@ mac   offline
 		t.Errorf("plain info must not contain agents: line:\n%s", b.String())
 	}
 
-	rawBytes, err := marshalInfoJSONWithAgents(room, admin, online, blobs)
+	rawBytes, err := marshalInfoJSONWithAgents(room, admin, online, blobs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -691,48 +695,50 @@ func TestClientLabelAndStatus(t *testing.T) {
 	cases := []struct {
 		name       string
 		node       mesh.NodeInfo
+		served     string
 		wantStatus string
 		wantLabel  string
 	}{
 		{
 			name:       "nil_client_never_behind",
-			node:       mesh.NodeInfo{Client: nil, ClientServed: shaA},
+			node:       mesh.NodeInfo{Client: nil},
+			served:     shaA,
 			wantStatus: "unknown",
 			wantLabel:  "unknown",
 		},
 		{
 			name: "current_with_commit",
 			node: mesh.NodeInfo{
-				Client:       &proto.ClientBuild{Commit: "c3ce62f339ca", SHA256: shaA, Source: proto.ClientSourceManaged},
-				ClientServed: shaA,
+				Client: &proto.ClientBuild{Commit: "c3ce62f339ca", SHA256: shaA, Source: proto.ClientSourceManaged},
 			},
+			served:     shaA,
 			wantStatus: "current",
 			wantLabel:  "c3ce62f339ca (current)",
 		},
 		{
 			name: "behind_with_commit",
 			node: mesh.NodeInfo{
-				Client:       &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB, Source: proto.ClientSourceManaged},
-				ClientServed: shaA,
+				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB, Source: proto.ClientSourceManaged},
 			},
+			served:     shaA,
 			wantStatus: "behind",
 			wantLabel:  "9bc0aad12083 (behind)",
 		},
 		{
 			name: "no_commit_falls_back_to_sha256_prefix",
 			node: mesh.NodeInfo{
-				Client:       &proto.ClientBuild{SHA256: shaB, Source: proto.ClientSourceUnmanaged},
-				ClientServed: shaA,
+				Client: &proto.ClientBuild{SHA256: shaB, Source: proto.ClientSourceUnmanaged},
 			},
+			served:     shaA,
 			wantStatus: "behind",
 			wantLabel:  "fedcba987654 (behind)",
 		},
 		{
 			name: "no_served_sha_is_unknown",
 			node: mesh.NodeInfo{
-				Client:       &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB, Source: proto.ClientSourceManaged},
-				ClientServed: "",
+				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB, Source: proto.ClientSourceManaged},
 			},
+			served:     "",
 			wantStatus: "unknown",
 			wantLabel:  "9bc0aad12083 (unknown)",
 		},
@@ -740,10 +746,10 @@ func TestClientLabelAndStatus(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := clientStatus(tc.node.Client, tc.node.ClientServed); got != tc.wantStatus {
+			if got := clientStatus(tc.node.Client, tc.served); got != tc.wantStatus {
 				t.Errorf("clientStatus() = %q, want %q", got, tc.wantStatus)
 			}
-			if got := clientLabel(tc.node); got != tc.wantLabel {
+			if got := clientLabel(tc.node, tc.served); got != tc.wantLabel {
 				t.Errorf("clientLabel() = %q, want %q", got, tc.wantLabel)
 			}
 		})
@@ -752,7 +758,19 @@ func TestClientLabelAndStatus(t *testing.T) {
 
 func TestWriteInfoAndJSONClientBuild(t *testing.T) {
 	t.Parallel()
-	s := &Server{Public: ParsePublic("tunn.sh")}
+	// The served sha256 comes from THIS server's own clientSet at render time,
+	// so the fixture serves one real binary from a temp dir.
+	bin := filepath.Join(t.TempDir(), "tunn-linux-amd64")
+	if err := os.WriteFile(bin, []byte("served-client-binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clients, err := loadClientSet("", filepath.Dir(bin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("served-client-binary"))
+	served := hex.EncodeToString(sum[:])
+	s := &Server{Public: ParsePublic("tunn.sh"), clients: clients}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	cur := store.Member{Name: "box-a", Key: "ka", Access: store.Access{Node: true}}
 	behind := store.Member{Name: "box-b", Key: "kb", Access: store.Access{Node: true}}
@@ -760,18 +778,15 @@ func TestWriteInfoAndJSONClientBuild(t *testing.T) {
 	off := store.Member{Name: "box-d", Key: "kd", Access: store.Access{Node: true}}
 	room := store.Room{ID: "amber-fox-42", Members: []store.Member{admin, cur, behind, legacy, off}}
 
-	const served = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	const older = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 	online := []mesh.NodeInfo{
 		{
 			Name: "box-a", Key: "ka", Platform: "linux/amd64",
-			Client:       &proto.ClientBuild{Version: "v1.0.0", Commit: "c3ce62f339ca", SHA256: served, Source: proto.ClientSourceManaged},
-			ClientServed: served,
+			Client: &proto.ClientBuild{Version: "v1.0.0", Commit: "c3ce62f339ca", SHA256: served, Source: proto.ClientSourceManaged},
 		},
 		{
 			Name: "box-b", Key: "kb", Platform: "linux/amd64",
-			Client:       &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: older, Source: proto.ClientSourceUnmanaged},
-			ClientServed: served,
+			Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: older, Source: proto.ClientSourceUnmanaged},
 		},
 		{
 			Name: "box-c", Key: "kc", Platform: "darwin/arm64",

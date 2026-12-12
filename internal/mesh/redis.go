@@ -128,13 +128,12 @@ type nodeLease struct {
 	// disjoint private subnet. Additive and omitempty: an edge that never
 	// reads it, and a node that reported none, both round-trip unchanged.
 	PublicIP string `json:"public_ip,omitempty"`
-	// Client is the client build the node reported in its hello, and
-	// ClientServed is the sha256 the fleet serves for its platform, so any
-	// edge can tell whether the node is current or behind from Redis alone.
-	// Additive and omitempty: an old node omits Client and both keys are
-	// omitted from its lease.
-	Client       *proto.ClientBuild `json:"client,omitempty"`
-	ClientServed string             `json:"client_served,omitempty"`
+	// Client is the client build the node reported in its hello, so any edge can
+	// show what the node runs. Additive and omitempty: an old node omits Client
+	// and the key is absent from its lease. The build the fleet SERVES for the
+	// node's platform is not stored here: it is a fleet constant for a
+	// (release, platform), and the edge that renders info looks up its own.
+	Client *proto.ClientBuild `json:"client,omitempty"`
 
 	Room     string    `json:"room"`
 	HostKey  string    `json:"host_key,omitempty"`
@@ -147,7 +146,7 @@ type nodeLease struct {
 // The byte and stream counters stay at the holding edge (advisory).
 func (l nodeLease) info(key, name string) NodeInfo {
 	return NodeInfo{Name: name, Key: key, HostKey: l.HostKey, Platform: l.Platform, Shell: l.Shell,
-		Kinds: l.Kinds, NAT: l.NAT, Client: l.Client.Clone(), ClientServed: l.ClientServed,
+		Kinds: l.Kinds, NAT: l.NAT, Client: l.Client.Clone(),
 		Since: l.Since, EdgeID: l.EdgeID, Region: l.Region}
 }
 
@@ -245,8 +244,8 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
 	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
 		Candidates: n.Candidates(), NAT: n.NAT(), PublicIP: n.PublicIP,
-		Client: n.Client.Clone(), ClientServed: n.ClientServed,
-		Room: n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
+		Client: n.Client.Clone(),
+		Room:   n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }
 
 func (d *redisDirectory) leaseJSON(n *Node, e epoch) []byte {
