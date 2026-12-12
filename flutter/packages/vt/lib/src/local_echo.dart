@@ -523,7 +523,8 @@ class LocalEchoEngine {
       _cols = state.cols;
       _rows = state.rows;
       _lineOverflowed = false;
-    } else if (state.cursorY != _anchorY ||
+    } else if (state.cursorX != _anchorX ||
+        state.cursorY != _anchorY ||
         state.cols != _cols ||
         state.rows != _rows) {
       clear();
