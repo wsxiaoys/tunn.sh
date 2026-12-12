@@ -308,6 +308,7 @@ type session struct {
 	// the swap failed.
 	frozen           bool
 	detachPendingGen uint64
+	lastDropErr      error
 
 	owner string
 
@@ -502,10 +503,17 @@ func (s *session) finishDetach(tr net.Conn, closing bool) {
 // graceful CLOSE was already requested before the transport dropped, terminate
 // immediately so Close() does not linger until GraceTTL.
 func (s *session) detach(gen uint64) {
+	s.detachWithReason(gen, nil)
+}
+
+func (s *session) detachWithReason(gen uint64, reason error) {
 	s.mu.Lock()
 	if s.gen != gen || s.closed || !s.connected {
 		s.mu.Unlock()
 		return
+	}
+	if reason != nil && s.lastDropErr == nil {
+		s.lastDropErr = reason
 	}
 	if s.frozen && !s.closeSent {
 		// A live transport swap is in flight; defer detaching until unfreeze
@@ -574,6 +582,7 @@ func (s *session) reattachWithEpoch(tr net.Conn, peerRecv, epoch uint64, mac []b
 	s.tr = tr
 	s.connected = true
 	s.detachPendingGen = 0
+	s.lastDropErr = nil
 	s.sentOffset = peerRecv
 	s.trimLocked()
 	now := s.clockNow()
@@ -609,6 +618,7 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.tr = tr
 	s.connected = true
 	s.detachPendingGen = 0
+	s.lastDropErr = nil
 	s.sentOffset = replayStart
 	s.trimLocked()
 	now := s.clockNow()
@@ -648,6 +658,7 @@ func (s *session) installOpen(tr net.Conn, pending bool) uint64 {
 	s.tr = tr
 	s.connected = true
 	s.openPending = pending
+	s.lastDropErr = nil
 	s.sentOffset = 0
 	now := s.clockNow()
 	s.lastRecv = now
@@ -798,6 +809,9 @@ func (s *session) severIfStale(gen uint64, since time.Time, sinceSeq uint64) {
 	if s.closed || !s.connected || s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) || s.frozen || s.backpressuredLocked() {
 		s.mu.Unlock()
 		return
+	}
+	if s.lastDropErr == nil {
+		s.lastDropErr = errors.New("probe timeout")
 	}
 	tr, closing := s.detachLocked()
 	s.mu.Unlock()

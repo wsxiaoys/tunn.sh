@@ -504,10 +504,19 @@ func (u *udpTransport) hasLocalIPv6() bool {
 	return false
 }
 
+// hasULAIPv6 reports whether the local host has an IPv6 Unique Local Address
+// (fc00::/7) capable of routing remote ULA candidates.
+func (u *udpTransport) hasULAIPv6() bool {
+	if u.hasLocalV6 != nil {
+		return u.hasLocalV6()
+	}
+	return netiface.HasULAIPv6(netiface.List())
+}
+
 // canRouteCandidate reports whether the local host can plausibly route c.
 // IPv4, non-IP hosts, and loopback IPv6 (::1) are always allowed. Global
-// unicast IPv6 requires hasPublicIPv6(); private/ULA or link-local IPv6
-// requires hasLocalIPv6().
+// unicast IPv6 requires hasPublicIPv6(); ULA (fc00::/7) requires hasULAIPv6();
+// other local/link-local IPv6 requires hasLocalIPv6().
 func (u *udpTransport) canRouteCandidate(c proto.Candidate) bool {
 	ip, err := netip.ParseAddr(c.Host)
 	if err != nil {
@@ -519,6 +528,9 @@ func (u *udpTransport) canRouteCandidate(c proto.Candidate) bool {
 	}
 	if netiface.IsPublic(ip) {
 		return u.hasPublicIPv6()
+	}
+	if ip.IsPrivate() {
+		return u.hasULAIPv6()
 	}
 	return u.hasLocalIPv6()
 }

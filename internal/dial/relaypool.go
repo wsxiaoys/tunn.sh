@@ -120,6 +120,7 @@ func (p *RelayPool) clockNow() time.Time {
 type dialCall struct {
 	done   chan struct{}
 	cancel context.CancelFunc
+	reset  atomic.Bool
 	rc     *relayConn
 	err    error
 }
@@ -442,43 +443,53 @@ func (p *RelayPool) sweep() {
 // holding the pool mutex across the network, so dials for other keys, Reset,
 // drop, and sweep never block on a slow handshake.
 func (p *RelayPool) get(ctx context.Context, cfg RelayClientConfig, key string) (*relayConn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil, errRelayPoolClosed
-	}
-	p.startReaperLocked()
-	if rc := p.conns()[key]; rc != nil {
-		rc.touch()
-		p.mu.Unlock()
-		return rc, nil
-	}
-	call := p.inflights()[key]
-	if call == nil {
-		dialCtx, dialCancel := context.WithCancel(context.Background())
-		call = &dialCall{
-			done:   make(chan struct{}),
-			cancel: dialCancel,
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		p.inflight[key] = call
-		gen := p.gen
-		go p.runDial(dialCtx, cfg, key, gen, call)
-	}
-	p.mu.Unlock()
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, errRelayPoolClosed
+		}
+		p.startReaperLocked()
+		if rc := p.conns()[key]; rc != nil {
+			rc.touch()
+			p.mu.Unlock()
+			return rc, nil
+		}
+		call := p.inflights()[key]
+		if call == nil {
+			dialCtx, dialCancel := context.WithCancel(context.Background())
+			call = &dialCall{
+				done:   make(chan struct{}),
+				cancel: dialCancel,
+			}
+			p.inflight[key] = call
+			gen := p.gen
+			go p.runDial(dialCtx, cfg, key, gen, call)
+		}
+		p.mu.Unlock()
 
-	select {
-	case <-call.done:
-		if call.err != nil {
+		select {
+		case <-call.done:
+			if call.err == nil {
+				call.rc.touch()
+				return call.rc, nil
+			}
+			if (call.reset.Load() || errors.Is(call.err, errRelayPoolReset)) &&
+				!errors.Is(call.err, errRelayPoolClosed) &&
+				ctx.Err() == nil &&
+				attempt+1 < maxAttempts {
+				continue
+			}
 			return nil, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		call.rc.touch()
-		return call.rc, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
+	return nil, errRelayPoolReset
 }
 
 // runDial performs the network handshake outside p.mu and publishes the result
@@ -511,10 +522,14 @@ func (p *RelayPool) runDial(ctx context.Context, cfg RelayClientConfig, key stri
 		}
 	} else {
 		p.mu.Lock()
+		closed := p.closed
 		if p.inflight[key] == call {
 			delete(p.inflight, key)
 		}
 		p.mu.Unlock()
+		if closed {
+			err = errRelayPoolClosed
+		}
 	}
 	call.rc = rc
 	call.err = err
@@ -621,6 +636,9 @@ func (p *RelayPool) Reset() {
 	p.entries = map[string]*relayConn{}
 	inflight := p.inflight
 	p.inflight = map[string]*dialCall{}
+	for _, call := range inflight {
+		call.reset.Store(true)
+	}
 	p.mu.Unlock()
 	for _, call := range inflight {
 		call.cancel()

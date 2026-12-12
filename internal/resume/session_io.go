@@ -3,6 +3,7 @@ package resume
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -30,10 +31,12 @@ func (s *session) sendFrame(tr net.Conn, gen uint64, typ byte, payload []byte) e
 // frame boundary, holding the frame it has read unprocessed so the receive
 // offset the swap reports is exactly the offset the read loop will resume from.
 func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
-	defer s.detach(gen)
+	var dropErr error
+	defer func() { s.detachWithReason(gen, dropErr) }()
 	for {
 		typ, payload, err := readFrame(br)
 		if err != nil {
+			dropErr = fmt.Errorf("read: %w", err)
 			return
 		}
 		s.mu.Lock()
@@ -264,7 +267,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 				return
 			}
 			if err != nil {
-				s.detach(gen)
+				s.detachWithReason(gen, fmt.Errorf("write: %w", err))
 				return
 			}
 			continue
@@ -288,7 +291,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		s.mu.Unlock()
 
 		if err := writeAll(tr, frameBuf[:frameHeaderLen+n]); err != nil {
-			s.detach(gen)
+			s.detachWithReason(gen, fmt.Errorf("write: %w", err))
 			return
 		}
 

@@ -74,6 +74,10 @@ const DefaultPeerRelayWindow = 600 * time.Millisecond
 // make-before-break active connection migration on a network change.
 const DefaultActiveMigrateTimeout = 700 * time.Millisecond
 
+// DefaultActiveMigrateCooldown suppresses redundant active migration attempts
+// immediately after a direct path was just established or migrated.
+const DefaultActiveMigrateCooldown = 5 * time.Second
+
 // maxPeerRelays is how many in-room relays the caller races in parallel: the
 // server signals up to this many and the first whose leg completes wins.
 const maxPeerRelays = 2
@@ -210,6 +214,11 @@ type Config struct {
 	// connection migration on a network change (0 = DefaultActiveMigrateTimeout).
 	ActiveMigrateTimeout time.Duration
 
+	// ActiveMigrateCooldown suppresses active migration on network-change /
+	// Probe signals shortly after a direct link was established or migrated
+	// (0 = DefaultActiveMigrateCooldown, < 0 disables cooldown).
+	ActiveMigrateCooldown time.Duration
+
 	// ColdStartBackoff is the retry schedule for transient cold-start failures
 	// before a session is established (nil = defaultColdStartBackoff: 250ms, 1s;
 	// an empty non-nil slice disables cold-start retries).
@@ -344,6 +353,10 @@ type runner struct {
 	// activeDirect holds the live pathDirect *quicPipe (nil when the session is
 	// on relay/peer-relay or detached).
 	activeDirect atomic.Pointer[quicPipe]
+	// lastDirectChange holds the UnixNano timestamp (from r.clockNow()) when
+	// the current direct path was established or last actively migrated (0 when
+	// not on a direct path).
+	lastDirectChange atomic.Int64
 	// portHops counts source-port hops attempted on the current direct-path
 	// lifetime, bounding the degrade-time hop before the relay downgrade.
 	portHops atomic.Int32

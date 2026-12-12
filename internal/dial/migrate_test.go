@@ -125,9 +125,10 @@ func TestActiveMigrateDirectSuccess(t *testing.T) {
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:            3 * time.Second,
-			ActiveMigrateTimeout: 2 * time.Second,
-			Probe:                probeCh,
+			HeadStart:             3 * time.Second,
+			ActiveMigrateTimeout:  2 * time.Second,
+			ActiveMigrateCooldown: -1,
+			Probe:                 probeCh,
 			newSocket:            newSocket,
 			learnPeer:            learnPeer,
 			startRelayFn:         func(context.Context, chan<- *winner) {},
@@ -251,9 +252,10 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:            3 * time.Second,
-			ActiveMigrateTimeout: 150 * time.Millisecond,
-			Probe:                probeCh,
+			HeadStart:             3 * time.Second,
+			ActiveMigrateTimeout:  150 * time.Millisecond,
+			ActiveMigrateCooldown: -1,
+			Probe:                 probeCh,
 			newSocket:            newSocket,
 			learnPeer:            learnPeer,
 			startRelayFn:         func(context.Context, chan<- *winner) {},
@@ -508,4 +510,142 @@ func TestActiveMigrateGateRejectReturnsMeasuredProbeRTT(t *testing.T) {
 	if gotRTT != seenRTT {
 		t.Fatalf("tryActiveMigrateGate returned probeRTT = %s, want %s", gotRTT, seenRTT)
 	}
+}
+
+// TestActiveMigrateCooldown verifies that probeOnNetworkChange skips
+// tryActiveMigrate (without setting rebindNeeded) when a direct link was just
+// established or migrated within ActiveMigrateCooldown, resumes migrating once
+// the cooldown elapses, and leaves tryActiveMigrateGate (used by tryPortHop)
+// unaffected by the cooldown.
+func TestActiveMigrateCooldown(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		_ = mgr.Serve(c)
+	})
+
+	var (
+		mu      sync.Mutex
+		sockets []*trackingPacketConn
+	)
+	newSocket := func() (net.PacketConn, error) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		tc := newTrackingPacketConn(pc, false)
+		mu.Lock()
+		sockets = append(sockets, tc)
+		mu.Unlock()
+		return tc, nil
+	}
+	sockCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(sockets)
+	}
+
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	migrateDone := make(chan bool, 4)
+	probeCh := make(chan struct{})
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			Stdin: pr, Stdout: out, Log: io.Discard,
+			HeadStart:            3 * time.Second,
+			ActiveMigrateTimeout: 2 * time.Second,
+			Probe:                probeCh,
+			now:                  clock.Now,
+			newTimer:             clock.NewTimer,
+			newSocket:            newSocket,
+			learnPeer:            resumePeerSeam(key, node.port, true),
+			startRelayFn:         func(context.Context, chan<- *winner) {},
+			onActiveMigrate:      func(ok bool) { migrateDone <- ok },
+		})
+	}()
+
+	if _, err := pw.Write([]byte("init\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("init\n"), 6*time.Second) {
+		t.Fatalf("no initial echo; got %q", out.String())
+	}
+
+	// Send two Probe signals well within DefaultActiveMigrateCooldown (5s);
+	// sending the second proves the first has already been handled.
+	clock.Advance(1 * time.Second)
+	for i := 0; i < 2; i++ {
+		select {
+		case probeCh <- struct{}{}:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out sending probe %d during cooldown", i+1)
+		}
+	}
+	select {
+	case ok := <-migrateDone:
+		t.Fatalf("unexpected active migrate during initial cooldown (ok=%v)", ok)
+	default:
+	}
+	if got := sockCount(); got != 1 {
+		t.Fatalf("socket count = %d during cooldown, want 1", got)
+	}
+
+	// Advance past DefaultActiveMigrateCooldown; Probe must now migrate.
+	clock.Advance(DefaultActiveMigrateCooldown)
+	select {
+	case probeCh <- struct{}{}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out sending probe after cooldown")
+	}
+	select {
+	case ok := <-migrateDone:
+		if !ok {
+			t.Fatal("active migrate after cooldown returned ok=false, want true")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for active migrate after cooldown")
+	}
+	if got := sockCount(); got != 2 {
+		t.Fatalf("socket count = %d after post-cooldown migrate, want 2", got)
+	}
+
+	// Immediately after a successful migration, another Probe within cooldown
+	// must again be suppressed.
+	clock.Advance(1 * time.Second)
+	for i := 0; i < 2; i++ {
+		select {
+		case probeCh <- struct{}{}:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out sending post-migrate probe %d during cooldown", i+1)
+		}
+	}
+	select {
+	case ok := <-migrateDone:
+		t.Fatalf("unexpected second active migrate during post-migrate cooldown (ok=%v)", ok)
+	default:
+	}
+	if got := sockCount(); got != 2 {
+		t.Fatalf("socket count = %d during post-migrate cooldown, want 2", got)
+	}
+
+	// Data still flows cleanly.
+	if _, err := pw.Write([]byte("after\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("init\nafter\n"), 6*time.Second) {
+		t.Fatalf("no echo after cooldown probes; got %q", out.String())
+	}
+
+	cancel()
+	<-done
 }

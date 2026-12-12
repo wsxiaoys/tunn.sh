@@ -64,6 +64,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	defer cancel()
 
 	var mu sync.Mutex
+	var cl *resume.Client
 	first := true
 	dial := func() (net.Conn, error) {
 		mu.Lock()
@@ -73,7 +74,11 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			return newTransportConn(w.rw), nil
 		}
 		mu.Unlock()
-		return r.redial(rctx)
+		var dropErr error
+		if cl != nil {
+			dropErr = cl.LastDropErr()
+		}
+		return r.redialWithReason(rctx, dropErr)
 	}
 
 	r.setRouteKind(w.kind)
@@ -101,7 +106,8 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			})
 		}
 	}
-	cl, err := resume.NewClient(dial, rcfg)
+	var err error
+	cl, err = resume.NewClient(dial, rcfg)
 	if err != nil {
 		_ = w.rw.Close()
 		return err

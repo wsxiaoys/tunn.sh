@@ -56,6 +56,9 @@ func TestUsable(t *testing.T) {
 		"::",              // unspecified
 		"100.64.0.1",      // CGNAT start
 		"100.127.255.254", // CGNAT end
+		"198.18.0.1",      // RFC 2544 benchmarking / Fake-IP TUN start
+		"198.19.255.254",  // RFC 2544 benchmarking / Fake-IP TUN end
+		"::ffff:198.18.0.2",
 	}
 	for _, s := range drop {
 		if Usable(addr(t, s)) {
@@ -101,6 +104,9 @@ func TestIsPublic(t *testing.T) {
 		"ff02::1",
 		"::ffff:10.1.2.3",
 		"::ffff:100.64.0.1",
+		"198.18.0.1",
+		"198.19.255.254",
+		"::ffff:198.18.0.2",
 	}
 	for _, s := range nonPub {
 		if IsPublic(addr(t, s)) {
@@ -130,6 +136,96 @@ func TestHasPublicIPv6(t *testing.T) {
 	withGlobalV6 := append(v4AndULA, Addr{IP: addr(t, "2001:db8::1")})
 	if !HasPublicIPv6(withGlobalV6) {
 		t.Error("HasPublicIPv6(with 2001:db8::1) = false, want true")
+	}
+}
+
+func TestHasULAIPv6(t *testing.T) {
+	t.Parallel()
+	if HasULAIPv6(nil) {
+		t.Error("HasULAIPv6(nil) = true, want false")
+	}
+	noULA := []Addr{
+		{IP: addr(t, "192.168.1.20")},
+		{IP: addr(t, "2001:db8::1")},
+		{IP: addr(t, "fe80::1")},
+	}
+	if HasULAIPv6(noULA) {
+		t.Error("HasULAIPv6(v4 + global v6 + link-local) = true, want false")
+	}
+	withFD := append(append([]Addr(nil), noULA...), Addr{IP: addr(t, "fd00::1")})
+	if !HasULAIPv6(withFD) {
+		t.Error("HasULAIPv6(with fd00::1) = false, want true")
+	}
+	withFC := append(append([]Addr(nil), noULA...), Addr{IP: addr(t, "fc00::1")})
+	if !HasULAIPv6(withFC) {
+		t.Error("HasULAIPv6(with fc00::1) = false, want true")
+	}
+}
+
+// TestBuildCapsGlobalIPv6PerPrefix verifies that build caps global unicast IPv6
+// addresses to at most 2 per (iface, /64 prefix) after deterministic sorting so
+// SLAAC privacy address accumulation cannot flood candidate lists, while
+// preserving addresses on different /64 prefixes or different interfaces.
+func TestBuildCapsGlobalIPv6PerPrefix(t *testing.T) {
+	t.Parallel()
+	raw := []rawIface{
+		{
+			Name: "en0",
+			Up:   true,
+			Addrs: []netip.Prefix{
+				pfx(t, "192.168.1.20/24"),
+				pfx(t, "2001:db8:1::7/64"),
+				pfx(t, "2001:db8:1::3/64"),
+				pfx(t, "2001:db8:1::1/64"),
+				pfx(t, "2001:db8:1::5/64"),
+				pfx(t, "2001:db8:1::2/64"),
+				pfx(t, "2001:db8:2::9/64"),
+				pfx(t, "2001:db8:2::8/64"),
+				pfx(t, "2001:db8:2::a/64"),
+				pfx(t, "fd00:1::1/64"),
+				pfx(t, "fd00:1::2/64"),
+				pfx(t, "fd00:1::3/64"),
+			},
+		},
+		{
+			Name: "en1",
+			Up:   true,
+			Addrs: []netip.Prefix{
+				pfx(t, "2001:db8:1::b/64"),
+				pfx(t, "2001:db8:1::a/64"),
+				pfx(t, "2001:db8:1::c/64"),
+			},
+		},
+	}
+
+	got := build(raw, "en0")
+	want := []string{
+		"192.168.1.20",
+		// en0: 2001:db8:1::/64 capped to first 2 sorted
+		"2001:db8:1::1",
+		"2001:db8:1::2",
+		// en0: 2001:db8:2::/64 capped to first 2 sorted
+		"2001:db8:2::8",
+		"2001:db8:2::9",
+		// en0: ULA not capped by global unicast cap
+		"fd00:1::1",
+		"fd00:1::2",
+		"fd00:1::3",
+		// en1: same /64 on different interface gets its own cap of 2
+		"2001:db8:1::a",
+		"2001:db8:1::b",
+	}
+	var gotIPs []string
+	for _, a := range got {
+		gotIPs = append(gotIPs, a.IP.String())
+	}
+	if len(gotIPs) != len(want) {
+		t.Fatalf("build kept %d addrs %v, want %d %v", len(gotIPs), gotIPs, len(want), want)
+	}
+	for i := range want {
+		if gotIPs[i] != want[i] {
+			t.Fatalf("build[%d] = %s, want %s (full=%v)", i, gotIPs[i], want[i], gotIPs)
+		}
 	}
 }
 

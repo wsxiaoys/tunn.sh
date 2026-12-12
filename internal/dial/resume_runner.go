@@ -23,6 +23,11 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	}
 	probe := r.cfg.Probe
 	handleChange := func() {
+		if r.inActiveMigrateCooldown() {
+			r.dbg("resume: active migrate skipped (cooldown)")
+			cl.ProbeNow()
+			return
+		}
 		if r.tryActiveMigrate(ctx) {
 			cl.ProbeNow()
 			return
@@ -71,7 +76,15 @@ func (r *runner) ensureDetachTime() time.Time {
 // touching other pool keys), then a new punch (so the node issues a new
 // one-time token and current candidates) and a fresh race.
 func (r *runner) redial(ctx context.Context) (net.Conn, error) {
-	r.dbg("resume: transport dropped; reconnecting")
+	return r.redialWithReason(ctx, nil)
+}
+
+func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn, error) {
+	if dropErr != nil {
+		r.dbg("resume: transport dropped (%v); reconnecting", dropErr)
+	} else {
+		r.dbg("resume: transport dropped; reconnecting")
+	}
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
 	r.clearActiveDirect()

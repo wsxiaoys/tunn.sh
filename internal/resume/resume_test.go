@@ -4319,3 +4319,86 @@ func TestProbeNowHedgeDialCommitAndDiscard(t *testing.T) {
 		h.close()
 	})
 }
+
+// TestClientLastDropErr verifies that Client.LastDropErr records the reason a
+// live transport detached (so callers can log it during redial) and clears it
+// once the session reattaches.
+func TestClientLastDropErr(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ServerDefaults())
+	defer m.Close()
+
+	c1, s1 := net.Pipe()
+	c2, s2 := net.Pipe()
+	go func() { _ = m.Serve(s1) }()
+
+	var (
+		cl          *Client
+		dialNum     atomic.Int32
+		redialErrCh = make(chan error, 1)
+		reattached  = make(chan struct{})
+	)
+	var err error
+	cl, err = NewClient(func() (net.Conn, error) {
+		n := dialNum.Add(1)
+		if n == 1 {
+			return c1, nil
+		}
+		if n == 2 {
+			redialErrCh <- cl.LastDropErr()
+			go func() { _ = m.Serve(s2) }()
+			return c2, nil
+		}
+		return nil, errors.New("unexpected third dial")
+	}, ClientDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = cl.Run(ctx) }()
+
+	select {
+	case <-cl.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never became ready")
+	}
+
+	if got := cl.LastDropErr(); got != nil {
+		t.Fatalf("initial LastDropErr() = %v, want nil", got)
+	}
+
+	var sawUpAfterDrop atomic.Bool
+	cl.OnTransport(func(up bool) {
+		if up && dialNum.Load() >= 2 && sawUpAfterDrop.CompareAndSwap(false, true) {
+			close(reattached)
+		}
+	})
+	defer cl.OnTransport(nil)
+
+	// Sever the first transport; the second dial must observe the drop reason.
+	_ = s1.Close()
+
+	select {
+	case dropErr := <-redialErrCh:
+		if dropErr == nil {
+			t.Fatal("LastDropErr() during redial = nil, want non-nil drop reason")
+		}
+		if !errors.Is(dropErr, io.EOF) && !errors.Is(dropErr, io.ErrClosedPipe) {
+			t.Fatalf("LastDropErr() = %v, want EOF or ErrClosedPipe", dropErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for redial after transport drop")
+	}
+
+	select {
+	case <-reattached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reattach")
+	}
+
+	if got := cl.LastDropErr(); got != nil {
+		t.Fatalf("LastDropErr() after reattach = %v, want nil", got)
+	}
+}

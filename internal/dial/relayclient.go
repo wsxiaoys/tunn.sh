@@ -159,6 +159,9 @@ func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, s
 	// the OS timeout. Clear it once the handshake is done, so the long-lived
 	// connection is not killed by it later.
 	_ = conn.SetDeadline(time.Now().Add(relaySetupTimeout))
+	stop := context.AfterFunc(dctx, func() {
+		_ = conn.Close()
+	})
 	var observedHostKey string
 	verify := cfg.HostKey
 	auth := &ssh.ClientConfig{
@@ -177,6 +180,16 @@ func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, s
 		},
 	}
 	sc, chans, reqs, err := ssh.NewClientConn(conn, tmp.addr(), auth)
+	if !stop() {
+		if sc != nil {
+			_ = sc.Close()
+		}
+		_ = conn.Close()
+		if dctx.Err() != nil {
+			return nil, "", dctx.Err()
+		}
+		return nil, "", err
+	}
 	if err != nil {
 		_ = conn.Close()
 		return nil, "", err

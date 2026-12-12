@@ -357,11 +357,39 @@ func (w *Watcher) emit(c Change) {
 }
 
 // fingerprint is a canonical, order-stable string for a set of local addresses:
-// each monitored address with its interface name (when present) and prefix
-// length. It is pure so the change detector can be tested without a real host.
+// IPv4 addresses keep their full IP and prefix length, while IPv6 addresses are
+// fingerprinted by their masked network prefix (deduplicated per interface) so
+// OS SLAAC temporary privacy address rotations on the same /64 do not emit
+// spurious ReasonIface events. It is pure so the change detector can be tested
+// without a real host.
 func fingerprint(addrs []netiface.Addr) string {
 	var b strings.Builder
+	var seenV6 map[string]struct{}
 	for _, a := range addrs {
+		ip := a.IP.Unmap()
+		if ip.Is6() {
+			var pfxStr string
+			if a.Prefix.IsValid() {
+				pfxStr = a.Prefix.Masked().String()
+			} else {
+				pfxStr = ip.String() + "/0"
+			}
+			key := a.Iface + ":" + pfxStr
+			if seenV6 == nil {
+				seenV6 = make(map[string]struct{})
+			}
+			if _, dup := seenV6[key]; dup {
+				continue
+			}
+			seenV6[key] = struct{}{}
+			if a.Iface != "" {
+				b.WriteString(a.Iface)
+				b.WriteByte(':')
+			}
+			b.WriteString(pfxStr)
+			b.WriteByte(';')
+			continue
+		}
 		if a.Iface != "" {
 			b.WriteString(a.Iface)
 			b.WriteByte(':')
