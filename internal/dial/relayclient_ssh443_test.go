@@ -37,7 +37,7 @@ func newSSH443RelayHarness(t *testing.T, mode, relayAddr string, dialTCP func(co
 		t.Fatal(err)
 	}
 	var wsHits atomic.Int32
-	baseHandler := edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: fr.addr}).Handler()
+	baseHandler := edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: dialAndSplice(fr.addr)}).Handler()
 	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wsHits.Add(1)
 		baseHandler.ServeHTTP(w, r)

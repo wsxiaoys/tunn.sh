@@ -3471,7 +3471,7 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wsHits atomic.Int32
-	baseHandler := edgehttp.New(edgehttp.Config{Mesh: mesh.New(st), SSHAddr: fr.addr}).Handler()
+	baseHandler := edgehttp.New(edgehttp.Config{Mesh: mesh.New(st), HandleSSH: dialAndSplice(fr.addr)}).Handler()
 	webSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		wsHits.Add(1)
 		baseHandler.ServeHTTP(rw, req)

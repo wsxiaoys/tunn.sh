@@ -289,10 +289,44 @@ func writeLine(w io.Writer, v any) error {
 }
 
 // ReadRawLine reads one '\n'-terminated line from r without parsing it and
-// without consuming anything after the line, bounded by maxPunchLine. Like
-// ReadStreamHeader it reads byte by byte. The relay uses it to forward a
-// signaling line blind: it must never parse the bytes it carries.
+// without consuming anything after the line, bounded by maxPunchLine. When r
+// is a *bufio.Reader it uses ReadSlice('\n') to avoid 1-byte Read calls while
+// returning an independent copy; otherwise it reads byte by byte so nothing
+// after the line is consumed from r. The relay uses it to forward a signaling
+// line blind: it must never parse the bytes it carries.
 func ReadRawLine(r io.Reader) ([]byte, error) {
+	if br, ok := r.(*bufio.Reader); ok {
+		var line []byte
+		for {
+			frag, err := br.ReadSlice('\n')
+			if err == nil {
+				frag = frag[:len(frag)-1]
+				if len(line)+len(frag) > maxPunchLine {
+					return nil, errors.New("signaling: line too long")
+				}
+				if len(line) == 0 {
+					if len(frag) == 0 {
+						return nil, nil
+					}
+					out := make([]byte, len(frag))
+					copy(out, frag)
+					return out, nil
+				}
+				return append(line, frag...), nil
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				if len(line)+len(frag) > maxPunchLine {
+					return nil, errors.New("signaling: line too long")
+				}
+				line = append(line, frag...)
+				continue
+			}
+			if len(line)+len(frag) > maxPunchLine {
+				return nil, errors.New("signaling: line too long")
+			}
+			return nil, err
+		}
+	}
 	var line []byte
 	b := make([]byte, 1)
 	for {

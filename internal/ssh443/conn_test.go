@@ -189,3 +189,84 @@ func TestConnReadsLargeFrame(t *testing.T) {
 		t.Fatalf("large frame mismatch: got %d bytes", len(got))
 	}
 }
+
+// TestConnIdlePingKeepalive verifies:
+//  1. An idle Conn sends a masked opPing frame after pingIdleInterval.
+//  2. An active Conn sending/receiving data does NOT send spurious Pings.
+//  3. Both local Close() and remote opClose promptly terminate keepaliveLoop.
+func TestConnIdlePingKeepalive(t *testing.T) {
+	orig := pingIdleInterval
+	t.Cleanup(func() { pingIdleInterval = orig })
+
+	t.Run("idle_sends_masked_ping_and_local_close_stops_loop", func(t *testing.T) {
+		pingIdleInterval = 40 * time.Millisecond
+		peer, cli := tcpPair(t)
+		c := newConn(cli, bufio.NewReader(cli))
+
+		op, fin, masked, payload := readRaw(t, peer)
+		if op != opPing || !fin || !masked || len(payload) != 0 {
+			t.Fatalf("idle frame = (op=%#x fin=%v masked=%v len=%d), want masked empty opPing", op, fin, masked, len(payload))
+		}
+
+		_ = c.Close()
+		select {
+		case <-c.pingDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("keepaliveLoop did not exit after Close()")
+		}
+	})
+
+	t.Run("active_conn_no_spurious_pings", func(t *testing.T) {
+		pingIdleInterval = 120 * time.Millisecond
+		peer, cli := tcpPair(t)
+		c := newConn(cli, bufio.NewReader(cli))
+		defer func() {
+			_ = c.Close()
+			select {
+			case <-c.pingDone:
+			case <-time.After(2 * time.Second):
+				t.Error("keepaliveLoop did not exit after Close()")
+			}
+		}()
+
+		const writes = 6
+		done := make(chan error, 1)
+		go func() {
+			for range writes {
+				time.Sleep(35 * time.Millisecond)
+				if _, err := c.Write([]byte("hi")); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+
+		for i := range writes {
+			op, _, _, payload := readRaw(t, peer)
+			if op != opBinary || string(payload) != "hi" {
+				t.Fatalf("frame %d = (op=%#x payload=%q), want opBinary %q (spurious ping?)", i, op, payload, "hi")
+			}
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("write loop: %v", err)
+		}
+	})
+
+	t.Run("remote_close_stops_loop", func(t *testing.T) {
+		pingIdleInterval = 5 * time.Second
+		peer, cli := tcpPair(t)
+		c := newConn(cli, bufio.NewReader(cli))
+
+		writeRawFrame(t, peer, opClose, true, []byte{0x03, 0xE8})
+		buf := make([]byte, 16)
+		if _, err := c.Read(buf); err != io.EOF {
+			t.Fatalf("Read after remote close = %v, want io.EOF", err)
+		}
+		select {
+		case <-c.pingDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("keepaliveLoop did not exit after remote opClose")
+		}
+	})
+}

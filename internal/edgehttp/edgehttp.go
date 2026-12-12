@@ -12,16 +12,15 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -50,9 +49,10 @@ type Config struct {
 	// IPHeader names a header holding the client IP set by a trusted proxy
 	// (e.g. "X-Real-IP"); empty uses the TCP peer address.
 	IPHeader string
-	// SSHAddr is the local SSH service an authenticated root upgrade dials
-	// (M-ssh-443), e.g. "127.0.0.1:2222"; empty disables the :443 SSH path.
-	SSHAddr string
+	// HandleSSH handles an authenticated root WebSocket upgrade (M-ssh-443)
+	// directly in-process with the wrapped WebSocket net.Conn; nil disables
+	// the :443 SSH path.
+	HandleSSH func(net.Conn)
 	// AppUpstream, when non-nil, is the origin (e.g. a Cloudflare Worker) that
 	// serves /app, /app/*, and the Universal Links / App Links
 	// /.well-known files on siteHost. Nil disables those routes (404).
@@ -152,7 +152,7 @@ func (s *Server) appProxy(upstream *url.URL) http.Handler {
 // to the room's SSH service (M-ssh-443); anything else is an ordinary GET /
 // — the landing page (or the relay's pointer) with 200, never an upgrade.
 func (s *Server) root(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.SSHAddr != "" && isWebSocketUpgrade(r) && s.verifyUpgradeAuth(r) {
+	if s.cfg.HandleSSH != nil && isWebSocketUpgrade(r) && s.verifyUpgradeAuth(r) {
 		s.serveSSH(w, r)
 		return
 	}
@@ -493,9 +493,43 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-// serveSSH accepts the authenticated upgrade and splices it to the local SSH
-// service: the WebSocket carries the SSH connection, and closing either side
-// closes the other.
+// remoteAddrConn wraps a net.Conn to report the real client address (from
+// Config.IPHeader or r.RemoteAddr) rather than the WebSocket adapter's
+// synthetic RemoteAddr.
+type remoteAddrConn struct {
+	net.Conn
+	remoteAddr net.Addr
+}
+
+func (c *remoteAddrConn) RemoteAddr() net.Addr { return c.remoteAddr }
+
+// sshRemoteAddr resolves the real client address for an authenticated :443 SSH
+// upgrade: Config.IPHeader when configured and valid, else r.RemoteAddr, else
+// fallback.
+func (s *Server) sshRemoteAddr(r *http.Request, fallback net.Addr) net.Addr {
+	if s.cfg.IPHeader != "" {
+		if raw := strings.TrimSpace(r.Header.Get(s.cfg.IPHeader)); raw != "" {
+			if ip, err := netip.ParseAddr(raw); err == nil {
+				return &net.TCPAddr{IP: ip.Unmap().AsSlice()}
+			}
+			if h, _, err := net.SplitHostPort(raw); err == nil {
+				if ip, err := netip.ParseAddr(h); err == nil {
+					return &net.TCPAddr{IP: ip.Unmap().AsSlice()}
+				}
+			}
+		}
+	}
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return net.TCPAddrFromAddrPort(netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+	}
+	if ip, err := netip.ParseAddr(r.RemoteAddr); err == nil {
+		return &net.TCPAddr{IP: ip.Unmap().AsSlice()}
+	}
+	return fallback
+}
+
+// serveSSH accepts the authenticated upgrade and hands the wrapped WebSocket
+// connection directly to Config.HandleSSH.
 func (s *Server) serveSSH(w http.ResponseWriter, r *http.Request) {
 	// No Origin check: the caller authenticated with the signed credential
 	// checked above.
@@ -511,17 +545,9 @@ func (s *Server) serveSSH(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.CloseNow()
 	c.SetReadLimit(sshWSReadLimit)
-	back, err := net.Dial("tcp", s.cfg.SSHAddr)
-	if err != nil {
-		s.log().Error("web ssh-443 dial failed", "addr", s.cfg.SSHAddr, "err", err)
-		_ = c.Close(websocket.StatusInternalError, "ssh service unavailable")
-		return
-	}
-	defer back.Close()
 	nc := websocket.NetConn(r.Context(), c, websocket.MessageBinary)
-	var once sync.Once
-	shut := func() { once.Do(func() { _ = back.Close(); _ = nc.Close() }) }
-	go func() { _, _ = io.Copy(back, nc); shut() }()
-	_, _ = io.Copy(nc, back)
-	shut()
+	s.cfg.HandleSSH(&remoteAddrConn{
+		Conn:       nc,
+		remoteAddr: s.sshRemoteAddr(r, nc.RemoteAddr()),
+	})
 }

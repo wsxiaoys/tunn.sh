@@ -1,11 +1,13 @@
 package proto
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -1235,4 +1237,97 @@ func TestClientBuildJSON(t *testing.T) {
 	if strings.Contains(string(b), `"client"`) {
 		t.Fatalf("a hello with nil Client must omit the client key: %s", b)
 	}
+}
+
+func TestReadRawLineBufio(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normal_and_multiline", func(t *testing.T) {
+		br := bufio.NewReader(strings.NewReader("first\nsecond\nthird\n"))
+		for _, want := range []string{"first", "second", "third"} {
+			got, err := ReadRawLine(br)
+			if err != nil || string(got) != want {
+				t.Fatalf("ReadRawLine = (%q, %v), want (%q, nil)", got, err, want)
+			}
+		}
+		if _, err := ReadRawLine(br); !errors.Is(err, io.EOF) {
+			t.Fatalf("after last line: err = %v, want io.EOF", err)
+		}
+	})
+
+	t.Run("empty_line", func(t *testing.T) {
+		got, err := ReadRawLine(bufio.NewReader(strings.NewReader("\n")))
+		if err != nil || got != nil {
+			t.Fatalf("ReadRawLine(\\n) = (%#v, %v), want (nil, nil)", got, err)
+		}
+	})
+
+	t.Run("exact_max_length", func(t *testing.T) {
+		want := strings.Repeat("a", maxPunchLine)
+		got, err := ReadRawLine(bufio.NewReader(strings.NewReader(want + "\n")))
+		if err != nil || string(got) != want {
+			t.Fatalf("ReadRawLine(maxPunchLine) = (len %d, %v), want (len %d, nil)", len(got), err, len(want))
+		}
+	})
+
+	t.Run("exceeds_max_length_with_newline", func(t *testing.T) {
+		big := strings.Repeat("a", maxPunchLine+1) + "\n"
+		if _, err := ReadRawLine(bufio.NewReader(strings.NewReader(big))); err == nil || err.Error() != "signaling: line too long" {
+			t.Fatalf("ReadRawLine(max+1 + \\n) err = %v, want signaling: line too long", err)
+		}
+	})
+
+	t.Run("exceeds_max_length_eof", func(t *testing.T) {
+		big := strings.Repeat("a", maxPunchLine+1)
+		if _, err := ReadRawLine(bufio.NewReader(strings.NewReader(big))); err == nil || err.Error() != "signaling: line too long" {
+			t.Fatalf("ReadRawLine(max+1 EOF) err = %v, want signaling: line too long", err)
+		}
+	})
+
+	t.Run("exceeds_bufio_buffer_size", func(t *testing.T) {
+		want := strings.Repeat("xy", 40) // 80 bytes > 16-byte buffer
+		br := bufio.NewReaderSize(strings.NewReader(want+"\nnext\n"), 16)
+		got, err := ReadRawLine(br)
+		if err != nil || string(got) != want {
+			t.Fatalf("ReadRawLine(small buf) = (%q, %v), want (%q, nil)", got, err, want)
+		}
+		got2, err := ReadRawLine(br)
+		if err != nil || string(got2) != "next" {
+			t.Fatalf("second line = (%q, %v), want (%q, nil)", got2, err, "next")
+		}
+	})
+
+	t.Run("eof_without_newline", func(t *testing.T) {
+		if _, err := ReadRawLine(bufio.NewReader(strings.NewReader("partial"))); !errors.Is(err, io.EOF) {
+			t.Fatalf("ReadRawLine(partial) err = %v, want io.EOF", err)
+		}
+	})
+
+	t.Run("no_slice_aliasing", func(t *testing.T) {
+		br := bufio.NewReader(strings.NewReader("aaaa\nbbbb\n"))
+		l1, err := ReadRawLine(br)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l2, err := ReadRawLine(br)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l2[0] = 'Z'
+		if string(l1) != "aaaa" {
+			t.Fatalf("l1 mutated to %q after modifying l2", l1)
+		}
+	})
+
+	t.Run("unbuffered_no_overread", func(t *testing.T) {
+		r := strings.NewReader("hello\nremaining")
+		got, err := ReadRawLine(r)
+		if err != nil || string(got) != "hello" {
+			t.Fatalf("ReadRawLine(unbuffered) = (%q, %v), want (hello, nil)", got, err)
+		}
+		rest, _ := io.ReadAll(r)
+		if string(rest) != "remaining" {
+			t.Fatalf("unbuffered over-read: remaining = %q, want %q", rest, "remaining")
+		}
+	})
 }

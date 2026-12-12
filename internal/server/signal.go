@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,9 +44,10 @@ func (s *Server) cmdSignalWith(ctx context.Context, sess ssh.Session) int {
 		wmu sync.Mutex
 		wg  sync.WaitGroup
 	)
+	br := bufio.NewReader(sess)
 	for {
 		var req proto.SignalReq
-		if err := proto.ReadSignalReq(sess, &req); err != nil {
+		if err := proto.ReadSignalReq(br, &req); err != nil {
 			break // EOF or the session ended
 		}
 		select {

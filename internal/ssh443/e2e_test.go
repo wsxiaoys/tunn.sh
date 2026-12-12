@@ -35,9 +35,9 @@ func testSigner(t *testing.T) ssh.Signer {
 	return s
 }
 
-// startSSHD starts a real SSH server on a loopback port that accepts any key
-// and serves a session channel: `echo <text>`, `cat` (echo stdin), `exit <n>`.
-func startSSHD(t *testing.T) (string, ssh.PublicKey) {
+// startSSHD returns an in-process SSH connection handler that accepts any key
+// and serves a session channel: `echo <text>`, `cat` (echo stdin).
+func startSSHD(t *testing.T) (func(net.Conn), ssh.PublicKey) {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -53,21 +53,7 @@ func startSSHD(t *testing.T) (string, ssh.PublicKey) {
 		},
 	}
 	cfg.AddHostKey(hostSigner)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go serveSSHD(c, cfg)
-		}
-	}()
-	return ln.Addr().String(), hostSigner.PublicKey()
+	return func(c net.Conn) { serveSSHD(c, cfg) }, hostSigner.PublicKey()
 }
 
 func serveSSHD(c net.Conn, cfg *ssh.ServerConfig) {
@@ -134,7 +120,7 @@ func runExec(ch ssh.Channel, cmd string) {
 // SSH host key the caller must pin.
 func startRelay(t *testing.T, admin ssh.Signer) (string, ssh.PublicKey) {
 	t.Helper()
-	sshAddr, hostKey := startSSHD(t)
+	handleSSH, hostKey := startSSHD(t)
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +129,7 @@ func startRelay(t *testing.T, admin ssh.Signer) (string, ssh.PublicKey) {
 	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: sshAddr}).Handler())
+	srv := httptest.NewServer(edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: handleSSH}).Handler())
 	t.Cleanup(srv.Close)
 	return strings.TrimPrefix(srv.URL, "http://"), hostKey
 }
@@ -233,19 +219,6 @@ func TestDialUnknownKeyRejected(t *testing.T) {
 // through ssh443 <-> edgehttp.serveSSH without triggering 1009 StatusMessageTooBig.
 func TestDialSingleLargeWrite(t *testing.T) {
 	t.Parallel()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		_, _ = io.Copy(c, c)
-	}()
 
 	key := testSigner(t)
 	st, err := store.Open("")
@@ -256,8 +229,11 @@ func TestDialSingleLargeWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(edgehttp.New(edgehttp.Config{
-		Mesh:    mesh.New(st),
-		SSHAddr: ln.Addr().String(),
+		Mesh: mesh.New(st),
+		HandleSSH: func(c net.Conn) {
+			defer c.Close()
+			_, _ = io.Copy(c, c)
+		},
 	}).Handler())
 	t.Cleanup(srv.Close)
 

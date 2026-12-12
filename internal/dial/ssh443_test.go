@@ -192,12 +192,36 @@ func startTestSSH443Server(t *testing.T, backAddr string) (wsURL, keyPath string
 		t.Fatal(err)
 	}
 	srv := edgehttp.New(edgehttp.Config{
-		Mesh:    mesh.New(st),
-		SSHAddr: backAddr,
+		Mesh:      mesh.New(st),
+		HandleSSH: dialAndSplice(backAddr),
 	})
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return "ws" + strings.TrimPrefix(ts.URL, "http"), keyPath
+}
+
+// dialAndSplice returns a HandleSSH callback that forwards each incoming
+// WebSocket net.Conn to a test TCP listener at addr.
+func dialAndSplice(addr string) func(net.Conn) {
+	return func(c net.Conn) {
+		defer c.Close()
+		back, err := net.Dial("tcp", addr)
+		if err != nil {
+			return
+		}
+		defer back.Close()
+		done := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(back, c)
+			_ = back.Close()
+			_ = c.Close()
+			close(done)
+		}()
+		_, _ = io.Copy(c, back)
+		_ = back.Close()
+		_ = c.Close()
+		<-done
+	}
 }
 
 func TestDialRelayHost(t *testing.T) {

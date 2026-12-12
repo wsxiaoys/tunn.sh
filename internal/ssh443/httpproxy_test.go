@@ -69,7 +69,7 @@ func selfSignedCert(t *testing.T, dnsNames ...string) (tls.Certificate, *x509.Ce
 // valid for dnsNames, wired to a real SSH server.
 func startRelayTLS(t *testing.T, admin ssh.Signer, dnsNames ...string) (addr string, hostKey ssh.PublicKey, roots *x509.CertPool) {
 	t.Helper()
-	sshAddr, hostKey := startSSHD(t)
+	handleSSH, hostKey := startSSHD(t)
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +79,7 @@ func startRelayTLS(t *testing.T, admin ssh.Signer, dnsNames ...string) (addr str
 		t.Fatal(err)
 	}
 	cert, roots := selfSignedCert(t, dnsNames...)
-	srv := httptest.NewUnstartedServer(edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: sshAddr}).Handler())
+	srv := httptest.NewUnstartedServer(edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: handleSSH}).Handler())
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
@@ -499,5 +499,85 @@ func TestShouldUseProxy(t *testing.T) {
 		if got := shouldUseProxy(tc.target, tc.noProxy); got != tc.want {
 			t.Errorf("shouldUseProxy(%q, %q) = %v, want %v", tc.target, tc.noProxy, got, tc.want)
 		}
+	}
+}
+
+// TestDialTLSSessionResumptionAndALPN verifies that DialTLS negotiates ALPN
+// "http/1.1", resumes TLS sessions on repeat dials via the shared session
+// cache, and never mutates the caller's *tls.Config.
+func TestDialTLSSessionResumptionAndALPN(t *testing.T) {
+	clearProxyEnv(t)
+	key := testSigner(t)
+	handleSSH, hostKey := startSSHD(t)
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mesh.New(st)
+	if _, err := st.CreateRoom(store.KeyString(key.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu      sync.Mutex
+		states  []tls.ConnectionState
+		baseHdl = edgehttp.New(edgehttp.Config{Mesh: m, HandleSSH: handleSSH}).Handler()
+	)
+	cert, roots := selfSignedCert(t, "resume.test")
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			mu.Lock()
+			states = append(states, *r.TLS)
+			mu.Unlock()
+		}
+		baseHdl.ServeHTTP(w, r)
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"http/1.1"},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	addr := strings.TrimPrefix(srv.URL, "https://")
+	callerCfg := &tls.Config{
+		ServerName: "resume.test",
+		RootCAs:    roots,
+		MinVersion: tls.VersionTLS12,
+	}
+
+	// First dial: full handshake, ALPN http/1.1, populates session cache.
+	c1, err := DialTLS(context.Background(), addr, key, callerCfg)
+	if err != nil {
+		t.Fatalf("first DialTLS: %v", err)
+	}
+	assertSSHExec(t, c1, addr, key, hostKey)
+	_ = c1.Close()
+
+	// Caller's tls.Config must not have been mutated.
+	if len(callerCfg.NextProtos) != 0 || callerCfg.ClientSessionCache != nil {
+		t.Fatalf("caller tls.Config was mutated: NextProtos=%v ClientSessionCache=%v", callerCfg.NextProtos, callerCfg.ClientSessionCache)
+	}
+
+	// Second dial: resumes TLS session from the shared cache.
+	c2, err := DialTLS(context.Background(), addr, key, callerCfg)
+	if err != nil {
+		t.Fatalf("second DialTLS: %v", err)
+	}
+	assertSSHExec(t, c2, addr, key, hostKey)
+	_ = c2.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) != 2 {
+		t.Fatalf("recorded %d TLS states, want 2", len(states))
+	}
+	for i, cs := range states {
+		if cs.NegotiatedProtocol != "http/1.1" {
+			t.Errorf("dial %d: NegotiatedProtocol = %q, want %q", i+1, cs.NegotiatedProtocol, "http/1.1")
+		}
+	}
+	if !states[1].DidResume {
+		t.Fatalf("second dial DidResume = false, want true")
 	}
 }

@@ -27,6 +27,7 @@ type Target struct {
 	room   string
 	key    string // the node's member key
 	caller string // the caller's member key, re-checked by a holding edge
+	region string // holding edge's region (m.region when held locally)
 
 	node  *Node      // held here; nil when another edge holds it
 	lease *nodeLease // the holding edge, when node is nil
@@ -75,6 +76,41 @@ func (t *Target) HostKey() string {
 		return t.lease.HostKey
 	}
 	return ""
+}
+
+// NAT returns the node's NAT classification: read off the node when this edge
+// holds it, else the lease the holding edge wrote. Empty when unreported.
+func (t *Target) NAT() string {
+	if t.node != nil {
+		return t.node.NAT()
+	}
+	if t.lease != nil {
+		return t.lease.NAT
+	}
+	return ""
+}
+
+// Region returns the region of the edge holding the node ("" when unset).
+func (t *Target) Region() string {
+	if t.node != nil {
+		return t.region
+	}
+	if t.lease != nil {
+		return t.lease.Region
+	}
+	return ""
+}
+
+// Streams returns the stream kinds the node serves: read off the node when
+// this edge holds it, else the lease the holding edge wrote.
+func (t *Target) Streams() []string {
+	if t.node != nil {
+		return t.node.Kinds
+	}
+	if t.lease != nil {
+		return t.lease.Kinds
+	}
+	return nil
 }
 
 func (m *Mesh) offline(t *Target) error {

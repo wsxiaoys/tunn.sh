@@ -139,6 +139,7 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 	}
 	t := &Target{host: host, room: room.ID, key: target.Key, caller: callerKey}
 	if t.node = m.node(room.ID, target.Key); t.node != nil {
+		t.region = m.region
 		return t, nil
 	}
 	if m.peers == nil {
