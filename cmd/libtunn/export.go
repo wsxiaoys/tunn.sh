@@ -277,7 +277,7 @@ func tunn_relay_reset() *C.char {
 // owns the returned string and frees it with tunn_dial_free.
 //
 //export tunn_debug_log_configure
-func tunn_debug_log_configure(dir *C.char, enabled C.int) *C.char {
+func tunn_debug_log_configure(dir *C.char, enabled C.int32_t) *C.char {
 	return C.CString(debugLogConfigure(cGoString(dir), enabled != 0))
 }
 

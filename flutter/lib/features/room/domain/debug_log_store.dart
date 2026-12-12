@@ -136,6 +136,7 @@ class DebugLogStore extends ChangeNotifier {
   bool _enabled;
   bool _userToggled = false;
   bool _disposed = false;
+  int _generation = 0;
   final List<DebugLogFile> _files;
 
   /// Whether debug logging is currently enabled.
@@ -148,9 +149,12 @@ class DebugLogStore extends ChangeNotifier {
   int get totalSizeBytes =>
       _files.fold<int>(0, (sum, file) => sum + file.sizeBytes);
 
-  /// Active log file to attach to feedback reports when logging is enabled.
+  /// Active non-empty log file to attach to feedback reports when logging is
+  /// enabled.
   DebugLogFile? get latestFile =>
-      _enabled && _files.isNotEmpty ? _files.first : null;
+      _enabled && _files.isNotEmpty && _files.first.lines.isNotEmpty
+      ? _files.first
+      : null;
 
   /// Loads the persisted enabled state from [KvStore], configures native
   /// logging, and scans rotated log files from disk. No-op for in-memory
@@ -173,6 +177,7 @@ class DebugLogStore extends ChangeNotifier {
   Future<void> refresh() async {
     final dir = _logDir;
     if (dir == null) return;
+    final gen = _generation;
     final loaded = <DebugLogFile>[];
     for (final name in _logFileNames) {
       final file = File('$dir${Platform.pathSeparator}$name');
@@ -197,7 +202,7 @@ class DebugLogStore extends ChangeNotifier {
         // Ignore files rotated or deleted concurrently during scan.
       }
     }
-    if (_disposed) return;
+    if (_disposed || gen != _generation) return;
     _files
       ..clear()
       ..addAll(loaded);
@@ -221,17 +226,20 @@ class DebugLogStore extends ChangeNotifier {
   }
 
   void clear() {
+    _generation++;
     final dir = _logDir;
     if (dir != null) {
-      _clearNative?.call();
-      for (final name in _logFileNames) {
-        final file = File('$dir${Platform.pathSeparator}$name');
-        try {
-          if (file.existsSync()) {
-            file.deleteSync();
+      final clearedNative = _clearNative?.call() ?? false;
+      if (!clearedNative) {
+        for (final name in _logFileNames) {
+          final file = File('$dir${Platform.pathSeparator}$name');
+          try {
+            if (file.existsSync()) {
+              file.deleteSync();
+            }
+          } on FileSystemException {
+            // Ignore missing or concurrently removed files.
           }
-        } on FileSystemException {
-          // Ignore missing or concurrently removed files.
         }
       }
       _files.clear();
