@@ -14,6 +14,7 @@ import UserNotifications
   private let backgroundGraceSeconds: TimeInterval = 30
 
   private let pushBridge = TunnPushBridge()
+  private let externalUrlBridge = TunnExternalUrlBridge()
   private let networkPathMonitor = TunnNetworkPathMonitor()
   private let feedbackBridge = TunnFeedbackBridge()
   private var backgroundGraceTask: UIBackgroundTaskIdentifier = .invalid
@@ -155,7 +156,7 @@ import UserNotifications
     feedbackBridge.register(with: engineBridge.pluginRegistry)
   }
 
-  /// `sh.tunn/external_url` (`lib/core/platform/external_url_opener.dart`):
+  /// Registers Pigeon's `TunnExternalUrlHostApi` (`lib/core/platform/external_url_opener.dart`):
   /// hands a tapped terminal link to the system browser — the same
   /// `UIApplication.shared.open` handoff the in-app Browser uses for
   /// `mailto:`/`tel:` (TunnBrowserWebView.swift). Only http/https is accepted.
@@ -163,39 +164,36 @@ import UserNotifications
     guard let registrar = registry.registrar(forPlugin: "TunnExternalUrl") else {
       return
     }
-    let channel = FlutterMethodChannel(
-      name: "sh.tunn/external_url",
-      binaryMessenger: registrar.messenger()
+    TunnExternalUrlHostApiSetup.setUp(
+      binaryMessenger: registrar.messenger(),
+      api: externalUrlBridge
     )
-    channel.setMethodCallHandler { call, result in
-      guard call.method == "open" else {
-        result(FlutterMethodNotImplemented)
-        return
-      }
-      guard let args = call.arguments as? [String: Any],
-        let raw = args["url"] as? String,
-        let url = URL(string: raw),
-        let scheme = url.scheme?.lowercased(),
-        scheme == "http" || scheme == "https"
-      else {
-        result(false)
-        return
-      }
+  }
+}
+
+private final class TunnExternalUrlBridge: TunnExternalUrlHostApi {
+  func open(url raw: String) async throws -> Bool {
+    guard let url = URL(string: raw),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "http" || scheme == "https"
+    else {
+      return false
+    }
+    return await withCheckedContinuation { continuation in
       DispatchQueue.main.async {
         UIApplication.shared.open(url, options: [:]) { opened in
-          result(opened)
+          continuation.resume(returning: opened)
         }
       }
     }
   }
 }
 
-/// Bridges iOS screenshot notifications (`sh.tunn.app/screenshot_events`) and
-/// redacted device metadata (`sh.tunn.app/feedback_device_info`) to Flutter.
-private final class TunnFeedbackBridge: NSObject, FlutterStreamHandler {
-  private var eventChannel: FlutterEventChannel?
-  private var methodChannel: FlutterMethodChannel?
-  private var eventSink: FlutterEventSink?
+/// Bridges iOS screenshot notifications and redacted device metadata to Flutter
+/// via Pigeon's `TunnFeedbackHostApi` and `TunnFeedbackEventApi`.
+private final class TunnFeedbackBridge: ScreenshotEventsStreamHandler, TunnFeedbackHostApi {
+  private var eventChannel: ScreenshotEventsEventChannel?
+  private var eventSink: PigeonEventSink<Bool>?
   private var screenshotObserver: NSObjectProtocol?
 
   deinit {
@@ -207,48 +205,47 @@ private final class TunnFeedbackBridge: NSObject, FlutterStreamHandler {
       return
     }
     let messenger = registrar.messenger()
-
-    let events = FlutterEventChannel(
-      name: "sh.tunn.app/screenshot_events",
-      binaryMessenger: messenger
+    eventChannel?.setStreamHandler(nil)
+    eventChannel = ScreenshotEventsStreamHandler.register(
+      with: messenger,
+      streamHandler: self
     )
-    events.setStreamHandler(self)
-    eventChannel = events
-
-    let methods = FlutterMethodChannel(
-      name: "sh.tunn.app/feedback_device_info",
-      binaryMessenger: messenger
-    )
-    methods.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "getDeviceInfo" else {
-        result(FlutterMethodNotImplemented)
-        return
-      }
-      result(self?.deviceInfoDictionary() ?? [:])
-    }
-    methodChannel = methods
+    TunnFeedbackHostApiSetup.setUp(binaryMessenger: messenger, api: self)
   }
 
-  func onListen(
+  override func onListen(
     withArguments arguments: Any?,
-    eventSink events: @escaping FlutterEventSink
-  ) -> FlutterError? {
+    sink: PigeonEventSink<Bool>
+  ) {
     stopObservingScreenshots()
-    eventSink = events
+    eventSink = sink
     screenshotObserver = NotificationCenter.default.addObserver(
       forName: UIApplication.userDidTakeScreenshotNotification,
       object: nil,
       queue: .main
     ) { [weak self] _ in
-      self?.eventSink?(true)
+      self?.eventSink?.success(true)
     }
-    return nil
   }
 
-  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+  override func onCancel(withArguments arguments: Any?) {
     stopObservingScreenshots()
     eventSink = nil
-    return nil
+  }
+
+  func getDeviceInfo() throws -> BridgeFeedbackDeviceInfo {
+    let info = Bundle.main.infoDictionary
+    let appVersion = (info?["CFBundleShortVersionString"] as? String) ?? ""
+    let buildNumber = (info?["CFBundleVersion"] as? String) ?? ""
+    let osVersion = UIDevice.current.systemVersion
+    let deviceModel = hardwareModelIdentifier() ?? UIDevice.current.model
+    return BridgeFeedbackDeviceInfo(
+      platform: "ios",
+      appVersion: appVersion,
+      buildNumber: buildNumber,
+      osVersion: osVersion,
+      deviceModel: deviceModel
+    )
   }
 
   private func stopObservingScreenshots() {
@@ -256,21 +253,6 @@ private final class TunnFeedbackBridge: NSObject, FlutterStreamHandler {
       NotificationCenter.default.removeObserver(observer)
       screenshotObserver = nil
     }
-  }
-
-  private func deviceInfoDictionary() -> [String: String] {
-    let info = Bundle.main.infoDictionary
-    let appVersion = (info?["CFBundleShortVersionString"] as? String) ?? ""
-    let buildNumber = (info?["CFBundleVersion"] as? String) ?? ""
-    let osVersion = UIDevice.current.systemVersion
-    let deviceModel = hardwareModelIdentifier() ?? UIDevice.current.model
-    return [
-      "platform": "ios",
-      "appVersion": appVersion,
-      "buildNumber": buildNumber,
-      "osVersion": osVersion,
-      "deviceModel": deviceModel,
-    ]
   }
 
   private func hardwareModelIdentifier() -> String? {

@@ -2,6 +2,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/platform/external_url_bridge.g.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -508,19 +509,11 @@ void main() {
       (tester) async {
         final opened = <String>[];
         final external = <String>[];
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          externalUrlChannel,
-          (call) async {
-            external.add((call.arguments as Map)['url'] as String);
-            return true;
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            externalUrlChannel,
-            null,
-          ),
-        );
+        debugExternalUrlHostApiOverride = _TestExternalUrlHostApi((url) async {
+          external.add(url);
+          return true;
+        });
+        addTearDown(() => debugExternalUrlHostApiOverride = null);
         await pumpUrlTerminal(
           tester,
           'docs at https://example.com/guide\r\n',
@@ -854,4 +847,19 @@ void main() {
       expect(vt.keyboardInset, 300.0);
     },
   );
+}
+
+class _TestExternalUrlHostApi implements TunnExternalUrlHostApi {
+  _TestExternalUrlHostApi(this._onOpen);
+
+  final Future<bool> Function(String url) _onOpen;
+
+  @override
+  BinaryMessenger? get pigeonVar_binaryMessenger => null;
+
+  @override
+  String get pigeonVar_messageChannelSuffix => '';
+
+  @override
+  Future<bool> open(String url) => _onOpen(url);
 }

@@ -1,0 +1,81 @@
+import 'package:pigeon/pigeon.dart';
+
+@ConfigurePigeon(
+  PigeonOptions(
+    dartOut: 'lib/core/platform/network_bridge.g.dart',
+    swiftOut: 'shared/NetworkBridge.g.swift',
+    swiftOptions: SwiftOptions(errorClassName: 'NetworkBridgeError'),
+    kotlinOut: 'android/app/src/main/kotlin/sh/tunn/app/NetworkBridge.g.kt',
+    kotlinOptions: KotlinOptions(
+      package: 'sh.tunn.app',
+      errorClassName: 'NetworkBridgeError',
+    ),
+    dartPackageName: 'tunn_app',
+  ),
+)
+enum BridgeNetworkPathStatus {
+  satisfied,
+  unsatisfied,
+  lost,
+}
+
+class BridgeNetworkPathSnapshot {
+  const BridgeNetworkPathSnapshot({
+    required this.status,
+    required this.isInitial,
+    this.networkHandle,
+    this.primaryInterface,
+    this.interfaces = const <String>[],
+    this.gateways = const <String>[],
+    this.linkAddresses = const <String>[],
+    this.routes = const <String>[],
+    this.capabilities = const <String>[],
+    this.isExpensive,
+    this.isConstrained,
+  });
+
+  final BridgeNetworkPathStatus status;
+  final bool isInitial;
+  final int? networkHandle;
+  final String? primaryInterface;
+  final List<String> interfaces;
+  final List<String> gateways;
+  final List<String> linkAddresses;
+  final List<String> routes;
+  final List<String> capabilities;
+  final bool? isExpensive;
+  final bool? isConstrained;
+}
+
+class BridgeNetworkInterface {
+  const BridgeNetworkInterface({
+    required this.name,
+    required this.addrs,
+    required this.isDefault,
+    required this.isUp,
+    required this.isLoopback,
+    required this.isPointToPoint,
+  });
+
+  final String name;
+  final List<String> addrs;
+  final bool isDefault;
+  final bool isUp;
+  final bool isLoopback;
+  final bool isPointToPoint;
+}
+
+class BridgeNetworkInterfacesSnapshot {
+  const BridgeNetworkInterfacesSnapshot({
+    required this.interfaces,
+  });
+
+  final List<BridgeNetworkInterface> interfaces;
+}
+
+@EventChannelApi()
+abstract class TunnNetworkEventApi {
+  BridgeNetworkPathSnapshot networkPathEvents();
+
+  BridgeNetworkInterfacesSnapshot networkInterfacesEvents();
+}

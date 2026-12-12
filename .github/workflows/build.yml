@@ -234,8 +234,26 @@ jobs:
         run: |
           dart run pigeon --input pigeons/browser_bridge.dart
           dart run pigeon --input pigeons/push_bridge.dart
+          dart run pigeon --input pigeons/external_url_bridge.dart
+          dart run pigeon --input pigeons/feedback_bridge.dart
+          dart run pigeon --input pigeons/network_bridge.dart
           cd ..
-          git diff --exit-code -- flutter/lib/core/platform/browser_bridge.g.dart flutter/lib/core/platform/push_bridge.g.dart flutter/ios/Runner/BrowserBridge.g.swift flutter/ios/Runner/PushBridge.g.swift flutter/android/app/src/main/kotlin/sh/tunn/app/BrowserBridge.g.kt flutter/android/app/src/main/kotlin/sh/tunn/app/PushBridge.g.kt
+          git diff --exit-code -- \
+            flutter/lib/core/platform/browser_bridge.g.dart \
+            flutter/lib/core/platform/push_bridge.g.dart \
+            flutter/lib/core/platform/external_url_bridge.g.dart \
+            flutter/lib/core/platform/feedback_bridge.g.dart \
+            flutter/lib/core/platform/network_bridge.g.dart \
+            flutter/ios/Runner/BrowserBridge.g.swift \
+            flutter/ios/Runner/PushBridge.g.swift \
+            flutter/ios/Runner/FeedbackBridge.g.swift \
+            flutter/shared/ExternalUrlBridge.g.swift \
+            flutter/shared/NetworkBridge.g.swift \
+            flutter/android/app/src/main/kotlin/sh/tunn/app/BrowserBridge.g.kt \
+            flutter/android/app/src/main/kotlin/sh/tunn/app/PushBridge.g.kt \
+            flutter/android/app/src/main/kotlin/sh/tunn/app/ExternalUrlBridge.g.kt \
+            flutter/android/app/src/main/kotlin/sh/tunn/app/FeedbackBridge.g.kt \
+            flutter/android/app/src/main/kotlin/sh/tunn/app/NetworkBridge.g.kt
       - name: android kotlin unit test
         run: |
           flutter build apk --debug --config-only

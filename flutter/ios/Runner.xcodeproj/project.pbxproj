@@ -17,6 +17,11 @@
 		7884E8852EC3CC0700C636F9 /* TunnNetworkPathMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */; };
 		78F300112EC4000100C636F1 /* PushBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300012EC4000100C636F1 /* PushBridge.g.swift */; };
 		78F300122EC4000100C636F1 /* BrowserBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300022EC4000100C636F1 /* BrowserBridge.g.swift */; };
+		78F300132EC4000100C636F1 /* ExternalUrlBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300032EC4000100C636F1 /* ExternalUrlBridge.g.swift */; };
+		78F300142EC4000100C636F1 /* FeedbackBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300042EC4000100C636F1 /* FeedbackBridge.g.swift */; };
+		78F300152EC4000100C636F1 /* NetworkBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300052EC4000100C636F1 /* NetworkBridge.g.swift */; };
+		78F300162EC4000100C636F1 /* TunnNetworkPathMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */; };
+		78F300172EC4000100C636F1 /* NetworkBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300052EC4000100C636F1 /* NetworkBridge.g.swift */; };
 		7884E8712EC3CC0700C636F3 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */; };
 		78F400112EC4000100C636F1 /* silent.caf in Resources */ = {isa = PBXBuildFile; fileRef = 78F400012EC4000100C636F1 /* silent.caf */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
@@ -120,6 +125,9 @@
 		7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TunnNetworkPathMonitor.swift; path = "../shared/TunnNetworkPathMonitor.swift"; sourceTree = SOURCE_ROOT; };
 		78F300012EC4000100C636F1 /* PushBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushBridge.g.swift; sourceTree = "<group>"; };
 		78F300022EC4000100C636F1 /* BrowserBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserBridge.g.swift; sourceTree = "<group>"; };
+		78F300032EC4000100C636F1 /* ExternalUrlBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ExternalUrlBridge.g.swift; path = "../shared/ExternalUrlBridge.g.swift"; sourceTree = SOURCE_ROOT; };
+		78F300042EC4000100C636F1 /* FeedbackBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedbackBridge.g.swift; sourceTree = "<group>"; };
+		78F300052EC4000100C636F1 /* NetworkBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NetworkBridge.g.swift; path = "../shared/NetworkBridge.g.swift"; sourceTree = SOURCE_ROOT; };
 		7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		78F400012EC4000100C636F1 /* silent.caf */ = {isa = PBXFileReference; lastKnownFileType = file; path = silent.caf; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
@@ -284,6 +292,9 @@
 				7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */,
 				78F300012EC4000100C636F1 /* PushBridge.g.swift */,
 				78F300022EC4000100C636F1 /* BrowserBridge.g.swift */,
+				78F300032EC4000100C636F1 /* ExternalUrlBridge.g.swift */,
+				78F300042EC4000100C636F1 /* FeedbackBridge.g.swift */,
+				78F300052EC4000100C636F1 /* NetworkBridge.g.swift */,
 				78F200022EC4000100C636F1 /* TunnLiveActivityManager.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */,
@@ -508,6 +519,8 @@
 				78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
 				78F200132EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */,
 				78F100732EC4000100C636F1 /* BrowserNavigationPolicy.swift in Sources */,
+				78F300162EC4000100C636F1 /* TunnNetworkPathMonitor.swift in Sources */,
+				78F300172EC4000100C636F1 /* NetworkBridge.g.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -543,6 +556,9 @@
 				7884E8852EC3CC0700C636F9 /* TunnNetworkPathMonitor.swift in Sources */,
 				78F300112EC4000100C636F1 /* PushBridge.g.swift in Sources */,
 				78F300122EC4000100C636F1 /* BrowserBridge.g.swift in Sources */,
+				78F300132EC4000100C636F1 /* ExternalUrlBridge.g.swift in Sources */,
+				78F300142EC4000100C636F1 /* FeedbackBridge.g.swift in Sources */,
+				78F300152EC4000100C636F1 /* NetworkBridge.g.swift in Sources */,
 				78F200142EC4000100C636F1 /* TunnLiveActivityManager.swift in Sources */,
 				78F100442EC4000100C636F1 /* PushAlert.swift in Sources */,
 				78F100132EC4000100C636F1 /* PushKeychainStore.swift in Sources */,

@@ -1,21 +1,23 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/platform/external_url_bridge.g.dart';
 
-/// The app-wide channel the iOS (`AppDelegate.swift`), macOS
-/// (`MainFlutterWindow.swift`), and Android (`MainActivity.kt`) runners
-/// register to hand a URL to the system: `UIApplication.shared.open` /
-/// `NSWorkspace.shared.open` / `Intent.ACTION_VIEW`.
-const MethodChannel externalUrlChannel = MethodChannel('sh.tunn/external_url');
+final TunnExternalUrlHostApi _defaultExternalUrlHostApi =
+    TunnExternalUrlHostApi();
+
+/// Optional test override for [openExternalUrl].
+@visibleForTesting
+TunnExternalUrlHostApi? debugExternalUrlHostApiOverride;
 
 /// Opens [url] in the system browser (Safari on the phone), outside the app.
 ///
 /// Returns true when the platform accepted the URL. A platform without the
-/// channel (tests, Linux) or a refused URL yields false rather than throwing.
+/// Pigeon host handler (tests, Linux) or a refused URL yields false rather than
+/// throwing.
 Future<bool> openExternalUrl(String url) async {
+  final api = debugExternalUrlHostApiOverride ?? _defaultExternalUrlHostApi;
   try {
-    final opened = await externalUrlChannel.invokeMethod<bool>('open', {
-      'url': url,
-    });
-    return opened ?? false;
+    return await api.open(url);
   } on MissingPluginException {
     return false;
   } on PlatformException {

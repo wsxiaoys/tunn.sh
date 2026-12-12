@@ -8,28 +8,6 @@ import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.plugin.common.EventChannel
-import org.json.JSONArray
-import org.json.JSONObject
-
-/**
- * Immutable snapshot of the active Android default network used to produce a
- * deterministic path fingerprint.
- */
-data class NetworkPathSnapshot(
-    val networkHandle: Long,
-    val interfaceName: String,
-    val linkAddresses: List<String>,
-    val routes: List<String>,
-    val capabilities: Set<String>,
-) {
-    fun fingerprint(): String {
-        val sortedAddrs = linkAddresses.sorted().joinToString(",")
-        val sortedRoutes = routes.sorted().joinToString(",")
-        val sortedCaps = capabilities.sorted().joinToString(",")
-        return "net=$networkHandle|if=$interfaceName|addr=$sortedAddrs|rt=$sortedRoutes|cap=$sortedCaps"
-    }
-}
 
 /**
  * Abstraction over Android's main-thread [Handler] so [NetworkPathTracker]
@@ -62,23 +40,27 @@ private class MainHandlerScheduler(
 /**
  * Pure state machine that coalesces Android's default-network callback burst
  * (`onAvailable` + `onCapabilitiesChanged` + `onLinkPropertiesChanged`) with a
- * 75 ms debounce, skips the initial baseline snapshot, and emits only when the
- * settled available network's fingerprint changes.
+ * 75 ms debounce and emits raw [BridgeNetworkPathSnapshot] values.
+ *
+ * The first settled snapshot (or initial offline state) is emitted with
+ * `isInitial = true` so Dart seeds its canonical baseline without triggering a
+ * rebind; subsequent changes and `onLost` transitions are emitted with
+ * `isInitial = false` only when raw snapshot fields change.
  */
 class NetworkPathTracker(
     private val debounceMs: Long = DEFAULT_DEBOUNCE_MS,
     private val scheduler: NetworkPathScheduler,
-    private val onEmit: (String) -> Unit,
+    private val onEmit: (BridgeNetworkPathSnapshot) -> Unit,
 ) {
     private var currentHandle: Long? = null
     private var interfaceName: String = ""
     private var linkAddresses: List<String> = emptyList()
     private var routes: List<String> = emptyList()
-    private var capabilities: Set<String> = emptySet()
+    private var capabilities: List<String> = emptyList()
     private var available: Boolean = false
 
     private var initialized: Boolean = false
-    private var lastFingerprint: String? = null
+    private var lastSnapshot: BridgeNetworkPathSnapshot? = null
 
     @Synchronized
     fun onAvailable(networkHandle: Long) {
@@ -95,7 +77,7 @@ class NetworkPathTracker(
             resetCurrentNetworkLocked(networkHandle)
             available = true
         }
-        this.capabilities = capabilities
+        this.capabilities = capabilities.toList()
         scheduleSettleLocked()
     }
 
@@ -116,29 +98,51 @@ class NetworkPathTracker(
         scheduleSettleLocked()
     }
 
-    @Synchronized
     fun onLost(networkHandle: Long) {
-        if (currentHandle == null || currentHandle == networkHandle) {
+        val toEmit: BridgeNetworkPathSnapshot? = synchronized(this) {
+            if (currentHandle != null && currentHandle != networkHandle) {
+                return@synchronized null
+            }
             available = false
             currentHandle = null
             interfaceName = ""
             linkAddresses = emptyList()
             routes = emptyList()
-            capabilities = emptySet()
+            capabilities = emptyList()
             scheduler.cancelAll()
-            if (initialized) {
-                lastFingerprint = LOST_FINGERPRINT
+            if (!initialized) {
+                return@synchronized null
             }
+            val lost = lostSnapshot(isInitial = false)
+            if (lastSnapshot != lost) {
+                lastSnapshot = lost
+                lost
+            } else {
+                null
+            }
+        }
+        if (toEmit != null) {
+            onEmit(toEmit)
+        }
+    }
+
+    fun markInitiallyOffline() {
+        val toEmit: BridgeNetworkPathSnapshot? = synchronized(this) {
+            if (initialized) {
+                return@synchronized null
+            }
+            initialized = true
+            lastSnapshot = lostSnapshot(isInitial = false)
+            lostSnapshot(isInitial = true)
+        }
+        if (toEmit != null) {
+            onEmit(toEmit)
         }
     }
 
     @Synchronized
-    fun markInitiallyOffline() {
-        if (!initialized) {
-            initialized = true
-            lastFingerprint = LOST_FINGERPRINT
-        }
-    }
+    fun currentBaselineSnapshot(): BridgeNetworkPathSnapshot? =
+        lastSnapshot?.copy(isInitial = true)
 
     @Synchronized
     fun reset() {
@@ -147,10 +151,10 @@ class NetworkPathTracker(
         interfaceName = ""
         linkAddresses = emptyList()
         routes = emptyList()
-        capabilities = emptySet()
+        capabilities = emptyList()
         available = false
         initialized = false
-        lastFingerprint = null
+        lastSnapshot = null
     }
 
     private fun resetCurrentNetworkLocked(networkHandle: Long) {
@@ -158,7 +162,7 @@ class NetworkPathTracker(
         interfaceName = ""
         linkAddresses = emptyList()
         routes = emptyList()
-        capabilities = emptySet()
+        capabilities = emptyList()
     }
 
     private fun scheduleSettleLocked() {
@@ -166,26 +170,32 @@ class NetworkPathTracker(
     }
 
     private fun settle() {
-        val toEmit: String? = synchronized(this) {
+        val toEmit: BridgeNetworkPathSnapshot? = synchronized(this) {
             val handle = currentHandle
             if (!available || handle == null) {
                 return@synchronized null
             }
-            val fp = NetworkPathSnapshot(
+            val normalized = BridgeNetworkPathSnapshot(
+                status = BridgeNetworkPathStatus.SATISFIED,
+                isInitial = false,
                 networkHandle = handle,
-                interfaceName = interfaceName,
+                primaryInterface = null,
+                interfaces = if (interfaceName.isEmpty()) emptyList() else listOf(interfaceName),
+                gateways = emptyList(),
                 linkAddresses = linkAddresses,
                 routes = routes,
                 capabilities = capabilities,
-            ).fingerprint()
+                isExpensive = null,
+                isConstrained = null,
+            )
             if (!initialized) {
                 initialized = true
-                lastFingerprint = fp
-                return@synchronized null
+                lastSnapshot = normalized
+                return@synchronized normalized.copy(isInitial = true)
             }
-            if (fp != lastFingerprint) {
-                lastFingerprint = fp
-                fp
+            if (normalized != lastSnapshot) {
+                lastSnapshot = normalized
+                normalized
             } else {
                 null
             }
@@ -197,37 +207,51 @@ class NetworkPathTracker(
 
     companion object {
         const val DEFAULT_DEBOUNCE_MS = 75L
-        const val LOST_FINGERPRINT = "lost"
+
+        fun lostSnapshot(isInitial: Boolean): BridgeNetworkPathSnapshot =
+            BridgeNetworkPathSnapshot(
+                status = BridgeNetworkPathStatus.LOST,
+                isInitial = isInitial,
+                networkHandle = null,
+                primaryInterface = null,
+                interfaces = emptyList(),
+                gateways = emptyList(),
+                linkAddresses = emptyList(),
+                routes = emptyList(),
+                capabilities = emptyList(),
+                isExpensive = null,
+                isConstrained = null,
+            )
     }
 }
 
 /**
- * Streams Android default-network path changes to Dart over
- * `sh.tunn/network_path` using [ConnectivityManager.registerDefaultNetworkCallback].
+ * Streams raw Android default-network path snapshots and interface lists to
+ * Dart over Pigeon's `TunnNetworkEventApi` using
+ * [ConnectivityManager.registerDefaultNetworkCallback].
  */
-class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
+class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler() {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scheduler = MainHandlerScheduler(mainHandler)
-    private var eventChannel: EventChannel? = null
-    private var eventSink: EventChannel.EventSink? = null
-    private var interfacesChannel: EventChannel? = null
-    private var interfacesSink: EventChannel.EventSink? = null
+    private var eventChannel: NetworkPathEventsEventChannel? = null
+    private var eventSink: PigeonEventSink<BridgeNetworkPathSnapshot>? = null
+    private var interfacesChannel: NetworkInterfacesEventsEventChannel? = null
+    private var interfacesSink: PigeonEventSink<BridgeNetworkInterfacesSnapshot>? = null
     @Volatile
     private var callback: ConnectivityManager.NetworkCallback? = null
 
-    private val interfacesStreamHandler = object : EventChannel.StreamHandler {
-        override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-            interfacesSink = events
-            if (events == null) {
-                stopMonitoringIfIdle()
-                return
-            }
+    private val interfacesStreamHandler = object : NetworkInterfacesEventsStreamHandler() {
+        override fun onListen(
+            p0: Any?,
+            sink: PigeonEventSink<BridgeNetworkInterfacesSnapshot>,
+        ) {
+            interfacesSink = sink
             ensureMonitoring()
             emitInterfacesSnapshot()
         }
 
-        override fun onCancel(arguments: Any?) {
+        override fun onCancel(p0: Any?) {
             interfacesSink = null
             stopMonitoringIfIdle()
         }
@@ -236,26 +260,28 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
     private val tracker = NetworkPathTracker(
         debounceMs = NetworkPathTracker.DEFAULT_DEBOUNCE_MS,
         scheduler = scheduler,
-        onEmit = { fingerprint ->
-            eventSink?.success(fingerprint)
+        onEmit = { snapshot ->
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                eventSink?.success(snapshot)
+            } else {
+                mainHandler.post {
+                    eventSink?.success(snapshot)
+                }
+            }
         },
     )
 
     fun register(flutterEngine: FlutterEngine) {
         detach()
-        val channel = EventChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            CHANNEL_NAME,
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        eventChannel = NetworkPathEventsStreamHandler.register(
+            messenger = messenger,
+            streamHandler = this,
         )
-        channel.setStreamHandler(this)
-        eventChannel = channel
-
-        val ifChannel = EventChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            INTERFACES_CHANNEL_NAME,
+        interfacesChannel = NetworkInterfacesEventsStreamHandler.register(
+            messenger = messenger,
+            streamHandler = interfacesStreamHandler,
         )
-        ifChannel.setStreamHandler(interfacesStreamHandler)
-        interfacesChannel = ifChannel
     }
 
     fun detach() {
@@ -268,16 +294,19 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
         interfacesSink = null
     }
 
-    override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-        eventSink = events
-        if (events == null) {
-            stopMonitoringIfIdle()
-            return
-        }
+    override fun onListen(
+        p0: Any?,
+        sink: PigeonEventSink<BridgeNetworkPathSnapshot>,
+    ) {
+        eventSink = sink
+        val alreadyMonitoring = callback != null
         ensureMonitoring()
+        if (alreadyMonitoring) {
+            tracker.currentBaselineSnapshot()?.let { sink.success(it) }
+        }
     }
 
-    override fun onCancel(arguments: Any?) {
+    override fun onCancel(p0: Any?) {
         eventSink = null
         stopMonitoringIfIdle()
     }
@@ -369,13 +398,13 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
             val sink = interfacesSink ?: return@post
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return@post
-            sink.success(buildInterfacesJson(cm))
+            sink.success(buildInterfacesSnapshot(cm))
         }
     }
 
     @Suppress("DEPRECATION")
-    private fun buildInterfacesJson(cm: ConnectivityManager): String {
-        val arr = JSONArray()
+    private fun buildInterfacesSnapshot(cm: ConnectivityManager): BridgeNetworkInterfacesSnapshot {
+        val out = ArrayList<BridgeNetworkInterface>()
         val activeNet = try {
             cm.activeNetwork
         } catch (_: SecurityException) {
@@ -408,30 +437,26 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
             } catch (_: RuntimeException) {
                 null
             }
-            val addrs = JSONArray()
+            val addrs = ArrayList<String>()
             for (la in lp.linkAddresses) {
                 val host = la.address?.hostAddress ?: continue
-                addrs.put("$host/${la.prefixLength}")
+                addrs.add("$host/${la.prefixLength}")
             }
-            val obj = JSONObject()
-            obj.put("name", name)
-            obj.put("addrs", addrs)
-            obj.put("is_default", net == activeNet)
-            obj.put("is_up", true)
-            obj.put("is_loopback", false)
-            obj.put(
-                "is_point_to_point",
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+            out.add(
+                BridgeNetworkInterface(
+                    name = name,
+                    addrs = addrs,
+                    isDefault = net == activeNet,
+                    isUp = true,
+                    isLoopback = false,
+                    isPointToPoint = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+                ),
             )
-            arr.put(obj)
         }
-        return arr.toString()
+        return BridgeNetworkInterfacesSnapshot(interfaces = out)
     }
 
     companion object {
-        const val CHANNEL_NAME = "sh.tunn/network_path"
-        const val INTERFACES_CHANNEL_NAME = "sh.tunn/network_interfaces"
-
         private fun extractCapabilities(caps: NetworkCapabilities): Set<String> {
             val out = LinkedHashSet<String>()
             if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
