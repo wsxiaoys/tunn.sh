@@ -9,8 +9,11 @@
 #     document GETs the page took, i.e. whether it was reloaded;
 #   * `dumpsys meminfo <app>` — how many WebViews are alive, i.e. whether a
 #     hidden preview was destroyed and whether the 15-view cap held;
-#   * the app's own on-device state (`run-as <app> cat …/prefs.json`) — whether
-#     the app finished enrolling in a room.
+#   * the app's own rendered state (`uiautomator dump`, after accessibility is
+#     turned on) — whether the app finished enrolling in a room: its Room page
+#     shows "you are <device>" and the node. (Not a prefs file: on Android the
+#     app writes no `prefs.json` anywhere — verified with a whole-device
+#     `find` — so a probe that reads one can never be true.)
 #
 # Screenshots are supporting artifacts for a human reading the run; no verdict
 # is taken from one. An assertion that cannot be established FAILS the run: a
@@ -89,20 +92,21 @@ webview_count() {
   adb shell dumpsys meminfo "$APP_ID" 2>/dev/null | tr -d '\r' \
     | sed -n 's/^ *WebViews: *#\? *\([0-9][0-9]*\).*/\1/p' | head -1
 }
-app_prefs_path() {
-  adb shell run-as "$APP_ID" sh -c "find /data/user/0/$APP_ID -name prefs.json 2>/dev/null" \
-    | tr -d '\r' | head -1
+# The app writes NO prefs file on Android: `find /data /sdcard /storage -name
+# prefs.json` is empty even with the app paired and running, so an enrolment
+# probe that reads one can never be true (that is what run 49016834538's phase
+# 2 did — it timed out against a genuinely enrolled app). Assert on what the app
+# itself renders instead: its own Room page, which is machine-readable once
+# accessibility is on (Flutter publishes content-desc/bounds into the
+# uiautomator dump).
+ui_dump() { adb exec-out uiautomator dump /dev/tty 2>/dev/null | tr -d '\r'; }
+ui_has() { dump_ui >/dev/null; grep -Fq -- "$1" /tmp/ui.xml; }
+ui_tap() { tap_text "$1" 1; }
+enrolled() {
+  # "you are <device>" and this node listed on the app's own Room tab.
+  if ! ui_has "you are"; then ui_tap "Room" >/dev/null 2>&1 || true; sleep 3; fi
+  ui_has "you are" && ui_has "$NODE_NAME"
 }
-app_prefs() {
-  local p
-  p="$(app_prefs_path)"
-  if [ -n "$p" ]; then adb shell run-as "$APP_ID" cat "$p" 2>/dev/null | tr -d '\r'; fi
-}
-prefs_get() { # key — the store is a flat JSON object of strings
-  app_prefs | tr ',' '\n' | grep -F "\"$1\":" | head -1 \
-    | sed -e 's/.*://' -e 's/^ *//' -e 's/^"//' -e 's/"$//'
-}
-paired() { [ "$(prefs_get tunn.room.paired.v1)" = "true" ]; }
 
 # ── UI driving ───────────────────────────────────────────────────────────────
 semantics_on() {
@@ -205,18 +209,39 @@ phase_boot() {
   run adb shell am start -n "$APP_ID/.MainActivity"
   sleep 12
   screenshot 00-launch
+  # A headless emulator has no device credential, so the app's lock page stops
+  # at "Device authentication is not configured. Set a screen lock to keep saved
+  # hosts private." — onboarding is unreachable until it is dismissed.
+  dismiss_device_auth_gate
+  screenshot 00-after-lock-gate
+}
+
+dismiss_device_auth_gate() {
+  local i=0
+  while [ "$i" -lt 6 ]; do
+    if ui_has "Continue without auth"; then
+      ui_tap "Continue without auth" || true
+      note "app-lock gate" \
+        "tapped 'Continue without auth' — the emulator has no device credential"
+      sleep 5
+      return 0
+    fi
+    sleep 5
+    i=$((i + 1))
+  done
+  note "app-lock gate" "not shown (the app went straight to onboarding)"
 }
 
 phase_pair() {
   note "phase 2 — the app's room enrolment (driven from outside, see the workflow header)"
   local waited=0
   while [ "$waited" -lt "$PAIR_TIMEOUT" ]; do
-    if paired; then
-      ok "the app enrolled in a room (prefs.json tunn.room.paired.v1=true)"
+    if enrolled; then
+      ok "the app enrolled in a room (its own Room page lists 'you are <device>' and node $NODE_NAME)"
       return 0
     fi
     if [ $((waited % 60)) -eq 0 ]; then
-      echo "waiting for enrolment (${waited}s / ${PAIR_TIMEOUT}s); app prefs: $(app_prefs | head -c 300)" | tee -a "$EVID"
+      echo "waiting for enrolment (${waited}s / ${PAIR_TIMEOUT}s); app ui: $(ui_dump | grep -o 'you are [^"]*' | head -1)" | tee -a "$EVID"
       screenshot "pair-wait-${waited}"
     fi
     sleep 5
@@ -240,9 +265,31 @@ print_dev_url() {
   screenshot 02-url-printed
 }
 
+tap_url_row() {
+  # The terminal grid is custom-painted and publishes no nodes, so the printed
+  # URL can only be found by probing: tap down the left edge until the link
+  # sheet answers. A fixed y is wrong — the row moves with the scrollback.
+  local y from to
+  from=$((SCREEN_H * 8 / 100))
+  to=$((SCREEN_H * 55 / 100))
+  y=$from
+  while [ "$y" -le "$to" ]; do
+    adb shell input tap $((SCREEN_W * 10 / 100)) "$y" >/dev/null 2>&1 || true
+    if ui_has "$SHEET_TITLE_TEXT"; then
+      note "url row" "tap at x=$((SCREEN_W * 10 / 100)) y=$y opened the '$SHEET_TITLE_TEXT' sheet"
+      return 0
+    fi
+    y=$((y + SCREEN_H * 2 / 100))
+  done
+  return 1
+}
+
 open_dev_preview() {
-  note "open the dev preview by tapping the printed URL (row 0 cell, see calibration)"
-  runq "adb shell input tap $((SCREEN_W * 10 / 100)) $((SCREEN_H * 11 / 100))"
+  note "open the dev preview by tapping the printed URL (row found by probing)"
+  tap_url_row || {
+    bad "no tap down the terminal found the '$SHEET_TITLE_TEXT' sheet"
+    return 1
+  }
   sleep 3
   screenshot 03-url-sheet
   if ! tap_text "$SHEET_TITLE_TEXT" 8 >/dev/null 2>&1; then
@@ -315,7 +362,7 @@ a5_cap_and_lru() {
     open_terminal_for_node || { bad "A5 could not reopen the terminal for preview ${i}"; break; }
     run_in_terminal "echo ${NODE_URL}/page/${i}"
     sleep 6
-    runq "adb shell input tap $((SCREEN_W * 10 / 100)) $((SCREEN_H * 11 / 100))"
+    tap_url_row || { bad "A5 could not find the printed URL for preview ${i}"; break; }
     sleep 3
     tap_text "$SHEET_ACTION_TEXT" 10 >/dev/null 2>&1 || { bad "A5 could not open preview ${i}"; break; }
     sleep 12
