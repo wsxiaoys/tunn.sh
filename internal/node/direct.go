@@ -237,6 +237,11 @@ type directLink struct {
 	// opening a first stream (observable seam for tests).
 	acceptStreamErrs atomic.Int64
 
+	// keepaliveInterval overrides stunKeepalive for tests; zero uses stunKeepalive.
+	keepaliveInterval time.Duration
+	// stunRefreshCount counts refreshStun invocations (observable seam for tests).
+	stunRefreshCount atomic.Int64
+
 	closed    chan struct{}
 	closeOnce sync.Once
 }

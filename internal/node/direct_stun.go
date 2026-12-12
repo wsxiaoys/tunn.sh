@@ -212,16 +212,22 @@ func (d *directLink) keepaliveLoop(ctx context.Context) {
 		defer unsub()
 	}
 
+	var tickC <-chan time.Time
 	if !d.stun.disabled() {
 		d.refreshStun(ctx, true)
+		interval := d.keepaliveInterval
+		if interval <= 0 {
+			interval = stunKeepalive
+		}
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		tickC = t.C
 	}
-	t := time.NewTicker(stunKeepalive)
-	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-tickC:
 			d.refreshStun(ctx, false)
 		case <-changes:
 			d.networkChanged(ctx)
@@ -244,12 +250,18 @@ func (d *directLink) networkChanged(ctx context.Context) {
 	d.refreshStatus()
 }
 
+// stunV6Grace bounds how long IPv6 STUN may lag behind a completed IPv4 STUN
+// refresh so an IPv6 UDP blackhole cannot stall candidate refresh for the full
+// STUN retry timeout.
+const stunV6Grace = 150 * time.Millisecond
+
 // refreshStun re-learns the node's IPv4 srflx mapping, IPv4 symmetric-NAT
 // verdict, and (when a global IPv6 address is present locally) IPv6 srflx
 // mapping, pushing a candidates refresh whenever any of them changed. On an
 // IPv4 symmetric NAT the IPv4 srflx is dropped, while any learned IPv6 srflx
 // is kept.
 func (d *directLink) refreshStun(ctx context.Context, initial bool) {
+	d.stunRefreshCount.Add(1)
 	wantV6 := netiface.HasPublicIPv6(netiface.List())
 	v4Legs, v6s, err := stun.ResolveDual(d.stun.Primary, d.stun.Secondaries, wantV6)
 	if err != nil {
@@ -260,7 +272,7 @@ func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
-	res, err := stun.DetectNATDual(rctx, d.stunPC, v4Legs, v6s, 0)
+	res, err := stun.DetectNATDual(rctx, d.stunPC, v4Legs, v6s, stunV6Grace)
 	if err != nil {
 		return
 	}

@@ -209,7 +209,8 @@ func upgrade(ctx context.Context, conn net.Conn, host string, signer ssh.Signer)
 }
 
 // authToken builds the X-Tunn-Auth credential: <base64url pubkey>.<ts>.<base64url sig>,
-// where the signature covers the relay's exact upgrade message.
+// where the signature is the SSH wire-marshaled *ssh.Signature (preserving
+// sig.Format for RSA-SHA2 keys) covering the relay's exact upgrade message.
 func authToken(signer ssh.Signer, host, ts string) (string, error) {
 	msg := authDomain + "\nGET\n/\n" + host + "\n" + ts
 	sig, err := signer.Sign(rand.Reader, []byte(msg))
@@ -217,7 +218,7 @@ func authToken(signer ssh.Signer, host, ts string) (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(signer.PublicKey().Marshal()) + "." + ts + "." +
-		base64.RawURLEncoding.EncodeToString(sig.Blob), nil
+		base64.RawURLEncoding.EncodeToString(ssh.Marshal(sig)), nil
 }
 
 // readResponseHead reads an HTTP/1.1 status line and headers, leaving the

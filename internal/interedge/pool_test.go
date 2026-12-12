@@ -2,6 +2,7 @@ package interedge
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"time"
 )
@@ -53,5 +54,75 @@ func TestPoolPrunesPeerWhoseFirstDialFailed(t *testing.T) {
 	}
 	if !backThere {
 		t.Errorf("peer %s still in backoff was pruned; want its entry kept", backing)
+	}
+}
+
+// A stalled dial to peer A holds peer A's mutex while waiting for TCP/hello.
+// Pool.prune runs under p.mu on every Session call, so it must skip busy peers
+// (TryLock) rather than blocking on peer A and stalling healthy peer B.
+func TestPoolHungDialDoesNotBlockHealthyPeer(t *testing.T) {
+	t.Parallel()
+
+	// Peer A accepts TCP but never answers the inter-edge hello, keeping
+	// peer A's mutex held until we close the accepted connection.
+	hungLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hungLn.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := hungLn.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+
+	// Healthy peer B answers immediately.
+	healthy := listen(t, "b")
+
+	p := NewPool("a")
+	defer p.Close()
+
+	dialDone := make(chan struct{})
+	go func() {
+		defer close(dialDone)
+		_, _ = p.Session(hungLn.Addr().String())
+	}()
+
+	var hungConn net.Conn
+	select {
+	case hungConn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pool to connect to hung peer A")
+	}
+	defer func() {
+		_ = hungConn.Close()
+		<-dialDone
+	}()
+
+	// While peer A is stalled inside readHello (holding its pr.mu), dialing
+	// healthy peer B must succeed immediately without waiting on peer A.
+	type res struct {
+		sess *Session
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		s, err := p.Session(healthy.Addr().String())
+		ch <- res{s, err}
+	}()
+
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("Session(healthy) failed while peer A hung: %v", r.err)
+		}
+		if r.sess.Edge != "b" {
+			t.Fatalf("Session(healthy).Edge = %q, want %q", r.sess.Edge, "b")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Session(healthy) blocked on hung dial to peer A")
 	}
 }

@@ -43,12 +43,12 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 	t.Setenv(dialSSH443URLEnv, "")
 
 	t.Setenv(dialSSH443Env, "off")
-	if _, ok := ssh443Proxy(Config{Relay: "tunn.sh"}); ok {
+	if _, ok := ssh443Proxy(context.Background(), Config{Relay: "tunn.sh"}); ok {
 		t.Error("\"off\" must not enable the :443 proxy")
 	}
 
 	t.Setenv(dialSSH443Env, "always")
-	pc, ok := ssh443Proxy(Config{Relay: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/caller"}})
+	pc, ok := ssh443Proxy(context.Background(), Config{Relay: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/caller"}})
 	if !ok {
 		t.Fatal("\"always\" must enable the :443 proxy")
 	}
@@ -64,21 +64,21 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 	}
 	defer ln.Close()
 	t.Setenv(dialSSH443Env, "auto")
-	if _, ok := ssh443Proxy(Config{Relay: ln.Addr().String()}); ok {
+	if _, ok := ssh443Proxy(context.Background(), Config{Relay: ln.Addr().String()}); ok {
 		t.Error("auto must not fall back while :22 is reachable")
 	}
 
 	// auto, custom port and no explicit endpoint: a local/dev relay does not
 	// fall back to tunn.sh:443.
 	t.Setenv(dialSSH443URLEnv, "")
-	if _, ok := ssh443Proxy(Config{Relay: deadPort(t)}); ok {
+	if _, ok := ssh443Proxy(context.Background(), Config{Relay: deadPort(t)}); ok {
 		t.Error("a custom-port relay without an explicit endpoint must not fall back")
 	}
 
 	// auto, :22 unreachable, explicit endpoint: fall back.
 	url := "ws://127.0.0.1:59999"
 	t.Setenv(dialSSH443URLEnv, url)
-	pc, ok = ssh443Proxy(Config{Relay: deadPort(t)})
+	pc, ok = ssh443Proxy(context.Background(), Config{Relay: deadPort(t)})
 	if !ok || !strings.Contains(pc, url) {
 		t.Fatalf("auto with a dead :22 = %q, %v; want a proxy to %s", pc, ok, url)
 	}
@@ -89,13 +89,13 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 // <relay> ProxyCommand does not nest another `tunn dial`.
 func TestBaseArgsCarriesProxy(t *testing.T) {
 	t.Parallel()
-	tc := &sshCLI{relay: "tunn.sh", proxyCmd: "tunn _ssh443 wss://tunn.sh:443"}
-	args := tc.baseArgs(true)
+	tc := &sshCLI{relay: "tunn.sh"}
+	args := tc.baseArgs(true, "tunn _ssh443 wss://tunn.sh:443")
 	if !slices.Contains(args, "ProxyCommand=tunn _ssh443 wss://tunn.sh:443") {
 		t.Fatalf("baseArgs = %v; want the ProxyCommand option", args)
 	}
 
-	direct := (&sshCLI{relay: "tunn.sh"}).baseArgs(true)
+	direct := (&sshCLI{relay: "tunn.sh"}).baseArgs(true, "")
 	if !slices.Contains(direct, "ProxyCommand=none") {
 		t.Fatalf("direct baseArgs missing ProxyCommand=none: %v", direct)
 	}
@@ -345,7 +345,7 @@ func TestSSH443CLIRefreshesProxyOnRoam(t *testing.T) {
 	var reachable22 atomic.Bool
 	reachable22.Store(true)
 	origProbe := probeRelay22
-	probeRelay22 = func(string) bool { return reachable22.Load() }
+	probeRelay22 = func(context.Context, string) bool { return reachable22.Load() }
 	t.Cleanup(func() { probeRelay22 = origProbe })
 
 	cli := newSSHCLI(Config{
@@ -355,10 +355,11 @@ func TestSSH443CLIRefreshesProxyOnRoam(t *testing.T) {
 	}, "22")
 
 	// Initially :22 is reachable -> direct (ProxyCommand=none).
-	if args := cli.baseArgs(false); !slices.Contains(args, "ProxyCommand=none") {
+	pc := cli.resolveProxyCmd(context.Background())
+	if args := cli.baseArgs(false, pc); !slices.Contains(args, "ProxyCommand=none") {
 		t.Fatalf("initial baseArgs = %v, want ProxyCommand=none", args)
 	}
-	if args := cli.relayArgs(); !slices.Contains(args, "ProxyCommand=none") {
+	if args := cli.relayArgs(pc); !slices.Contains(args, "ProxyCommand=none") {
 		t.Fatalf("initial relayArgs = %v, want ProxyCommand=none", args)
 	}
 
@@ -375,20 +376,144 @@ func TestSSH443CLIRefreshesProxyOnRoam(t *testing.T) {
 			return strings.HasPrefix(s, "ProxyCommand=") && strings.Contains(s, "_ssh443") && strings.Contains(s, "wss://tunn.sh:443")
 		})
 	}
-	if args := cli.baseArgs(false); !hasProxy(args) {
+	pc = cli.resolveProxyCmd(context.Background())
+	if args := cli.baseArgs(false, pc); !hasProxy(args) {
 		t.Fatalf("post-roam baseArgs = %v, want :443 ProxyCommand", args)
 	}
-	if args := cli.relayArgs(); !hasProxy(args) {
+	if args := cli.relayArgs(pc); !hasProxy(args) {
 		t.Fatalf("post-roam relayArgs = %v, want :443 ProxyCommand", args)
 	}
 
 	// Roam back to a network where :22 is reachable again.
 	reachable22.Store(true)
 	retirer.RetireStalePool(time.Now())
-	if args := cli.baseArgs(false); !slices.Contains(args, "ProxyCommand=none") {
+	pc = cli.resolveProxyCmd(context.Background())
+	if args := cli.baseArgs(false, pc); !slices.Contains(args, "ProxyCommand=none") {
 		t.Fatalf("restored baseArgs = %v, want ProxyCommand=none", args)
 	}
-	if args := cli.relayArgs(); !slices.Contains(args, "ProxyCommand=none") {
+	if args := cli.relayArgs(pc); !slices.Contains(args, "ProxyCommand=none") {
 		t.Fatalf("restored relayArgs = %v, want ProxyCommand=none", args)
+	}
+}
+
+// TestNewSSHCLILazyProbe verifies that constructing an sshCLI does not probe
+// TCP :22 (so warm LAN 0-RTT and mDNS discovery are never stalled by a :22
+// blackhole), that cancellation during the lazy probe is honored without
+// caching a stale result, and that lazy resolution falls back to :443 when :22
+// is unreachable.
+func TestNewSSHCLILazyProbe(t *testing.T) {
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
+
+	var probes atomic.Int32
+	origProbe := probeRelay22
+	probeRelay22 = func(ctx context.Context, _ string) bool {
+		probes.Add(1)
+		if ctx.Err() != nil {
+			return false
+		}
+		return false
+	}
+	t.Cleanup(func() { probeRelay22 = origProbe })
+
+	cli := newSSHCLI(Config{
+		Relay:  "tunn.sh",
+		Target: "gpu.tunn",
+		SSH:    []string{"ssh", "-i", "/keys/caller"},
+	}, "22")
+
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("newSSHCLI performed %d :22 probes on construction, want 0", got)
+	}
+
+	// A cancelled context aborts the lazy probe without caching the result.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if pc := cli.resolveProxyCmd(cctx); pc != "" {
+		t.Fatalf("resolveProxyCmd(cancelled) = %q, want empty", pc)
+	}
+
+	// First real resolution probes :22, sees it fail, and falls back to :443.
+	pc := cli.resolveProxyCmd(context.Background())
+	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
+		t.Fatalf("lazy resolveProxyCmd = %q, want :443 ProxyCommand", pc)
+	}
+	afterFirst := probes.Load()
+
+	// Subsequent calls reuse the cached decision without re-probing.
+	if pc2 := cli.resolveProxyCmd(context.Background()); pc2 != pc {
+		t.Fatalf("cached resolveProxyCmd = %q, want %q", pc2, pc)
+	}
+	if probes.Load() != afterFirst {
+		t.Fatalf("cached resolveProxyCmd re-probed :22 (count %d -> %d)", afterFirst, probes.Load())
+	}
+
+	// RetireStalePool invalidates the cache without doing network I/O itself.
+	cli.RetireStalePool(time.Now())
+	if probes.Load() != afterFirst {
+		t.Fatalf("RetireStalePool synchronously probed :22 (count %d -> %d)", afterFirst, probes.Load())
+	}
+}
+
+// TestSSH443CLIAvoidsStaleCacheOnRoamRace verifies the ABA generation guard:
+// if RetireStalePool fires while an earlier :22 probe is in flight, the stale
+// pre-roam probe result must NOT poison the cache, and resolveProxyCmd must
+// re-probe under the new generation to obtain the post-roam result.
+func TestSSH443CLIAvoidsStaleCacheOnRoamRace(t *testing.T) {
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callNum atomic.Int32
+
+	origProbe := probeRelay22
+	probeRelay22 = func(context.Context, string) bool {
+		if callNum.Add(1) == 1 {
+			close(firstEntered)
+			<-releaseFirst
+			return true // stale pre-roam result: :22 was reachable
+		}
+		return false // post-roam result: :22 is blocked -> :443
+	}
+	t.Cleanup(func() { probeRelay22 = origProbe })
+
+	cli := newSSHCLI(Config{
+		Relay:  "tunn.sh",
+		Target: "gpu.tunn",
+		SSH:    []string{"ssh", "-i", "/keys/caller"},
+	}, "22")
+
+	got := make(chan string, 1)
+	go func() {
+		got <- cli.resolveProxyCmd(context.Background())
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first probe to start")
+	}
+
+	// Roam occurs while the first probe is still in flight.
+	cli.RetireStalePool(time.Now())
+	close(releaseFirst)
+
+	select {
+	case pc := <-got:
+		if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
+			t.Fatalf("resolveProxyCmd returned stale result %q, want :443 ProxyCommand", pc)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for resolveProxyCmd")
+	}
+
+	// Subsequent call must see the cached post-roam :443 ProxyCommand, not a
+	// stale empty string from probe #1.
+	if pc2 := cli.resolveProxyCmd(context.Background()); !strings.Contains(pc2, "_ssh443") {
+		t.Fatalf("cached post-roam resolveProxyCmd = %q, want :443 ProxyCommand", pc2)
+	}
+	if gotCalls := callNum.Load(); gotCalls != 2 {
+		t.Fatalf("probeRelay22 called %d times, want 2", gotCalls)
 	}
 }

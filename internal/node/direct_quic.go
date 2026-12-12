@@ -79,7 +79,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 				// before armRelaySlot installs the pairing tokens. Give a
 				// relay token a brief grace to appear instead of aborting B's
 				// handshake and making it redial.
-				if d.relays.await(tok, directRelayArmGrace) {
+				if d.relays.await(hello.Context(), tok, directRelayArmGrace) {
 					return v3, nil
 				}
 			}

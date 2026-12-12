@@ -246,3 +246,87 @@ func TestBuildMonitorIncludesCGNAT(t *testing.T) {
 		}
 	}
 }
+
+func TestSetPlatformInterfaces(t *testing.T) {
+	t.Cleanup(func() { SetPlatformInterfaces(nil) })
+
+	SetPlatformInterfaces([]PlatformInterface{
+		{
+			Name:      "wlan0",
+			Addrs:     []netip.Prefix{pfx(t, "192.168.1.42/24"), pfx(t, "fe80::1/64")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+		{
+			Name:  "rmnet_data0",
+			Addrs: []netip.Prefix{pfx(t, "100.64.5.6/10"), pfx(t, "2001:db8::5/64")},
+			IsUp:  true,
+		},
+		{
+			Name:           "vpn0",
+			Addrs:          []netip.Prefix{pfx(t, "10.8.0.2/24")},
+			IsUp:           true,
+			IsPointToPoint: true,
+		},
+		{
+			Name:       "lo",
+			Addrs:      []netip.Prefix{pfx(t, "127.0.0.1/8")},
+			IsUp:       true,
+			IsLoopback: true,
+		},
+		{
+			Name:  "eth1",
+			Addrs: []netip.Prefix{pfx(t, "10.0.0.9/24")},
+			IsUp:  false,
+		},
+	})
+
+	// List excludes CGNAT, link-local, loopback, and down interfaces, and sorts
+	// default first, then physical, then virtual.
+	got := List()
+	wantIPs := []string{"192.168.1.42", "2001:db8::5", "10.8.0.2"}
+	if len(got) != len(wantIPs) {
+		t.Fatalf("List() = %+v, want IPs %v", got, wantIPs)
+	}
+	for i, want := range wantIPs {
+		if got[i].IP.String() != want {
+			t.Fatalf("List()[%d] = %s, want %s (full: %+v)", i, got[i].IP, want, got)
+		}
+	}
+	if got[0].Priority != prioDefault || got[0].Iface != "wlan0" || got[0].Prefix.String() != "192.168.1.0/24" {
+		t.Fatalf("List()[0] = %+v, want default wlan0 192.168.1.0/24", got[0])
+	}
+	if got[1].Priority != prioPhysical || got[1].Iface != "rmnet_data0" {
+		t.Fatalf("List()[1] = %+v, want physical rmnet_data0", got[1])
+	}
+	if got[2].Priority != prioVirtual || got[2].Iface != "vpn0" {
+		t.Fatalf("List()[2] = %+v, want virtual vpn0 (IsPointToPoint)", got[2])
+	}
+	if !HasPublicIPv6(got) {
+		t.Fatal("HasPublicIPv6(List()) = false, want true")
+	}
+
+	// ListMonitor retains CGNAT (100.64.5.6) as well.
+	mon := ListMonitor()
+	wantMon := []string{"192.168.1.42", "100.64.5.6", "2001:db8::5", "10.8.0.2"}
+	if len(mon) != len(wantMon) {
+		t.Fatalf("ListMonitor() = %+v, want IPs %v", mon, wantMon)
+	}
+	for i, want := range wantMon {
+		if mon[i].IP.String() != want {
+			t.Fatalf("ListMonitor()[%d] = %s, want %s", i, mon[i].IP, want)
+		}
+	}
+
+	// Non-nil empty slice represents offline without falling back to OS net.Interfaces().
+	SetPlatformInterfaces([]PlatformInterface{})
+	if got := List(); len(got) != 0 {
+		t.Fatalf("List() with empty platform snapshot = %+v, want empty", got)
+	}
+
+	// Clearing with nil restores OS enumeration.
+	SetPlatformInterfaces(nil)
+	if _, _, ok := platformSnapshot(); ok {
+		t.Fatal("platformSnapshot() still active after SetPlatformInterfaces(nil)")
+	}
+}

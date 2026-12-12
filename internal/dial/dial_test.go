@@ -208,7 +208,7 @@ func TestSSHArgOrder(t *testing.T) {
 	t.Parallel()
 	c := &sshCLI{relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
 
-	rel := c.relayArgs()
+	rel := c.relayArgs("")
 	wIdx, hostIdx := -1, -1
 	for i, a := range rel {
 		if a == "-W" {

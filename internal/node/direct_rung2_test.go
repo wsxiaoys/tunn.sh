@@ -620,6 +620,41 @@ func TestNetmonPublishesCandidates(t *testing.T) {
 	}
 }
 
+// TestKeepaliveLoopDisabledStunNeverRefreshes verifies that when STUN is
+// disabled, keepaliveLoop does not start the periodic STUN ticker or invoke
+// refreshStun (even across multiple keepalive intervals and netmon events).
+func TestKeepaliveLoopDisabledStunNeverRefreshes(t *testing.T) {
+	t.Parallel()
+	srv := newInnerServer(hostKey(t), "")
+	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
+	if dl == nil {
+		t.Fatal("listenDirect returned nil")
+	}
+	defer dl.Close()
+
+	dl.keepaliveInterval = 10 * time.Millisecond
+	changes := make(chan netmon.Change, 1)
+	dl.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+		return changes, func() {}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dl.keepaliveLoop(ctx)
+	}()
+
+	changes <- netmon.Change{Reason: netmon.ReasonIface}
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	<-done
+
+	if got := dl.stunRefreshCount.Load(); got != 0 {
+		t.Fatalf("stunRefreshCount = %d with STUN disabled, want 0", got)
+	}
+}
+
 // The punch token table admits a token once, expires it, and stays bounded.
 func TestTokenTable(t *testing.T) {
 	t.Parallel()

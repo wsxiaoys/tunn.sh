@@ -165,7 +165,7 @@ func TestBaseArgsForOS(t *testing.T) {
 	t.Parallel()
 	cli := &sshCLI{relay: "tunn.sh:2222", proxyCmd: "tunn _ssh443 wss://tunn.sh"}
 
-	unixArgs := strings.Join(cli.baseArgsFor("linux", true), " ")
+	unixArgs := strings.Join(cli.baseArgsFor("linux", true, cli.proxyCmd), " ")
 	for _, want := range []string{
 		"ControlMaster=auto",
 		"ControlPath=",
@@ -179,7 +179,7 @@ func TestBaseArgsForOS(t *testing.T) {
 		}
 	}
 
-	winArgs := strings.Join(cli.baseArgsFor("windows", true), " ")
+	winArgs := strings.Join(cli.baseArgsFor("windows", true, cli.proxyCmd), " ")
 	for _, banned := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
 		if strings.Contains(winArgs, banned) {
 			t.Errorf("windows baseArgsFor must omit %q: %s", banned, winArgs)

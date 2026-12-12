@@ -135,10 +135,17 @@ type sshCLI struct {
 
 	// proxyCmd, when set, is an ssh ProxyCommand that tunnels every relay ssh
 	// through the relay's :443 SSH-over-HTTPS endpoint (a network that blocks
-	// outbound :22). Empty means a direct TCP connection to the relay. Guarded
-	// by proxyMu so resume roaming can re-evaluate :22 reachability across
-	// network changes without racing baseArgs/DialRelay.
+	// outbound :22). Empty means a direct TCP connection to the relay. Resolved
+	// lazily on first relay use (when lazyProxy is true, set by newSSHCLI) so
+	// construction and roam invalidation do zero network I/O and never stall
+	// warm LAN 0-RTT or mDNS discovery behind a :22 blackhole. Guarded by
+	// proxyMu so resume roaming can re-evaluate :22 reachability across network
+	// changes without racing baseArgs/DialRelay.
 	proxyMu            sync.Mutex
+	lazyProxy          bool
+	proxyResolved      bool
+	proxyEverResolved  bool
+	proxyGen           uint64
 	proxyCmd           string
 	resetControlMaster bool
 
@@ -168,44 +175,74 @@ func (t *sshCLI) readinessTimeout() time.Duration {
 func (t *sshCLI) SetResumeFallback(v bool) { t.resumeFallback.Store(v) }
 
 // RetireStalePool implements stalePoolRetirer: on a transport drop / network
-// roam, re-evaluate whether :22 is reachable or the :443 ProxyCommand is
-// needed, and mark any existing ControlMaster for teardown if the mode changed.
+// roam, invalidate the cached :22 vs :443 ProxyCommand decision so the next
+// actual relay dial re-probes reachability and tears down any stale
+// ControlMaster if the transport mode changed. Does no network I/O here so a
+// roam onto a LAN path is never stalled by a :22 blackhole.
 func (t *sshCLI) RetireStalePool(time.Time) {
-	t.refreshProxyCmd()
-}
-
-func (t *sshCLI) currentProxyCmd() string {
 	t.proxyMu.Lock()
-	pc := t.proxyCmd
+	t.proxyResolved = false
+	t.proxyGen++
 	t.proxyMu.Unlock()
-	return pc
 }
 
-func (t *sshCLI) refreshProxyCmd() string {
-	pc, _ := ssh443Proxy(Config{Relay: t.relay, SSH: t.sshCmd})
-	t.proxyMu.Lock()
-	if pc != t.proxyCmd {
+func (t *sshCLI) resolveProxyCmd(ctx context.Context) string {
+	for {
+		t.proxyMu.Lock()
+		if !t.lazyProxy || t.proxyResolved {
+			pc := t.proxyCmd
+			t.proxyMu.Unlock()
+			return pc
+		}
+		gen := t.proxyGen
+		t.proxyMu.Unlock()
+
+		pc, _ := ssh443Proxy(ctx, Config{Relay: t.relay, SSH: t.sshCmd})
+		if ctx.Err() != nil {
+			return ""
+		}
+
+		t.proxyMu.Lock()
+		if t.proxyResolved {
+			cur := t.proxyCmd
+			t.proxyMu.Unlock()
+			return cur
+		}
+		if t.proxyGen != gen {
+			// RetireStalePool fired while this probe was in flight; discard
+			// the stale pre-roam result and re-probe under the new generation.
+			t.proxyMu.Unlock()
+			continue
+		}
+		if t.proxyEverResolved && pc != t.proxyCmd {
+			t.resetControlMaster = true
+		}
 		t.proxyCmd = pc
-		t.resetControlMaster = true
+		t.proxyResolved = true
+		t.proxyEverResolved = true
+		t.proxyMu.Unlock()
+		return pc
 	}
-	t.proxyMu.Unlock()
-	return pc
 }
 
-// newSSHCLI builds the desktop transport from a Config.
+// newSSHCLI builds the desktop transport from a Config. It performs zero
+// network I/O; :22 vs :443 ProxyCommand resolution happens lazily on first
+// relay use so warm LAN 0-RTT and mDNS discovery are never stalled by a :22
+// blackhole.
 func newSSHCLI(cfg Config, port string) *sshCLI {
 	sshCmd := cfg.SSH
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	t := &sshCLI{sshCmd: sshCmd, relay: cfg.Relay, target: cfg.Target, port: port}
+	t := &sshCLI{
+		sshCmd:    sshCmd,
+		relay:     cfg.Relay,
+		target:    cfg.Target,
+		port:      port,
+		lazyProxy: true,
+	}
 	if cfg.signal != nil {
 		t.signal = *cfg.signal
-	}
-	// When :22 is blocked (or the policy forces it), tunnel the relay ssh
-	// through the :443 WebSocket endpoint instead.
-	if pc, ok := ssh443Proxy(cfg); ok {
-		t.proxyCmd = pc
 	}
 	return t
 }
@@ -267,8 +304,12 @@ func (t *sshCLI) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp
 // resume marker on the target opens the resume stream kind so the node routes
 // it explicitly.
 func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
+	pc := t.resolveProxyCmd(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	t.ensureControlMaster(ctx)
-	args := t.relayArgs()
+	args := t.relayArgs(pc)
 	// CommandContext so a loser's dial is reaped when its attempt is canceled;
 	// the winner's context is never canceled, so the process outlives the race.
 	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
@@ -361,11 +402,11 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 // including the short-lived ControlMaster socket on Unix so the fallback reuses
 // the punch connection with no extra SSH handshake. Win32-OpenSSH does not
 // support ControlMaster, so those flags are omitted on Windows.
-func (t *sshCLI) baseArgs(batch bool) []string {
-	return t.baseArgsFor(runtime.GOOS, batch)
+func (t *sshCLI) baseArgs(batch bool, proxyCmd string) []string {
+	return t.baseArgsFor(runtime.GOOS, batch, proxyCmd)
 }
 
-func (t *sshCLI) baseArgsFor(goos string, batch bool) []string {
+func (t *sshCLI) baseArgsFor(goos string, batch bool, proxyCmd string) []string {
 	args := []string{
 		"-T",
 		"-o", "ConnectTimeout=5",
@@ -377,8 +418,8 @@ func (t *sshCLI) baseArgsFor(goos string, batch bool) []string {
 			"-o", "ControlPersist=300",
 		)
 	}
-	if pc := t.currentProxyCmd(); pc != "" {
-		args = append(args, "-o", "ProxyCommand="+pc)
+	if proxyCmd != "" {
+		args = append(args, "-o", "ProxyCommand="+proxyCmd)
 	} else {
 		args = append(args, "-o", "ProxyCommand=none")
 	}
@@ -397,13 +438,13 @@ func (t *sshCLI) baseArgsFor(goos string, batch bool) []string {
 // A resume caller prefixes the target with the resume marker, so the relay
 // opens a StreamSSHResume node stream and the node routes it without a preface
 // sniff.
-func (t *sshCLI) relayArgs() []string {
+func (t *sshCLI) relayArgs(proxyCmd string) []string {
 	host, _ := splitRelay(t.relay)
 	dest := t.target
 	if t.resumeFallback.Load() {
 		dest = proto.ResumeTargetPrefix + dest
 	}
-	return append(t.baseArgs(false), "-W", dest+":"+t.port, host)
+	return append(t.baseArgs(false, proxyCmd), "-W", dest+":"+t.port, host)
 }
 
 // controlPath is the ControlMaster socket ssh invocations share.
@@ -463,9 +504,9 @@ const resolveTimeout = 8 * time.Second
 // diagArgs builds `ssh [opts] <host> diag <target>`: the relay proxies this
 // session's bytes to the node's StreamDiag, so a caller can run the
 // internal/diag protocol over it.
-func (t *sshCLI) diagArgs() []string {
+func (t *sshCLI) diagArgs(proxyCmd string) []string {
 	host, _ := splitRelay(t.relay)
-	return append(t.baseArgs(true), host, "diag", t.target)
+	return append(t.baseArgs(true, proxyCmd), host, "diag", t.target)
 }
 
 // Resolve asks the relay for the target's metadata over the warm `_signal` proxy.
@@ -488,8 +529,12 @@ func (t *sshCLI) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 // returns its stdin/stdout as a duplex. The child is reaped in the background; a
 // killed loser does not linger as a zombie.
 func (t *sshCLI) DialDiag(ctx context.Context) (DiagStream, error) {
+	pc := t.resolveProxyCmd(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	t.ensureControlMaster(ctx)
-	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.diagArgs()...)...)
+	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.diagArgs(pc)...)...)
 	cmd.Env = env.SubprocessEnv()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

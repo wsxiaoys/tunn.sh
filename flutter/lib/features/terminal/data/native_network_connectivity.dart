@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/network_path_fingerprint.dart';
 
@@ -14,19 +15,68 @@ import 'package:tunn_app/features/terminal/domain/network_path_fingerprint.dart'
 /// interfaces, duplicate entries, IPv6 link-local/multicast/unspecified churn)
 /// via [NetworkPathChangeFilter]. Gracefully stays silent when the native
 /// channel is not registered (e.g. unit tests or unsupported platforms).
+///
+/// On Android 11+, where SELinux blocks Go's `net.Interfaces()`, also listens
+/// to `sh.tunn/network_interfaces` and forwards each `LinkProperties` JSON
+/// snapshot to `tunn_netiface_set` in the embedded Go library.
 class NativeNetworkConnectivity implements NetworkConnectivity {
   NativeNetworkConnectivity({
     EventChannel? channel,
+    EventChannel? interfacesChannel,
     NetworkPathChangeFilter? filter,
+    void Function(String interfacesJson)? onInterfacesChanged,
   }) : _channel = channel ?? const EventChannel(channelName),
-       _filter = filter ?? NetworkPathChangeFilter();
+       _interfacesChannel =
+           interfacesChannel ?? const EventChannel(interfacesChannelName),
+       _filter = filter ?? NetworkPathChangeFilter(),
+       _onInterfacesChanged = onInterfacesChanged ?? _defaultPushInterfaces;
 
   static const String channelName = 'sh.tunn/network_path';
+  static const String interfacesChannelName = 'sh.tunn/network_interfaces';
 
   final EventChannel _channel;
+  final EventChannel _interfacesChannel;
   final NetworkPathChangeFilter _filter;
+  final void Function(String interfacesJson) _onInterfacesChanged;
   StreamController<void>? _controller;
   StreamSubscription<dynamic>? _nativeSubscription;
+  StreamSubscription<dynamic>? _interfacesSubscription;
+  bool _disposed = false;
+
+  static void _defaultPushInterfaces(String interfacesJson) {
+    TunnDialLibrary.tryLoad()?.setNetworkInterfaces(interfacesJson);
+  }
+
+  /// Begins listening to `sh.tunn/network_interfaces` immediately (independent
+  /// of [onNetworkChanged] listeners) so Go's `internal/netiface` has the
+  /// platform interface snapshot before the first dial starts and keeps it
+  /// fresh across listener attach/detach cycles until [dispose]. Idempotent.
+  void startInterfaceSync() {
+    if (_disposed || _interfacesSubscription != null) return;
+    _interfacesSubscription = _interfacesChannel
+        .receiveBroadcastStream()
+        .handleError(
+          (Object _) {},
+          test: (dynamic error) => error is MissingPluginException,
+        )
+        .listen(
+          (Object? event) {
+            if (event is String) {
+              _onInterfacesChanged(event);
+            }
+          },
+          onError: (Object _) {},
+        );
+  }
+
+  /// Stops both the path-change stream and the platform interface sync stream.
+  Future<void> dispose() async {
+    _disposed = true;
+    final ifSub = _interfacesSubscription;
+    _interfacesSubscription = null;
+    await _stopNativeStream();
+    await ifSub?.cancel();
+  }
 
   @override
   Stream<void> get onNetworkChanged => _ensureController().stream;
