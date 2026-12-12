@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-11
+Last updated: 2026-12-12
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -50,6 +50,20 @@ Remaining candidate in this layer:
 - **External post-quantum key-exchange daemon** — unnecessary because Go 1.24+
   TLS 1.3 and OpenSSH 9.9+ already negotiate hybrid ML-KEM-768 + X25519
   natively.
+- **Node uplink Make-Before-Break edge handoff** — `resume` already absorbs
+  occasional 1–2 s edge deploy blips; maintaining dual concurrent node uplinks
+  and lease handoff adds disproportionate state-machine complexity.
+- **Replacing host `ssh` subprocess with native Go SSH for node uplink** —
+  would require reimplementing OpenSSH `~/.ssh/config` semantics (`Include`,
+  `Match`, `ProxyJump`, `IdentityAgent`, hardware keys, `known_hosts`). Keep
+  native `x/crypto/ssh` strictly as an optional fallback for slim containers
+  lacking `openssh-client` (see `tunn expose` below).
+- **Warm LAN `dialTicketWinner` opening stream before `HandshakeComplete()`** —
+  verified on `quic-go v0.66.0` that waiting for `HandshakeComplete()` +
+  `DidResume` is required by the warm-start contract: ticket-only SNI carries
+  no punch token, so returning early from `DialEarly` lets a blackholed cached
+  IP or a node with a rotated ticket key false-win `ticketDirectRace` and skip
+  cold-start signaling.
 
 Related: `flutter/lib/features/terminal/presentation/terminal_session_io_bridge.dart`,
 `flutter/lib/features/terminal/presentation/terminal_session_controller.dart`.
@@ -162,11 +176,6 @@ Related: `cmd/tunn/connect.go`, `internal/node/sshd.go`,
 
 ## Multi-edge placement & drain polish (Phase 4)
 
-- **Node uplink Make-Before-Break edge handoff**: when a central relay edge
-  signals drain (or the node's single SSH+yamux uplink degrades), dial a fresh
-  uplink to a healthy edge before tearing down the old one so edge deploys cause
-  zero signaling or relay interruption for online nodes. *Trigger:* user-visible
-  reconnect blips during edge deploys.
 - **Target-aware edge selection / Home Edge probing**: BGP anycast knows
   neither edge load nor which edge already holds the target node, so callers
   can land on an edge that has to inter-edge splice. Once running a larger
