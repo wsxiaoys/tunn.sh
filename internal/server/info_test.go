@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -492,7 +496,7 @@ mac   offline
 		t.Errorf("plain info must not contain agents: line:\n%s", b.String())
 	}
 
-	rawBytes, err := marshalInfoJSONWithAgents(room, admin, online, blobs)
+	rawBytes, err := marshalInfoJSONWithAgents(room, admin, online, blobs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -681,5 +685,152 @@ func TestCmdInfoWatch(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("watch did not exit on context cancel")
+	}
+}
+
+func TestClientLabelAndStatus(t *testing.T) {
+	t.Parallel()
+	const shaA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const shaB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	cases := []struct {
+		name       string
+		node       mesh.NodeInfo
+		served     string
+		wantStatus string
+		wantLabel  string
+	}{
+		{
+			name:       "nil_client_never_behind",
+			node:       mesh.NodeInfo{Client: nil},
+			served:     shaA,
+			wantStatus: "unknown",
+			wantLabel:  "unknown",
+		},
+		{
+			name: "current_with_commit",
+			node: mesh.NodeInfo{
+				Client: &proto.ClientBuild{Commit: "c3ce62f339ca", SHA256: shaA},
+			},
+			served:     shaA,
+			wantStatus: "current",
+			wantLabel:  "c3ce62f339ca (current)",
+		},
+		{
+			name: "behind_with_commit",
+			node: mesh.NodeInfo{
+				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB},
+			},
+			served:     shaA,
+			wantStatus: "behind",
+			wantLabel:  "9bc0aad12083 (behind)",
+		},
+		{
+			name: "no_commit_falls_back_to_sha256_prefix",
+			node: mesh.NodeInfo{
+				Client: &proto.ClientBuild{SHA256: shaB},
+			},
+			served:     shaA,
+			wantStatus: "behind",
+			wantLabel:  "fedcba987654 (behind)",
+		},
+		{
+			name: "no_served_sha_is_unknown",
+			node: mesh.NodeInfo{
+				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB},
+			},
+			served:     "",
+			wantStatus: "unknown",
+			wantLabel:  "9bc0aad12083 (unknown)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := clientStatus(tc.node.Client, tc.served); got != tc.wantStatus {
+				t.Errorf("clientStatus() = %q, want %q", got, tc.wantStatus)
+			}
+			if got := clientLabel(tc.node, tc.served); got != tc.wantLabel {
+				t.Errorf("clientLabel() = %q, want %q", got, tc.wantLabel)
+			}
+		})
+	}
+}
+
+func TestWriteInfoAndJSONClientBuild(t *testing.T) {
+	t.Parallel()
+	// The served sha256 comes from THIS server's own clientSet at render time,
+	// so the fixture serves one real binary from a temp dir.
+	bin := filepath.Join(t.TempDir(), "tunn-linux-amd64")
+	if err := os.WriteFile(bin, []byte("served-client-binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clients, err := loadClientSet("", filepath.Dir(bin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("served-client-binary"))
+	served := hex.EncodeToString(sum[:])
+	s := &Server{Public: ParsePublic("tunn.sh"), clients: clients}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
+	cur := store.Member{Name: "box-a", Key: "ka", Access: store.Access{Node: true}}
+	behind := store.Member{Name: "box-b", Key: "kb", Access: store.Access{Node: true}}
+	legacy := store.Member{Name: "box-c", Key: "kc", Access: store.Access{Node: true}}
+	off := store.Member{Name: "box-d", Key: "kd", Access: store.Access{Node: true}}
+	room := store.Room{ID: "amber-fox-42", Members: []store.Member{admin, cur, behind, legacy, off}}
+
+	const older = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	online := []mesh.NodeInfo{
+		{
+			Name: "box-a", Key: "ka", Platform: "linux/amd64",
+			Client: &proto.ClientBuild{Version: "v1.0.0", Commit: "c3ce62f339ca", SHA256: served},
+		},
+		{
+			Name: "box-b", Key: "kb", Platform: "linux/amd64",
+			Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: older},
+		},
+		{
+			Name: "box-c", Key: "kc", Platform: "darwin/arm64",
+		},
+	}
+
+	var b bytes.Buffer
+	s.writeInfo(&b, room, admin, online)
+	want := `room amber-fox-42 · you are admin (3/4 online)
+
+box-a   linux/amd64    c3ce62f339ca (current)      ssh box-a.tunn
+
+box-b   linux/amd64    9bc0aad12083 (behind)       ssh box-b.tunn
+
+box-c   darwin/arm64   unknown                     ssh box-c.tunn
+
+box-d   offline
+`
+	if b.String() != want {
+		t.Errorf("client build info:\n%s\nwant:\n%s", b.String(), want)
+	}
+
+	b.Reset()
+	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
+		t.Fatalf("writeInfoJSON = %d", code)
+	}
+	var out infoOutput
+	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal info JSON: %v\n%s", err, b.String())
+	}
+	byName := map[string]infoNode{}
+	for _, n := range out.Nodes {
+		byName[n.Name] = n
+	}
+	if c := byName["box-a"].Client; c == nil || c.Version != "v1.0.0" || c.Commit != "c3ce62f339ca" || c.SHA256 != served || c.Status != "current" {
+		t.Errorf("box-a client = %+v", c)
+	}
+	if c := byName["box-b"].Client; c == nil || c.Commit != "9bc0aad12083" || c.SHA256 != older || c.Status != "behind" {
+		t.Errorf("box-b client = %+v", c)
+	}
+	if c := byName["box-c"].Client; c == nil || c.Status != "unknown" || c.Commit != "" || c.SHA256 != "" {
+		t.Errorf("box-c client = %+v, want status=unknown only", c)
+	}
+	if byName["box-d"].Client != nil {
+		t.Errorf("offline box-d client = %+v, want nil", byName["box-d"].Client)
 	}
 }

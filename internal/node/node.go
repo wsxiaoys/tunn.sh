@@ -23,6 +23,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/muxer"
@@ -695,6 +696,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		Streams:    advertisedStreams(direct, cfg.NoRelay, srv.resume != nil),
 		Candidates: direct.candidates(),
 		NAT:        direct.natClass(),
+		Client:     clientBuild(cfg),
 	}); err != nil {
 		return err
 	}
@@ -827,6 +829,17 @@ var defaultSelfBuild = sync.OnceValue(func() string {
 // check so both ends agree on who may replace the cached client.
 func eligible(cfg Config) bool {
 	return selfupdate.Eligible(cfg.CacheDir, cfg.hooks.executable())
+}
+
+// clientBuild returns the hello's ClientBuild describing the binary this node
+// is running: release version and VCS commit from buildinfo, and binary sha256
+// from the selfBuild hook.
+func clientBuild(cfg Config) *proto.ClientBuild {
+	return &proto.ClientBuild{
+		Version: strings.TrimSpace(buildinfo.Version),
+		Commit:  buildinfo.Commit(),
+		SHA256:  cfg.hooks.build(),
+	}
 }
 
 // upgradeAvailable reports whether this process should replace itself with the

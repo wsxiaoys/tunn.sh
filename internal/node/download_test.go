@@ -16,6 +16,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 )
@@ -250,5 +251,139 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 	pc := strings.TrimPrefix(cmd[i], "ProxyCommand=")
 	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
 		t.Fatalf("ProxyCommand = %q; want _ssh443 and wss://tunn.sh:443", pc)
+	}
+}
+
+// TestHandshakeHelloCarriesClientBuild verifies that the hello sent by
+// handshake carries Client with SHA256 from the selfBuild hook and
+// Commit/Version from buildinfo.
+func TestHandshakeHelloCarriesClientBuild(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		sha  string
+	}{
+		{"reports_running_build", "aaaa1111bbbb2222"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cacheDir := t.TempDir()
+			dataDir := t.TempDir()
+			if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: false}); err != nil {
+				t.Fatal(err)
+			}
+
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			clientSess, err := yamux.Client(c1, yamuxConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientSess.Close()
+			serverSess, err := yamux.Server(c2, yamuxConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer serverSess.Close()
+
+			srv := newInnerServer(hostKey(t), "")
+			srv.log = &bytes.Buffer{}
+
+			cfg := Config{
+				Server:   "tunn.sh",
+				SSH:      []string{"ssh", "-i", "/keys/node"},
+				CacheDir: cacheDir,
+				StateDir: t.TempDir(),
+				DataDir:  dataDir,
+				Log:      &lockedBuf{},
+				hooks: &nodeHooks{
+					selfBuild: func() string { return tc.sha },
+				},
+			}
+
+			helloCh := make(chan proto.Msg, 1)
+			go func() {
+				st, err := serverSess.AcceptStream()
+				if err != nil {
+					return
+				}
+				ctrl := proto.NewConn(st)
+				hello, err := ctrl.Recv()
+				if err != nil {
+					return
+				}
+				helloCh <- hello
+				_ = ctrl.Send(proto.Msg{Type: proto.TypeError, Error: "done"})
+			}()
+
+			var connected bool
+			hsDone := make(chan error, 1)
+			go func() {
+				hsDone <- handshake(clientSess, cfg, srv, nil, &connected, false)
+			}()
+
+			var hello proto.Msg
+			select {
+			case hello = <-helloCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("server did not receive hello")
+			}
+			_ = serverSess.Close()
+			_ = clientSess.Close()
+			select {
+			case <-hsDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handshake did not exit")
+			}
+
+			if hello.Client == nil {
+				t.Fatalf("hello.Client = nil, want populated ClientBuild")
+			}
+			if hello.Client.SHA256 != tc.sha {
+				t.Errorf("hello.Client.SHA256 = %q, want %q", hello.Client.SHA256, tc.sha)
+			}
+			if hello.Client.Commit != buildinfo.Commit() {
+				t.Errorf("hello.Client.Commit = %q, want %q", hello.Client.Commit, buildinfo.Commit())
+			}
+			if hello.Client.Version != strings.TrimSpace(buildinfo.Version) {
+				t.Errorf("hello.Client.Version = %q, want %q", hello.Client.Version, strings.TrimSpace(buildinfo.Version))
+			}
+		})
+	}
+}
+
+// The hello's Client must carry the RELEASE-identifying Version and the VCS
+// Commit, not just a sha256. Nothing else pins those two: the handshake test
+// runs in an environment with no stamped Version and no revision override, so
+// it compares "" to "" and a hardcoded-empty Version would still pass. This is
+// deliberately NOT parallel — it stamps the buildinfo package vars and restores
+// them (sequential tests finish before any parallel test resumes).
+func TestClientBuildFields(t *testing.T) {
+	prevVersion, prevRevision := buildinfo.Version, buildinfo.Revision
+	t.Cleanup(func() { buildinfo.Version, buildinfo.Revision = prevVersion, prevRevision })
+	buildinfo.Version = " v1.2.3 "
+	buildinfo.Revision = "0123456789abcdef0123456789abcdef01234567"
+
+	cfg := Config{
+		CacheDir: t.TempDir(),
+		hooks: &nodeHooks{
+			selfBuild: func() string { return "deadbeef" },
+		},
+	}
+	c := clientBuild(cfg)
+	if c == nil {
+		t.Fatal("clientBuild() = nil, want a populated ClientBuild")
+	}
+	if c.Version != "v1.2.3" {
+		t.Errorf("Client.Version = %q, want %q (whitespace trimmed)", c.Version, "v1.2.3")
+	}
+	if c.Commit != "0123456789ab" {
+		t.Errorf("Client.Commit = %q, want %q (the 12-char revision prefix)", c.Commit, "0123456789ab")
+	}
+	if c.SHA256 != "deadbeef" {
+		t.Errorf("Client.SHA256 = %q, want %q (from the selfBuild hook, never a fresh hash)", c.SHA256, "deadbeef")
 	}
 }

@@ -3,6 +3,7 @@ package mesh
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -756,5 +757,142 @@ func TestResolveOfflineDuration(t *testing.T) {
 	waitOnline(t, f.m, f.room, 0)
 	if since, ok := f.m.nodes.lastSeen(f.mac); !ok || time.Since(since) > 10*time.Second {
 		t.Fatalf("lastSeen(mac) = (%v, %v); want recent timestamp", since, ok)
+	}
+}
+
+// A hello carrying Client lands it in the node's lease JSON (and NodeInfo),
+// while an old-style hello with no Client omits the key from the lease JSON
+// while still receiving the welcome's Build. The build the fleet SERVES is NOT
+// recorded in the lease — it is a fleet constant for a (release, platform) that
+// the edge rendering info looks up in its own clientSet — so no client_served
+// key exists at all.
+func TestClientBuildLease(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	const servedSHA = "deadbeef1234567890abcdef"
+	f.m.ClientSum = func(platform string) (string, bool) {
+		if platform == "linux/amd64" {
+			return servedSHA, true
+		}
+		return "", false
+	}
+
+	wantClient := &proto.ClientBuild{
+		Version: "v1.2.3",
+		Commit:  "9bc0aad12083",
+		SHA256:  servedSHA,
+	}
+	mac := connectHello(t, f.m, f.mac, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+		Client:   wantClient,
+	})
+	gpu := connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	if mac.w.Build != servedSHA || gpu.w.Build != servedSHA {
+		t.Fatalf("welcome builds = (%q, %q), want %q on both", mac.w.Build, gpu.w.Build, servedSHA)
+	}
+	waitOnline(t, f.m, f.room, 2)
+
+	dir := &redisDirectory{edgeID: "e1", region: "sjc"}
+
+	// Populated hello -> raw lease JSON has "client", and NO key that copies the
+	// served build (the verdict is rendered, never stored).
+	macNode := f.m.node(f.room, f.mac)
+	if macNode == nil {
+		t.Fatal("mac node missing from mesh")
+	}
+	macRaw := dir.leaseJSON(macNode, "0001")
+	var macFields map[string]any
+	if err := json.Unmarshal(macRaw, &macFields); err != nil {
+		t.Fatalf("unmarshal mac lease JSON: %v\n%s", err, macRaw)
+	}
+	if _, ok := macFields["client"]; !ok {
+		t.Fatalf("mac lease JSON missing client key: %s", macRaw)
+	}
+	if _, ok := macFields["client_served"]; ok {
+		t.Fatalf("mac lease JSON must not carry client_served: %s", macRaw)
+	}
+	var macLease nodeLease
+	if err := json.Unmarshal(macRaw, &macLease); err != nil {
+		t.Fatalf("unmarshal mac nodeLease: %v", err)
+	}
+	if macLease.Client == nil || *macLease.Client != *wantClient {
+		t.Fatalf("macLease.Client = %+v, want %+v", macLease.Client, wantClient)
+	}
+	macInfo := macLease.info(f.mac, "mac")
+	if macInfo.Client == nil || *macInfo.Client != *wantClient {
+		t.Fatalf("macLease.info() = %+v, want Client=%+v", macInfo, wantClient)
+	}
+
+	// Old-style hello (no Client) -> raw lease JSON omits "client" (and there is
+	// no served key to omit).
+	gpuNode := f.m.node(f.room, f.gpu)
+	if gpuNode == nil {
+		t.Fatal("gpu node missing from mesh")
+	}
+	gpuRaw := dir.leaseJSON(gpuNode, "0002")
+	var gpuFields map[string]any
+	if err := json.Unmarshal(gpuRaw, &gpuFields); err != nil {
+		t.Fatalf("unmarshal gpu lease JSON: %v\n%s", err, gpuRaw)
+	}
+	if _, ok := gpuFields["client"]; ok {
+		t.Fatalf("legacy hello lease JSON must omit client key: %s", gpuRaw)
+	}
+	if _, ok := gpuFields["client_served"]; ok {
+		t.Fatalf("no lease may carry client_served: %s", gpuRaw)
+	}
+}
+
+// TestCleanClientBuild pins the hello sanitizer. A node's reported build is
+// untrusted input, so: control and ANSI bytes are stripped, every field is
+// capped, and a report that is empty after cleaning collapses to nil (so the
+// lease omits "client" rather than emitting {}).
+func TestCleanClientBuild(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("f", 70)
+	cases := []struct {
+		name string
+		in   *proto.ClientBuild
+		want *proto.ClientBuild
+	}{
+		{name: "nil", in: nil, want: nil},
+		{name: "all_empty_collapses_to_nil", in: &proto.ClientBuild{}, want: nil},
+		{
+			name: "valid_kept_verbatim",
+			in:   &proto.ClientBuild{Version: "v1.2.3", Commit: "c3ce62f339ca", SHA256: strings.Repeat("a", 64)},
+			want: &proto.ClientBuild{Version: "v1.2.3", Commit: "c3ce62f339ca", SHA256: strings.Repeat("a", 64)},
+		},
+		{
+			name: "ansi_and_control_bytes_stripped_caps_applied",
+			in: &proto.ClientBuild{
+				Version: "v1.2.3\x1b[31mRED\x07",
+				Commit:  long,
+				SHA256:  "  bad sha  ",
+			},
+			want: &proto.ClientBuild{Version: "v1.2.331mRED", Commit: long[:64], SHA256: "badsha"},
+		},
+		{
+			name: "everything_invalid_collapses_to_nil",
+			in:   &proto.ClientBuild{Version: "\x1b[\x07", Commit: "\x00"},
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := cleanClientBuild(tc.in)
+			if (got == nil) != (tc.want == nil) {
+				t.Fatalf("cleanClientBuild(%+v) = %+v, want %+v", tc.in, got, tc.want)
+			}
+			if got != nil && *got != *tc.want {
+				t.Fatalf("cleanClientBuild(%+v) = %+v, want %+v", tc.in, got, tc.want)
+			}
+		})
 	}
 }

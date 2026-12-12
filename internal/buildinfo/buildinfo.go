@@ -14,6 +14,11 @@ import (
 // run outside a git checkout (for example, source tarballs).
 var Revision string
 
+// Version is the release semver stamped into a tagged release build via
+// -ldflags "-X tunn.sh/internal/buildinfo.Version=<semver>". Empty for
+// untagged builds.
+var Version string
+
 // shortRevLen matches the 12-character hex prefix used by Go pseudo-versions
 // and elsewhere in the repo.
 const shortRevLen = 12
@@ -23,6 +28,13 @@ const shortRevLen = 12
 func String(name string) string {
 	bi, _ := debug.ReadBuildInfo()
 	return format(name, runtime.GOOS, runtime.GOARCH, Revision, bi)
+}
+
+// Commit returns the short VCS revision (with "-dirty" when modified), honoring
+// Revision when set, or "" when no revision metadata is available.
+func Commit() string {
+	bi, _ := debug.ReadBuildInfo()
+	return revision(Revision, bi)
 }
 
 func format(name, goos, goarch, override string, bi *debug.BuildInfo) string {
