@@ -10,16 +10,16 @@ import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_section.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
+import '../../support/test_ssh_key.dart';
 import 'push_controller_test.dart';
 
 RoomIdentity _testIdentity() {
-  final generated = const Dartssh2SshKeyService().generateEd25519(
+  final generated = const TestSshKeyService().generateEd25519(
     comment: 'tunn-mobile',
   );
   return RoomIdentity(

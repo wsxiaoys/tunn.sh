@@ -12,7 +12,6 @@ const Set<String> _forbiddenDomainFlutterPackages = <String>{
 
 const Set<String> _forbiddenDomainPackagePrefixes = <String>{
   'package:dartssh2/',
-  'package:pinenacl/',
   'package:ffi/',
 };
 
@@ -132,7 +131,7 @@ void main() {
               'domain/ (features/*/domain/ and core/domain/) must stay pure '
               'and must not depend on data/, presentation/, Flutter UI '
               'widget packages, or third-party transport/crypto/FFI packages '
-              '(dartssh2, pinenacl, ffi):\n'
+              '(dartssh2, ffi):\n'
               '${violations.join('\n')}',
         );
       },

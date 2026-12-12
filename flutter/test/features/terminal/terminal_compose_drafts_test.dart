@@ -8,7 +8,6 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -29,6 +28,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.da
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import '../../support/test_doubles.dart';
+import '../../support/test_ssh_key.dart';
 
 class _TabbedAuxSession extends TrackableTerminalSession
     implements SshSessionAux {
@@ -975,7 +975,7 @@ void main() {
       await drafts.store.flush();
       expect(await drafts.repo.load(), isNotEmpty);
 
-      final identity = const Dartssh2SshKeyService().generateEd25519(
+      final identity = const TestSshKeyService().generateEd25519(
         comment: 'test',
       );
       final roomRepo = InMemoryRoomRepository(
@@ -1043,7 +1043,7 @@ void main() {
       final secureRepo = SecureRoomRepository(
         InMemorySecureStorage(),
         drafts.kv,
-        const Dartssh2SshKeyService(),
+        const TestSshKeyService(),
         onClearIdentity: (_, _) => drafts.store.clear(),
       );
       await secureRepo.clearIdentity();

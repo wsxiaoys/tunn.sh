@@ -18,7 +18,6 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -31,6 +30,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_trac
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
+import '../../support/test_ssh_key.dart';
 import '../push/push_controller_test.dart';
 
 Future<void> _pumpFakeMicrotasks(FakeAsync fake) async {
@@ -42,7 +42,7 @@ Future<void> _pumpFakeMicrotasks(FakeAsync fake) async {
 }
 
 RoomIdentity _makeIdentity() {
-  final generated = const Dartssh2SshKeyService().generateEd25519(
+  final generated = const TestSshKeyService().generateEd25519(
     comment: 'tunn-test',
   );
   return RoomIdentity(

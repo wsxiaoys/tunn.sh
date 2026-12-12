@@ -36,10 +36,10 @@ import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/data/native_room_watch.dart';
+import 'package:tunn_app/features/room/data/native_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/netcheck_probe.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/ping_probe.dart';
@@ -129,7 +129,7 @@ void main() {
     SecureRoomRepository(
       secureStorage,
       kvStore,
-      const Dartssh2SshKeyService(),
+      NativeSshKeyService(dialLibrary?.ed25519Generate),
       onClearIdentity: handleClearIdentity,
     ),
     // Runs `info --json` over the embedded engine's pooled relay connection,
