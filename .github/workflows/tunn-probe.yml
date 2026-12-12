@@ -47,7 +47,9 @@ jobs:
     env:
       PHASE: ${{ inputs.phase }}
       SLEEP_SECONDS: ${{ inputs.sleep_seconds }}
-      EVID: ${{ runner.temp }}/tunn-probe-${{ inputs.os }}-${{ inputs.phase }}.md
+      # `runner` is not available in a job-level env block, so the evidence
+      # path is fixed rather than templated from runner.temp.
+      EVID: /tmp/tunn-probe-evidence.md
     steps:
       - uses: actions/checkout@v4
 
