@@ -283,6 +283,8 @@ jobs:
           path: |
             /tmp/pool-evidence.md
             /tmp/pool-stub-requests.log
+            /tmp/pool-stub-requests.log.errors
+            /tmp/pool-stub-stdout.log
             /tmp/pool-logcat.txt
             /tmp/pool-dumpsys-*.txt
             /tmp/pool-ui-dump.xml

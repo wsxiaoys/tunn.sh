@@ -31,6 +31,7 @@ import json
 import sys
 import threading
 import time
+import traceback
 
 PORT = int(sys.argv[1])
 LOG = sys.argv[2]
@@ -43,11 +44,25 @@ PAGE = """<!doctype html><meta charset="utf-8"><title>tunn pool stub</title>
 <style>body{font:16px sans-serif;background:#111;color:#eee;margin:24px}</style>
 <body>
 <h1 id="page">tunn dev-server stub</h1>
-<p>served path: {path}</p>
-<p id="token">{token}</p>
-<img src="/__beat?doc={seq}" width="1" height="1" alt="">
-<script>window.__POOL_TOKEN__ = "{token}";</script>
+<p>served path: __PATH__</p>
+<p id="token">__TOKEN__</p>
+<img src="/__beat?doc=__SEQ__" width="1" height="1" alt="">
+<script>window.__POOL_TOKEN__ = "__TOKEN__";</script>
 </body>"""
+
+
+def render_page(path: str, token: str, seq: int) -> bytes:
+    # Substituted with str.replace, NOT str.format: the page carries CSS braces
+    # (`body{font:…}`), and `.format()` reads those as replacement fields — which
+    # raised `KeyError: 'font'` inside the handler, so every document GET closed
+    # the connection with no response and the WebView reported the page as
+    # `net::ERR_EMPTY_RESPONSE` (runs 49029321676 and 49034195417).
+    return (
+        PAGE.replace("__PATH__", path)
+        .replace("__TOKEN__", token)
+        .replace("__SEQ__", str(seq))
+        .encode()
+    )
 
 
 def record(kind: str, path: str) -> int:
@@ -84,14 +99,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler's spelling
+        # Any exception inside a handler makes BaseHTTPRequestHandler close the
+        # connection with NO response, which the WebView reports as
+        # `net::ERR_EMPTY_RESPONSE` — a silent, misleading failure. A bug of
+        # exactly that shape (a missing format argument in the document branch)
+        # cost a whole CI acceptance run, so this fails loudly instead: a 500
+        # carrying the traceback, plus the traceback in a sidecar log.
+        try:
+            self._handle_get()
+        except Exception:  # noqa: BLE001 - the point is to catch everything
+            tb = traceback.format_exc()
+            with open(LOG + ".errors", "a", encoding="utf-8") as fh:
+                fh.write("[%s] %s\n%s\n"
+                         % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), self.path, tb))
+            try:
+                self.send(500, tb.encode(), "text/plain; charset=utf-8")
+            except Exception:  # noqa: BLE001 - headers may already be on the wire
+                pass
+
+    def _handle_get(self):
         path = self.path
         if path == "/__probe":
             return self.send(200, b"ok")
         if path == "/__selftest":
             # Served identically to `/`, but logged as a NON-document so the
             # host's own smoke check never pollutes the document count.
-            record("SELFTEST_GET", path)
-            return self.send(200, PAGE.format(path=path, token="selftest").encode(),
+            seq = record("SELFTEST_GET", path)
+            return self.send(200, render_page(path, "selftest", seq),
                              "text/html; charset=utf-8")
         if path == "/__stats":
             with LOCK:
@@ -113,7 +147,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(404, b"")
         seq = record("DOC_GET", path)
         name = path.strip("/").replace("/", "_") or "root"
-        body = PAGE.format(path=path, token="tok-%s-%d" % (name, seq)).encode()
+        body = render_page(path, "tok-%s-%d" % (name, seq), seq)
         self.send(200, body, "text/html; charset=utf-8")
 
 
