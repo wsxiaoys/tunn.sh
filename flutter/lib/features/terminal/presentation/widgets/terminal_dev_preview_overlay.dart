@@ -6,6 +6,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
 
@@ -368,33 +369,40 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
 }
 
 class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
-  late List<TerminalDevPreviewComment> _comments;
-  TerminalDevPreviewInlineDraft? _activeDraft;
+  late final TerminalInlineCommentsController _commentsController;
   late bool _elementPickerActive;
-  late bool _commentsTrayOpen;
-  late final TextEditingController _commentController;
-  final TextEditingController _summaryController = TextEditingController();
   late final TextEditingController _urlController;
   final FocusNode _urlFocusNode = FocusNode();
   bool _editingUrl = false;
-  int _nextCommentSeq = 1;
   Timer? _elementPickerTimer;
   bool _pollingPickedElement = false;
-  bool _sendingComments = false;
+
+  void _handleCommentsControllerChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    _comments = List<TerminalDevPreviewComment>.of(
-      widget.initialComments ?? widget.session.comments,
+    final initialComments = (widget.initialComments ?? widget.session.comments)
+        .map((item) => item.toInlineComment())
+        .toList(growable: false);
+    _commentsController = TerminalInlineCommentsController(
+      initialComments: initialComments,
+      initialDraft: widget.initialInlineDraft?.toInlineDraft(),
+      initialTrayOpen: widget.initialCommentsTrayOpen,
+      onCommentsChanged: (comments) {
+        widget.onCommentsChanged?.call(
+          List<TerminalDevPreviewComment>.unmodifiable(
+            comments.map(TerminalDevPreviewComment.fromInlineComment),
+          ),
+        );
+      },
     );
-    _nextCommentSeq = nextTerminalInlineCommentSeq(_comments.map((c) => c.id));
-    _activeDraft = widget.initialInlineDraft;
+    _commentsController.addListener(_handleCommentsControllerChanged);
     _elementPickerActive = widget.initialElementPickerActive;
-    _commentsTrayOpen = widget.initialCommentsTrayOpen && _comments.isNotEmpty;
-    _commentController = TextEditingController(
-      text: widget.initialInlineDraft?.initialText ?? '',
-    );
     _urlController = TextEditingController(text: widget.session.url);
     _editingUrl = widget.initialUrlEditing;
     _urlFocusNode.addListener(_handleUrlFocusChanged);
@@ -431,8 +439,8 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     _urlFocusNode.removeListener(_handleUrlFocusChanged);
     _urlFocusNode.dispose();
     _urlController.dispose();
-    _commentController.dispose();
-    _summaryController.dispose();
+    _commentsController.removeListener(_handleCommentsControllerChanged);
+    _commentsController.dispose();
     super.dispose();
   }
 
@@ -588,82 +596,20 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   }
 
   void _openDraft(TerminalDevPreviewInlineDraft draft) {
-    final wasPickerActive = _elementPickerActive;
-    if (wasPickerActive) {
+    if (_elementPickerActive) {
       _stopElementPickerPolling(disableInBridge: true);
-    }
-    setState(() {
-      _activeDraft = draft;
       _elementPickerActive = false;
-      _commentsTrayOpen = false;
-      _commentController
-        ..text = draft.initialText
-        ..selection = TextSelection.collapsed(offset: draft.initialText.length);
-    });
-  }
-
-  void _cancelDraft() {
-    setState(() {
-      _activeDraft = null;
-      _commentController.clear();
-    });
-  }
-
-  void _notifyCommentsChanged() {
-    widget.onCommentsChanged?.call(
-      List<TerminalDevPreviewComment>.unmodifiable(_comments),
-    );
+    }
+    _commentsController.openDraft(draft.toInlineDraft());
   }
 
   void _commitDraft({bool sendImmediately = false}) {
-    if (sendImmediately && _sendingComments) return;
-    final draft = _activeDraft;
-    if (draft == null) return;
-    final trimmed = _commentController.text.trim();
-    List<TerminalDevPreviewComment>? toSend;
-    final mutated = trimmed.isNotEmpty;
-    setState(() {
-      if (mutated) {
-        final editingId = draft.editingCommentId;
-        if (editingId != null) {
-          _comments = <TerminalDevPreviewComment>[
-            for (final item in _comments)
-              if (item.id == editingId)
-                TerminalDevPreviewComment(
-                  id: item.id,
-                  selectedText: item.selectedText,
-                  selector: item.selector,
-                  comment: trimmed,
-                  targetKind: item.targetKind,
-                  screenshotBytes: item.screenshotBytes,
-                )
-              else
-                item,
-          ];
-        } else {
-          _comments = <TerminalDevPreviewComment>[
-            ..._comments,
-            TerminalDevPreviewComment(
-              id: 'comment-${_nextCommentSeq++}',
-              selectedText: draft.selectedText,
-              selector: draft.selector,
-              comment: trimmed,
-              targetKind: draft.targetKind,
-            ),
-          ];
-        }
-      }
-      _activeDraft = null;
-      _commentController.clear();
-      if (sendImmediately && _comments.isNotEmpty) {
-        toSend = List<TerminalDevPreviewComment>.unmodifiable(_comments);
-      }
-    });
-    if (mutated) {
-      _notifyCommentsChanged();
-    }
+    final result = _commentsController.commitDraft(
+      sendImmediately: sendImmediately,
+    );
+    final toSend = result.queuedPayloadToSend;
     if (toSend != null) {
-      unawaited(_dispatchSendComments(toSend!));
+      unawaited(_dispatchSendComments(toSend));
     }
   }
 
@@ -671,11 +617,10 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     final next = !_elementPickerActive;
     setState(() {
       _elementPickerActive = next;
-      if (_elementPickerActive) {
-        _commentsTrayOpen = false;
-        _activeDraft = null;
-      }
     });
+    if (next) {
+      _commentsController.dismissTransientUi();
+    }
     final bridge = widget.bridge;
     if (bridge != null) {
       if (next) {
@@ -688,59 +633,20 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   }
 
   void _openCommentsTray() {
-    if (_comments.isEmpty) return;
+    if (_commentsController.comments.isEmpty) return;
     if (_elementPickerActive) {
       _stopElementPickerPolling(disableInBridge: true);
-    }
-    setState(() {
-      _commentsTrayOpen = true;
       _elementPickerActive = false;
-      _activeDraft = null;
-    });
-  }
-
-  void _closeCommentsTray() {
-    setState(() {
-      _commentsTrayOpen = false;
-    });
-  }
-
-  void _removeComment(String id) {
-    setState(() {
-      _comments = _comments.where((item) => item.id != id).toList();
-      if (_comments.isEmpty) {
-        _commentsTrayOpen = false;
-        _summaryController.clear();
-      }
-    });
-    _notifyCommentsChanged();
+    }
+    _commentsController.openTray();
   }
 
   void _editComment(TerminalInlineComment comment) {
-    final existing = _comments.where((item) => item.id == comment.id);
-    if (existing.isEmpty) {
-      return;
+    if (_elementPickerActive) {
+      _stopElementPickerPolling(disableInBridge: true);
+      _elementPickerActive = false;
     }
-    final target = existing.first;
-    _openDraft(
-      TerminalDevPreviewInlineDraft(
-        selectedText: target.selectedText,
-        selector: target.selector,
-        initialText: target.comment,
-        targetKind: target.targetKind,
-        editingCommentId: target.id,
-      ),
-    );
-  }
-
-  void _clearAllComments() {
-    if (_comments.isEmpty || _sendingComments) return;
-    setState(() {
-      _comments = <TerminalDevPreviewComment>[];
-      _commentsTrayOpen = false;
-      _summaryController.clear();
-    });
-    _notifyCommentsChanged();
+    _commentsController.editComment(comment);
   }
 
   Future<void> _handleCaptureScreenshot() async {
@@ -754,82 +660,53 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     if (callback != null) {
       final captured = await callback();
       if (captured == null || !mounted) return;
-      setState(() {
-        _comments = <TerminalDevPreviewComment>[..._comments, captured];
-        _nextCommentSeq++;
-        _elementPickerActive = false;
-      });
-      _notifyCommentsChanged();
+      _elementPickerActive = false;
+      _commentsController.addComment(captured.toInlineComment());
       return;
     }
 
-    setState(() {
-      _comments = <TerminalDevPreviewComment>[
-        ..._comments,
-        TerminalDevPreviewComment(
-          id: 'comment-${_nextCommentSeq++}',
-          targetKind: TerminalDevPreviewCommentTargetKind.screenshot,
-          selectedText: 'Annotated screenshot',
-          selector: 'viewport · 390×844',
-          comment:
-              'Circled header spacing and arrowed the chart title (via #759 markup)',
-        ),
-      ];
-      _elementPickerActive = false;
-    });
-    _notifyCommentsChanged();
+    _elementPickerActive = false;
+    _commentsController.addComment(
+      TerminalInlineComment(
+        id: _commentsController.nextCommentId(),
+        kind: TerminalInlineCommentKind.screenshot,
+        targetLabel: 'Annotated screenshot',
+        anchor: 'viewport · 390×844',
+        comment:
+            'Circled header spacing and arrowed the chart title (via #759 markup)',
+      ),
+    );
   }
 
   Future<void> _dispatchSendComments(
-    List<TerminalDevPreviewComment> payload,
+    List<TerminalInlineComment> payload,
   ) async {
-    if (_sendingComments || payload.isEmpty) return;
     final callback = widget.onSendComments;
     if (callback == null) return;
-    setState(() {
-      _sendingComments = true;
-    });
-    var sent = false;
-    final summary = _summaryController.text;
-    try {
-      sent = await callback(payload, summary: summary);
-    } catch (_) {
-      sent = false;
-    } finally {
-      if (mounted) {
-        setState(() {
-          _sendingComments = false;
-          if (sent) {
-            _comments = <TerminalDevPreviewComment>[];
-            _commentsTrayOpen = false;
-            _activeDraft = null;
-            _commentController.clear();
-            _summaryController.clear();
-          }
-        });
-        if (sent) {
-          _notifyCommentsChanged();
-        }
-      }
-    }
+    await _commentsController.sendQueued(
+      payload: payload,
+      onSend: (items, summary) => callback(
+        List<TerminalDevPreviewComment>.unmodifiable(
+          items.map(TerminalDevPreviewComment.fromInlineComment),
+        ),
+        summary: summary,
+      ),
+    );
   }
 
   void _sendQueuedComments() {
-    if (_comments.isEmpty || _sendingComments) return;
-    unawaited(
-      _dispatchSendComments(
-        List<TerminalDevPreviewComment>.unmodifiable(_comments),
-      ),
-    );
+    final comments = _commentsController.comments;
+    if (comments.isEmpty || _commentsController.sending) return;
+    unawaited(_dispatchSendComments(comments));
   }
 
   @override
   Widget build(BuildContext context) {
     final canvas = widget.palette.canvasFor(widget.brightness);
     final dark = widget.brightness == Brightness.dark;
-    final activeDraft = _activeDraft;
-    final showTray =
-        _commentsTrayOpen && _comments.isNotEmpty && activeDraft == null;
+    final comments = _commentsController.comments;
+    final activeDraft = _commentsController.activeDraft;
+    final showTray = _commentsController.showTray;
 
     return Material(
       color: canvas,
@@ -886,7 +763,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                       child: Align(
                         alignment: Alignment.bottomRight,
                         child: _FloatingActionBar(
-                          commentCount: _comments.length,
+                          commentCount: comments.length,
                           elementPickerActive: _elementPickerActive,
                           palette: widget.palette,
                           brightness: widget.brightness,
@@ -903,7 +780,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                   Positioned.fill(
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTap: _closeCommentsTray,
+                      onTap: _commentsController.closeTray,
                       child: ColoredBox(
                         color: Colors.black.withValues(
                           alpha: dark ? 0.36 : 0.16,
@@ -914,18 +791,16 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                   Align(
                     alignment: Alignment.bottomCenter,
                     child: TerminalInlineCommentsReviewTray(
-                      comments: _comments
-                          .map((item) => item.toInlineComment())
-                          .toList(growable: false),
+                      comments: comments,
                       palette: widget.palette,
                       brightness: widget.brightness,
-                      sending: _sendingComments,
-                      onCollapse: _closeCommentsTray,
-                      onRemoveComment: _removeComment,
+                      sending: _commentsController.sending,
+                      onCollapse: _commentsController.closeTray,
+                      onRemoveComment: _commentsController.removeComment,
                       onEditComment: _editComment,
-                      onClearAll: _clearAllComments,
+                      onClearAll: _commentsController.clearAll,
                       onSendComments: _sendQueuedComments,
-                      summaryController: _summaryController,
+                      summaryController: _commentsController.summaryController,
                       summaryFieldKey:
                           TerminalDevPreviewOverlay.commentsSummaryFieldKey,
                       trayKey: TerminalDevPreviewOverlay.commentsTrayKey,
@@ -940,7 +815,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                   Positioned.fill(
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onTap: _cancelDraft,
+                      onTap: _commentsController.cancelDraft,
                       child: ColoredBox(
                         color: Colors.black.withValues(
                           alpha: dark ? 0.34 : 0.14,
@@ -960,12 +835,12 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                           16 + MediaQuery.viewInsetsOf(context).bottom,
                         ),
                         child: TerminalInlineCommentPopover(
-                          draft: activeDraft.toInlineDraft(),
-                          controller: _commentController,
+                          draft: activeDraft,
+                          controller: _commentsController.commentController,
                           palette: widget.palette,
                           brightness: widget.brightness,
-                          sending: _sendingComments,
-                          onCancel: _cancelDraft,
+                          sending: _commentsController.sending,
+                          onCancel: _commentsController.cancelDraft,
                           onSaveComment: _commitDraft,
                           onSendToAgent: () =>
                               _commitDraft(sendImmediately: true),

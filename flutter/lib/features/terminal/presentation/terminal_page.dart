@@ -24,6 +24,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_b
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
@@ -233,12 +234,8 @@ class _TerminalPageState extends State<TerminalPage>
   MaterialPageRoute<bool>? _devPreviewRoute;
   bool _minimizingDevPreview = false;
   bool _sendingDevPreviewComments = false;
-  final Map<String, List<TerminalInlineComment>> _tuiCommentsByScope =
-      <String, List<TerminalInlineComment>>{};
-  int _nextTuiCommentSeq = 1;
-  TerminalInlineCommentDraft? _activeTuiCommentDraft;
-  final TextEditingController _tuiCommentController = TextEditingController();
-  bool _tuiCommentsTrayOpen = false;
+  late final TerminalInlineCommentsController _tuiCommentsController =
+      TerminalInlineCommentsController(summaryController: _composeController);
 
   TerminalDevPreviewSession? get _devPreviewSession =>
       _devPreviewSessionNotifier?.value;
@@ -249,9 +246,13 @@ class _TerminalPageState extends State<TerminalPage>
   Listenable _buildPaneListenable() {
     final targets = widget.blockedTargets;
     if (targets == null) {
-      return widget.workspace;
+      return Listenable.merge([widget.workspace, _tuiCommentsController]);
     }
-    return Listenable.merge([widget.workspace, targets]);
+    return Listenable.merge([
+      widget.workspace,
+      targets,
+      _tuiCommentsController,
+    ]);
   }
 
   @override
@@ -370,7 +371,7 @@ class _TerminalPageState extends State<TerminalPage>
     _scrollToBottomSignal.dispose();
     _terminalScrollController.dispose();
     _composeController.dispose();
-    _tuiCommentController.dispose();
+    _tuiCommentsController.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -481,8 +482,7 @@ class _TerminalPageState extends State<TerminalPage>
       _dismissedWhileBlockedScopeKey = null;
       _dismissNextBlockedPill();
       _wasActiveTabBlocked = false;
-      _tuiCommentsTrayOpen = false;
-      _activeTuiCommentDraft = null;
+      _tuiCommentsController.dismissTransientUi();
       _draftBinder.clearActiveScope();
       return;
     }
@@ -522,13 +522,7 @@ class _TerminalPageState extends State<TerminalPage>
     _lastScopeKey = scopeKey;
     if (scopeChanged || active != _focusedSession) {
       _tapResolutionGeneration += 1;
-      if (_tuiCommentsTrayOpen || _activeTuiCommentDraft != null) {
-        setState(() {
-          _tuiCommentsTrayOpen = false;
-          _activeTuiCommentDraft = null;
-          _tuiCommentController.clear();
-        });
-      }
+      _tuiCommentsController.dismissTransientUi(clearCommentInput: true);
     }
     if (scopeChanged || sessionChanged || !blocked) {
       _dismissedWhileBlockedScopeKey = null;
@@ -1711,24 +1705,19 @@ class _TerminalPageState extends State<TerminalPage>
     return true;
   }
 
-  List<TerminalInlineComment> _tuiCommentsForScope(String scopeKey) =>
-      _tuiCommentsByScope[scopeKey] ?? const <TerminalInlineComment>[];
-
   void _openTuiCommentSelection(String selectedText) {
     final quote = selectedText.trim();
     if (quote.isEmpty) {
       return;
     }
-    setState(() {
-      _activeTuiCommentDraft = TerminalInlineCommentDraft(
+    _tuiCommentsController.openDraft(
+      TerminalInlineCommentDraft(
         kind: TerminalInlineCommentKind.quote,
         targetLabel: compactTerminalInlineDraftLabel(quote),
         anchor: 'Terminal output',
         snippet: quote,
-      );
-      _tuiCommentsTrayOpen = false;
-      _tuiCommentController.clear();
-    });
+      ),
+    );
   }
 
   void _openTuiCommentsTray() {
@@ -1737,156 +1726,42 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
     final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(active);
-    if (_tuiCommentsForScope(scopeKey).isEmpty) {
-      return;
+    if (_tuiCommentsController.openTray(scopeKey: scopeKey)) {
+      _dismissKeyboard();
     }
-    _dismissKeyboard();
-    setState(() {
-      _tuiCommentsTrayOpen = true;
-      _activeTuiCommentDraft = null;
-    });
-  }
-
-  void _closeTuiCommentsTray() {
-    if (!_tuiCommentsTrayOpen) {
-      return;
-    }
-    setState(() {
-      _tuiCommentsTrayOpen = false;
-    });
-  }
-
-  void _cancelTuiCommentDraft() {
-    setState(() {
-      _activeTuiCommentDraft = null;
-      _tuiCommentController.clear();
-    });
-  }
-
-  void _editTuiComment(TerminalInlineComment item) {
-    setState(() {
-      _activeTuiCommentDraft = TerminalInlineCommentDraft(
-        kind: item.kind,
-        targetLabel: item.targetLabel,
-        anchor: item.anchor,
-        initialText: item.comment,
-        editingCommentId: item.id,
-        snippet: item.snippet,
-      );
-      _tuiCommentsTrayOpen = false;
-      _tuiCommentController
-        ..text = item.comment
-        ..selection = TextSelection.collapsed(offset: item.comment.length);
-    });
-  }
-
-  void _removeTuiComment(String scopeKey, String id) {
-    final existing = _tuiCommentsByScope[scopeKey];
-    if (existing == null || existing.isEmpty) {
-      return;
-    }
-    final updated = existing.where((item) => item.id != id).toList();
-    setState(() {
-      if (updated.isEmpty) {
-        _tuiCommentsByScope.remove(scopeKey);
-        _tuiCommentsTrayOpen = false;
-      } else {
-        _tuiCommentsByScope[scopeKey] = updated;
-      }
-    });
-  }
-
-  void _clearAllTuiComments(String scopeKey) {
-    if (_tuiCommentsForScope(scopeKey).isEmpty) {
-      return;
-    }
-    setState(() {
-      _tuiCommentsByScope.remove(scopeKey);
-      _tuiCommentsTrayOpen = false;
-    });
   }
 
   void _commitTuiCommentDraft(
     TerminalSessionController session, {
     bool sendImmediately = false,
   }) {
-    final draft = _activeTuiCommentDraft;
-    if (draft == null) {
+    final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(session);
+    final result = _tuiCommentsController.commitDraft(
+      scopeKey: scopeKey,
+      sendImmediately: sendImmediately,
+      sendSingleOnImmediate: true,
+    );
+    if (!result.committed) {
       return;
     }
-    final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(session);
-    final trimmed = _tuiCommentController.text.trim();
-    final editingId = draft.editingCommentId;
-
-    if (sendImmediately && editingId == null) {
-      setState(() {
-        _activeTuiCommentDraft = null;
-        _tuiCommentController.clear();
-      });
-      if (trimmed.isEmpty) {
-        return;
-      }
-      final single = TerminalInlineComment(
-        id: 'comment-${_nextTuiCommentSeq++}',
-        kind: draft.kind,
-        targetLabel: draft.targetLabel,
-        anchor: draft.anchor,
-        comment: trimmed,
-        snippet: draft.snippet,
-      );
+    final single = result.singleCommentToSend;
+    if (single != null) {
       final prompt = formatTerminalOutputCommentsPrompt(
         comments: <TerminalInlineComment>[single],
       );
       _sendViewerCommentsPrompt(session, prompt, 1, clearDraft: false);
       return;
     }
-
-    var shouldAutoOpenCompose = false;
-    List<TerminalInlineComment>? toSend;
-    setState(() {
-      final current = List<TerminalInlineComment>.of(
-        _tuiCommentsForScope(scopeKey),
-      );
-      if (trimmed.isNotEmpty) {
-        if (editingId != null) {
-          for (var i = 0; i < current.length; i++) {
-            if (current[i].id == editingId) {
-              current[i] = current[i].copyWith(comment: trimmed);
-              break;
-            }
-          }
-          _tuiCommentsByScope[scopeKey] = current;
-        } else {
-          current.add(
-            TerminalInlineComment(
-              id: 'comment-${_nextTuiCommentSeq++}',
-              kind: draft.kind,
-              targetLabel: draft.targetLabel,
-              anchor: draft.anchor,
-              comment: trimmed,
-              snippet: draft.snippet,
-            ),
-          );
-          _tuiCommentsByScope[scopeKey] = current;
-          if (!_effectiveInputLineMode(session)) {
-            final blocked = session.isActiveTabBlocked;
-            _inputLineMode = true;
-            _allowInputLineWhileBlocked = blocked;
-            _blockedScopeKey = blocked ? scopeKey : null;
-            shouldAutoOpenCompose = true;
-          }
-        }
-      }
-      _activeTuiCommentDraft = null;
-      _tuiCommentController.clear();
-      if (sendImmediately && current.isNotEmpty) {
-        toSend = List<TerminalInlineComment>.unmodifiable(current);
-      }
-    });
-
-    if (shouldAutoOpenCompose) {
+    if (result.addedNew && !_effectiveInputLineMode(session)) {
+      final blocked = session.isActiveTabBlocked;
+      setState(() {
+        _inputLineMode = true;
+        _allowInputLineWhileBlocked = blocked;
+        _blockedScopeKey = blocked ? scopeKey : null;
+      });
       _dismissKeyboard();
     }
+    final toSend = result.queuedPayloadToSend;
     if (toSend != null) {
       _sendQueuedTuiComments(session, scopeKey, payload: toSend);
     }
@@ -1897,24 +1772,19 @@ class _TerminalPageState extends State<TerminalPage>
     String scopeKey, {
     List<TerminalInlineComment>? payload,
   }) {
-    final comments = payload ?? _tuiCommentsForScope(scopeKey);
-    if (comments.isEmpty) {
-      return;
-    }
-    final prompt = formatTerminalOutputCommentsPrompt(
-      comments: comments,
-      summary: _composeController.text,
+    unawaited(
+      _tuiCommentsController.sendQueued(
+        scopeKey: scopeKey,
+        payload: payload,
+        onSend: (comments, summary) {
+          final prompt = formatTerminalOutputCommentsPrompt(
+            comments: comments,
+            summary: summary,
+          );
+          return _sendViewerCommentsPrompt(session, prompt, comments.length);
+        },
+      ),
     );
-    final sent = _sendViewerCommentsPrompt(session, prompt, comments.length);
-    if (sent) {
-      setState(() {
-        _tuiCommentsByScope.remove(scopeKey);
-        _tuiCommentsTrayOpen = false;
-        _activeTuiCommentDraft = null;
-        _tuiCommentController.clear();
-        _composeController.clear();
-      });
-    }
   }
 
   Alignment _floatingTargetAlignment() {
@@ -2191,12 +2061,11 @@ class _TerminalPageState extends State<TerminalPage>
                     !activeSession.isSwitchingTab &&
                     blockedTargets.isNotEmpty &&
                     widget.onSelectBlockedTarget != null;
-                final activeTuiComments = _tuiCommentsForScope(activeScopeKey);
-                final activeTuiDraft = _activeTuiCommentDraft;
-                final showTuiCommentsTray =
-                    _tuiCommentsTrayOpen &&
-                    activeTuiComments.isNotEmpty &&
-                    activeTuiDraft == null;
+                final activeTuiComments = _tuiCommentsController
+                    .commentsForScope(activeScopeKey);
+                final activeTuiDraft = _tuiCommentsController.activeDraft;
+                final showTuiCommentsTray = _tuiCommentsController
+                    .showTrayForScope(activeScopeKey);
                 final dark = brightness == Brightness.dark;
                 return SafeArea(
                   child: Stack(
@@ -2392,7 +2261,7 @@ class _TerminalPageState extends State<TerminalPage>
                         Positioned.fill(
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onTap: _closeTuiCommentsTray,
+                            onTap: _tuiCommentsController.closeTray,
                             child: ColoredBox(
                               color: Colors.black.withValues(
                                 alpha: dark ? 0.36 : 0.16,
@@ -2406,18 +2275,25 @@ class _TerminalPageState extends State<TerminalPage>
                             comments: activeTuiComments,
                             palette: palette,
                             brightness: brightness,
-                            sending: false,
-                            onCollapse: _closeTuiCommentsTray,
+                            sending: _tuiCommentsController.sending,
+                            onCollapse: _tuiCommentsController.closeTray,
                             onRemoveComment: (id) =>
-                                _removeTuiComment(activeScopeKey, id),
-                            onEditComment: _editTuiComment,
-                            onClearAll: () =>
-                                _clearAllTuiComments(activeScopeKey),
+                                _tuiCommentsController.removeComment(
+                                  id,
+                                  scopeKey: activeScopeKey,
+                                  clearSummaryWhenEmpty: false,
+                                ),
+                            onEditComment: _tuiCommentsController.editComment,
+                            onClearAll: () => _tuiCommentsController.clearAll(
+                              scopeKey: activeScopeKey,
+                              clearSummary: false,
+                            ),
                             onSendComments: () => _sendQueuedTuiComments(
                               activeSession,
                               activeScopeKey,
                             ),
-                            summaryController: _composeController,
+                            summaryController:
+                                _tuiCommentsController.summaryController,
                             summaryFieldKey:
                                 TerminalPage.tuiCommentsSummaryFieldKey,
                             trayKey: TerminalPage.tuiCommentsTrayKey,
@@ -2434,7 +2310,7 @@ class _TerminalPageState extends State<TerminalPage>
                         Positioned.fill(
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
-                            onTap: _cancelTuiCommentDraft,
+                            onTap: _tuiCommentsController.cancelDraft,
                             child: ColoredBox(
                               color: Colors.black.withValues(
                                 alpha: dark ? 0.34 : 0.14,
@@ -2453,11 +2329,12 @@ class _TerminalPageState extends State<TerminalPage>
                             ),
                             child: TerminalInlineCommentPopover(
                               draft: activeTuiDraft,
-                              controller: _tuiCommentController,
+                              controller:
+                                  _tuiCommentsController.commentController,
                               palette: palette,
                               brightness: brightness,
-                              sending: false,
-                              onCancel: _cancelTuiCommentDraft,
+                              sending: _tuiCommentsController.sending,
+                              onCancel: _tuiCommentsController.cancelDraft,
                               onSaveComment: () =>
                                   _commitTuiCommentDraft(activeSession),
                               onSendToAgent: () => _commitTuiCommentDraft(
