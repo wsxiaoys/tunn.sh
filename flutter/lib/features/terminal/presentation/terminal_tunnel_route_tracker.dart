@@ -15,6 +15,7 @@ class TerminalTunnelRouteTracker {
     required this._onNotifyStatus,
     required this._emitEvent,
     required this._onLinkRestored,
+    this._onRouteRttChanged,
   });
 
   final Duration noticeDelay;
@@ -23,6 +24,7 @@ class TerminalTunnelRouteTracker {
   final VoidCallback _onNotifyStatus;
   final void Function(String kind, Map<String, Object?> fields) _emitEvent;
   final VoidCallback _onLinkRestored;
+  final void Function(Duration? rtt)? _onRouteRttChanged;
 
   ValueListenable<TunnelRoute?>? _listenable;
   TunnelRoute? _route;
@@ -39,6 +41,7 @@ class TerminalTunnelRouteTracker {
     final nextRoute = _listenable?.value;
     if (nextRoute != _route) {
       _route = nextRoute;
+      _onRouteRttChanged?.call(nextRoute?.rtt);
       if (nextRoute != null) {
         _emitLink(nextRoute);
       }
@@ -50,6 +53,7 @@ class TerminalTunnelRouteTracker {
     _listenable?.removeListener(_handleTunnelRouteChanged);
     _listenable = null;
     _route = null;
+    _onRouteRttChanged?.call(null);
     syncNotice();
   }
 
@@ -100,6 +104,7 @@ class TerminalTunnelRouteTracker {
     final wasLinkDown = _route?.linkDown ?? false;
     final prevKind = _route?.kind;
     _route = next;
+    _onRouteRttChanged?.call(next?.rtt);
     if (next != null) {
       _emitLink(next);
     }

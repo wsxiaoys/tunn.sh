@@ -49,6 +49,12 @@ export 'src/contrast.dart'
         toLab;
 export 'src/image_layer.dart' show TerminalImageLayer, VtImagePixelResolver;
 export 'src/input.dart' show VtKeyEventMapper, VtKeyboard;
+export 'src/local_echo.dart'
+    show
+        LocalEchoCell,
+        LocalEchoEngine,
+        LocalEchoOverlay,
+        LocalEchoTerminalState;
 export 'src/paragraph_cache.dart' show ParagraphCache;
 export 'src/resize_hold_controller.dart' show TerminalResizeHoldController;
 export 'src/terminal_painter.dart' show TerminalPainter;

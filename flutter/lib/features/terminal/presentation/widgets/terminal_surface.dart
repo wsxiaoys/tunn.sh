@@ -401,6 +401,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       key: _terminalViewKey,
       viewport: widget.session.viewport,
       imageLayer: widget.session.imageLayer,
+      localEcho: widget.session.localEcho,
       repaint: widget.session.terminalRepaint,
       resizeHoldController: widget.session.resizeHold,
       scrollController: widget.scrollController,

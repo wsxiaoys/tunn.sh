@@ -13,6 +13,7 @@ import 'package:ghostty_dart/ghostty_dart.dart';
 import 'package:vt/src/contrast.dart';
 import 'package:vt/src/image_layer.dart';
 import 'package:vt/src/input.dart';
+import 'package:vt/src/local_echo.dart';
 import 'package:vt/src/resize_hold_controller.dart';
 import 'package:vt/src/terminal_painter.dart';
 import 'package:vt/src/terminal_text_style.dart';
@@ -175,6 +176,7 @@ class VtTerminalView extends StatefulWidget {
     super.key,
     this.viewport,
     this.imageLayer,
+    this.localEcho,
     this.theme = _kDefaultTheme,
     this.textStyle = const TerminalStyle(),
     this.textScaler,
@@ -223,6 +225,10 @@ class VtTerminalView extends StatefulWidget {
 
   /// Optional Kitty graphics image layer passed through to [TerminalPainter].
   final TerminalImageLayer? imageLayer;
+
+  /// Optional speculative local echo engine whose [LocalEchoEngine.overlay]
+  /// is rendered over the active line until confirmed by server output.
+  final LocalEchoEngine? localEcho;
 
   /// Palette-driven theme for cursor, selection, and fallback colours.
   final TerminalTheme theme;
@@ -678,6 +684,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
         stickToBottom: _stickToBottom,
         markLayout: true,
         fromTerminalOutput: true,
+        localEchoOverlay: widget.localEcho?.overlay,
       );
     } else {
       setState(() {});
@@ -703,7 +710,12 @@ class VtTerminalViewState extends State<VtTerminalView> {
     _frame = _viewport.update();
 
     final box = _renderBox;
-    box?.updateFrame(_frame, stickToBottom: true, markLayout: true);
+    box?.updateFrame(
+      _frame,
+      stickToBottom: true,
+      markLayout: true,
+      localEchoOverlay: widget.localEcho?.overlay,
+    );
 
     final position = _scrollableKey.currentState?.position;
     if (position != null && position.hasContentDimensions) {
@@ -883,6 +895,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
         _frame,
         stickToBottom: _stickToBottom,
         markLayout: false,
+        localEchoOverlay: widget.localEcho?.overlay,
       );
     } else if (mounted) {
       setState(() {});
@@ -1623,6 +1636,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
         _frame,
         stickToBottom: _stickToBottom,
         markLayout: false,
+        localEchoOverlay: widget.localEcho?.overlay,
       );
     }
   }
@@ -1912,6 +1926,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
             terminal: widget.terminal,
             painter: _painter,
             frame: _frame,
+            localEchoOverlay: widget.localEcho?.overlay,
             offset: offset,
             hasFocus: _effectiveHasFocus,
             autoResize: widget.autoResize,
@@ -2050,6 +2065,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
     required this.terminal,
     required this.painter,
     required this.frame,
+    required this.localEchoOverlay,
     required this.offset,
     required this.hasFocus,
     required this.autoResize,
@@ -2070,6 +2086,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
   final VtTerminal terminal;
   final TerminalPainter painter;
   final VtFrame frame;
+  final LocalEchoOverlay? localEchoOverlay;
   final ViewportOffset offset;
   final bool hasFocus;
   final bool autoResize;
@@ -2100,6 +2117,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       terminal: terminal,
       painter: painter,
       frame: frame,
+      localEchoOverlay: localEchoOverlay,
       offset: offset,
       hasFocus: hasFocus,
       autoResize: autoResize,
@@ -2127,6 +2145,7 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       ..terminal = terminal
       ..painter = painter
       ..frame = frame
+      ..localEchoOverlay = localEchoOverlay
       ..offset = offset
       ..hasFocus = hasFocus
       ..autoResize = autoResize
@@ -2150,6 +2169,7 @@ class _VtViewportRenderBox extends RenderBox {
     required this._terminal,
     required this._painter,
     required this._frame,
+    required this._localEchoOverlay,
     required this._offset,
     required this._hasFocus,
     required this._autoResize,
@@ -2218,6 +2238,13 @@ class _VtViewportRenderBox extends RenderBox {
   set frame(VtFrame value) {
     if (identical(_frame, value)) return;
     _frame = value;
+    markNeedsPaint();
+  }
+
+  LocalEchoOverlay? _localEchoOverlay;
+  set localEchoOverlay(LocalEchoOverlay? value) {
+    if (_localEchoOverlay == value) return;
+    _localEchoOverlay = value;
     markNeedsPaint();
   }
 
@@ -2656,8 +2683,10 @@ class _VtViewportRenderBox extends RenderBox {
     required bool stickToBottom,
     required bool markLayout,
     bool fromTerminalOutput = false,
+    LocalEchoOverlay? localEchoOverlay,
   }) {
     _frame = newFrame;
+    _localEchoOverlay = localEchoOverlay;
     _stickToBottom = stickToBottom;
     if (fromTerminalOutput) {
       _syncTerminalBufferState(scrollbarProvider());
@@ -2937,6 +2966,7 @@ class _VtViewportRenderBox extends RenderBox {
       canvas.restore();
       return;
     }
+    final isAtBottom = scrollbarProvider().isAtBottom;
     final lockedOverflow =
         _lockMainBufferHeight &&
         !_isUsingAltBuffer &&
@@ -2952,6 +2982,8 @@ class _VtViewportRenderBox extends RenderBox {
         _frame,
         hasFocus: _hasFocus,
         paintAll: true,
+        localEcho: _localEchoOverlay,
+        isAtBottom: isAtBottom,
       );
       canvas.restore();
       return;
@@ -2962,6 +2994,8 @@ class _VtViewportRenderBox extends RenderBox {
       offset: offset,
       hasFocus: _hasFocus,
       paintAll: true,
+      localEcho: _localEchoOverlay,
+      isAtBottom: isAtBottom,
     );
   }
 }
