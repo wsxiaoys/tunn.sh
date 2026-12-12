@@ -140,16 +140,12 @@ func newTestPinger(t *testing.T, tr RelayTransport) *pinger {
 	if dt, ok := tr.(DiagTransport); ok {
 		p.diagTrans = dt
 	}
-	p.pc = pc
-	p.tr = &quic.Transport{Conn: pc}
-	p.udpClosed = make(chan struct{})
+	b := wireUDP(context.Background(), pc, nil)
+	p.installLocked(b)
+	go p.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &p.waiter)
 	t.Cleanup(func() {
-		close(p.udpClosed)
-		_ = p.tr.Close()
-		_ = pc.Close()
+		p.shutdownUDP()
 	})
-	p.stunCh = make(chan stun.Datagram, 8)
-	p.stunPC = stun.NewChanConn(p.tr.WriteTo, p.tr.Conn.LocalAddr, p.stunCh, p.udpClosed)
 	return p
 }
 
@@ -183,7 +179,6 @@ func TestRouteWANCallerSymmetric(t *testing.T) {
 	p := newTestPinger(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.readNonQUIC(ctx, p.tr, p.stunCh, &p.waiter)
 
 	info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: node.hostKeyLine, Candidates: cands}
 	a := p.routeWAN(ctx, nil, stun.NATSymmetric, info)
@@ -341,8 +336,8 @@ func TestRoutePeerRacesOffers(t *testing.T) {
 
 	cands := append(blackholeCands(2), proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: node.port})
 	tr := &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{
-		{Name: "deadOffer1", HostKey: authKeyLine(t, deadKey), Token: "dead", Candidates: blackholeCands(2)},
-		{Name: "liveOffer2", HostKey: authKeyLine(t, nodeKey), Token: "tok", Candidates: cands},
+		{Name: "deadOffer1", VNI: 601, Token: "dead", TargetHostKey: authKeyLine(t, deadKey), PunchToken: "deadPunch", Candidates: blackholeCands(2)},
+		{Name: "liveOffer2", VNI: 602, Token: "bindTok", TargetHostKey: authKeyLine(t, nodeKey), PunchToken: "tok", Candidates: cands},
 	}}}
 	p := newTestPinger(t, tr)
 
@@ -763,7 +758,6 @@ func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	p := newTestPinger(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.readNonQUIC(ctx, p.tr, p.stunCh, &p.waiter)
 
 	callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
 	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
@@ -820,7 +814,6 @@ func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
 	p := newTestPinger(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.readNonQUIC(ctx, p.tr, p.stunCh, &p.waiter)
 
 	callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
 	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}

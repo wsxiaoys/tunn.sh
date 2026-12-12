@@ -1,0 +1,187 @@
+package geneve
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/proto"
+)
+
+func TestPacketConnReadWriteAndDeadlines(t *testing.T) {
+	t.Parallel()
+	var (
+		mu      sync.Mutex
+		written []byte
+		dstAddr net.Addr
+	)
+	writeTo := func(p []byte, a net.Addr) (int, error) {
+		mu.Lock()
+		written = append([]byte(nil), p...)
+		dstAddr = a
+		mu.Unlock()
+		return len(p), nil
+	}
+	local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5555}
+	parentClosed := make(chan struct{})
+	pc := NewPacketConn(writeTo, func() net.Addr { return local }, parentClosed)
+	defer pc.Close()
+
+	relayAP := netip.MustParseAddrPort("198.51.100.10:4433")
+	addr := NewAddr(relayAP, 0x112233)
+
+	// WriteTo prepends 8-byte Geneve header with GeneveProtoQUIC.
+	payload := []byte("hello-quic-packet")
+	n, err := pc.WriteTo(payload, addr)
+	if err != nil || n != len(payload) {
+		t.Fatalf("WriteTo = (%d, %v); want (%d, nil)", n, err, len(payload))
+	}
+	mu.Lock()
+	gotWire := written
+	gotDst := dstAddr
+	mu.Unlock()
+	et, vni, ok := proto.ParseGeneveHeader(gotWire)
+	if !ok || et != proto.GeneveProtoQUIC || vni != 0x112233 {
+		t.Fatalf("wire header = (%x, %x, %v)", et, vni, ok)
+	}
+	if !bytes.Equal(gotWire[proto.GeneveHeaderLen:], payload) {
+		t.Fatalf("wire payload = %q; want %q", gotWire[proto.GeneveHeaderLen:], payload)
+	}
+	if gotDst.String() != "198.51.100.10:4433" {
+		t.Fatalf("dst = %v; want 198.51.100.10:4433", gotDst)
+	}
+
+	// Deliver and ReadFrom round-trip, verifying payload copy isolation.
+	srcBuf := []byte("incoming-quic")
+	pc.Deliver(0x112233, relayAP, srcBuf)
+	srcBuf[0] = 'X' // mutate caller buffer after Deliver
+	buf := make([]byte, 64)
+	rn, raddr, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if string(buf[:rn]) != "incoming-quic" {
+		t.Fatalf("ReadFrom data = %q; want %q", buf[:rn], "incoming-quic")
+	}
+	if raddr.String() != addr.String() {
+		t.Fatalf("ReadFrom addr = %v; want %v", raddr, addr)
+	}
+
+	// Read deadline expiry.
+	_ = pc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	if _, _, err := pc.ReadFrom(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("ReadFrom after deadline = %v; want os.ErrDeadlineExceeded", err)
+	}
+	_ = pc.SetReadDeadline(time.Time{})
+
+	// Close unblocks blocked ReadFrom with net.ErrClosed.
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := pc.ReadFrom(buf)
+		done <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	_ = pc.Close()
+	if err := <-done; !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("ReadFrom after Close = %v; want net.ErrClosed", err)
+	}
+	if _, err := pc.WriteTo(payload, addr); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("WriteTo after Close = %v; want net.ErrClosed", err)
+	}
+}
+
+func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
+	t.Parallel()
+	const vni = uint32(0x424242)
+	const tok = "0123456789abcdef0123456789abcdef"
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9000}
+	var nonce [proto.GeneveNonceLen]byte
+	for i := range nonce {
+		nonce[i] = byte(i + 7)
+	}
+
+	var (
+		binder    *Binder
+		reqCount  atomic.Int32
+		ansCount  atomic.Int32
+		closedCh  = make(chan struct{})
+	)
+	defer close(closedCh)
+
+	writeTo := func(p []byte, a net.Addr) (int, error) {
+		et, gotVNI, ok := proto.ParseGeneveHeader(p)
+		if !ok || et != proto.GeneveProtoControl || gotVNI != vni {
+			return len(p), nil
+		}
+		payload := p[proto.GeneveHeaderLen:]
+		switch payload[0] {
+		case proto.GeneveBindReq:
+			gotTok, ok := proto.DecodeGeneveBindReq(payload)
+			if !ok || gotTok != tok {
+				t.Errorf("bad BindReq token: %q, %v", gotTok, ok)
+				return len(p), nil
+			}
+			// Drop the first BindReq to exercise retry.
+			if reqCount.Add(1) == 1 {
+				return len(p), nil
+			}
+			// Reply from an IPv4-mapped IPv6 UDPAddr to test unmapping!
+			mappedFrom := &net.UDPAddr{IP: net.ParseIP("::ffff:127.0.0.1"), Port: 9000}
+			chal := proto.EncodeGeneveBindChallenge(vni, nonce)
+			go binder.HandleControl(vni, mappedFrom, chal[proto.GeneveHeaderLen:])
+		case proto.GeneveBindAnswer:
+			gotNonce, ok := proto.DecodeGeneveBindAnswer(payload)
+			if !ok || gotNonce != nonce {
+				t.Errorf("bad BindAnswer nonce: %x, %v", gotNonce, ok)
+				return len(p), nil
+			}
+			// Drop the first BindAnswer to exercise BindAnswer retry.
+			if ansCount.Add(1) == 1 {
+				return len(p), nil
+			}
+			ack := proto.EncodeGeneveBindAck(vni)
+			go binder.HandleControl(vni, relayAddr, ack[proto.GeneveHeaderLen:])
+		}
+		return len(p), nil
+	}
+
+	binder = NewBinder(writeTo, closedCh)
+
+	// Test waitAck=true (target B mode).
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := binder.Bind(ctx, relayAddr, vni, tok, true); err != nil {
+		t.Fatalf("Bind(waitAck=true): %v", err)
+	}
+	if reqCount.Load() < 2 {
+		t.Errorf("reqCount = %d; want >= 2 (retry after drop)", reqCount.Load())
+	}
+	if ansCount.Load() < 2 {
+		t.Errorf("ansCount = %d; want >= 2 (retry after drop)", ansCount.Load())
+	}
+
+	// Test waitAck=false (caller A pipelining mode).
+	reqCount.Store(0)
+	ansCount.Store(0)
+	if err := binder.Bind(ctx, relayAddr, vni, tok, false); err != nil {
+		t.Fatalf("Bind(waitAck=false): %v", err)
+	}
+	// Background retry should still drive ansCount to >= 2 and receive BindAck.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if ansCount.Load() >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ansCount.Load() < 2 {
+		t.Errorf("background BindAnswer retry did not fire: ansCount = %d", ansCount.Load())
+	}
+}

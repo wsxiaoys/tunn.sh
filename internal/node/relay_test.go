@@ -1,14 +1,16 @@
 package node
 
 import (
-	"context"
+	"bytes"
 	"net"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
 
@@ -34,51 +36,21 @@ func armViaRelay(t *testing.T, srv *innerServer, ctrl proto.RelayControl) proto.
 	return resp
 }
 
-// relayTarget starts B's real dial path toward R (as serveRelay's "target" role
-// does), in its own goroutine; the caller then dials R as A.
-func relayTarget(dlB *directLink, r *innerServer, dlR *directLink, token string) {
-	go dlB.dialRelay(proto.RelayControl{
-		Role:         "target",
-		RelayHostKey: r.hostKeyString(),
-		RelayCands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
-		Token:        token,
+// relayTarget installs punchTok on B and starts B's real Geneve bind toward R.
+func relayTarget(dlB, dlR *directLink, vni uint32, tokB, punchTok string) {
+	dlB.tokens.add(punchTok)
+	go dlB.bindRelay(proto.RelayControl{
+		Role:       "target",
+		VNI:        vni,
+		RelayCands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
+		Token:      tokB,
+		PunchToken: punchTok,
 	})
 }
 
-// R forwards the full flags byte between the two legs: a caller leg that
-// declared resume (and diag) makes R answer the target's leg with the same
-// flags, so B routes the session with no sniff — the mechanism that lets a
-// resumed or diagnostic caller use an in-room peer relay without a timer.
-func TestRelaySpliceFlagsPassthrough(t *testing.T) {
-	t.Parallel()
-	r := newInnerServer(hostKey(t), "")
-	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
-	if _, ok := dlR.relays.install("resFlagA", "resFlagB", nil, nil); !ok {
-		t.Fatal("install relay slot")
-	}
-
-	aFlags := byte(proto.DirectFlagResume | proto.DirectFlagDiag)
-	// Both legs are rung 3 (token + flags in the SNI). Open both streams first
-	// so the pair attaches before either ack is read.
-	aConn := quicDial(t, dlR, r.hostPriv, "resFlagA", aFlags)
-	aSt := openLeg(t, aConn)
-	bConn := quicDial(t, dlR, r.hostPriv, "resFlagB", 0)
-	bSt := openLeg(t, bConn)
-
-	// Each ack carries the OTHER leg's flags.
-	_ = aSt.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if aFlagsGot, err := proto.ReadDirectAck(aSt); err != nil || aFlagsGot != 0 {
-		t.Fatalf("A ack = flags %d, err %v; want 0, nil (B declared nothing)", aFlagsGot, err)
-	}
-	_ = bSt.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if bFlagsGot, err := proto.ReadDirectAck(bSt); err != nil || bFlagsGot != aFlags {
-		t.Fatalf("B ack = flags %d, err %v; want %d (A declared resume+diag)", bFlagsGot, err, aFlags)
-	}
-}
-
-// R is a 100% blind forwarder: an unauthorized caller key is refused by B's
+// R is a 100% blind UDP forwarder: an unauthorized caller key is refused by B's
 // inner server, so R cannot be terminating (or authenticating) the SSH session.
-func TestRelaySpliceUnauthorizedKeyRefused(t *testing.T) {
+func TestRelayGeneveUnauthorizedKeyRefused(t *testing.T) {
 	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
@@ -87,19 +59,20 @@ func TestRelaySpliceUnauthorizedKeyRefused(t *testing.T) {
 	b.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
 	dlB := startDirect2(t, b, StunConfig{Primary: "off"})
 
-	if _, ok := dlR.relays.install("badKeyA", "badKeyB", nil, nil); !ok {
+	const vni = uint32(0x111111)
+	if _, ok := dlR.relays.install(vni, "badKeyA", "badKeyB", nil, nil, 0, 0); !ok {
 		t.Fatal("install relay slot")
 	}
-	relayTarget(dlB, r, dlR, "badKeyB")
+	relayTarget(dlB, dlR, vni, "badKeyB", "punchBadKey")
 
-	if _, err := quicSSH3(t, dlR, "badKeyA", 0, b.hostKey.PublicKey(), signer(t)); err == nil {
+	if _, err := dialGeneveSSH(t, dlR, vni, "badKeyA", b, "punchBadKey", 0, signer(t)); err == nil {
 		t.Fatal("unauthorized key completed a relayed SSH session")
 	}
 }
 
 // Revoking a caller key on B closes its inner SSH connection, which tears the
-// QUIC stream down and, through R's splice, ends A's session.
-func TestRelaySpliceRevocation(t *testing.T) {
+// end-to-end QUIC connection down and ends A's session.
+func TestRelayGeneveRevocation(t *testing.T) {
 	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
@@ -108,12 +81,13 @@ func TestRelaySpliceRevocation(t *testing.T) {
 	b.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
 	dlB := startDirect2(t, b, StunConfig{Primary: "off"})
 
-	if _, ok := dlR.relays.install("revA", "revB", nil, nil); !ok {
+	const vni = uint32(0x222222)
+	if _, ok := dlR.relays.install(vni, "revA", "revB", nil, nil, 0, 0); !ok {
 		t.Fatal("install relay slot")
 	}
-	relayTarget(dlB, r, dlR, "revB")
+	relayTarget(dlB, dlR, vni, "revB", "punchRev")
 
-	cl, err := quicSSH3(t, dlR, "revA", 0, b.hostKey.PublicKey(), good)
+	cl, err := dialGeneveSSH(t, dlR, vni, "revA", b, "punchRev", 0, good)
 	if err != nil {
 		t.Fatalf("relayed inner ssh: %v", err)
 	}
@@ -131,68 +105,235 @@ func TestRelaySpliceRevocation(t *testing.T) {
 	}
 }
 
-// A relay leg carrying a token R never armed is refused during the TLS
-// handshake (GetConfigForClient): no slot matches.
-func TestRelayRejectsUnknownToken(t *testing.T) {
+// Anti-amplification & in-place forwarding on relayTable:
+//   - Unbound peers and spoofed source addresses are dropped.
+//   - BindChallenge is strictly smaller than BindReq (with 32-byte token), and
+//     BindAck is strictly smaller than BindAnswer.
+//   - Once both A and B complete the 3-way bind, GeneveProtoQUIC packets are
+//     forwarded in place (identical 8-byte header + payload).
+//   - A NAT port change / roaming re-bind with a fresh challenge updates the
+//     peer's forwarding address and immediately rejects the old address.
+func TestRelayTableAntiAmplificationForwardAndRebind(t *testing.T) {
 	t.Parallel()
-	r := newInnerServer(hostKey(t), "")
-	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
-	if err := dialErr(t, dlR, r.hostPriv, "never-armed", 0); err == nil {
-		t.Fatal("unknown relay token was accepted")
+	tt := newRelayTable(5*time.Second, 10*time.Second, 8)
+	defer tt.Close()
+
+	const vni = uint32(0x334455)
+	tokA := "0123456789abcdef0123456789abcdef"
+	tokB := "fedcba9876543210fedcba9876543210"
+	if _, ok := tt.install(vni, tokA, tokB, nil, nil, 0, 0); !ok {
+		t.Fatal("install failed")
+	}
+
+	type sentPkt struct {
+		data []byte
+		dst  net.Addr
+	}
+	var (
+		mu   sync.Mutex
+		sent []sentPkt
+	)
+	writeTo := func(p []byte, a net.Addr) (int, error) {
+		mu.Lock()
+		sent = append(sent, sentPkt{data: append([]byte(nil), p...), dst: a})
+		mu.Unlock()
+		return len(p), nil
+	}
+	popSent := func() []sentPkt {
+		mu.Lock()
+		out := sent
+		sent = nil
+		mu.Unlock()
+		return out
+	}
+
+	addrA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 40001}
+	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 2), Port: 40002}
+	spoof := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 99), Port: 55555}
+
+	makeQUICPkt := func(payload string) []byte {
+		b := make([]byte, proto.GeneveHeaderLen+len(payload))
+		proto.WriteGeneveHeader(b, proto.GeneveProtoQUIC, vni)
+		copy(b[proto.GeneveHeaderLen:], payload)
+		return b
+	}
+
+	// Unbound QUIC packet must be dropped (zero forwarded packets).
+	if !tt.forward(vni, addrA, makeQUICPkt("early"), writeTo) {
+		t.Fatal("forward did not recognize armed VNI")
+	}
+	if pkts := popSent(); len(pkts) != 0 {
+		t.Fatalf("unbound packet was forwarded: %d", len(pkts))
+	}
+
+	// Wrong token BindReq must produce no response.
+	badReq := proto.EncodeGeneveBindReq(vni, "wrong-token")
+	tt.handleControl(vni, addrA, badReq[proto.GeneveHeaderLen:], writeTo)
+	if pkts := popSent(); len(pkts) != 0 {
+		t.Fatalf("wrong-token BindReq drew %d response(s)", len(pkts))
+	}
+
+	// Helper to run 3-way bind for a peer and assert anti-amplification sizes.
+	bindPeer := func(addr *net.UDPAddr, tok string) {
+		t.Helper()
+		req := proto.EncodeGeneveBindReq(vni, tok)
+		tt.handleControl(vni, addr, req[proto.GeneveHeaderLen:], writeTo)
+		pkts := popSent()
+		if len(pkts) != 1 {
+			t.Fatalf("BindReq drew %d responses; want 1", len(pkts))
+		}
+		if len(pkts[0].data) >= len(req) {
+			t.Fatalf("amplification: BindChallenge=%d >= BindReq=%d", len(pkts[0].data), len(req))
+		}
+		nonce, ok := proto.DecodeGeneveBindChallenge(pkts[0].data[proto.GeneveHeaderLen:])
+		if !ok {
+			t.Fatalf("response was not BindChallenge")
+		}
+		// Spoofed source answering with valid nonce must be ignored.
+		ans := proto.EncodeGeneveBindAnswer(vni, nonce)
+		tt.handleControl(vni, spoof, ans[proto.GeneveHeaderLen:], writeTo)
+		if len(popSent()) != 0 {
+			t.Fatal("spoofed BindAnswer was accepted")
+		}
+		// Real source answers with valid nonce -> receives tiny BindAck.
+		tt.handleControl(vni, addr, ans[proto.GeneveHeaderLen:], writeTo)
+		acks := popSent()
+		if len(acks) != 1 || !proto.IsGeneveBindAck(acks[0].data[proto.GeneveHeaderLen:]) {
+			t.Fatalf("BindAnswer did not draw BindAck: %+v", acks)
+		}
+		if len(acks[0].data) >= len(ans) {
+			t.Fatalf("amplification: BindAck=%d >= BindAnswer=%d", len(acks[0].data), len(ans))
+		}
+	}
+
+	// Bind A only -> packets from A still dropped until B binds.
+	bindPeer(addrA, tokA)
+	tt.forward(vni, addrA, makeQUICPkt("only-a"), writeTo)
+	if len(popSent()) != 0 {
+		t.Fatal("forwarded before partner B bound")
+	}
+
+	// Bind B -> bidirectional in-place forwarding works!
+	bindPeer(addrB, tokB)
+	pktAB := makeQUICPkt("from-A-to-B")
+	tt.forward(vni, addrA, pktAB, writeTo)
+	if pkts := popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktAB) || pkts[0].dst.String() != addrB.String() {
+		t.Fatalf("A->B forward = %+v; want exact packet to %s", pkts, addrB)
+	}
+
+	pktBA := makeQUICPkt("from-B-to-A")
+	tt.forward(vni, addrB, pktBA, writeTo)
+	if pkts := popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktBA) || pkts[0].dst.String() != addrA.String() {
+		t.Fatalf("B->A forward = %+v; want exact packet to %s", pkts, addrA)
+	}
+
+	// Spoofed source on bound VNI is dropped.
+	tt.forward(vni, spoof, makeQUICPkt("spoofed"), writeTo)
+	if len(popSent()) != 0 {
+		t.Fatal("spoofed QUIC packet was forwarded")
+	}
+
+	// Roaming / NAT port change: A moves to addrA2 and re-binds with a fresh challenge.
+	addrA2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 50001}
+	bindPeer(addrA2, tokA)
+
+	// Old addrA is now rejected; new addrA2 forwards to B, and B forwards to addrA2.
+	tt.forward(vni, addrA, makeQUICPkt("old-A"), writeTo)
+	if len(popSent()) != 0 {
+		t.Fatal("old address of A was still forwarded after rebind")
+	}
+	pktA2B := makeQUICPkt("from-A2-to-B")
+	tt.forward(vni, addrA2, pktA2B, writeTo)
+	if pkts := popSent(); len(pkts) != 1 || !bytes.Equal(pkts[0].data, pktA2B) || pkts[0].dst.String() != addrB.String() {
+		t.Fatalf("A2->B forward = %+v", pkts)
+	}
+	tt.forward(vni, addrB, pktBA, writeTo)
+	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != addrA2.String() {
+		t.Fatalf("B->A2 forward dst = %+v; want %s", pkts, addrA2)
 	}
 }
 
-// An unmatched single leg is abandoned at its TTL: the slice frees the slot and
-// closes the waiting leg, so nothing leaks.
-func TestRelaySlotExpiry(t *testing.T) {
+// Unbound slots expire after BindLifetime; bound slots expire after
+// SteadyStateLifetime of idle inactivity.
+func TestRelaySlotLifetimes(t *testing.T) {
 	t.Parallel()
-	r := newInnerServer(hostKey(t), "")
-	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
-	dlR.relays.ttl = 120 * time.Millisecond // shorten for the test (no readers yet)
-	if _, ok := dlR.relays.install("expA", "expB", nil, nil); !ok {
-		t.Fatal("install relay slot")
-	}
-	if got := dlR.relays.activeCount(); got != 1 {
-		t.Fatalf("active slots = %d, want 1", got)
-	}
+	tt := newRelayTable(80*time.Millisecond, 150*time.Millisecond, 8)
+	defer tt.Close()
 
-	conn := quicDial(t, dlR, r.hostPriv, "expA", 0)
-	st := openLeg(t, conn)
-	_ = st.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := proto.ReadDirectAck(st); err == nil {
-		t.Fatal("a lone leg got an ack with no partner")
+	// 1. Unbound slot expires after BindLifetime.
+	if _, ok := tt.install(1, "expA", "expB", nil, nil, 0, 0); !ok {
+		t.Fatal("install unbound slot")
 	}
+	if got := tt.activeCount(); got != 1 {
+		t.Fatalf("activeCount = %d; want 1", got)
+	}
+	eventually(t, 2*time.Second, "unbound slot to expire", func() bool {
+		return tt.activeCount() == 0
+	})
 
-	eventually(t, 2*time.Second, "relay slot to expire", func() bool {
-		return dlR.relays.activeCount() == 0
+	// 2. Bound slot survives past BindLifetime and expires after SteadyStateLifetime.
+	if _, ok := tt.install(2, "stA", "stB", nil, nil, 60*time.Millisecond, 160*time.Millisecond); !ok {
+		t.Fatal("install bound slot")
+	}
+	noopWrite := func(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+	bindFast := func(addr *net.UDPAddr, tok string) {
+		var chal []byte
+		capWrite := func(p []byte, _ net.Addr) (int, error) {
+			chal = append([]byte(nil), p...)
+			return len(p), nil
+		}
+		req := proto.EncodeGeneveBindReq(2, tok)
+		tt.handleControl(2, addr, req[proto.GeneveHeaderLen:], capWrite)
+		nonce, _ := proto.DecodeGeneveBindChallenge(chal[proto.GeneveHeaderLen:])
+		ans := proto.EncodeGeneveBindAnswer(2, nonce)
+		tt.handleControl(2, addr, ans[proto.GeneveHeaderLen:], noopWrite)
+	}
+	bindFast(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10001}, "stA")
+	bindFast(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10002}, "stB")
+
+	// After BindLifetime (60ms), the bound slot must still be live.
+	time.Sleep(90 * time.Millisecond)
+	if got := tt.activeCount(); got != 1 {
+		t.Fatalf("bound slot expired at BindLifetime: activeCount = %d", got)
+	}
+	// After SteadyStateLifetime (160ms total idle), it must be reclaimed.
+	eventually(t, 2*time.Second, "idle bound slot to expire", func() bool {
+		return tt.activeCount() == 0
 	})
 }
 
-// The pairing table enforces its concurrent-pair cap and rejects malformed
-// token pairs.
+// The forwarding table enforces its concurrent-pair cap and rejects malformed
+// VNIs / token pairs.
 func TestRelayTableCapAndTokens(t *testing.T) {
 	t.Parallel()
-	tt := newRelayTable(time.Minute, 2)
-	if _, ok := tt.install("a1", "a2", nil, nil); !ok {
+	tt := newRelayTable(time.Minute, time.Minute, 2)
+	defer tt.Close()
+	if _, ok := tt.install(1, "a1", "a2", nil, nil, 0, 0); !ok {
 		t.Fatal("slot 1 refused")
 	}
-	if _, ok := tt.install("b1", "b2", nil, nil); !ok {
+	if _, ok := tt.install(2, "b1", "b2", nil, nil, 0, 0); !ok {
 		t.Fatal("slot 2 refused")
 	}
-	if _, ok := tt.install("c1", "c2", nil, nil); ok {
+	if _, ok := tt.install(3, "c1", "c2", nil, nil, 0, 0); ok {
 		t.Fatal("cap not enforced")
 	}
-	if _, ok := tt.install("a1", "z2", nil, nil); ok {
-		t.Fatal("a duplicate token was accepted")
+	if _, ok := tt.install(1, "z1", "z2", nil, nil, 0, 0); ok {
+		t.Fatal("duplicate VNI was accepted")
 	}
-	if _, ok := tt.install("", "x", nil, nil); ok {
+	if _, ok := tt.install(0, "x1", "x2", nil, nil, 0, 0); ok {
+		t.Fatal("VNI 0 was accepted")
+	}
+	if _, ok := tt.install(proto.GeneveMaxVNI+1, "x1", "x2", nil, nil, 0, 0); ok {
+		t.Fatal("VNI > 24 bits was accepted")
+	}
+	if _, ok := tt.install(4, "", "x", nil, nil, 0, 0); ok {
 		t.Fatal("an empty token was accepted")
 	}
-	if _, ok := tt.install("y", "y", nil, nil); ok {
+	if _, ok := tt.install(4, "y", "y", nil, nil, 0, 0); ok {
 		t.Fatal("equal tokens were accepted")
 	}
-	if _, _, ok := tt.match("a1"); !ok {
-		t.Fatal("an armed token did not match")
+	if !tt.valid("a1") || !tt.valid("a2") {
+		t.Fatal("armed tokens did not validate")
 	}
 }
 
@@ -203,35 +344,41 @@ func TestServeRelayBusy(t *testing.T) {
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	dl.relays.max = 2 // shrink the cap for the test (no readers yet)
 
-	for _, toks := range [][2]string{{"p1", "p2"}, {"q1", "q2"}} {
-		if resp := armViaRelay(t, srv, proto.RelayControl{Role: "relay", TokenA: toks[0], TokenB: toks[1]}); !resp.OK {
+	for i, toks := range [][2]string{{"p1", "p2"}, {"q1", "q2"}} {
+		if resp := armViaRelay(t, srv, proto.RelayControl{Role: "relay", VNI: uint32(i + 1), TokenA: toks[0], TokenB: toks[1]}); !resp.OK {
 			t.Fatalf("arm %v refused: %+v", toks, resp)
 		}
 	}
-	resp := armViaRelay(t, srv, proto.RelayControl{Role: "relay", TokenA: "r1", TokenB: "r2"})
+	resp := armViaRelay(t, srv, proto.RelayControl{Role: "relay", VNI: 3, TokenA: "r1", TokenB: "r2"})
 	if resp.OK || resp.Error != "relay busy" {
 		t.Fatalf("full table resp = %+v, want relay busy", resp)
 	}
 }
 
 // serveRelay dispatches both roles and rejects an unknown one: "relay" arms a
-// slot, "target" validates the relay host key, anything else is refused.
+// Geneve VNI slot, "target" validates VNI/Token/PunchToken and admits PunchToken.
 func TestServeRelayRoles(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
-	if resp := armViaRelay(t, srv, proto.RelayControl{Role: "relay", TokenA: "sa", TokenB: "sb"}); !resp.OK {
+	if resp := armViaRelay(t, srv, proto.RelayControl{Role: "relay", VNI: 77, TokenA: "sa", TokenB: "sb"}); !resp.OK {
 		t.Fatalf("relay arm refused: %+v", resp)
 	}
 	if !dl.relays.valid("sa") || !dl.relays.valid("sb") {
 		t.Fatal("relay tokens were not armed")
 	}
-	if resp := armViaRelay(t, srv, proto.RelayControl{Role: "target", Token: "t", RelayHostKey: "not-a-key"}); resp.OK {
-		t.Fatalf("a bad relay host key was accepted: %+v", resp)
+	if resp := armViaRelay(t, srv, proto.RelayControl{Role: "target", VNI: 0, Token: "t", PunchToken: "p"}); resp.OK {
+		t.Fatalf("VNI=0 target request was accepted: %+v", resp)
 	}
-	if resp := armViaRelay(t, srv, proto.RelayControl{Role: "target", Token: "t", RelayHostKey: srv.hostKeyString()}); !resp.OK {
+	if resp := armViaRelay(t, srv, proto.RelayControl{Role: "target", VNI: 77, Token: "t"}); resp.OK {
+		t.Fatalf("missing PunchToken target request was accepted: %+v", resp)
+	}
+	if resp := armViaRelay(t, srv, proto.RelayControl{Role: "target", VNI: 77, Token: "t", PunchToken: "punch77"}); !resp.OK {
 		t.Fatalf("a valid target request was refused: %+v", resp)
+	}
+	if !dl.tokens.valid("punch77") {
+		t.Fatal("target PunchToken was not admitted into B's tokenTable")
 	}
 	if resp := armViaRelay(t, srv, proto.RelayControl{Role: "nope"}); resp.OK {
 		t.Fatal("an unknown role was accepted")
@@ -268,133 +415,56 @@ func TestAdvertisedStreams(t *testing.T) {
 	}
 }
 
-// Completed (actively spliced) pairs must still count toward relayTable.max
-// until the splice exits and calls the returned release func.
-func TestRelayTableActiveSpliceCap(t *testing.T) {
+// Concurrent stress test for relayTable under -race: concurrent installs,
+// binds, re-binds, in-place forwards, and sweeps.
+func TestRelayTableConcurrentRace(t *testing.T) {
 	t.Parallel()
-	tt := newRelayTable(time.Minute, 2)
-	s1, ok := tt.install("a1", "a2", nil, nil)
-	if !ok {
-		t.Fatal("slot 1 refused")
-	}
-	s2, ok := tt.install("b1", "b2", nil, nil)
-	if !ok {
-		t.Fatal("slot 2 refused")
-	}
-	if tt.activeCount() != 2 {
-		t.Fatalf("activeCount = %d, want 2", tt.activeCount())
-	}
+	tt := newRelayTable(2*time.Second, 5*time.Second, 32)
+	defer tt.Close()
 
-	// Completing s1 transitions it from armed to an active splice: tokens are
-	// removed, but capacity remains occupied until release1() is called.
-	release1 := tt.complete(s1)
-	if tt.valid("a1") || tt.valid("a2") {
-		t.Fatal("completed slot tokens should be removed from entries")
-	}
-	if tt.activeCount() != 2 {
-		t.Fatalf("activeCount after complete = %d, want 2", tt.activeCount())
-	}
-	if _, ok := tt.install("c1", "c2", nil, nil); ok {
-		t.Fatal("install succeeded while active splice + armed slot filled max")
-	}
-
-	// Completing s2 as well keeps both slots occupied as active splices.
-	release2 := tt.complete(s2)
-	if _, ok := tt.install("c1", "c2", nil, nil); ok {
-		t.Fatal("install succeeded while two active splices filled max")
-	}
-
-	// Releasing s1 (idempotently) frees exactly one slot.
-	release1()
-	release1()
-	if tt.activeCount() != 1 {
-		t.Fatalf("activeCount after release1 = %d, want 1", tt.activeCount())
-	}
-	if _, ok := tt.install("c1", "c2", nil, nil); !ok {
-		t.Fatal("install refused after active splice released")
-	}
-	release2()
-	if tt.activeCount() != 1 {
-		t.Fatalf("activeCount after release2 = %d, want 1", tt.activeCount())
-	}
-}
-
-// relayTable.await wakes immediately when install arms the awaited token
-// (without polling) and caps concurrent waiters at maxRelayWaiters so unknown
-// SNIs cannot pin unbounded goroutines.
-func TestRelayTableAwaitInstantWakeupAndCap(t *testing.T) {
-	t.Parallel()
-	tt := newRelayTable(time.Minute, 4)
-
-	// 1. Event-driven instant wakeup on install.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	got := make(chan bool, 1)
-	go func() {
-		got <- tt.await(ctx, "raceA", 5*time.Second)
-	}()
-	eventually(t, time.Second, "await waiter registered", func() bool {
-		tt.mu.Lock()
-		defer tt.mu.Unlock()
-		return tt.waiterCount == 1
-	})
-	start := time.Now()
-	if _, ok := tt.install("raceA", "raceB", nil, nil); !ok {
-		t.Fatal("install race slot")
-	}
-	select {
-	case ok := <-got:
-		if !ok {
-			t.Fatal("await returned false after token was installed")
+	noopWrite := func(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+	var wg sync.WaitGroup
+	for i := uint32(1); i <= 8; i++ {
+		vni := i
+		tokA := "tokA-" + string(rune('a'+i))
+		tokB := "tokB-" + string(rune('a'+i))
+		if _, ok := tt.install(vni, tokA, tokB, nil, nil, 0, 0); !ok {
+			t.Fatalf("install %d", vni)
 		}
-		if d := time.Since(start); d > 100*time.Millisecond {
-			t.Fatalf("await wakeup took %v, want instant", d)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("await did not wake after install")
-	}
-
-	// 2. Waiter cap: maxRelayWaiters unknown tokens block, the next returns
-	// false immediately without blocking.
-	wctx, wcancel := context.WithCancel(context.Background())
-	done := make(chan bool, maxRelayWaiters)
-	for i := range maxRelayWaiters {
-		tok := "unknown-" + string(rune('a'+i))
+		wg.Add(2)
 		go func() {
-			done <- tt.await(wctx, tok, 5*time.Second)
+			defer wg.Done()
+			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(20000 + vni)}
+			for j := 0; j < 20; j++ {
+				var chal []byte
+				capWrite := func(p []byte, _ net.Addr) (int, error) {
+					chal = append([]byte(nil), p...)
+					return len(p), nil
+				}
+				req := proto.EncodeGeneveBindReq(vni, tokA)
+				tt.handleControl(vni, addr, req[proto.GeneveHeaderLen:], capWrite)
+				if len(chal) >= proto.GeneveHeaderLen {
+					if nonce, ok := proto.DecodeGeneveBindChallenge(chal[proto.GeneveHeaderLen:]); ok {
+						ans := proto.EncodeGeneveBindAnswer(vni, nonce)
+						tt.handleControl(vni, addr, ans[proto.GeneveHeaderLen:], noopWrite)
+					}
+				}
+				pkt := make([]byte, proto.GeneveHeaderLen+16)
+				proto.WriteGeneveHeader(pkt, proto.GeneveProtoQUIC, vni)
+				tt.forward(vni, addr, pkt, noopWrite)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(30000 + vni)}
+			for j := 0; j < 20; j++ {
+				pkt := make([]byte, proto.GeneveHeaderLen+16)
+				proto.WriteGeneveHeader(pkt, proto.GeneveProtoQUIC, vni)
+				tt.forward(vni, addr, pkt, noopWrite)
+				_ = tt.activeCount()
+				_ = geneve.NewAddr(net.UDPAddrFromAddrPort(addr.AddrPort()).AddrPort(), vni)
+			}
 		}()
 	}
-	eventually(t, time.Second, "all waiter slots filled", func() bool {
-		tt.mu.Lock()
-		defer tt.mu.Unlock()
-		return tt.waiterCount == maxRelayWaiters
-	})
-
-	overflowStart := time.Now()
-	if tt.await(wctx, "overflow-tok", 5*time.Second) {
-		t.Fatal("overflow await unexpectedly returned true")
-	}
-	if d := time.Since(overflowStart); d > 100*time.Millisecond {
-		t.Fatalf("overflow await blocked for %v, want immediate false", d)
-	}
-
-	// Cancelling context releases all waiters cleanly.
-	wcancel()
-	for range maxRelayWaiters {
-		select {
-		case ok := <-done:
-			if ok {
-				t.Fatal("cancelled unknown await returned true")
-			}
-		case <-time.After(time.Second):
-			t.Fatal("cancelled waiter did not exit")
-		}
-	}
-	tt.mu.Lock()
-	remaining := tt.waiterCount
-	waiterKeys := len(tt.waiters)
-	tt.mu.Unlock()
-	if remaining != 0 || waiterKeys != 0 {
-		t.Fatalf("waiters leaked: count=%d keys=%d", remaining, waiterKeys)
-	}
+	wg.Wait()
 }

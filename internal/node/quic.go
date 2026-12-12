@@ -39,3 +39,14 @@ func quicListenerConfig() *quic.Config {
 	c.Allow0RTT = true
 	return c
 }
+
+// relayQUICListenerConfig is quicListenerConfig tuned for the virtual Geneve
+// PacketConn (relayTr): the 8-byte Geneve header shrinks path MTU by 8 bytes
+// and the virtual PacketConn cannot set DF or run kernel PMTUD, so PMTUD is
+// disabled and InitialPacketSize is capped conservatively at 1200 bytes.
+func relayQUICListenerConfig() *quic.Config {
+	c := quicListenerConfig()
+	c.DisablePathMTUDiscovery = true
+	c.InitialPacketSize = 1200
+	return c
+}

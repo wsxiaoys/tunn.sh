@@ -14,6 +14,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
 )
@@ -594,38 +595,125 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
 	}
 }
 
-// launchPeerRelay dials one in-room relay R in parallel: it sprays punch probes
-// at R's srflx candidates (so R's NAT opens toward the caller) and dials R's
-// candidates over rung-3 QUIC pinned to R's host key, presenting the one-time
-// token and the caller's flags in the TLS handshake (no stream preface, 0-RTT
-// when a cached ticket exists). The first candidate whose leg pairs (R answers
-// the DirectAck) wins. A host candidate is bounded by lanDialTimeout, and a
-// blind srflx dial that cannot plausibly land is skipped (see
-// peerRelayTargetTimeout) so an unreachable relay fails fast.
+// launchPeerRelay dials one in-room relay R in parallel: for each usable
+// candidate of R it completes the 3-way anti-amplification Geneve bind
+// (BindReq → BindChallenge → BindAnswer) and immediately pipelines an
+// end-to-end rung-3 QUIC handshake to target B over the virtual Geneve
+// transport (pinning B's host key, presenting B's one-time PunchToken, and
+// reusing B's 0-RTT session ticket when cached). A host candidate is bounded
+// by lanDialTimeout, and a blind srflx dial that cannot plausibly land is
+// skipped (see peerRelayTargetTimeout) so an unreachable relay fails fast.
 func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) {
-	pub, err := parseHostKey(off.HostKey)
-	if err != nil || off.Token == "" {
+	pub, err := parseHostKey(off.TargetHostKey)
+	if err != nil || off.VNI == 0 || off.VNI > proto.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
 		r.dbg("peer-relay %s: bad offer: %v", off.Name, err)
 		return
 	}
-	r.dbg("peer-relay: dialing %s (%d candidate(s))", off.Name, len(off.Candidates))
+	r.dbg("peer-relay: dialing %s (vni=%d, %d candidate(s))", off.Name, off.VNI, len(off.Candidates))
 	cache := r.ticketCacheFor(pub)
-	tlsx := pinTLSDirectCached(pub, off.Token, r.directFlags(), cache)
-	// Only attempt 0-RTT when a cached ticket actually exists: DialEarly with an
-	// empty cache still returns before the handshake completes, so a cold leg
-	// would report an unsettled latency sample and pay an extra RTT recovering
-	// the un-resumable stream. A warm leg resumes in 0-RTT.
-	allow0RTT := cache.hasTicket()
+	tlsx := pinTLSDirectCached(pub, off.PunchToken, r.directFlags(), cache)
+	// Only attempt 0-RTT when a cached ticket for target B actually exists and
+	// 0-RTT has not been disabled for this runner.
+	allow0RTT := cache.hasTicket() && !r.no0RTT.Load()
 	offerCands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, off.Candidates))
-	r.spray(ctx, wanCandidates(offerCands), off.Token, r.peerRelayWindow())
 	for _, c := range orderCandidates(offerCands) {
 		timeout, ok := peerRelayTargetTimeout(r.srflx, offerCands, c)
 		if !ok {
 			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 			continue
 		}
-		r.launchProbeOpts(ctx, c, "peer-relay", ch, off.Token, tlsx, timeout, allow0RTT, cnt, run)
+		r.launchPeerRelayCandidate(ctx, c, off.VNI, off.Token, tlsx, timeout, allow0RTT, ch, cnt, run)
 	}
+}
+
+func (r *runner) launchPeerRelayCandidate(ctx context.Context, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
+	actx, acancel := context.WithTimeout(ctx, timeout)
+	a := run.register(acancel)
+	if cnt != nil {
+		cnt.launch()
+	}
+	go r.probePeerRelay(actx, a, c, vni, bindToken, tlsx, allow0RTT, ch, cnt, run)
+}
+
+func (r *runner) probePeerRelay(ctx context.Context, a *attempt, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
+	if cnt != nil {
+		defer cnt.finish()
+	}
+	w, err := r.dialPeerRelayWinner(ctx, c, vni, bindToken, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
+	if err != nil {
+		r.dbg("probe peer-relay %s: %v", c.Host, err)
+		return
+	}
+	if run.chosen.Load() != nil {
+		_ = w.rw.Close()
+		return
+	}
+	run.mu.Lock()
+	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
+		run.mu.Unlock()
+		_ = w.rw.Close()
+		return
+	}
+	a.w.Store(w)
+	run.mu.Unlock()
+	ch <- w
+}
+
+func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
+	if (r.relayQUICTransport() == nil && r.dialFn == nil) || tlsx == nil {
+		return nil, errors.New("no transport")
+	}
+	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	if err != nil {
+		return nil, err
+	}
+	ap, ok := geneve.UDPAddrPort(addr)
+	if !ok {
+		return nil, errors.New("invalid relay address")
+	}
+	if r.dialFn == nil {
+		if err := r.bindGeneve(ctx, addr, vni, bindToken); err != nil {
+			return nil, err
+		}
+	}
+	gaddr := geneve.NewAddr(ap, vni)
+	dialStart := time.Now()
+	var qconn *quic.Conn
+	if r.dialFn != nil {
+		qconn, err = r.dialFn(ctx, gaddr, tlsx, relayQUICConfig())
+	} else {
+		qconn, err = r.dialRelayQUIC(ctx, gaddr, tlsx, relayQUICConfig(), allow0RTT)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if onConn != nil {
+		onConn(qconn)
+	}
+	rtt := time.Since(dialStart)
+	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
+	if err != nil {
+		_ = qconn.CloseWithError(0, "")
+		return nil, err
+	}
+	w := &winner{kind: "peer-relay", rw: pipe, rtt: rtt}
+	if !qconn.ConnectionState().TLS.HandshakeComplete {
+		w.rttPending = true
+		w.handshakeDone = qconn.HandshakeComplete()
+		if pipe.early != nil {
+			w.earlySettled = pipe.early.settledCh()
+		}
+		go func() {
+			tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rttReportTimeout)
+			defer cancel()
+			select {
+			case <-qconn.HandshakeComplete():
+				r.reportRoute(&winner{kind: "peer-relay", rtt: time.Since(dialStart)})
+			case <-tctx.Done():
+			}
+		}()
+	}
+	return w, nil
 }
 
 // peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports
@@ -844,30 +932,6 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
-	}
-	if kind == "peer-relay" {
-		// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
-		// accepts the stream (QUIC sends nothing for an opened-but-unwritten
-		// stream), then read the partner's DirectAck, which R writes once
-		// both legs attach to the pairing slot. Reading the ack proves the
-		// pairing end-to-end and clears it off the session stream, but its
-		// timing is NOT an end-to-end RTT sample: when the target attached
-		// to R first, DirectAck only traverses caller ↔ R and omits the
-		// R ↔ target hop completely. Leave rtt at 0 so neither the UI nor
-		// upgrade selection mistakes caller ↔ R latency for end-to-end RTT;
-		// the resume engine measures true end-to-end RTT on OPEN/OK,
-		// REATTACH/CHALLENGE, and keepalive PING/PONG.
-		_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
-		if err := proto.WriteRelayLegOpen(pipe); err != nil {
-			_ = pipe.Close()
-			return nil, err
-		}
-		if _, err := proto.ReadDirectAck(pipe); err != nil {
-			_ = pipe.Close()
-			return nil, err
-		}
-		_ = pipe.SetDeadline(time.Time{})
-		return &winner{kind: kind, rw: pipe}, nil
 	}
 	w := &winner{kind: kind, rw: pipe, rtt: rtt}
 	if !qconn.ConnectionState().TLS.HandshakeComplete {

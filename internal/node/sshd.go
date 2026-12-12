@@ -614,41 +614,43 @@ func (s *innerServer) serveRelay(c net.Conn) {
 	}
 }
 
-// armRelaySlot installs R's pairing slot for a caller ↔ target pair and answers
-// the server. It refuses a malformed token pair and a full slot table ("relay
-// busy"). Once armed, it sprays punch probes at each peer so R's NAT opens
-// toward both; the actual legs then arrive as QUIC dials (handleQUIC).
+// armRelaySlot installs R's Geneve VNI forwarding slot for a caller ↔ target
+// pair and answers the server. It refuses a malformed VNI/token pair and a full
+// slot table ("relay busy"). Once armed, it sprays punch probes at each peer so
+// R's NAT opens toward both; peers then complete the 3-way Geneve bind and R
+// forwards their QUIC datagrams in place.
 func (s *innerServer) armRelaySlot(c net.Conn, d *directLink, ctrl proto.RelayControl) {
-	slot, ok := d.relays.install(ctrl.TokenA, ctrl.TokenB,
-		usableCandidates(ctrl.PeerACands), usableCandidates(ctrl.PeerBCands))
+	bindTTL := time.Duration(ctrl.BindLifetimeMs) * time.Millisecond
+	steadyTTL := time.Duration(ctrl.SteadyStateLifetimeMs) * time.Millisecond
+	slot, ok := d.relays.install(ctrl.VNI, ctrl.TokenA, ctrl.TokenB,
+		usableCandidates(ctrl.PeerACands), usableCandidates(ctrl.PeerBCands),
+		bindTTL, steadyTTL)
 	if !ok {
 		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "relay busy"})
 		return
 	}
 	if err := proto.WriteRelayLine(c, proto.RelayControlResp{OK: true}); err != nil {
-		d.relays.complete(slot) // never leave an orphan slot behind
+		d.relays.remove(slot.vni) // never leave an orphan slot behind
 		return
 	}
 	d.startSpray(ctrl.TokenA, slot.peerACands)
 	d.startSpray(ctrl.TokenB, slot.peerBCands)
 }
 
-// dialRelayTarget answers the server and starts B's outbound dial to R. The
-// answer is written first (the server only waits for the confirmation), then the
-// dial race runs in its own goroutine for the life of the relayed session.
+// dialRelayTarget admits A's one-time punch token on B, answers the server,
+// and starts B's 3-way Geneve bind with R. Once bound, R forwards A's
+// end-to-end tunn-direct/3 QUIC handshake straight to B's virtual Geneve
+// listener (d.relayLn).
 func (s *innerServer) dialRelayTarget(c net.Conn, d *directLink, ctrl proto.RelayControl) {
-	if ctrl.Token == "" || ctrl.RelayHostKey == "" {
+	if ctrl.VNI == 0 || ctrl.VNI > proto.GeneveMaxVNI || ctrl.Token == "" || ctrl.PunchToken == "" {
 		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "bad target request"})
 		return
 	}
-	if _, err := parseEd25519HostKey(ctrl.RelayHostKey); err != nil {
-		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "bad relay host key"})
-		return
-	}
+	d.tokens.add(ctrl.PunchToken)
 	if err := proto.WriteRelayLine(c, proto.RelayControlResp{OK: true}); err != nil {
 		return
 	}
-	go d.dialRelay(ctrl)
+	go d.bindRelay(ctrl)
 }
 
 // serveConn runs one inner SSH connection on a relayed stream or a direct

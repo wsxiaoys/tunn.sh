@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -48,9 +49,10 @@ func TestDirectQUICDiag(t *testing.T) {
 	}
 }
 
-// A diagnostic session survives the in-room peer relay: A declares
-// DirectFlagDiag, R copies it into the ack it sends B, and B routes its leg to
-// the diagnostic handler — so the echo pings come back through the splice.
+// A diagnostic session survives the in-room Geneve peer relay: A binds with R,
+// dials B end-to-end over Geneve with DirectFlagDiag, and B routes the stream
+// to its diagnostic handler — so the echo pings and bandwidth test run through
+// R's stateless UDP forwarder.
 func TestPeerRelayDiag(t *testing.T) {
 	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
@@ -58,14 +60,24 @@ func TestPeerRelayDiag(t *testing.T) {
 	b := newInnerServer(hostKey(t), "")
 	dlB := startDirect2(t, b, StunConfig{Primary: "off"})
 
-	if _, ok := dlR.relays.install("diagA", "diagB", nil, nil); !ok {
+	const vni = uint32(0x102030)
+	if _, ok := dlR.relays.install(vni, "diagA", "diagB", nil, nil, 0, 0); !ok {
 		t.Fatal("install relay slot")
 	}
-	relayTarget(dlB, r, dlR, "diagB")
+	relayTarget(dlB, dlR, vni, "diagB", "diagPunch")
 
-	conn, st, flags := attachRelayLeg(t, dlR, r.hostPriv, "diagA", proto.DirectFlagDiag)
-	if flags&proto.DirectFlagDiag == 0 {
-		t.Fatalf("R forwarded flags = %d; want DirectFlagDiag to reach B", flags)
+	cl := newGeneveTestClient(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.port}
+	conn, err := cl.dial(ctx, rAddr, vni, "diagA", b.hostPriv, "diagPunch", proto.DirectFlagDiag, nil, false)
+	if err != nil {
+		t.Fatalf("geneve relay dial: %v", err)
+	}
+	defer conn.CloseWithError(0, "")
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("OpenStreamSync: %v", err)
 	}
 
 	c := diag.NewConn(&quicStreamConn{Stream: st, conn: conn})

@@ -432,7 +432,7 @@ func TestTeardownUDPCleansUpRetiredTransports(t *testing.T) {
 		t.Fatalf("ListenUDP: %v", err)
 	}
 	tc := newTrackingPacketConn(rawPC, false)
-	r.retireUDP(qconn, nil, tc)
+	r.retireUDP(qconn, nil, nil, nil, tc)
 
 	r.udpMu.RLock()
 	nRetired := len(r.retired)

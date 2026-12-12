@@ -2,111 +2,31 @@ package proto
 
 import (
 	"encoding/hex"
-	"errors"
-	"fmt"
-	"io"
 	"strconv"
 	"strings"
 )
 
-// ── direct-link preface ────────────────────────────────────────────────────
+// ── direct-link SNI & flags ────────────────────────────────────────────────
 
-// A direct link (caller → node, bypassing the relay) runs over QUIC with ALPN
-// DirectALPN3 ("tunn-direct/3"), carrying the one-time punch token and hello
-// flags in the TLS 1.3 ServerName (EncodeDirectSNI / EncodeDirectTicketSNI).
-// Peer-relay legs additionally exchange a one-byte RelayLegOpen marker and a
-// DirectAck (DirectMagic + DirectVersion3 + flags) so the relay R pairs both
-// legs and forwards each peer's flags to the other.
-const (
-	// DirectMagic prefixes every direct-link ack. It is long enough that a
-	// stray service on a candidate's port is not mistaken for a tunn node.
-	DirectMagic = "tunndir!"
-)
+// A direct link (caller → node, direct or transparently relayed over Geneve)
+// runs over QUIC with ALPN DirectALPN3 ("tunn-direct/3"), carrying the
+// one-time punch token and hello flags in the TLS 1.3 ServerName
+// (EncodeDirectSNI / EncodeDirectTicketSNI).
 
-// ErrDirectPreface is the error for a malformed, mismatched or unsupported
-// direct-link preface or ack.
-var ErrDirectPreface = errors.New("direct: bad preface")
-
-// DirectVersion3 is the wire version byte in a DirectAck (magic + version 3 +
-// flags). DirectFlagResume means the caller writes the ET resume magic as the
-// first inner-stream bytes; DirectFlagDiag means it writes the internal/diag
-// protocol there instead of an SSH session. On the in-room peer-relay path the
-// relay R copies the caller's flags into the ack it sends the target B (and
-// B's flags into the ack it sends the caller), so both ends route the session
-// without sniffing.
-const DirectVersion3 = 3
-
-// DirectFlagResume is the resume bit in a direct SNI or ack: the sender's peer
-// will speak the ET resume magic as the first inner-stream bytes.
+// DirectFlagResume is the resume bit in a direct SNI: the caller will speak
+// the ET resume magic as the first inner-stream bytes.
 const DirectFlagResume = 1
 
-// DirectFlagDiag is the diagnostic bit in a direct SNI or ack: the sender will
-// speak the internal/diag protocol as the first inner-stream bytes (an
-// echo-ping and bandwidth session), so the node routes the stream straight to
-// its diagnostic handler and never to the inner sshd.
+// DirectFlagDiag is the diagnostic bit in a direct SNI: the caller will speak
+// the internal/diag protocol as the first inner-stream bytes (an echo-ping and
+// bandwidth session), so the node routes the stream straight to its diagnostic
+// handler and never to the inner sshd.
 const DirectFlagDiag = 1 << 1
-
-// RelayLegOpen is the single byte a peer-relay leg (caller A or target B) writes
-// immediately after opening its QUIC stream, before reading R's DirectAck. QUIC
-// does not put an opened stream on the wire until its first write or FIN, so
-// without this marker R would never accept the leg's stream and could never pair
-// the two legs (nor write their acks). R reads and discards exactly this byte
-// before splicing, so it never reaches the spliced session; the token and the
-// leg's flags travel in the TLS handshake (EncodeDirectSNI), not here.
-const RelayLegOpen = 0x00
-
-// WriteRelayLegOpen writes the one-byte relay leg-open marker.
-func WriteRelayLegOpen(w io.Writer) error {
-	_, err := w.Write([]byte{RelayLegOpen})
-	return err
-}
-
-// ReadRelayLegOpen reads and validates the one-byte relay leg-open marker.
-func ReadRelayLegOpen(r io.Reader) error {
-	var b [1]byte
-	if _, err := io.ReadFull(r, b[:]); err != nil {
-		return err
-	}
-	if b[0] != RelayLegOpen {
-		return ErrDirectPreface
-	}
-	return nil
-}
-
-// WriteDirectAck writes the relay's answer to a peer-relay leg: the magic,
-// version 3, and the flags byte. flags tells the reader how its peer on this
-// leg will speak the inner stream (copied from the OTHER leg by the relay R,
-// so the target B learns the caller's intent and the caller learns B's).
-func WriteDirectAck(w io.Writer, flags byte) error {
-	_, err := w.Write(append([]byte(DirectMagic), DirectVersion3, flags))
-	return err
-}
-
-// ReadDirectAck reads and validates a version-3 direct-link ack, returning the
-// peer's flags (DirectFlagResume / DirectFlagDiag).
-func ReadDirectAck(r io.Reader) (flags byte, err error) {
-	var head [len(DirectMagic) + 1]byte
-	if _, err = io.ReadFull(r, head[:]); err != nil {
-		return 0, err
-	}
-	if string(head[:len(DirectMagic)]) != DirectMagic {
-		return 0, ErrDirectPreface
-	}
-	if v := int(head[len(DirectMagic)]); v != DirectVersion3 {
-		return 0, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
-	}
-	var f [1]byte
-	if _, err = io.ReadFull(r, f[:]); err != nil {
-		return 0, err
-	}
-	return f[0], nil
-}
 
 // DirectALPN3 is the direct-link ALPN that carries the punch token and the
 // hello flags inside the TLS 1.3 handshake (see EncodeDirectSNI and
-// EncodeDirectTicketSNI), so a direct QUIC connect completes in one RTT (or
-// 0-RTT on resumption) with no stream preface. Both direct legs and in-room
-// peer-relay legs negotiate DirectALPN3.
+// EncodeDirectTicketSNI), so a direct or Geneve-relayed QUIC connect completes
+// in one RTT (or 0-RTT on resumption) with no stream preface.
 const DirectALPN3 = "tunn-direct/3"
 
 // MaxDirectSNIToken bounds the token EncodeDirectSNI can carry. The token is

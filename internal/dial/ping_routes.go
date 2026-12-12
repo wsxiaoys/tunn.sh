@@ -310,13 +310,12 @@ func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAtt
 	}
 	var targets []dialTarget
 	for _, off := range offers {
-		pub, err := parseHostKey(off.HostKey)
-		if err != nil || off.Token == "" {
+		pub, err := parseHostKey(off.TargetHostKey)
+		if err != nil || off.VNI == 0 || off.VNI > proto.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
 			continue
 		}
 		cache := p.ticketCacheFor(pub)
-		tlsx := pinTLSDirectCached(pub, off.Token, proto.DirectFlagDiag, cache)
-		p.spray(ctx, wanCandidates(off.Candidates), off.Token, wanSprayWindow)
+		tlsx := pinTLSDirectCached(pub, off.PunchToken, proto.DirectFlagDiag, cache)
 		for _, c := range orderCandidates(off.Candidates) {
 			timeout, ok := peerRelayTargetTimeout(srflx, off.Candidates, c)
 			if !ok {
@@ -324,8 +323,8 @@ func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAtt
 				continue
 			}
 			targets = append(targets, dialTarget{
-				cand: c, token: off.Token, tlsx: tlsx,
-				detail: "via " + off.Name, timeout: timeout,
+				cand: c, token: off.PunchToken, bindToken: off.Token, vni: off.VNI,
+				tlsx: tlsx, detail: "via " + off.Name, timeout: timeout,
 				relay: true, allow0RTT: cache.hasTicket(),
 			})
 		}

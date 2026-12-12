@@ -1054,7 +1054,7 @@ func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) 
 	r.tr = &quic.Transport{Conn: ep}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx, r.tr, r.stunCh, &r.waiter)
+	go r.readNonQUIC(ctx, r.tr, r.stunCh, nil, nil, &r.waiter)
 	t.Cleanup(func() {
 		cancel()
 		close(closed)
@@ -2225,10 +2225,12 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			return proto.RelayResp{
 				OK: true,
 				Relays: []proto.RelayOffer{{
-					Name:       "pr-clean",
-					HostKey:    prHostKeyLine,
-					Token:      "tok-pr",
-					Candidates: []proto.Candidate{candOf("host", prEP.PublicAddr()), candOf("srflx", prEP.PublicAddr())},
+					Name:          "pr-clean",
+					VNI:           501,
+					Token:         "bind-pr",
+					TargetHostKey: prHostKeyLine,
+					PunchToken:    "tok-pr",
+					Candidates:    []proto.Candidate{candOf("host", prEP.PublicAddr()), candOf("srflx", prEP.PublicAddr())},
 				}},
 			}, nil
 		}

@@ -181,17 +181,21 @@ func TestCmdRelaySameEdge(t *testing.T) {
 	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay" || resp.Relays[0].Token == "" {
 		t.Fatalf("RelayResp = %+v", resp)
 	}
-	if resp.Relays[0].HostKey != fakeNodeHostKey || len(resp.Relays[0].Candidates) != 1 {
-		t.Fatalf("offer = %+v; want the relay's host key and candidates", resp.Relays[0])
+	if resp.Relays[0].TargetHostKey != fakeNodeHostKey || resp.Relays[0].VNI == 0 ||
+		resp.Relays[0].PunchToken == "" || len(resp.Relays[0].Candidates) != 1 {
+		t.Fatalf("offer = %+v; want target host key, VNI, punch token, and relay candidates", resp.Relays[0])
 	}
 
 	rCtrl := <-rCtrls
-	if rCtrl.Role != "relay" || rCtrl.TokenA != resp.Relays[0].Token || rCtrl.TokenB == "" ||
-		len(rCtrl.PeerACands) != 1 || len(rCtrl.PeerBCands) != 1 {
+	if rCtrl.Role != "relay" || rCtrl.VNI != resp.Relays[0].VNI || rCtrl.TokenA != resp.Relays[0].Token ||
+		rCtrl.TokenB == "" || len(rCtrl.PeerACands) != 1 || len(rCtrl.PeerBCands) != 1 ||
+		rCtrl.BindLifetimeMs <= 0 || rCtrl.SteadyStateLifetimeMs <= 0 {
 		t.Fatalf("R control = %+v", rCtrl)
 	}
 	bCtrl := <-bCtrls
-	if bCtrl.Role != "target" || bCtrl.Token != rCtrl.TokenB || bCtrl.RelayHostKey != fakeNodeHostKey || len(bCtrl.RelayCands) != 1 {
+	if bCtrl.Role != "target" || bCtrl.VNI != rCtrl.VNI || bCtrl.Token != rCtrl.TokenB ||
+		bCtrl.PunchToken != resp.Relays[0].PunchToken || len(bCtrl.RelayCands) != 1 ||
+		bCtrl.BindLifetimeMs <= 0 {
 		t.Fatalf("B control = %+v", bCtrl)
 	}
 }

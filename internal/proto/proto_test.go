@@ -138,47 +138,6 @@ func TestPunchSignalingJSON(t *testing.T) {
 	}
 }
 
-// DirectAck carries version 3 and a flags byte; bad magic or non-v3 versions
-// (including the removed version 2) are rejected with ErrDirectPreface.
-func TestDirectPrefaceRoundTrip(t *testing.T) {
-	t.Parallel()
-	flagSets := []byte{0, DirectFlagResume, DirectFlagDiag, DirectFlagResume | DirectFlagDiag}
-	for _, flags := range flagSets {
-		var buf bytes.Buffer
-		if err := WriteDirectAck(&buf, flags); err != nil {
-			t.Fatal(err)
-		}
-		if buf.Len() != len(DirectMagic)+2 || buf.Bytes()[len(DirectMagic)] != DirectVersion3 {
-			t.Fatalf("ack wire = %q", buf.Bytes())
-		}
-		gotFlags, err := ReadDirectAck(&buf)
-		if err != nil || gotFlags != flags {
-			t.Fatalf("ReadDirectAck = %d,%v; want %d", gotFlags, err, flags)
-		}
-	}
-
-	var legBuf bytes.Buffer
-	if err := WriteRelayLegOpen(&legBuf); err != nil {
-		t.Fatal(err)
-	}
-	if err := ReadRelayLegOpen(&legBuf); err != nil {
-		t.Fatalf("ReadRelayLegOpen: %v", err)
-	}
-	if err := ReadRelayLegOpen(bytes.NewReader([]byte{0x01})); !errors.Is(err, ErrDirectPreface) {
-		t.Errorf("bad RelayLegOpen: err = %v; want ErrDirectPreface", err)
-	}
-
-	for _, c := range []string{
-		strings.Repeat("x", len(DirectMagic)) + "\x03\x00", // wrong magic
-		DirectMagic + "\x02\x00",                           // removed version 2
-		DirectMagic + "\x09\x00",                           // wrong version
-	} {
-		if _, err := ReadDirectAck(strings.NewReader(c)); !errors.Is(err, ErrDirectPreface) {
-			t.Errorf("%q (ack): err = %v; want ErrDirectPreface", c, err)
-		}
-	}
-}
-
 // The relay signaling structs survive a JSON line round-trip in both
 // directions, and the line reader is bounded.
 func TestRelayLineRoundTrip(t *testing.T) {
@@ -194,7 +153,8 @@ func TestRelayLineRoundTrip(t *testing.T) {
 	}
 
 	resp := RelayResp{OK: true, Relays: []RelayOffer{{
-		Name: "relay", HostKey: "ssh-ed25519 AAAA", Token: "tok_a",
+		Name: "relay", VNI: 0x123456, Token: "tok_a",
+		TargetHostKey: "ssh-ed25519 AAAA", PunchToken: "punch_1",
 		Candidates: []Candidate{{Type: "host", Host: "10.0.0.4", Port: 2222}},
 	}}}
 	buf.Reset()
@@ -202,17 +162,26 @@ func TestRelayLineRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gotResp RelayResp
-	if err := ReadRelayLine(&buf, &gotResp); err != nil || !gotResp.OK || len(gotResp.Relays) != 1 || gotResp.Relays[0].Token != "tok_a" {
+	if err := ReadRelayLine(&buf, &gotResp); err != nil || !gotResp.OK || len(gotResp.Relays) != 1 ||
+		gotResp.Relays[0].Token != "tok_a" || gotResp.Relays[0].VNI != 0x123456 ||
+		gotResp.Relays[0].TargetHostKey != "ssh-ed25519 AAAA" || gotResp.Relays[0].PunchToken != "punch_1" {
 		t.Fatalf("RelayResp round-trip = %+v, %v", gotResp, err)
 	}
 
-	ctrl := RelayControl{Role: "relay", TokenA: "a", TokenB: "b", PeerBCands: []Candidate{{Type: "srflx", Host: "203.0.113.1", Port: 9}}}
+	ctrl := RelayControl{
+		Role: "relay", VNI: 0x123456, TokenA: "a", TokenB: "b",
+		PeerBCands:            []Candidate{{Type: "srflx", Host: "203.0.113.1", Port: 9}},
+		BindLifetimeMs:        15000,
+		SteadyStateLifetimeMs: 600000,
+	}
 	buf.Reset()
 	if err := WriteRelayLine(&buf, ctrl); err != nil {
 		t.Fatal(err)
 	}
 	var gotCtrl RelayControl
-	if err := ReadRelayLine(&buf, &gotCtrl); err != nil || gotCtrl.Role != "relay" || gotCtrl.TokenA != "a" || gotCtrl.TokenB != "b" {
+	if err := ReadRelayLine(&buf, &gotCtrl); err != nil || gotCtrl.Role != "relay" ||
+		gotCtrl.VNI != 0x123456 || gotCtrl.TokenA != "a" || gotCtrl.TokenB != "b" ||
+		gotCtrl.BindLifetimeMs != 15000 || gotCtrl.SteadyStateLifetimeMs != 600000 {
 		t.Fatalf("RelayControl round-trip = %+v, %v", gotCtrl, err)
 	}
 	var ack RelayControlResp

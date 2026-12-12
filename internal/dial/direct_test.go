@@ -24,6 +24,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -86,12 +87,15 @@ func startTestNode(t *testing.T, key ed25519.PrivateKey, token string, backend f
 // sprays probes at caller candidates, and serves the rung-2 QUIC preface into
 // backend.
 type nodeSim struct {
-	port int
-	pc   net.PacketConn
-	tr   *quic.Transport
-	ln   *quic.Listener
-	stop chan struct{}
-	once sync.Once
+	port     int
+	pc       net.PacketConn
+	tr       *quic.Transport
+	ln       *quic.Listener
+	genevePC *geneve.PacketConn
+	relayTr  *quic.Transport
+	relayLn  *quic.Listener
+	stop     chan struct{}
+	once     sync.Once
 }
 
 func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketConn, sprayAt []*net.UDPAddr, backend func(net.Conn)) *nodeSim {
@@ -100,15 +104,15 @@ func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketC
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The raw socket goes straight to the transport; punch pings arrive back
-	// through ReadNonQUICPacket (answerProbes), QUIC packets are decoded here.
+	// The raw socket goes straight to the transport; punch pings and Geneve
+	// datagrams arrive through ReadNonQUICPacket (answerProbes).
 	tr := &quic.Transport{Conn: pc}
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
-	ln, err := tr.Listen(&tls.Config{
+	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
@@ -121,15 +125,37 @@ func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketC
 			}
 			return v3, nil
 		},
-	}, &quic.Config{})
+	}
+	ln, err := tr.Listen(tlsConf, &quic.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sim := &nodeSim{port: pc.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln, stop: make(chan struct{})}
+	stop := make(chan struct{})
+	genevePC := geneve.NewPacketConn(tr.WriteTo, pc.LocalAddr, stop)
+	relayTr := &quic.Transport{Conn: genevePC}
+	relayLn, err := relayTr.Listen(tlsConf, relayQUICConfig())
+	if err != nil {
+		_ = relayTr.Close()
+		_ = genevePC.Close()
+		_ = ln.Close()
+		_ = tr.Close()
+		t.Fatal(err)
+	}
+	sim := &nodeSim{
+		port:     pc.LocalAddr().(*net.UDPAddr).Port,
+		pc:       pc,
+		tr:       tr,
+		ln:       ln,
+		genevePC: genevePC,
+		relayTr:  relayTr,
+		relayLn:  relayLn,
+		stop:     stop,
+	}
 	t.Cleanup(func() {
 		sim.close()
 	})
-	go sim.accept(token, backend)
+	go sim.accept(ln, token, backend)
+	go sim.accept(relayLn, token, backend)
 	go sim.answerProbes(token)
 	if len(sprayAt) > 0 {
 		go sim.spray(sprayAt)
@@ -137,9 +163,9 @@ func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketC
 	return sim
 }
 
-func (s *nodeSim) accept(token string, backend func(net.Conn)) {
+func (s *nodeSim) accept(ln *quic.Listener, token string, backend func(net.Conn)) {
 	for {
-		conn, err := s.ln.Accept(context.Background())
+		conn, err := ln.Accept(context.Background())
 		if err != nil {
 			return
 		}
@@ -150,29 +176,50 @@ func (s *nodeSim) accept(token string, backend func(net.Conn)) {
 			if err != nil {
 				return
 			}
-			_, flags, _ := proto.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
 			br := bufio.NewReader(st)
-			if peek, err := br.Peek(1); err == nil && peek[0] == proto.RelayLegOpen {
-				_, _ = br.ReadByte()
-				if err := proto.WriteDirectAck(st, flags); err != nil {
-					return
-				}
-			}
 			backend(&simStream{Stream: st, r: br, conn: conn})
 		}(conn)
 	}
 }
 
-// answerProbes reads the datagrams quic.Transport classifies as non-QUIC and
-// answers a punch ping with a pong, the node's probe handler.
+// answerProbes reads the datagrams quic.Transport classifies as non-QUIC,
+// answering punch pings with pongs and serving Geneve Bind + QUIC forwarding
+// into the sim's virtual Geneve listener.
 func (s *nodeSim) answerProbes(token string) {
 	buf := make([]byte, 65535)
+	var nonce [proto.GeneveNonceLen]byte
+	for i := range nonce {
+		nonce[i] = byte(i + 1)
+	}
 	for {
 		n, addr, err := s.tr.ReadNonQUICPacket(context.Background(), buf)
 		if err != nil {
 			return
 		}
 		b := buf[:n]
+		if et, vni, ok := proto.ParseGeneveHeader(b); ok {
+			switch et {
+			case proto.GeneveProtoControl:
+				payload := b[proto.GeneveHeaderLen:]
+				if len(payload) > 0 {
+					switch payload[0] {
+					case proto.GeneveBindReq:
+						if _, ok := proto.DecodeGeneveBindReq(payload); ok {
+							_, _ = s.tr.WriteTo(proto.EncodeGeneveBindChallenge(vni, nonce), addr)
+						}
+					case proto.GeneveBindAnswer:
+						if got, ok := proto.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+							_, _ = s.tr.WriteTo(proto.EncodeGeneveBindAck(vni), addr)
+						}
+					}
+				}
+			case proto.GeneveProtoQUIC:
+				if ap, ok := geneve.UDPAddrPort(addr); ok {
+					s.genevePC.Deliver(vni, ap, b[proto.GeneveHeaderLen:])
+				}
+			}
+			continue
+		}
 		if !proto.IsPunchProbe(b) {
 			continue
 		}
@@ -201,6 +248,15 @@ func (s *nodeSim) spray(addrs []*net.UDPAddr) {
 func (s *nodeSim) close() {
 	s.once.Do(func() {
 		close(s.stop)
+		if s.relayLn != nil {
+			_ = s.relayLn.Close()
+		}
+		if s.relayTr != nil {
+			_ = s.relayTr.Close()
+		}
+		if s.genevePC != nil {
+			_ = s.genevePC.Close()
+		}
 		_ = s.ln.Close()
 		_ = s.tr.Close()
 		_ = s.pc.Close()
@@ -454,7 +510,7 @@ func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	r.tr = &quic.Transport{Conn: pc}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx, r.tr, r.stunCh, &r.waiter)
+	go r.readNonQUIC(ctx, r.tr, r.stunCh, nil, nil, &r.waiter)
 	t.Cleanup(func() {
 		cancel()
 		close(closed)
