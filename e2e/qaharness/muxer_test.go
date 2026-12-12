@@ -95,7 +95,7 @@ func TestXDGSandbox(t *testing.T) {
 	}
 	defer sb.remove()
 
-	for _, d := range []string{sb.rtDir, sb.stateDir, sb.cfgDir, sb.dataDir, sb.homeDir} {
+	for _, d := range []string{sb.rtDir, sb.stateDir, sb.cfgDir, sb.cacheDir, sb.dataDir, sb.homeDir} {
 		info, err := os.Stat(d)
 		if err != nil {
 			t.Fatalf("stat %s: %v", d, err)
@@ -111,6 +111,7 @@ func TestXDGSandbox(t *testing.T) {
 		"XDG_RUNTIME_DIR=" + sb.rtDir,
 		"XDG_STATE_HOME=" + sb.stateDir,
 		"XDG_CONFIG_HOME=" + sb.cfgDir,
+		"XDG_CACHE_HOME=" + sb.cacheDir,
 		"XDG_DATA_HOME=" + sb.dataDir,
 		"EXTRA=1",
 	}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -246,14 +247,16 @@ func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
 		return nil, fmt.Errorf("write node ssh config %s: %w", cfg.Name, err)
 	}
 
+	stateDir := filepath.Join(nodeDir, "state")
+	for _, sub := range []string{"home", "cfg", "cache", "state", "data", "rt"} {
+		if err := os.MkdirAll(filepath.Join(nodeDir, sub), 0o700); err != nil {
+			return nil, fmt.Errorf("mkdir node %s %s: %w", cfg.Name, sub, err)
+		}
+	}
+
 	logFile, err := os.OpenFile(cfg.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", cfg.LogPath, err)
-	}
-
-	stateDir := filepath.Join(nodeDir, "state")
-	for _, sub := range []string{"cache", "state", "data", "rt"} {
-		_ = os.MkdirAll(filepath.Join(nodeDir, sub), 0o700)
 	}
 
 	return &managedNode{
@@ -291,6 +294,65 @@ func (m *managedNode) Start() error {
 	return m.startLocked()
 }
 
+func lookupEnv(env []string, key string) string {
+	prefix := key + "="
+	var val string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			val = kv[len(prefix):]
+		}
+	}
+	return val
+}
+
+func (m *managedNode) env(baseEnv []string) []string {
+	nodePath := lookupEnv(baseEnv, "PATH")
+	var extraEnv, stripPrefixes []string
+	if m.mux != nil {
+		if m.mux.ExtraPath != "" {
+			if nodePath != "" {
+				nodePath = m.mux.ExtraPath + ":" + nodePath
+			} else {
+				nodePath = m.mux.ExtraPath
+			}
+		}
+		extraEnv = m.mux.Env
+		stripPrefixes = m.mux.StripEnvPrefixes
+	}
+	stunEnv := "off"
+	if m.stunAddr != "" {
+		stunEnv = m.stunAddr
+	}
+	stateDir := m.nodeState
+	if stateDir == "" {
+		stateDir = filepath.Join(m.scratchDir, "state")
+	}
+	overrides := []string{
+		"HOME=" + filepath.Join(m.scratchDir, "home"),
+		"XDG_CONFIG_HOME=" + filepath.Join(m.scratchDir, "cfg"),
+		"XDG_CACHE_HOME=" + filepath.Join(m.scratchDir, "cache"),
+		"XDG_STATE_HOME=" + stateDir,
+		"XDG_DATA_HOME=" + filepath.Join(m.scratchDir, "data"),
+		"XDG_RUNTIME_DIR=" + filepath.Join(m.scratchDir, "rt"),
+		"PATH=" + nodePath,
+		"TUNN_SSH=ssh -F " + m.nodeSSHConf,
+		"TUNN_CACHE=" + filepath.Join(m.scratchDir, "cache"),
+		"TUNN_STATE=" + stateDir,
+		"TUNN_DATA=" + filepath.Join(m.scratchDir, "data"),
+		"TUNN_RUNTIME=" + filepath.Join(m.scratchDir, "rt"),
+		"TUNN_STUN=" + stunEnv,
+		"TUNN_STUN_SECONDARY=off",
+		"TUNN_SYNC=false",
+		"TUNN_DEBUG=1",
+	}
+	if m.udpProxy != nil {
+		overrides = append(overrides, "TUNN_DIRECT_ADVERTISE="+m.directPrefix+m.udpProxy.ListenAddr())
+	}
+	overrides = append(overrides, extraEnv...)
+	overrides = append(overrides, m.extraEnv...)
+	return mergeEnv(stripEnvPrefixes(baseEnv, stripPrefixes...), overrides)
+}
+
 func (m *managedNode) startLocked() error {
 	// Remove stale daemon.json before starting so waitNodeDirectPort observes
 	// the newly bound port rather than a previous incarnation's port.
@@ -307,37 +369,7 @@ func (m *managedNode) startLocked() error {
 	}
 
 	cmd := exec.Command(m.tunnBin, args...)
-	nodePath := os.Getenv("PATH")
-	var extraEnv, stripPrefixes []string
-	if m.mux != nil {
-		if m.mux.ExtraPath != "" {
-			nodePath = m.mux.ExtraPath + ":" + nodePath
-		}
-		extraEnv = m.mux.Env
-		stripPrefixes = m.mux.StripEnvPrefixes
-	}
-	stunEnv := "off"
-	if m.stunAddr != "" {
-		stunEnv = m.stunAddr
-	}
-	overrides := []string{
-		"PATH=" + nodePath,
-		"TUNN_SSH=ssh -F " + m.nodeSSHConf,
-		"TUNN_CACHE=" + filepath.Join(m.scratchDir, "cache"),
-		"TUNN_STATE=" + m.nodeState,
-		"TUNN_DATA=" + filepath.Join(m.scratchDir, "data"),
-		"TUNN_RUNTIME=" + filepath.Join(m.scratchDir, "rt"),
-		"TUNN_STUN=" + stunEnv,
-		"TUNN_STUN_SECONDARY=off",
-		"TUNN_SYNC=false",
-		"TUNN_DEBUG=1",
-	}
-	if m.udpProxy != nil {
-		overrides = append(overrides, "TUNN_DIRECT_ADVERTISE="+m.directPrefix+m.udpProxy.ListenAddr())
-	}
-	overrides = append(overrides, extraEnv...)
-	overrides = append(overrides, m.extraEnv...)
-	cmd.Env = mergeEnv(stripEnvPrefixes(os.Environ(), stripPrefixes...), overrides)
+	cmd.Env = m.env(os.Environ())
 	cmd.Stdout = m.logFile
 	cmd.Stderr = m.logFile
 

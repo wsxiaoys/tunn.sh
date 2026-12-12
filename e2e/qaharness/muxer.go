@@ -121,6 +121,7 @@ type xdgSandbox struct {
 	rtDir    string
 	stateDir string
 	cfgDir   string
+	cacheDir string
 	dataDir  string
 	homeDir  string
 }
@@ -135,10 +136,11 @@ func newXDGSandbox(label, prefix string) (*xdgSandbox, error) {
 		rtDir:    filepath.Join(baseDir, "rt"),
 		stateDir: filepath.Join(baseDir, "state"),
 		cfgDir:   filepath.Join(baseDir, "cfg"),
+		cacheDir: filepath.Join(baseDir, "cache"),
 		dataDir:  filepath.Join(baseDir, "data"),
 		homeDir:  filepath.Join(baseDir, "home"),
 	}
-	for _, d := range []string{sb.rtDir, sb.stateDir, sb.cfgDir, sb.dataDir, sb.homeDir} {
+	for _, d := range []string{sb.rtDir, sb.stateDir, sb.cfgDir, sb.cacheDir, sb.dataDir, sb.homeDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			sb.remove()
 			return nil, fmt.Errorf("mkdir %s: %w", d, err)
@@ -148,12 +150,13 @@ func newXDGSandbox(label, prefix string) (*xdgSandbox, error) {
 }
 
 func (s *xdgSandbox) env(extra ...string) []string {
-	out := make([]string, 0, 5+len(extra))
+	out := make([]string, 0, 6+len(extra))
 	out = append(out,
 		"HOME="+s.homeDir,
 		"XDG_RUNTIME_DIR="+s.rtDir,
 		"XDG_STATE_HOME="+s.stateDir,
 		"XDG_CONFIG_HOME="+s.cfgDir,
+		"XDG_CACHE_HOME="+s.cacheDir,
 		"XDG_DATA_HOME="+s.dataDir,
 	)
 	return append(out, extra...)
@@ -316,28 +319,24 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 	if err != nil {
 		return nil, err
 	}
-	sockDir, err := os.MkdirTemp("/tmp", "tqa-rex-*")
+	sb, err := newXDGSandbox("rex", "tqa-rx-*")
 	if err != nil {
-		return nil, fmt.Errorf("mkdirtemp rex: %w", err)
+		return nil, err
 	}
-	sockPath := filepath.Join(sockDir, "s.sock")
+	sockPath := filepath.Join(sb.baseDir, "r.sock")
 	if len(sockPath) >= 104 {
-		_ = os.RemoveAll(sockDir)
+		sb.remove()
 		return nil, fmt.Errorf("rex socket path too long (%d bytes): %s", len(sockPath), sockPath)
 	}
 
-	homeDir := filepath.Join(sockDir, "home")
-	_ = os.MkdirAll(homeDir, 0o700)
-
+	rexOverrides := sb.env("REX_SERVER=unix://" + sockPath)
 	// Strip host REX_* variables (e.g. REX_SERVER, REX_BLOCK, REX_BIN_DIR) so
 	// running `make qa` from inside a host rex terminal never leaks the host
 	// session/block into the isolated server or node daemon.
-	rexEnv := mergeEnv(stripEnvPrefixes(os.Environ(), "REX_"), []string{
-		"HOME=" + homeDir,
-		"REX_SERVER=unix://" + sockPath,
-		"PATH=" + filepath.Dir(rexBin) + ":" + os.Getenv("PATH"),
-	})
-	proc, err := startDaemon("rex", "rex server", sockDir, filepath.Join(sockDir, "rex-server.log"), rexEnv,
+	rexEnv := mergeEnv(stripEnvPrefixes(os.Environ(), "REX_"), append(append([]string{}, rexOverrides...),
+		"PATH="+filepath.Dir(rexBin)+":"+os.Getenv("PATH"),
+	))
+	proc, err := startDaemon("rex", "rex server", sb.baseDir, filepath.Join(sb.baseDir, "rex-server.log"), rexEnv,
 		rexBin, "server", "run", "--listen", "unix://"+sockPath, "--exit-empty")
 	if err != nil {
 		return nil, err
@@ -356,13 +355,10 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 	}
 
 	return &isolatedMuxer{
-		Name:      "rex",
-		ShellCmd:  "rex attach",
-		ExtraPath: filepath.Dir(rexBin),
-		Env: []string{
-			"REX_SERVER=unix://" + sockPath,
-			"HOME=" + homeDir,
-		},
+		Name:             "rex",
+		ShellCmd:         "rex attach",
+		ExtraPath:        filepath.Dir(rexBin),
+		Env:              rexOverrides,
 		StripEnvPrefixes: []string{"REX_"},
 		postRun: func() []string {
 			var lines []string
