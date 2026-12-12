@@ -1,0 +1,258 @@
+// GENERATED CODE - DO NOT MODIFY BY HAND
+//
+// Generated from cmd/libtunn/export.go by `make ffi-exports`
+// (`go generate ./cmd/libtunn`).
+
+import 'dart:ffi';
+
+import 'package:ffi/ffi.dart';
+
+typedef TunnDebugLogClearNative = Pointer<Utf8> Function();
+typedef TunnDebugLogClearDart = Pointer<Utf8> Function();
+typedef TunnDebugLogConfigureNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Int32,
+    );
+typedef TunnDebugLogConfigureDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
+typedef TunnDialFreeNative = Void Function(Pointer<Utf8>);
+typedef TunnDialFreeDart = void Function(Pointer<Utf8>);
+typedef TunnDialProbeNative = Void Function(Uint64);
+typedef TunnDialProbeDart = void Function(int);
+typedef TunnDialStartNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnDialStartDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
+typedef TunnDialStopNative = Void Function(Uint64);
+typedef TunnDialStopDart = void Function(int);
+typedef TunnDialWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
+typedef TunnDialWriteDart = int Function(int, Pointer<Uint8>, int);
+typedef TunnNetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnNetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnNetifaceSetNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnNetifaceSetDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnPingNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnPingDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnRelayExecNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnRelayExecDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnRelayResetNative = Pointer<Utf8> Function();
+typedef TunnRelayResetDart = Pointer<Utf8> Function();
+typedef TunnRoomInfoNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnRoomInfoDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnRoomWatchStartNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnRoomWatchStartDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
+typedef TunnRoomWatchStopNative = Void Function(Pointer<Utf8>);
+typedef TunnRoomWatchStopDart = void Function(Pointer<Utf8>);
+typedef TunnSocksResetNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnSocksResetDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnSocksStartNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnSocksStartDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnSocksStopNative = Void Function(Pointer<Utf8>);
+typedef TunnSocksStopDart = void Function(Pointer<Utf8>);
+typedef TunnSocksUpdateNodesNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnSocksUpdateNodesDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+
+class TunnFfiBindings {
+  const TunnFfiBindings(this._lib);
+
+  final DynamicLibrary _lib;
+
+  TunnDebugLogClearDart lookupTunnDebugLogClear() =>
+      _lib.lookupFunction<TunnDebugLogClearNative, TunnDebugLogClearDart>('tunn_debug_log_clear');
+
+  TunnDebugLogClearDart? tryLookupTunnDebugLogClear() => _tryLookup(lookupTunnDebugLogClear);
+
+  TunnDebugLogConfigureDart lookupTunnDebugLogConfigure() =>
+      _lib.lookupFunction<TunnDebugLogConfigureNative, TunnDebugLogConfigureDart>('tunn_debug_log_configure');
+
+  TunnDebugLogConfigureDart? tryLookupTunnDebugLogConfigure() => _tryLookup(lookupTunnDebugLogConfigure);
+
+  TunnDialFreeDart lookupTunnDialFree() =>
+      _lib.lookupFunction<TunnDialFreeNative, TunnDialFreeDart>('tunn_dial_free');
+
+  TunnDialFreeDart? tryLookupTunnDialFree() => _tryLookup(lookupTunnDialFree);
+
+  TunnDialProbeDart lookupTunnDialProbe() =>
+      _lib.lookupFunction<TunnDialProbeNative, TunnDialProbeDart>('tunn_dial_probe');
+
+  TunnDialProbeDart? tryLookupTunnDialProbe() => _tryLookup(lookupTunnDialProbe);
+
+  TunnDialStartDart lookupTunnDialStart() =>
+      _lib.lookupFunction<TunnDialStartNative, TunnDialStartDart>('tunn_dial_start');
+
+  TunnDialStartDart? tryLookupTunnDialStart() => _tryLookup(lookupTunnDialStart);
+
+  TunnDialStopDart lookupTunnDialStop() =>
+      _lib.lookupFunction<TunnDialStopNative, TunnDialStopDart>('tunn_dial_stop');
+
+  TunnDialStopDart? tryLookupTunnDialStop() => _tryLookup(lookupTunnDialStop);
+
+  TunnDialWriteDart lookupTunnDialWrite() =>
+      _lib.lookupFunction<TunnDialWriteNative, TunnDialWriteDart>('tunn_dial_write');
+
+  TunnDialWriteDart? tryLookupTunnDialWrite() => _tryLookup(lookupTunnDialWrite);
+
+  TunnNetcheckDart lookupTunnNetcheck() =>
+      _lib.lookupFunction<TunnNetcheckNative, TunnNetcheckDart>('tunn_netcheck');
+
+  TunnNetcheckDart? tryLookupTunnNetcheck() => _tryLookup(lookupTunnNetcheck);
+
+  TunnNetifaceSetDart lookupTunnNetifaceSet() =>
+      _lib.lookupFunction<TunnNetifaceSetNative, TunnNetifaceSetDart>('tunn_netiface_set');
+
+  TunnNetifaceSetDart? tryLookupTunnNetifaceSet() => _tryLookup(lookupTunnNetifaceSet);
+
+  TunnPingDart lookupTunnPing() =>
+      _lib.lookupFunction<TunnPingNative, TunnPingDart>('tunn_ping');
+
+  TunnPingDart? tryLookupTunnPing() => _tryLookup(lookupTunnPing);
+
+  TunnRelayExecDart lookupTunnRelayExec() =>
+      _lib.lookupFunction<TunnRelayExecNative, TunnRelayExecDart>('tunn_relay_exec');
+
+  TunnRelayExecDart? tryLookupTunnRelayExec() => _tryLookup(lookupTunnRelayExec);
+
+  TunnRelayResetDart lookupTunnRelayReset() =>
+      _lib.lookupFunction<TunnRelayResetNative, TunnRelayResetDart>('tunn_relay_reset');
+
+  TunnRelayResetDart? tryLookupTunnRelayReset() => _tryLookup(lookupTunnRelayReset);
+
+  TunnRoomInfoDart lookupTunnRoomInfo() =>
+      _lib.lookupFunction<TunnRoomInfoNative, TunnRoomInfoDart>('tunn_room_info');
+
+  TunnRoomInfoDart? tryLookupTunnRoomInfo() => _tryLookup(lookupTunnRoomInfo);
+
+  TunnRoomWatchStartDart lookupTunnRoomWatchStart() =>
+      _lib.lookupFunction<TunnRoomWatchStartNative, TunnRoomWatchStartDart>('tunn_room_watch_start');
+
+  TunnRoomWatchStartDart? tryLookupTunnRoomWatchStart() => _tryLookup(lookupTunnRoomWatchStart);
+
+  TunnRoomWatchStopDart lookupTunnRoomWatchStop() =>
+      _lib.lookupFunction<TunnRoomWatchStopNative, TunnRoomWatchStopDart>('tunn_room_watch_stop');
+
+  TunnRoomWatchStopDart? tryLookupTunnRoomWatchStop() => _tryLookup(lookupTunnRoomWatchStop);
+
+  TunnSocksResetDart lookupTunnSocksReset() =>
+      _lib.lookupFunction<TunnSocksResetNative, TunnSocksResetDart>('tunn_socks_reset');
+
+  TunnSocksResetDart? tryLookupTunnSocksReset() => _tryLookup(lookupTunnSocksReset);
+
+  TunnSocksStartDart lookupTunnSocksStart() =>
+      _lib.lookupFunction<TunnSocksStartNative, TunnSocksStartDart>('tunn_socks_start');
+
+  TunnSocksStartDart? tryLookupTunnSocksStart() => _tryLookup(lookupTunnSocksStart);
+
+  TunnSocksStopDart lookupTunnSocksStop() =>
+      _lib.lookupFunction<TunnSocksStopNative, TunnSocksStopDart>('tunn_socks_stop');
+
+  TunnSocksStopDart? tryLookupTunnSocksStop() => _tryLookup(lookupTunnSocksStop);
+
+  TunnSocksUpdateNodesDart lookupTunnSocksUpdateNodes() =>
+      _lib.lookupFunction<TunnSocksUpdateNodesNative, TunnSocksUpdateNodesDart>('tunn_socks_update_nodes');
+
+  TunnSocksUpdateNodesDart? tryLookupTunnSocksUpdateNodes() => _tryLookup(lookupTunnSocksUpdateNodes);
+
+  T? _tryLookup<T>(T Function() lookup) {
+    try {
+      return lookup();
+    } catch (_) {
+      return null;
+    }
+  }
+}

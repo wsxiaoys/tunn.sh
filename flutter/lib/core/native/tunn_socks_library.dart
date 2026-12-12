@@ -3,6 +3,7 @@ import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 import 'package:tunn_app/core/native/tunn_dylib_loader.dart';
+import 'package:tunn_app/core/native/tunn_ffi_bindings.g.dart';
 
 /// The native SOCKS5 calls the embedded Go bridge exposes. It is an interface so
 /// a test (or a future non-FFI backend) can stand in without the dylib.
@@ -32,30 +33,6 @@ abstract interface class TunnSocksBackend {
   void stop(String addr);
 }
 
-typedef _StartNative =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef _StartDart =
-    Pointer<Utf8> Function(
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-      Pointer<Utf8>,
-    );
-typedef _TwoStringNative =
-    Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
-typedef _TwoStringDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
-typedef _OneStringNative = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _OneStringDart = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _StopNative = Void Function(Pointer<Utf8>);
-typedef _StopDart = void Function(Pointer<Utf8>);
-
 const String _emptySocksReplyError =
     '{"error":"the tunn socks bridge returned nothing"}';
 
@@ -80,10 +57,10 @@ class TunnSocksLibrary implements TunnSocksBackend {
     this._free,
   );
 
-  final _StartDart _start;
-  final _TwoStringDart _updateNodes;
-  final _OneStringDart _reset;
-  final _StopDart _stop;
+  final TunnSocksStartDart _start;
+  final TunnSocksUpdateNodesDart _updateNodes;
+  final TunnSocksResetDart _reset;
+  final TunnSocksStopDart _stop;
   final TunnFreeDart _free;
 
   /// Binds the SOCKS5 bridge symbols from an already-opened [lib] using the
@@ -91,15 +68,12 @@ class TunnSocksLibrary implements TunnSocksBackend {
   /// missing (e.g. an older library without SOCKS5 exports).
   static TunnSocksLibrary? tryBind(DynamicLibrary lib, TunnFreeDart free) {
     try {
+      final bindings = TunnFfiBindings(lib);
       return TunnSocksLibrary._(
-        lib.lookupFunction<_StartNative, _StartDart>('tunn_socks_start'),
-        lib.lookupFunction<_TwoStringNative, _TwoStringDart>(
-          'tunn_socks_update_nodes',
-        ),
-        lib.lookupFunction<_OneStringNative, _OneStringDart>(
-          'tunn_socks_reset',
-        ),
-        lib.lookupFunction<_StopNative, _StopDart>('tunn_socks_stop'),
+        bindings.lookupTunnSocksStart(),
+        bindings.lookupTunnSocksUpdateNodes(),
+        bindings.lookupTunnSocksReset(),
+        bindings.lookupTunnSocksStop(),
         free,
       );
     } catch (_) {
