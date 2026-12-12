@@ -73,7 +73,6 @@ func (m *darwinOSMonitor) loop() {
 	defer func() {
 		_ = unix.Close(m.fd)
 		_ = unix.Close(m.pipeR)
-		_ = unix.Close(m.pipeW)
 		close(m.done)
 	}()
 
@@ -134,6 +133,7 @@ func (m *darwinOSMonitor) Close() error {
 		var b [1]byte
 		_, _ = unix.Write(m.pipeW, b[:])
 		<-m.done
+		_ = unix.Close(m.pipeW)
 	})
 	return nil
 }

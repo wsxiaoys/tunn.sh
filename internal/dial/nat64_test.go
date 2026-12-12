@@ -16,15 +16,15 @@ func TestSynthesizeNAT64Candidates(t *testing.T) {
 	}
 
 	input := []proto.Candidate{
-		{Type: "host", Host: "127.0.0.1", Port: 41234},           // loopback: skip
-		{Type: "host", Host: "169.254.1.5", Port: 41234},         // link-local: skip
-		{Type: "host", Host: "192.168.1.20", Port: 41234},        // RFC1918: skip
-		{Type: "host", Host: "100.64.12.34", Port: 41234},        // CGNAT: skip
-		{Type: "host", Host: "198.51.100.9", Port: 41234},        // public v4 host: synthesize
-		{Type: "srflx", Host: "203.0.113.5", Port: 51234},        // public v4 srflx: synthesize
-		{Type: "srflx", Host: "64:ff9b::c000:20a", Port: 55555},  // already synthesized v6
-		{Type: "srflx", Host: "192.0.2.10", Port: 55555},         // maps to existing v6: no dup
-		{Type: "srflx", Host: "2001:db8::1", Port: 41234},        // native v6: unchanged
+		{Type: "host", Host: "127.0.0.1", Port: 41234},          // loopback: skip
+		{Type: "host", Host: "169.254.1.5", Port: 41234},        // link-local: skip
+		{Type: "host", Host: "192.168.1.20", Port: 41234},       // RFC1918: skip
+		{Type: "host", Host: "100.64.12.34", Port: 41234},       // CGNAT: skip
+		{Type: "host", Host: "198.51.100.9", Port: 41234},       // public v4 host: synthesize
+		{Type: "srflx", Host: "203.0.113.5", Port: 51234},       // public v4 srflx: synthesize
+		{Type: "srflx", Host: "64:ff9b::c000:20a", Port: 55555}, // already synthesized v6
+		{Type: "srflx", Host: "192.0.2.10", Port: 55555},        // maps to existing v6: no dup
+		{Type: "srflx", Host: "2001:db8::1", Port: 41234},       // native v6: unchanged
 	}
 
 	t.Run("ipv6-only with NAT64", func(t *testing.T) {

@@ -104,9 +104,9 @@ func TestNAT64ExtractAndSynthesizeAllPrefixLengths(t *testing.T) {
 func TestNAT64ExtractRejectsInvalid(t *testing.T) {
 	t.Parallel()
 	bad := []string{
-		"192.0.0.170",                         // IPv4
-		"::ffff:192.0.0.170",                  // 4-in-6 mapped
-		"2001:db8::1",                         // does not contain well-known v4
+		"192.0.0.170",                          // IPv4
+		"::ffff:192.0.0.170",                   // 4-in-6 mapped
+		"2001:db8::1",                          // does not contain well-known v4
 		"2001:db8:122:344:01c0:0000:aa00:0000", // /64 non-zero u-octet (byte 8 == 0x01)
 		"2001:db8:122:344:00c0:0000:aa00:0001", // /64 non-zero suffix
 		"2001:db8:c000:00aa:0100::",            // /32 non-zero u-octet

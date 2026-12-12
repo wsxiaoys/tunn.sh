@@ -140,6 +140,15 @@ class RoomWatchCoordinator {
     });
   }
 
+  /// Tears down any active watch (even for the same target) and immediately
+  /// starts a fresh subscription when eligible. Used after a foreground
+  /// network roam resets the relay pool so the watch does not stay pinned to a
+  /// stale transport.
+  void restart() {
+    stop();
+    sync();
+  }
+
   /// Stops any active watch and cancels any pending reconnect timer.
   void stop({bool resetBackoff = true}) {
     _watchReconnectTimer?.cancel();
