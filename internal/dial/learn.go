@@ -234,7 +234,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	if allowEarly && cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
-				if host := lanHostCandidates(e.Candidates); len(host) > 0 {
+				if host := r.filterRoutableCandidates(lanHostCandidates(e.Candidates)); len(host) > 0 {
 					if tc := r.ticketCacheFor(pub); tc.hasTicket() {
 						r.resumeMode = e.Resume && env.Bool("TUNN_RESUME", true)
 						tlsx := pinTLSTicketCached(pub, r.directFlags(), tc)
@@ -403,7 +403,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	if allowEarly && cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
-				eCands := synthesizeNAT64Candidates(ctx, e.Candidates)
+				eCands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, e.Candidates))
 				lan := lanHostCandidates(eCands)
 				wanDirect := wanDirectCandidates(eCands)
 				var wanPunch []proto.Candidate

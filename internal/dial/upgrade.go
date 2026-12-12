@@ -541,10 +541,10 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
 	tier := r.currentTier()
-	if tier == pathRelay && r.rebindNeeded.Swap(false) {
+	if tier == pathRelay && (r.rebindNeeded.Swap(false) || r.transportDead()) {
 		// Safe only while on the central relay (never on pathPeerRelay, which
 		// rides r.tr). Recovers direct upgrades after a transient UDP bind()
-		// failure during an earlier redial.
+		// failure during an earlier redial or an asynchronously closed socket.
 		r.rebind(ctx)
 	}
 	r.token = newToken()
@@ -569,6 +569,9 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 		// returns before that is measurable. The extra RTT costs a background
 		// probe nothing, and the resumed session keeps its 0-RTT fast path.
 		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
+	}
+	if tier == pathRelay && r.transportDead() {
+		r.rebind(ctx)
 	}
 	rctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
 	defer cancel()

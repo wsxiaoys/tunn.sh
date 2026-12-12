@@ -119,6 +119,10 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		r.guardEarly0RTT(ctx, w)
 		return newTransportConn(w.rw), nil
 	}
+	if r.transportDead() {
+		r.dbg("resume: UDP transport died during learn; rebinding before race")
+		r.rebind(ctx)
+	}
 	w, err := r.race(ctx, p)
 	if err != nil {
 		r.rebindNeeded.Store(true)

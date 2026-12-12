@@ -58,8 +58,8 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 // tryActiveMigrateGate is tryActiveMigrate with an RTT gate: after the new
 // path's 1-RTT probe succeeds and BEFORE switching to it, gate(probeRTT) is
 // consulted; a nil gate accepts any validated path. It returns the measured
-// probe RTT (0 when the probe failed or the gate rejected it) and whether the
-// migration landed.
+// probe RTT (0 when the probe did not complete) and whether the migration
+// landed.
 func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Duration) bool) (probeRTT time.Duration, ok bool) {
 	if r.cfg.onActiveMigrate != nil {
 		defer func() { r.cfg.onActiveMigrate(ok) }()
@@ -147,7 +147,7 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 		r.dbg("resume: active migrate rejected by rtt gate (probe=%s)", probeRTT)
 		_ = path.Close()
 		r.retireUDP(qconn, newTR, newPC)
-		return 0, false
+		return probeRTT, false
 	}
 
 	if err := path.Switch(); err != nil {

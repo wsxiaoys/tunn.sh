@@ -61,7 +61,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	token := r.token
 	tlsx := r.tlsx
 
-	cands := synthesizeNAT64Candidates(ctx, p.cands)
+	cands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, p.cands))
 
 	// Keep watchPunch(token) active for the full race (reusing any watcher
 	// already armed in learnPeerOpts so PunchPings arriving before raceMode
@@ -442,7 +442,7 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 	// would report an unsettled latency sample and pay an extra RTT recovering
 	// the un-resumable stream. A warm leg resumes in 0-RTT.
 	allow0RTT := cache.hasTicket()
-	offerCands := synthesizeNAT64Candidates(ctx, off.Candidates)
+	offerCands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, off.Candidates))
 	r.spray(ctx, wanCandidates(offerCands), off.Token, r.peerRelayWindow())
 	for _, c := range orderCandidates(offerCands) {
 		timeout, ok := peerRelayTargetTimeout(r.srflx, offerCands, c)

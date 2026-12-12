@@ -868,9 +868,17 @@ func TestAcceptDowngradePolicy(t *testing.T) {
 	}{
 		{"zero cand rejected", directDegradeInfo{rtt: ms(500), lossDegraded: true}, 0, false},
 		{"negative cand rejected", directDegradeInfo{rtt: ms(500)}, -ms(5), false},
-		{"cand at threshold rejected", directDegradeInfo{rtt: ms(800), lossDegraded: true}, DirectDegradeRTTThreshold, false},
+		{"cand at max ceiling rejected", directDegradeInfo{rtt: ms(800), lossDegraded: true}, DirectDowngradeMaxCandRTT, false},
+		{"cand above max ceiling rejected", directDegradeInfo{rtt: ms(2000), lossDegraded: true}, ms(600), false},
 		{"rtt-only 400 to 200 accepted", directDegradeInfo{rtt: ms(400)}, ms(200), true},
-		{"rtt-only 360 to 260 rejected by 2x ratio", directDegradeInfo{rtt: ms(360)}, ms(260), false},
+		{"rtt-only 414 to 233 accepted by 1.5x ratio", directDegradeInfo{rtt: ms(414)}, ms(233), true},
+		{"rtt-only trans-oceanic 533 to 306 accepted", directDegradeInfo{rtt: ms(533)}, ms(306), true},
+		{"rtt-only trans-oceanic 545 to 340 accepted", directDegradeInfo{rtt: ms(545)}, ms(340), true},
+		{"rtt-only trans-oceanic 760 to 311 accepted", directDegradeInfo{rtt: ms(760)}, ms(311), true},
+		{"rtt-only trans-oceanic 1380 to 353 accepted", directDegradeInfo{rtt: ms(1380)}, ms(353), true},
+		{"rtt-only 360 to 260 rejected by 1.5x ratio", directDegradeInfo{rtt: ms(360)}, ms(260), false},
+		{"rtt-only 450 to 350 rejected by 1.5x ratio", directDegradeInfo{rtt: ms(450)}, ms(350), false},
+		{"rtt-only 280 to 200 rejected by min gain", directDegradeInfo{rtt: ms(280)}, ms(200), false},
 		{"rtt-only 250 to 160 rejected by min gain", directDegradeInfo{rtt: ms(250)}, ms(160), false},
 		{"rtt-only 320 to 150 accepted", directDegradeInfo{rtt: ms(320)}, ms(150), true},
 		{"loss-degraded 150 to 20 accepted", directDegradeInfo{rtt: ms(150), lossDegraded: true}, ms(20), true},
@@ -878,6 +886,7 @@ func TestAcceptDowngradePolicy(t *testing.T) {
 		{"loss-degraded 120 to 180 over 150ms rejected", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(180), false},
 		{"loss-degraded 100 to 155 over 150ms rejected", directDegradeInfo{rtt: ms(100), lossDegraded: true}, ms(155), false},
 		{"loss-degraded 350 to 260 accepted", directDegradeInfo{rtt: ms(350), lossDegraded: true}, ms(260), true},
+		{"loss-degraded trans-oceanic 2000 to 337 accepted", directDegradeInfo{rtt: ms(2000), lossDegraded: true}, ms(337), true},
 	}
 	for _, tc := range cases {
 		if got := acceptDowngrade(tc.info, tc.cand); got != tc.want {
@@ -1279,10 +1288,10 @@ func TestUpgradeLoopDirectSoftDegradePrefersPeerRelayAndFallsBackToRelayOnReject
 	})
 
 	t.Run("falls-back-to-relay-on-peer-relay-reject", func(t *testing.T) {
-		// Slow peer relay (~320ms RTT >= DirectDegradeRTTThreshold) is rejected by acceptDowngrade.
+		// Slow peer relay (~520ms RTT >= DirectDowngradeMaxCandRTT) is rejected by acceptDowngrade.
 		runSoftDegradePrefersPeerRelay(t, softDegradeCase{
 			offerName:     "r-slow",
-			peerDelay:     160 * time.Millisecond,
+			peerDelay:     260 * time.Millisecond,
 			wantKind:      "relay",
 			wantKindLabel: "relay fallback",
 			wantTier:      pathRelay,

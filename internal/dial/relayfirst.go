@@ -101,7 +101,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 	token := r.token
 	tlsx := r.tlsx
 
-	cands := synthesizeNAT64Candidates(ctx, p.cands)
+	cands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, p.cands))
 	punchCh, unwatchPunch := r.acquirePunchWatch(token)
 
 	lan := lanHostCandidates(cands)
