@@ -43,6 +43,7 @@ _tunn_dial_probe
 _tunn_dial_start
 _tunn_dial_stop
 _tunn_dial_write
+_tunn_ed25519_generate
 _tunn_netcheck
 _tunn_netiface_set
 _tunn_open_room_agents_blob

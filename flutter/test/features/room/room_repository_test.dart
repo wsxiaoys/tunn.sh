@@ -1,11 +1,11 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 import '../../support/test_doubles.dart';
+import '../../support/test_ssh_key.dart';
 
 void main() {
   group('SecureRoomRepository', () {
@@ -19,7 +19,7 @@ void main() {
       repository = SecureRoomRepository(
         secureStorage,
         kvStore,
-        const Dartssh2SshKeyService(),
+        const TestSshKeyService(),
       );
     });
 
@@ -122,7 +122,7 @@ void main() {
           final reloaded = await SecureRoomRepository(
             secureStorage,
             kvStore,
-            const Dartssh2SshKeyService(),
+            const TestSshKeyService(),
           ).loadCachedRoom();
           expect(reloaded, isNotNull);
           expect(reloaded!.room, 'ab12');

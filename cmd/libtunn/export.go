@@ -189,7 +189,8 @@ func tunn_socks_stop(cAddr *C.char) {
 
 // tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
 // tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_relay_exec,
-// tunn_relay_reset, tunn_open_room_agents_blob or any tunn_socks_* call.
+// tunn_relay_reset, tunn_open_room_agents_blob, tunn_ed25519_generate or any
+// tunn_socks_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
@@ -320,4 +321,19 @@ func tunn_open_room_agents_blob(cBlobJSON, cRoomID, cHostKey, cRecipientSeedB64 
 		cGoString(cBlobJSON), cGoString(cRoomID),
 		cGoString(cHostKey), cGoString(cRecipientSeedB64),
 	))
+}
+
+// tunn_ed25519_generate generates a fresh Ed25519 SSH identity for the Flutter
+// app's room enrollment. cRequest is an optional JSON object
+// {"comment":"...","passphrase":"..."} (NULL, "", "null", or "{}" all mean no
+// comment and no passphrase). Returns:
+//
+//	{"private_key_pem":"...","public_key_openssh":"...","fingerprint_sha256":"..."}   on success
+//	{"error":"..."}                                                                   on failure
+//
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_ed25519_generate
+func tunn_ed25519_generate(cRequest *C.char) *C.char {
+	return C.CString(ed25519Generate(cGoString(cRequest)))
 }

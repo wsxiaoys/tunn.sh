@@ -8,9 +8,9 @@ import 'package:tunn_app/core/native/tunn_native_library.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 
 import '../../support/native_test_helpers.dart';
+import '../../support/test_ssh_key.dart';
 
 class _StubTunnDial implements TunnDial {
   @override
@@ -199,7 +199,7 @@ void main() {
         expect(native, isNotNull);
         expect(native!.dial, isNotNull);
 
-        final keyPem = const Dartssh2SshKeyService().generateEd25519().privateKeyPem;
+        final keyPem = const TestSshKeyService().generateEd25519().privateKeyPem;
         final dial = NativeTunnDial(native.dial!);
         final socket =
             await dial.connect(

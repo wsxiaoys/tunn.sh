@@ -15,7 +15,6 @@ import 'package:tunn_app/features/push/domain/push_keychain_material.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -23,6 +22,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
+import '../../support/test_ssh_key.dart';
 
 class FakePushService implements PushService {
   FakePushService({
@@ -238,7 +238,7 @@ String _sampleEd25519HostKey(List<int> pub32) {
 }
 
 RoomIdentity _realEd25519Identity() {
-  final generated = const Dartssh2SshKeyService().generateEd25519(
+  final generated = const TestSshKeyService().generateEd25519(
     comment: 'tunn-ios',
   );
   return RoomIdentity(
@@ -398,7 +398,7 @@ void main() {
         final repository = SecureRoomRepository(
           secureStorage,
           kvStore,
-          const Dartssh2SshKeyService(),
+          const TestSshKeyService(),
           onClearIdentity: (identity, relay) =>
               pushController.handleClearIdentity(identity, relay),
         );

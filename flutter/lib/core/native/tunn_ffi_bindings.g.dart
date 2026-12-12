@@ -45,6 +45,8 @@ typedef TunnDialStopNative = Void Function(Uint64);
 typedef TunnDialStopDart = void Function(int);
 typedef TunnDialWriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
 typedef TunnDialWriteDart = int Function(int, Pointer<Uint8>, int);
+typedef TunnEd25519GenerateNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnEd25519GenerateDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnNetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnNetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnNetifaceSetNative = Pointer<Utf8> Function(Pointer<Utf8>);
@@ -201,6 +203,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnDialWriteNative, TunnDialWriteDart>('tunn_dial_write');
 
   TunnDialWriteDart? tryLookupTunnDialWrite() => _tryLookup(lookupTunnDialWrite);
+
+  TunnEd25519GenerateDart lookupTunnEd25519Generate() =>
+      _lib.lookupFunction<TunnEd25519GenerateNative, TunnEd25519GenerateDart>('tunn_ed25519_generate');
+
+  TunnEd25519GenerateDart? tryLookupTunnEd25519Generate() => _tryLookup(lookupTunnEd25519Generate);
 
   TunnNetcheckDart lookupTunnNetcheck() =>
       _lib.lookupFunction<TunnNetcheckNative, TunnNetcheckDart>('tunn_netcheck');

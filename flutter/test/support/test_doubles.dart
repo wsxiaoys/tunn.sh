@@ -15,7 +15,6 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/room_agents_codec.dart'
     as agents_codec;
@@ -36,6 +35,8 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
+
+import 'test_ssh_key.dart';
 
 SftpEntry entry(SftpEntryKind kind) =>
     SftpEntry(name: 'x', path: '/x', kind: kind);
@@ -733,7 +734,7 @@ class InMemoryRoomRepository implements RoomRepository {
   @override
   Future<RoomIdentity> createIdentity() async {
     createCount += 1;
-    final generated = const Dartssh2SshKeyService().generateEd25519(
+    final generated = const TestSshKeyService().generateEd25519(
       comment: defaultTargetPlatform == TargetPlatform.iOS
           ? 'tunn-ios'
           : 'tunn-macos',

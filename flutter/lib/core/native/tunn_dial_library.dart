@@ -141,8 +141,8 @@ const String _emptyDialReplyError =
 /// `tunn_dial_write`, `tunn_dial_stop`, `tunn_dial_probe`, `tunn_netcheck`
 /// (the local NAT/edge check), `tunn_ping` (the four-route RTT diagnostic over
 /// the in-process relay client), `tunn_room_info`, `tunn_room_watch_start`,
-/// `tunn_room_watch_stop`, `tunn_relay_exec`, `tunn_relay_reset`, and
-/// `tunn_dial_free`.
+/// `tunn_room_watch_stop`, `tunn_relay_exec`, `tunn_relay_reset`,
+/// `tunn_ed25519_generate`, and `tunn_dial_free`.
 ///
 /// On macOS the engine ships as the `libtunn.dylib` built by `make dial-lib`
 /// and linked into the app bundle; it is loaded there with [DynamicLibrary.open].
@@ -169,6 +169,7 @@ class TunnDialLibrary implements TunnDialBackend {
     this._debugLogClear,
     this._netifaceSet,
     this._openRoomAgentsBlob,
+    this._ed25519Generate,
   });
 
   final TunnDialStartDart _start;
@@ -196,6 +197,7 @@ class TunnDialLibrary implements TunnDialBackend {
   final TunnDebugLogClearDart? _debugLogClear;
   final TunnNetifaceSetDart? _netifaceSet;
   final TunnOpenRoomAgentsBlobDart? _openRoomAgentsBlob;
+  final TunnEd25519GenerateDart? _ed25519Generate;
 
   /// Binds the dial bridge symbols from an already-opened [lib] using the
   /// shared [free] function pointer. Returns null when any required symbol is
@@ -220,6 +222,7 @@ class TunnDialLibrary implements TunnDialBackend {
         debugLogClear: bindings.tryLookupTunnDebugLogClear(),
         netifaceSet: bindings.tryLookupTunnNetifaceSet(),
         openRoomAgentsBlob: bindings.tryLookupTunnOpenRoomAgentsBlob(),
+        ed25519Generate: bindings.tryLookupTunnEd25519Generate(),
       );
     } catch (_) {
       return null;
@@ -305,6 +308,17 @@ class TunnDialLibrary implements TunnDialBackend {
 
   @override
   String netcheck(String relay) => _stringCall(_netcheck, relay);
+
+  /// Generates an Ed25519 SSH identity via `tunn_ed25519_generate` and returns
+  /// its raw JSON reply (`{"private_key_pem":...,"public_key_openssh":...,
+  /// "fingerprint_sha256":...}` on success or `{"error":...}` on failure).
+  String ed25519Generate(String requestJson) {
+    final fn = _ed25519Generate;
+    if (fn == null) {
+      return '{"error":"tunn_ed25519_generate is not exported by this engine build"}';
+    }
+    return _stringCall(fn, requestJson);
+  }
 
   @override
   String roomInfo({
@@ -507,17 +521,15 @@ class TunnDialLibrary implements TunnDialBackend {
 
   /// Calls a `char* f(char*)` export, copying the returned string and freeing
   /// both it and the argument.
-  String _stringCall(TunnNetcheckDart fn, String arg) {
-    final argC = arg.toNativeUtf8();
-    try {
+  String _stringCall(Pointer<Utf8> Function(Pointer<Utf8>) fn, String arg) {
+    return using((Arena arena) {
+      final argC = arg.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
         fn(argC),
         _free,
         emptyError: _emptyDialReplyError,
       );
-    } finally {
-      malloc.free(argC);
-    }
+    });
   }
 }
 

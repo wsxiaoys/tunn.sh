@@ -5,7 +5,6 @@ import 'dart:io';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
@@ -13,6 +12,7 @@ import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 import '../../../support/test_doubles.dart';
+import '../../../support/test_ssh_key.dart';
 
 Uint8List _hex(String s) => Uint8List.fromList([
   for (var i = 0; i < s.length; i += 2)
@@ -42,7 +42,7 @@ RoomIdentity _identityFromSeedAndPublicKey(
 }
 
 RoomIdentity _generateIdentity() {
-  final generated = const Dartssh2SshKeyService().generateEd25519();
+  final generated = const TestSshKeyService().generateEd25519();
   return RoomIdentity(
     privateKeyPem: generated.privateKeyPem,
     publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
