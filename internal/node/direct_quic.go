@@ -3,19 +3,89 @@ package node
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
 	"math/big"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/proto"
 )
+
+const (
+	hkdfInfoStatelessReset = "tunn.sh/quic/stateless-reset/v1"
+	hkdfInfoTokenGenerator = "tunn.sh/quic/token-generator/v1"
+)
+
+// deriveQUICKeys derives deterministic 32-byte QUIC StatelessResetKey and
+// TokenGeneratorKey values from the node's persistent ed25519 host key seed
+// via HKDF-SHA256, so a node restart can still send valid stateless resets for
+// pre-restart connections and decrypt prior address-validation tokens.
+func deriveQUICKeys(hostPriv ed25519.PrivateKey) (quic.StatelessResetKey, quic.TokenGeneratorKey, error) {
+	var (
+		resetKey quic.StatelessResetKey
+		tokenKey quic.TokenGeneratorKey
+	)
+	seed := hostPriv.Seed()
+	rk, err := hkdf.Key(sha256.New, seed, nil, hkdfInfoStatelessReset, len(resetKey))
+	if err != nil {
+		return resetKey, tokenKey, err
+	}
+	copy(resetKey[:], rk)
+	tk, err := hkdf.Key(sha256.New, seed, nil, hkdfInfoTokenGenerator, len(tokenKey))
+	if err != nil {
+		return resetKey, tokenKey, err
+	}
+	copy(tokenKey[:], tk)
+	return resetKey, tokenKey, nil
+}
+
+type unauthReleaseKey struct{}
+
+// acquireUnauthSlot reserves one unauthenticated handshake slot on d (bounded
+// by maxUnauthHandshakes) and attaches an idempotent release function to ctx,
+// automatically releasing via context.AfterFunc when the connection closes or
+// fails before authentication completes.
+func (d *directLink) acquireUnauthSlot(ctx context.Context) (context.Context, error) {
+	d.mu.Lock()
+	limit := d.maxUnauthHandshakes
+	d.mu.Unlock()
+	if limit <= 0 {
+		limit = defaultMaxUnauthHandshakes
+	}
+	for {
+		cur := d.unauthHandshakes.Load()
+		if cur >= int64(limit) {
+			return nil, errors.New("direct: too many unauthenticated handshakes")
+		}
+		if d.unauthHandshakes.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			d.unauthHandshakes.Add(-1)
+		})
+	}
+	context.AfterFunc(ctx, release)
+	return context.WithValue(ctx, unauthReleaseKey{}, release), nil
+}
+
+func releaseUnauthSlot(ctx context.Context) {
+	if fn, ok := ctx.Value(unauthReleaseKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
 
 // startQUIC mints a TLS 1.3 certificate from the node's ed25519 host key and
 // starts a QUIC listener on the demultiplexed QUIC view of the shared socket.
@@ -89,8 +159,33 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 			return nil, errors.New("direct: unknown or missing punch token in SNI")
 		},
 	}
+	resetKey, tokenKey, err := deriveQUICKeys(d.srv.hostPriv)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if d.verifyLimiter == nil {
+		d.verifyLimiter = rate.NewLimiter(defaultVerifyRate, defaultVerifyBurst)
+	}
+	d.mu.Unlock()
 	qconf := quicListenerConfig()
-	d.quicTr = &quic.Transport{Conn: pc}
+	d.quicTr = &quic.Transport{
+		Conn:              pc,
+		StatelessResetKey: &resetKey,
+		TokenGeneratorKey: &tokenKey,
+		VerifySourceAddress: func(_ net.Addr) bool {
+			d.mu.Lock()
+			lim := d.verifyLimiter
+			d.mu.Unlock()
+			if lim == nil {
+				return false
+			}
+			return !lim.Allow()
+		},
+		ConnContext: func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
+			return d.acquireUnauthSlot(ctx)
+		},
+	}
 	// ListenEarly (with Allow0RTT on qconf) lets a repeat caller resume and send
 	// its first byte in 0-RTT; Accept still returns an ordinary *quic.Conn, and
 	// a 1-RTT connection is served exactly as before.
@@ -142,7 +237,10 @@ func (d *directLink) acceptQUIC(ctx context.Context) {
 // would let a half-open or losing candidate burn the token and reject every
 // working candidate.
 func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
-	defer func() { _ = conn.CloseWithError(0, "") }()
+	defer func() {
+		releaseUnauthSlot(conn.Context())
+		_ = conn.CloseWithError(0, "")
+	}()
 	state := conn.ConnectionState()
 	tok, flags, ok := proto.ParseDirectSNI(state.TLS.ServerName)
 	ticketOnly := false
@@ -172,6 +270,10 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 		} else if d.validLANToken(tok, conn.RemoteAddr()) {
 			d.signalPunch(tok)
 		} else if slot, side, ok := d.relays.match(tok); ok {
+			// Release the unauthenticated handshake slot once authentication
+			// succeeds so established peer-relay legs do not consume handshake
+			// capacity.
+			releaseUnauthSlot(conn.Context())
 			// A peer-relay leg (the caller A, or the target B): the SNI
 			// carried its token and flags and there is no stream preface. R
 			// pairs the two legs and splices them, answering each with the
@@ -183,6 +285,9 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 			return
 		}
 	}
+	// Authentication succeeded: release the unauthenticated handshake slot
+	// before serving the live session.
+	releaseUnauthSlot(conn.Context())
 	_ = stream.SetDeadline(time.Time{})
 	qc := &quicStreamConn{Stream: stream, conn: conn}
 	switch {

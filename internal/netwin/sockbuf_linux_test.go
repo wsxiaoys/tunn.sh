@@ -67,6 +67,27 @@ func TestSetSockBufForceFallbackDeterministic(t *testing.T) {
 	}
 }
 
+// On Linux, TuneUDPBuffers must read back SO_RCVBUF/SO_SNDBUF after setsockopt
+// and return the actual kernel-granted size (raw / 2) rather than blindly
+// reporting the 7 MiB target when the kernel silently clamped it to rmem_max.
+func TestTuneUDPBuffersLinuxReadbackMatchesKernel(t *testing.T) {
+	t.Parallel()
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+
+	rcv, snd := TuneUDPBuffers(uc)
+	rawRcv, rawSnd := rawSockBufs(t, uc)
+	if wantRcv := rawRcv / readbackFactor; rcv != wantRcv {
+		t.Errorf("TuneUDPBuffers rcv = %d, want %d (raw SO_RCVBUF=%d / %d)", rcv, wantRcv, rawRcv, readbackFactor)
+	}
+	if wantSnd := rawSnd / readbackFactor; snd != wantSnd {
+		t.Errorf("TuneUDPBuffers snd = %d, want %d (raw SO_SNDBUF=%d / %d)", snd, wantSnd, rawSnd, readbackFactor)
+	}
+}
+
 // withUDPFD runs fn with the socket's file descriptor. The descriptor is only
 // valid for the duration of the callback (RawConn.Control's contract).
 func withUDPFD(uc *net.UDPConn, fn func(fd int)) error {

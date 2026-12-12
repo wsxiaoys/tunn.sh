@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -55,6 +56,7 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 	r.token = newToken()
 	r.tlsx = nil
 	r.resumeMode = false
+	defer r.clearPendingPunch()
 
 	p, perr := r.learn(ctx)
 	if perr == nil {
@@ -415,10 +417,26 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 			}
 		}
 	}
+	// Register a punch watcher before pch.Exchange on EVERY path (cold, warm,
+	// or upgrade/learnNoEarly) so incoming node PunchPings arriving while
+	// PunchResp is still in flight are immediately answered with PunchPong in
+	// readNonQUIC and buffered for earlyDirectRace or the subsequent race to
+	// consume as dynamic prflx candidates.
+	var (
+		punchCh        <-chan net.Addr
+		punchUnwatch   func()
+		punchHandedOff bool
+	)
+	if r.token != "" {
+		punchCh, punchUnwatch = r.watchPunchCleanup(r.token)
+		defer func() {
+			if !punchHandedOff && punchUnwatch != nil {
+				punchUnwatch()
+			}
+		}()
+	}
 	var earlyCh chan *winner
 	if hit {
-		seen := r.watchPunch(r.token)
-		defer r.unwatchPunch(r.token)
 		// Only WAN candidates (srflx and public-unicast host) need a spray to
 		// open the caller's NAT pinhole / IPv6 stateful firewall; non-public
 		// LAN host candidates are reachable without one.
@@ -431,7 +449,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		defer ecancel()
 		earlyFlags := r.directFlags()
 		go func() {
-			earlyCh <- r.earlyDirectRaceFlags(ectx, cached.cands, cached.hostPub, r.token, earlyFlags, seen)
+			earlyCh <- r.earlyDirectRaceFlags(ectx, cached.cands, cached.hostPub, r.token, earlyFlags, punchCh)
 		}()
 	}
 
@@ -620,6 +638,10 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	p.wan = wanDirectUsable(filterHairpinCandidates(res.resp.Candidates, srflx, r.noHairpin.Load()), srflx, symmetric)
 	if cache != nil {
 		cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+	}
+	if punchCh != nil {
+		r.setPendingPunch(r.token, punchCh, punchUnwatch)
+		punchHandedOff = true
 	}
 	return p, nil
 }
