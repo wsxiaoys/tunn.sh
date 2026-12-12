@@ -18,6 +18,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:vt/vt.dart';
@@ -186,19 +187,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Viewer closed and returned to Files panel; dismiss the panel to return
-      // to the terminal where the floating window starts tucked into the slim
-      // edge handle.
+      // Viewer and Files panel both closed, landing directly on the terminal
+      // where the floating window starts tucked into the slim edge handle.
       expect(find.byType(TerminalFileViewer), findsNothing);
-      expect(find.byType(TerminalFilesPanel), findsOneWidget);
-      await tester.tap(
-        find.descendant(
-          of: find.byType(TerminalFilesPanel),
-          matching: find.byTooltip('Close'),
-        ),
-      );
-      await tester.pumpAndSettle();
-
       expect(find.byType(TerminalFilesPanel), findsNothing);
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
       expect(find.byKey(TerminalFloatingDock.cardKey), findsNothing);
@@ -1112,23 +1103,14 @@ void main() {
       await tester.pump();
       expect(diffScroll.pixels, closeTo(140, 1));
 
-      // Tap Float window -> returns to Files panel.
+      // Tap Float window -> closes both diff viewer and Files panel, landing
+      // directly on the terminal with the floating diff tucked into the edge
+      // handle; tap handle to expand PiP card showing DIFF badge and lines.
       await tester.tap(
         find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
       );
       await tester.pumpAndSettle();
       expect(find.byType(TerminalDiffView), findsNothing);
-      expect(find.byType(TerminalFilesPanel), findsOneWidget);
-
-      // Dismiss Files panel -> floating diff starts tucked into edge handle;
-      // tap handle to expand PiP card showing DIFF badge and diff lines.
-      await tester.tap(
-        find.descendant(
-          of: find.byType(TerminalFilesPanel),
-          matching: find.byTooltip('Close'),
-        ),
-      );
-      await tester.pumpAndSettle();
       expect(find.byType(TerminalFilesPanel), findsNothing);
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
       await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
@@ -1297,6 +1279,195 @@ void main() {
       );
       expect(env.workspace.floatingWindows.tucked, isTrue);
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'floating a file from phone Files bottom sheet dismisses panel immediately mid-shrink',
+    (tester) async {
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        home: '/home/u',
+        tree: {
+          '/home/u/repo': [_file('/home/u/repo/README.md', 'README.md')],
+        },
+        files: {
+          '/home/u/repo/README.md': Uint8List.fromList(
+            utf8.encode('# Readme\n\nBody text\n'),
+          ),
+        },
+      );
+      final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u/repo');
+      await pumpPage(tester, sessions: {'node-a': aux});
+
+      await tester.tap(find.byTooltip('Files'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFilesPanel), findsOneWidget);
+
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey('terminal-file-viewer-minimize')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      // Mid-shrink animation: Files panel is already dismissed so the viewer
+      // shrinks directly onto the terminal.
+      expect(
+        find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey),
+        findsOneWidget,
+      );
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFileViewer), findsNothing);
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'floating a diff from Files Changes tab dismisses panel immediately mid-shrink',
+    (tester) async {
+      const repo = '/home/u/repo';
+      const change = GitChange(x: ' ', y: 'M', path: 'lib/app.dart');
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        home: '/home/u',
+        tree: {repo: []},
+        files: {},
+      );
+      final aux = _AuxTerminalSession(
+        sftp: sftp,
+        cwd: repo,
+        execResults: {
+          statusCmd(repo): const ExecOutput(
+            stdout: '$repo\u0000## main\u0000 M lib/app.dart\u0000',
+            stderr: '',
+            exitCode: 0,
+          ),
+          diffCmd(repo, change, staged: false): const ExecOutput(
+            stdout: '@@ -1 +1 @@\n-old\n+new\n',
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+      );
+      await pumpPage(tester, sessions: {'node-a': aux});
+
+      await tester.tap(find.byTooltip('Files'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Changes'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('app.dart'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalDiffView), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(
+        find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey),
+        findsOneWidget,
+      );
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalDiffView), findsNothing);
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'floating a file from wide-screen Files drawer dismisses the drawer immediately',
+    (tester) async {
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        home: '/home/u',
+        tree: {
+          '/home/u/repo': [_file('/home/u/repo/README.md', 'README.md')],
+        },
+        files: {
+          '/home/u/repo/README.md': Uint8List.fromList(
+            utf8.encode('# Wide Screen Readme\n'),
+          ),
+        },
+      );
+      final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u/repo');
+      await pumpPage(
+        tester,
+        sessions: {'node-a': aux},
+        size: const Size(900, 720),
+      );
+
+      await tester.tap(find.byTooltip('Files'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFilesPanel), findsOneWidget);
+
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey('terminal-file-viewer-minimize')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(
+        find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey),
+        findsOneWidget,
+      );
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFileViewer), findsNothing);
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'normal Back button from a file viewer opened from Files panel still returns to Files panel',
+    (tester) async {
+      final sftp = FakeSftpSession(
+        listMissingAsEmpty: true,
+        throwOnMissingFile: true,
+        home: '/home/u',
+        tree: {
+          '/home/u/repo': [_file('/home/u/repo/README.md', 'README.md')],
+        },
+        files: {
+          '/home/u/repo/README.md': Uint8List.fromList(
+            utf8.encode('# Readme\n'),
+          ),
+        },
+      );
+      final aux = _AuxTerminalSession(sftp: sftp, cwd: '/home/u/repo');
+      await pumpPage(tester, sessions: {'node-a': aux});
+
+      await tester.tap(find.byTooltip('Files'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalFileViewer), findsNothing);
+      expect(find.byType(TerminalFilesPanel), findsOneWidget);
+      expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsNothing);
     },
   );
 }

@@ -159,7 +159,8 @@ class TerminalFilesPanel extends StatefulWidget {
   onCommentsChanged;
 
   /// Minimizes a standalone file or diff viewer opened from this panel into an
-  /// edge-docked floating window.
+  /// edge-docked floating window and dismisses the panel to reveal the
+  /// terminal.
   final ValueChanged<TerminalFloatingItem>? onFloatItem;
 
   /// Resolves the floating dock target alignment for shrink-to-float viewer
@@ -210,6 +211,28 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
 
   void _close() => Navigator.maybeOf(context)?.maybePop();
 
+  ValueChanged<TerminalFloatingItem>? _floatItemHandler() {
+    final onFloatItem = widget.onFloatItem;
+    if (onFloatItem == null) {
+      return null;
+    }
+    final panelRoute = ModalRoute.of(context);
+    final navigator = Navigator.maybeOf(context);
+    return (item) {
+      onFloatItem(item);
+      // Remove the underlying panel route synchronously while the full-screen
+      // viewer still covers the viewport, so the viewer's shrink-to-dock
+      // animation lands directly on the terminal without a second sheet-close
+      // transition.
+      if (navigator != null &&
+          panelRoute != null &&
+          panelRoute.isActive &&
+          !panelRoute.isFirst) {
+        navigator.removeRoute(panelRoute);
+      }
+    };
+  }
+
   Future<void> _openFile(String path) async {
     final inserted = await showTerminalFileViewer(
       context: context,
@@ -226,7 +249,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
               TerminalFloatingItem.idFor(path),
               comments,
             ),
-      onFloatItem: widget.onFloatItem,
+      onFloatItem: _floatItemHandler(),
       floatTargetAlignment: widget.floatTargetAlignment,
     );
     if (inserted && mounted) {
@@ -268,7 +291,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
               TerminalFloatingItem.idForDiff(fullPath, staged: staged),
               comments,
             ),
-      onFloatItem: widget.onFloatItem,
+      onFloatItem: _floatItemHandler(),
       floatTargetAlignment: widget.floatTargetAlignment,
     );
     if (inserted && mounted) {

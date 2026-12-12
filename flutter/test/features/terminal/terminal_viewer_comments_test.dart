@@ -838,14 +838,12 @@ Specific detail sentence here.
         await addFileLineComment(tester, 2, 'Rename a');
         await addFileLineComment(tester, 3, 'Rename b');
 
-        // Float file viewer.
+        // Float file viewer -> dismisses Files panel automatically.
         await tester.tap(
           find.byKey(const ValueKey('terminal-file-viewer-minimize')),
         );
         await tester.pumpAndSettle();
-
-        // Dismiss Files panel to inspect floating dock.
-        await closeFilesPanel(tester);
+        expect(find.byType(TerminalFilesPanel), findsNothing);
 
         // Expand edge handle -> PiP card displays comment count badge "2".
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
@@ -948,10 +946,9 @@ Specific detail sentence here.
           find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
         );
         await tester.pumpAndSettle();
+        expect(find.byType(TerminalFilesPanel), findsNothing);
 
-        // Dismiss Files panel, expand dock -> verify PiP comment badge "1".
-        await closeFilesPanel(tester);
-
+        // Expand dock -> verify PiP comment badge "1".
         await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
         await tester.pumpAndSettle();
 
@@ -1028,8 +1025,11 @@ Specific detail sentence here.
           find.byKey(const ValueKey('terminal-file-viewer-minimize')),
         );
         await tester.pumpAndSettle();
+        expect(find.byType(TerminalFilesPanel), findsNothing);
 
-        // Also float lib/app.dart diff with 1 comment.
+        // Reopen Files panel and also float lib/app.dart diff with 1 comment.
+        await tester.tap(find.byTooltip('Files'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('Changes'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('app.dart'));
@@ -1043,9 +1043,7 @@ Specific detail sentence here.
           find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
         );
         await tester.pumpAndSettle();
-
-        // Close Files panel.
-        await closeFilesPanel(tester);
+        expect(find.byType(TerminalFilesPanel), findsNothing);
 
         final fileItemId = TerminalFloatingItem.idFor('$_testRepo/main.dart');
         final diffItemId = TerminalFloatingItem.idForDiff(
