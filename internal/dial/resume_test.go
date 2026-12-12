@@ -191,7 +191,6 @@ func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.
 
 	out := &bufWriter{}
 	cfg.Relay, cfg.Target, cfg.Port = "relay", "gpu.tunn", "22"
-	cfg.SSH = []string{"false"}
 	cfg.CacheDir, cfg.StunPrimary = t.TempDir(), "off"
 	cfg.Stdout, cfg.Log = out, io.Discard
 	cfg.learnPeer = resumePeerSeam(key, node.port, true)
@@ -290,7 +289,7 @@ func TestRunResumeDisabled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("raw\n"), Stdout: &out, Log: io.Discard,
 		HeadStart:    3 * time.Second,
@@ -582,7 +581,7 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
 			done <- Run(ctx, Config{
-				Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+				Relay: "relay", Target: "gpu.tunn", Port: "22",
 				CacheDir: t.TempDir(), StunPrimary: "off",
 				Stdin: pr, Stdout: out, Log: io.Discard,
 				HeadStart:      10 * time.Millisecond,

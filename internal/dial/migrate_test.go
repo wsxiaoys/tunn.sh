@@ -122,7 +122,7 @@ func TestActiveMigrateDirectSuccess(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:            3 * time.Second,
@@ -248,7 +248,7 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:            3 * time.Second,
@@ -365,7 +365,7 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:    10 * time.Millisecond,

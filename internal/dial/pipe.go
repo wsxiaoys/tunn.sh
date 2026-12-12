@@ -1,7 +1,6 @@
 package dial
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -332,54 +331,4 @@ func (p *quicPipe) Close() error {
 	err := p.st.Close()
 	_ = p.conn.CloseWithError(0, "")
 	return err
-}
-
-// relayPipe is the `ssh -W` fallback: the process's stdout is the read side and
-// its stdin the write side. br is a buffered reader so the readiness peek's
-// bytes are not lost (io.Copy emits them first). rd is the raw stdout, so the
-// resume engine's handshake deadline can be set on the child's pipe; it is an
-// explicit os.Pipe read end (not cmd.StdoutPipe) so the child's reaper never
-// closes it, and Close closes it here.
-type relayPipe struct {
-	br     *bufio.Reader
-	w      io.WriteCloser
-	rd     io.ReadCloser
-	proc   *process
-	waited <-chan struct{}
-}
-
-func (p *relayPipe) Read(b []byte) (int, error)  { return p.br.Read(b) }
-func (p *relayPipe) Write(b []byte) (int, error) { return p.w.Write(b) }
-func (p *relayPipe) CloseWrite() error           { return p.w.Close() }
-func (p *relayPipe) Close() error {
-	err := p.w.Close()
-	if p.proc != nil {
-		p.proc.Kill()
-	}
-	if p.rd != nil {
-		_ = p.rd.Close()
-	}
-	return err
-}
-
-// SetDeadline forwards the resume handshake deadline to the ssh child's pipes,
-// so a relay that accepts the connection but never speaks does not stall the
-// handshake until the OS gives up.
-func (p *relayPipe) SetDeadline(t time.Time) error {
-	_ = p.SetReadDeadline(t)
-	return p.SetWriteDeadline(t)
-}
-
-func (p *relayPipe) SetReadDeadline(t time.Time) error {
-	if d, ok := p.rd.(interface{ SetReadDeadline(time.Time) error }); ok {
-		return d.SetReadDeadline(t)
-	}
-	return nil
-}
-
-func (p *relayPipe) SetWriteDeadline(t time.Time) error {
-	if d, ok := p.w.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		return d.SetWriteDeadline(t)
-	}
-	return nil
 }

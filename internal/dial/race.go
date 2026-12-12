@@ -338,6 +338,10 @@ type peerRelayResp struct {
 // delivers the answer on out. It offers the caller's own candidates so the
 // server can rank relays by proximity and R can spray its probes back.
 func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, cands []proto.Candidate) {
+	if r.transport == nil {
+		out <- peerRelayResp{err: errors.New("no relay transport")}
+		return
+	}
 	req := proto.RelayReq{Version: 1, Candidates: cands}
 	resp, err := r.transport.Relay(ctx, req)
 	out <- peerRelayResp{resp: resp, err: err}

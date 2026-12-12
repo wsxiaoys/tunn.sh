@@ -41,7 +41,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -98,13 +97,8 @@ const (
 	// rttReportTimeout bounds how long a 0-RTT winner waits for its handshake
 	// to settle before the route's RTT is published (see dialWinner); past it
 	// the route is reported by the next race instead of a stale sample.
-	rttReportTimeout  = 10 * time.Second
-	punchTimeout      = 8 * time.Second // the punch signaling exchange (ssh)
-	relayStartTimeout = 8 * time.Second // the relay's first byte (readiness)
-	// relayStderrGrace bounds how long DialRelay waits for the `ssh -W` child
-	// to flush its stderr (the relay's refusal line) after a failed readiness
-	// peek, so a definitive server error is surfaced instead of a bare EOF.
-	relayStderrGrace = 2 * time.Second
+	rttReportTimeout = 10 * time.Second
+	punchTimeout     = 8 * time.Second // the punch signaling exchange (ssh)
 	// stunGatherTimeout bounds the caller's STUN gather so a slow or
 	// unreachable STUN server never delays the LAN race for long: the caller
 	// punches with whatever mapping (if any) it has by then.
@@ -144,14 +138,13 @@ type ReconnectStatus struct {
 
 // Config configures one `tunn dial` run.
 type Config struct {
-	Relay         string   // relay ssh host (or host:port): "tunn.sh"
-	Target        string   // the node as ProxyCommand named it: "gpu.tunn"
-	Port          string   // inner ssh port (default "22")
-	SSH           []string // ssh command prefix (TUNN_SSH), default ["ssh"]
-	CacheDir      string   // ControlMaster socket + default cache (TUNN_CACHE)
-	StateDir      string   // sync lock/stamp dir (TUNN_STATE); "" derives the default
-	StunPrimary   string   // STUN mapping server (TUNN_STUN); "" derives, "off" disables
-	StunSecondary string   // second STUN server for symmetric-NAT detection
+	Relay         string // relay ssh host (or host:port): "tunn.sh"
+	Target        string // the node as ProxyCommand named it: "gpu.tunn"
+	Port          string // inner ssh port (default "22")
+	CacheDir      string // default cache dir (TUNN_CACHE)
+	StateDir      string // state dir (TUNN_STATE); "" derives the default
+	StunPrimary   string // STUN mapping server (TUNN_STUN); "" derives, "off" disables
+	StunSecondary string // second STUN server for symmetric-NAT detection
 	// NATCachePath overrides the interface-fingerprinted NAT cache file ("" =
 	// $TUNN_CACHE/nat.json, falling back to $XDG_CACHE_HOME/tunn.sh or
 	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
@@ -222,10 +215,14 @@ type Config struct {
 	// an empty non-nil slice disables cold-start retries).
 	ColdStartBackoff []time.Duration
 
-	// RelayTransport overrides the relay-side transport. Nil selects the
-	// desktop default (stock ssh, sshCLI); the embedded app bridge sets an
-	// in-process golang.org/x/crypto/ssh transport (RelayClient) instead.
+	// RelayTransport provides the relay-side signaling and fallback transport.
+	// Required: desktop callers pass internal/dialcli.NewTransport(...), and
+	// embedded callers pass NewRelayClient(...).
 	RelayTransport RelayTransport
+
+	// OnSync, when non-nil, is called after a successful relay punch so the
+	// desktop CLI can trigger a best-effort background refresh (`tunn _sync`).
+	OnSync func()
 
 	// Room optionally names the room for passive mDNS LAN discovery when the
 	// relay is unreachable (fallback: TUNN_ROOM env, then $StateDir/daemon.json).
@@ -266,7 +263,6 @@ type Config struct {
 	learnPeer       func(ctx context.Context) (peer, error)
 	startRelayFn    func(ctx context.Context, ch chan<- *winner)
 	hasPublicV6     func() bool
-	signal          *signalClient
 	mdnsTransports  []mdns.Transport
 	now             func() time.Time
 	newTimer        func(time.Duration) (<-chan time.Time, func() bool)
@@ -309,20 +305,16 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
-	if isRelayTarget(cfg) {
-		return dialRelayHost(ctx, cfg, cfg.Port)
+	if cfg.RelayTransport == nil && (cfg.learnPeer == nil || cfg.startRelayFn == nil) {
+		return errors.New("tunn.sh: RelayTransport is required")
 	}
 	port := cfg.Port
 	if port == "" {
 		port = "22"
 	}
-	tr := cfg.RelayTransport
-	if tr == nil {
-		tr = newSSHCLI(cfg, port)
-	}
 	r := &runner{
 		cfg:          cfg,
-		transport:    tr,
+		transport:    cfg.RelayTransport,
 		port:         port,
 		upgradeKick:  make(chan struct{}, 1),
 		degradeWake:  make(chan struct{}, 1),
@@ -515,15 +507,6 @@ type attempt struct {
 	cancel context.CancelFunc
 	w      atomic.Pointer[winner]
 	quic   atomic.Pointer[quic.Conn]
-}
-
-// process wraps an *exec.Cmd so the attempt can kill it without a raw pointer.
-type process struct{ cmd *exec.Cmd }
-
-func (p *process) Kill() {
-	if p != nil && p.cmd != nil && p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
-	}
 }
 
 // debugEnabled is a process-wide dynamic debug switch (controlled via SetDebug)

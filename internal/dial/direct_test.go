@@ -329,7 +329,7 @@ func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
 		Stdin: strings.NewReader("wan\n"), Stdout: &out, Log: io.Discard,
 		newSocket: func() (net.PacketConn, error) { return callerPC, nil },
@@ -358,17 +358,17 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
 	impostorKey := testHostKey(t) // a key the node does NOT have
 	resp := punchRespJSON(authKeyLine(t, impostorKey), "host", "127.0.0.1", node.port)
-	ssh, log, sig := writeFakeSSH(t, resp, true)
+	tr := &fakeRelayTransport{punchResp: resp, relayBanner: true}
 
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		SSH: []string{"/bin/sh", ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
-		HeadStart: 50 * time.Millisecond,
-		signal:    sig,
+		HeadStart:      50 * time.Millisecond,
+		RelayTransport: tr,
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -376,8 +376,8 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 	if !strings.Contains(out.String(), "SSH-2.0-fake") {
 		t.Fatalf("expected the relay fallback, got %q", out.String())
 	}
-	if l := readLog(t, log); !strings.Contains(l, "-W") {
-		t.Errorf("the relay fallback did not run; invocations:\n%s", l)
+	if tr.relayDialed.Load() == 0 {
+		t.Errorf("the relay fallback did not run")
 	}
 }
 

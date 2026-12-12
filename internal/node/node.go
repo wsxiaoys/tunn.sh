@@ -33,6 +33,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/ssh443/sshresolve"
 	"tunn.sh/internal/stun"
 )
 
@@ -541,7 +542,7 @@ func CheckIdentity(cfg Config) error {
 	if host == "" {
 		return nil
 	}
-	return ssh443.CheckIdentity(ssh443.ResolveIdentity(cfg.SSH, host, port))
+	return ssh443.CheckIdentity(sshresolve.ResolveIdentity(cfg.SSH, host, port))
 }
 
 // RelayHost is the relay's ssh host (no port) from a "host[:port]" server

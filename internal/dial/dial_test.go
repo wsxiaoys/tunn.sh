@@ -1,17 +1,12 @@
 package dial
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -22,97 +17,23 @@ import (
 	"tunn.sh/internal/stun"
 )
 
-// writeFakeSSH writes a stand-in `ssh` (for `-W` relay fallback) and builds an
-// isolated signalClient backed by an in-process signal proxy that answers
-// `punch` with punchResp and logs every invocation.
-func writeFakeSSH(t *testing.T, punchResp string, relayBanner bool) (ssh, log string, sig *signalClient) {
-	t.Helper()
-	rtDir := shortTempDir(t, "sigrt")
-	dir := t.TempDir()
-	ssh = filepath.Join(dir, "ssh")
-	log = filepath.Join(dir, "log")
-	body := "#!/bin/sh\n" +
-		"echo \"$@\" >> " + shQuote(log) + "\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = -W ]; then\n"
-	if relayBanner {
-		body += "    printf 'SSH-2.0-fake\\r\\n'\n    cat\n    exit 0\n"
-	}
-	body += "    exit 1\n  fi\ndone\nexit 1\n"
-	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	sig = &signalClient{
-		runtimeDir: rtDir,
-		spawnFn: func(relay, sock string) error {
-			ln, err := net.Listen("unix", sock)
-			if err != nil {
-				return err
-			}
-			upLocal, upRemote := net.Pipe()
-			t.Cleanup(func() {
-				_ = upRemote.Close()
-				_ = ln.Close()
-			})
-			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
-			go func() {
-				br := bufio.NewReader(upRemote)
-				for {
-					var req proto.SignalReq
-					if err := proto.ReadSignalReq(br, &req); err != nil {
-						return
-					}
-					f, _ := os.OpenFile(log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-					if f != nil {
-						_, _ = fmt.Fprintf(f, "signal %s %s\n", req.Op, req.Target)
-						_ = f.Close()
-					}
-					if req.Op == proto.SignalOpPunch {
-						_ = proto.WriteSignalResp(upRemote, proto.SignalResp{
-							ID:      req.ID,
-							OK:      true,
-							Payload: json.RawMessage(punchResp),
-						})
-						continue
-					}
-					_ = proto.WriteSignalResp(upRemote, proto.SignalResp{
-						ID:    req.ID,
-						OK:    false,
-						Error: "unsupported op in fake ssh",
-					})
-				}
-			}()
-			return nil
-		},
-	}
-	return ssh, log, sig
-}
-
-func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-
-func readLog(t *testing.T, path string) string {
-	t.Helper()
-	b, _ := os.ReadFile(path)
-	return string(b)
-}
-
 // TestRunDirect proves the direct leg wins over QUIC: with a candidate serving
 // the rung-2 preface, the bytes are echoed back over the QUIC stream and the
-// relay `ssh -W` is never invoked (zero relay bytes).
+// relay fallback is never invoked (zero relay bytes).
 func TestRunDirect(t *testing.T) {
 	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
 	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", node.port)
-	ssh, log, sig := writeFakeSSH(t, resp, true)
+	tr := &fakeRelayTransport{punchResp: resp, relayBanner: true}
 
 	var out bytes.Buffer
 	start := time.Now()
 	err := Run(context.Background(), Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		SSH: []string{"/bin/sh", ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
-		HeadStart: 3 * time.Second,
-		signal:    sig,
+		HeadStart:      3 * time.Second,
+		RelayTransport: tr,
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -123,28 +44,28 @@ func TestRunDirect(t *testing.T) {
 	if d := time.Since(start); d >= time.Second {
 		t.Errorf("direct link took %s; it should not wait for the relay", d)
 	}
-	if l := readLog(t, log); strings.Contains(l, "-W") {
-		t.Errorf("the relay fallback ran on a direct link; invocations:\n%s", l)
+	if tr.relayDialed.Load() != 0 {
+		t.Errorf("the relay fallback ran %d time(s) on a direct link", tr.relayDialed.Load())
 	}
 }
 
 // TestRunFallback proves an unreachable candidate falls back to the relay: the
-// `ssh -W` leg is used and the node's banner plus the echoed bytes come back.
+// relay leg is used and the node's banner plus the echoed bytes come back.
 func TestRunFallback(t *testing.T) {
 	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
 	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", 1) // an unreachable port
-	ssh, log, sig := writeFakeSSH(t, resp, true)
+	tr := &fakeRelayTransport{punchResp: resp, relayBanner: true}
 
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		SSH: []string{"/bin/sh", ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
-		HeadStart: 50 * time.Millisecond,
-		signal:    sig,
+		HeadStart:      50 * time.Millisecond,
+		RelayTransport: tr,
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -152,8 +73,8 @@ func TestRunFallback(t *testing.T) {
 	if !strings.Contains(out.String(), "SSH-2.0-fake") || !strings.Contains(out.String(), "hello\n") {
 		t.Fatalf("relay output = %q", out.String())
 	}
-	if l := readLog(t, log); !strings.Contains(l, "-W") {
-		t.Errorf("the relay fallback did not run; invocations:\n%s", l)
+	if tr.relayDialed.Load() == 0 {
+		t.Errorf("the relay fallback did not run")
 	}
 }
 
@@ -161,19 +82,31 @@ func TestRunFallback(t *testing.T) {
 // error instead of hanging.
 func TestRunNoPath(t *testing.T) {
 	t.Parallel()
-	ssh, _, sig := writeFakeSSH(t, `{"ok":false,"error":"no such node"}`, false)
+	tr := &fakeRelayTransport{punchResp: `{"ok":false,"error":"no such node"}`, relayBanner: false}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		SSH: []string{"/bin/sh", ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
-		HeadStart: 20 * time.Millisecond,
-		signal:    sig,
+		HeadStart:      20 * time.Millisecond,
+		RelayTransport: tr,
 	})
 	if err == nil {
 		t.Fatal("Run with no path returned nil")
+	}
+}
+
+// TestRunRequiresRelayTransport verifies that Run rejects a nil RelayTransport.
+func TestRunRequiresRelayTransport(t *testing.T) {
+	t.Parallel()
+	err := Run(context.Background(), Config{
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
+		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
+	})
+	if err == nil || !strings.Contains(err.Error(), "RelayTransport") {
+		t.Fatalf("Run(nil RelayTransport) = %v, want RelayTransport required error", err)
 	}
 }
 
@@ -198,28 +131,6 @@ func TestOrderCandidates(t *testing.T) {
 	}
 	if len(local) > 0 && got[0].Host != local[0].IP.String() {
 		t.Errorf("same-subnet candidate not first: %+v", got)
-	}
-}
-
-// TestSSHArgOrder: -W is an ssh flag and must precede the relay host (BSD/macOS
-// getopt stops parsing flags at the host), whereas the punch remote command
-// must follow the host.
-func TestSSHArgOrder(t *testing.T) {
-	t.Parallel()
-	c := &sshCLI{relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
-
-	rel := c.relayArgs("")
-	wIdx, hostIdx := -1, -1
-	for i, a := range rel {
-		if a == "-W" {
-			wIdx = i
-		}
-		if a == "tunn.sh" {
-			hostIdx = i
-		}
-	}
-	if wIdx < 0 || hostIdx < 0 || wIdx >= hostIdx {
-		t.Fatalf("relayArgs = %v; want -W before host", rel)
 	}
 }
 
@@ -395,21 +306,6 @@ func TestIsLocalCandidate(t *testing.T) {
 func punchRespJSON(hostKeyLine, typ, host string, port int) string {
 	return fmt.Sprintf(`{"ok":true,"host_key":%q,"candidates":[{"type":%q,"host":%q,"port":%d}]}`,
 		hostKeyLine, typ, host, port)
-}
-
-// TestControlPathFitsSunPathWithLongTMPDIR verifies that a macOS-length TMPDIR
-// (/var/folders/.../T/) does not push the ControlMaster socket path past the
-// 104-byte Unix domain socket limit once ssh expands %C (40 chars) and appends
-// its temporary bind suffix (~17 chars).
-func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
-	t.Setenv("TMPDIR", "/var/folders/ab/cdef0123456789abcdefghijklmnop/T/")
-	c := &sshCLI{}
-	got := c.controlPath()
-	// Replace "%C" (2 bytes) with a 40-char SHA1 hex + 17-char OpenSSH temp suffix.
-	expandedLen := len(got) - 2 + 40 + 17
-	if expandedLen >= 104 {
-		t.Fatalf("controlPath %q expands to %d bytes (>= 104-byte macOS sun_path limit)", got, expandedLen)
-	}
 }
 
 // blockingRelayTransport records when DialRelay starts and blocks until its

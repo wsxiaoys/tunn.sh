@@ -86,7 +86,7 @@ func TestWANPunchThroughConeNATs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		CacheDir:    t.TempDir(),
 		StunPrimary: primary, StunSecondary: secondary,
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
@@ -176,7 +176,7 @@ func TestSymmetricNATFallsBackToRelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		CacheDir: t.TempDir(), StunPrimary: "off",
 		HeadStart: 50 * time.Millisecond,
 		Stdin:     strings.NewReader("relay\n"), Stdout: &out, Log: io.Discard,
@@ -265,7 +265,7 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart: 3 * time.Second,
@@ -387,7 +387,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:     500 * time.Millisecond,
@@ -576,7 +576,7 @@ func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		CacheDir:    t.TempDir(),
 		StunPrimary: primary, StunSecondary: secondary,
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
@@ -681,7 +681,7 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel2()
 	err := Run(ctx2, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		CacheDir:    t.TempDir(),
 		StunPrimary: v4Stun.String(), StunSecondary: v6Stun.String(),
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
@@ -759,7 +759,7 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:          50 * time.Millisecond,
@@ -862,7 +862,7 @@ func TestNatlabNATPortDriftAndHighLoss(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			HeadStart: 200 * time.Millisecond,
 			Stdin:     pr, Stdout: out, Log: io.Discard,
@@ -969,7 +969,7 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			HeadStart: 200 * time.Millisecond,
 			Probe:     probeCh,
@@ -1216,7 +1216,7 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir:           t.TempDir(),
 			StunPrimary:        primary,
 			StunSecondary:      secondary,
@@ -1343,7 +1343,7 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir:       t.TempDir(),
 			StunPrimary:    "off",
 			HeadStart:      50 * time.Millisecond,
@@ -1484,7 +1484,7 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				done <- Run(ctx, Config{
-					Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+					Relay: "relay", Target: "gpu.tunn", Port: "22",
 					CacheDir:             t.TempDir(),
 					StunPrimary:          "off",
 					HeadStart:            150 * time.Millisecond,
@@ -1637,7 +1637,7 @@ func TestNatlabRapidFlapBlackholeStorm(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir:             t.TempDir(),
 			StunPrimary:          "off",
 			HeadStart:            200 * time.Millisecond,
@@ -1732,7 +1732,7 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	done1 := make(chan error, 1)
 	go func() {
 		done1 <- Run(ctx1, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir:        cacheDir,
 			PeerCachePath:   peerCachePath,
 			TicketCachePath: ticketCachePath,
@@ -1804,7 +1804,7 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel2()
 	err := Run(ctx2, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		CacheDir:        cacheDir,
 		PeerCachePath:   peerCachePath,
 		TicketCachePath: ticketCachePath,
@@ -1938,7 +1938,7 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 
 	go func() {
 		h.done <- Run(ctx, Config{
-			Relay: relay, Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: relay, Target: "gpu.tunn", Port: "22",
 			CacheDir:             t.TempDir(),
 			StunPrimary:          primary,
 			StunSecondary:        secondary,
@@ -2306,7 +2306,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 	h.cancel = cancel
 	go func() {
 		err := Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir:            t.TempDir(),
 			StunPrimary:         primary,
 			StunSecondary:       secondary,
@@ -3060,7 +3060,7 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	err = Run(ctx, Config{
-		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		CacheDir:       t.TempDir(),
 		StunPrimary:    primary,
 		StunSecondary:  secondary,
@@ -3542,7 +3542,6 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 			Relay:                fr.addr,
 			Target:               "gpu.tunn",
 			Port:                 "22",
-			SSH:                  []string{"false"},
 			CacheDir:             t.TempDir(),
 			StunPrimary:          primary,
 			StunSecondary:        secondary,

@@ -4,13 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 	"time"
 
-	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/resume"
 )
@@ -263,47 +258,4 @@ func (r *runner) takeEarlyWinner() *winner {
 		run.chosen.Store(w)
 	}
 	return w
-}
-
-// ── ssh arguments ───────────────────────────────────────────────────────────
-
-// spawnSync starts `tunn _sync` in its own session (detached), so it survives
-// the caller closing this ProxyCommand and never blocks or writes to the
-// caller's stdout/stderr — this process is OpenSSH's byte pipe. It reuses the
-// warm relay ControlMaster to refresh the client, the ssh config block and the
-// room skill. Best effort: any failure is silent. TUNN_SYNC=false disables it.
-func (r *runner) spawnSync() {
-	if !env.Bool("TUNN_SYNC", true) {
-		return
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
-	// Only the tunn client binary understands the `sync` subcommand; a test
-	// binary (or any other host) must not be re-run with it.
-	if base := filepath.Base(exe); base != "tunn" && !strings.EqualFold(base, "tunn.exe") {
-		return
-	}
-	devnull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
-	if err != nil {
-		return
-	}
-	cmd := r.syncCmd(exe)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
-	detachChild(cmd)
-	if err := cmd.Start(); err != nil {
-		devnull.Close()
-		return
-	}
-	go func() {
-		_ = cmd.Wait() // reap the detached child
-		devnull.Close()
-	}()
-}
-
-func (r *runner) syncCmd(exe string) *exec.Cmd {
-	cmd := exec.Command(exe, "_sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir, "--state", r.cfg.StateDir)
-	cmd.Env = env.SubprocessEnv()
-	return cmd
 }

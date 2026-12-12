@@ -71,14 +71,13 @@ var errUnsupported = errors.New("unsupported (old node)")
 
 // PingConfig configures one `tunn ping` run.
 type PingConfig struct {
-	Relay         string   // relay ssh host (or host:port): "tunn.sh"
-	Target        string   // the node as the user named it: "gpu" or "gpu.tunn"
-	SSH           []string // ssh command prefix (TUNN_SSH), default ["ssh"]
-	CacheDir      string   // ControlMaster socket directory (TUNN_CACHE)
-	StunPrimary   string   // STUN mapping server (TUNN_STUN); "" derives, "off" disables
-	StunSecondary string   // second STUN server for symmetric-NAT detection
-	Count         int      // echo probes per route (default 5)
-	Bw            bool     // also measure bounded upload/download throughput
+	Relay         string // relay ssh host (or host:port): "tunn.sh"
+	Target        string // the node as the user named it: "gpu" or "gpu.tunn"
+	CacheDir      string // cache directory (TUNN_CACHE)
+	StunPrimary   string // STUN mapping server (TUNN_STUN); "" derives, "off" disables
+	StunSecondary string // second STUN server for symmetric-NAT detection
+	Count         int    // echo probes per route (default 5)
+	Bw            bool   // also measure bounded upload/download throughput
 	Log           io.Writer
 	// TicketCachePath overrides the TLS session-ticket cache file ("" =
 	// $TUNN_CACHE/ticket.json, falling back to $XDG_CACHE_HOME/tunn.sh or
@@ -87,9 +86,9 @@ type PingConfig struct {
 	// leaves it empty. See ticketcache.go.
 	TicketCachePath string
 
-	// Transport overrides the relay-side transport (a test seam, and how the
-	// embedded libtunn C API injects its in-process RelayClient). Nil selects
-	// the desktop stock-ssh transport.
+	// Transport provides the relay-side transport (required). Desktop callers
+	// pass internal/dialcli.NewTransport(...); embedded callers pass
+	// NewRelayClient(...).
 	Transport RelayTransport
 	// newSocket overrides the caller's UDP socket (a test seam).
 	newSocket func() (net.PacketConn, error)
@@ -149,7 +148,7 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 	res := PingResult{Target: cfg.Target}
 	tr := cfg.Transport
 	if tr == nil {
-		tr = &sshCLI{sshCmd: cfg.sshCmd(), relay: cfg.Relay, target: cfg.Target, port: "22"}
+		return res, errors.New("tunn.sh: Transport is required")
 	}
 	dt, ok := tr.(DiagTransport)
 	if !ok {
@@ -162,13 +161,6 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6},
 	}
 	return p.run(ctx, res)
-}
-
-func (cfg PingConfig) sshCmd() []string {
-	if len(cfg.SSH) == 0 {
-		return []string{"ssh"}
-	}
-	return cfg.SSH
 }
 
 type pinger struct {

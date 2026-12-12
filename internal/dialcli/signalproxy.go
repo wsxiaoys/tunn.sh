@@ -1,4 +1,4 @@
-package dial
+package dialcli
 
 import (
 	"bufio"
@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
@@ -589,7 +590,7 @@ func startSignalUpstream(cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, erro
 	}
 	proxyCmd := ""
 	if !cfg.disableSSH443 {
-		if pc, ok := ssh443Proxy(context.Background(), Config{Relay: cfg.Relay, SSH: sshCmd}); ok {
+		if pc, ok := ssh443Proxy(context.Background(), cfg.Relay, sshCmd); ok {
 			proxyCmd = pc
 		}
 	}
@@ -634,7 +635,7 @@ func signalUpstreamArgs(relay, proxyCmd string) []string {
 	} else {
 		args = append(args, "-o", "ProxyCommand=none")
 	}
-	host, port := splitRelay(relay)
+	host, port := dial.SplitRelay(relay)
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}

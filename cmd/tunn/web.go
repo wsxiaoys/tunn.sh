@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"tunn.sh/internal/dial"
+	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
@@ -101,7 +101,7 @@ var (
 
 	// webRunSignal is the `_signal` supervisor the daemon hosts. A test
 	// replaces it so the daemon test does not need a real ssh upstream.
-	webRunSignal = dial.RunSignalProxyPersistent
+	webRunSignal = dialcli.RunSignalProxyPersistent
 )
 
 // webServer is the subset of *webproxy.Server the daemon uses.
@@ -318,7 +318,7 @@ func serveWeb(ctx context.Context, cfg webDaemonConfig, stderr io.Writer) int {
 	defer sigCancel()
 	sigErr := make(chan error, 1)
 	go func() {
-		sigErr <- webRunSignal(sigCtx, dial.SignalProxyConfig{Relay: cfg.Relay, Log: cfg.Log})
+		sigErr <- webRunSignal(sigCtx, dialcli.SignalProxyConfig{Relay: cfg.Relay, Log: cfg.Log})
 	}()
 
 	select {

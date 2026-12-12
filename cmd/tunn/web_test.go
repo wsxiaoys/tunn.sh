@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/dial"
+	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
@@ -407,7 +407,7 @@ func TestWebDaemonServesPACAndSignal(t *testing.T) {
 		addrCh <- s.Addr()
 		return s, nil
 	}
-	// webRunSignal stays the real dial.RunSignalProxyPersistent.
+	// webRunSignal stays the real dialcli.RunSignalProxyPersistent.
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)
@@ -590,7 +590,7 @@ func TestWebDaemonLogFlag(t *testing.T) {
 	webStartProxy = func(cfg webproxy.Config) (webServer, error) {
 		return fakeWebServer{addr: cfg.Addr}, nil
 	}
-	webRunSignal = func(ctx context.Context, cfg dial.SignalProxyConfig) error {
+	webRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
 		return nil // clean exit triggers immediate return from serveWeb
 	}
 
@@ -612,7 +612,7 @@ func TestWebDaemonLogFlag(t *testing.T) {
 	}
 
 	// Verify that a signal error is also captured in the log file.
-	webRunSignal = func(ctx context.Context, cfg dial.SignalProxyConfig) error {
+	webRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
 		return errors.New("boom")
 	}
 	if code := runWebDaemon([]string{"--port", "22879", "--log", logPath}, &errb); code != exitErr {

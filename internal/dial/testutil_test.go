@@ -1,9 +1,17 @@
 package dial
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/proto"
 )
 
 // eventually polls cond until it returns true or timeout elapses, using a
@@ -208,4 +216,102 @@ func newTestPool(t *testing.T) *RelayPool {
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
 	return pool
+}
+
+// deadPort returns a loopback port nothing is listening on.
+func deadPort(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// dialAndSplice returns a HandleSSH callback that forwards each incoming
+// WebSocket net.Conn to a test TCP listener at addr.
+func dialAndSplice(addr string) func(net.Conn) {
+	return func(c net.Conn) {
+		defer c.Close()
+		back, err := net.Dial("tcp", addr)
+		if err != nil {
+			return
+		}
+		defer back.Close()
+		done := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(back, c)
+			_ = back.Close()
+			_ = c.Close()
+			close(done)
+		}()
+		_, _ = io.Copy(c, back)
+		_ = back.Close()
+		_ = c.Close()
+		<-done
+	}
+}
+
+// fakeRelayTransport is an in-process pure-Go RelayTransport for unit tests:
+// it answers punch with punchResp JSON and (when relayBanner is true) serves
+// an echo relay pipe prefixed with "SSH-2.0-fake\r\n".
+type fakeRelayTransport struct {
+	punchResp   string
+	relayBanner bool
+	relayDialed atomic.Int32
+}
+
+func (f *fakeRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return &fakeRelayPunch{respJSON: f.punchResp}, nil
+}
+
+func (f *fakeRelayTransport) DialRelay(context.Context) (duplex, error) {
+	f.relayDialed.Add(1)
+	if !f.relayBanner {
+		return nil, errors.New("fake relay closed")
+	}
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	go func() {
+		defer outW.Close()
+		_, _ = io.WriteString(outW, "SSH-2.0-fake\r\n")
+		_, _ = io.Copy(outW, inR)
+	}()
+	return &halfClosePipe{r: outR, w: inW}, nil
+}
+
+func (f *fakeRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay"}, nil
+}
+
+type fakeRelayPunch struct {
+	respJSON string
+}
+
+func (p *fakeRelayPunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
+	var out proto.PunchResp
+	if err := json.Unmarshal([]byte(p.respJSON), &out); err != nil {
+		return out, err
+	}
+	if !out.OK {
+		return proto.PunchResp{}, errors.New(out.Error)
+	}
+	return out, nil
+}
+
+func (p *fakeRelayPunch) Close() error { return nil }
+
+type halfClosePipe struct {
+	r *io.PipeReader
+	w *io.PipeWriter
+}
+
+func (p *halfClosePipe) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *halfClosePipe) Write(b []byte) (int, error) { return p.w.Write(b) }
+func (p *halfClosePipe) CloseWrite() error           { return p.w.Close() }
+func (p *halfClosePipe) Close() error {
+	_ = p.w.Close()
+	return p.r.Close()
 }
