@@ -258,6 +258,111 @@ func TestFingerprint(t *testing.T) {
 	}
 }
 
+// TestFingerprintIPv6PrefixDedup verifies that IPv6 addresses are fingerprinted
+// by their masked network prefix (deduplicated per interface) so SLAAC
+// temporary privacy address rotation on the same /64 does not emit ReasonIface,
+// while an actual prefix, prefix-length, or interface change still does.
+func TestFingerprintIPv6PrefixDedup(t *testing.T) {
+	t.Parallel()
+	base := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.5"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:1::aaaa"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+		},
+	}
+	// Rotating the 64-bit host identifier on the same /64 must keep the same fingerprint.
+	rotated := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.5"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:1::bbbb"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+		},
+	}
+	if fingerprint(base) != fingerprint(rotated) {
+		t.Fatalf("same-/64 SLAAC rotation changed fingerprint: %q vs %q", fingerprint(base), fingerprint(rotated))
+	}
+
+	// Accumulating multiple SLAAC temporary addresses on the same (iface, /64)
+	// must deduplicate to the same fingerprint.
+	multiTemp := append(append([]netiface.Addr(nil), base...),
+		netiface.Addr{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:1::cccc"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+		},
+		netiface.Addr{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:1::dddd"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+		},
+	)
+	if fingerprint(base) != fingerprint(multiTemp) {
+		t.Fatalf("extra same-/64 SLAAC addresses changed fingerprint: %q vs %q", fingerprint(base), fingerprint(multiTemp))
+	}
+
+	// A different /64 prefix must change the fingerprint.
+	diffPrefix := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.5"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:2::aaaa"),
+			Prefix: netip.MustParsePrefix("2001:db8:2::/64"),
+		},
+	}
+	if fingerprint(base) == fingerprint(diffPrefix) {
+		t.Fatalf("different /64 prefix kept same fingerprint %q", fingerprint(base))
+	}
+
+	// Same /64 prefix on a different interface must change the fingerprint.
+	diffIface := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.5"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+		{
+			Iface:  "en1",
+			IP:     netip.MustParseAddr("2001:db8:1::aaaa"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+		},
+	}
+	if fingerprint(base) == fingerprint(diffIface) {
+		t.Fatalf("different interface kept same fingerprint %q", fingerprint(base))
+	}
+
+	// Different prefix length on the same IP must change the fingerprint.
+	diffBits := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.5"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:1::aaaa"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/48"),
+		},
+	}
+	if fingerprint(base) == fingerprint(diffBits) {
+		t.Fatalf("different prefix length kept same fingerprint %q", fingerprint(base))
+	}
+}
+
 // ── shared Subscribe fan-out ────────────────────────────────────────────────
 
 // swapSharedNew replaces the process-wide shared-watcher constructor for one

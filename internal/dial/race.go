@@ -869,7 +869,9 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 	}
 	w, err := r.dialWinner(ctx, c, kind, token, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
 	if err != nil {
-		r.dbg("probe %s: %v", c.Host, err)
+		if !(errors.Is(err, context.Canceled) && run != nil && run.chosen.Load() != nil) {
+			r.dbg("probe %s: %v", c.Host, err)
+		}
 		return
 	}
 	if run.chosen.Load() != nil {

@@ -170,14 +170,15 @@ func Usable(ip netip.Addr) bool {
 }
 
 // IsPublic reports whether ip is a globally routable public unicast address
-// (not RFC1918, ULA fc00::/7, CGNAT 100.64/10, loopback, link-local,
-// multicast, or unspecified). 4-in-6 addresses are unmapped first.
+// (not RFC1918, ULA fc00::/7, CGNAT 100.64/10, RFC 2544 benchmarking 198.18/15,
+// loopback, link-local, multicast, or unspecified). 4-in-6 addresses are
+// unmapped first.
 func IsPublic(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
 	ip = ip.Unmap()
-	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !cgNat(ip)
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !cgNat(ip) && !benchmarkRange(ip)
 }
 
 // HasPublicIPv6 reports whether addrs contains at least one globally routable
@@ -193,12 +194,27 @@ func HasPublicIPv6(addrs []Addr) bool {
 	return false
 }
 
+// HasULAIPv6 reports whether addrs contains at least one IPv6 Unique Local
+// Address (fc00::/7, RFC 4193).
+func HasULAIPv6(addrs []Addr) bool {
+	for _, a := range addrs {
+		ip := a.IP.Unmap()
+		if ip.Is6() && ip.IsPrivate() {
+			return true
+		}
+	}
+	return false
+}
+
 func usableAddr(ip netip.Addr, allowCGNAT bool) bool {
 	if !ip.IsValid() {
 		return false
 	}
 	ip = ip.Unmap()
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if benchmarkRange(ip) {
 		return false
 	}
 	if !allowCGNAT && cgNat(ip) {
@@ -233,9 +249,40 @@ type rawIface struct {
 	Addrs        []netip.Prefix
 }
 
+// maxGlobalIPv6PerPrefix caps how many global unicast IPv6 addresses are kept
+// per (interface, /64 prefix) in build() so OS SLAAC privacy address
+// accumulation cannot flood candidate lists with redundant handshakes.
+const maxGlobalIPv6PerPrefix = 2
+
 // build filters and orders raw interfaces into the candidate list. It is pure.
 func build(ifaces []rawIface, defaultName string) []Addr {
-	return buildWithFilter(ifaces, defaultName, false)
+	return capGlobalIPv6PerPrefix(buildWithFilter(ifaces, defaultName, false), maxGlobalIPv6PerPrefix)
+}
+
+func capGlobalIPv6PerPrefix(addrs []Addr, max int) []Addr {
+	if max <= 0 || len(addrs) <= max {
+		return addrs
+	}
+	type key struct {
+		iface    string
+		prefix64 netip.Prefix
+	}
+	counts := make(map[key]int)
+	out := make([]Addr, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP.Is6() && IsPublic(a.IP) {
+			k := key{
+				iface:    a.Iface,
+				prefix64: netip.PrefixFrom(a.IP, 64).Masked(),
+			}
+			if counts[k] >= max {
+				continue
+			}
+			counts[k]++
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // buildMonitor filters and orders raw interfaces for network-change monitoring,
@@ -319,6 +366,17 @@ func cgNat(ip netip.Addr) bool {
 	}
 	b := ip.As4()
 	return b[0] == 100 && b[1]&0xc0 == 0x40
+}
+
+// benchmarkRange reports whether ip is in 198.18.0.0/15 (RFC 2544 benchmarking,
+// also commonly used by local proxy Fake-IP TUN adapters). No remote peer can
+// route to it.
+func benchmarkRange(ip netip.Addr) bool {
+	if !ip.Is4() {
+		return false
+	}
+	b := ip.As4()
+	return b[0] == 198 && b[1]&0xfe == 18
 }
 
 // prefixOf converts a *net.IPNet to a netip.Prefix, unmapping 4-in-6 forms.

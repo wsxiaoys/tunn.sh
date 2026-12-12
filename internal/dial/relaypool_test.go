@@ -990,6 +990,10 @@ func TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset(t *testing.T) {
 		if err != nil {
 			return
 		}
+		// Close the listener after accepting the single pre-Reset connection
+		// so get()'s post-Reset retry fails immediately instead of stalling in
+		// the listen backlog.
+		_ = gateLn.Close()
 		defer in.Close()
 		close(gateAccepted)
 		<-gateRelease
@@ -2404,4 +2408,218 @@ func TestRelayExecCancelOnHalfOpenSocketUnblocksResetAndReturns(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("initialRC.client remained open after Reset()")
 	}
+}
+
+// TestRelayPoolGetRetriesOnResetDuringDial verifies that when RelayPool.Reset
+// interrupts an in-flight dial, get() transparently retries on the new
+// generation and returns a healthy pooled connection.
+func TestRelayPoolGetRetriesOnResetDuringDial(t *testing.T) {
+	t.Parallel()
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	firstAccepted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	t.Cleanup(func() { close(releaseFirst) })
+	var accepts atomic.Int32
+	go func() {
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := accepts.Add(1)
+			go func(in net.Conn, n int32) {
+				defer in.Close()
+				if n == 1 {
+					close(firstAccepted)
+					<-releaseFirst
+					return
+				}
+				out, err := net.Dial("tcp", fr.addr)
+				if err != nil {
+					return
+				}
+				defer out.Close()
+				go io.Copy(out, in)
+				_, _ = io.Copy(in, out)
+			}(in, n)
+		}
+	}()
+
+	pool := newTestPool(t)
+	cfg := RelayClientConfig{
+		Relay:      ln.Addr().String(),
+		User:       "tunn",
+		Target:     "gpu.tunn",
+		Port:       "22",
+		Signer:     testSigner(t),
+		HostKey:    ssh.FixedHostKey(fr.pub),
+		HostKeyPin: ssh.FingerprintSHA256(fr.pub),
+		Pool:       pool,
+	}
+	key := relayPoolKey(cfg)
+
+	type result struct {
+		rc  *relayConn
+		err error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		rc, err := pool.get(t.Context(), cfg, key)
+		resCh <- result{rc: rc, err: err}
+	}()
+
+	select {
+	case <-firstAccepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first dial attempt")
+	}
+
+	pool.Reset()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			t.Fatalf("pool.get after Reset failed: %v", res.err)
+		}
+		if res.rc == nil {
+			t.Fatal("pool.get returned nil relayConn")
+		}
+		if got := pool.cached(key); got != res.rc {
+			t.Fatalf("pool.cached(key) = %p, want %p", got, res.rc)
+		}
+		if _, _, err := res.rc.client.SendRequest("keepalive@test", true, nil); err != nil {
+			t.Fatalf("retried relayConn is not healthy: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for pool.get to retry after Reset")
+	}
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("accepts = %d, want 2 (initial dial + 1 retry)", got)
+	}
+}
+
+// TestRelayPoolGetNoRetryOnCancelOrClose verifies that get() returns ctx.Err()
+// when the caller cancels ctx during dial, and returns errRelayPoolClosed when
+// Close() interrupts an in-flight dial, without retrying.
+func TestRelayPoolGetNoRetryOnCancelOrClose(t *testing.T) {
+	t.Parallel()
+
+	startStallListener := func(t *testing.T) (addr string, firstAccepted <-chan struct{}, accepts *atomic.Int32) {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		accepted := make(chan struct{})
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		var count atomic.Int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				if count.Add(1) == 1 {
+					close(accepted)
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					<-release
+				}(c)
+			}
+		}()
+		return ln.Addr().String(), accepted, &count
+	}
+
+	t.Run("caller_cancel", func(t *testing.T) {
+		t.Parallel()
+		addr, accepted, accepts := startStallListener(t)
+		pool := newTestPool(t)
+		cfg := RelayClientConfig{
+			Relay:  addr,
+			User:   "tunn",
+			Target: "gpu.tunn",
+			Signer: testSigner(t),
+			Pool:   pool,
+		}
+		key := relayPoolKey(cfg)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := pool.get(ctx, cfg, key)
+			errCh <- err
+		}()
+
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for dial")
+		}
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("get err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("get did not return promptly on caller cancel")
+		}
+		if got := accepts.Load(); got != 1 {
+			t.Fatalf("accepts = %d, want 1 (no retry on caller cancel)", got)
+		}
+	})
+
+	t.Run("pool_close", func(t *testing.T) {
+		t.Parallel()
+		addr, accepted, accepts := startStallListener(t)
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		cfg := RelayClientConfig{
+			Relay:  addr,
+			User:   "tunn",
+			Target: "gpu.tunn",
+			Signer: testSigner(t),
+			Pool:   pool,
+		}
+		key := relayPoolKey(cfg)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := pool.get(t.Context(), cfg, key)
+			errCh <- err
+		}()
+
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for dial")
+		}
+		if err := pool.Close(); err != nil {
+			t.Fatalf("pool.Close: %v", err)
+		}
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, errRelayPoolClosed) {
+				t.Fatalf("get err = %v, want errRelayPoolClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("get did not return promptly on pool.Close")
+		}
+		if got := accepts.Load(); got != 1 {
+			t.Fatalf("accepts = %d, want 1 (no retry on pool close)", got)
+		}
+	})
 }

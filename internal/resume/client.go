@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -524,7 +525,7 @@ func (c *Client) serveOpen(tr net.Conn, br *bufio.Reader, gen uint64, openStart 
 func (c *Client) readLoopOpen(tr net.Conn, br *bufio.Reader, gen uint64, openStart time.Time) (bool, error) {
 	typ, pl, err := readFrame(br)
 	if err != nil {
-		c.s.detach(gen)
+		c.s.detachWithReason(gen, fmt.Errorf("read: %w", err))
 		return false, err
 	}
 	rtt := c.s.clockNow().Sub(openStart)
@@ -1003,6 +1004,14 @@ func invalidFrom(pl []byte) error {
 	return ErrInvalidSession
 }
 
+// LastDropErr returns the reason the previous transport detached, or nil if no
+// transport has dropped since the last successful open/reattach.
+func (c *Client) LastDropErr() error {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	return c.s.lastDropErr
+}
+
 // heartbeat performs one heartbeat evaluation for transport generation
 // gen: it queues a PING, or — when the peer has been silent past
 // DeadTimeout and the session is not backpressured — severs the
@@ -1027,6 +1036,7 @@ func (c *Client) heartbeat(tr net.Conn, gen uint64) bool {
 			c.s.queuePing()
 			return true
 		}
+		c.s.detachWithReason(gen, errors.New("dead timeout"))
 		tr.Close()
 		return false
 	}

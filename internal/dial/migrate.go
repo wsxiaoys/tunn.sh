@@ -20,14 +20,17 @@ func (r *runner) setActiveDirect(w *winner) {
 	r.activeDirect.Store(qp)
 	r.portHops.Store(0)
 	if qp != nil {
+		r.lastDirectChange.Store(r.clockNow().UnixNano())
 		r.resetDirectHealth(qp.activeConn(), w.rtt, w.rttPending)
 	} else {
+		r.lastDirectChange.Store(0)
 		r.resetDirectHealth(nil, 0, false)
 	}
 }
 
 func (r *runner) clearActiveDirect() {
 	r.activeDirect.Store(nil)
+	r.lastDirectChange.Store(0)
 	r.resetDirectHealth(nil, 0, false)
 }
 
@@ -42,8 +45,35 @@ func (r *runner) activeMigrateTimeout() time.Duration {
 	return DefaultActiveMigrateTimeout
 }
 
-// tryActiveMigrate keeps its current signature/behaviour (gate == nil).
+func (r *runner) activeMigrateCooldown() time.Duration {
+	if r.cfg.ActiveMigrateCooldown < 0 {
+		return 0
+	}
+	if r.cfg.ActiveMigrateCooldown > 0 {
+		return r.cfg.ActiveMigrateCooldown
+	}
+	return DefaultActiveMigrateCooldown
+}
+
+func (r *runner) inActiveMigrateCooldown() bool {
+	cd := r.activeMigrateCooldown()
+	if cd <= 0 {
+		return false
+	}
+	last := r.lastDirectChange.Load()
+	if last == 0 {
+		return false
+	}
+	elapsed := r.clockNow().Sub(time.Unix(0, last))
+	return elapsed >= 0 && elapsed < cd
+}
+
+// tryActiveMigrate keeps its current signature/behaviour (gate == nil),
+// skipping migration when within ActiveMigrateCooldown.
 func (r *runner) tryActiveMigrate(ctx context.Context) bool {
+	if r.inActiveMigrateCooldown() {
+		return false
+	}
 	_, ok := r.tryActiveMigrateGate(ctx, nil)
 	return ok
 }
@@ -154,6 +184,7 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 	if !r.promoteUDP(ctx, qconn, newPC, newTR, &r.waiter) {
 		return 0, false
 	}
+	r.lastDirectChange.Store(r.clockNow().UnixNano())
 	r.dbg("resume: migrated direct QUIC path in 1-RTT (%s -> %s)", oldAddr, newPC.LocalAddr())
 	return probeRTT, true
 }

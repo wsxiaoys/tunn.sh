@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/geneve"
+	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
 )
 
@@ -221,4 +223,53 @@ func TestRelayFirstAndPeerRelaySkipUnreachableIPv6(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestCanRouteCandidateSkipsULAWithoutLocalULA verifies that when the local
+// host has global unicast IPv6 (e.g. cellular/WiFi) but no local ULA (fc00::/7),
+// remote ULA candidates are skipped while global IPv6 and IPv4 candidates are
+// still routed.
+func TestCanRouteCandidateSkipsULAWithoutLocalULA(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	// Local host has IPv4 + global IPv6, but NO ULA.
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "en0",
+			IsDefault: true,
+			IsUp:      true,
+			Addrs: []netip.Prefix{
+				netip.MustParsePrefix("192.168.1.20/24"),
+				netip.MustParsePrefix("2001:db8::20/64"),
+			},
+		},
+	})
+
+	var u udpTransport
+	if !u.canRouteCandidate(proto.Candidate{Type: "host", Host: "2001:db8::99", Port: 4433}) {
+		t.Error("expected global IPv6 candidate to be routable")
+	}
+	if u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:db8::1", Port: 4433}) {
+		t.Error("expected remote ULA candidate to be skipped when local host has no ULA")
+	}
+	if u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fc00::1", Port: 4433}) {
+		t.Error("expected remote fc00::/7 ULA candidate to be skipped when local host has no ULA")
+	}
+
+	// Once the local host gains a ULA address, remote ULA candidates become routable.
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "en0",
+			IsDefault: true,
+			IsUp:      true,
+			Addrs: []netip.Prefix{
+				netip.MustParsePrefix("192.168.1.20/24"),
+				netip.MustParsePrefix("2001:db8::20/64"),
+				netip.MustParsePrefix("fd00::20/64"),
+			},
+		},
+	})
+	if !u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:db8::1", Port: 4433}) {
+		t.Error("expected remote ULA candidate to be routable when local host has a ULA")
+	}
 }
