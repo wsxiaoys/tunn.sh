@@ -6,11 +6,14 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   const channelName = NativeNetworkConnectivity.channelName;
+  const interfacesChannelName = NativeNetworkConnectivity.interfacesChannelName;
   const codec = StandardMethodCodec();
 
   tearDown(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMessageHandler(channelName, null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMessageHandler(interfacesChannelName, null);
   });
 
   test('emits on path change events and supports multiple broadcast listeners', () async {
@@ -130,5 +133,61 @@ void main() {
 
     expect(count, 2);
     await sub.cancel();
+  });
+
+  test('startInterfaceSync pushes snapshots before onNetworkChanged listeners and until dispose', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel(channelName),
+          (MethodCall call) async => null,
+        );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel(interfacesChannelName),
+          (MethodCall call) async => null,
+        );
+
+    final snapshots = <String>[];
+    final connectivity = NativeNetworkConnectivity(
+      onInterfacesChanged: snapshots.add,
+    );
+    connectivity.startInterfaceSync();
+    await Future<void>.delayed(Duration.zero);
+
+    // Push before anyone listens to onNetworkChanged.
+    const initialPayload =
+        '[{"name":"wlan0","addrs":["192.168.1.50/24"],"is_default":true,"is_up":true}]';
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          interfacesChannelName,
+          codec.encodeSuccessEnvelope(initialPayload),
+          (_) {},
+        );
+    expect(snapshots, [initialPayload]);
+
+    // Subscribe to and cancel onNetworkChanged; interface sync must keep running.
+    final sub = connectivity.onNetworkChanged.listen((_) {});
+    await Future<void>.delayed(Duration.zero);
+    await sub.cancel();
+
+    const updatedPayload =
+        '[{"name":"rmnet_data0","addrs":["10.1.2.3/24"],"is_default":true,"is_up":true}]';
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          interfacesChannelName,
+          codec.encodeSuccessEnvelope(updatedPayload),
+          (_) {},
+        );
+    expect(snapshots, [initialPayload, updatedPayload]);
+
+    // After dispose, no further snapshots are forwarded.
+    await connectivity.dispose();
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          interfacesChannelName,
+          codec.encodeSuccessEnvelope('[]'),
+          (_) {},
+        );
+    expect(snapshots, [initialPayload, updatedPayload]);
   });
 }

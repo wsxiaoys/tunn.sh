@@ -222,6 +222,8 @@ typedef _DebugLogConfigureNative = Pointer<Utf8> Function(Pointer<Utf8>, Int32);
 typedef _DebugLogConfigureDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
 typedef _DebugLogClearNative = Pointer<Utf8> Function();
 typedef _DebugLogClearDart = Pointer<Utf8> Function();
+typedef _NetifaceSetNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _NetifaceSetDart = Pointer<Utf8> Function(Pointer<Utf8>);
 
 const String _emptyDialReplyError =
     '{"error":"the tunn dial bridge returned nothing"}';
@@ -257,8 +259,10 @@ class TunnDialLibrary implements TunnDialBackend {
     this._roomWatchStop, {
     _DebugLogConfigureDart? debugLogConfigure,
     _DebugLogClearDart? debugLogClear,
+    _NetifaceSetDart? netifaceSet,
   }) : _debugLogConfigure = debugLogConfigure,
-       _debugLogClear = debugLogClear;
+       _debugLogClear = debugLogClear,
+       _netifaceSet = netifaceSet;
 
   final _StartDart _start;
   final _WriteDart _write;
@@ -278,10 +282,12 @@ class TunnDialLibrary implements TunnDialBackend {
   final _RoomWatchStartDart _roomWatchStart;
   final _RoomWatchStopDart _roomWatchStop;
 
-  /// Optional debug-log symbols. Resolved safely so older prebuilt binaries in
-  /// dev/test builds still load when these exports are absent.
+  /// Optional debug-log & platform-netiface symbols. Resolved safely so older
+  /// prebuilt binaries in dev/test builds still load when these exports are
+  /// absent.
   final _DebugLogConfigureDart? _debugLogConfigure;
   final _DebugLogClearDart? _debugLogClear;
+  final _NetifaceSetDart? _netifaceSet;
 
   /// Binds the dial bridge symbols from an already-opened [lib] using the
   /// shared [free] function pointer. Returns null when any required symbol is
@@ -306,6 +312,15 @@ class TunnDialLibrary implements TunnDialBackend {
       } catch (_) {
         debugLogClear = null;
       }
+      _NetifaceSetDart? netifaceSet;
+      try {
+        netifaceSet = lib
+            .lookupFunction<_NetifaceSetNative, _NetifaceSetDart>(
+              'tunn_netiface_set',
+            );
+      } catch (_) {
+        netifaceSet = null;
+      }
       return TunnDialLibrary._(
         lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
         lib.lookupFunction<_WriteNative, _WriteDart>('tunn_dial_write'),
@@ -327,6 +342,7 @@ class TunnDialLibrary implements TunnDialBackend {
         ),
         debugLogConfigure: debugLogConfigure,
         debugLogClear: debugLogClear,
+        netifaceSet: netifaceSet,
       );
     } catch (_) {
       return null;
@@ -599,6 +615,28 @@ class TunnDialLibrary implements TunnDialBackend {
       return _isOkJsonReply(raw);
     } catch (_) {
       return false;
+    }
+  }
+
+  /// Injects a platform-supplied network interface snapshot (JSON array) into
+  /// Go's `internal/netiface` (used on Android 11+ where SELinux blocks Go's
+  /// `net.Interfaces()`). Returns `false` safely if the symbol is absent or the
+  /// native call returns an error.
+  bool setNetworkInterfaces(String interfacesJson) {
+    final fn = _netifaceSet;
+    if (fn == null) return false;
+    final jsonC = interfacesJson.toNativeUtf8();
+    try {
+      final raw = consumeNativeUtf8(
+        fn(jsonC),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
+      return _isOkJsonReply(raw);
+    } catch (_) {
+      return false;
+    } finally {
+      malloc.free(jsonC);
     }
   }
 

@@ -19,9 +19,13 @@ const (
 	// relaySlotTTL bounds how long a pairing slot on R waits for its second leg
 	// before it is abandoned; it matches the server's relay setup window.
 	relaySlotTTL = 15 * time.Second
-	// relayMaxPairs bounds concurrently armed (and active) relayed pairs, so a
+	// relayMaxPairs bounds concurrently armed and active spliced pairs, so a
 	// busy or hostile room cannot make a node splice unbounded streams.
 	relayMaxPairs = 32
+	// maxRelayWaiters bounds concurrent TLS ClientHellos waiting in
+	// relayTable.await for a racing armRelaySlot, so spoofed/unknown SNIs
+	// cannot pin unbounded goroutines.
+	maxRelayWaiters = 16
 	// relayIdleTimeout closes a spliced pair that has carried no bytes for this
 	// long, reclaiming a half-dead pair even if neither leg ever sends FIN.
 	relayIdleTimeout = 10 * time.Minute
@@ -107,14 +111,18 @@ func (s *relaySlot) attach(side relaySide, leg *relayLeg) (partner *relayLeg, se
 func (s *relaySlot) closeDone() { s.once.Do(func() { close(s.done) }) }
 
 // relayTable maps the one-time pairing tokens of armed slots to their slot and
-// side, bounded by max live pairs. A slot leaves the table when it pairs (its
-// splice owns the legs) or when its TTL timer fires.
+// side, bounded by max live pairs (armed + actively spliced). A slot leaves
+// active when it pairs (converting to an activeSplices count until the splice
+// ends) or when its TTL timer fires.
 type relayTable struct {
-	mu      sync.Mutex
-	entries map[string]relayEntry
-	active  map[*relaySlot]struct{}
-	ttl     time.Duration
-	max     int
+	mu            sync.Mutex
+	entries       map[string]relayEntry
+	active        map[*relaySlot]struct{}
+	activeSplices int
+	waiters       map[string][]chan struct{}
+	waiterCount   int
+	ttl           time.Duration
+	max           int
 }
 
 // relayEntry is the table's mapping for one token: the slot it belongs to and
@@ -128,6 +136,7 @@ func newRelayTable(ttl time.Duration, max int) *relayTable {
 	return &relayTable{
 		entries: map[string]relayEntry{},
 		active:  map[*relaySlot]struct{}{},
+		waiters: map[string][]chan struct{}{},
 		ttl:     ttl,
 		max:     max,
 	}
@@ -135,7 +144,8 @@ func newRelayTable(ttl time.Duration, max int) *relayTable {
 
 // install arms a pairing slot for the token pair (tokA, tokB). It returns false
 // when a token is empty, duplicated, or already armed, or when the live-pair cap
-// is reached — the caller answers the server "relay busy".
+// (armed + actively spliced) is reached — the caller answers the server "relay
+// busy".
 func (t *relayTable) install(tokA, tokB string, aC, bC []proto.Candidate) (*relaySlot, bool) {
 	if tokA == "" || tokB == "" || tokA == tokB ||
 		len(tokA) > proto.MaxDirectSNIToken || len(tokB) > proto.MaxDirectSNIToken {
@@ -143,7 +153,7 @@ func (t *relayTable) install(tokA, tokB string, aC, bC []proto.Candidate) (*rela
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.active) >= t.max {
+	if len(t.active)+t.activeSplices >= t.max {
 		return nil, false
 	}
 	if _, ok := t.entries[tokA]; ok {
@@ -157,6 +167,12 @@ func (t *relayTable) install(tokA, tokB string, aC, bC []proto.Candidate) (*rela
 	t.entries[tokA] = relayEntry{s, sideA}
 	t.entries[tokB] = relayEntry{s, sideB}
 	s.timer = time.AfterFunc(t.ttl, func() { t.expire(s) })
+	for _, tok := range []string{tokA, tokB} {
+		for _, ch := range t.waiters[tok] {
+			close(ch)
+		}
+		delete(t.waiters, tok)
+	}
 	return s, true
 }
 
@@ -181,37 +197,76 @@ func (t *relayTable) valid(tok string) bool {
 }
 
 // await reports whether tok belongs to an armed slot, or becomes one within
-// grace. It lets a relay leg whose ClientHello races armRelaySlot finish its
-// TLS handshake (see direct_quic.go GetConfigForClient) instead of being
-// refused and forced to redial.
-func (t *relayTable) await(tok string, grace time.Duration) bool {
+// grace (or until ctx is done). It uses an event-driven channel wakeup notified
+// by install and caps concurrent waiters at maxRelayWaiters so unknown/spoofed
+// SNIs cannot pin unbounded goroutines.
+func (t *relayTable) await(ctx context.Context, tok string, grace time.Duration) bool {
 	if tok == "" {
 		return false
 	}
-	if t.valid(tok) {
+	t.mu.Lock()
+	if _, ok := t.entries[tok]; ok {
+		t.mu.Unlock()
 		return true
 	}
-	deadline := time.Now().Add(grace)
-	for time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-		if t.valid(tok) {
-			return true
-		}
+	if grace <= 0 || t.waiterCount >= maxRelayWaiters {
+		t.mu.Unlock()
+		return false
 	}
-	return false
+	ch := make(chan struct{})
+	t.waiters[tok] = append(t.waiters[tok], ch)
+	t.waiterCount++
+	t.mu.Unlock()
+
+	defer func() {
+		t.mu.Lock()
+		t.waiterCount--
+		if ws := t.waiters[tok]; len(ws) > 0 {
+			for i, w := range ws {
+				if w == ch {
+					copy(ws[i:], ws[i+1:])
+					ws[len(ws)-1] = nil
+					ws = ws[:len(ws)-1]
+					break
+				}
+			}
+			if len(ws) == 0 {
+				delete(t.waiters, tok)
+			} else {
+				t.waiters[tok] = ws
+			}
+		}
+		t.mu.Unlock()
+	}()
+
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return t.valid(tok)
+	case <-done:
+		return false
+	}
 }
 
-// activeCount is the number of armed slots (a test aid).
+// activeCount is the number of armed slots plus actively spliced pairs.
 func (t *relayTable) activeCount() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return len(t.active)
+	return len(t.active) + t.activeSplices
 }
 
 // removeLocked detaches a slot: it leaves the table and its timer stops.
-func (t *relayTable) removeLocked(s *relaySlot) {
+// It reports whether s was present in t.active.
+func (t *relayTable) removeLocked(s *relaySlot) bool {
 	if _, ok := t.active[s]; !ok {
-		return
+		return false
 	}
 	delete(t.active, s)
 	delete(t.entries, s.tokenA)
@@ -219,14 +274,30 @@ func (t *relayTable) removeLocked(s *relaySlot) {
 	if s.timer != nil {
 		s.timer.Stop()
 	}
+	return true
 }
 
-// complete resolves a slot whose two legs have paired: it leaves the table and
-// stops its expiry timer, so the splice owns both legs from here.
-func (t *relayTable) complete(s *relaySlot) {
+// complete resolves a slot whose two legs have paired: it removes the slot's
+// tokens and stops its expiry timer while holding its capacity in activeSplices
+// until the returned release function is called when the splice exits.
+func (t *relayTable) complete(s *relaySlot) func() {
 	t.mu.Lock()
-	t.removeLocked(s)
+	removed := t.removeLocked(s)
+	if removed {
+		t.activeSplices++
+	}
 	t.mu.Unlock()
+	if !removed {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			t.activeSplices--
+			t.mu.Unlock()
+		})
+	}
 }
 
 // expire abandons a slot whose TTL elapsed before its partner arrived. It is
@@ -283,7 +354,8 @@ func (d *directLink) serveRelayLeg(slot *relaySlot, side relaySide, st *quic.Str
 	// learns how the caller will speak the inner stream — resume magic or a
 	// diagnostic session — and routes it straight to the right handler, with
 	// no timer and no sniff, at any RTT.
-	d.relays.complete(slot)
+	release := d.relays.complete(slot)
+	defer release()
 	if err := proto.WriteDirectAck(leg.c, partner.flags); err != nil {
 		_ = leg.c.Close()
 		_ = partner.c.Close()
@@ -405,9 +477,12 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	early := cache.hasTicket()
 
 	// Spray the token at R's srflx candidates so R's NAT pinhole opens toward
-	// this node; best effort and bounded.
+	// this node; best effort and bounded, stopped as soon as a leg wins or
+	// dialRelay returns.
+	var stopSpray func()
 	if srflx := filterSrflx(cands); len(srflx) > 0 {
-		d.startSpray(ctrl.Token, srflx)
+		stopSpray = d.startSpray(ctrl.Token, srflx)
+		defer stopSpray()
 	}
 
 	type winner struct {
@@ -471,6 +546,9 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 		return
 	}
 	cancel() // abort the losing dials (their AfterFunc closes each conn)
+	if stopSpray != nil {
+		stopSpray()
+	}
 	// The relay ack carried the caller's flags (R copies them from the caller's
 	// leg), so route straight to the right handler without a sniff: a diagnostic
 	// session to the diagnostic handler, a resumed session to the resume engine,

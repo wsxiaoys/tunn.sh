@@ -290,3 +290,16 @@ func tunn_debug_log_configure(dir *C.char, enabled C.int32_t) *C.char {
 func tunn_debug_log_clear() *C.char {
 	return C.CString(debugLogClear())
 }
+
+// tunn_netiface_set installs a platform-supplied network interface snapshot
+// (JSON array of {name, addrs, is_default, is_up, is_loopback,
+// is_point_to_point}) for internal/netiface on platforms where Go's
+// net.Interfaces() is blocked by SELinux (Android 11+). Passing NULL, "", or
+// "null" clears the snapshot back to OS enumeration. Returns {"ok":true} or
+// {"error":"..."}. The caller owns the returned string and frees it with
+// tunn_dial_free.
+//
+//export tunn_netiface_set
+func tunn_netiface_set(cJSON *C.char) *C.char {
+	return C.CString(netifaceSet(cGoString(cJSON)))
+}

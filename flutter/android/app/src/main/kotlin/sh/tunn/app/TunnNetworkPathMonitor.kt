@@ -9,6 +9,8 @@ import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Immutable snapshot of the active Android default network used to produce a
@@ -209,8 +211,27 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
     private val scheduler = MainHandlerScheduler(mainHandler)
     private var eventChannel: EventChannel? = null
     private var eventSink: EventChannel.EventSink? = null
+    private var interfacesChannel: EventChannel? = null
+    private var interfacesSink: EventChannel.EventSink? = null
     @Volatile
     private var callback: ConnectivityManager.NetworkCallback? = null
+
+    private val interfacesStreamHandler = object : EventChannel.StreamHandler {
+        override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+            interfacesSink = events
+            if (events == null) {
+                stopMonitoringIfIdle()
+                return
+            }
+            ensureMonitoring()
+            emitInterfacesSnapshot()
+        }
+
+        override fun onCancel(arguments: Any?) {
+            interfacesSink = null
+            stopMonitoringIfIdle()
+        }
+    }
 
     private val tracker = NetworkPathTracker(
         debounceMs = NetworkPathTracker.DEFAULT_DEBOUNCE_MS,
@@ -228,6 +249,13 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
         )
         channel.setStreamHandler(this)
         eventChannel = channel
+
+        val ifChannel = EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            INTERFACES_CHANNEL_NAME,
+        )
+        ifChannel.setStreamHandler(interfacesStreamHandler)
+        interfacesChannel = ifChannel
     }
 
     fun detach() {
@@ -235,15 +263,30 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
         eventChannel?.setStreamHandler(null)
         eventChannel = null
         eventSink = null
+        interfacesChannel?.setStreamHandler(null)
+        interfacesChannel = null
+        interfacesSink = null
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-        stopMonitoring()
         eventSink = events
-        if (events == null) return
+        if (events == null) {
+            stopMonitoringIfIdle()
+            return
+        }
+        ensureMonitoring()
+    }
 
+    override fun onCancel(arguments: Any?) {
+        eventSink = null
+        stopMonitoringIfIdle()
+    }
+
+    private fun ensureMonitoring() {
+        if (callback != null) return
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return
+        tracker.reset()
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -277,11 +320,13 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
                         "${route.destination}->$gw@$iface"
                     },
                 )
+                emitInterfacesSnapshot()
             }
 
             override fun onLost(network: Network) {
                 if (callback !== this) return
                 tracker.onLost(network.networkHandle)
+                emitInterfacesSnapshot()
             }
         }
 
@@ -299,9 +344,10 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
         }
     }
 
-    override fun onCancel(arguments: Any?) {
-        stopMonitoring()
-        eventSink = null
+    private fun stopMonitoringIfIdle() {
+        if (eventSink == null && interfacesSink == null) {
+            stopMonitoring()
+        }
     }
 
     private fun stopMonitoring() {
@@ -318,8 +364,73 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
         tracker.reset()
     }
 
+    private fun emitInterfacesSnapshot() {
+        mainHandler.post {
+            val sink = interfacesSink ?: return@post
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@post
+            sink.success(buildInterfacesJson(cm))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildInterfacesJson(cm: ConnectivityManager): String {
+        val arr = JSONArray()
+        val activeNet = try {
+            cm.activeNetwork
+        } catch (_: SecurityException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+        val networks = LinkedHashSet<Network>()
+        if (activeNet != null) {
+            networks.add(activeNet)
+        }
+        try {
+            cm.allNetworks.forEach { networks.add(it) }
+        } catch (_: SecurityException) {
+            // Fall back to activeNetwork only.
+        } catch (_: RuntimeException) {
+            // Fall back to activeNetwork only.
+        }
+        val seenNames = HashSet<String>()
+        for (net in networks) {
+            val lp = try {
+                cm.getLinkProperties(net)
+            } catch (_: RuntimeException) {
+                null
+            } ?: continue
+            val name = lp.interfaceName ?: continue
+            if (name.isEmpty() || !seenNames.add(name)) continue
+            val caps = try {
+                cm.getNetworkCapabilities(net)
+            } catch (_: RuntimeException) {
+                null
+            }
+            val addrs = JSONArray()
+            for (la in lp.linkAddresses) {
+                val host = la.address?.hostAddress ?: continue
+                addrs.put("$host/${la.prefixLength}")
+            }
+            val obj = JSONObject()
+            obj.put("name", name)
+            obj.put("addrs", addrs)
+            obj.put("is_default", net == activeNet)
+            obj.put("is_up", true)
+            obj.put("is_loopback", false)
+            obj.put(
+                "is_point_to_point",
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+            )
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
     companion object {
         const val CHANNEL_NAME = "sh.tunn/network_path"
+        const val INTERFACES_CHANNEL_NAME = "sh.tunn/network_interfaces"
 
         private fun extractCapabilities(caps: NetworkCapabilities): Set<String> {
             val out = LinkedHashSet<String>()

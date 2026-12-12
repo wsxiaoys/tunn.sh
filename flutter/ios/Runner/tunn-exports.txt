@@ -44,6 +44,7 @@ _tunn_dial_start
 _tunn_dial_stop
 _tunn_dial_write
 _tunn_netcheck
+_tunn_netiface_set
 _tunn_ping
 _tunn_relay_exec
 _tunn_relay_reset

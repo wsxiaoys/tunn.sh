@@ -22,6 +22,7 @@ import (
 
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/dialbridge"
+	"tunn.sh/internal/netiface"
 )
 
 // These tests pin the JSON contract the Swift and Dart sides bind to. They call
@@ -1146,4 +1147,45 @@ func scanGoFFIExports(t *testing.T, path string) []string {
 	}
 	slices.Sort(syms)
 	return syms
+}
+
+func TestNetifaceSet(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	// Invalid JSON returns {"error":...}.
+	if got := decodeReply(t, netifaceSet("{bad")); got["error"] == nil {
+		t.Fatalf("netifaceSet(bad) = %v, want error", got)
+	}
+
+	// Valid JSON installs the snapshot and feeds netiface.List(), including
+	// normalizing IPv4-mapped IPv6 prefixes (::ffff:a.b.c.d/120 -> a.b.c.d/24).
+	payload := `[
+		{"name":"wlan0","addrs":["::ffff:192.168.10.25/120","fe80::1%wlan0/64"],"is_default":true,"is_up":true},
+		{"name":"tun0","addrs":["10.9.0.2"],"is_default":false,"is_up":true,"is_point_to_point":true},
+		{"name":"lo","addrs":["127.0.0.1/8"],"is_default":false,"is_up":true,"is_loopback":true}
+	]`
+	if got := decodeReply(t, netifaceSet(payload)); got["ok"] != true {
+		t.Fatalf("netifaceSet(valid) = %v, want ok:true", got)
+	}
+	addrs := netiface.List()
+	if len(addrs) != 2 || addrs[0].IP.String() != "192.168.10.25" || addrs[0].Prefix.String() != "192.168.10.0/24" || addrs[0].Iface != "wlan0" ||
+		addrs[1].IP.String() != "10.9.0.2" || addrs[1].Iface != "tun0" {
+		t.Fatalf("netiface.List() = %+v, want [192.168.10.25/24@wlan0, 10.9.0.2@tun0]", addrs)
+	}
+
+	// Empty array sets offline snapshot.
+	if got := decodeReply(t, netifaceSet("[]")); got["ok"] != true {
+		t.Fatalf("netifaceSet([]) = %v, want ok:true", got)
+	}
+	if addrs := netiface.List(); len(addrs) != 0 {
+		t.Fatalf("netiface.List() after [] = %+v, want empty", addrs)
+	}
+
+	// Empty string / "null" clears back to OS enumeration.
+	if got := decodeReply(t, netifaceSet("")); got["ok"] != true {
+		t.Fatalf("netifaceSet(\"\") = %v, want ok:true", got)
+	}
+	if got := decodeReply(t, netifaceSet("null")); got["ok"] != true {
+		t.Fatalf("netifaceSet(\"null\") = %v, want ok:true", got)
+	}
 }

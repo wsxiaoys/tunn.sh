@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Addr is one usable local address and the interface it came from. Prefix is
@@ -40,9 +41,74 @@ const (
 	prioVirtual  = 2
 )
 
+// PlatformInterface is a host-supplied snapshot of one network interface, used
+// on platforms where Go's net.Interfaces() is blocked by sandboxing (e.g.
+// Android 11+ SELinux EACCES on RTM_GETLINK netlink sockets).
+type PlatformInterface struct {
+	Name           string
+	Addrs          []netip.Prefix
+	IsDefault      bool
+	IsUp           bool
+	IsLoopback     bool
+	IsPointToPoint bool
+}
+
+var (
+	platformMu     sync.RWMutex
+	platformIfaces []PlatformInterface // nil means enumerate via OS net.Interfaces()
+)
+
+// SetPlatformInterfaces installs a platform-supplied interface snapshot (e.g.
+// from Android's ConnectivityManager.LinkProperties) that List and ListMonitor
+// use in place of OS net.Interfaces(). Passing nil clears the snapshot and
+// restores OS enumeration; passing a non-nil empty slice represents "currently
+// offline" without falling back to OS enumeration.
+func SetPlatformInterfaces(ifaces []PlatformInterface) {
+	platformMu.Lock()
+	defer platformMu.Unlock()
+	if ifaces == nil {
+		platformIfaces = nil
+		return
+	}
+	cp := make([]PlatformInterface, len(ifaces))
+	for i, ifc := range ifaces {
+		cp[i] = ifc
+		if len(ifc.Addrs) > 0 {
+			cp[i].Addrs = append([]netip.Prefix(nil), ifc.Addrs...)
+		}
+	}
+	platformIfaces = cp
+}
+
+func platformSnapshot() ([]rawIface, string, bool) {
+	platformMu.RLock()
+	defer platformMu.RUnlock()
+	if platformIfaces == nil {
+		return nil, "", false
+	}
+	raw := make([]rawIface, 0, len(platformIfaces))
+	defaultName := ""
+	for _, ifc := range platformIfaces {
+		up := ifc.IsUp && !ifc.IsLoopback
+		if defaultName == "" && ifc.IsDefault && up && ifc.Name != "" {
+			defaultName = ifc.Name
+		}
+		raw = append(raw, rawIface{
+			Name:         ifc.Name,
+			Up:           up,
+			PointToPoint: ifc.IsPointToPoint,
+			Addrs:        ifc.Addrs,
+		})
+	}
+	return raw, defaultName, true
+}
+
 // List returns the machine's usable local unicast addresses, highest priority
 // first. It never returns an address a peer could not dial (see Usable).
 func List() []Addr {
+	if raw, def, ok := platformSnapshot(); ok {
+		return build(raw, def)
+	}
 	raw := enumerateRaw()
 	if raw == nil {
 		return nil
@@ -56,6 +122,9 @@ func List() []Addr {
 // switches involving those links are visible to change detection. Loopback,
 // link-local, unspecified, and multicast addresses are still excluded.
 func ListMonitor() []Addr {
+	if raw, def, ok := platformSnapshot(); ok {
+		return buildMonitor(raw, def)
+	}
 	raw := enumerateRaw()
 	if raw == nil {
 		return nil
@@ -158,9 +227,10 @@ func SameSubnet(addrs []Addr, ip netip.Addr) (netip.Prefix, bool) {
 // ordering; the pure build step takes this so tests can drive it without a
 // real host.
 type rawIface struct {
-	Name  string
-	Up    bool
-	Addrs []netip.Prefix
+	Name         string
+	Up           bool
+	PointToPoint bool
+	Addrs        []netip.Prefix
 }
 
 // build filters and orders raw interfaces into the candidate list. It is pure.
@@ -189,7 +259,7 @@ func buildWithFilter(ifaces []rawIface, defaultName string, allowCGNAT bool) []A
 				IP:       ip,
 				Prefix:   p.Masked(),
 				Iface:    ifc.Name,
-				Priority: priority(ifc.Name, defaultName),
+				Priority: priority(ifc.Name, defaultName, ifc.PointToPoint),
 			})
 		}
 	}
@@ -211,12 +281,13 @@ func buildWithFilter(ifaces []rawIface, defaultName string, allowCGNAT bool) []A
 }
 
 // priority is the ordering tier for an interface: the default-route interface
-// first, virtual / container / VPN interfaces last, everything else in between.
-func priority(name, defaultName string) int {
+// first, virtual / container / VPN (or non-default point-to-point) interfaces
+// last, everything else in between.
+func priority(name, defaultName string, pointToPoint bool) int {
 	if name != "" && name == defaultName {
 		return prioDefault
 	}
-	if virtualName(name) {
+	if pointToPoint || virtualName(name) {
 		return prioVirtual
 	}
 	return prioPhysical

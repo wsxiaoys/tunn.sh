@@ -404,6 +404,12 @@ const sshAuthHeader = "X-Tunn-Auth"
 // sshAuthWindow is how many seconds the request timestamp may be from now.
 const sshAuthWindow = 30
 
+// sshWSReadLimit bounds the maximum WebSocket message size accepted on the
+// :443 SSH tunnel. coder/websocket defaults to 32 KiB, which causes single
+// writes larger than 32 KiB (e.g. bulk SSH channel writes) to fail with 1009
+// StatusMessageTooBig.
+const sshWSReadLimit = 1 << 20 // 1 MiB
+
 // sshAuthMessage is the string the caller signs: a fixed domain line, then the
 // request line (method, path, host) and the timestamp. Host is the literal
 // Host header value (it may include a port).
@@ -444,7 +450,7 @@ func (s *Server) verifyUpgradeAuth(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	sigBlob, err := base64.RawURLEncoding.DecodeString(sigB64)
+	sigWire, err := base64.RawURLEncoding.DecodeString(sigB64)
 	if err != nil {
 		return false
 	}
@@ -455,8 +461,11 @@ func (s *Server) verifyUpgradeAuth(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	sig := &gossh.Signature{Format: pub.Type(), Blob: sigBlob}
-	if err := pub.Verify([]byte(sshAuthMessage(r, ts)), sig); err != nil {
+	var sig gossh.Signature
+	if err := gossh.Unmarshal(sigWire, &sig); err != nil {
+		return false
+	}
+	if err := pub.Verify([]byte(sshAuthMessage(r, ts)), &sig); err != nil {
 		return false
 	}
 	_, mem, ok, err := s.cfg.Mesh.Store.Lookup(store.KeyString(pub))
@@ -501,6 +510,7 @@ func (s *Server) serveSSH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.CloseNow()
+	c.SetReadLimit(sshWSReadLimit)
 	back, err := net.Dial("tcp", s.cfg.SSHAddr)
 	if err != nil {
 		s.log().Error("web ssh-443 dial failed", "addr", s.cfg.SSHAddr, "err", err)

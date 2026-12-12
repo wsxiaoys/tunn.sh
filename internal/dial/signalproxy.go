@@ -589,7 +589,7 @@ func startSignalUpstream(cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, erro
 	}
 	proxyCmd := ""
 	if !cfg.disableSSH443 {
-		if pc, ok := ssh443Proxy(Config{Relay: cfg.Relay, SSH: sshCmd}); ok {
+		if pc, ok := ssh443Proxy(context.Background(), Config{Relay: cfg.Relay, SSH: sshCmd}); ok {
 			proxyCmd = pc
 		}
 	}

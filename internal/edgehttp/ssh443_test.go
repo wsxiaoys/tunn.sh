@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"io"
 	"net"
@@ -43,7 +44,21 @@ func authHeader(t *testing.T, s gossh.Signer, r *http.Request, ts string) string
 		t.Fatal(err)
 	}
 	return base64.RawURLEncoding.EncodeToString(s.PublicKey().Marshal()) + "." + ts + "." +
-		base64.RawURLEncoding.EncodeToString(sig.Blob)
+		base64.RawURLEncoding.EncodeToString(gossh.Marshal(sig))
+}
+
+// rsaSigner returns a fresh 2048-bit RSA SSH signer.
+func rsaSigner(t *testing.T) gossh.Signer {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := gossh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 // upgradeRequest is a GET / WebSocket upgrade as the root handler sees it.
@@ -68,6 +83,10 @@ func TestSSHUpgradeAuth(t *testing.T) {
 	}
 	node := signer(t)
 	if _, err := st.AddMember(room.ID, store.KeyString(node.PublicKey()), "tinybox", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	rsaMember := rsaSigner(t)
+	if _, err := st.AddMember(room.ID, store.KeyString(rsaMember.PublicKey()), "rsa-laptop", store.Access{Node: true}); err != nil {
 		t.Fatal(err)
 	}
 	device := signer(t)
@@ -97,6 +116,22 @@ func TestSSHUpgradeAuth(t *testing.T) {
 	}{
 		{"admin key", signed(admin, ts(0)), true},
 		{"node key", signed(node, ts(0)), true},
+		{"rsa key", signed(rsaMember, ts(0)), true},
+		{"rsa-sha2-256 key", func() *http.Request {
+			r := upgradeRequest()
+			as, ok := rsaMember.(gossh.AlgorithmSigner)
+			if !ok {
+				t.Fatal("rsa signer does not implement AlgorithmSigner")
+			}
+			when := ts(0)
+			sig, err := as.SignWithAlgorithm(rand.Reader, []byte(sshAuthMessage(r, when)), gossh.KeyAlgoRSASHA256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Header.Set(sshAuthHeader, base64.RawURLEncoding.EncodeToString(rsaMember.PublicKey().Marshal())+"."+when+"."+
+				base64.RawURLEncoding.EncodeToString(gossh.Marshal(sig)))
+			return r
+		}(), true},
 		{"skew within window", signed(admin, ts(-25*time.Second)), true},
 		{"device key", signed(device, ts(0)), false},
 		{"unknown key", signed(stranger, ts(0)), false},

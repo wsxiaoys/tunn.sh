@@ -159,13 +159,19 @@ void main() {
       ? null
       : NativeRoomWatch(dialLibrary);
 
+  final networkConnectivity = NativeNetworkConnectivity(
+    onInterfacesChanged: dialLibrary?.setNetworkInterfaces,
+  );
+  if (dialLibrary != null) {
+    networkConnectivity.startInterfaceSync();
+  }
   final terminalRepository = DartSshTerminalRepository(
     resolveBastionHost: resolveBastionHost,
     eventSink: diagEventSink,
   );
   final workspaceController = TerminalWorkspaceController(
     terminalRepository,
-    connectivity: NativeNetworkConnectivity(),
+    connectivity: networkConnectivity,
     eventSink: diagEventSink,
     latencyTracker: latencyTracker,
   );

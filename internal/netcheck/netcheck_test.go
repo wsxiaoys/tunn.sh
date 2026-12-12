@@ -636,6 +636,62 @@ func TestClassifyDualStackV6(t *testing.T) {
 	}
 }
 
+// TestClassifyBlackholedV6BoundedByGrace verifies that when IPv4 STUN succeeds
+// and IPv6 UDP is blackholed (never answers), classify returns promptly after
+// stunV6Grace instead of stalling for the full STUN retry timeout.
+func TestClassifyBlackholedV6BoundedByGrace(t *testing.T) {
+	v6Blackhole, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = v6Blackhole.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Drain packets on the IPv6 blackhole socket without ever replying.
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, _, err := v6Blackhole.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	v4PC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = v4PC.Close() })
+	go func() { _ = stun.Serve(ctx, v4PC) }()
+
+	orig := hasPublicIPv6
+	hasPublicIPv6 = func() bool { return true }
+	t.Cleanup(func() { hasPublicIPv6 = orig })
+
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var r Result
+	start := time.Now()
+	classify(ctx, pc, v4PC.LocalAddr().String(), []string{v6Blackhole.LocalAddr().String()}, &r)
+	took := time.Since(start)
+
+	if r.External == "" {
+		t.Fatalf("External empty (notes=%v)", r.Notes)
+	}
+	if r.ExternalV6 != "" {
+		t.Fatalf("ExternalV6 = %q, want empty on blackholed IPv6", r.ExternalV6)
+	}
+	if took >= time.Second {
+		t.Fatalf("classify with blackholed IPv6 took %v, want < 1s (bounded by stunV6Grace)", took)
+	}
+}
+
 // stubPortal points the :80 captive-portal probe at base for the test's
 // duration, mirroring stubHealthz so unit tests never hit the real relay.
 func stubPortal(t *testing.T, base string) {

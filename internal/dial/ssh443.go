@@ -67,9 +67,10 @@ func dialSSH443URL(relay string) (string, bool) {
 }
 
 // ssh443Proxy returns the ProxyCommand that tunnels this caller's relay ssh
-// through :443, and whether to use it. In auto mode it probes :22 once and
-// falls back only when that direct connect fails.
-func ssh443Proxy(cfg Config) (string, bool) {
+// through :443, and whether to use it. In auto mode it probes :22 once
+// (honoring ctx cancellation) and falls back only when that direct connect
+// fails.
+func ssh443Proxy(ctx context.Context, cfg Config) (string, bool) {
 	mode := dialSSH443Mode()
 	if mode == "off" {
 		return "", false
@@ -78,7 +79,7 @@ func ssh443Proxy(cfg Config) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if mode == "auto" && probeRelay22(cfg.Relay) {
+	if mode == "auto" && probeRelay22(ctx, cfg.Relay) {
 		return "", false
 	}
 	host, port := splitRelay(cfg.Relay)
@@ -101,17 +102,17 @@ func ssh443Proxy(cfg Config) (string, bool) {
 }
 
 // probeRelay22 reports whether a direct TCP :22 connect to the relay succeeds
-// within the probe timeout. It is a var so tests can stub reachability without
-// waiting for real TCP timeouts.
+// within the probe timeout (or ctx deadline/cancellation). It is a var so tests
+// can stub reachability without waiting for real TCP timeouts.
 var probeRelay22 = defaultProbeRelay22
 
-func defaultProbeRelay22(relay string) bool {
+func defaultProbeRelay22(ctx context.Context, relay string) bool {
 	host, port := splitRelay(relay)
 	if port == "" {
 		port = "22"
 	}
 	d := net.Dialer{Timeout: ssh443ProbeTimeout}
-	c, err := d.Dial("tcp", net.JoinHostPort(host, port))
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return false
 	}

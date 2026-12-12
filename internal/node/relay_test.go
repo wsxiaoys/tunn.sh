@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"net"
 	"slices"
 	"testing"
@@ -264,5 +265,136 @@ func TestAdvertisedStreams(t *testing.T) {
 	}
 	if slices.Contains(advertisedStreams(dl, true, false), proto.StreamRelay) {
 		t.Error("--peer-relay=false still advertised the relay capability")
+	}
+}
+
+// Completed (actively spliced) pairs must still count toward relayTable.max
+// until the splice exits and calls the returned release func.
+func TestRelayTableActiveSpliceCap(t *testing.T) {
+	t.Parallel()
+	tt := newRelayTable(time.Minute, 2)
+	s1, ok := tt.install("a1", "a2", nil, nil)
+	if !ok {
+		t.Fatal("slot 1 refused")
+	}
+	s2, ok := tt.install("b1", "b2", nil, nil)
+	if !ok {
+		t.Fatal("slot 2 refused")
+	}
+	if tt.activeCount() != 2 {
+		t.Fatalf("activeCount = %d, want 2", tt.activeCount())
+	}
+
+	// Completing s1 transitions it from armed to an active splice: tokens are
+	// removed, but capacity remains occupied until release1() is called.
+	release1 := tt.complete(s1)
+	if tt.valid("a1") || tt.valid("a2") {
+		t.Fatal("completed slot tokens should be removed from entries")
+	}
+	if tt.activeCount() != 2 {
+		t.Fatalf("activeCount after complete = %d, want 2", tt.activeCount())
+	}
+	if _, ok := tt.install("c1", "c2", nil, nil); ok {
+		t.Fatal("install succeeded while active splice + armed slot filled max")
+	}
+
+	// Completing s2 as well keeps both slots occupied as active splices.
+	release2 := tt.complete(s2)
+	if _, ok := tt.install("c1", "c2", nil, nil); ok {
+		t.Fatal("install succeeded while two active splices filled max")
+	}
+
+	// Releasing s1 (idempotently) frees exactly one slot.
+	release1()
+	release1()
+	if tt.activeCount() != 1 {
+		t.Fatalf("activeCount after release1 = %d, want 1", tt.activeCount())
+	}
+	if _, ok := tt.install("c1", "c2", nil, nil); !ok {
+		t.Fatal("install refused after active splice released")
+	}
+	release2()
+	if tt.activeCount() != 1 {
+		t.Fatalf("activeCount after release2 = %d, want 1", tt.activeCount())
+	}
+}
+
+// relayTable.await wakes immediately when install arms the awaited token
+// (without polling) and caps concurrent waiters at maxRelayWaiters so unknown
+// SNIs cannot pin unbounded goroutines.
+func TestRelayTableAwaitInstantWakeupAndCap(t *testing.T) {
+	t.Parallel()
+	tt := newRelayTable(time.Minute, 4)
+
+	// 1. Event-driven instant wakeup on install.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan bool, 1)
+	go func() {
+		got <- tt.await(ctx, "raceA", 5*time.Second)
+	}()
+	eventually(t, time.Second, "await waiter registered", func() bool {
+		tt.mu.Lock()
+		defer tt.mu.Unlock()
+		return tt.waiterCount == 1
+	})
+	start := time.Now()
+	if _, ok := tt.install("raceA", "raceB", nil, nil); !ok {
+		t.Fatal("install race slot")
+	}
+	select {
+	case ok := <-got:
+		if !ok {
+			t.Fatal("await returned false after token was installed")
+		}
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Fatalf("await wakeup took %v, want instant", d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("await did not wake after install")
+	}
+
+	// 2. Waiter cap: maxRelayWaiters unknown tokens block, the next returns
+	// false immediately without blocking.
+	wctx, wcancel := context.WithCancel(context.Background())
+	done := make(chan bool, maxRelayWaiters)
+	for i := range maxRelayWaiters {
+		tok := "unknown-" + string(rune('a'+i))
+		go func() {
+			done <- tt.await(wctx, tok, 5*time.Second)
+		}()
+	}
+	eventually(t, time.Second, "all waiter slots filled", func() bool {
+		tt.mu.Lock()
+		defer tt.mu.Unlock()
+		return tt.waiterCount == maxRelayWaiters
+	})
+
+	overflowStart := time.Now()
+	if tt.await(wctx, "overflow-tok", 5*time.Second) {
+		t.Fatal("overflow await unexpectedly returned true")
+	}
+	if d := time.Since(overflowStart); d > 100*time.Millisecond {
+		t.Fatalf("overflow await blocked for %v, want immediate false", d)
+	}
+
+	// Cancelling context releases all waiters cleanly.
+	wcancel()
+	for range maxRelayWaiters {
+		select {
+		case ok := <-done:
+			if ok {
+				t.Fatal("cancelled unknown await returned true")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("cancelled waiter did not exit")
+		}
+	}
+	tt.mu.Lock()
+	remaining := tt.waiterCount
+	waiterKeys := len(tt.waiters)
+	tt.mu.Unlock()
+	if remaining != 0 || waiterKeys != 0 {
+		t.Fatalf("waiters leaked: count=%d keys=%d", remaining, waiterKeys)
 	}
 }

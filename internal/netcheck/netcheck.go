@@ -169,6 +169,10 @@ func Run(ctx context.Context, cfg Config) Result {
 // Package var so unit tests can exercise dual-stack IPv6 STUN on IPv4-only hosts.
 var hasPublicIPv6 = func() bool { return netiface.HasPublicIPv6(netiface.List()) }
 
+// stunV6Grace bounds how long IPv6 STUN may lag behind a completed IPv4 STUN
+// check so an IPv6 UDP blackhole cannot stall `tunn netcheck`.
+const stunV6Grace = 150 * time.Millisecond
+
 // classify runs the multi-leg STUN check (IPv4 + optional IPv6 when the host
 // has a local global IPv6 address) and fills NAT, the mapped endpoints, the
 // STUN round-trip, and per-leg diagnostic notes.
@@ -178,7 +182,7 @@ func classify(ctx context.Context, pc net.PacketConn, primary string, secondarie
 		r.Notes = append(r.Notes, "stun primary: "+err.Error())
 		return
 	}
-	res, err := stun.DetectNATDual(ctx, pc, v4Legs, v6s, 0)
+	res, err := stun.DetectNATDual(ctx, pc, v4Legs, v6s, stunV6Grace)
 	if err != nil {
 		// Only a canceled/expired context reaches here (a blocked or silent
 		// server is itself a class), so report and leave NAT empty.

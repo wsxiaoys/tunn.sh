@@ -108,12 +108,16 @@ func (p *Pool) Session(addr string) (*Session, error) {
 // for peerIdleTTL, so a dead address (an edge redeployed at a new one) does
 // not sit in the map forever. It runs opportunistically on each Session call,
 // so no background goroutine is needed. A peer still in backoff keeps its
-// entry, so its pause is not reset.
+// entry, so its pause is not reset. Peers whose mutex is currently held (e.g.
+// mid-dial) are skipped via TryLock so a slow dial to one peer never stalls
+// Session calls for healthy peers.
 func (p *Pool) prune(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for addr, pr := range p.peers {
-		pr.mu.Lock()
+		if !pr.mu.TryLock() {
+			continue
+		}
 		dead := pr.sess == nil || pr.sess.IsClosed()
 		idle := !pr.lastUsed.IsZero() && now.Sub(pr.lastUsed) >= peerIdleTTL
 		backingOff := now.Before(pr.retryAt)
