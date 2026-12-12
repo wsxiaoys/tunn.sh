@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -28,9 +30,12 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/edgehttp"
+	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
+	"tunn.sh/internal/store"
 	"tunn.sh/internal/stun"
 )
 
@@ -3395,4 +3400,259 @@ type closeTrackPacketConn struct {
 func (c *closeTrackPacketConn) Close() error {
 	c.closed.Store(true)
 	return c.PacketConn.Close()
+}
+
+// TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack proves end-to-end
+// cross-transport roaming for a resumed session:
+//  1. Opens a resumed session over direct QUIC on natlab.WAN (with :22 reachable).
+//  2. Simulates roaming to a :443-only restricted network: UDP is blackholed on
+//     natlab.WAN AND TCP :22 is blackholed (blocks until ctx.Done), then triggers
+//     a network change probe.
+//  3. Verifies the SAME resumed session seamlessly reattaches over the :443
+//     WebSocket relay endpoint with zero lost bytes.
+//  4. Unblocks UDP on natlab.WAN and verifies the session upgrades back to
+//     direct QUIC with zero lost bytes.
+func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
+	t.Setenv("TUNN_PEER_RELAY", "0")
+
+	w := natlab.New(88)
+	primary, secondary := natStunServers(w)
+	nodeKey := testHostKey(t)
+	nodeSSHPub, err := ssh.NewPublicKey(nodeKey.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(nodeSSHPub)))
+
+	nodeEP := w.Add("node", natlab.Public)
+	defer nodeEP.Close()
+
+	var (
+		epMu  sync.Mutex
+		epSeq int
+	)
+	newCallerSocket := func() (net.PacketConn, error) {
+		epMu.Lock()
+		epSeq++
+		name := fmt.Sprintf("caller-%d", epSeq)
+		epMu.Unlock()
+		ep := w.Add(name, natlab.Cone)
+		t.Cleanup(func() { _ = ep.Close() })
+		return ep, nil
+	}
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	_ = startSim(t, nodeKey, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
+
+	// Local fake relay SSH server serving both punch signaling and the resume
+	// fallback direct-tcpip stream into the same resume.Manager.
+	fr := startFakeRelay(t, proto.PunchResp{
+		OK:         true,
+		Resume:     true,
+		HostKey:    hostKeyLine,
+		Candidates: []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+	}, func(c net.Conn) {
+		_ = mgr.Serve(c)
+	})
+	// Refuse direct-tcpip during initial connect so the session deterministically
+	// opens over direct QUIC first, then re-enable before roaming to :443 WS.
+	fr.refuseDirect.Store(true)
+
+	// Local edgehttp :443 WebSocket server fronting the fake relay SSH server.
+	callerKey := testSigner(t)
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateRoom(store.KeyString(callerKey.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	var wsHits atomic.Int32
+	baseHandler := edgehttp.New(edgehttp.Config{Mesh: mesh.New(st), SSHAddr: fr.addr}).Handler()
+	webSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		wsHits.Add(1)
+		baseHandler.ServeHTTP(rw, req)
+	}))
+	t.Cleanup(webSrv.Close)
+
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, "ws"+strings.TrimPrefix(webSrv.URL, "http"))
+
+	// Toggleable :22 TCP dialer: initially connects normally; when block22 is
+	// flipped on, existing :22 connections are severed (as on a network roam)
+	// and new :22 dials silently blackhole until ctx.Done().
+	var (
+		block22    atomic.Bool
+		tcpMu      sync.Mutex
+		tcpConns   []net.Conn
+		severTCP22 = func() {
+			tcpMu.Lock()
+			conns := tcpConns
+			tcpConns = nil
+			tcpMu.Unlock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		}
+	)
+	rc := NewRelayClient(RelayClientConfig{
+		Relay:   fr.addr,
+		Target:  "gpu.tunn",
+		Port:    "22",
+		Signer:  callerKey,
+		HostKey: ssh.FixedHostKey(fr.pub),
+		Pool:    newTestPool(t),
+		dialTCP: func(ctx context.Context, addr string) (net.Conn, error) {
+			if block22.Load() {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			var d net.Dialer
+			c, err := d.DialContext(ctx, "tcp", addr)
+			if err == nil {
+				tcpMu.Lock()
+				tcpConns = append(tcpConns, c)
+				tcpMu.Unlock()
+			}
+			return c, err
+		},
+	})
+	t.Cleanup(func() { _ = rc.Close() })
+
+	var (
+		routeMu sync.Mutex
+		routes  []string
+	)
+	relayCh := make(chan struct{}, 4)
+	upgradedCh := make(chan struct{}, 4)
+	var expectUpgrade atomic.Bool
+
+	probeCh := make(chan struct{}, 4)
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay:                fr.addr,
+			Target:               "gpu.tunn",
+			Port:                 "22",
+			SSH:                  []string{"false"},
+			CacheDir:             t.TempDir(),
+			StunPrimary:          primary,
+			StunSecondary:        secondary,
+			Stdin:                pr,
+			Stdout:               out,
+			Log:                  io.Discard,
+			HeadStart:            2 * time.Second,
+			UpgradeDelay:         150 * time.Millisecond,
+			UpgradeWindow:        3 * time.Second,
+			ActiveMigrateTimeout: 50 * time.Millisecond,
+			RelayTransport:       rc,
+			Probe:                probeCh,
+			newSocket:            newCallerSocket,
+			OnRoute: func(rt Route) {
+				routeMu.Lock()
+				routes = append(routes, rt.Kind)
+				routeMu.Unlock()
+				switch rt.Kind {
+				case "relay":
+					select {
+					case relayCh <- struct{}{}:
+					default:
+					}
+				case "direct", "direct-wan":
+					if expectUpgrade.Load() {
+						select {
+						case upgradedCh <- struct{}{}:
+						default:
+						}
+					}
+				}
+			},
+		})
+	}()
+
+	seenRoutes := func() []string {
+		routeMu.Lock()
+		defer routeMu.Unlock()
+		return append([]string(nil), routes...)
+	}
+
+	// 1. Verify initial session runs over direct QUIC.
+	if _, err := pw.Write([]byte("before-roam\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before-roam\n"), 10*time.Second) {
+		t.Fatalf("no initial echo over direct QUIC; got %q (routes: %v)", out.String(), seenRoutes())
+	}
+	if rts := seenRoutes(); len(rts) == 0 || (rts[0] != "direct" && rts[0] != "direct-wan") {
+		t.Fatalf("initial route = %v, want direct or direct-wan", rts)
+	}
+	if wsHits.Load() != 0 {
+		t.Fatalf("unexpected :443 WS hits before roam: %d", wsHits.Load())
+	}
+
+	// 2. Roam to a :443-only restricted network: blackhole UDP and TCP :22,
+	// sever old :22 sockets, and trigger a network change probe.
+	fr.refuseDirect.Store(false)
+	nodeEP.Blackhole(true)
+	block22.Store(true)
+	severTCP22()
+	probeCh <- struct{}{}
+
+	if _, err := pw.Write([]byte("during-443\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-relayCh:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("did not roam onto :443 WS relay; routes: %v, wsHits: %d", seenRoutes(), wsHits.Load())
+	}
+	wantMid := "before-roam\nduring-443\n"
+	if !out.waitFor(len(wantMid), 10*time.Second) {
+		t.Fatalf("no echo over :443 WS relay; got %q, want %q", out.String(), wantMid)
+	}
+	if got := out.String(); got != wantMid {
+		t.Fatalf("byte stream mismatch on :443 WS: got %q, want %q", got, wantMid)
+	}
+	if wsHits.Load() == 0 {
+		t.Fatal("expected :443 WebSocket server to carry traffic after roam, got 0 hits")
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("after roam to :443 WS, node holds %d sessions, want 1", n)
+	}
+
+	// 3. Unblock UDP and verify background upgrade returns to direct QUIC.
+	expectUpgrade.Store(true)
+	nodeEP.Blackhole(false)
+	select {
+	case <-upgradedCh:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("did not upgrade back to direct QUIC; routes: %v", seenRoutes())
+	}
+
+	if _, err := pw.Write([]byte("after-upgrade\n")); err != nil {
+		t.Fatal(err)
+	}
+	wantFinal := "before-roam\nduring-443\nafter-upgrade\n"
+	if !out.waitFor(len(wantFinal), 10*time.Second) {
+		t.Fatalf("no echo after upgrade back to direct QUIC; got %q, want %q", out.String(), wantFinal)
+	}
+	if got := out.String(); got != wantFinal {
+		t.Fatalf("final byte stream mismatch: got %q, want %q", got, wantFinal)
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("after upgrade back to QUIC, node holds %d sessions, want 1", n)
+	}
+
+	cancel()
+	_ = pw.Close()
+	_ = pr.Close()
+	<-done
 }
