@@ -55,6 +55,16 @@ name: android-pool
 # fails loudly if it does not happen — an unpaired run must never be able to
 # report a green "the pool is fine".
 
+# DISPATCH-ONLY in the delivered shape (`pool/android`, PR #908): the only
+# trigger there is `workflow_dispatch`. THIS THROWAWAY BRANCH
+# (`ci/android-pool-dispatch`) adds a `push` trigger for one reason: GitHub
+# refuses to dispatch a `workflow_dispatch` workflow that has never been on the
+# default branch ("workflow android-pool.yml not found on the default branch",
+# HTTP 404), and master is PR-only in this repo. A `push` trigger has no
+# fork exposure (forks cannot push to a branch of this repository), and the
+# branch is deleted once the run has been recorded. The delivered file on
+# `pool/android` keeps `workflow_dispatch` as its only trigger — see the
+# security note above.
 on:
   workflow_dispatch:
     inputs:
@@ -65,7 +75,7 @@ on:
         options:
           - probe
           - assert
-        default: probe
+        default: assert
       api_level:
         description: "Android API level for the AVD (the spike used android-35)"
         required: true
@@ -80,7 +90,10 @@ on:
         description: "How long the driver waits for the outside controller to enrol the app"
         required: true
         type: string
-        default: "900"
+        default: "1500"
+  push:
+    branches:
+      - ci/android-pool-dispatch
 
 permissions:
   contents: read
@@ -98,10 +111,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      MODE: ${{ inputs.mode }}
-      API_LEVEL: ${{ inputs.api_level }}
-      HOLD_SECONDS: ${{ inputs.hold_seconds }}
-      PAIR_TIMEOUT: ${{ inputs.pair_timeout_seconds }}
+      MODE: ${{ inputs.mode || 'assert' }}
+      API_LEVEL: ${{ inputs.api_level || '35' }}
+      HOLD_SECONDS: ${{ inputs.hold_seconds || '1800' }}
+      PAIR_TIMEOUT: ${{ inputs.pair_timeout_seconds || '1500' }}
       NODE_NAME: ci-android
       EXPECTED_NODE_NAME: ci-android
       STUB_PORT: "5173"
