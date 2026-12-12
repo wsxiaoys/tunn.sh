@@ -1,8 +1,7 @@
 import 'dart:convert';
-import 'dart:isolate';
 
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 
@@ -171,8 +170,8 @@ class NativePushRelayClient implements PushRelayClient {
   }
 }
 
-/// Loads the embedded engine inside a background isolate and calls
-/// `tunn_relay_exec`, so blocking SSH I/O stays off the UI thread.
+/// Runs `tunn_relay_exec` on the shared FFI worker isolate pool, so blocking
+/// SSH I/O stays off the UI thread.
 Future<String?> isolateRelayExec({
   required String relay,
   required String user,
@@ -180,12 +179,12 @@ Future<String?> isolateRelayExec({
   required String relayHostKey,
   required String cmd,
 }) {
-  return Isolate.run(() {
-    final library = TunnDialLibrary.tryLoad();
-    if (library == null) {
+  return TunnFfiWorkerPool.instance.run((native) {
+    final dial = native?.dial;
+    if (dial == null) {
       return null;
     }
-    return library.relayExec(
+    return dial.relayExec(
       relay: relay,
       user: user,
       keyPem: keyPem,

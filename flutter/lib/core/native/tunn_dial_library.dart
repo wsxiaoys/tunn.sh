@@ -1,11 +1,11 @@
 import 'dart:convert';
 import 'dart:ffi';
-import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:tunn_app/core/native/tunn_dylib_loader.dart';
 import 'package:tunn_app/core/native/tunn_ffi_bindings.g.dart';
+import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
 
 /// The native calls the embedded Go bridge exposes. It is an interface so a test
 /// (or a future non-FFI backend) can stand in without the dylib.
@@ -484,16 +484,16 @@ class TunnDialLibrary implements TunnDialBackend {
   }
 }
 
-/// Loads the embedded engine inside a background isolate and calls
-/// `tunn_relay_reset`, so Go mutex acquisition and pooled socket teardown never
-/// block the UI thread. Returns null when the engine is absent.
+/// Runs `tunn_relay_reset` on the shared FFI worker isolate pool, so Go mutex
+/// acquisition and pooled socket teardown never block the UI thread. Returns
+/// null when the engine is absent.
 Future<String?> isolateResetRelay() {
-  return Isolate.run(() {
-    final library = TunnDialLibrary.tryLoad();
-    if (library == null) {
+  return TunnFfiWorkerPool.instance.run((native) {
+    final dial = native?.dial;
+    if (dial == null) {
       return null;
     }
-    return library.resetRelay();
+    return dial.resetRelay();
   });
 }
 
