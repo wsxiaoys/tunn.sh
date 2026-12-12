@@ -289,9 +289,10 @@ TunnDialTarget? tunnTargetForHost(
 }
 
 /// Parses the JSON object the Go bridge's `tunn_dial_start` returns:
-/// `{"id":"d1"}` on success, `{"error":"..."}` otherwise.
-/// Returns the opaque session ID, or throws [AppFailure] with the bridge error.
-String parseTunnDialStart(String json) {
+/// `{"id":1}` on success, `{"error":"..."}` otherwise.
+/// Returns the positive numeric session handle, or throws [AppFailure] with the
+/// bridge error.
+int parseTunnDialStart(String json) {
   final Object? decoded;
   try {
     decoded = jsonDecode(json);
@@ -306,7 +307,7 @@ String parseTunnDialStart(String json) {
     throw AppFailure('Could not start the tunn dial link.', error);
   }
   final id = decoded['id'];
-  if (id is! String || id.isEmpty) {
+  if (id is! int || id <= 0) {
     throw const AppFailure('The tunn dial bridge returned no session id.');
   }
   return id;

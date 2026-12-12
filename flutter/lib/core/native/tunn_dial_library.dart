@@ -12,7 +12,7 @@ abstract interface class TunnDialBackend {
   /// Starts an in-process dial session that pushes raw SSH bytes (`Uint8List`)
   /// and JSON status/closed events (`String`) to [dartPort] via
   /// `Dart_PostCObject` (after one-time `Dart_InitializeApiDL` with [dartApi]).
-  /// Returns the bridge's raw JSON reply (`{"id":"d1"}` or `{"error":...}`).
+  /// Returns the bridge's raw JSON reply (`{"id":1}` or `{"error":...}`).
   String start({
     required String relay,
     required String target,
@@ -27,15 +27,15 @@ abstract interface class TunnDialBackend {
   /// Enqueues outbound bytes for the live session [id] without blocking.
   /// Returns `0` on success, `-1` if [id] is unknown/closed, or `-2` if the
   /// session's bounded write buffer is full.
-  int write(String id, Uint8List data);
+  int write(int id, Uint8List data);
 
-  /// Stops the session whose opaque ID [start] returned. Idempotent.
-  void stop(String id);
+  /// Stops the session whose numeric handle [start] returned. Idempotent.
+  void stop(int id);
 
   /// Triggers an immediate liveness probe of the live resume transport for
-  /// session [id], or for every active dial session when [id] is empty (`""`).
+  /// session [id], or for every active dial session when [id] is `0`.
   /// Strictly non-blocking.
-  void probe(String id);
+  void probe(int id);
 
   /// Runs `tunn netcheck` for [relay] and returns its Result JSON. BLOCKING, up
   /// to ~10s; the caller must run it off the UI thread (a background isolate).
@@ -142,12 +142,12 @@ typedef _StartDart =
       int,
       Pointer<Void>,
     );
-typedef _WriteNative = Int32 Function(Pointer<Utf8>, Pointer<Uint8>, Int32);
-typedef _WriteDart = int Function(Pointer<Utf8>, Pointer<Uint8>, int);
-typedef _StopNative = Void Function(Pointer<Utf8>);
-typedef _StopDart = void Function(Pointer<Utf8>);
-typedef _ProbeNative = Void Function(Pointer<Utf8>);
-typedef _ProbeDart = void Function(Pointer<Utf8>);
+typedef _WriteNative = Int32 Function(Uint64, Pointer<Uint8>, Int32);
+typedef _WriteDart = int Function(int, Pointer<Uint8>, int);
+typedef _StopNative = Void Function(Uint64);
+typedef _StopDart = void Function(int);
+typedef _ProbeNative = Void Function(Uint64);
+typedef _ProbeDart = void Function(int);
 typedef _NetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _NetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _RoomInfoNative =
@@ -229,7 +229,7 @@ const String _emptyDialReplyError =
     '{"error":"the tunn dial bridge returned nothing"}';
 
 /// The embedded Go `tunn dial` engine, exposed to dart:ffi through its C API:
-/// `tunn_dial_start` (returns opaque session id `{"id":"d1"}`),
+/// `tunn_dial_start` (returns numeric session handle `{"id":1}`),
 /// `tunn_dial_write`, `tunn_dial_stop`, `tunn_dial_probe`, `tunn_netcheck`
 /// (the local NAT/edge check), `tunn_ping` (the four-route RTT diagnostic over
 /// the in-process relay client), `tunn_room_info`, `tunn_room_watch_start`,
@@ -413,42 +413,26 @@ class TunnDialLibrary implements TunnDialBackend {
   }
 
   @override
-  int write(String id, Uint8List data) {
-    final idC = id.toNativeUtf8();
+  int write(int id, Uint8List data) {
     Pointer<Uint8> buf = nullptr;
     try {
       if (data.isNotEmpty) {
         buf = malloc.allocate<Uint8>(data.length);
         buf.asTypedList(data.length).setAll(0, data);
       }
-      return _write(idC, buf, data.length);
+      return _write(id, buf, data.length);
     } finally {
       if (buf != nullptr) {
         malloc.free(buf);
       }
-      malloc.free(idC);
     }
   }
 
   @override
-  void stop(String id) {
-    final idC = id.toNativeUtf8();
-    try {
-      _stop(idC);
-    } finally {
-      malloc.free(idC);
-    }
-  }
+  void stop(int id) => _stop(id);
 
   @override
-  void probe(String id) {
-    final idC = id.toNativeUtf8();
-    try {
-      _probe(idC);
-    } finally {
-      malloc.free(idC);
-    }
-  }
+  void probe(int id) => _probe(id);
 
   @override
   String netcheck(String relay) => _stringCall(_netcheck, relay);

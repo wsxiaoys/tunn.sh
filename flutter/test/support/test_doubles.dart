@@ -1157,8 +1157,8 @@ class FakeTunnDialBackend implements TunnDialBackend {
 
   final String reply;
   int writeResult;
-  final int Function(String id, Uint8List data)? onWrite;
-  final void Function(String id)? onProbe;
+  final int Function(int id, Uint8List data)? onWrite;
+  final void Function(int id)? onProbe;
   final void Function()? onResetRelay;
   final String netcheckReply;
   String pingReply;
@@ -1166,9 +1166,9 @@ class FakeTunnDialBackend implements TunnDialBackend {
   String relayExecReply;
   String roomWatchStartReply;
   final starts = <Map<String, Object?>>[];
-  final writes = <({String id, Uint8List data})>[];
-  final stops = <String>[];
-  final probes = <String>[];
+  final writes = <({int id, Uint8List data})>[];
+  final stops = <int>[];
+  final probes = <int>[];
   final netchecks = <String>[];
   final roomInfos = <Map<String, String>>[];
   final relayExecs = <Map<String, String>>[];
@@ -1202,7 +1202,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
   }
 
   @override
-  int write(String id, Uint8List data) {
+  int write(int id, Uint8List data) {
     writes.add((id: id, data: Uint8List.fromList(data)));
     if (onWrite != null) {
       return onWrite!(id, data);
@@ -1211,10 +1211,10 @@ class FakeTunnDialBackend implements TunnDialBackend {
   }
 
   @override
-  void stop(String id) => stops.add(id);
+  void stop(int id) => stops.add(id);
 
   @override
-  void probe(String id) {
+  void probe(int id) {
     probes.add(id);
     onProbe?.call(id);
   }

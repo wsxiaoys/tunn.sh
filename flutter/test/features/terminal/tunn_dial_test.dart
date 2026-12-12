@@ -212,8 +212,8 @@ void main() {
   });
 
   group('parseTunnDialStart', () {
-    test('reads the opaque session id on success', () {
-      expect(parseTunnDialStart('{"id":"d1"}'), 'd1');
+    test('reads the numeric session handle on success', () {
+      expect(parseTunnDialStart('{"id":1}'), 1);
     });
 
     test('throws the bridge error on failure', () {
@@ -231,7 +231,8 @@ void main() {
 
     test('throws on malformed or missing-id reply', () {
       expect(() => parseTunnDialStart('{"nope":1}'), throwsA(isA<AppFailure>()));
-      expect(() => parseTunnDialStart('{"id":""}'), throwsA(isA<AppFailure>()));
+      expect(() => parseTunnDialStart('{"id":0}'), throwsA(isA<AppFailure>()));
+      expect(() => parseTunnDialStart('{"id":"d1"}'), throwsA(isA<AppFailure>()));
       expect(() => parseTunnDialStart('not json'), throwsA(isA<AppFailure>()));
     });
   });
@@ -380,7 +381,7 @@ void main() {
       () async {
         late ReceivePort port;
         final backend = FakeTunnDialBackend(
-          '{"id":"d42"}',
+          '{"id":42}',
           onWrite: (id, data) {
             // Echo outbound bytes right back over the ReceivePort.
             port.sendPort.send(Uint8List.fromList(data));
@@ -434,14 +435,14 @@ void main() {
 
         final received = await receivedFuture;
         expect(utf8.decode(received), expected);
-        expect(backend.writes.map((w) => w.id).toSet(), {'d42'});
+        expect(backend.writes.map((w) => w.id).toSet(), {42});
         expect(
           utf8.decode(backend.writes.expand((w) => w.data).toList()),
           'hi there!\n',
         );
 
         await socket.close();
-        expect(backend.stops, ['d42']);
+        expect(backend.stops, [42]);
       },
     );
 
@@ -449,7 +450,7 @@ void main() {
       'R1: pushed status events update route immediately across route upgrade and link up -> down -> up',
       () async {
         late ReceivePort port;
-        final backend = FakeTunnDialBackend('{"id":"d7"}');
+        final backend = FakeTunnDialBackend('{"id":7}');
         final dial = NativeTunnDial(
           backend,
           dartApi: nullptr,
@@ -520,7 +521,7 @@ void main() {
         expect(updates.length, 4);
 
         await socket.close();
-        expect(backend.stops, ['d7']);
+        expect(backend.stops, [7]);
       },
     );
 
@@ -528,7 +529,7 @@ void main() {
       'R1: remote closed event ends stream and completes done cleanly without premature route disposal',
       () async {
         late ReceivePort port;
-        final backend = FakeTunnDialBackend('{"id":"d9"}');
+        final backend = FakeTunnDialBackend('{"id":9}');
         final dial = NativeTunnDial(
           backend,
           dartApi: nullptr,
@@ -567,7 +568,7 @@ void main() {
         socket.route.removeListener(noop);
 
         await socket.close();
-        expect(backend.stops, ['d9']);
+        expect(backend.stops, [9]);
       },
     );
 
@@ -649,7 +650,7 @@ void main() {
     );
 
     test('rejects an empty identity key before starting the bridge', () {
-      final backend = FakeTunnDialBackend('{"id":"d1"}');
+      final backend = FakeTunnDialBackend('{"id":1}');
       final dial = NativeTunnDial(backend, dartApi: nullptr);
       expect(
         () => dial.connect(
@@ -700,7 +701,7 @@ void main() {
     test(
       'disposes route on close (even if stream never listened) and tolerates double close/destroy',
       () async {
-        final backend = FakeTunnDialBackend('{"id":"d11"}');
+        final backend = FakeTunnDialBackend('{"id":11}');
         late ValueNotifier<TunnelRoute?> createdRoute;
         final dial = NativeTunnDial(
           backend,
@@ -739,7 +740,7 @@ void main() {
 
         await socket.close();
         socket.destroy();
-        expect(backend.stops, ['d11']);
+        expect(backend.stops, [11]);
       },
     );
 
@@ -897,7 +898,7 @@ void main() {
   group('TunnDialSocket.probe', () {
     test('forwards probe to backend while open and becomes a no-op after close',
         () async {
-      final backend = FakeTunnDialBackend('{"id":"d-probe-1"}');
+      final backend = FakeTunnDialBackend('{"id":101}');
       final dial = NativeTunnDial(backend, dartApi: nullptr);
       final socket =
           await dial.connect(
@@ -912,11 +913,11 @@ void main() {
               as TunnDialSocket;
 
       socket.probe();
-      expect(backend.probes, ['d-probe-1']);
+      expect(backend.probes, [101]);
 
       await socket.close();
       socket.probe();
-      expect(backend.probes, ['d-probe-1']);
+      expect(backend.probes, [101]);
     });
   });
 
@@ -924,7 +925,7 @@ void main() {
     test(
       'rehome forwards to TunnDialSocket.probe via onRehome and becomes a no-op after close',
       () async {
-        final backend = FakeTunnDialBackend('{"id":"d-roam-1"}');
+        final backend = FakeTunnDialBackend('{"id":201}');
         final dial = NativeTunnDial(backend, dartApi: nullptr);
         final socket =
             await dial.connect(
@@ -958,14 +959,14 @@ void main() {
         await controller.connect();
         connectivity.emit();
         await Future<void>.delayed(Duration.zero);
-        expect(backend.probes, ['d-roam-1']);
+        expect(backend.probes, [201]);
 
         await session.rehome();
-        expect(backend.probes, ['d-roam-1', 'd-roam-1']);
+        expect(backend.probes, [201, 201]);
 
         await session.close();
         await session.rehome();
-        expect(backend.probes, ['d-roam-1', 'd-roam-1']);
+        expect(backend.probes, [201, 201]);
       },
     );
 

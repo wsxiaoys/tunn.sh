@@ -245,8 +245,19 @@ func (f *fakeDialSess) Close() error {
 	return nil
 }
 
+// decodeDialID extracts the positive numeric dial session handle from a
+// decoded dialStart reply.
+func decodeDialID(t *testing.T, reply map[string]any) uint64 {
+	t.Helper()
+	raw, ok := reply["id"].(float64)
+	if !ok || raw < 1 || float64(uint64(raw)) != raw {
+		t.Fatalf("dialStart reply = %v, want positive integer {\"id\":N}", reply)
+	}
+	return uint64(raw)
+}
+
 // TestDialStartWriteStopAndEvents verifies the full in-process dial C-API
-// lifecycle: opaque ID assignment, non-blocking write error codes (0/-1/-2),
+// lifecycle: numeric handle assignment, non-blocking write error codes (0/-1/-2),
 // byte push, combined status push (route + link cached across callbacks),
 // remote close push, and idempotent dialStop.
 func TestDialStartWriteStopAndEvents(t *testing.T) {
@@ -281,19 +292,19 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 			return true
 		},
 	))
-	id, _ := reply["id"].(string)
-	if !strings.HasPrefix(id, "d") {
-		t.Fatalf("dialStart reply = %v, want {\"id\":\"d...\"}", reply)
-	}
+	id := decodeDialID(t, reply)
 
-	// Writes: normal -> 0, empty -> 0, buffer full -> -2, unknown ID -> -1.
+	// Writes: normal -> 0, empty -> 0, buffer full -> -2, unknown/zero ID -> -1.
 	if rc := dialWrite(id, []byte("hello")); rc != 0 {
 		t.Fatalf("dialWrite(hello) = %d, want 0", rc)
 	}
 	if rc := dialWrite(id, nil); rc != 0 {
 		t.Fatalf("dialWrite(empty) = %d, want 0", rc)
 	}
-	if rc := dialWrite("d999999", []byte("x")); rc != -1 {
+	if rc := dialWrite(0, []byte("x")); rc != -1 {
+		t.Fatalf("dialWrite(0) = %d, want -1", rc)
+	}
+	if rc := dialWrite(999999, []byte("x")); rc != -1 {
 		t.Fatalf("dialWrite(unknown) = %d, want -1", rc)
 	}
 	sess.mu.Lock()
@@ -371,7 +382,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 			return true
 		},
 	))
-	id2, _ := reply2["id"].(string)
+	id2 := decodeDialID(t, reply2)
 	dialStop(id2)
 	dialStop(id2)
 	if rc := dialWrite(id2, []byte("after-stop")); rc != -1 {
@@ -428,7 +439,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 			return true
 		},
 	))
-	id, _ := reply["id"].(string)
+	id := decodeDialID(t, reply)
 	defer dialStop(id)
 
 	// Start with link=down.
@@ -554,7 +565,7 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 		},
 		func(string) bool { return true },
 	))
-	id, _ := reply["id"].(string)
+	id := decodeDialID(t, reply)
 
 	stopped := make(chan struct{})
 	go func() {
@@ -594,7 +605,7 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 }
 
 // TestDialProbeSingleAndAll verifies dialProbe(id) targets one live session,
-// dialProbe("") probes every live session, and unknown/closed/stopped sessions
+// dialProbe(0) probes every live session, and unknown/closed/stopped sessions
 // are ignored safely.
 func TestDialProbeSingleAndAll(t *testing.T) {
 	key, _ := testKeyPEM(t)
@@ -611,8 +622,8 @@ func TestDialProbeSingleAndAll(t *testing.T) {
 
 	r1 := decodeReply(t, dialStart("127.0.0.1:2222", "a.tunn", "22", "tunn", key, "", nil, nil))
 	r2 := decodeReply(t, dialStart("127.0.0.1:2222", "b.tunn", "22", "tunn", key, "", nil, nil))
-	id1, _ := r1["id"].(string)
-	id2, _ := r2["id"].(string)
+	id1 := decodeDialID(t, r1)
+	id2 := decodeDialID(t, r2)
 	defer dialStop(id1)
 	defer dialStop(id2)
 
@@ -627,24 +638,24 @@ func TestDialProbeSingleAndAll(t *testing.T) {
 		t.Fatalf("after dialProbe(id1): probes = (%d, %d), want (1, 0)", s1.probes, s2.probes)
 	}
 
-	// Empty id probes all active sessions.
-	dialProbe("")
+	// Handle 0 probes all active sessions.
+	dialProbe(0)
 	if s1.probes != 2 || s2.probes != 1 {
-		t.Fatalf("after dialProbe(\"\"): probes = (%d, %d), want (2, 1)", s1.probes, s2.probes)
+		t.Fatalf("after dialProbe(0): probes = (%d, %d), want (2, 1)", s1.probes, s2.probes)
 	}
 
 	// Unknown id is a safe no-op.
-	dialProbe("d-unknown")
+	dialProbe(999999)
 	if s1.probes != 2 || s2.probes != 1 {
 		t.Fatalf("after dialProbe(unknown): probes = (%d, %d), want (2, 1)", s1.probes, s2.probes)
 	}
 
-	// Stopped/closed sessions are skipped by both dialProbe(id) and dialProbe("").
+	// Stopped/closed sessions are skipped by both dialProbe(id) and dialProbe(0).
 	dialStop(id1)
 	s2.cfg.OnClose(nil)
 	dialProbe(id1)
 	dialProbe(id2)
-	dialProbe("")
+	dialProbe(0)
 	if s1.probes != 2 || s2.probes != 1 {
 		t.Fatalf("probed stopped/closed session: probes = (%d, %d), want (2, 1)", s1.probes, s2.probes)
 	}

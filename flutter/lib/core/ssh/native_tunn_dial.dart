@@ -46,7 +46,7 @@ class NativeTunnDial implements TunnDial {
       );
     }
     final receivePort = _createReceivePort();
-    final String sessionId;
+    final int sessionId;
     try {
       final reply = _backend.start(
         relay: target.relayAddress,

@@ -2,6 +2,7 @@ package resume
 
 import (
 	"bufio"
+	"encoding/binary"
 	"io"
 	"net"
 	"os"
@@ -234,6 +235,7 @@ func (s *session) notePongLocked() (time.Duration, bool) {
 // writeLoop drains queued control frames and the outgoing replay buffer to one
 // transport until it fails or the session ends.
 func (s *session) writeLoop(tr net.Conn, gen uint64) {
+	frameBuf := make([]byte, frameHeaderLen+maxDataChunk)
 	for {
 		s.mu.Lock()
 		for s.gen == gen && !s.closed && s.connected && len(s.pending) == 0 && s.sentOffset >= s.sendOffset {
@@ -272,8 +274,9 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		if n > maxDataChunk {
 			n = maxDataChunk
 		}
-		chunk := make([]byte, n)
-		copy(chunk, avail[:n])
+		frameBuf[0] = frameData
+		binary.BigEndian.PutUint32(frameBuf[1:frameHeaderLen], uint32(n))
+		copy(frameBuf[frameHeaderLen:frameHeaderLen+n], avail[:n])
 		if s.writeProbeCh != nil && !s.awaitingPeer && !s.frozen && !s.backpressuredLocked() {
 			s.awaitingPeer = true
 			s.awaitingSince = s.clockNow()
@@ -284,7 +287,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		}
 		s.mu.Unlock()
 
-		if err := s.sendFrame(tr, gen, frameData, chunk); err != nil {
+		if err := writeAll(tr, frameBuf[:frameHeaderLen+n]); err != nil {
 			s.detach(gen)
 			return
 		}

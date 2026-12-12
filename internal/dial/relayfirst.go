@@ -428,20 +428,50 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	res := make(chan *winner, len(cands))
-	for _, c := range cands {
-		go func(c proto.Candidate) {
-			// tctx carries a per-attempt timeout, so one unreachable candidate
-			// cannot stall the track past its own dial budget.
-			actx, acancel := context.WithTimeout(tctx, candidateDialTimeout)
-			defer acancel()
-			w, err := r.dialWinner(actx, c, "direct-wan", token, tlsx, nil, false)
-			if err != nil {
-				r.dbg("probe direct-wan %s: %v", c.Host, err)
-				res <- nil
+	dialOne := func(c proto.Candidate) {
+		// tctx carries a per-attempt timeout, so one unreachable candidate
+		// cannot stall the track past its own dial budget.
+		actx, acancel := context.WithTimeout(tctx, candidateDialTimeout)
+		defer acancel()
+		w, err := r.dialWinner(actx, c, "direct-wan", token, tlsx, nil, false)
+		if err != nil {
+			r.dbg("probe direct-wan %s: %v", c.Host, err)
+			res <- nil
+			return
+		}
+		res <- w
+	}
+
+	v6, v4 := splitByIPFamily(cands)
+	if len(v6) == 0 || len(v4) == 0 {
+		for _, c := range cands {
+			go dialOne(c)
+		}
+	} else {
+		var v6WG sync.WaitGroup
+		v6Done := make(chan struct{})
+		for _, c := range v6 {
+			v6WG.Add(1)
+			go func(c proto.Candidate) {
+				defer v6WG.Done()
+				dialOne(c)
+			}(c)
+		}
+		go func() {
+			v6WG.Wait()
+			close(v6Done)
+		}()
+		go func() {
+			if !waitHappyEyeballs(tctx, v6Done, happyEyeballsDelay) {
+				for range v4 {
+					res <- nil
+				}
 				return
 			}
-			res <- w
-		}(c)
+			for _, c := range v4 {
+				go dialOne(c)
+			}
+		}()
 	}
 	var first *winner
 	for i := 0; i < len(cands); i++ {

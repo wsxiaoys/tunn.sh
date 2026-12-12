@@ -49,7 +49,11 @@ func (r *runner) coldStartRetry(err error, attempt int) (time.Duration, bool) {
 	if attempt < 0 || attempt >= len(backoff) || !transientDialError(err) {
 		return 0, false
 	}
-	return backoff[attempt], true
+	d := backoff[attempt]
+	if r.cfg.ColdStartBackoff == nil && r.newTimer == nil && r.cfg.newTimer == nil {
+		d = jitterBackoff(d)
+	}
+	return d, true
 }
 
 // transientSSHSubstrings are the ssh(1) and resolver stderr phrasings for

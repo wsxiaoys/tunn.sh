@@ -51,11 +51,11 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			t.Errorf("%s returned empty JSON reply", name)
 		}
 	}
-	if rc := tunn_dial_write(nil, nil, 0); rc != -1 {
-		t.Fatalf("tunn_dial_write(nil, nil, 0) = %d, want -1", rc)
+	if rc := tunn_dial_write(0, nil, 0); rc != -1 {
+		t.Fatalf("tunn_dial_write(0, nil, 0) = %d, want -1", rc)
 	}
-	tunn_dial_stop(nil)
-	tunn_dial_probe(nil)
+	tunn_dial_stop(0)
+	tunn_dial_probe(0)
 	tunn_socks_stop(nil)
 	tunn_room_watch_stop(nil)
 	tunn_dial_free(nil)

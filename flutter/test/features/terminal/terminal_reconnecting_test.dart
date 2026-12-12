@@ -189,7 +189,7 @@ void main() {
     'R1: TerminalSessionController + AppResumeCoordinator with TunnDialSocket stays alive across paused -> inactive -> resumed + link down -> up and never enters TerminalOverlayDisconnected',
     () async {
       late ReceivePort port;
-      final backend = FakeTunnDialBackend('{"id":"d-resume-1"}');
+      final backend = FakeTunnDialBackend('{"id":401}');
       final dial = NativeTunnDial(
         backend,
         dartApi: nullptr,
@@ -287,7 +287,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 30));
 
       expect(relayResets, 1);
-      expect(backend.probes, ['']);
+      expect(backend.probes, [0]);
       // Session stayed alive across background/foreground: no full SSH redial.
       expect(session.isAlive, isTrue);
       expect(terminalRepo.connectCount, 1);

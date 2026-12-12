@@ -7,7 +7,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -40,17 +39,17 @@ type dialEntry struct {
 }
 
 // dialMu guards dialSeq and dialSessions: a live dial session is looked up by
-// the opaque ID ("d1", "d2", ...) handed to the caller.
+// the non-zero numeric handle (1, 2, ...) handed to the caller.
 var (
 	dialMu       sync.Mutex
 	dialSeq      uint64
-	dialSessions = map[string]*dialEntry{}
+	dialSessions = map[uint64]*dialEntry{}
 )
 
 // dialStart starts an in-process dial session for one tunn.sh target and
 // renders the reply the C API returns:
 //
-//	{"id":"d1"}       on success
+//	{"id":1}          on success
 //	{"error":"..."}   on failure
 //
 // Incoming stream bytes are delivered via postBytes; route/link status updates
@@ -68,7 +67,7 @@ func dialStart(
 
 	dialMu.Lock()
 	dialSeq++
-	id := fmt.Sprintf("d%d", dialSeq)
+	id := dialSeq
 	entry := &dialEntry{}
 	dialMu.Unlock()
 
@@ -167,7 +166,7 @@ func dialStart(
 		dialSessions[id] = entry
 	}
 	dialMu.Unlock()
-	return jsonString(map[string]string{"id": id})
+	return jsonString(map[string]uint64{"id": id})
 }
 
 // dialWrite enqueues outbound bytes for the live session identified by id:
@@ -175,7 +174,10 @@ func dialStart(
 //	 0  on success (including empty data when the session is open)
 //	-1  when id is unknown or the session is closed
 //	-2  when the session's bounded write buffer is full
-func dialWrite(id string, data []byte) int32 {
+func dialWrite(id uint64, data []byte) int32 {
+	if id == 0 {
+		return -1
+	}
 	dialMu.Lock()
 	entry := dialSessions[id]
 	var sess dialSession
@@ -197,12 +199,12 @@ func dialWrite(id string, data []byte) int32 {
 }
 
 // dialProbe triggers an immediate liveness probe of the live resume transport
-// for the session identified by id, or for every live session when id == "".
+// for the session identified by id, or for every live session when id == 0.
 // Strictly non-blocking.
-func dialProbe(id string) {
+func dialProbe(id uint64) {
 	var targets []dialSession
 	dialMu.Lock()
-	if id == "" {
+	if id == 0 {
 		for _, entry := range dialSessions {
 			if entry != nil && !entry.closed && !entry.stopped.Load() && entry.sess != nil {
 				targets = append(targets, entry.sess)
@@ -220,7 +222,10 @@ func dialProbe(id string) {
 // dialStop unregisters the session identified by id and closes it
 // asynchronously so tunn_dial_stop never blocks the Flutter UI isolate.
 // It is idempotent.
-func dialStop(id string) {
+func dialStop(id uint64) {
+	if id == 0 {
+		return
+	}
 	dialMu.Lock()
 	entry := dialSessions[id]
 	if entry != nil {

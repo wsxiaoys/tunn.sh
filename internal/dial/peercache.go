@@ -107,33 +107,35 @@ func (c *peerCache) get(key string, now time.Time) (peerCacheEntry, bool) {
 // optimization, never a dependency.
 func (c *peerCache) put(key string, e peerCacheEntry) {
 	e.UpdatedAt = time.Now().UnixNano()
-	f := c.load()
-	if f.Entries == nil {
-		f.Entries = map[string]peerCacheEntry{}
-	}
-	f.Entries[key] = e
-	b, err := json.Marshal(f)
-	if err != nil || os.MkdirAll(filepath.Dir(c.path), 0o700) != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(c.path), "peers-*.tmp")
-	if err != nil {
-		return
-	}
-	name := tmp.Name()
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return
-	}
-	_ = os.Chmod(name, 0o600)
-	if err := os.Rename(name, c.path); err != nil {
-		_ = os.Remove(name)
-	}
+	withCacheLock(c.path, func() {
+		f := c.load()
+		if f.Entries == nil {
+			f.Entries = map[string]peerCacheEntry{}
+		}
+		f.Entries[key] = e
+		b, err := json.Marshal(f)
+		if err != nil {
+			return
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(c.path), "peers-*.tmp")
+		if err != nil {
+			return
+		}
+		name := tmp.Name()
+		if _, err := tmp.Write(b); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(name)
+			return
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(name)
+			return
+		}
+		_ = os.Chmod(name, 0o600)
+		if err := os.Rename(name, c.path); err != nil {
+			_ = os.Remove(name)
+		}
+	})
 }
 
 // load reads the cache file, returning an empty cache when it is missing,
