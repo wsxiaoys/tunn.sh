@@ -45,12 +45,12 @@ NODE_URL="http://${NODE_NAME}.tunn:${STUB_PORT}"
 # Tap targets, as fractions of the screen (the AVD is a fixed profile, so
 # these are stable). CALIBRATED_DEFAULTS below were taken from a probe run on
 # `pixel_5` (1080x2340); adjust after inspection if a layout changed.
-TERM_URL_FX="${TERM_URL_FX:-0.10}"   # a cell inside the URL printed on row 0
-TERM_URL_FY="${TERM_URL_FY:-0.115}"
-INPUT_FX="${INPUT_FX:-0.30}"         # the terminal's input line
-INPUT_FY="${INPUT_FY:-0.94}"
 SHEET_ACTION_TEXT="${SHEET_ACTION_TEXT:-Preview}"
 SHEET_TITLE_TEXT="${SHEET_TITLE_TEXT:-Open link}"
+# The terminal's input line, in screen percents (tap_at takes percents — it does
+# integer arithmetic, so a fraction like 0.30 is a hard error).
+INPUT_FX="${INPUT_FX:-37}"
+INPUT_FY="${INPUT_FY:-88}"
 
 FAILURES=0
 SCREEN_W=0
