@@ -158,9 +158,10 @@ func TestDialDeps(t *testing.T) {
 	}
 }
 
-// buildinfo, proto, relayproto, resume, diag, netmon, usersvc, and naming are
-// dependency-free (standard library only); netmon additionally uses netiface,
-// itself stdlib-only.
+// buildinfo, proto, relayproto, resume, diag, usersvc, and naming are
+// dependency-free (standard library only). netmon is stdlib-only except for the
+// one OS-specific job it does (see osAllowed below), and additionally uses
+// netiface, itself stdlib-only.
 func TestProtoStdlibOnly(t *testing.T) {
 	t.Parallel()
 	pkgs := []string{
@@ -184,12 +185,24 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"tunn.sh/internal/usersvc",
 		"tunn.sh/internal/naming",
 	}
+	// netmon is the one package in this set whose job is OS-specific: it waits
+	// on a route socket (AF_NETLINK on Linux, PF_ROUTE on Darwin), which the
+	// standard library does not wrap — syscall has neither poll nor kqueue on
+	// Darwin — so it links golang.org/x/sys/unix. Windows needs the same
+	// treatment for the same reason (iphlpapi's NotifyIpInterfaceChange /
+	// NotifyRouteChange2 callbacks, exposed by golang.org/x/sys/windows), hence
+	// the module-wide allowance. Both are pure Go and already in cmd/tunn's and
+	// cmd/libtunn's closure through internal/netwin and internal/node, so no
+	// target grows a dependency it did not already have.
+	osAllowed := map[string][]string{
+		"./internal/netmon": {"golang.org/x/sys"},
+	}
 	for _, pkg := range pkgs {
 		for _, d := range deps(t, pkg) {
 			if !strings.Contains(strings.Split(d, "/")[0], ".") {
 				continue // standard library
 			}
-			if hasAnyPrefix(d, allowed) {
+			if hasAnyPrefix(d, allowed) || hasAnyPrefix(d, osAllowed[pkg]) {
 				continue
 			}
 			t.Errorf("%s links %s", pkg, d)
