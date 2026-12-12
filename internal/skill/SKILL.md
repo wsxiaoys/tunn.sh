@@ -61,6 +61,26 @@ locally (`curl`):
 ssh -N -L <port>:127.0.0.1:<port> <name>.tunn
 ```
 
+A service the user opens from a phone or another machine is the same thing in
+their browser, at `<name>.tunn:<port>`: bind it to loopback (`127.0.0.1`, never
+`0.0.0.0`) and their tunn.sh client reaches it with no forwarding.
+
+**A dev server needs the `.tunn` name allowed, so start it that way instead of
+letting the user meet `Blocked request. This host ("<name>.tunn") is not
+allowed.` first.** A modern dev server refuses a `Host` (or `Origin`) it does
+not recognize — its DNS-rebinding guard — and `<name>.tunn` is not `localhost`:
+
+- **Vite** — `server.allowedHosts: ['.tunn']` in `vite.config.*`, or, without
+  touching the repo, `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=.tunn` in the
+  environment. The leading dot is Vite's subdomain wildcard; `*.tunn` is not one.
+- **Astro** — `astro dev --allowed-hosts .tunn` (a comma-separated list, so one
+  flag covers every node name; no repo file touched).
+- **Next.js** — `allowedDevOrigins: ['*.tunn']` in `next.config.*`. Next matches
+  the `Origin` hostname and reads `*` as exactly one label, so the leading-dot
+  spelling above does not apply here.
+- Anything else — use the tool's own host-allowlist flag; if it has none, bind
+  loopback and forward the port (above) rather than exposing the service.
+
 ## House rules
 
 - Work under an agreed directory on the node (e.g. `~/work`), not the
