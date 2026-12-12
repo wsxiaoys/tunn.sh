@@ -100,11 +100,24 @@ webview_count() {
 # accessibility is on (Flutter publishes content-desc/bounds into the
 # uiautomator dump).
 ui_dump() { adb exec-out uiautomator dump /dev/tty 2>/dev/null | tr -d '\r'; }
-ui_has() { dump_ui >/dev/null; grep -Fq -- "$1" /tmp/ui.xml; }
-ui_tap() { tap_text "$1" 1; }
+# One uiautomator dump costs seconds of CPU on a software-rendered emulator, so
+# cache it briefly: the poll loops below ask the same question every few
+# seconds, and an unthrottled dump storm wedged the AVD's launcher in run
+# 49021407868 ("Pixel Launcher isn't responding").
+UI_DUMP_AT=0
+ui_dump_cached() {
+  local now
+  now="$(date +%s)"
+  if [ $((now - UI_DUMP_AT)) -ge 10 ]; then
+    dump_ui >/dev/null 2>&1 || true
+    UI_DUMP_AT="$now"
+  fi
+}
+ui_has() { ui_dump_cached; grep -Fq -- "$1" /tmp/ui.xml; }
+ui_tap() { UI_DUMP_AT=0; tap_text "$1" 1; }
 enrolled() {
   # "you are <device>" and this node listed on the app's own Room tab.
-  if ! ui_has "you are"; then ui_tap "Room" >/dev/null 2>&1 || true; sleep 3; fi
+  if ! ui_has "you are"; then ui_tap "Room" >/dev/null 2>&1 || true; sleep 2; fi
   ui_has "you are" && ui_has "$NODE_NAME"
 }
 
@@ -216,26 +229,34 @@ phase_boot() {
   screenshot 00-after-lock-gate
 }
 
+# The app-lock page ("Device authentication is not configured. Set a screen lock
+# to keep saved hosts private.") is what a headless emulator gets — no device
+# credential — and a pairing deep link delivered while it is up is swallowed, so
+# it is checked again throughout phase 2, not just once after launch.
+GATE_TEXT="${GATE_TEXT:-without auth}"
+gate_showing() { ui_has "$GATE_TEXT"; }
+tap_gate() {
+  ui_tap "$GATE_TEXT" || true
+  note "app-lock gate" \
+    "tapped 'Continue without auth' — no device credential on the emulator"
+  sleep 5
+}
 dismiss_device_auth_gate() {
   local i=0
-  while [ "$i" -lt 6 ]; do
-    if ui_has "Continue without auth"; then
-      ui_tap "Continue without auth" || true
-      note "app-lock gate" \
-        "tapped 'Continue without auth' — the emulator has no device credential"
-      sleep 5
-      return 0
-    fi
-    sleep 5
+  while [ "$i" -lt 8 ]; do
+    if gate_showing; then tap_gate; return 0; fi
+    sleep 8
     i=$((i + 1))
   done
-  note "app-lock gate" "not shown (the app went straight to onboarding)"
+  note "app-lock gate" \
+    "not seen in ${i} probes of 8s (the app went straight to onboarding)"
 }
 
 phase_pair() {
   note "phase 2 — the app's room enrolment (driven from outside, see the workflow header)"
   local waited=0
   while [ "$waited" -lt "$PAIR_TIMEOUT" ]; do
+    gate_showing && tap_gate
     if enrolled; then
       ok "the app enrolled in a room (its own Room page lists 'you are <device>' and node $NODE_NAME)"
       return 0
