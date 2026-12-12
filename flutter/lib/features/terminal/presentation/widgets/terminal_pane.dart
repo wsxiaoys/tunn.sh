@@ -67,6 +67,7 @@ class TerminalPane extends StatefulWidget {
     this.hasRecentScreenshot = false,
     this.onUploadLongPress,
     this.onComposeImageInserted,
+    this.onComposeLargeTextPasted,
     this.onCommentSelection,
     this.queuedCommentCount = 0,
     this.onOpenComments,
@@ -119,6 +120,7 @@ class TerminalPane extends StatefulWidget {
   final bool hasRecentScreenshot;
   final VoidCallback? onUploadLongPress;
   final TerminalComposeImageInsertedCallback? onComposeImageInserted;
+  final ValueChanged<String>? onComposeLargeTextPasted;
   final ValueChanged<String>? onCommentSelection;
   final int queuedCommentCount;
   final VoidCallback? onOpenComments;
@@ -390,6 +392,7 @@ class _TerminalPaneState extends State<TerminalPane> {
                 widget.session.keyboard.ctrl || widget.session.keyboard.alt,
             onModifierChord: widget.session.sendModifierChord,
             onImageInserted: widget.onComposeImageInserted,
+            onLargeTextPasted: widget.onComposeLargeTextPasted,
             queuedCommentCount: widget.queuedCommentCount,
             onOpenComments: widget.onOpenComments,
           ),

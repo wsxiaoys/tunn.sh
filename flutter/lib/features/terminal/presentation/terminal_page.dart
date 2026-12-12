@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -194,6 +195,7 @@ class _TerminalPageState extends State<TerminalPage>
   Timer? _recentScreenshotTimer;
   Uint8List? _recentScreenshotBytes;
   bool _capturingScreenshot = false;
+  bool _uploadingPastedText = false;
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
   TerminalSessionController? _lastSnapSession;
@@ -1377,6 +1379,15 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
+  String _pasteTextFileName() {
+    final now = DateTime.now();
+    String two(int value) => value.toString().padLeft(2, '0');
+    final stamp =
+        '${now.year}${two(now.month)}${two(now.day)}-'
+        '${two(now.hour)}${two(now.minute)}${two(now.second)}';
+    return 'paste-$stamp.txt';
+  }
+
   String _screenshotFileName({String? uri}) {
     if (uri != null && uri.isNotEmpty) {
       final parsed = Uri.tryParse(uri);
@@ -1491,6 +1502,32 @@ class _TerminalPageState extends State<TerminalPage>
         pngBytes,
         fileName: _screenshotFileName(),
       );
+    }
+  }
+
+  Future<void> _handleComposeLargeTextPasted(
+    TerminalSessionController session,
+    String text,
+  ) async {
+    if (!mounted || text.isEmpty || _uploadingPastedText) {
+      return;
+    }
+    _uploadingPastedText = true;
+    try {
+      _tapResolutionGeneration += 1;
+      final bytes = Uint8List.fromList(utf8.encode(text));
+      final uploadFile = SftpUploadFile(
+        source: () => Stream<List<int>>.value(bytes),
+        name: _pasteTextFileName(),
+        size: bytes.length,
+      );
+      await _uploadFiles(
+        session,
+        <SftpUploadFile>[uploadFile],
+        focusTerminalAfter: false,
+      );
+    } finally {
+      _uploadingPastedText = false;
     }
   }
 
@@ -2047,6 +2084,7 @@ class _TerminalPageState extends State<TerminalPage>
     TerminalSessionController session,
     String line, {
     bool clearDraft = true,
+    bool bracketedMultiline = false,
   }) {
     if (clearDraft) {
       _draftBinder.deleteCurrentImmediately(
@@ -2062,7 +2100,11 @@ class _TerminalPageState extends State<TerminalPage>
     // Delivering Enter in its own read makes it an isolated keypress that
     // submits regardless of line length.
     final wasBlocked = session.isActiveTabBlocked;
-    session.sendText(line);
+    if (bracketedMultiline && (line.contains('\n') || line.contains('\r'))) {
+      session.paste(line);
+    } else {
+      session.sendText(line);
+    }
     Future.delayed(const Duration(milliseconds: 120), () {
       session.sendKey(VtKey.enter);
     });
@@ -2077,8 +2119,13 @@ class _TerminalPageState extends State<TerminalPage>
     );
     _snapTerminalToBottom();
     // Insert without Enter: raw text, no trailing CR, so it can be completed
-    // before submitting (Web mobile's button).
-    session.sendText(text);
+    // before submitting (Web mobile's button). Use bracketed paste when the
+    // draft contains internal newlines (e.g. a small multi-line paste).
+    if (text.contains('\n') || text.contains('\r')) {
+      session.paste(text);
+    } else {
+      session.sendText(text);
+    }
   }
 
   @override
@@ -2244,8 +2291,11 @@ class _TerminalPageState extends State<TerminalPage>
                                   ),
                               onInvalidateTapResolution:
                                   _invalidateTapResolution,
-                              onComposeSend: (line) =>
-                                  _handleComposeSend(activeSession, line),
+                              onComposeSend: (line) => _handleComposeSend(
+                                activeSession,
+                                line,
+                                bracketedMultiline: true,
+                              ),
                               onComposeInsert: (text) =>
                                   _handleComposeInsert(activeSession, text),
                               onOpenTabs: () =>
@@ -2325,6 +2375,12 @@ class _TerminalPageState extends State<TerminalPage>
                                       uri,
                                     ),
                                   ),
+                              onComposeLargeTextPasted: (text) => unawaited(
+                                _handleComposeLargeTextPasted(
+                                  activeSession,
+                                  text,
+                                ),
+                              ),
                               onCommentSelection: _openTuiCommentSelection,
                               queuedCommentCount: activeTuiComments.length,
                               onOpenComments: _openTuiCommentsTray,

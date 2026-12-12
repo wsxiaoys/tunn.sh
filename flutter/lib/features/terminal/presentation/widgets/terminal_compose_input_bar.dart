@@ -2,6 +2,40 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 
+/// Character count above which a single paste into [TerminalComposeInputBar]
+/// is intercepted and uploaded as a `.txt` file instead of flooding the field.
+const int composeLargePasteCharThreshold = 500;
+
+/// Line count (inclusive) at which a single paste into [TerminalComposeInputBar]
+/// is intercepted and uploaded as a `.txt` file instead of flooding the field.
+const int composeLargePasteLineThreshold = 10;
+
+/// Returns whether [text] exceeds the inline compose paste thresholds
+/// ([composeLargePasteCharThreshold] characters or
+/// [composeLargePasteLineThreshold] lines, counting `\r\n`, `\n`, and `\r`
+/// line breaks).
+bool isLargeComposePaste(String text) {
+  if (text.length > composeLargePasteCharThreshold) {
+    return true;
+  }
+  var lines = 1;
+  for (var i = 0; i < text.length; i++) {
+    final unit = text.codeUnitAt(i);
+    if (unit == 0x0D) {
+      lines += 1;
+      if (i + 1 < text.length && text.codeUnitAt(i + 1) == 0x0A) {
+        i += 1;
+      }
+    } else if (unit == 0x0A) {
+      lines += 1;
+    }
+    if (lines >= composeLargePasteLineThreshold) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Callback fired when the OS keyboard/clipboard inserts an image directly into
 /// [TerminalComposeInputBar] via [ContentInsertionConfiguration].
 typedef TerminalComposeImageInsertedCallback =
@@ -17,6 +51,7 @@ class TerminalComposeInputBar extends StatefulWidget {
     required this.modifiersArmed,
     required this.onModifierChord,
     this.onImageInserted,
+    this.onLargeTextPasted,
     this.queuedCommentCount = 0,
     this.onOpenComments,
     super.key,
@@ -46,6 +81,11 @@ class TerminalComposeInputBar extends StatefulWidget {
   /// Called when an image is pasted/inserted directly via the keyboard or
   /// clipboard (invisible; adds no extra buttons to the compose bar).
   final TerminalComposeImageInsertedCallback? onImageInserted;
+
+  /// Called when a single edit inserts large text (matching
+  /// [isLargeComposePaste]) so the caller can upload it as a `.txt` file and
+  /// insert the remote path instead of flooding the compose field.
+  final ValueChanged<String>? onLargeTextPasted;
 
   /// Number of queued inline comments for the active terminal tab. When > 0
   /// and [onOpenComments] is provided, the Send button shows a badge and opens
@@ -77,21 +117,23 @@ class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
       widget.onOpenComments!();
       return;
     }
-    final text = widget.controller.text.replaceAll(RegExp(r'[\r\n]'), '');
+    final raw = widget.controller.text;
     widget.controller.clear();
-    if (text.isEmpty) {
+    if (raw.replaceAll(RegExp(r'[\r\n]'), '').isEmpty) {
       return;
     }
+    final text = raw.replaceFirst(RegExp(r'[\r\n]+$'), '');
     widget.onSend(text);
     _focusNode.requestFocus();
   }
 
   void _insert() {
-    final text = widget.controller.text.replaceAll(RegExp(r'[\r\n]'), '');
+    final raw = widget.controller.text;
     widget.controller.clear();
-    if (text.isEmpty) {
+    if (raw.replaceAll(RegExp(r'[\r\n]'), '').isEmpty) {
       return;
     }
+    final text = raw.replaceFirst(RegExp(r'[\r\n]+$'), '');
     widget.onInsert(text);
     _focusNode.requestFocus();
   }
@@ -165,26 +207,50 @@ class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
                     );
                     return oldValue;
                   }),
+                  // Large text paste: intercept before it floods the compose
+                  // field (or triggers newline submission) and hand the pasted
+                  // substring to the caller for `.txt` upload.
+                  TextInputFormatter.withFunction((oldValue, newValue) {
+                    if (newValue.composing.isValid &&
+                        !newValue.composing.isCollapsed) {
+                      return newValue;
+                    }
+                    if (widget.onLargeTextPasted == null) {
+                      return newValue;
+                    }
+                    final inserted = _insertedText(oldValue, newValue);
+                    if (inserted.isNotEmpty && isLargeComposePaste(inserted)) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (!mounted) {
+                          return;
+                        }
+                        widget.onLargeTextPasted?.call(inserted);
+                      });
+                      return oldValue;
+                    }
+                    return newValue;
+                  }),
                   // Gboard's action key is inconsistent: sometimes 'Send' (fires
                   // onSubmitted), sometimes 'Enter' (inserts a newline into the
-                  // field). Catch the newline-insert path here so submitting is
-                  // deterministic regardless of which the IME chooses.
+                  // field). Catch only a single newline insertion here so
+                  // submitting is deterministic while small multi-line pastes
+                  // remain editable in the compose field without auto-sending.
                   TextInputFormatter.withFunction((oldValue, newValue) {
-                    if (newValue.text.contains('\n') ||
-                        newValue.text.contains('\r')) {
-                      WidgetsBinding.instance.addPostFrameCallback(
-                        (_) => _send(),
-                      );
-                      final clean = newValue.text.replaceAll(
-                        RegExp(r'[\r\n]'),
-                        '',
-                      );
-                      return TextEditingValue(
-                        text: clean,
-                        selection: TextSelection.collapsed(
-                          offset: clean.length,
-                        ),
-                      );
+                    if (newValue.composing.isValid &&
+                        !newValue.composing.isCollapsed) {
+                      return newValue;
+                    }
+                    final inserted = _insertedText(oldValue, newValue);
+                    if (inserted == '\n' ||
+                        inserted == '\r' ||
+                        inserted == '\r\n') {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (!mounted) {
+                          return;
+                        }
+                        _send();
+                      });
+                      return oldValue;
                     }
                     return newValue;
                   }),
@@ -239,6 +305,45 @@ class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
       ),
     );
   }
+}
+
+/// Extracts the substring inserted when transforming [oldValue] into [newValue].
+/// When [oldValue.selection] is valid and its surrounding text is preserved in
+/// [newValue.text], uses the exact replaced/inserted slice so leading or
+/// trailing characters shared with adjacent or replaced text are never trimmed
+/// or rotated. Otherwise falls back to non-overlapping common prefix and suffix
+/// lengths.
+String _insertedText(TextEditingValue oldValue, TextEditingValue newValue) {
+  final oldText = oldValue.text;
+  final newText = newValue.text;
+  final selection = oldValue.selection;
+  if (selection.isValid) {
+    final start = selection.start.clamp(0, oldText.length);
+    final end = selection.end.clamp(0, oldText.length);
+    final before = oldText.substring(0, start);
+    final after = oldText.substring(end);
+    if (newText.length >= before.length + after.length &&
+        newText.startsWith(before) &&
+        newText.endsWith(after)) {
+      return newText.substring(before.length, newText.length - after.length);
+    }
+  }
+  var prefix = 0;
+  final minLen = oldText.length < newText.length
+      ? oldText.length
+      : newText.length;
+  while (prefix < minLen &&
+      oldText.codeUnitAt(prefix) == newText.codeUnitAt(prefix)) {
+    prefix += 1;
+  }
+  var suffix = 0;
+  final maxSuffix = minLen - prefix;
+  while (suffix < maxSuffix &&
+      oldText.codeUnitAt(oldText.length - 1 - suffix) ==
+          newText.codeUnitAt(newText.length - 1 - suffix)) {
+    suffix += 1;
+  }
+  return newText.substring(prefix, newText.length - suffix);
 }
 
 /// The single character an edit inserted, or null when the edit is not a
