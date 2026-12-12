@@ -18,10 +18,13 @@ import (
 	"tunn.sh/internal/store"
 )
 
-// TestRelayClientFallsBackToSSH443: the in-process transport (the embedded
-// app's caller) reaches the relay over the :443 WebSocket endpoint when its
-// configured :22 is dead, running the real punch session on the far side.
-func TestRelayClientFallsBackToSSH443(t *testing.T) {
+// newSSH443RelayHarness builds the shared :443-vs-:22 fixture: a fake relay,
+// a room in a fresh store, an edgehttp WebSocket server counting :443 hits,
+// the dialSSH443 env wired at it, and a RelayClient in the given mode dialing
+// relayAddr (when relayAddr is "", it dials the fake relay's own address;
+// dialTCP may be nil). The WebSocket server and client are Closed at cleanup.
+func newSSH443RelayHarness(t *testing.T, mode, relayAddr string, dialTCP func(context.Context, string) (net.Conn, error)) (*fakeRelay, *atomic.Int32, *RelayClient) {
+	t.Helper()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	key := testSigner(t)
 
@@ -33,21 +36,38 @@ func TestRelayClientFallsBackToSSH443(t *testing.T) {
 	if _, err := st.CreateRoom(store.KeyString(key.PublicKey())); err != nil {
 		t.Fatal(err)
 	}
-	webSrv := httptest.NewServer(edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: fr.addr}).Handler())
+	var wsHits atomic.Int32
+	baseHandler := edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: fr.addr}).Handler()
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsHits.Add(1)
+		baseHandler.ServeHTTP(w, r)
+	}))
 	t.Cleanup(webSrv.Close)
 
-	t.Setenv(dialSSH443Env, "always")
+	t.Setenv(dialSSH443Env, mode)
 	t.Setenv(dialSSH443URLEnv, "ws"+strings.TrimPrefix(webSrv.URL, "http"))
 
+	if relayAddr == "" {
+		relayAddr = fr.addr
+	}
 	c := NewRelayClient(RelayClientConfig{
-		Relay:   deadPort(t),
+		Relay:   relayAddr,
 		Target:  "gpu.tunn",
 		Port:    "22",
 		Signer:  key,
 		HostKey: ssh.FixedHostKey(fr.pub),
 		Pool:    newTestPool(t),
+		dialTCP: dialTCP,
 	})
 	t.Cleanup(func() { _ = c.Close() })
+	return fr, &wsHits, c
+}
+
+// TestRelayClientFallsBackToSSH443: the in-process transport (the embedded
+// app's caller) reaches the relay over the :443 WebSocket endpoint when its
+// configured :22 is dead, running the real punch session on the far side.
+func TestRelayClientFallsBackToSSH443(t *testing.T) {
+	fr, _, c := newSSH443RelayHarness(t, "always", deadPort(t), nil)
 
 	p, err := c.StartPunch(context.Background())
 	if err != nil {
@@ -68,43 +88,12 @@ func TestRelayClientFallsBackToSSH443(t *testing.T) {
 // silently blackholed :22 (drops SYN without RST, blocking until ctx.Done) does
 // not starve the :443 WebSocket fallback for the full relaySetupTimeout (5s).
 func TestRelayClientAutoFallsBackWhen22Blackholed(t *testing.T) {
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
-	key := testSigner(t)
-
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := mesh.New(st)
-	if _, err := st.CreateRoom(store.KeyString(key.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	var wsHits atomic.Int32
-	baseHandler := edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: fr.addr}).Handler()
-	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		wsHits.Add(1)
-		baseHandler.ServeHTTP(w, r)
-	}))
-	t.Cleanup(webSrv.Close)
-
-	t.Setenv(dialSSH443Env, "auto")
-	t.Setenv(dialSSH443URLEnv, "ws"+strings.TrimPrefix(webSrv.URL, "http"))
-
 	var tcpCancelled atomic.Bool
-	c := NewRelayClient(RelayClientConfig{
-		Relay:   fr.addr,
-		Target:  "gpu.tunn",
-		Port:    "22",
-		Signer:  key,
-		HostKey: ssh.FixedHostKey(fr.pub),
-		Pool:    newTestPool(t),
-		dialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
-			<-ctx.Done()
-			tcpCancelled.Store(true)
-			return nil, ctx.Err()
-		},
+	fr, wsHits, c := newSSH443RelayHarness(t, "auto", "", func(ctx context.Context, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		tcpCancelled.Store(true)
+		return nil, ctx.Err()
 	})
-	t.Cleanup(func() { _ = c.Close() })
 
 	start := time.Now()
 	p, err := c.StartPunch(context.Background())
@@ -139,37 +128,7 @@ func TestRelayClientAutoFallsBackWhen22Blackholed(t *testing.T) {
 // TestRelayClientAutoPrefers22WhenPrompt verifies that in auto mode, when TCP
 // :22 connects promptly, :22 wins and :443 WebSocket is not dialed.
 func TestRelayClientAutoPrefers22WhenPrompt(t *testing.T) {
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
-	key := testSigner(t)
-
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := mesh.New(st)
-	if _, err := st.CreateRoom(store.KeyString(key.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	var wsHits atomic.Int32
-	baseHandler := edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: fr.addr}).Handler()
-	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		wsHits.Add(1)
-		baseHandler.ServeHTTP(w, r)
-	}))
-	t.Cleanup(webSrv.Close)
-
-	t.Setenv(dialSSH443Env, "auto")
-	t.Setenv(dialSSH443URLEnv, "ws"+strings.TrimPrefix(webSrv.URL, "http"))
-
-	c := NewRelayClient(RelayClientConfig{
-		Relay:   fr.addr,
-		Target:  "gpu.tunn",
-		Port:    "22",
-		Signer:  key,
-		HostKey: ssh.FixedHostKey(fr.pub),
-		Pool:    newTestPool(t),
-	})
-	t.Cleanup(func() { _ = c.Close() })
+	fr, wsHits, c := newSSH443RelayHarness(t, "auto", "", nil)
 
 	p, err := c.StartPunch(context.Background())
 	if err != nil {
