@@ -16,15 +16,239 @@ enum TunnBrowserWebView {
   /// The factory id the Dart side asks for.
   static let viewType = "sh.tunn/browser_webview"
 
-  /// Registers the factory on the engine behind [registry].
+  /// Registers the factory and the Dev Preview view-pool host channel on the
+  /// engine behind [registry].
   static func register(with registry: FlutterPluginRegistry) {
     guard let registrar = registry.registrar(forPlugin: "TunnBrowserWebView") else {
       return
     }
+    let messenger = registrar.messenger()
+    TunnBrowserViewPool.shared.attach(messenger: messenger)
+    TunnBrowserViewPoolHostApiSetup.setUp(
+      binaryMessenger: messenger,
+      api: TunnBrowserViewPool.shared
+    )
     registrar.register(
-      TunnBrowserViewFactory(messenger: registrar.messenger()),
+      TunnBrowserViewFactory(messenger: messenger),
       withId: viewType
     )
+  }
+}
+
+/// Minimal `WKNavigationDelegate` installed on a parked `WKWebView` solely so
+/// iOS WebContent process termination is still observed while no
+/// `TunnBrowserPlatformView` is attached.
+///
+/// A parked view must NEVER auto-reload on termination (the
+/// `maxConsecutiveTerminationReloads` recovery belongs to the visible path
+/// only); instead it marks the pool entry dead and signals Dart via
+/// `TunnBrowserViewPoolFlutterApi.onViewDead(tabId:)`.
+private final class ParkedWebViewLivenessDelegate: NSObject, WKNavigationDelegate {
+  let tabId: String
+  weak var pool: TunnBrowserViewPool?
+
+  init(tabId: String, pool: TunnBrowserViewPool) {
+    self.tabId = tabId
+    self.pool = pool
+    super.init()
+  }
+
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    pool?.handleParkedWebViewTerminated(tabId: tabId, webView: webView)
+  }
+}
+
+/// Process-wide keep-alive pool of parked `WKWebView` instances for Dev Preview
+/// tabs, keyed by the stable `tabId` forwarded in `creationParams["tabId"]`.
+///
+/// The pool enforces no cap and keeps no LRU order of its own: Dart owns the
+/// 15-view cap and eviction policy and calls `releaseView(tabId:)` /
+/// `releaseAllViews()` over the default (unsuffixed)
+/// `TunnBrowserViewPoolHostApi` channel to execute destroys.
+final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
+  static let shared = TunnBrowserViewPool()
+
+  enum AcquisitionResult {
+    /// A live `WKWebView` was parked (or handed off) for this `tabId` and can
+    /// be re-parented with zero reload.
+    case reused(webView: WKWebView, dataStore: WKWebsiteDataStore, lastURL: String)
+    /// The parked `WKWebView`'s WebContent process died while parked; the dead
+    /// view has been torn down and the caller should create a fresh `WKWebView`
+    /// and restore `interactionState` (or reload `lastURL`).
+    case recreateFromDead(interactionState: Any?, lastURL: String)
+    /// No entry exists for this `tabId`; create and load a fresh `WKWebView`.
+    case miss
+  }
+
+  private final class ParkedEntry {
+    let tabId: String
+    let webView: WKWebView
+    let dataStore: WKWebsiteDataStore
+    let interactionState: Any?
+    let lastURL: String
+    let livenessDelegate: ParkedWebViewLivenessDelegate
+    var isDead = false
+
+    init(
+      tabId: String,
+      webView: WKWebView,
+      dataStore: WKWebsiteDataStore,
+      interactionState: Any?,
+      lastURL: String,
+      livenessDelegate: ParkedWebViewLivenessDelegate
+    ) {
+      self.tabId = tabId
+      self.webView = webView
+      self.dataStore = dataStore
+      self.interactionState = interactionState
+      self.lastURL = lastURL
+      self.livenessDelegate = livenessDelegate
+    }
+  }
+
+  private struct WeakPlatformView {
+    weak var view: TunnBrowserPlatformView?
+  }
+
+  private var parked: [String: ParkedEntry] = [:]
+  private var activeViews: [String: WeakPlatformView] = [:]
+  private var flutterApi: TunnBrowserViewPoolFlutterApi?
+
+  private init() {}
+
+  /// Binds the default (unsuffixed) `TunnBrowserViewPoolFlutterApi` channel
+  /// used to report parked WebContent process terminations to Dart.
+  func attach(messenger: FlutterBinaryMessenger) {
+    flutterApi = TunnBrowserViewPoolFlutterApi(binaryMessenger: messenger)
+  }
+
+  /// Takes a parked (or currently active) `WKWebView` for `tabId` so a newly
+  /// created `TunnBrowserPlatformView` can re-attach it without reloading.
+  func acquire(tabId: String) -> AcquisitionResult {
+    if let entry = parked.removeValue(forKey: tabId) {
+      if entry.isDead {
+        let savedState = entry.interactionState
+        let savedURL = entry.lastURL
+        Self.teardown(webView: entry.webView)
+        return .recreateFromDead(interactionState: savedState, lastURL: savedURL)
+      }
+      entry.webView.navigationDelegate = nil
+      entry.webView.removeFromSuperview()
+      return .reused(
+        webView: entry.webView,
+        dataStore: entry.dataStore,
+        lastURL: entry.lastURL
+      )
+    }
+
+    // Flutter can mount a replacement `UiKitView` for the same `tabId` before
+    // the outgoing `TunnBrowserPlatformView` finishes `deinit`; hand off the
+    // live `WKWebView` directly so neither view reloads or tears it down.
+    if let existing = activeViews.removeValue(forKey: tabId)?.view,
+      let handoff = existing.detachForHandoff()
+    {
+      return .reused(
+        webView: handoff.webView,
+        dataStore: handoff.dataStore,
+        lastURL: handoff.lastURL
+      )
+    }
+
+    return .miss
+  }
+
+  /// Tracks the currently visible `TunnBrowserPlatformView` for `tabId` so an
+  /// explicit `releaseView` / `releaseAllViews` that arrives before `deinit`
+  /// prevents the closing view from re-parking itself.
+  func registerActive(_ view: TunnBrowserPlatformView, for tabId: String) {
+    activeViews[tabId] = WeakPlatformView(view: view)
+  }
+
+  /// Detaches `webView` from its superview, saves its `interactionState`,
+  /// installs the minimal parked liveness delegate, and keeps it alive in the
+  /// pool under `tabId`.
+  func park(
+    tabId: String,
+    webView: WKWebView,
+    dataStore: WKWebsiteDataStore,
+    lastURL: String
+  ) {
+    if activeViews[tabId]?.view == nil {
+      activeViews.removeValue(forKey: tabId)
+    }
+    if let previous = parked.removeValue(forKey: tabId), previous.webView !== webView {
+      Self.teardown(webView: previous.webView)
+    }
+
+    webView.removeFromSuperview()
+    webView.scrollView.refreshControl = nil
+    webView.uiDelegate = nil
+    // Capture `interactionState` while the WebContent process is still alive:
+    // if iOS later reclaims the parked process, the next open restores back/
+    // forward history and scroll from this snapshot instead of starting blank.
+    let savedInteractionState = webView.interactionState
+    let livenessDelegate = ParkedWebViewLivenessDelegate(tabId: tabId, pool: self)
+    webView.navigationDelegate = livenessDelegate
+
+    parked[tabId] = ParkedEntry(
+      tabId: tabId,
+      webView: webView,
+      dataStore: dataStore,
+      interactionState: savedInteractionState,
+      lastURL: lastURL,
+      livenessDelegate: livenessDelegate
+    )
+  }
+
+  fileprivate func handleParkedWebViewTerminated(tabId: String, webView: WKWebView) {
+    guard let entry = parked[tabId], entry.webView === webView else {
+      return
+    }
+    guard !entry.isDead else {
+      return
+    }
+    entry.isDead = true
+    guard let api = flutterApi else {
+      return
+    }
+    Task { @MainActor in
+      try? await api.onViewDead(tabId: tabId)
+    }
+  }
+
+  /// Full teardown of a `WKWebView` on explicit release or non-pooled `deinit`.
+  static func teardown(webView: WKWebView) {
+    webView.navigationDelegate = nil
+    webView.uiDelegate = nil
+    webView.scrollView.refreshControl = nil
+    webView.stopLoading()
+    webView.removeFromSuperview()
+  }
+
+  // MARK: - TunnBrowserViewPoolHostApi
+
+  @MainActor
+  func releaseView(tabId: String) async throws {
+    if let entry = parked.removeValue(forKey: tabId) {
+      Self.teardown(webView: entry.webView)
+    }
+    if let active = activeViews.removeValue(forKey: tabId)?.view {
+      active.markReleased()
+    }
+  }
+
+  @MainActor
+  func releaseAllViews() async throws {
+    let entries = Array(parked.values)
+    parked.removeAll()
+    for entry in entries {
+      Self.teardown(webView: entry.webView)
+    }
+    let actives = activeViews.values.compactMap { $0.view }
+    activeViews.removeAll()
+    for active in actives {
+      active.markReleased()
+    }
   }
 }
 
@@ -125,22 +349,32 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     messenger: FlutterBinaryMessenger
   ) {
     let params = arguments as? [String: Any] ?? [:]
+    let rawTabId = params["tabId"] as? String
+    let stableTabId = (rawTabId?.isEmpty == false) ? rawTabId : nil
 
-    let configuration = WKWebViewConfiguration()
-    // The default data store keeps cookies and logins on internal dev apps
-    // across visits; route its requests through the room's SOCKS5 proxy. The
-    // proxy is only configurable from iOS 17 (the deployment target).
-    let store = WKWebsiteDataStore.default()
-    if let proxy = Self.socksProxy(from: params) {
-      store.proxyConfigurations = [proxy]
+    let acquisition: TunnBrowserViewPool.AcquisitionResult =
+      stableTabId.map { TunnBrowserViewPool.shared.acquire(tabId: $0) } ?? .miss
+
+    let resolvedWebView: WKWebView
+    let resolvedStore: WKWebsiteDataStore
+    switch acquisition {
+    case .reused(let pooledWebView, let pooledStore, _):
+      if let proxy = Self.socksProxy(from: params) {
+        pooledStore.proxyConfigurations = [proxy]
+      }
+      pooledWebView.removeFromSuperview()
+      pooledWebView.frame = frame
+      resolvedWebView = pooledWebView
+      resolvedStore = pooledStore
+    case .recreateFromDead, .miss:
+      let created = Self.makeWebView(frame: frame, params: params)
+      resolvedWebView = created.webView
+      resolvedStore = created.dataStore
     }
-    configuration.websiteDataStore = store
-    // Play embedded HTML5 media in place instead of jumping to the system
-    // fullscreen player, the way iOS Safari does for a non-fullscreen video.
-    configuration.allowsInlineMediaPlayback = true
 
-    webView = WKWebView(frame: frame, configuration: configuration)
-    dataStore = store
+    webView = resolvedWebView
+    dataStore = resolvedStore
+    tabId = stableTabId
     self.messenger = messenger
     self.viewId = viewId
     flutterApi = TunnBrowserFlutterApi(
@@ -184,11 +418,46 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       messageChannelSuffix: "\(viewId)"
     )
 
-    if let initialUrl = params["initialUrl"] as? String,
-      let url = URL(string: initialUrl)
-    {
-      lastRequestedURL = initialUrl
-      webView.load(URLRequest(url: url))
+    if let stableTabId = stableTabId {
+      TunnBrowserViewPool.shared.registerActive(self, for: stableTabId)
+    }
+
+    let initialUrl = params["initialUrl"] as? String
+    switch acquisition {
+    case .reused(_, _, let reusedLastURL):
+      // Zero-reload re-attach: the live `WKWebView` already holds its DOM,
+      // back/forward history, and scroll position in memory. Do NOT issue a
+      // `load(URLRequest)` and do NOT assign `interactionState` here (WebKit's
+      // `setInteractionState` invokes `restoreFromSessionState` with a
+      // navigation/reload). Push the live navigation state up to the newly
+      // bound Dart controller.
+      lastRequestedURL = webView.url?.absoluteString ?? reusedLastURL
+      emitNavigationState()
+    case .recreateFromDead(let savedInteractionState, let savedLastURL):
+      // The parked WebContent process died, so a reload is required. Restore
+      // the saved `interactionState` when it still matches the target URL so
+      // back/forward history and scroll come back with the page; otherwise fall
+      // back to loading the requested URL directly.
+      if let savedState = savedInteractionState,
+        initialUrl == nil || initialUrl?.isEmpty == true
+          || savedLastURL.isEmpty || initialUrl == savedLastURL
+      {
+        lastRequestedURL = (initialUrl?.isEmpty == false ? initialUrl! : savedLastURL)
+        webView.interactionState = savedState
+      } else if let urlString = (initialUrl?.isEmpty == false ? initialUrl : nil)
+        ?? (savedLastURL.isEmpty ? nil : savedLastURL),
+        let url = URL(string: urlString)
+      {
+        lastRequestedURL = urlString
+        webView.load(URLRequest(url: url))
+      }
+    case .miss:
+      if let initialUrl = initialUrl,
+        let url = URL(string: initialUrl)
+      {
+        lastRequestedURL = initialUrl
+        webView.load(URLRequest(url: url))
+      }
     }
   }
 
@@ -202,14 +471,108 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     observations.removeAll()
     scrollObservation?.invalidate()
     scrollObservation = nil
-    webView.navigationDelegate = nil
-    webView.uiDelegate = nil
+
+    // If a replacement platform view already took ownership of `webView` via
+    // `detachForHandoff()`, leave it completely untouched.
+    if handedOff {
+      return
+    }
+
+    let pooledTabId = tabId
+    let shouldPark = pooledTabId != nil && !isReleased
+    let viewToRelease = webView
+    let storeToPark = dataStore
+    let fallbackURL = lastRequestedURL
+
+    let finishCleanup = {
+      if shouldPark, let tabId = pooledTabId {
+        let currentURL = viewToRelease.url?.absoluteString ?? fallbackURL
+        TunnBrowserViewPool.shared.park(
+          tabId: tabId,
+          webView: viewToRelease,
+          dataStore: storeToPark,
+          lastURL: currentURL
+        )
+      } else {
+        TunnBrowserViewPool.teardown(webView: viewToRelease)
+      }
+    }
+
+    if Thread.isMainThread {
+      finishCleanup()
+    } else {
+      DispatchQueue.main.async(execute: finishCleanup)
+    }
   }
 
   private let webView: WKWebView
   private let messenger: FlutterBinaryMessenger
   private let viewId: Int64
   private let flutterApi: TunnBrowserFlutterApi
+
+  /// Stable tab id for a pooled Dev Preview view (`creationParams["tabId"]`),
+  /// or `nil` for plain browser tabs that are torn down on `deinit`.
+  private let tabId: String?
+
+  /// Set by `TunnBrowserViewPool.releaseView` / `releaseAllViews` if an
+  /// explicit destroy arrives before `deinit`, so `deinit` tears down instead
+  /// of parking.
+  private var isReleased = false
+
+  /// Set when a replacement `TunnBrowserPlatformView` for the same `tabId`
+  /// adopts `webView` directly before this view's `deinit` runs.
+  private var handedOff = false
+
+  /// Marks this platform view as explicitly released so `deinit` performs full
+  /// teardown instead of re-parking `webView`.
+  fileprivate func markReleased() {
+    isReleased = true
+  }
+
+  /// Detaches this platform view from its `WKWebView` so a replacement
+  /// `TunnBrowserPlatformView` for the same `tabId` can adopt it without
+  /// waiting for this view's `deinit`. Returns `nil` if already released or
+  /// handed off.
+  fileprivate func detachForHandoff() -> (
+    webView: WKWebView,
+    dataStore: WKWebsiteDataStore,
+    lastURL: String
+  )? {
+    guard !isReleased, !handedOff else {
+      return nil
+    }
+    handedOff = true
+    observations.forEach { $0.invalidate() }
+    observations.removeAll()
+    scrollObservation?.invalidate()
+    scrollObservation = nil
+    webView.navigationDelegate = nil
+    webView.uiDelegate = nil
+    webView.scrollView.refreshControl = nil
+    webView.removeFromSuperview()
+    return (webView, dataStore, webView.url?.absoluteString ?? lastRequestedURL)
+  }
+
+  /// Creates a fresh `WKWebView` bound to the default `WKWebsiteDataStore` and
+  /// configured with the SOCKS5 proxy from [params] when supplied.
+  private static func makeWebView(
+    frame: CGRect,
+    params: [String: Any]
+  ) -> (webView: WKWebView, dataStore: WKWebsiteDataStore) {
+    let configuration = WKWebViewConfiguration()
+    // The default data store keeps cookies and logins on internal dev apps
+    // across visits; route its requests through the room's SOCKS5 proxy. The
+    // proxy is only configurable from iOS 17 (the deployment target).
+    let store = WKWebsiteDataStore.default()
+    if let proxy = socksProxy(from: params) {
+      store.proxyConfigurations = [proxy]
+    }
+    configuration.websiteDataStore = store
+    // Play embedded HTML5 media in place instead of jumping to the system
+    // fullscreen player, the way iOS Safari does for a non-fullscreen video.
+    configuration.allowsInlineMediaPlayback = true
+    return (WKWebView(frame: frame, configuration: configuration), store)
+  }
 
   /// The data store the web view was built with. WebKit reads
   /// `proxyConfigurations` from it when a load starts, so re-pointing it here
