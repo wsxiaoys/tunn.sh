@@ -719,6 +719,95 @@ void main() {
   );
 
   testWidgets(
+    'right-docked floating window stays stationary during scroll when clear of scroll-to-bottom button',
+    (tester) async {
+      final env = await pumpPage(
+        tester,
+        sessions: {'node-a': TrackableTerminalSession()},
+      );
+      final session = env.workspace.activeSession!;
+
+      env.workspace.floatingWindows.floatItem(
+        _floatingItem('/a.txt', subtitle: '/'),
+      );
+      await tester.pumpAndSettle();
+
+      // Write scrollback so the terminal can scroll away from the bottom.
+      final buf = StringBuffer();
+      for (var i = 0; i < 120; i++) {
+        buf.write('line $i\r\n');
+      }
+      session.writeTerminal(buf.toString());
+      await tester.pumpAndSettle();
+
+      final scrollController = tester
+          .widget<VtTerminalView>(find.byType(VtTerminalView))
+          .scrollController!;
+
+      // Default right-docked tucked handle (verticalFraction = 0.38).
+      final initialTop = tester
+          .getRect(find.byKey(TerminalFloatingDock.bubbleKey))
+          .top;
+
+      // Scroll up -> scroll-to-bottom button appears; handle must not shift.
+      scrollController.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TerminalScrollToBottomButton>(
+              find.byType(TerminalScrollToBottomButton),
+            )
+            .visible,
+        isTrue,
+      );
+      expect(
+        tester.getRect(find.byKey(TerminalFloatingDock.bubbleKey)).top,
+        closeTo(initialTop, 0.01),
+      );
+
+      // Drag handle while scrolled up, release, then scroll back to bottom ->
+      // position must not drift when the scroll-to-bottom button hides.
+      await tester.drag(
+        find.byKey(TerminalFloatingDock.bubbleKey),
+        const Offset(0, -60),
+      );
+      await tester.pumpAndSettle();
+      final draggedTop = tester
+          .getRect(find.byKey(TerminalFloatingDock.bubbleKey))
+          .top;
+
+      scrollController.jumpTo(scrollController.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TerminalScrollToBottomButton>(
+              find.byType(TerminalScrollToBottomButton),
+            )
+            .visible,
+        isFalse,
+      );
+      expect(
+        tester.getRect(find.byKey(TerminalFloatingDock.bubbleKey)).top,
+        closeTo(draggedTop, 0.01),
+      );
+
+      // Expand to PiP card and verify scrolling still does not move it.
+      await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+      await tester.pumpAndSettle();
+      final expandedTop = tester
+          .getRect(find.byKey(TerminalFloatingDock.bubbleKey))
+          .top;
+
+      scrollController.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(find.byKey(TerminalFloatingDock.bubbleKey)).top,
+        closeTo(expandedTop, 0.01),
+      );
+    },
+  );
+
+  testWidgets(
     'cancelled pan over dismiss zone does not dismiss floated items',
     (tester) async {
       final env = await pumpPage(
