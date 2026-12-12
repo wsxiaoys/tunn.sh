@@ -1,9 +1,9 @@
 import 'dart:ffi';
-import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 import 'package:tunn_app/core/native/tunn_dylib_loader.dart';
 import 'package:tunn_app/core/native/tunn_ffi_bindings.g.dart';
+import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
 
 /// The native SOCKS5 calls the embedded Go bridge exposes. It is an interface so
 /// a test (or a future non-FFI backend) can stand in without the dylib.
@@ -161,15 +161,15 @@ class TunnSocksLibrary implements TunnSocksBackend {
   }
 }
 
-/// Loads the embedded SOCKS5 engine inside a background isolate and calls
-/// `tunn_socks_reset` for [addr], so Go mutex acquisition, socket teardown,
-/// and TCP listener rebinding never block the UI thread.
+/// Runs `tunn_socks_reset` for [addr] on the shared FFI worker isolate pool, so
+/// Go mutex acquisition, socket teardown, and TCP listener rebinding never
+/// block the UI thread.
 Future<String> isolateSocksReset(String addr) {
-  return Isolate.run(() {
-    final library = TunnSocksLibrary.tryLoad();
-    if (library == null) {
+  return TunnFfiWorkerPool.instance.run((native) {
+    final socks = native?.socks;
+    if (socks == null) {
       return '{"error":"the tunn socks engine is unavailable"}';
     }
-    return library.reset(addr);
+    return socks.reset(addr);
   });
 }

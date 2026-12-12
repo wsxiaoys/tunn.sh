@@ -1,8 +1,7 @@
 import 'dart:convert';
-import 'dart:isolate';
 
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -78,23 +77,23 @@ class NativeRoomClient implements RoomClient {
   }
 }
 
-/// Loads the embedded engine inside a background isolate and runs
-/// `tunn_room_info`, which blocks up to ~20s (it dials the relay and runs
-/// `info --json`), so the UI thread stays responsive. Returns null when the
-/// engine is absent, so the caller reports it as unavailable; a
-/// `{"error":...}` reply is a real failure and is surfaced, not swallowed.
+/// Runs `tunn_room_info` on the shared FFI worker isolate pool, which blocks up
+/// to ~20s (it dials the relay and runs `info --json`), so the UI thread stays
+/// responsive. Returns null when the engine is absent, so the caller reports it
+/// as unavailable; a `{"error":...}` reply is a real failure and is surfaced,
+/// not swallowed.
 Future<String?> isolateRoomInfo({
   required String relay,
   required String user,
   required String keyPem,
   required String relayHostKey,
 }) {
-  return Isolate.run(() {
-    final library = TunnDialLibrary.tryLoad();
-    if (library == null) {
+  return TunnFfiWorkerPool.instance.run((native) {
+    final dial = native?.dial;
+    if (dial == null) {
       return null;
     }
-    return library.roomInfo(
+    return dial.roomInfo(
       relay: relay,
       user: user,
       keyPem: keyPem,
