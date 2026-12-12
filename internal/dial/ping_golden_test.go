@@ -207,6 +207,7 @@ func TestPingResultGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v (run `go test ./internal/dial -run TestPingResultGolden -update`)", pingResultContractPath, err)
 	}
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(got, want) {
 		t.Fatalf("contract vectors drifted from %s; if intended, run `go test ./internal/dial -run TestPingResultGolden -update` and update Dart tests", pingResultContractPath)
 	}

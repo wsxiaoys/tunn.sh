@@ -142,6 +142,7 @@ func TestVectors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v (run go test ./internal/resume -update)", err)
 	}
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(got, want) {
 		t.Fatalf("vectors changed; if intended, run go test ./internal/resume -update")
 	}

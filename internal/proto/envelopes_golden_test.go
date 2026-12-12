@@ -898,6 +898,7 @@ func TestEnvelopeGoldenVectors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v (run go test ./internal/proto -run TestEnvelopeGoldenVectors -update)", envelopeVectorsPath, err)
 	}
+	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(gotJSON, raw) {
 		t.Fatalf("%s out of sync with Go crypto primitives (run go test ./internal/proto -run TestEnvelopeGoldenVectors -update)", envelopeVectorsPath)
 	}
