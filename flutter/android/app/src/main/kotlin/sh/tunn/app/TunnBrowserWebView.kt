@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
@@ -62,6 +63,22 @@ internal enum class BrowserSchemeDecision {
     BLOCK,
 }
 
+internal enum class PooledReuse {
+    REUSE_AS_IS,
+    REUSE_AND_LOAD,
+    RECREATE,
+}
+
+internal fun pooledReuseDecision(
+    hasLoadedOnce: Boolean,
+    hasCommittedUrl: Boolean,
+    targetUrl: String?,
+): PooledReuse = when {
+    hasLoadedOnce && hasCommittedUrl -> PooledReuse.REUSE_AS_IS
+    !targetUrl.isNullOrEmpty() -> PooledReuse.REUSE_AND_LOAD
+    else -> PooledReuse.RECREATE
+}
+
 object TunnBrowserWebView {
     const val VIEW_TYPE = "sh.tunn/browser_webview"
 
@@ -79,10 +96,212 @@ object TunnBrowserWebView {
     }
 
     fun register(flutterEngine: FlutterEngine) {
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        TunnBrowserViewPool.attach(messenger)
+        TunnBrowserViewPoolHostApi.setUp(messenger, TunnBrowserViewPool)
         flutterEngine.platformViewsController.registry.registerViewFactory(
             VIEW_TYPE,
-            TunnBrowserViewFactory(flutterEngine.dartExecutor.binaryMessenger)
+            TunnBrowserViewFactory(messenger)
         )
+    }
+}
+
+/** One pooled Dev Preview [WebView], keyed by the tab's stable `tabId`. */
+private class PooledEntry(
+    val tabId: String,
+    var webView: WebView,
+    var lastUrl: String? = null,
+    var hasLoadedOnce: Boolean = false,
+    var dead: Boolean = false,
+    var released: Boolean = false,
+    var owner: TunnBrowserPlatformView? = null,
+)
+
+/** What the pool hands a newly created platform view: a reused or fresh view. */
+private class PooledAcquire(
+    val entry: PooledEntry,
+    val reused: Boolean,
+    val loadUrl: String?,
+)
+
+/**
+ * Process-wide keep-alive pool of parked [WebView] instances for Dev Preview
+ * tabs, keyed by the stable `tabId` forwarded in `creationParams["tabId"]`.
+ *
+ * The pool enforces no cap and keeps no LRU order of its own: Dart owns the
+ * 15-view cap and eviction policy and calls [releaseView] / [releaseAllViews]
+ * over the default (unsuffixed) [TunnBrowserViewPoolHostApi] channel to
+ * execute destroys.
+ */
+private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
+    private val entries = LinkedHashMap<String, PooledEntry>()
+    private var flutterApi: TunnBrowserViewPoolFlutterApi? = null
+    private val poolScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    fun attach(messenger: BinaryMessenger) {
+        flutterApi = TunnBrowserViewPoolFlutterApi(binaryMessenger = messenger)
+    }
+
+    /**
+     * Hands [owner] the web view for [tabId]: the parked one when a live entry
+     * exists (zero-reload re-attach), a freshly created one when the parked
+     * entry's renderer died, or a brand-new entry when [tabId] is unknown.
+     */
+    fun acquire(
+        tabId: String,
+        context: Context,
+        owner: TunnBrowserPlatformView,
+        initialUrl: String?,
+        createWebView: () -> WebView,
+    ): PooledAcquire {
+        val existing = entries[tabId]
+        if (existing != null) {
+            val previousOwner = existing.owner
+            if (previousOwner != null && previousOwner !== owner) {
+                previousOwner.detachForHandoff()
+            }
+            if (existing.dead) {
+                teardownWebView(existing.webView)
+                val fresh = createWebView()
+                existing.webView = fresh
+                existing.dead = false
+                existing.hasLoadedOnce = false
+                existing.released = false
+                existing.owner = owner
+                val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
+                    ?: existing.lastUrl?.takeIf { it.isNotEmpty() }
+                if (!targetUrl.isNullOrEmpty()) {
+                    existing.lastUrl = targetUrl
+                }
+                return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
+            }
+            val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
+                ?: existing.lastUrl?.takeIf { it.isNotEmpty() }
+            // Guard against the async ProxyController.setProxyOverride window:
+            // if the previous view was parked or handed off before applyProxy()
+            // issued the initial load (or before a page committed), never hand
+            // back a blank WebView as-is.
+            when (
+                pooledReuseDecision(
+                    hasLoadedOnce = existing.hasLoadedOnce,
+                    hasCommittedUrl = existing.webView.url?.isNotEmpty() == true,
+                    targetUrl = targetUrl,
+                )
+            ) {
+                PooledReuse.REUSE_AS_IS -> {
+                    (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
+                    (existing.webView.context as? MutableContextWrapper)?.baseContext = context
+                    existing.owner = owner
+                    return PooledAcquire(entry = existing, reused = true, loadUrl = null)
+                }
+                PooledReuse.REUSE_AND_LOAD -> {
+                    (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
+                    (existing.webView.context as? MutableContextWrapper)?.baseContext = context
+                    existing.owner = owner
+                    existing.hasLoadedOnce = false
+                    existing.lastUrl = targetUrl
+                    return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
+                }
+                PooledReuse.RECREATE -> {
+                    teardownWebView(existing.webView)
+                    val fresh = createWebView()
+                    existing.webView = fresh
+                    existing.dead = false
+                    existing.released = false
+                    existing.hasLoadedOnce = false
+                    existing.owner = owner
+                    return PooledAcquire(entry = existing, reused = false, loadUrl = null)
+                }
+            }
+        }
+
+        val fresh = createWebView()
+        val entry = PooledEntry(
+            tabId = tabId,
+            webView = fresh,
+            lastUrl = initialUrl,
+            owner = owner,
+        )
+        entries[tabId] = entry
+        return PooledAcquire(entry = entry, reused = false, loadUrl = initialUrl)
+    }
+
+    fun park(entry: PooledEntry, owner: TunnBrowserPlatformView) {
+        (entry.webView.parent as? ViewGroup)?.removeView(entry.webView)
+        val currentUrl = entry.webView.url?.takeIf { it.isNotEmpty() }
+        if (currentUrl != null) {
+            entry.lastUrl = currentUrl
+        }
+        if (entry.owner === owner) {
+            entry.owner = null
+        }
+        clearListeners(entry.webView)
+        entry.webView.webViewClient = parkedLivenessClient(entry)
+    }
+
+    fun clearListeners(webView: WebView) {
+        webView.webChromeClient = null
+        webView.setOnLongClickListener(null)
+        webView.setFindListener(null)
+        webView.setOnScrollChangeListener(null)
+    }
+
+    fun teardownWebView(webView: WebView) {
+        clearListeners(webView)
+        webView.webViewClient = WebViewClient()
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        runCatching { webView.stopLoading() }
+        runCatching { webView.destroy() }
+    }
+
+    private fun parkedLivenessClient(entry: PooledEntry): WebViewClient = object : WebViewClient() {
+        override fun onRenderProcessGone(
+            view: WebView?,
+            detail: RenderProcessGoneDetail?
+        ): Boolean {
+            if (view === entry.webView &&
+                !entry.released &&
+                entry.owner == null &&
+                entries[entry.tabId] === entry
+            ) {
+                if (!entry.dead) {
+                    entry.dead = true
+                    val api = flutterApi
+                    if (api != null) {
+                        poolScope.launch {
+                            runCatching { api.onViewDead(entry.tabId) }
+                        }
+                    }
+                }
+            }
+            return true
+        }
+    }
+
+    override suspend fun releaseView(tabId: String) {
+        val entry = entries.remove(tabId) ?: return
+        entry.released = true
+        if (entry.owner == null) {
+            teardownWebView(entry.webView)
+        }
+    }
+
+    /** Drops [entry] from the pool if it is still the entry registered for its tab. */
+    fun forget(entry: PooledEntry) {
+        if (entries[entry.tabId] === entry) {
+            entries.remove(entry.tabId)
+        }
+    }
+
+    override suspend fun releaseAllViews() {
+        val snapshot = entries.values.toList()
+        entries.clear()
+        for (entry in snapshot) {
+            entry.released = true
+            if (entry.owner == null) {
+                teardownWebView(entry.webView)
+            }
+        }
     }
 }
 
@@ -112,6 +331,8 @@ private class TunnBrowserPlatformView(
         messageChannelSuffix = "$viewId",
     )
 
+    private val tabId: String? = (params["tabId"] as? String)?.takeIf { it.isNotEmpty() }
+
     private var proxyHost: String = (params["proxyHost"] as? String).orEmpty()
     private var proxyPort: Int = (params["proxyPort"] as? Number)?.toInt() ?: 0
     private var proxyUser: String = (params["proxyUser"] as? String).orEmpty()
@@ -130,42 +351,118 @@ private class TunnBrowserPlatformView(
 
     private var proxyReady: Boolean = false
     private var proxyGeneration: Int = 0
-    private var pendingLoadUrl: String? =
-        (params["initialUrl"] as? String)?.takeIf { it.isNotEmpty() }
+    private var pendingLoadUrl: String? = null
 
     private var consecutiveProxyAuthFailures: Int = 0
     private var consecutiveRenderReloads: Int = 0
     private var lastRenderReloadElapsedMs: Long = 0L
     private var activeDialog: AlertDialog? = null
 
-    private var webView: WebView = createWebView()
+    private var poolEntry: PooledEntry? = null
+    private lateinit var webView: WebView
 
-    private val swipeRefreshLayout: SwipeRefreshLayout = SwipeRefreshLayout(context).apply {
-        addView(
-            webView,
-            ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
+    private val swipeRefreshLayout: SwipeRefreshLayout = SwipeRefreshLayout(context)
+
+    init {
+        val initialUrl = (params["initialUrl"] as? String)?.takeIf { it.isNotEmpty() }
+        val reused: Boolean
+        if (tabId == null) {
+            webView = createWebView()
+            installClients(webView)
+            pendingLoadUrl = initialUrl
+            reused = false
+        } else {
+            val acquired = TunnBrowserViewPool.acquire(
+                tabId = tabId,
+                context = context,
+                owner = this,
+                initialUrl = initialUrl,
+                createWebView = ::createWebView,
             )
-        )
-        setOnChildScrollUpCallback { _, _ -> webView.canScrollVertically(-1) }
-        setOnRefreshListener {
-            // End the native spinner immediately so Flutter's top progress bar
-            // remains the single loading indicator (matching iOS UIRefreshControl).
-            isRefreshing = false
-            if (!disposed) {
-                webView.reload()
+            poolEntry = acquired.entry
+            webView = acquired.entry.webView
+            installClients(webView)
+            reused = acquired.reused
+            if (reused) {
+                pendingLoadUrl = null
+                lastScrollY = webView.scrollY
+                pageZoom = (webView.settings.textZoom / 100.0).coerceIn(0.5, 3.0)
+                val progress = webView.progress.coerceIn(0, 100)
+                currentProgress = progress / 100.0
+                isLoadingPage = progress in 1..99
+            } else {
+                pendingLoadUrl = acquired.loadUrl
+            }
+        }
+
+        swipeRefreshLayout.apply {
+            addView(
+                webView,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            )
+            setOnChildScrollUpCallback { _, _ -> webView.canScrollVertically(-1) }
+            setOnRefreshListener {
+                // End the native spinner immediately so Flutter's top progress bar
+                // remains the single loading indicator (matching iOS UIRefreshControl).
+                isRefreshing = false
+                if (!disposed) {
+                    webView.reload()
+                }
+            }
+        }
+
+        TunnBrowserHostApi.setUp(messenger, this, messageChannelSuffix = "$viewId")
+        applyProxy()
+        if (reused) {
+            // A reused web view fires no page callback, so Dart's navigation
+            // state (url/title/back-forward/progress) has to be pushed up
+            // explicitly. Defer it to the next frame: this call stack returns
+            // the platform-view id to Dart, and `onPlatformViewCreated` binds
+            // the suffixed `TunnBrowserFlutterApi` channel on this same thread,
+            // so a same-thread queue turn is not enough but a frame is.
+            swipeRefreshLayout.postOnAnimation {
+                if (!disposed) {
+                    pushNavigationState()
+                }
             }
         }
     }
 
-    init {
-        TunnBrowserHostApi.setUp(messenger, this, messageChannelSuffix = "$viewId")
-        applyProxy()
+    /**
+     * Detaches this platform view from the pooled [WebView] so a replacement
+     * [TunnBrowserPlatformView] for the same `tabId` — Flutter can create one
+     * before this view is disposed — adopts it without a reload. Idempotent: it
+     * latches `disposed`, so the [dispose] that follows leaves the adopted web
+     * view completely alone.
+     */
+    fun detachForHandoff() {
+        if (disposed) return
+        disposed = true
+        pendingLoadUrl = null
+        completePendingFind()
+        completePendingEvals()
+        activeDialog?.dismiss()
+        activeDialog = null
+        bridgeScope.cancel()
+        TunnBrowserHostApi.setUp(messenger, null, messageChannelSuffix = "$viewId")
+        TunnBrowserViewPool.clearListeners(webView)
+        swipeRefreshLayout.removeView(webView)
+        val entry = poolEntry
+        if (entry != null && entry.owner === this) {
+            val currentUrl = webView.url?.takeIf { it.isNotEmpty() }
+            if (currentUrl != null) {
+                entry.lastUrl = currentUrl
+            }
+            entry.owner = null
+        }
     }
 
     private fun createWebView(): WebView {
-        return WebView(context).apply {
+        val wrappedContext = MutableContextWrapper(context)
+        return WebView(wrappedContext).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
@@ -177,7 +474,11 @@ private class TunnBrowserPlatformView(
             settings.useWideViewPort = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.textZoom = (pageZoom * 100.0).toInt()
+        }
+    }
 
+    private fun installClients(target: WebView) {
+        target.apply {
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
@@ -191,7 +492,7 @@ private class TunnBrowserPlatformView(
                                 val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }
-                                context.startActivity(intent)
+                                this@TunnBrowserPlatformView.context.startActivity(intent)
                             } catch (_: Exception) {
                             }
                             true
@@ -228,6 +529,13 @@ private class TunnBrowserPlatformView(
                     consecutiveProxyAuthFailures = 0
                     isLoadingPage = true
                     currentProgress = 0.1
+                    if (!url.isNullOrEmpty()) {
+                        poolEntry?.let { entry ->
+                            if (!entry.released && entry.owner === this@TunnBrowserPlatformView) {
+                                entry.lastUrl = url
+                            }
+                        }
+                    }
                     emitFavicon(null)
                     pushNavigationState()
                 }
@@ -237,6 +545,13 @@ private class TunnBrowserPlatformView(
                     currentProgress = 1.0
                     swipeRefreshLayout.isRefreshing = false
                     consecutiveProxyAuthFailures = 0
+                    if (!url.isNullOrEmpty()) {
+                        poolEntry?.let { entry ->
+                            if (!entry.released && entry.owner === this@TunnBrowserPlatformView) {
+                                entry.lastUrl = url
+                            }
+                        }
+                    }
                     if (!mainFrameLoadFailed) {
                         consecutiveRenderReloads = 0
                         pushNavigationState()
@@ -481,10 +796,13 @@ private class TunnBrowserPlatformView(
      * within [RENDER_RELOAD_WINDOW_MS] (matching iOS `webViewWebContentProcessDidTerminate`).
      */
     private fun recoverFromRenderProcessGone(): Boolean {
+        // A handed-off (or torn down) view no longer owns the web view: its
+        // replacement already installed its own client on it.
+        if (disposed) return true
         val crashed = webView
-        val lastUrl = crashed.url
+        val lastUrl = crashed.url?.takeIf { it.isNotEmpty() } ?: poolEntry?.lastUrl
         swipeRefreshLayout.removeView(crashed)
-        runCatching { crashed.destroy() }
+        TunnBrowserViewPool.teardownWebView(crashed)
         swipeRefreshLayout.isRefreshing = false
         isLoadingPage = false
         activeDialog?.dismiss()
@@ -497,10 +815,19 @@ private class TunnBrowserPlatformView(
         mainFrameLoadFailed = false
         consecutiveProxyAuthFailures = 0
 
-        if (disposed) return true
-
         val fresh = createWebView()
+        installClients(fresh)
         webView = fresh
+        poolEntry?.let { entry ->
+            if (!entry.released && entry.owner === this) {
+                entry.webView = fresh
+                entry.dead = false
+                entry.hasLoadedOnce = false
+                if (!lastUrl.isNullOrEmpty()) {
+                    entry.lastUrl = lastUrl
+                }
+            }
+        }
         swipeRefreshLayout.addView(
             fresh,
             ViewGroup.LayoutParams(
@@ -618,6 +945,15 @@ private class TunnBrowserPlatformView(
         return if (!host.isNullOrEmpty()) host else "Page"
     }
 
+    private fun issueLoad(url: String) {
+        poolEntry?.let { entry ->
+            if (!entry.released && entry.owner === this) {
+                entry.hasLoadedOnce = true
+            }
+        }
+        webView.loadUrl(url)
+    }
+
     private fun applyProxy(onDone: (() -> Unit)? = null) {
         val generation = ++proxyGeneration
         val complete = {
@@ -626,7 +962,7 @@ private class TunnBrowserPlatformView(
                 val queuedUrl = pendingLoadUrl
                 if (!disposed && !queuedUrl.isNullOrEmpty()) {
                     pendingLoadUrl = null
-                    webView.loadUrl(queuedUrl)
+                    issueLoad(queuedUrl)
                 }
             }
             onDone?.invoke()
@@ -681,10 +1017,15 @@ private class TunnBrowserPlatformView(
 
     override fun loadUrl(url: String) {
         if (disposed || url.isEmpty()) return
+        poolEntry?.let { entry ->
+            if (!entry.released && entry.owner === this) {
+                entry.lastUrl = url
+            }
+        }
         if (!proxyReady) {
             pendingLoadUrl = url
         } else {
-            webView.loadUrl(url)
+            issueLoad(url)
         }
     }
 
@@ -865,6 +1206,9 @@ private class TunnBrowserPlatformView(
     override fun getView(): View = swipeRefreshLayout
 
     override fun dispose() {
+        // A view that handed its web view to a replacement has already been
+        // unbound, and Flutter calls this at most once per view id.
+        if (disposed) return
         disposed = true
         pendingLoadUrl = null
         completePendingFind()
@@ -873,9 +1217,22 @@ private class TunnBrowserPlatformView(
         activeDialog = null
         bridgeScope.cancel()
         TunnBrowserHostApi.setUp(messenger, null, messageChannelSuffix = "$viewId")
-        swipeRefreshLayout.removeAllViews()
-        webView.stopLoading()
-        webView.destroy()
+
+        val entry = poolEntry
+        if (entry != null && !entry.released && entry.owner === this) {
+            TunnBrowserViewPool.park(entry, this)
+        } else {
+            if (entry != null) {
+                // Explicitly released (or, defensively, no longer the owner):
+                // this view's teardown also retires the pooled entry, so a later
+                // open recreates a live web view instead of re-attaching a
+                // destroyed one.
+                entry.owner = null
+                TunnBrowserViewPool.forget(entry)
+            }
+            swipeRefreshLayout.removeAllViews()
+            TunnBrowserViewPool.teardownWebView(webView)
+        }
     }
 
     companion object {
