@@ -1,0 +1,83 @@
+name: tunn-probe
+
+# DISPATCH-ONLY spike harness for the one use case: "a GitHub-hosted runner
+# joins the tunn room as a NODE and is then controlled from outside".
+#
+# It must never be reachable from `push`, `pull_request` or a fork: on a public
+# repo a fork PR executes workflow code, and this workflow carries room
+# credentials and joins the runner to the room. `workflow_dispatch` is the only
+# trigger and the job only reads the repository (`permissions: contents: read`).
+#
+# The evidence is the run log plus the uploaded artifact of $EVID;
+# spikes/tunn-on-ci/probe.md is filled from those raw outputs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner image
+        required: true
+        type: choice
+        options:
+          - ubuntu-latest
+          - macos-latest
+        default: ubuntu-latest
+      sleep_seconds:
+        description: How long to hold the runner alive as the outside controller's window
+        required: true
+        type: string
+        default: "300"
+
+permissions:
+  contents: read
+
+# One run at a time: a hosted runner joins as the fixed identity in
+# TUNN_CI_KEY_B64, so two concurrent runs would offer the room the same node twice.
+concurrency:
+  group: tunn-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 25
+    env:
+      SLEEP_SECONDS: ${{ inputs.sleep_seconds }}
+      # `runner` is not available in a job-level env block, so the evidence path
+      # is fixed rather than templated from runner.temp.
+      EVID: /tmp/tunn-probe-evidence.md
+    steps:
+      - uses: actions/checkout@v4
+
+      # The secret is masked BEFORE it is touched, and nothing in this workflow
+      # prints a secret value: the probe only ever prints the key FINGERPRINT.
+      - name: mask the room key before touching it
+        env:
+          TUNN_CI_KEY_B64: ${{ secrets.TUNN_CI_KEY_B64 }}
+        run: |
+          set -u
+          if [ -n "${TUNN_CI_KEY_B64:-}" ]; then
+            echo "::add-mask::$TUNN_CI_KEY_B64"
+            echo "TUNN_CI_KEY_B64: present"
+          else
+            echo "TUNN_CI_KEY_B64: MISSING — the runner has no room identity, it cannot join"
+          fi
+
+      - name: join the room as the authorized node and hold
+        env:
+          TUNN_CI_KEY_B64: ${{ secrets.TUNN_CI_KEY_B64 }}
+        run: |
+          set -u
+          # shellcheck disable=SC1091
+          . spikes/tunn-on-ci/probe-lib.sh
+          probe_join
+          probe_summary
+
+      - name: upload the raw evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunn-probe-${{ inputs.os }}-${{ github.run_id }}
+          path: ${{ env.EVID }}
+          if-no-files-found: warn
+          retention-days: 14
