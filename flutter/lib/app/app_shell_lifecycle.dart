@@ -1,0 +1,34 @@
+part of 'app_shell.dart';
+
+extension _AppShellLifecycle on _AppShellState {
+  void _syncBrowserNodes() {
+    _browserWorkspace.updateNodes(
+      widget.roomController.room?.nodes ?? const <RoomNode>[],
+    );
+  }
+
+  void _syncTerminalSnapshots() {
+    final room = widget.roomController.room;
+    if (room == null) {
+      return;
+    }
+    widget.workspaceController.syncRoomNodes(room.nodes);
+  }
+
+  void _attachWorkspaceTabCloseHooks(TerminalWorkspaceController workspace) {
+    workspace.setTabCloseHooks(
+      onStarted: (nodeName, tabId) =>
+          widget.roomController.markTabClosedOptimistically(nodeName, tabId),
+      onRolledBack: (nodeName, tabId) =>
+          widget.roomController.rollbackClosedTab(nodeName, tabId),
+    );
+  }
+
+  String get _effectiveRelayHostKey => widget.relayHostKey.isNotEmpty
+      ? widget.relayHostKey
+      : widget.roomController.relay.hostKey;
+
+  bool _hasOpenWork() =>
+      widget.workspaceController.sessions.isNotEmpty ||
+      _browserWorkspace.tabCount > 0;
+}

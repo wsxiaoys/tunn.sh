@@ -1,0 +1,246 @@
+part of 'app_shell.dart';
+
+extension _AppShellRoutes on _AppShellState {
+  Future<void> _openWebHub({bool focusAddress = false}) async {
+    if (_webHubSheetOpen || !mounted) return;
+    _webHubSheetOpen = true;
+    try {
+      await showBrowserHubSheet(
+        context,
+        workspace: _browserWorkspace,
+        onOpenBrowser: () => unawaited(_openBrowser()),
+        focusAddress: focusAddress,
+      );
+    } finally {
+      _webHubSheetOpen = false;
+    }
+  }
+
+  Future<void> _openNodeWeb(RoomNode node) async {
+    final port = await showBrowserPortSheet(
+      context,
+      node: node,
+      ports: defaultBrowserPorts,
+    );
+    if (!mounted || port == null) {
+      return;
+    }
+    unawaited(
+      _browserWorkspace.openUrl('${node.name}.tunn:$port', inNewTab: true),
+    );
+    unawaited(_openBrowser());
+  }
+
+  Future<void> _openTerminal(
+    RoomNode node, {
+    String? initialTabId,
+    bool expectBlocked = false,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
+  }) async {
+    if (_terminalPageOpen) return;
+    _terminalPageOpen = true;
+    _navigationCoordinator.runPreparingTerminal(() {
+      _navigationCoordinator.prepareTerminalSession(
+        node,
+        initialTabId: initialTabId,
+        expectBlocked: expectBlocked,
+        previewSnippet: previewSnippet,
+        previewTimestamp: previewTimestamp,
+        previewAlertState: previewAlertState,
+      );
+    });
+    _dismissWatchedTargetAlert();
+    _inboxCoordinator.maybeAutoReadViewedTab();
+    _syncBlockedTargets();
+    final route = MaterialPageRoute<void>(
+      builder: (_) => TerminalPage(
+        workspace: widget.workspaceController,
+        themeController: widget.themeController,
+        sftpRepository: widget.sftpRepository,
+        draftStore: _composeDraftStore,
+        onOpenBrowserUrl: _openTerminalUrl,
+        onBookmarkPreview: _toggleBookmarkPreview,
+        isPreviewBookmarked: _browserWorkspace.isBookmarked,
+        previewBookmarkListenable: _browserWorkspace,
+        devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
+          workspace: _browserWorkspace,
+          socksProxy: widget.socksProxy,
+          ensureProxy: _socksSyncCoordinator.ensureProxy,
+          endpointListenable: _socksSyncCoordinator.endpointListenable,
+        ),
+        devPreviewViewPool: _browserWorkspace.devPreviewViews,
+        blockedTargets: _blockedTargets,
+        onSelectBlockedTarget: _onSelectBlockedTarget,
+        screenshotEvents:
+            (widget.screenshotSignal ?? _defaultScreenshotSignal).onScreenshot,
+      ),
+    );
+    _terminalRoute = route;
+    await Navigator.of(context).push(route);
+    _terminalPageOpen = false;
+    if (identical(_terminalRoute, route)) {
+      _terminalRoute = null;
+    }
+    _navigationCoordinator.handleTerminalClosed();
+  }
+
+  /// Opens [url] in a transient tab in the room Browser from a tap on a
+  /// terminal-printed link: pushes [BrowserPage] on top of the Terminal so Back
+  /// returns straight to the terminal, and closes all transient tabs when
+  /// leaving [BrowserPage] so temporary terminal links are not left behind in
+  /// the Browser tab list or persisted to storage.
+  void _openTerminalUrl(String url) {
+    unawaited(_openTransientBrowserUrl(url));
+  }
+
+  Future<void> _openTransientBrowserUrl(String url) async {
+    if (_browserPageOpen) return;
+    final workspace = _browserWorkspace;
+    final previousActiveTab = workspace.activeTab;
+    _transientPreviousActiveTabId =
+        (previousActiveTab != null && !previousActiveTab.transient)
+        ? previousActiveTab.id
+        : null;
+    workspace.newTab(url: url, transient: true);
+    await _openBrowser();
+    await _cleanupTransientBrowserTabs(workspace);
+  }
+
+  Future<void> _cleanupTransientBrowserTabs(
+    BrowserWorkspaceController workspace,
+  ) async {
+    if (workspace.isDisposed) return;
+    final wasOnTransient = workspace.activeTab?.transient ?? false;
+    final previousActiveTabId = _transientPreviousActiveTabId;
+    _transientPreviousActiveTabId = null;
+    await workspace.closeTransientTabs();
+    if (workspace.isDisposed) return;
+    if (wasOnTransient && previousActiveTabId != null) {
+      workspace.switchTab(previousActiveTabId);
+    }
+  }
+
+  void _toggleBookmarkPreview(String url, {String? title}) {
+    unawaited(
+      _browserWorkspace.toggleBookmark(
+        url: url,
+        title: title ?? _formatCompactHost(url),
+      ),
+    );
+  }
+
+  String _formatCompactHost(String url) {
+    final display = formatBrowserDisplayUrl(url);
+    return display
+        .replaceFirst('.tunn:', ':')
+        .replaceFirst(RegExp(r'\.tunn$'), '');
+  }
+
+  /// Opens the in-app demo: the ordinary terminal screen running the bundled,
+  /// fully local session (and its bundled files tree). It shares nothing with
+  /// the room's live sessions or its store, so a reviewer can exercise the
+  /// client with no room, key or node.
+  Future<void> _openDemo() async {
+    if (_demoPageOpen) return;
+    _demoPageOpen = true;
+    _alertController.dismiss();
+    _watchCoordinator.sync();
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DemoTerminalPage(
+          themeController: widget.themeController,
+          terminalRepository: DemoSshTerminalRepository(
+            fallback: widget.terminalRepository,
+          ),
+          sftpRepository: const DemoSftpRepository(),
+          target: demoRoomTarget,
+        ),
+      ),
+    );
+    _demoPageOpen = false;
+    if (mounted) {
+      _watchCoordinator.sync();
+    }
+  }
+
+  /// Opens the room-wide Browser on its active tab, starting the room's SOCKS5
+  /// proxy lazily. The tabs belong to the shell, so popping the page keeps
+  /// every tab (and its `WKWebView`) alive.
+  Future<void> _openBrowser() async {
+    if (_browserPageOpen) return;
+    _browserPageOpen = true;
+    unawaited(_browserWorkspace.ensureProxy());
+    final route = MaterialPageRoute<void>(
+      builder: (_) => BrowserPage(
+        workspace: _browserWorkspace,
+        roomController: widget.roomController,
+        palette: widget.themeController.palette,
+        onExitToHub: _navigationCoordinator.exitBrowserToHub,
+      ),
+    );
+    _browserRoute = route;
+    await Navigator.of(context).push(route);
+    if (identical(_browserRoute, route)) {
+      _browserRoute = null;
+    }
+    _browserPageOpen = false;
+    if (mounted) {
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
+    }
+  }
+
+  Future<void> _openAppearance() async {
+    final liveActivity = widget.liveActivityController;
+    final showLiveActivity = liveActivity != null && liveActivity.isSupported;
+    if (showLiveActivity) {
+      unawaited(liveActivity.refreshStatus());
+    }
+    await showThemeSheet(
+      context: context,
+      controller: widget.themeController,
+      extraSection: showLiveActivity
+          ? LiveActivitySection(controller: liveActivity)
+          : null,
+    );
+  }
+
+  /// Opens the Room info page from the room header card: the device-global
+  /// netcheck runs on open, and each online node is pinged only on demand.
+  Future<void> _openRoomInfo() async {
+    if (_roomInfoPageOpen) return;
+    _roomInfoPageOpen = true;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RoomInfoPage(
+          roomController: widget.roomController,
+          palette: widget.themeController.palette,
+          netcheckProbe:
+              widget.netcheckProbe ?? const _UnavailableNetcheckProbe(),
+          pingProbe: widget.pingProbe ?? const _UnavailablePingProbe(),
+          debugLogStore: _debugLogStore,
+          relayHostKey: _effectiveRelayHostKey,
+        ),
+      ),
+    );
+    _roomInfoPageOpen = false;
+    if (mounted) {
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
+    }
+  }
+
+  /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to
+  /// onboarding at once (via [RoomController.disconnect], which persists the
+  /// disconnected state), while every live terminal session and browser tab is
+  /// torn down in the background so a slow SSH close never freezes the UI.
+  Future<void> _disconnect() async {
+    _socksSyncCoordinator.stopProxy();
+    _composeDraftStore.clear().ignore();
+    unawaited(widget.workspaceController.closeAll());
+    unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
+    await widget.roomController.disconnect();
+  }
+}
