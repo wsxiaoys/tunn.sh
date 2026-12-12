@@ -1291,4 +1291,184 @@ void main() {
       expect(controller.activeTab, same(first));
     });
   });
+
+  group('sub-state isolation', () {
+    test(
+      'proxy state changes notify proxyState only, not tabState or libraryState',
+      () async {
+        final controller = build();
+        controller.newTab(url: 'http://box.tunn:3000');
+
+        var proxyNotifies = 0;
+        var tabNotifies = 0;
+        var libraryNotifies = 0;
+        controller.proxyState.addListener(() => proxyNotifies += 1);
+        controller.tabState.addListener(() => tabNotifies += 1);
+        controller.libraryState.addListener(() => libraryNotifies += 1);
+
+        await controller.ensureProxy();
+        expect(proxyNotifies, greaterThan(0));
+        expect(tabNotifies, 0);
+        expect(libraryNotifies, 0);
+
+        final afterEnsure = proxyNotifies;
+        await controller.updateProxyEndpoint(
+          const TunnSocksEndpoint(
+            addr: '127.0.0.1:60001',
+            user: 'u',
+            password: 'p',
+          ),
+        );
+        expect(proxyNotifies, afterEnsure + 1);
+        expect(tabNotifies, 0);
+        expect(libraryNotifies, 0);
+
+        final afterUpdate = proxyNotifies;
+        controller.resetProxy();
+        expect(proxyNotifies, afterUpdate + 1);
+        expect(tabNotifies, 0);
+        expect(libraryNotifies, 0);
+      },
+    );
+
+    test(
+      'bookmark, history, and node changes notify libraryState only',
+      () async {
+        final controller = build();
+        await controller.ensureProxy();
+        controller.newTab(url: 'http://box.tunn:3000');
+
+        var proxyNotifies = 0;
+        var tabNotifies = 0;
+        var libraryNotifies = 0;
+        controller.proxyState.addListener(() => proxyNotifies += 1);
+        controller.tabState.addListener(() => tabNotifies += 1);
+        controller.libraryState.addListener(() => libraryNotifies += 1);
+
+        await controller.toggleBookmark(
+          url: 'http://box.tunn:3000',
+          title: 'Box',
+        );
+        expect(libraryNotifies, 1);
+
+        await controller.updateBookmark(
+          'http://box.tunn:3000',
+          title: 'Box Dev',
+          newUrl: 'http://box.tunn:3000',
+          standalone: true,
+        );
+        expect(libraryNotifies, 2);
+
+        await controller.removeBookmark('http://box.tunn:3000');
+        expect(libraryNotifies, 3);
+
+        controller.libraryState.remember('http://box.tunn:3000');
+        controller.libraryState.remember('http://gpu.tunn:8080');
+        expect(libraryNotifies, 5);
+
+        await controller.removeRecent('http://box.tunn:3000');
+        expect(libraryNotifies, 6);
+
+        await controller.clearRecents();
+        expect(libraryNotifies, 7);
+
+        const nodes = <RoomNode>[RoomNode(name: 'laptop', online: true)];
+        controller.updateNodes(nodes);
+        expect(libraryNotifies, 8);
+        // Identical node list does not redundantly notify.
+        controller.updateNodes(nodes);
+        expect(libraryNotifies, 8);
+
+        expect(proxyNotifies, 0);
+        expect(tabNotifies, 0);
+      },
+    );
+
+    test(
+      'tab changes notify tabState only, not proxyState or libraryState',
+      () async {
+        final controller = build();
+        await controller.ensureProxy();
+
+        var proxyNotifies = 0;
+        var tabNotifies = 0;
+        var libraryNotifies = 0;
+        controller.proxyState.addListener(() => proxyNotifies += 1);
+        controller.tabState.addListener(() => tabNotifies += 1);
+        controller.libraryState.addListener(() => libraryNotifies += 1);
+
+        final first = controller.newTab(url: 'http://a.tunn:3000');
+        final second = controller.newTab(url: 'http://b.tunn:3000');
+        controller.switchTab(first.id);
+        controller.switchAdjacentTab(1);
+        controller.setStandalone(true);
+        await second.navigate('http://b.tunn:3000/next');
+        factory.last.navigation.value = const BrowserNavigationState(
+          url: 'http://b.tunn:3000/next',
+          title: 'Next',
+          canGoBack: true,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        );
+        await controller.closeTab(first.id);
+        await controller.closeAllTabs();
+
+        expect(tabNotifies, greaterThan(0));
+        expect(proxyNotifies, 0);
+        expect(libraryNotifies, 0);
+      },
+    );
+
+    test(
+      'standaloneListenable only notifies when activeStandalone && hasPage changes',
+      () async {
+        final controller = build();
+        var standaloneNotifies = 0;
+        controller.tabState.standaloneListenable.addListener(
+          () => standaloneNotifies += 1,
+        );
+
+        expect(controller.tabState.standaloneListenable.value, isFalse);
+
+        // Blank tab: toggling standalone does not activate standaloneListenable
+        // until the tab actually has a page.
+        final first = controller.newTab();
+        controller.setStandalone(true);
+        expect(controller.tabState.standaloneListenable.value, isFalse);
+        expect(standaloneNotifies, 0);
+
+        // Navigating gives it a page -> flips to true (1 notification).
+        await first.navigate('http://a.tunn:3000');
+        expect(controller.tabState.standaloneListenable.value, isTrue);
+        expect(standaloneNotifies, 1);
+
+        // Regular navigation while still standalone does not re-notify.
+        await first.navigate('http://a.tunn:3000/page2');
+        expect(controller.tabState.standaloneListenable.value, isTrue);
+        expect(standaloneNotifies, 1);
+
+        // Adding and switching between non-standalone tabs flips to false once.
+        final second = controller.newTab(url: 'http://b.tunn:3000');
+        expect(controller.tabState.standaloneListenable.value, isFalse);
+        expect(standaloneNotifies, 2);
+
+        final third = controller.newTab(url: 'http://c.tunn:3000');
+        controller.switchTab(second.id);
+        controller.switchTab(third.id);
+        expect(controller.tabState.standaloneListenable.value, isFalse);
+        expect(standaloneNotifies, 2);
+
+        // Switching back to the standalone tab flips to true.
+        controller.switchTab(first.id);
+        expect(controller.tabState.standaloneListenable.value, isTrue);
+        expect(standaloneNotifies, 3);
+
+        // Closing the standalone tab falls back to a non-standalone tab.
+        await controller.closeTab(first.id);
+        expect(controller.tabState.standaloneListenable.value, isFalse);
+        expect(standaloneNotifies, 4);
+      },
+    );
+  });
 }

@@ -137,7 +137,10 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
           bottom: MediaQuery.viewInsetsOf(context).bottom,
         ),
         child: ListenableBuilder(
-          listenable: widget.workspace,
+          listenable: Listenable.merge([
+            widget.workspace.tabState,
+            widget.workspace.libraryState,
+          ]),
           builder: (context, _) => _buildContent(context),
         ),
       ),

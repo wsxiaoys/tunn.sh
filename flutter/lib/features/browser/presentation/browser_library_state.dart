@@ -1,0 +1,234 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:tunn_app/features/browser/domain/browser_storage.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+
+/// Bookmarks, recent URLs, and room-node state for the room Browser.
+///
+/// Separated from proxy and tab state so bookmarking, history edits, or node
+/// refreshes never rebuild live web-view trees.
+class BrowserLibraryState extends ChangeNotifier {
+  BrowserLibraryState({BrowserStorage? storage})
+    : _storage = storage,
+      _maxRecent = storage?.maxRecent ?? defaultBrowserMaxRecent;
+
+  final BrowserStorage? _storage;
+  final int _maxRecent;
+  final List<BrowserBookmark> _bookmarks = <BrowserBookmark>[];
+  final List<String> _recent = <String>[];
+  List<RoomNode> _nodes = const <RoomNode>[];
+  bool _disposed = false;
+
+  /// The pinned bookmarks, newest first.
+  List<BrowserBookmark> get bookmarks =>
+      List<BrowserBookmark>.unmodifiable(_bookmarks);
+
+  /// Whether [url] is pinned, so the UI can fill or outline its star.
+  bool isBookmarked(String url) =>
+      url.isNotEmpty && _bookmarks.any((bookmark) => bookmark.url == url);
+
+  /// The recent URLs, most recent first.
+  List<String> get recentUrls => List<String>.unmodifiable(_recent);
+
+  /// The room's nodes, so the address bar can auto-qualify bare node names and
+  /// the Browser Hub can list them.
+  List<RoomNode> get nodes => List<RoomNode>.unmodifiable(_nodes);
+
+  /// The names of the room's known nodes for URL auto-qualification.
+  Iterable<String> get knownNodeNames => [for (final node in _nodes) node.name];
+
+  /// Updates the room's nodes (the page keeps this in step with the room
+  /// controller), so node refreshes reach the Browser Hub and the address bar's
+  /// node auto-qualification.
+  void updateNodes(List<RoomNode> nodes) {
+    if (_disposed || listEquals(_nodes, nodes)) {
+      return;
+    }
+    _nodes = List<RoomNode>.of(nodes);
+    notifyListeners();
+  }
+
+  /// Replaces the in-memory bookmarks and recents with persisted values.
+  void applyLoaded({
+    required List<BrowserBookmark> bookmarks,
+    required List<String> recents,
+  }) {
+    if (_disposed) {
+      return;
+    }
+    _bookmarks
+      ..clear()
+      ..addAll(bookmarks);
+    _recent
+      ..clear()
+      ..addAll(_capacity(recents, _maxRecent));
+    notifyListeners();
+  }
+
+  /// Pins [url] (with [title] as its name, falling back to the URL, and
+  /// [iconDataUrl] as its icon), or unpins it when it is already pinned. A new
+  /// bookmark does not open fullscreen. The in-memory list updates first so the
+  /// star flips immediately; the write follows.
+  Future<void> toggleBookmark({
+    required String url,
+    String? title,
+    String? iconDataUrl,
+  }) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) {
+      return;
+    }
+    if (isBookmarked(trimmed)) {
+      await removeBookmark(trimmed);
+      return;
+    }
+    final label = (title ?? '').trim();
+    _bookmarks.insert(
+      0,
+      BrowserBookmark(
+        url: trimmed,
+        title: label.isEmpty ? trimmed : label,
+        createdAt: DateTime.now(),
+        iconDataUrl: iconDataUrl,
+      ),
+    );
+    if (!_disposed) {
+      notifyListeners();
+    }
+    await _persistBookmarks();
+  }
+
+  /// Unpins the bookmark for [url]. An unknown URL is a no-op.
+  Future<void> removeBookmark(String url) async {
+    final before = _bookmarks.length;
+    _bookmarks.removeWhere((bookmark) => bookmark.url == url);
+    if (_bookmarks.length == before) {
+      return;
+    }
+    if (!_disposed) {
+      notifyListeners();
+    }
+    await _persistBookmarks();
+  }
+
+  /// Edits the bookmark for [url] in place: its name becomes [title], it opens
+  /// [newUrl] (normalized like the address bar), and [standalone] sets whether
+  /// it opens fullscreen. The entry keeps its slot, `createdAt` and icon.
+  /// [title] falls back to the new URL when blank. An unknown [url] or a blank
+  /// [newUrl] is a no-op, and so is an edit that changes nothing, so the store
+  /// is not rewritten needlessly. When [newUrl] is already another bookmark's
+  /// URL, that duplicate is dropped so URLs stay unique.
+  Future<void> updateBookmark(
+    String url, {
+    required String title,
+    required String newUrl,
+    required bool standalone,
+  }) async {
+    final index = _bookmarks.indexWhere((bookmark) => bookmark.url == url);
+    if (index == -1) {
+      return;
+    }
+    final resolvedUrl = normalizeBrowserUrl(
+      newUrl,
+      knownNodes: knownNodeNames,
+    );
+    if (resolvedUrl.isEmpty) {
+      return;
+    }
+    final name = title.trim();
+    final current = _bookmarks[index];
+    final updated = current.copyWith(
+      url: resolvedUrl,
+      title: name.isEmpty ? resolvedUrl : name,
+      standalone: standalone,
+    );
+    if (updated == current) {
+      return;
+    }
+    _bookmarks[index] = updated;
+    for (var i = _bookmarks.length - 1; i >= 0; i--) {
+      if (i != index && _bookmarks[i].url == resolvedUrl) {
+        _bookmarks.removeAt(i);
+      }
+    }
+    if (!_disposed) {
+      notifyListeners();
+    }
+    await _persistBookmarks();
+  }
+
+  /// Remembers [url] as the most recent, de-duplicating and capping the list,
+  /// then notifies and persists it.
+  void remember(String url) {
+    if (_disposed) {
+      return;
+    }
+    _recent.remove(url);
+    _recent.insert(0, url);
+    if (_recent.length > _maxRecent) {
+      _recent.removeRange(_maxRecent, _recent.length);
+    }
+    notifyListeners();
+    unawaited(_persistRecents());
+  }
+
+  /// Drops [url] from the recents. An unknown URL is a no-op.
+  Future<void> removeRecent(String url) async {
+    if (!_recent.remove(url)) {
+      return;
+    }
+    if (!_disposed) {
+      notifyListeners();
+    }
+    await _persistRecents();
+  }
+
+  /// Drops every recent URL, keeping the bookmarks.
+  Future<void> clearRecents() async {
+    if (_recent.isEmpty) {
+      return;
+    }
+    _recent.clear();
+    if (!_disposed) {
+      notifyListeners();
+    }
+    await _persistRecents();
+  }
+
+  Future<void> _persistBookmarks() async {
+    final storage = _storage;
+    if (storage == null) {
+      return;
+    }
+    await storage.saveBookmarks(List<BrowserBookmark>.of(_bookmarks));
+  }
+
+  Future<void> _persistRecents() async {
+    final storage = _storage;
+    if (storage == null) {
+      return;
+    }
+    await storage.saveRecents(List<String>.of(_recent));
+  }
+
+  static List<String> _capacity(List<String> urls, int max) {
+    final result = <String>[];
+    for (final url in urls) {
+      if (!result.contains(url)) {
+        result.add(url);
+      }
+      if (result.length == max) {
+        break;
+      }
+    }
+    return result;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}

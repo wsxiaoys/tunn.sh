@@ -27,7 +27,7 @@ class TabSwitcherSheet extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     return ListenableBuilder(
-      listenable: workspace,
+      listenable: workspace.tabState,
       builder: (context, _) {
         final tabs = workspace.tabs;
         final activeId = workspace.activeTab?.id;

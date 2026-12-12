@@ -1548,6 +1548,111 @@ void main() {
     expect(editingNonEmptyHeight, blurredHeight);
     expect(editingEmptyHeight, blurredHeight);
   });
+
+  testWidgets(
+    'library updates do not rebuild the tab body and regular tab updates do not rebuild Scaffold',
+    (tester) async {
+      final browserWorkspace = workspace();
+      await browserWorkspace.ensureProxy();
+      final roomController = await room(const [
+        RoomNode(name: 'gpu', online: true),
+      ]);
+      final first = browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
+      final second = browserWorkspace.newTab(
+        url: 'http://box.tunn:8080',
+        activate: false,
+      );
+
+      var tabBodyBuilds = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.build(
+            brightness: Brightness.dark,
+            palette: AppPalette.catppuccin,
+          ),
+          home: BrowserPage(
+            workspace: browserWorkspace,
+            roomController: roomController,
+            palette: AppPalette.catppuccin,
+            tabBodyBuilder: (context, tab) {
+              tabBodyBuilds += 1;
+              return ColoredBox(
+                key: ValueKey('custom-body-${tab.id}'),
+                color: Colors.black,
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      factory.drivers[0].navigation.value = navigationState(
+        url: 'http://gpu.tunn:3000',
+        title: 'GPU',
+      );
+      await tester.pump();
+
+      final buildsBeforeLibraryChanges = tabBodyBuilds;
+      final scaffoldBefore = tester.widget<Scaffold>(find.byType(Scaffold));
+
+      // Bookmark, recent, and node mutations must NOT rebuild the tab body or
+      // the outer Scaffold.
+      await browserWorkspace.toggleBookmark(
+        url: 'http://gpu.tunn:3000',
+        title: 'GPU',
+      );
+      await tester.pump();
+      expect(find.byIcon(Icons.star_rounded), findsOneWidget);
+
+      browserWorkspace.libraryState.remember('http://gpu.tunn:3000');
+      await tester.pump();
+
+      browserWorkspace.updateNodes(const [
+        RoomNode(name: 'gpu', online: true),
+        RoomNode(name: 'laptop', online: true),
+      ]);
+      await tester.pump();
+
+      await browserWorkspace.removeBookmark('http://gpu.tunn:3000');
+      await browserWorkspace.clearRecents();
+      await tester.pump();
+
+      expect(tabBodyBuilds, buildsBeforeLibraryChanges);
+      expect(
+        identical(tester.widget<Scaffold>(find.byType(Scaffold)), scaffoldBefore),
+        isTrue,
+      );
+
+      // Navigating and switching between non-standalone tabs updates the body
+      // and address bar without rebuilding the outer Scaffold.
+      factory.drivers[0].navigation.value = navigationState(
+        url: 'http://gpu.tunn:3000/dashboard',
+        title: 'Dashboard',
+      );
+      await tester.pump();
+      expect(addressText(tester), 'gpu.tunn:3000/dashboard');
+      expect(
+        identical(tester.widget<Scaffold>(find.byType(Scaffold)), scaffoldBefore),
+        isTrue,
+      );
+
+      browserWorkspace.switchTab(second.id);
+      await tester.pump();
+      expect(addressText(tester), 'box.tunn:8080');
+      expect(
+        identical(tester.widget<Scaffold>(find.byType(Scaffold)), scaffoldBefore),
+        isTrue,
+      );
+
+      // Switching back to the first tab still leaves the outer Scaffold intact.
+      browserWorkspace.switchTab(first.id);
+      await tester.pump();
+      expect(
+        identical(tester.widget<Scaffold>(find.byType(Scaffold)), scaffoldBefore),
+        isTrue,
+      );
+    },
+  );
 }
 
 /// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.
