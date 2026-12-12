@@ -225,7 +225,7 @@ func (s *session) notePongLocked() (time.Duration, bool) {
 	if len(s.pingSent) == 0 {
 		s.pingSent = nil
 	}
-	d := s.clockNow().Sub(sent)
+	d := clampRTT(s.clockNow().Sub(sent))
 	s.rtt = d
 	s.haveRTT = true
 	select {

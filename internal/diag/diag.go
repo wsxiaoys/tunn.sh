@@ -326,6 +326,10 @@ func (c *Conn) Ping(payload []byte) (time.Duration, error) {
 		return 0, errors.New("diag: ping echo mismatch")
 	}
 	rtt := time.Since(start)
+	if rtt <= 0 {
+		// Windows monotonic clock ticks can be coarser than a loopback round-trip.
+		rtt = time.Nanosecond
+	}
 	c.seq++
 	return rtt, nil
 }

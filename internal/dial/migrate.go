@@ -154,7 +154,7 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 	stopCancel := context.AfterFunc(qconn.Context(), pcancel)
 	start := r.clockNow()
 	err = path.Probe(pctx)
-	probeRTT = r.clockNow().Sub(start)
+	probeRTT = clampRTT(r.clockNow().Sub(start))
 	stopCancel()
 	pcancel()
 	if err != nil {

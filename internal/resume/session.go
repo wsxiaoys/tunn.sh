@@ -693,6 +693,15 @@ func (s *session) confirmOpen(gen uint64) bool {
 	return true
 }
 
+// clampRTT ensures a completed round-trip measurement is strictly positive even
+// when a coarse monotonic clock (e.g. Windows loopback / net.Pipe) reports 0s.
+func clampRTT(d time.Duration) time.Duration {
+	if d <= 0 {
+		return time.Nanosecond
+	}
+	return d
+}
+
 // setRTT records an end-to-end RTT sample measured on the current transport
 // (e.g. OPEN → OK or REATTACH → OK), fans it out to any SampleRTT
 // waiter, and — when notify is true — invokes Config.OnRTT outside s.mu.

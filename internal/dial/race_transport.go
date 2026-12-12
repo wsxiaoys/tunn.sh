@@ -183,7 +183,7 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 	// Rung 3: the node already authenticated the token during the TLS
 	// handshake, so there is no preface to write. Open the stream (local,
 	// 0-RTT) and return it; rtt is the bare handshake.
-	rtt := time.Since(dialStart)
+	rtt := clampRTT(time.Since(dialStart))
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
@@ -205,7 +205,7 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 			defer cancel()
 			select {
 			case <-qconn.HandshakeComplete():
-				r.reportRoute(&winner{kind: kind, rtt: time.Since(dialStart)})
+				r.reportRoute(&winner{kind: kind, rtt: clampRTT(time.Since(dialStart))})
 			case <-tctx.Done():
 			}
 		}()
@@ -292,7 +292,16 @@ func (r *runner) dialTicketWinner(ctx context.Context, c proto.Candidate, tlsx *
 		return nil, err
 	}
 	_ = st.SetDeadline(time.Time{})
-	return &winner{kind: directKindFor(c), rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(dialStart)}, nil
+	return &winner{kind: directKindFor(c), rw: &quicPipe{st: st, conn: qconn}, rtt: clampRTT(time.Since(dialStart))}, nil
+}
+
+// clampRTT ensures a completed round-trip measurement is strictly positive even
+// when a coarse monotonic clock (e.g. Windows loopback) reports 0s.
+func clampRTT(d time.Duration) time.Duration {
+	if d <= 0 {
+		return time.Nanosecond
+	}
+	return d
 }
 
 // ticketDirectRace dials the given host candidates with a ticket-only SNI (no

@@ -225,20 +225,40 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 	}
 	_ = qconn.CloseWithError(0, "")
 
-	// 4. Probe with LAN token is answered with Pong.
-	if err := pc.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+	// 4. Probe with LAN token is answered with Pong. Use a fresh UDP socket so
+	// stray packets from the rejected/closed QUIC handshakes above cannot race
+	// the read, and skip any expected prflx spray Ping that handleProbe fires
+	// concurrently with the Pong.
+	probePC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, lanTok), addr); err != nil {
+	defer probePC.Close()
+	if err := probePC.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probePC.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, lanTok), addr); err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 256)
-	n, _, err := tr.ReadNonQUICPacket(ctx, buf)
-	if err != nil {
-		t.Fatalf("expected Pong for LAN token probe: %v", err)
-	}
-	if !proto.IsPunchProbe(buf[:n]) || proto.PunchKind(buf[:n]) != proto.PunchKindPong || proto.PunchToken(buf[:n]) != lanTok {
-		t.Fatalf("unexpected probe response")
+	for {
+		n, _, err := probePC.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("expected Pong for LAN token probe: %v", err)
+		}
+		pkt := buf[:n]
+		if !proto.IsPunchProbe(pkt) || proto.PunchToken(pkt) != lanTok {
+			t.Fatalf("unexpected probe response: len=%d isProbe=%v kind=%d tok=%q hex=%x",
+				n, proto.IsPunchProbe(pkt), proto.PunchKind(pkt), proto.PunchToken(pkt), pkt)
+		}
+		if proto.PunchKind(pkt) == proto.PunchKindPing {
+			continue // handleProbe also starts a prflx spray Ping to our source addr
+		}
+		if proto.PunchKind(pkt) != proto.PunchKindPong {
+			t.Fatalf("unexpected probe kind: len=%d kind=%d tok=%q hex=%x",
+				n, proto.PunchKind(pkt), proto.PunchToken(pkt), pkt)
+		}
+		break
 	}
 }
 

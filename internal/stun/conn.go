@@ -240,7 +240,12 @@ func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr)
 			case !msg.HasMapped:
 				lastErr = fmt.Errorf("stun: %s returned no mapped address", server)
 			default:
-				return msg.Mapped, time.Since(sent), nil
+				rtt := time.Since(sent)
+				if rtt <= 0 {
+					// Windows monotonic clock ticks can be coarser than a loopback round-trip.
+					rtt = time.Nanosecond
+				}
+				return msg.Mapped, rtt, nil
 			}
 			break // a matching but unusable reply: retry
 		}
@@ -352,7 +357,11 @@ func (c client) bindOne(ctx context.Context, pc PacketConn, server *net.UDPAddr,
 				lastErr = fmt.Errorf("stun: %s returned no mapped address", server)
 				continue
 			}
-			return bindOutcome{mapped: msg.Mapped, rtt: time.Since(sent)}
+			rtt := time.Since(sent)
+			if rtt <= 0 {
+				rtt = time.Nanosecond
+			}
+			return bindOutcome{mapped: msg.Mapped, rtt: rtt}
 		}
 	}
 	if lastErr == nil {

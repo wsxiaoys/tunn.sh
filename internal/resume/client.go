@@ -394,7 +394,7 @@ func (c *Client) probeRTT(tr net.Conn) (*bufio.Reader, time.Duration, error) {
 		tr.Close()
 		return nil, 0, err
 	}
-	rtt := c.s.clockNow().Sub(start)
+	rtt := clampRTT(c.s.clockNow().Sub(start))
 	if typ == frameInvalid {
 		tr.Close()
 		return nil, rtt, invalidFrom(pl)
@@ -448,7 +448,7 @@ func (c *Client) reattachLocked(tr net.Conn, br *bufio.Reader, measuredRTT time.
 	}
 	rtt := measuredRTT
 	if sendMagic {
-		rtt = c.s.clockNow().Sub(start)
+		rtt = clampRTT(c.s.clockNow().Sub(start))
 	}
 	if typ == frameInvalid {
 		return fail(rtt, invalidFrom(pl))
@@ -528,7 +528,7 @@ func (c *Client) readLoopOpen(tr net.Conn, br *bufio.Reader, gen uint64, openSta
 		c.s.detachWithReason(gen, fmt.Errorf("read: %w", err))
 		return false, err
 	}
-	rtt := c.s.clockNow().Sub(openStart)
+	rtt := clampRTT(c.s.clockNow().Sub(openStart))
 	if typ == frameInvalid {
 		c.s.detach(gen)
 		return false, invalidFrom(pl)

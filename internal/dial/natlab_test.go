@@ -1488,16 +1488,16 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 			go func() {
 				done <- Run(ctx, Config{
 					Relay: "relay", Target: "gpu.tunn", Port: "22",
-					CacheDir:             t.TempDir(),
-					StunPrimary:          "off",
+					CacheDir:              t.TempDir(),
+					StunPrimary:           "off",
 					HeadStart:             150 * time.Millisecond,
 					UpgradeDelay:          30 * time.Second,
 					ActiveMigrateTimeout:  200 * time.Millisecond,
 					ActiveMigrateCooldown: -1,
 					Probe:                 probeCh,
-					Stdin:                pr,
-					Stdout:               out,
-					Log:                  io.Discard,
+					Stdin:                 pr,
+					Stdout:                out,
+					Log:                   io.Discard,
 					OnRoute: func(rt Route) {
 						rtMu.Lock()
 						routes = append(routes, rt.Kind)
@@ -1642,16 +1642,16 @@ func TestNatlabRapidFlapBlackholeStorm(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir:             t.TempDir(),
-			StunPrimary:          "off",
+			CacheDir:              t.TempDir(),
+			StunPrimary:           "off",
 			HeadStart:             200 * time.Millisecond,
 			ActiveMigrateTimeout:  200 * time.Millisecond,
 			ActiveMigrateCooldown: -1,
 			Probe:                 probeCh,
-			Stdin:                pr,
-			Stdout:               out,
-			Log:                  io.Discard,
-			newSocket:            newEP,
+			Stdin:                 pr,
+			Stdout:                out,
+			Log:                   io.Discard,
+			newSocket:             newEP,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,
@@ -1944,18 +1944,18 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 	go func() {
 		h.done <- Run(ctx, Config{
 			Relay: relay, Target: "gpu.tunn", Port: "22",
-			CacheDir:             t.TempDir(),
-			StunPrimary:          primary,
-			StunSecondary:        secondary,
+			CacheDir:              t.TempDir(),
+			StunPrimary:           primary,
+			StunSecondary:         secondary,
 			HeadStart:             150 * time.Millisecond,
 			WanWindow:             opts.wanWindow,
 			UpgradeDelay:          30 * time.Second,
 			ActiveMigrateTimeout:  opts.activeMigrateTimeout,
 			ActiveMigrateCooldown: -1,
 			Probe:                 h.probeCh,
-			Stdin:                pr,
-			Stdout:               h.out,
-			Log:                  io.Discard,
+			Stdin:                 pr,
+			Stdout:                h.out,
+			Log:                   io.Discard,
 			OnRoute: func(rt Route) {
 				h.rtMu.Lock()
 				h.routes = append(h.routes, rt.Kind)
@@ -3547,23 +3547,23 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay:                fr.addr,
-			Target:               "gpu.tunn",
-			Port:                 "22",
-			CacheDir:             t.TempDir(),
-			StunPrimary:          primary,
-			StunSecondary:        secondary,
-			Stdin:                pr,
-			Stdout:               out,
-			Log:                  io.Discard,
-			HeadStart:            2 * time.Second,
-			UpgradeDelay:         150 * time.Millisecond,
+			Relay:                 fr.addr,
+			Target:                "gpu.tunn",
+			Port:                  "22",
+			CacheDir:              t.TempDir(),
+			StunPrimary:           primary,
+			StunSecondary:         secondary,
+			Stdin:                 pr,
+			Stdout:                out,
+			Log:                   io.Discard,
+			HeadStart:             2 * time.Second,
+			UpgradeDelay:          150 * time.Millisecond,
 			UpgradeWindow:         3 * time.Second,
 			ActiveMigrateTimeout:  50 * time.Millisecond,
 			ActiveMigrateCooldown: -1,
 			RelayTransport:        rc,
-			Probe:                probeCh,
-			newSocket:            newCallerSocket,
+			Probe:                 probeCh,
+			newSocket:             newCallerSocket,
 			OnRoute: func(rt Route) {
 				routeMu.Lock()
 				routes = append(routes, rt.Kind)

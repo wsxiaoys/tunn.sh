@@ -129,9 +129,9 @@ func TestActiveMigrateDirectSuccess(t *testing.T) {
 			ActiveMigrateTimeout:  2 * time.Second,
 			ActiveMigrateCooldown: -1,
 			Probe:                 probeCh,
-			newSocket:            newSocket,
-			learnPeer:            learnPeer,
-			startRelayFn:         func(context.Context, chan<- *winner) {},
+			newSocket:             newSocket,
+			learnPeer:             learnPeer,
+			startRelayFn:          func(context.Context, chan<- *winner) {},
 		})
 	}()
 
@@ -256,12 +256,12 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 			ActiveMigrateTimeout:  150 * time.Millisecond,
 			ActiveMigrateCooldown: -1,
 			Probe:                 probeCh,
-			newSocket:            newSocket,
-			learnPeer:            learnPeer,
-			startRelayFn:         func(context.Context, chan<- *winner) {},
-			now:                  clock.Now,
-			newTimer:             clock.NewTimer,
-			onActiveMigrate:      func(ok bool) { migrateDone <- ok },
+			newSocket:             newSocket,
+			learnPeer:             learnPeer,
+			startRelayFn:          func(context.Context, chan<- *winner) {},
+			now:                   clock.Now,
+			newTimer:              clock.NewTimer,
+			onActiveMigrate:       func(ok bool) { migrateDone <- ok },
 		})
 	}()
 

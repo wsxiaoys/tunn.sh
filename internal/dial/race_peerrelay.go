@@ -208,7 +208,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni
 	if onConn != nil {
 		onConn(qconn)
 	}
-	rtt := time.Since(dialStart)
+	rtt := clampRTT(time.Since(dialStart))
 	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
