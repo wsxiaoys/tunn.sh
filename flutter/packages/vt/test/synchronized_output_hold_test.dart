@@ -1,0 +1,266 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:vt/vt.dart';
+
+const _candidateMonospaceFonts = <String>[
+  '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+  '/usr/share/fonts/TTF/DejaVuSansMono.ttf',
+  '/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf',
+  '/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf',
+  '/System/Library/Fonts/SFNSMono.ttf',
+  '/System/Library/Fonts/Monaco.ttf',
+];
+
+bool _fontLoaded = false;
+
+Future<void> _ensureMonospaceFontLoaded() async {
+  if (_fontLoaded) return;
+  for (final path in _candidateMonospaceFonts) {
+    final file = File(path);
+    if (file.existsSync()) {
+      final loader = FontLoader('VtSyncHoldMono')
+        ..addFont(
+          Future<ByteData>.value(
+            ByteData.sublistView(Uint8List.fromList(file.readAsBytesSync())),
+          ),
+        );
+      await loader.load();
+      _fontLoaded = true;
+      return;
+    }
+  }
+}
+
+class _CapturedFrame {
+  const _CapturedFrame({
+    required this.width,
+    required this.height,
+    required this.rgba,
+  });
+
+  final int width;
+  final int height;
+  final Uint8List rgba;
+}
+
+Future<_CapturedFrame> _captureBoundary(
+  WidgetTester tester,
+  GlobalKey boundaryKey,
+) async {
+  final boundary = tester.renderObject<RenderRepaintBoundary>(
+    find.byKey(boundaryKey),
+  );
+  final captured = await tester.runAsync(() async {
+    final image = boundary.toImageSync();
+    try {
+      final data = await image.toByteData();
+      return _CapturedFrame(
+        width: image.width,
+        height: image.height,
+        rgba: data!.buffer.asUint8List(),
+      );
+    } finally {
+      image.dispose();
+    }
+  });
+  return captured!;
+}
+
+double _pixelMatchRatio(_CapturedFrame a, _CapturedFrame b) {
+  final w = math.min(a.width, b.width);
+  final h = math.min(a.height, b.height);
+  final total = w * h;
+  if (total == 0) return 1.0;
+  var matching = 0;
+  for (var y = 0; y < h; y++) {
+    final aRow = y * a.width * 4;
+    final bRow = y * b.width * 4;
+    for (var x = 0; x < w; x++) {
+      final ao = aRow + x * 4;
+      final bo = bRow + x * 4;
+      if (a.rgba[ao] == b.rgba[bo] &&
+          a.rgba[ao + 1] == b.rgba[bo + 1] &&
+          a.rgba[ao + 2] == b.rgba[bo + 2]) {
+        matching++;
+      }
+    }
+  }
+  return matching / total;
+}
+
+const _theme = TerminalTheme(
+  cursor: Color(0xFFFFFFFF),
+  foreground: Color(0xFFE0E0E0),
+  background: Color(0xFF000000),
+);
+
+class _RepaintSignal extends ChangeNotifier {
+  void trigger() => notifyListeners();
+}
+
+void _writeString(VtTerminal terminal, String text) {
+  terminal.write(Uint8List.fromList(utf8.encode(text)));
+}
+
+void main() {
+  setUpAll(_ensureMonospaceFontLoaded);
+
+  testWidgets(
+    'holds pre-sync frame across multi-chunk scrollback and paints final frame atomically on ?2026l',
+    (tester) async {
+      final terminal = VtTerminal(cols: 60, rows: 16);
+      final repaint = _RepaintSignal();
+      final boundaryKey = GlobalKey();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+
+      addTearDown(() {
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      _writeString(terminal, 'PRE_SYNC_LINE_1\r\nPRE_SYNC_LINE_2\r\n');
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: SizedBox(
+              width: 480,
+              height: 320,
+              child: RepaintBoundary(
+                key: boundaryKey,
+                child: VtTerminalView(
+                  terminal,
+                  key: viewKey,
+                  theme: _theme,
+                  textStyle: const TerminalStyle(
+                    fontFamily: 'VtSyncHoldMono',
+                    fontSize: 14,
+                  ),
+                  repaint: repaint,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isFalse);
+      final preSyncFrame = await _captureBoundary(tester, boundaryKey);
+
+      // Begin DEC Mode 2026 synchronized output and stream chunk 1 (many lines).
+      final chunk1 = StringBuffer('\x1b[?2026h\x1b[2J\x1b[3J\x1b[H');
+      for (var i = 0; i < 40; i++) {
+        chunk1.write('INTERMEDIATE_CHUNK_1_LINE_$i\r\n');
+      }
+      _writeString(terminal, chunk1.toString());
+      repaint.trigger();
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      final duringChunk1 = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(preSyncFrame, duringChunk1), 1.0);
+
+      // Stream chunk 2 (more scrollback lines) while still inside ?2026h.
+      final chunk2 = StringBuffer();
+      for (var i = 0; i < 40; i++) {
+        chunk2.write('INTERMEDIATE_CHUNK_2_LINE_$i\r\n');
+      }
+      _writeString(terminal, chunk2.toString());
+      repaint.trigger();
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      final duringChunk2 = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(preSyncFrame, duringChunk2), 1.0);
+
+      // End synchronized output with final visible lines + ?2026l.
+      final chunk3 = StringBuffer();
+      for (var i = 0; i < 16; i++) {
+        chunk3.write('FINAL_ATOMIC_LINE_${i.toString().padLeft(2, '0')} ############\r\n');
+      }
+      chunk3.write('\x1b[?2026l');
+      _writeString(terminal, chunk3.toString());
+      repaint.trigger();
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isFalse);
+      expect(viewKey.currentState!.scrollbar.isAtBottom, isTrue);
+      final postSyncFrame = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(preSyncFrame, postSyncFrame), lessThan(0.98));
+    },
+  );
+
+  testWidgets(
+    'safety timeout releases sync-output hold when ?2026l never arrives',
+    (tester) async {
+      final terminal = VtTerminal(cols: 60, rows: 16);
+      final repaint = _RepaintSignal();
+      final boundaryKey = GlobalKey();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+
+      addTearDown(() {
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      _writeString(terminal, 'BEFORE_HANG\r\n');
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: SizedBox(
+              width: 480,
+              height: 320,
+              child: RepaintBoundary(
+                key: boundaryKey,
+                child: VtTerminalView(
+                  terminal,
+                  key: viewKey,
+                  theme: _theme,
+                  textStyle: const TerminalStyle(
+                    fontFamily: 'VtSyncHoldMono',
+                    fontSize: 14,
+                  ),
+                  repaint: repaint,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final preSyncFrame = await _captureBoundary(tester, boundaryKey);
+
+      // Enter ?2026h and write lots of content, but never send ?2026l.
+      final buf = StringBuffer('\x1b[?2026h\x1b[2J\x1b[H');
+      for (var i = 0; i < 16; i++) {
+        buf.write('UNCLOSED_SYNC_LINE_$i ####################\r\n');
+      }
+      _writeString(terminal, buf.toString());
+      repaint.trigger();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      final heldFrame = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(preSyncFrame, heldFrame), 1.0);
+
+      // Advance past the 1000ms safety timeout.
+      await tester.pump(const Duration(milliseconds: 900));
+      await tester.pump();
+
+      expect(viewKey.currentState!.isHoldingSyncOutput, isFalse);
+      final releasedFrame = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(preSyncFrame, releasedFrame), lessThan(0.98));
+    },
+  );
+}

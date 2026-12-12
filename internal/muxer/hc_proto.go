@@ -39,6 +39,13 @@ const (
 
 	hcRPCTimeout   = 10 * time.Second
 	hcCloseTimeout = 500 * time.Millisecond
+
+	hcInitSyncQuietGap = 40 * time.Millisecond
+	hcInitSyncHardCap  = 400 * time.Millisecond
+
+	hcInitSyncPending uint8 = 0
+	hcInitSyncActive  uint8 = 1
+	hcInitSyncDone    uint8 = 2
 )
 
 // hcRPCError is a JSON-RPC 2.0 error returned by herdr-core.
@@ -563,11 +570,18 @@ type hcStream struct {
 	channel    uint32
 	terminalID string
 
-	bufMu   sync.Mutex
-	bufCond *sync.Cond
-	liveBuf []byte
-	readErr error
-	unacked uint32
+	bufMu              sync.Mutex
+	bufCond            *sync.Cond
+	liveBuf            []byte
+	readErr            error
+	unacked            uint32
+	initSyncState      uint8
+	initSyncQuietGap   time.Duration
+	initSyncHardCap    time.Duration
+	initSyncQuietGen   uint64
+	initSyncStripper   syncOutputStripper
+	initSyncQuietTimer *time.Timer
+	initSyncCapTimer   *time.Timer
 
 	sizeMu         sync.Mutex
 	keepSize       bool
@@ -678,6 +692,54 @@ func (s *hcStream) sendFactsSize(cols, rows uint16) error {
 	return s.conn.SendFrame(s.channel, hcFrameFacts, raw)
 }
 
+func (s *hcStream) appendLiveBufLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	s.liveBuf = append(s.liveBuf, p...)
+	if len(s.liveBuf) > hcLiveBufMaxBytes {
+		drop := len(s.liveBuf) - hcLiveBufMaxBytes
+		copy(s.liveBuf, s.liveBuf[drop:])
+		s.liveBuf = s.liveBuf[:hcLiveBufMaxBytes]
+	}
+}
+
+func (s *hcStream) closeInitSyncLocked() {
+	if s.initSyncQuietTimer != nil {
+		s.initSyncQuietTimer.Stop()
+		s.initSyncQuietTimer = nil
+	}
+	if s.initSyncCapTimer != nil {
+		s.initSyncCapTimer.Stop()
+		s.initSyncCapTimer = nil
+	}
+	if s.initSyncState == hcInitSyncActive {
+		s.initSyncState = hcInitSyncDone
+		s.appendLiveBufLocked(s.initSyncStripper.Flush())
+		s.appendLiveBufLocked([]byte(syncOutputEnd))
+		return
+	}
+	s.initSyncState = hcInitSyncDone
+}
+
+func (s *hcStream) closeInitSync() {
+	s.bufMu.Lock()
+	if s.initSyncState == hcInitSyncActive {
+		s.closeInitSyncLocked()
+		s.bufCond.Broadcast()
+	}
+	s.bufMu.Unlock()
+}
+
+func (s *hcStream) closeInitSyncForGen(gen uint64) {
+	s.bufMu.Lock()
+	if s.initSyncState == hcInitSyncActive && s.initSyncQuietGen == gen {
+		s.closeInitSyncLocked()
+		s.bufCond.Broadcast()
+	}
+	s.bufMu.Unlock()
+}
+
 func (s *hcStream) handleFrame(kind uint8, payload []byte) {
 	switch kind {
 	case hcFrameData:
@@ -685,11 +747,37 @@ func (s *hcStream) handleFrame(kind uint8, payload []byte) {
 			return
 		}
 		s.bufMu.Lock()
-		s.liveBuf = append(s.liveBuf, payload...)
-		if len(s.liveBuf) > hcLiveBufMaxBytes {
-			drop := len(s.liveBuf) - hcLiveBufMaxBytes
-			copy(s.liveBuf, s.liveBuf[drop:])
-			s.liveBuf = s.liveBuf[:hcLiveBufMaxBytes]
+		switch s.initSyncState {
+		case hcInitSyncPending:
+			s.initSyncState = hcInitSyncActive
+			s.appendLiveBufLocked([]byte(syncOutputBegin))
+			s.appendLiveBufLocked(s.initSyncStripper.Feed(payload))
+			quietGap := s.initSyncQuietGap
+			if quietGap <= 0 {
+				quietGap = hcInitSyncQuietGap
+			}
+			hardCap := s.initSyncHardCap
+			if hardCap <= 0 {
+				hardCap = hcInitSyncHardCap
+			}
+			s.initSyncQuietGen++
+			gen := s.initSyncQuietGen
+			s.initSyncQuietTimer = time.AfterFunc(quietGap, func() { s.closeInitSyncForGen(gen) })
+			s.initSyncCapTimer = time.AfterFunc(hardCap, s.closeInitSync)
+		case hcInitSyncActive:
+			s.appendLiveBufLocked(s.initSyncStripper.Feed(payload))
+			quietGap := s.initSyncQuietGap
+			if quietGap <= 0 {
+				quietGap = hcInitSyncQuietGap
+			}
+			if s.initSyncQuietTimer != nil {
+				s.initSyncQuietTimer.Stop()
+			}
+			s.initSyncQuietGen++
+			gen := s.initSyncQuietGen
+			s.initSyncQuietTimer = time.AfterFunc(quietGap, func() { s.closeInitSyncForGen(gen) })
+		default:
+			s.appendLiveBufLocked(payload)
 		}
 		s.bufCond.Broadcast()
 		s.bufMu.Unlock()
@@ -738,6 +826,7 @@ func (s *hcStream) handleFrame(kind uint8, payload []byte) {
 
 func (s *hcStream) setReadErr(err error) {
 	s.bufMu.Lock()
+	s.closeInitSyncLocked()
 	if s.readErr == nil {
 		s.readErr = err
 	}
@@ -772,7 +861,7 @@ func (s *hcStream) Read(p []byte) (int, error) {
 			s.unacked = 0
 		}
 		s.bufMu.Unlock()
-		if creditToSend > 0 {
+		if creditToSend > 0 && s.conn != nil {
 			_ = s.conn.SendCredit(s.channel, creditToSend)
 		}
 		return n, nil

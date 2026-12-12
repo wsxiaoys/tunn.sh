@@ -606,7 +606,7 @@ func (s *rexStream) Replay(ctx context.Context) ([]byte, error) {
 	s.bufMu.Lock()
 	s.liveBuf = s.liveBuf[:0]
 	s.bufMu.Unlock()
-	return out, nil
+	return wrapSynchronizedOutput(out), nil
 }
 
 // replayContext derives a context cancelled when either ctx or s.ctx ends,
