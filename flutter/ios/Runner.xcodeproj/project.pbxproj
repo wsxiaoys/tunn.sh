@@ -13,6 +13,8 @@
 		74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74858FAE1ED2DC5600515810 /* AppDelegate.swift */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		7884E8812EC3CC0700C636F5 /* TunnBrowserWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */; };
+		978D4EDBBFC44F3187DA24C1 /* TunnBrowserViewPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DE53C1F5FA240179B8681A6 /* TunnBrowserViewPool.swift */; };
+		996673B9A834493E84584817 /* TunnBrowserPlatformView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A63B2ABBF8AD4AE58D80991A /* TunnBrowserPlatformView.swift */; };
 		7884E8832EC3CC0700C636F7 /* TunnPushBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */; };
 		7884E8852EC3CC0700C636F9 /* TunnNetworkPathMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */; };
 		78F300112EC4000100C636F1 /* PushBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300012EC4000100C636F1 /* PushBridge.g.swift */; };
@@ -121,6 +123,8 @@
 		74858FAE1ED2DC5600515810 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnBrowserWebView.swift; sourceTree = "<group>"; };
+		6DE53C1F5FA240179B8681A6 /* TunnBrowserViewPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnBrowserViewPool.swift; sourceTree = "<group>"; };
+		A63B2ABBF8AD4AE58D80991A /* TunnBrowserPlatformView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnBrowserPlatformView.swift; sourceTree = "<group>"; };
 		7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnPushBridge.swift; sourceTree = "<group>"; };
 		7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TunnNetworkPathMonitor.swift; path = "../shared/TunnNetworkPathMonitor.swift"; sourceTree = SOURCE_ROOT; };
 		78F300012EC4000100C636F1 /* PushBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushBridge.g.swift; sourceTree = "<group>"; };
@@ -288,6 +292,8 @@
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */,
+				6DE53C1F5FA240179B8681A6 /* TunnBrowserViewPool.swift */,
+				A63B2ABBF8AD4AE58D80991A /* TunnBrowserPlatformView.swift */,
 				7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */,
 				7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */,
 				78F300012EC4000100C636F1 /* PushBridge.g.swift */,
@@ -552,6 +558,8 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				7884E8812EC3CC0700C636F5 /* TunnBrowserWebView.swift in Sources */,
+				978D4EDBBFC44F3187DA24C1 /* TunnBrowserViewPool.swift in Sources */,
+				996673B9A834493E84584817 /* TunnBrowserPlatformView.swift in Sources */,
 				7884E8832EC3CC0700C636F7 /* TunnPushBridge.swift in Sources */,
 				7884E8852EC3CC0700C636F9 /* TunnNetworkPathMonitor.swift in Sources */,
 				78F300112EC4000100C636F1 /* PushBridge.g.swift in Sources */,
