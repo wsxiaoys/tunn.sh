@@ -57,7 +57,7 @@ func TestLiveCoordinatorForegroundPushToStartRace(t *testing.T) {
 			rec.summary.Event != LiveEventUpdate || rec.summary.Working != 1 {
 			t.Fatalf("expected LiveEventUpdate for unarmed endpoint with update token, got: %+v", rec)
 		}
-		expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+		h.assertNoLivePush()
 
 		// 2. App enters background and sets PushToStartArmed=true in Redis:
 		// next flush enqueues LiveEventStart for the start-only endpoint.
@@ -99,7 +99,7 @@ func TestLiveCoordinatorForegroundPushToStartRace(t *testing.T) {
 		// Edge B -> Edge B must NOT enqueue LiveEventStart.
 		edgeA.setActive(LiveSummary{Working: 1})
 		coordB.Sync(edgeA.roomID)
-		expectNoLivePush(t, edgeA.ios.ch, 60*time.Millisecond)
+		liveFence{sender: senderB, prov: edgeA.ios}.assertNoLivePush(t)
 
 		// 2. Endpoint is armed in Redis (app backgrounded on Edge A) -> Edge B
 		// sees PushToStartArmed=true and enqueues LiveEventStart.

@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,20 +26,72 @@ type recordedLivePush struct {
 }
 
 type fakeLiveProvider struct {
-	ch chan recordedLivePush
+	ch      chan recordedLivePush
+	fenceCh chan struct{}
 }
 
 func newFakeLiveProvider() *fakeLiveProvider {
-	return &fakeLiveProvider{ch: make(chan recordedLivePush, 32)}
+	return &fakeLiveProvider{
+		ch:      make(chan recordedLivePush, 32),
+		fenceCh: make(chan struct{}, 8),
+	}
 }
 
-func (f *fakeLiveProvider) Push(context.Context, Endpoint, *proto.AlertEnvelope) error { return nil }
-func (f *fakeLiveProvider) Dismiss(context.Context, Endpoint, *proto.AlertDismiss) error {
+func (f *fakeLiveProvider) signalFence(ep Endpoint) bool {
+	if !strings.HasPrefix(ep.Token, "fence-") {
+		return false
+	}
+	select {
+	case f.fenceCh <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (f *fakeLiveProvider) Push(_ context.Context, ep Endpoint, _ *proto.AlertEnvelope) error {
+	f.signalFence(ep)
 	return nil
 }
+
+func (f *fakeLiveProvider) Dismiss(_ context.Context, ep Endpoint, _ *proto.AlertDismiss) error {
+	f.signalFence(ep)
+	return nil
+}
+
 func (f *fakeLiveProvider) PushLive(_ context.Context, ep Endpoint, summary LiveSummary) error {
+	if f.signalFence(ep) {
+		return nil
+	}
 	f.ch <- recordedLivePush{ep: ep, summary: summary}
 	return nil
+}
+
+var liveFenceSeq atomic.Int64
+
+type liveFence struct {
+	sender *Sender
+	prov   *fakeLiveProvider
+}
+
+// assertNoLivePush fences a single-worker FIFO push sender so any live push
+// enqueued prior to this call has been delivered to f.prov.ch, then fails if
+// f.prov.ch is non-empty.
+func (f liveFence) assertNoLivePush(t *testing.T) {
+	t.Helper()
+	tok := fmt.Sprintf("fence-%d", liveFenceSeq.Add(1))
+	if !f.sender.Enqueue(Endpoint{Token: tok}, nil) {
+		t.Fatalf("failed to enqueue push sender fence %q", tok)
+	}
+	select {
+	case <-f.prov.fenceCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for push sender fence %q", tok)
+	}
+	select {
+	case extra := <-f.prov.ch:
+		t.Fatalf("unexpected live summary push: %+v", extra)
+	default:
+	}
 }
 
 func recvLivePush(t *testing.T, ch <-chan recordedLivePush) recordedLivePush {
@@ -264,6 +318,11 @@ func (h *liveHarness) addIOS(name, startTok, updTok string) (string, store.PushE
 
 func (h *liveHarness) sync() { h.coord.Sync(h.roomID) }
 
+func (h *liveHarness) assertNoLivePush() {
+	h.t.Helper()
+	liveFence{sender: h.sender, prov: h.ios}.assertNoLivePush(h.t)
+}
+
 func (h *liveHarness) waitLingerCleared(fp string) {
 	h.t.Helper()
 	var (
@@ -319,6 +378,8 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 		andRec.summary.Working != 3 || !andRec.summary.HighPriority {
 		t.Fatalf("unexpected Android initial update: %+v", andRec)
 	}
+	// Timer-based expectNoLivePush calls in this test stay as-is because this
+	// harness configures Workers: 2, where a single-worker FIFO fence is not sound.
 	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
 
 	// 2. Update before iOS uploads update_token: iOS does NOT spam start, Android gets normal update.
@@ -403,7 +464,7 @@ func TestLiveCoordinatorOrphanedIOSUpdateTokenGuardedByReportedCounts(t *testing
 	// Before any node reports Counts, Sync must NOT prematurely send LiveEventEnd.
 	h.setCounts(LiveSummary{}, false)
 	h.sync()
-	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+	h.assertNoLivePush()
 
 	// Once a node explicitly reports 0-active Counts, send one LiveEventEnd then stop.
 	h.setActive(LiveSummary{})
@@ -414,7 +475,7 @@ func TestLiveCoordinatorOrphanedIOSUpdateTokenGuardedByReportedCounts(t *testing
 		t.Fatalf("unexpected orphan end: %+v", rec)
 	}
 	h.sync()
-	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+	h.assertNoLivePush()
 }
 
 func TestLiveCoordinatorNilAndCloseSafety(t *testing.T) {
@@ -441,7 +502,7 @@ func TestLiveCoordinatorNilAndCloseSafety(t *testing.T) {
 	h.coord.Close() // idempotent
 	h.coord.Schedule(h.roomID)
 	h.sync()
-	expectNoLivePush(t, h.ios.ch, 80*time.Millisecond)
+	h.assertNoLivePush()
 }
 
 func TestLiveCoordinatorIOSLingerExpiryClearsTokenAndReleasesClaim(t *testing.T) {
@@ -513,7 +574,7 @@ func TestLiveCoordinatorIOSLingerExpiryClearsTokenAndReleasesClaim(t *testing.T)
 					rec.summary.Event != LiveEventStart || rec.summary.Blocked != 1 || !rec.summary.HighPriority {
 					t.Fatalf("unexpected push on fresh edgeB = %+v, want LiveEventStart to start01", rec)
 				}
-				expectNoLivePush(t, provB.ch, 60*time.Millisecond)
+				liveFence{sender: senderB, prov: provB}.assertNoLivePush(t)
 			} else {
 				h.setActive(LiveSummary{Working: 1})
 				h.sync()
@@ -630,7 +691,7 @@ func TestLiveCoordinatorIOSLingerReuseCancelsEnd(t *testing.T) {
 	}
 	// Repeat idle flush while lingering is deduped.
 	h.sync()
-	expectNoLivePush(t, h.ios.ch, 25*time.Millisecond)
+	h.assertNoLivePush()
 
 	// 3. Active again BEFORE EndLinger expires -> reuses SAME upd-reuse via high-priority update.
 	h.setActive(LiveSummary{Working: 2})
@@ -672,7 +733,8 @@ func TestLiveCoordinatorCrossEdgeStartDedup(t *testing.T) {
 	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-multi" || rec.ep.TokenKind != TokenKindLiveStart {
 		t.Fatalf("unexpected start push: %+v", rec)
 	}
-	expectNoLivePush(t, h.ios.ch, 80*time.Millisecond)
+	liveFence{sender: h.sender, prov: h.ios}.assertNoLivePush(t)
+	liveFence{sender: senderB, prov: h.ios}.assertNoLivePush(t)
 }
 
 type nonClaimerStore struct {
@@ -727,7 +789,7 @@ func TestLiveCoordinatorNoUpdateTokenCycleDedup(t *testing.T) {
 				h.sync()
 				h.setActive(LiveSummary{Working: 1})
 				h.sync()
-				expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+				h.assertNoLivePush()
 			}
 
 			// 3. After StartCooldown expires, a new LiveEventStart IS allowed.
@@ -778,7 +840,7 @@ func TestLiveCoordinatorNegativeStartCooldownDisablesCrossCycleDedup(t *testing.
 	// 2. Staying active within the same burst still suppresses duplicate start.
 	h.setActive(LiveSummary{Working: 2})
 	h.sync()
-	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+	h.assertNoLivePush()
 
 	// 3. Idle -> active with StartCooldown < 0 allows a fresh LiveEventStart.
 	h.setActive(LiveSummary{Done: 1})
@@ -805,7 +867,7 @@ func TestLiveCoordinatorRedisClaimReleaseWithoutClearSubscriber(t *testing.T) {
 	}
 	h.setActive(LiveSummary{Working: 1})
 	h.sync()
-	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+	h.assertNoLivePush()
 
 	// 2. Peer edge releases the Redis claim without NotifyLiveChanged; on the
 	// next idle -> active cycle this edge consults Redis and sends LiveEventStart.
@@ -934,7 +996,7 @@ func TestLiveCoordinatorFinishLingerFailureRecovers(t *testing.T) {
 				wrapped.failGet.Store(true)
 			}
 			h.waitLingerCleared(fp)
-			expectNoLivePush(t, h.ios.ch, 40*time.Millisecond)
+			h.assertNoLivePush()
 
 			// Clear the failure condition and re-sync idle -> must send LiveEventEnd.
 			if tc.rateLimited {
@@ -991,7 +1053,7 @@ func TestLiveCoordinatorFinishLingerIgnoresStaleGeneration(t *testing.T) {
 	// Simulate a stale gen-1 timer callback arriving after gen 2 has started:
 	// must be ignored without ending the activity or perturbing gen 2!
 	h.coord.finishLinger(h.roomID, fp, "upd-gen", st1.lingerGen)
-	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
+	h.assertNoLivePush()
 	stAfterStale, ok := h.coord.getState(h.roomID, fp)
 	if !ok || !stAfterStale.lingering || stAfterStale.lingerGen != st2.lingerGen {
 		t.Fatalf("stale finishLinger perturbed gen 2 state: got (%+v, %v), want gen=%d", stAfterStale, ok, st2.lingerGen)
@@ -1044,6 +1106,8 @@ func TestLiveCoordinatorDoneOnlyChangeTriggersUpdate(t *testing.T) {
 	}
 
 	// 3. Re-syncing identical counts (including same done=1) is deduped.
+	// Timer-based expectNoLivePush stays here because Workers: 2 cannot use a
+	// single-worker FIFO fence.
 	h.sync()
 	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
 	expectNoLivePush(t, h.android.ch, 60*time.Millisecond)
