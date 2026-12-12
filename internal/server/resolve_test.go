@@ -69,8 +69,9 @@ func TestCmdResolve(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	connectNodeHello(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH},
+	connectNodeHello(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH, proto.StreamPunch},
 		HostKey:    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpuHostKeyForTests",
+		NAT:        "cone",
 		Candidates: []proto.Candidate{{Type: "host", Host: "192.168.1.20", Port: 2222}}})
 	connectNodeHello(t, s, boxKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
 	waitFor(t, "nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
@@ -85,6 +86,7 @@ func TestCmdResolve(t *testing.T) {
 			t.Fatal(err)
 		}
 		if out.Name != "gpu" || out.HostKey != "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpuHostKeyForTests" ||
+			out.NAT != "cone" || len(out.Streams) != 2 || out.Streams[0] != proto.StreamSSH || out.Streams[1] != proto.StreamPunch ||
 			len(out.Candidates) != 1 ||
 			out.Candidates[0] != (proto.Candidate{Type: "host", Host: "192.168.1.20", Port: 2222}) {
 			t.Fatalf("resolve gpu = %+v", out)

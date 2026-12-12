@@ -310,52 +310,6 @@ func New(cfg Config) (*Server, error) {
 			s.Mesh.SetLiveObserver(s.LivePush)
 		}
 	}
-	if cfg.WebAddr != "" {
-		origins := cfg.WebOrigins
-		if len(origins) == 0 {
-			u, err := url.Parse(cfg.AppURL)
-			if err != nil || u.Scheme == "" || u.Host == "" {
-				return nil, fmt.Errorf("bad app URL %q", cfg.AppURL)
-			}
-			origins = []string{u.Scheme + "://" + u.Host}
-		}
-		// The :443 SSH upgrade dials the SSH service on the same machine;
-		// --addr is a bind address, so derive a dialable loopback address.
-		_, port, err := net.SplitHostPort(cfg.Addr)
-		if err != nil {
-			return nil, fmt.Errorf("bad addr %q: %w", cfg.Addr, err)
-		}
-		var appUpstream *url.URL
-		if cfg.AppUpstream != "" {
-			u, err := url.Parse(cfg.AppUpstream)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
-				return nil, fmt.Errorf("bad app upstream %q", cfg.AppUpstream)
-			}
-			appUpstream = u
-		}
-		rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
-			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
-			SSHAddr: net.JoinHostPort("127.0.0.1", port), AppUpstream: appUpstream,
-			Installer: httpInstaller{pub: s.Public, clients: s.clients}})
-		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	}
-	// The optional STUN server for the direct (rung 2) path. It binds here, at
-	// startup, so a bad address (a taken port, a bad --stun-addr) fails the
-	// process rather than a node discovering it later; it serves for the
-	// process's life and Drain closes it like the other listeners.
-	if cfg.STUNAddr != "" {
-		pc, err := net.ListenPacket("udp", cfg.STUNAddr)
-		if err != nil {
-			return nil, fmt.Errorf("stun: %w", err)
-		}
-		ctx, stop := context.WithCancel(context.Background())
-		s.stunPC, s.stunStop, s.StunAddr = pc, stop, pc.LocalAddr().String()
-		go func() {
-			if err := stun.Serve(ctx, pc); err != nil {
-				slog.Error("stun serve failed", "addr", s.StunAddr, "err", err)
-			}
-		}()
-	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		room, mem, _, _ := s.Mesh.Store.Lookup(sessionKey(sess)) // shell() read it just now
 		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.SSH())
@@ -407,8 +361,54 @@ func New(cfg Config) (*Server, error) {
 	srv.LocalPortForwardingCallback = nil
 	srv.ReversePortForwardingCallback = nil
 	s.SSH = srv
+	if cfg.WebAddr != "" {
+		origins := cfg.WebOrigins
+		if len(origins) == 0 {
+			u, err := url.Parse(cfg.AppURL)
+			if err != nil || u.Scheme == "" || u.Host == "" {
+				return nil, fmt.Errorf("bad app URL %q", cfg.AppURL)
+			}
+			origins = []string{u.Scheme + "://" + u.Host}
+		}
+		var appUpstream *url.URL
+		if cfg.AppUpstream != "" {
+			u, err := url.Parse(cfg.AppUpstream)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
+				return nil, fmt.Errorf("bad app upstream %q", cfg.AppUpstream)
+			}
+			appUpstream = u
+		}
+		rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
+			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
+			HandleSSH: s.HandleConn, AppUpstream: appUpstream,
+			Installer: httpInstaller{pub: s.Public, clients: s.clients}})
+		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	}
+	// The optional STUN server for the direct (rung 2) path. It binds here, at
+	// startup, so a bad address (a taken port, a bad --stun-addr) fails the
+	// process rather than a node discovering it later; it serves for the
+	// process's life and Drain closes it like the other listeners.
+	if cfg.STUNAddr != "" {
+		pc, err := net.ListenPacket("udp", cfg.STUNAddr)
+		if err != nil {
+			return nil, fmt.Errorf("stun: %w", err)
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		s.stunPC, s.stunStop, s.StunAddr = pc, stop, pc.LocalAddr().String()
+		go func() {
+			if err := stun.Serve(ctx, pc); err != nil {
+				slog.Error("stun serve failed", "addr", s.StunAddr, "err", err)
+			}
+		}()
+	}
 	ok = true
 	return s, nil
+}
+
+// HandleConn serves an SSH connection directly (e.g. from edgehttp's :443
+// WebSocket upgrade) without an intermediate loopback TCP socket.
+func (s *Server) HandleConn(conn net.Conn) {
+	s.SSH.HandleConn(conn)
 }
 
 func sessionKey(sess ssh.Session) string {

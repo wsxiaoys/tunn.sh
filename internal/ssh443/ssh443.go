@@ -44,6 +44,10 @@ const (
 // shrink it.
 var handshakeTimeout = 15 * time.Second
 
+// clientSessionCache is shared across all wss:// dials in the process so repeat
+// connections resume TLS sessions (saving a handshake round trip).
+var clientSessionCache = tls.NewLRUClientSessionCache(64)
+
 // errUnauthorized reports that the relay rejected the upgrade credential, so a
 // caller holding several identities can try the next one.
 var errUnauthorized = errors.New("ssh443: relay rejected the credential")
@@ -117,9 +121,22 @@ func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *t
 	}
 	conn := raw
 	if scheme == "wss" {
-		cfg := tlsCfg
-		if cfg == nil {
-			cfg = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+		var cfg *tls.Config
+		if tlsCfg == nil {
+			cfg = &tls.Config{
+				ServerName:         host,
+				MinVersion:         tls.VersionTLS12,
+				NextProtos:         []string{"http/1.1"},
+				ClientSessionCache: clientSessionCache,
+			}
+		} else {
+			cfg = tlsCfg.Clone()
+			if len(cfg.NextProtos) == 0 {
+				cfg.NextProtos = []string{"http/1.1"}
+			}
+			if cfg.ClientSessionCache == nil {
+				cfg.ClientSessionCache = clientSessionCache
+			}
 		}
 		tc := tls.Client(raw, cfg)
 		if err := tc.HandshakeContext(ctx); err != nil {

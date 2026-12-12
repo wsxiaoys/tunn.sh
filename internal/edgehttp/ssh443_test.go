@@ -94,7 +94,7 @@ func TestSSHUpgradeAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	stranger := signer(t)
-	s := New(Config{Mesh: m, SSHAddr: "127.0.0.1:1"})
+	s := New(Config{Mesh: m, HandleSSH: func(net.Conn) {}})
 
 	now := time.Now().Unix()
 	ts := func(d time.Duration) string { return strconv.FormatInt(now+int64(d/time.Second), 10) }
@@ -182,19 +182,10 @@ func TestSSHUpgradeAuth(t *testing.T) {
 // 101.
 func TestSSHUpgradeSplice(t *testing.T) {
 	t.Parallel()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
 
 	// A fake SSH service: greet, then report the bytes it receives.
 	got := make(chan string, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
+	handleSSH := func(c net.Conn) {
 		defer c.Close()
 		_, _ = c.Write([]byte("SSH-2.0-fake\r\n"))
 		buf := make([]byte, 32)
@@ -204,7 +195,7 @@ func TestSSHUpgradeSplice(t *testing.T) {
 		}
 		got <- string(buf[:n])
 		_, _ = c.Write([]byte("ok"))
-	}()
+	}
 
 	st, _ := store.Open("")
 	m := mesh.New(st)
@@ -212,7 +203,7 @@ func TestSSHUpgradeSplice(t *testing.T) {
 	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(New(Config{Mesh: m, SSHAddr: ln.Addr().String()}).Handler())
+	srv := httptest.NewServer(New(Config{Mesh: m, HandleSSH: handleSSH}).Handler())
 	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 
@@ -274,19 +265,10 @@ func TestSSHUpgradeSplice(t *testing.T) {
 // must echo the selected subprotocol or a browser drops the connection.
 func TestSSHUpgradeSubprotocol(t *testing.T) {
 	t.Parallel()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
+	handleSSH := func(c net.Conn) {
 		defer c.Close()
 		_, _ = c.Write([]byte("SSH-2.0-fake\r\n"))
-	}()
+	}
 
 	st, _ := store.Open("")
 	m := mesh.New(st)
@@ -294,7 +276,7 @@ func TestSSHUpgradeSubprotocol(t *testing.T) {
 	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(New(Config{Mesh: m, SSHAddr: ln.Addr().String()}).Handler())
+	srv := httptest.NewServer(New(Config{Mesh: m, HandleSSH: handleSSH}).Handler())
 	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 
@@ -312,5 +294,140 @@ func TestSSHUpgradeSubprotocol(t *testing.T) {
 	}
 	if _, banner, err := c.Read(ctx); err != nil || string(banner) != "SSH-2.0-fake\r\n" {
 		t.Fatalf("banner: %q %v", banner, err)
+	}
+}
+
+// TestSSHUpgradeRemoteAddr verifies that serveSSH passes the real client
+// RemoteAddr from r.RemoteAddr and Config.IPHeader (IPv4, IPv6, host:port, and
+// fallback when IPHeader is absent or invalid) to Config.HandleSSH.
+func TestSSHUpgradeRemoteAddr(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		ipHeader   string
+		headerVal  string
+		wantIP     string
+		wantHasPrt bool
+	}{
+		{
+			name:       "r.RemoteAddr when IPHeader empty",
+			wantIP:     "127.0.0.1",
+			wantHasPrt: true,
+		},
+		{
+			name:      "IPHeader IPv4",
+			ipHeader:  "X-Real-IP",
+			headerVal: "203.0.113.42",
+			wantIP:    "203.0.113.42",
+		},
+		{
+			name:      "IPHeader IPv4 with port and whitespace",
+			ipHeader:  "X-Real-IP",
+			headerVal: "  203.0.113.43:54321  ",
+			wantIP:    "203.0.113.43",
+		},
+		{
+			name:      "IPHeader IPv6",
+			ipHeader:  "X-Real-IP",
+			headerVal: "2001:db8::9",
+			wantIP:    "2001:db8::9",
+		},
+		{
+			name:      "IPHeader IPv6 with port",
+			ipHeader:  "X-Real-IP",
+			headerVal: "[2001:db8::a]:44321",
+			wantIP:    "2001:db8::a",
+		},
+		{
+			name:       "IPHeader absent falls back to r.RemoteAddr",
+			ipHeader:   "X-Real-IP",
+			headerVal:  "",
+			wantIP:     "127.0.0.1",
+			wantHasPrt: true,
+		},
+		{
+			name:       "IPHeader invalid falls back to r.RemoteAddr",
+			ipHeader:   "X-Real-IP",
+			headerVal:  "not-an-ip",
+			wantIP:     "127.0.0.1",
+			wantHasPrt: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st, _ := store.Open("")
+			m := mesh.New(st)
+			admin := signer(t)
+			if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
+				t.Fatal(err)
+			}
+			gotAddr := make(chan net.Addr, 1)
+			srv := httptest.NewServer(New(Config{
+				Mesh:     m,
+				IPHeader: tc.ipHeader,
+				HandleSSH: func(c net.Conn) {
+					defer c.Close()
+					gotAddr <- c.RemoteAddr()
+				},
+			}).Handler())
+			t.Cleanup(srv.Close)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			r := upgradeRequest()
+			hdr := http.Header{
+				sshAuthHeader: {authHeader(t, admin, r, strconv.FormatInt(time.Now().Unix(), 10))},
+			}
+			if tc.headerVal != "" {
+				hdr.Set(tc.ipHeader, tc.headerVal)
+			}
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+			c, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+				Host:       "tunn.sh",
+				HTTPHeader: hdr,
+			})
+			if err != nil {
+				t.Fatalf("dial: %v (resp %v)", err, resp)
+			}
+			defer c.CloseNow()
+
+			select {
+			case addr := <-gotAddr:
+				ta, ok := addr.(*net.TCPAddr)
+				if !ok {
+					t.Fatalf("RemoteAddr type = %T (%v), want *net.TCPAddr", addr, addr)
+				}
+				if got := ta.IP.String(); got != tc.wantIP {
+					t.Fatalf("RemoteAddr IP = %q, want %q", got, tc.wantIP)
+				}
+				if tc.wantHasPrt && ta.Port == 0 {
+					t.Fatalf("RemoteAddr port = 0, want non-zero TCP peer port")
+				}
+			case <-ctx.Done():
+				t.Fatal("HandleSSH was not called")
+			}
+		})
+	}
+
+	// Unit-test sshRemoteAddr edge cases directly (bare IP, IPv6 RemoteAddr, fallback).
+	s := New(Config{})
+	fallback := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 9999}
+	for _, tc := range []struct {
+		remote string
+		want   string
+	}{
+		{"[2001:db8::1]:2222", "[2001:db8::1]:2222"},
+		{"198.51.100.5", "198.51.100.5:0"},
+		{"unparseable", "192.0.2.1:9999"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "https://tunn.sh/", nil)
+		r.RemoteAddr = tc.remote
+		if got := s.sshRemoteAddr(r, fallback).String(); got != tc.want {
+			t.Errorf("sshRemoteAddr(%q) = %q, want %q", tc.remote, got, tc.want)
+		}
 	}
 }

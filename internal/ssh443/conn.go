@@ -10,6 +10,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // RFC 6455 opcodes.
@@ -28,6 +29,11 @@ const (
 // split across messages by the relay, not declared as one giant frame.
 const maxFramePayload = 1 << 27 // 128 MiB
 
+// pingIdleInterval is how long a Conn may sit idle before sending a WebSocket
+// Ping keepalive frame so stateful middleboxes / corporate proxies do not reap
+// quiet SSH sessions. It is a var so tests can shorten it; <= 0 disables pings.
+var pingIdleInterval = 45 * time.Second
+
 // Conn is a net.Conn carrying the tunn.sh SSH byte stream over RFC 6455 binary
 // frames. Client frames are masked (RFC 6455 §5.3); the relay's are not. Reads
 // reassemble fragmented messages, answer Ping with Pong, and treat Close as EOF.
@@ -40,11 +46,61 @@ type Conn struct {
 	closed  atomic.Bool
 	once    sync.Once
 
+	lastActivity atomic.Int64 // UnixNano of last frame read or written
+	stopPing     chan struct{}
+	stopPingOnce sync.Once
+	pingDone     chan struct{}
+
 	buf []byte // unread bytes of the current binary message
 }
 
 func newConn(c net.Conn, br *bufio.Reader) *Conn {
-	return &Conn{Conn: c, br: br}
+	conn := &Conn{
+		Conn:     c,
+		br:       br,
+		stopPing: make(chan struct{}),
+		pingDone: make(chan struct{}),
+	}
+	conn.lastActivity.Store(time.Now().UnixNano())
+	if interval := pingIdleInterval; interval > 0 {
+		go conn.keepaliveLoop(interval)
+	} else {
+		close(conn.pingDone)
+	}
+	return conn
+}
+
+func (c *Conn) stopKeepalive() {
+	c.stopPingOnce.Do(func() {
+		if c.stopPing != nil {
+			close(c.stopPing)
+		}
+	})
+}
+
+func (c *Conn) keepaliveLoop(interval time.Duration) {
+	defer close(c.pingDone)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.stopPing:
+			return
+		case <-timer.C:
+			if c.closed.Load() {
+				return
+			}
+			idle := time.Since(time.Unix(0, c.lastActivity.Load()))
+			if idle < interval {
+				timer.Reset(interval - idle)
+				continue
+			}
+			if err := c.writeFrame(opPing, nil); err != nil {
+				return
+			}
+			timer.Reset(interval)
+		}
+	}
 }
 
 // Read returns the next bytes of the SSH byte stream, reading (and reassembling)
@@ -77,6 +133,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 // to call more than once and races with a blocked Read (which returns).
 func (c *Conn) Close() error {
 	c.once.Do(func() {
+		c.stopKeepalive()
 		c.writeMu.Lock()
 		if !c.closed.Load() {
 			_ = c.writeFrameLocked(opClose, []byte{0x03, 0xE8}) // 1000 normal
@@ -98,6 +155,7 @@ func (c *Conn) nextMessage() error {
 		if err != nil {
 			return c.readErr(err)
 		}
+		c.lastActivity.Store(time.Now().UnixNano())
 		if f.opcode >= 0x8 { // control frame
 			if !f.fin || f.length > 125 {
 				return errors.New("ssh443: malformed control frame")
@@ -230,11 +288,13 @@ func (c *Conn) readPayload(f frame) ([]byte, error) {
 			p[i] ^= mask[i%4]
 		}
 	}
+	c.lastActivity.Store(time.Now().UnixNano())
 	return p, nil
 }
 
 // handleClose answers the peer's close frame and tears the transport down.
 func (c *Conn) handleClose(payload []byte) {
+	c.stopKeepalive()
 	echo := []byte{0x03, 0xE8} // 1000 normal closure
 	if len(payload) >= 2 {
 		echo = payload[:2]
@@ -288,6 +348,9 @@ func (c *Conn) writeFrameLocked(op byte, payload []byte) error {
 		out[i+j] = payload[j] ^ mask[j%4]
 	}
 	_, err := c.Conn.Write(out)
+	if err == nil {
+		c.lastActivity.Store(time.Now().UnixNano())
+	}
 	return err
 }
 

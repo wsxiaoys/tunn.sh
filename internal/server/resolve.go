@@ -61,16 +61,13 @@ func (s *Server) resolveInfo(key, arg string) (resolveOutput, error) {
 	if cands == nil {
 		cands = []proto.Candidate{}
 	}
-	out := resolveOutput{Name: name, Candidates: cands, HostKey: t.HostKey()}
-	// The diagnostic metadata (NAT class, holding-edge region, served stream
-	// kinds) rides the room's online view, which the target always appears in
-	// (Resolve just authorized it). A node held by another edge is reported
-	// from its lease, so the caller learns it uniformly on any edge.
-	for _, n := range s.Mesh.Online(t.Room()) {
-		if n.Key == t.NodeKey() {
-			out.NAT, out.Region, out.Streams = n.NAT, n.Region, n.Kinds
-			break
-		}
+	out := resolveOutput{
+		Name:       name,
+		Candidates: cands,
+		HostKey:    t.HostKey(),
+		NAT:        t.NAT(),
+		Region:     t.Region(),
+		Streams:    t.Streams(),
 	}
 	return out, nil
 }

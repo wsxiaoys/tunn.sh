@@ -643,3 +643,72 @@ func TestOpenWithPayloadReplaysOnStaleLease(t *testing.T) {
 		t.Fatalf("listener streams b=%d c=%d; want one each", b.l.Streams(), c.l.Streams())
 	}
 }
+
+// TestTargetMetadataLocalAndRemote verifies that Target.NAT(), Target.Region(),
+// and Target.Streams() return exact diagnostic metadata in O(1) for both a
+// locally held node and a remote-lease node.
+func TestTargetMetadataLocalAndRemote(t *testing.T) {
+	t.Parallel()
+
+	// Local target via Mesh.Resolve.
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(st)
+	m.region = "us-west"
+
+	adminKey := newKey(t)
+	nodeKey := newKey(t)
+	room, err := st.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		Room:  room.ID,
+		Key:   nodeKey,
+		Kinds: []string{proto.StreamSSH, proto.StreamPunch, proto.StreamDiag},
+	}
+	n.setNAT("cone")
+	m.register(n)
+	t.Cleanup(func() { m.unregister(n) })
+
+	localTarget, err := m.Resolve(adminKey, "gpu.tunn")
+	if err != nil {
+		t.Fatalf("Resolve local: %v", err)
+	}
+	if localTarget.NAT() != "cone" {
+		t.Errorf("local NAT = %q, want cone", localTarget.NAT())
+	}
+	if localTarget.Region() != "us-west" {
+		t.Errorf("local Region = %q, want us-west", localTarget.Region())
+	}
+	if got := fmt.Sprint(localTarget.Streams()); got != "[ssh punch diag]" {
+		t.Errorf("local Streams = %s, want [ssh punch diag]", got)
+	}
+
+	// Remote-lease target.
+	remoteTarget := &Target{
+		host: "gpu.tunn",
+		room: room.ID,
+		key:  nodeKey,
+		lease: &nodeLease{
+			EdgeID: "edge-eu",
+			Region: "eu-central",
+			NAT:    "symmetric",
+			Kinds:  []string{proto.StreamSSH, proto.StreamRelay},
+		},
+	}
+	if remoteTarget.NAT() != "symmetric" {
+		t.Errorf("remote NAT = %q, want symmetric", remoteTarget.NAT())
+	}
+	if remoteTarget.Region() != "eu-central" {
+		t.Errorf("remote Region = %q, want eu-central", remoteTarget.Region())
+	}
+	if got := fmt.Sprint(remoteTarget.Streams()); got != "[ssh relay]" {
+		t.Errorf("remote Streams = %s, want [ssh relay]", got)
+	}
+}
