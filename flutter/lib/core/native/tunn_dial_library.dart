@@ -153,12 +153,10 @@ class TunnDialLibrary implements TunnDialBackend {
     this._resetRelay,
     this._roomWatchStart,
     this._roomWatchStop, {
-    TunnDebugLogConfigureDart? debugLogConfigure,
-    TunnDebugLogClearDart? debugLogClear,
-    TunnNetifaceSetDart? netifaceSet,
-  }) : _debugLogConfigure = debugLogConfigure,
-       _debugLogClear = debugLogClear,
-       _netifaceSet = netifaceSet;
+    this._debugLogConfigure,
+    this._debugLogClear,
+    this._netifaceSet,
+  });
 
   final TunnDialStartDart _start;
   final TunnDialWriteDart _write;

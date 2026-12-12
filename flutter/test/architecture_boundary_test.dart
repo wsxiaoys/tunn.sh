@@ -10,22 +10,11 @@ const Set<String> _forbiddenDomainFlutterPackages = <String>{
   'package:flutter/cupertino.dart',
 };
 
-/// Minimal, documented whitelist for presentation -> data imports.
-///
-/// `DemoTerminalPage` instantiates self-contained demo repositories directly so
-/// the offline demo flow can run without wiring live SSH/SFTP providers.
-/// Every entry here must remain actively used; stale entries fail the test.
-const Set<({String from, String to})> _presentationToDataWhitelist =
-    <({String from, String to})>{
-      (
-        from: 'features/demo/presentation/demo_terminal_page.dart',
-        to: 'features/sftp/data/demo_sftp_repository.dart',
-      ),
-      (
-        from: 'features/demo/presentation/demo_terminal_page.dart',
-        to: 'features/terminal/data/demo_ssh_terminal_repository.dart',
-      ),
-    };
+const Set<String> _forbiddenDomainPackagePrefixes = <String>{
+  'package:dartssh2/',
+  'package:pinenacl/',
+  'package:ffi/',
+};
 
 final RegExp _domainLayerPattern = RegExp(r'^(?:features/[^/]+|core)/domain/');
 final RegExp _featurePresentationPattern = RegExp(
@@ -108,7 +97,7 @@ void main() {
     });
 
     test(
-      'domain/ (features/*/domain/ and core/domain/) never depends on data/, presentation/, or Flutter UI packages',
+      'domain/ (features/*/domain/ and core/domain/) never depends on data/, presentation/, Flutter UI, or transport/crypto/FFI packages',
       () {
         final violations = <String>[];
 
@@ -124,8 +113,11 @@ void main() {
                 );
               }
             } else if (_forbiddenDomainFlutterPackages.contains(
-              directive.rawUri,
-            )) {
+                  directive.rawUri,
+                ) ||
+                _forbiddenDomainPackagePrefixes.any(
+                  directive.rawUri.startsWith,
+                )) {
               violations.add(
                 '  $file -> ${directive.rawUri} (${directive.kind})',
               );
@@ -138,29 +130,24 @@ void main() {
           isEmpty,
           reason:
               'domain/ (features/*/domain/ and core/domain/) must stay pure '
-              'and must not depend on data/, presentation/, or Flutter UI '
-              'widget packages:\n'
+              'and must not depend on data/, presentation/, Flutter UI '
+              'widget packages, or third-party transport/crypto/FFI packages '
+              '(dartssh2, pinenacl, ffi):\n'
               '${violations.join('\n')}',
         );
       },
     );
 
     test(
-      'features/*/presentation/ never directly depends on data/ (except active whitelist)',
+      'features/*/presentation/ never directly depends on data/',
       () {
         final violations = <String>[];
-        final matchedWhitelist = <({String from, String to})>{};
 
         for (final file in libFiles) {
           if (!_featurePresentationPattern.hasMatch(file)) continue;
           for (final directive in directivesByFile[file]!) {
             final target = directive.internalPath;
             if (target == null || !_dataLayerPattern.hasMatch(target)) continue;
-            final edge = (from: file, to: target);
-            if (_presentationToDataWhitelist.contains(edge)) {
-              matchedWhitelist.add(edge);
-              continue;
-            }
             violations.add(
               '  $file -> $target (${directive.kind} \'${directive.rawUri}\')',
             );
@@ -173,22 +160,6 @@ void main() {
           reason:
               'features/*/presentation/ must not directly depend on data/:\n'
               '${violations.join('\n')}',
-        );
-
-        final unusedWhitelist =
-            _presentationToDataWhitelist.difference(matchedWhitelist).toList()
-              ..sort((a, b) {
-                final fromCmp = a.from.compareTo(b.from);
-                return fromCmp != 0 ? fromCmp : a.to.compareTo(b.to);
-              });
-
-        expect(
-          unusedWhitelist,
-          isEmpty,
-          reason:
-              'Stale entries found in _presentationToDataWhitelist; remove '
-              'them once no longer needed:\n'
-              '${unusedWhitelist.map((e) => '  ${e.from} -> ${e.to}').join('\n')}',
         );
       },
     );

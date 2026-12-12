@@ -7,6 +7,7 @@ import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/features/push/domain/push_keychain_material.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
+import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -26,6 +27,7 @@ class PushController extends ChangeNotifier {
     required this._relayClient,
     required this._roomController,
     this._latencyTracker,
+    this._agentsDecoder,
   }) {
     _tokenSub = _pushService.onToken.listen(_onToken);
     _tapSub = _pushService.onNotificationTap.listen(_onNotificationTap);
@@ -36,6 +38,7 @@ class PushController extends ChangeNotifier {
   final PushRelayClient _relayClient;
   final RoomController _roomController;
   final ResumeLatencyTracker? _latencyTracker;
+  final RoomAgentsDecoder? _agentsDecoder;
 
   StreamSubscription<PushTokenEvent>? _tokenSub;
   StreamSubscription<PushTapPayload>? _tapSub;
@@ -369,7 +372,9 @@ class PushController extends ChangeNotifier {
     required RoomIdentity identity,
     required RoomInfo room,
   }) async {
-    final x25519PrivHex = deriveX25519PrivHex(identity);
+    final decoder = _agentsDecoder;
+    if (decoder == null) return;
+    final x25519PrivHex = deriveX25519PrivHex(identity, decoder: decoder);
     if (x25519PrivHex == null) return;
     final nodes = extractNodeHostKeysHex(room);
     final digest = sharedPushKeychainDigest(

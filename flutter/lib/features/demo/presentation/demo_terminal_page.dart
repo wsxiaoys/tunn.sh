@@ -1,16 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
-import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-/// The in-app demo: the ordinary terminal screen, running the bundled
-/// [DemoTerminalSession] and offering the bundled files tree from the header's
-/// files button — no room, no key, no node, no socket. It exists so an App
-/// Review can exercise the client from a review device, and it is the answer to
-/// App Store guideline 4.2.
+/// The in-app demo: the ordinary terminal screen, running the bundled local
+/// demo session and offering the bundled files tree from the header's files
+/// button — no room, no key, no node, no socket. It exists so an App Review
+/// can exercise the client from a review device, and it is the answer to App
+/// Store guideline 4.2.
 ///
 /// It owns its own [TerminalWorkspaceController], so the demo's session never
 /// touches the room's live sessions; entering and leaving the demo writes
@@ -18,17 +18,16 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 class DemoTerminalPage extends StatefulWidget {
   const DemoTerminalPage({
     required this.themeController,
-    this.sshRepository,
+    required this.terminalRepository,
+    required this.sftpRepository,
+    required this.target,
     super.key,
   });
 
   final ThemeController themeController;
-
-  /// The app's real terminal repository. The demo opens only [demoRoomTarget],
-  /// which is served locally, so this is never connected through; it is here so
-  /// a test can pass an instrumented repository that throws on any use and
-  /// prove the demo path opens no SSH client.
-  final SshTerminalRepository? sshRepository;
+  final SshTerminalRepository terminalRepository;
+  final SftpRepository sftpRepository;
+  final RoomTarget target;
 
   @override
   State<DemoTerminalPage> createState() => _DemoTerminalPageState();
@@ -40,10 +39,8 @@ class _DemoTerminalPageState extends State<DemoTerminalPage> {
   @override
   void initState() {
     super.initState();
-    _workspace = TerminalWorkspaceController(
-      DemoSshTerminalRepository(fallback: widget.sshRepository),
-    );
-    _workspace.open(demoRoomTarget);
+    _workspace = TerminalWorkspaceController(widget.terminalRepository);
+    _workspace.open(widget.target);
   }
 
   @override
@@ -59,7 +56,7 @@ class _DemoTerminalPageState extends State<DemoTerminalPage> {
     return TerminalPage(
       workspace: _workspace,
       themeController: widget.themeController,
-      sftpRepository: const DemoSftpRepository(),
+      sftpRepository: widget.sftpRepository,
     );
   }
 }

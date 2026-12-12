@@ -12,7 +12,7 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/native_room_watch.dart';
-import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
@@ -135,6 +135,7 @@ void main() {
     final controller = RoomController(
       InMemoryRoomRepository(paired: true),
       FakeRoomClient(info: info),
+      agentsDecoder: const CryptoRoomAgentsDecoder(),
     );
     final repo = terminalRepository ?? NoNetworkTerminalRepository();
     final workspace = TerminalWorkspaceController(repo);

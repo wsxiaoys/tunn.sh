@@ -49,7 +49,9 @@ import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
+import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
@@ -1323,7 +1325,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       MaterialPageRoute<void>(
         builder: (_) => DemoTerminalPage(
           themeController: widget.themeController,
-          sshRepository: widget.terminalRepository,
+          terminalRepository: DemoSshTerminalRepository(
+            fallback: widget.terminalRepository,
+          ),
+          sftpRepository: const DemoSftpRepository(),
+          target: demoRoomTarget,
         ),
       ),
     );
