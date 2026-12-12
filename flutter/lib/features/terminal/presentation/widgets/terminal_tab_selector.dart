@@ -32,7 +32,7 @@ export 'package:tunn_app/features/terminal/presentation/widgets/terminal_new_tab
         terminalNewTabBackKey,
         terminalNewTabBrowseKey,
         terminalNewTabDirectoryFieldKey,
-        terminalNewTabDirectoryToggleKey,
+        terminalNewTabDirectoryPillKey,
         terminalNewTabHarnessKey,
         terminalNewTabHarnesses,
         terminalNewTabPromptFieldKey,
@@ -186,7 +186,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   String? _home;
   bool _homeResolveStarted = false;
   bool _userEditedDir = false;
-  bool _dirExpanded = false;
   bool _hasPrompt = false;
   bool _submitting = false;
   final TextEditingController _dirController = TextEditingController();
@@ -274,7 +273,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
 
   void _prepareNewTab({String? cwd}) {
     _userEditedDir = false;
-    _dirExpanded = false;
     _promptController.clear();
     _hasPrompt = false;
     _selectedHarness = defaultNewTabHarness(
@@ -468,9 +466,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                   effectiveHarness: _effectiveHarness(),
                   onSelectHarness: (h) => setState(() => _selectedHarness = h),
                   supportsCwd: _supportsCwd,
-                  dirExpanded: _dirExpanded,
-                  onDirExpandedChanged: (expanded) =>
-                      setState(() => _dirExpanded = expanded),
                   dirController: _dirController,
                   onDirChanged: () => setState(() => _userEditedDir = true),
                   onOpenFolderBrowser: _openFolderBrowser,

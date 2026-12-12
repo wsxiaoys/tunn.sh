@@ -347,7 +347,7 @@ void main() {
         expect(find.byKey(terminalNewTabHarnessKey('')), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('claude')), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('codex')), findsOneWidget);
-        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryPillKey), findsOneWidget);
         expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
         expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
         expect(session.calls, isEmpty);
@@ -411,7 +411,7 @@ void main() {
 
       await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
-      expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
+      expect(find.byKey(terminalNewTabDirectoryPillKey), findsOneWidget);
       await tester.tap(find.byKey(terminalNewTabHarnessKey('codex')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(terminalNewTabSubmitKey));
@@ -526,11 +526,9 @@ void main() {
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
-        // Directory starts collapsed for agents; expand to edit and pick recent chips.
+        // Compact directory pill + recent chips are visible immediately (no expand tap).
         expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
-        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
-        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
-        await tester.pumpAndSettle();
+        expect(find.byKey(terminalNewTabDirectoryPillKey), findsOneWidget);
 
         // Colliding basenames are disambiguated.
         expect(find.text('work/app'), findsOneWidget);
@@ -541,10 +539,13 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final field = tester.widget<TextField>(
-          find.byKey(terminalNewTabDirectoryFieldKey),
+        expect(
+          find.descendant(
+            of: find.byKey(terminalNewTabDirectoryPillKey),
+            matching: find.text('~/Projects/zealt'),
+          ),
+          findsOneWidget,
         );
-        expect(field.controller?.text, '~/Projects/zealt');
 
         await tester.tap(find.byKey(terminalNewTabSubmitKey));
         await tester.pumpAndSettle();
@@ -956,7 +957,7 @@ void main() {
     );
 
     testWidgets(
-      'compact directory pill expands, collapses, and opens Browse in 1 tap',
+      'compact directory pill edits inline on tap, exits on unfocus/recent chip, and opens Browse in 1 tap',
       (tester) async {
         final sftp = FakeSftpSession(
           addCreatedDirsToParent: true,
@@ -968,8 +969,14 @@ void main() {
                 path: '/home/u/app',
                 kind: SftpEntryKind.directory,
               ),
+              const SftpEntry(
+                name: 'other',
+                path: '/home/u/other',
+                kind: SftpEntryKind.directory,
+              ),
             ],
             '/home/u/app': const [],
+            '/home/u/other': const [],
           },
         );
         await openSheet(
@@ -977,6 +984,7 @@ void main() {
           muxer: 'rex',
           cwd: '/home/u/app',
           sftp: sftp,
+          recentFolders: () => const ['/home/u/other'],
           tabs: const [
             TerminalTab(
               id: 'b1',
@@ -990,27 +998,64 @@ void main() {
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
-        // Collapsed by default for agents, showing tilde-shortened path and 1-tap Browse label.
-        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
+        final newTabView = find.byKey(terminalNewTabViewKey);
+        final folderIconInView = find.descendant(
+          of: newTabView,
+          matching: find.byIcon(Icons.folder_outlined),
+        );
+
+        // Compact display pill shows folder icon, tilde-shortened path, and Browse (no chevron).
+        expect(find.byKey(terminalNewTabDirectoryPillKey), findsOneWidget);
         expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
+        expect(folderIconInView, findsOneWidget);
+        expect(
+          find.descendant(
+            of: newTabView,
+            matching: find.byIcon(Icons.expand_more_rounded),
+          ),
+          findsNothing,
+        );
         expect(find.byKey(terminalNewTabBrowseKey), findsOneWidget);
         expect(find.text('Browse'), findsOneWidget);
         expect(find.text('~/app'), findsOneWidget);
 
-        // Expand shows DIRECTORY field, Browse button, and collapse toggle.
-        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
+        // Tapping the pill enters inline edit mode and hides the folder icon.
+        await tester.tap(find.byKey(terminalNewTabDirectoryPillKey));
         await tester.pumpAndSettle();
         expect(find.byKey(terminalNewTabDirectoryFieldKey), findsOneWidget);
-        expect(find.text('DIRECTORY'), findsOneWidget);
-        expect(find.text('Done'), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryPillKey), findsNothing);
+        expect(folderIconInView, findsNothing);
+        expect(find.byKey(terminalNewTabBrowseKey), findsOneWidget);
 
-        // Collapse returns to the 1-row pill.
-        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
+        // Typing updates the directory; tapping Prompt unfocuses and restores the display pill.
+        await tester.enterText(
+          find.byKey(terminalNewTabDirectoryFieldKey),
+          '~/custom',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabPromptFieldKey));
         await tester.pumpAndSettle();
         expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
-        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryPillKey), findsOneWidget);
+        expect(folderIconInView, findsOneWidget);
+        expect(find.text('~/custom'), findsOneWidget);
 
-        // 1-tap Browse from collapsed bar opens the folder browser directly.
+        // Tapping the pill while Prompt is focused moves focus to the directory TextField,
+        // and tapping a recent dir chip exits edit mode and selects that folder.
+        await tester.tap(find.byKey(terminalNewTabDirectoryPillKey));
+        await tester.pumpAndSettle();
+        final dirField = tester.widget<TextField>(
+          find.byKey(terminalNewTabDirectoryFieldKey),
+        );
+        expect(dirField.focusNode?.hasFocus, isTrue);
+        await tester.tap(find.byKey(terminalNewTabRecentDirKey('/home/u/other')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
+        expect(find.byKey(terminalNewTabDirectoryPillKey), findsOneWidget);
+        expect(folderIconInView, findsOneWidget);
+        expect(find.text('~/other'), findsOneWidget);
+
+        // 1-tap Browse opens the folder browser directly.
         await tester.tap(find.byKey(terminalNewTabBrowseKey));
         await tester.pumpAndSettle();
         expect(find.byKey(terminalFolderBrowserViewKey), findsOneWidget);
@@ -1018,7 +1063,7 @@ void main() {
     );
 
     testWidgets(
-      'prompt composer visibility, Shell auto-expand, CTA label, and draft preservation',
+      'prompt composer visibility, consistent directory pill on Shell, CTA label, and draft preservation',
       (tester) async {
         final sftp = FakeSftpSession(
           addCreatedDirsToParent: true,
@@ -1093,12 +1138,17 @@ void main() {
           '  fix the failing test  ',
         );
 
-        // Switching to Shell hides prompt composer and expands Directory automatically.
+        // Switching to Shell hides prompt composer while keeping compact directory pill + recent chips.
         await tester.ensureVisible(find.byKey(terminalNewTabHarnessKey('')));
         await tester.tap(find.byKey(terminalNewTabHarnessKey('')));
         await tester.pumpAndSettle();
         expect(find.byKey(terminalNewTabPromptFieldKey), findsNothing);
-        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryPillKey), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
+        expect(
+          find.byKey(terminalNewTabRecentDirKey('/home/u/repo')),
+          findsOneWidget,
+        );
         expect(find.text('Open Shell'), findsOneWidget);
 
         // Switching back to an agent restores prompt composer with draft intact.
@@ -1188,69 +1238,83 @@ void main() {
     );
 
     testWidgets(
-      'New tab sheet renders with zero overflow at 390x844 with keyboard insets',
+      'New tab sheet renders with zero overflow at 390x844 and 375x667 with keyboard insets',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
+        Future<void> verifyViewport(Size viewport, double keyboardBottom) async {
+          tester.view.physicalSize = viewport;
+          tester.view.devicePixelRatio = 1.0;
 
-        final session = _TabsController(
-          muxer: 'herdr',
-          cwd: '/home/u/Projects/very-long-workspace-folder-name',
-          tabs: _herdrTabs,
-        );
-        addTearDown(session.dispose);
+          final session = _TabsController(
+            muxer: 'herdr',
+            cwd: '/home/u/Projects/very-long-workspace-folder-name',
+            tabs: _herdrTabs,
+          );
+          addTearDown(session.dispose);
 
-        Widget buildSheet(double keyboardBottom) => MaterialApp(
-          theme: ThemeData.dark(),
-          home: MediaQuery(
-            data: MediaQueryData(
-              size: const Size(390, 844),
-              viewInsets: EdgeInsets.only(bottom: keyboardBottom),
-            ),
-            child: Scaffold(
-              body: Align(
-                alignment: Alignment.bottomCenter,
-                child: Material(
-                  color: palette.panelFor(Brightness.dark),
-                  child: TerminalTabSelectorSheet(
-                    session: session,
-                    palette: palette,
-                    brightness: Brightness.dark,
-                    startOnNewTab: true,
-                    recentFolders: const [
-                      '/home/u/Projects/alpha',
-                      '/home/u/Projects/beta',
-                    ],
+          Widget buildSheet(double insetsBottom) => MaterialApp(
+            theme: ThemeData.dark(),
+            home: MediaQuery(
+              data: MediaQueryData(
+                size: viewport,
+                viewInsets: EdgeInsets.only(bottom: insetsBottom),
+              ),
+              child: Scaffold(
+                body: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Material(
+                    color: palette.panelFor(Brightness.dark),
+                    child: TerminalTabSelectorSheet(
+                      session: session,
+                      palette: palette,
+                      brightness: Brightness.dark,
+                      startOnNewTab: true,
+                      recentFolders: const [
+                        '/home/u/Projects/alpha',
+                        '/home/u/Projects/beta',
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        );
+          );
 
-        await tester.pumpWidget(buildSheet(0));
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-        expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
-        expect(find.byKey(terminalNewTabSubmitKey), findsOneWidget);
-        expect(find.text('WORKSPACE'), findsNothing);
+          await tester.pumpWidget(buildSheet(0));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          expect(find.byKey(terminalNewTabDirectoryPillKey), findsOneWidget);
+          expect(
+            find.byKey(terminalNewTabRecentDirKey('/home/u/Projects/alpha')),
+            findsOneWidget,
+          );
+          expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
+          expect(find.byKey(terminalNewTabSubmitKey), findsOneWidget);
+          expect(find.text('WORKSPACE'), findsNothing);
 
-        await tester.pumpWidget(buildSheet(310));
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-        expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
-        expect(find.byKey(terminalNewTabSubmitKey), findsOneWidget);
+          await tester.pumpWidget(buildSheet(keyboardBottom));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
+          expect(find.byKey(terminalNewTabSubmitKey), findsOneWidget);
 
-        // Expand directory while keyboard is up and type a multiline prompt: still zero overflow.
-        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(terminalNewTabPromptFieldKey),
-          'line 1\nline 2\nline 3\nline 4',
-        );
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
+          // Inline edit directory while keyboard is up: zero overflow.
+          await tester.tap(find.byKey(terminalNewTabDirectoryPillKey));
+          await tester.pumpAndSettle();
+          expect(find.byKey(terminalNewTabDirectoryFieldKey), findsOneWidget);
+          expect(tester.takeException(), isNull);
+
+          // Type a multiline prompt while keyboard is up: zero overflow.
+          await tester.enterText(
+            find.byKey(terminalNewTabPromptFieldKey),
+            'line 1\nline 2\nline 3\nline 4',
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+        }
+
+        addTearDown(tester.view.reset);
+        await verifyViewport(const Size(390, 844), 310);
+        await verifyViewport(const Size(375, 667), 290);
       },
     );
   });
