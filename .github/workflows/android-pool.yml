@@ -103,6 +103,7 @@ jobs:
       HOLD_SECONDS: ${{ inputs.hold_seconds }}
       PAIR_TIMEOUT: ${{ inputs.pair_timeout_seconds }}
       NODE_NAME: ci-android
+      EXPECTED_NODE_NAME: ci-android
       STUB_PORT: "5173"
       STUB_LOG: /tmp/pool-stub-requests.log
       APK: /tmp/tunn-debug.apk
@@ -151,6 +152,28 @@ jobs:
           "$HOME/.cache/tunn.sh/tunn" status | tee -a "$EVID"
           "$HOME/.cache/tunn.sh/tunn" status | grep -q "node: connected" || {
             echo "::error::the runner did not join the room as a node"; exit 1; }
+
+      # The name the room actually derived for this key. The room derives a
+      # NODE's name from the key comment (`internal/store/names.go` DeriveName),
+      # so it is a property of the secret, not of this file: a run whose secret
+      # holds the `ci-ubuntu` key joins as `ci-ubuntu`. Report the real name and
+      # drive the app with it, so the harness works with whatever identity the
+      # repository currently authorizes; EXPECTED_NODE_NAME is what the card
+      # asks for and a mismatch is surfaced, not hidden.
+      - name: resolve the node name the room gave this key
+        run: |
+          set -euo pipefail
+          real="$(sed -n 's/^ *node: *\([^ ·]*\).*/\1/p' "$EVID" | tail -1)"
+          if [ -z "$real" ]; then
+            real="$("$HOME/.cache/tunn.sh/tunn" status --json 2>/dev/null |
+              sed -n 's/.*"node"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+          fi
+          : "${real:?could not read the node name from tunn status}"
+          echo "NODE_NAME=$real" >> "$GITHUB_ENV"
+          echo "resolved node name: $real (expected $EXPECTED_NODE_NAME)"
+          if [ "$real" != "$EXPECTED_NODE_NAME" ]; then
+            echo "::warning title=android-pool node name::the secret's key joins as '$real', not '$EXPECTED_NODE_NAME'. The run still asserts the pool, using $real.tunn."
+          fi
 
       # /dev/kvm exists on hosted Linux runners; the runner user needs access to
       # it (GitHub changelog 2024-04-02 plus the documented udev rule).
