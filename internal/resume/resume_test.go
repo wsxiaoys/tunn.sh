@@ -568,57 +568,59 @@ func TestLargeCatchup(t *testing.T) {
 // TestBackpressureAndRevive fills the disconnect buffer, proves the writer
 // blocks, then reconnects and proves delivery resumes and the buffer is trimmed.
 func TestBackpressureAndRevive(t *testing.T) {
-	t.Parallel()
-	ccfg := ClientDefaults()
-	ccfg.MaxBackup = 1024
-	ccfg.DisconnectBuf = 4096
-	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
-	cc := cl.Conn()
+	synctest.Test(t, func(t *testing.T) {
+		ccfg := ClientDefaults()
+		ccfg.MaxBackup = 1024
+		ccfg.DisconnectBuf = 4096
+		h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+		cc := cl.Conn()
 
-	h.setOffline(true)
-	h.cut()
+		h.setOffline(true)
+		h.cut()
 
-	const total = 200000
-	data := pattern(3, total)
-	done := make(chan error, 1)
-	go func() {
-		_, err := cc.Write(data)
-		done <- err
-	}()
+		const total = 200000
+		data := pattern(3, total)
+		done := make(chan error, 1)
+		go func() {
+			_, err := cc.Write(data)
+			done <- err
+		}()
 
-	// The writer must block once the disconnect buffer is full.
-	select {
-	case <-done:
-		t.Fatal("write returned while the transport was down; expected backpressure")
-	case <-time.After(500 * time.Millisecond):
-	}
-
-	// Bring the link back; the client reattaches and drains the buffer.
-	h.setOffline(false)
-
-	if got := readN(t, sc, total); !bytes.Equal(got, data) {
-		t.Fatal("bytes after revive mismatch")
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("write after revive: %v", err)
+		synctest.Wait()
+		// The writer must block once the disconnect buffer is full.
+		select {
+		case <-done:
+			t.Fatal("write returned while the transport was down; expected backpressure")
+		case <-time.After(500 * time.Millisecond):
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("blocked writer never unblocked after revive")
-	}
 
-	// revive() must trim the outgoing buffer back to MaxBackup.
-	if !waitFor(3*time.Second, func() bool {
-		cl.s.mu.Lock()
-		defer cl.s.mu.Unlock()
-		return cl.s.out.size() <= ccfg.MaxBackup
-	}) {
-		cl.s.mu.Lock()
-		sz := cl.s.out.size()
-		cl.s.mu.Unlock()
-		t.Fatalf("out buffer not trimmed after revive: %d bytes", sz)
-	}
+		// Bring the link back; the client reattaches and drains the buffer.
+		h.setOffline(false)
+
+		if got := readN(t, sc, total); !bytes.Equal(got, data) {
+			t.Fatal("bytes after revive mismatch")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("write after revive: %v", err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("blocked writer never unblocked after revive")
+		}
+
+		// revive() must trim the outgoing buffer back to MaxBackup.
+		if !waitFor(3*time.Second, func() bool {
+			cl.s.mu.Lock()
+			defer cl.s.mu.Unlock()
+			return cl.s.out.size() <= ccfg.MaxBackup
+		}) {
+			cl.s.mu.Lock()
+			sz := cl.s.out.size()
+			cl.s.mu.Unlock()
+			t.Fatalf("out buffer not trimmed after revive: %d bytes", sz)
+		}
+	})
 }
 
 // TestAuthRejected checks that a bad HMAC and an unknown sid are both rejected
@@ -856,51 +858,53 @@ func TestProbeNowHealthyNoDisrupt(t *testing.T) {
 // TestGraceTTLExpiry checks that a detached session is reaped after its grace
 // window and that a blocked writer is released.
 func TestGraceTTLExpiry(t *testing.T) {
-	t.Parallel()
-	scfg := ServerDefaults()
-	scfg.GraceTTL = 800 * time.Millisecond
-	scfg.ReapInterval = 20 * time.Millisecond
-	scfg.MaxBackup = 512
-	scfg.DisconnectBuf = 2048
+	synctest.Test(t, func(t *testing.T) {
+		scfg := ServerDefaults()
+		scfg.GraceTTL = 800 * time.Millisecond
+		scfg.ReapInterval = 20 * time.Millisecond
+		scfg.MaxBackup = 512
+		scfg.DisconnectBuf = 2048
 
-	ccfg := ClientDefaults()
-	ccfg.GraceTTL = time.Hour // keep the client retrying so the server is the one to reap
+		ccfg := ClientDefaults()
+		ccfg.GraceTTL = time.Hour // keep the client retrying so the server is the one to reap
 
-	h, _, sc, _ := connect(t, scfg, ccfg)
+		h, _, sc, _ := connect(t, scfg, ccfg)
 
-	h.setOffline(true)
-	h.cut()
+		h.setOffline(true)
+		h.cut()
 
-	// Fill the server's disconnect buffer so its writer blocks.
-	done := make(chan error, 1)
-	go func() {
-		_, err := sc.Write(pattern(9, 100000))
-		done <- err
-	}()
-	select {
-	case <-done:
-		t.Fatal("server write did not block while detached")
-	case <-time.After(300 * time.Millisecond):
-	}
-
-	// Grace expiry terminates the session and releases the writer.
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("graced-out session never released the blocked writer")
-	}
-
-	_ = sc.SetReadDeadline(time.Now().Add(3 * time.Second))
-	buf := make([]byte, 64)
-	var err error
-	for {
-		if _, err = sc.Read(buf); err != nil {
-			break
+		// Fill the server's disconnect buffer so its writer blocks.
+		done := make(chan error, 1)
+		go func() {
+			_, err := sc.Write(pattern(9, 100000))
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("server write did not block while detached")
+		case <-time.After(300 * time.Millisecond):
 		}
-	}
-	if !errors.Is(err, ErrGraceExpired) {
-		t.Fatalf("read after grace expiry = %v, want ErrGraceExpired", err)
-	}
+
+		// Grace expiry terminates the session and releases the writer.
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("graced-out session never released the blocked writer")
+		}
+
+		_ = sc.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, 64)
+		var err error
+		for {
+			if _, err = sc.Read(buf); err != nil {
+				break
+			}
+		}
+		if !errors.Is(err, ErrGraceExpired) {
+			t.Fatalf("read after grace expiry = %v, want ErrGraceExpired", err)
+		}
+	})
 }
 
 // TestSwapTransportByteExact proves a live transport swap is seamless: with
