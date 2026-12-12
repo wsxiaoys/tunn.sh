@@ -1,0 +1,99 @@
+name: tunn-probe
+
+# DISPATCH-ONLY spike harness for "a GitHub-hosted runner inside the tunn room".
+#
+# It must never be reachable from `push`, `pull_request`, or a fork: on a public
+# repo a fork PR executes workflow code, and this workflow can carry room
+# credentials and join the runner to the room. `workflow_dispatch` is the only
+# trigger, and the job only reads the repository (`permissions: contents: read`).
+#
+# The evidence for the spike is the run log plus the uploaded artifact of
+# $EVID; spikes/tunn-on-ci/probe.md is filled from those raw outputs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner image
+        required: true
+        type: choice
+        options:
+          - ubuntu-latest
+          - macos-latest
+        default: ubuntu-latest
+      phase:
+        description: "D = platform facts · A = relay-only reach with a room key · B = install + join with a fresh invite · C = rejoin with no new invite"
+        required: true
+        type: choice
+        options:
+          - D
+          - A
+          - B
+          - C
+        default: D
+      sleep_seconds:
+        description: How long phases B/C hold the runner alive for the outside controller
+        required: true
+        type: string
+        default: "180"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 25
+    env:
+      PHASE: ${{ inputs.phase }}
+      SLEEP_SECONDS: ${{ inputs.sleep_seconds }}
+      EVID: ${{ runner.temp }}/tunn-probe-${{ inputs.os }}-${{ inputs.phase }}.md
+    steps:
+      - uses: actions/checkout@v4
+
+      # Every secret this job uses is masked BEFORE it is touched. Nothing in
+      # this workflow prints a secret value; the probe only ever prints the
+      # FINGERPRINT of an injected key.
+      - name: mask secrets before touching them
+        env:
+          TUNN_CI_KEY_B64: ${{ secrets.TUNN_CI_KEY_B64 }}
+          TUNN_CI_INVITE_CODE: ${{ secrets.TUNN_CI_INVITE_CODE }}
+          TUNN_CI_NODE_STATE_B64: ${{ secrets.TUNN_CI_NODE_STATE_B64 }}
+        run: |
+          set -u
+          for n in TUNN_CI_KEY_B64 TUNN_CI_INVITE_CODE TUNN_CI_NODE_STATE_B64; do
+            v="${!n:-}"
+            if [ -n "$v" ]; then
+              echo "::add-mask::$v"
+            fi
+          done
+          echo "secrets present: key=$([ -n "${TUNN_CI_KEY_B64:-}" ] && echo yes || echo no)" \
+               "invite_code=$([ -n "${TUNN_CI_INVITE_CODE:-}" ] && echo yes || echo no)" \
+               "node_state=$([ -n "${TUNN_CI_NODE_STATE_B64:-}" ] && echo yes || echo no)"
+
+      - name: phase ${{ inputs.phase }} on ${{ inputs.os }}
+        env:
+          TUNN_CI_KEY_B64: ${{ secrets.TUNN_CI_KEY_B64 }}
+          TUNN_CI_INVITE_CODE: ${{ secrets.TUNN_CI_INVITE_CODE }}
+          TUNN_CI_NODE_STATE_B64: ${{ secrets.TUNN_CI_NODE_STATE_B64 }}
+        run: |
+          set -u
+          # shellcheck disable=SC1091
+          . spikes/tunn-on-ci/probe-lib.sh
+          case "$PHASE" in
+            D) probe_phase_d ;;
+            A) probe_phase_a ;;
+            B) probe_phase_b ;;
+            C) probe_phase_c ;;
+            *) ev_note "unknown phase" "$PHASE" ;;
+          esac
+          probe_summary
+
+      - name: upload the raw evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunn-probe-${{ inputs.os }}-${{ inputs.phase }}-${{ github.run_id }}
+          path: ${{ env.EVID }}
+          if-no-files-found: warn
+          retention-days: 14
