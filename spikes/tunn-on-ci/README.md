@@ -35,8 +35,8 @@ Six dispatch-only runs (`probe.md` carries every one of them verbatim):
 | --- | --- | --- |
 | D | ubuntu-latest | [49008881031](https://github.com/wsxiaoys/tunn.sh/actions/runs/49008881031) |
 | D | macos-latest | [49008890181](https://github.com/wsxiaoys/tunn.sh/actions/runs/49008890181) |
-| A | ubuntu-latest | [49008997206](https://github.com/wsxiaoys/tunn.sh/actions/runs/49008997206) |
-| A | macos-latest | [49009000561](https://github.com/wsxiaoys/tunn.sh/actions/runs/49009000561) |
+| A | ubuntu-latest | [49010629963](https://github.com/wsxiaoys/tunn.sh/actions/runs/49010629963) |
+| A | macos-latest | [49010633225](https://github.com/wsxiaoys/tunn.sh/actions/runs/49010633225) |
 | C | ubuntu-latest | [49009003361](https://github.com/wsxiaoys/tunn.sh/actions/runs/49009003361) |
 | C | macos-latest | [49009365141](https://github.com/wsxiaoys/tunn.sh/actions/runs/49009365141) |
 
@@ -50,7 +50,7 @@ Six dispatch-only runs (`probe.md` carries every one of them verbatim):
 | `sudo -n true` | works | works (user is in `admin`) |
 | user service backend | `systemctl --user is-system-running` → **running**; `XDG_RUNTIME_DIR=/run/user/1001` | `launchctl print gui/501` → present; `systemd` absent, `XDG_RUNTIME_DIR` unset |
 | relay TCP `:22` | reachable; unknown key → `permission denied (this key is not in a room)` in ~1 s | identical |
-| relay `ssh -J tunn.sh laptop` with an unknown key | `runner@tunn.sh: Permission denied (publickey)` | identical |
+| relay `ssh -J tunn.sh laptop` with an unknown key (naive `-J`, no key on hop) | `runner@tunn.sh: Permission denied (publickey)` | identical |
 | relay TCP `:443` | `banner exchange: Connection to 149.248.193.152 port 443: invalid format` | identical |
 | `curl https://tunn.sh/install.sh \| sh` | installs `~/.cache/tunn.sh/tunn`, links `~/.local/bin/tunn` (on PATH), writes the managed `~/.ssh/config` block | identical |
 | `/dl/<os>/<arch>` vs the sha256 `/install.sh` pins | match, 14,733,472 bytes, binary runs (`tunn linux/amd64 (7717df5b4413)`) | match, 14,032,064 bytes, `tunn darwin/arm64 (7717df5b4413)` |
@@ -104,25 +104,46 @@ $ ssh -F /dev/null -o BatchMode=yes ... -o IdentitiesOnly=yes -i <key> tunn.sh i
 tunn.sh: permission denied (this key is not in a room)
 [exit 1]
 
-$ ssh -F /dev/null -o BatchMode=yes ... -i <key> -J tunn.sh laptop 'hostname; id; uname -srm'
-runner@tunn.sh: Permission denied (publickey).
+$ ssh -F /dev/null -o BatchMode=yes ... -o IdentitiesOnly=yes -i <key> \
+    -o "ProxyCommand=ssh -F /dev/null -o BatchMode=yes ... -o IdentitiesOnly=yes -i <key> -W %h:%p tunn.sh" \
+    laptop 'hostname; id; uname -srm'
+channel 0: open failed: administratively prohibited: permission denied
+stdio forwarding failed
+Connection closed by UNKNOWN port 65535
+[exit 255]
+
+$ ssh -F /dev/null -o BatchMode=yes ... -o IdentitiesOnly=yes -i <key> -W laptop:22 tunn.sh
+channel 0: open failed: administratively prohibited: permission denied
+stdio forwarding failed
 [exit 255]
 ```
 
 That is the discriminator **answered negatively for a reason that is not the
 runner's**: GitHub's NAT is not the obstacle (a cone NAT, `:22` open, the relay
-answering in ~1 s), the missing half is room membership. The credential is
+answering in ~1 s), and the relay accepts the key at SSH userauth and refuses
+the forward at the application/room layer (`administratively prohibited:
+permission denied`). The missing half is room membership; the credential is
 genuinely the only thing standing between this and a validated A.
 
-Two corrections to the card's repro, for the record:
+Three corrections / caveats to the card's repro, for the record:
 
+- **OpenSSH `-J` / `ProxyJump` does not forward `-i` or `-o` to the jump hop.**
+  It spawns a bare `ssh -F /dev/null -W '[target]:22' tunn.sh`, so on a hosted
+  runner whose `~/.ssh` is empty, naive `ssh -F /dev/null -i <key> -J tunn.sh
+  laptop` fails at the relay's userauth (`runner@tunn.sh: Permission denied
+  (publickey)`) — a harness artifact that masks the room-layer result and would
+  still fail even after the key is authorized. The runner must either pass the
+  key to the hop explicitly via `ProxyCommand=ssh ... -i <key> -W %h:%p tunn.sh`
+  (exercised above alongside raw `-W laptop:22`) or install the key at
+  `~/.ssh/id_ed25519`. The naive `-J` form is kept in `probe.md` only to
+  document that artifact.
 - The card's literal `ssh -J tunn.sh info` is not a wire command: with `-J`,
   OpenSSH parses `info` as the **target host** (it tries to resolve a node named
   `info`), not as a relay-side command. Both forms are exercised in the runs;
   the relay-side command is `ssh tunn.sh info` with no `-J`.
-- `ssh -J tunn.sh <node>` really is relay-only as `docs/guide.md` says — it
-  needs no managed config and no dialer, which is what these runs prove from a
-  bare runner.
+- Relay-only forwarding (`ProxyCommand=ssh ... -W %h:%p tunn.sh` or `-J` when
+  the key is in `~/.ssh`) really needs no managed config and no dialer, which is
+  what these runs prove from a bare runner.
 
 ### The controller side
 
@@ -168,6 +189,8 @@ repository secret `TUNN_CI_KEY_B64` (set by this run). In the room TUI, on the
 device that owns the room:
 
 ```
+[1] nodes → a → paste the public key → name it `ci-runner`   # least-privilege, node-only (recommended)
+# or, if the key also needs room-device privileges (TUI / ssh role):
 [2] devices → a → paste the public key → name it `ci-runner`
 ```
 
@@ -176,23 +199,33 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN4XwghqNFE5Pwq6cbXrPIwgjobKViqzMr2zehzF3kQW
 SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI
 ```
 
-After that one action every phase runs unattended — no human at join time, no
-expiring code:
+After that one action, key-reuse joins and outbound reach run unattended — no
+human at join time, no expiring code. Dispatch **`phase=C`** for the key-reuse
+rejoin (`probe_phase_c` restores `TUNN_CI_KEY_B64` to `~/.ssh/id_ed25519` and
+runs `ssh tunn.sh connect | sh` with no invite code; `phase=B` is the
+fresh-keygen + `TUNN_CI_INVITE_CODE` invite path):
 
 ```sh
-gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=ubuntu-latest -f phase=A
-gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=ubuntu-latest -f phase=B -f sleep_seconds=240
-gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=macos-latest  -f phase=B -f sleep_seconds=240
+gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=ubuntu-latest -f phase=A -f sleep_seconds=0
+gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=macos-latest  -f phase=A -f sleep_seconds=0
+gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=ubuntu-latest -f phase=C -f sleep_seconds=240
+gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=macos-latest  -f phase=C -f sleep_seconds=240
 ```
 
-**Least-privilege alternative.** Adding the key as a device makes it a full room
-device (`ssh` role: it can open the TUI and reach every node), and a GitHub
-secret would then hold a room-owner key — a finding to weigh, not a detail. If
-that is too much, keep the identity **node-only**: `[1] nodes → i`, mint a code,
-then dispatch phase B with the code in the repository secret
-`TUNN_CI_INVITE_CODE` (never as a `-f` input — inputs are visible in the run).
-`docs/guide.md` states the reason to prefer this ("enrol a node with a
-node-only key to bound it"), at the cost of a TUI approval while the job waits.
+**Least-privilege path (`[1] nodes → a`).** Adding the key under `[2] devices →
+a` makes it a full room device (`ssh` role: it can open the TUI and manage the
+room), which would put a room-owner key in a GitHub secret — a finding to weigh,
+not a detail. You do **not** need an expiring invite code or live TUI approval
+to avoid that: pre-authorizing the public key directly via **`[1] nodes → a`**
+("Press a to add a node's public key directly", `internal/tui/model_test.go:145`,
+and printed verbatim by the relay in phase C) enrolls a **node-only** key with
+no invite code and no live approval, so `phase=C` (`ssh tunn.sh connect | sh`)
+still runs completely unattended without storing a device/owner key in GitHub
+Secrets. `docs/guide.md` states the reason to prefer this ("enrol a node with a
+node-only key to bound it"). The interactive invite flow (`[1] nodes → i`,
+placing the code in `TUNN_CI_INVITE_CODE`, and dispatching `phase=B` while
+approving the fingerprint in the TUI) is only needed if you specifically want to
+exercise one-time invite redemption.
 
 ## The reuse answer (phase C)
 
@@ -224,10 +257,14 @@ Why a persisted key works with no code:
 Exact recipe, once the key is authorized:
 
 - secrets: `TUNN_CI_KEY_B64` (base64 ed25519 private key — the node identity).
-  `TUNN_CI_NODE_STATE_B64` (optional tarball of `~/.local/state/tunn.sh`) is
-  **not** needed for reuse: it carries the node's local `host_ed25519` host key,
-  so losing it only makes clients re-trust the node's host key; membership and
-  the node name are room-side and keyed by the SSH key.
+  `TUNN_CI_NODE_STATE_B64` (optional tarball restored into DataDir
+  `~/.local/share/tunn.sh`) is **not** needed for reuse: the node's SSH host key
+  lives at `~/.local/share/tunn.sh/host_ed25519` (`internal/node/sshd.go:806-810`),
+  not in the deletable runtime StateDir `~/.local/state/tunn.sh`
+  (`internal/node/node.go:45-46`), so persisting a StateDir tarball would not
+  prevent host-key churn; losing `host_ed25519` in DataDir only makes clients
+  re-trust the node's host key, while membership and the node name are room-side
+  and keyed by the SSH identity key.
 - steps per run: write the key to `~/.ssh/id_ed25519` (0600) →
   `curl -fsSL https://tunn.sh/install.sh | sh` →
   `ssh tunn.sh connect | sh` → the node is up; hold with a bounded sleep if the
@@ -301,6 +338,6 @@ gh run view <run-id> --log
 # the same evidence as a file
 gh run download <run-id> -n tunn-probe-ubuntu-latest-D-<run-id>
 
-# phase B, while the job holds: from the room node that filed the card
+# phase C (or B), while the job holds: from the room node that filed the card
 ssh -J tunn.sh <runner-node> 'hostname; whoami; uname -srm'
 ```

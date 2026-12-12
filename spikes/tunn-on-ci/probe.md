@@ -8,15 +8,15 @@ artifact it uploads (`/tmp/tunn-probe-evidence.md`, artifact
 | --- | --- | --- |
 | D | ubuntu-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49008881031 |
 | D | macos-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49008890181 |
-| A | ubuntu-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49008997206 |
-| A | macos-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49009000561 |
+| A | ubuntu-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49010629963 |
+| A | macos-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49010633225 |
 | C | ubuntu-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49009003361 |
 | C | macos-latest | https://github.com/wsxiaoys/tunn.sh/actions/runs/49009365141 |
 
 All six runs were dispatched on branch `spike/tunn-on-ci` with the workflow file
-at revision
-`3e437a19`,
-which is the last commit that changed the workflow:
+at revision `3e437a19` (phases D and C ran with `probe-lib.sh` at `3e437a19`;
+phase A was re-run at `133d78a4` after fixing the OpenSSH `-J` jump-hop key
+forwarding artifact):
 `gh workflow run tunn-probe.yml --ref spike/tunn-on-ci -f os=<os> -f phase=<phase>`.
 The two phase C runs are phase C's first half only: they restore the room member
 key from the repository secret and run the code-less rejoin. There is no phase B
@@ -913,6 +913,13 @@ no tunn user service registered by the dialer install (a dialer is not a node)
 ```
 ```
 
+## Verdict: VALIDATED
+
+Every platform fact and fallback was measured on both `ubuntu-latest` and
+`macos-latest` (NAT class, TUN presence, passwordless sudo, user-service
+backends, relay reachability, `/dl/<os>/<arch>` sha256 pin match, and dialer
+install).
+
 ---
 
 ## phase A — relay-only reach to the room from a runner, no dialer install
@@ -921,20 +928,24 @@ The runner holds the probe room key from the repository secret
 `TUNN_CI_KEY_B64` (fingerprint `SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI`,
 comment `ci-runner`). That key is NOT yet a room member — the room TUI
 authorization is the outstanding human step — so the probe path runs end to
-end and stops exactly at the room door. That is the point of this pair of runs.
+end and stops at the room door. Both the explicit `ProxyCommand` path and the
+raw `-W laptop:22` path hand the key to the jump hop and reach the relay's
+application/room refusal (`channel 0: open failed: administratively prohibited:
+permission denied`); the naive `-J` form is kept below and labelled as a
+harness artifact (OpenSSH `-J` does not forward `-i`/`-o` to the jump hop).
 
-### ubuntu-latest
+### ubuntu-latest (run `49010629963`)
 
-```text
+````text
 ### run context
 
-Linux 7.0.0-1018-aws x86_64 · runner Linux/X64 · image ubuntu26 20261129.15.1 · phase A · sleep 0s · client advertised by the relay will be linux/amd64
+Linux 7.0.0-1020-azure x86_64 · runner Linux/X64 · image ubuntu26 20261129.15.1 · phase A · sleep 0s · client advertised by the relay will be linux/amd64
 
 ### id
 
 ```console
 $ id
-uid=1001(runner) gid=1001(runner) groups=1001(runner),4(adm),100(users),111(docker),999(systemd-journal)
+uid=1001(runner) gid=1001(runner) groups=1001(runner),4(adm),100(users),112(docker),999(systemd-journal)
 [exit 0]
 ```
 
@@ -942,7 +953,7 @@ uid=1001(runner) gid=1001(runner) groups=1001(runner),4(adm),100(users),111(dock
 
 ```console
 $ sh -c ls -l /dev/net/tun 2>&1; ls -l /dev/tun* 2>&1; true
-crw-rw-rw- 1 root root 10, 200 Dec 12 18:15 /dev/net/tun
+crw-rw-rw- 1 root root 10, 200 Dec 12 18:31 /dev/net/tun
 ls: cannot access '/dev/tun*': No such file or directory
 [exit 0]
 ```
@@ -976,7 +987,7 @@ no launchctl on PATH
 ```console
 $ sh -c echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-<unset>}"; ls -ld "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>&1; true
 XDG_RUNTIME_DIR=/run/user/1001
-drwx------ 4 runner runner 160 Dec 12 18:15 /run/user/1001
+drwx------ 4 runner runner 160 Dec 12 18:32 /run/user/1001
 [exit 0]
 ```
 
@@ -1022,7 +1033,35 @@ tunn.sh: permission denied (this key is not in a room)
 [exit 1]
 ```
 
-### run a command on an in-room node over the relay-only -J path
+### relay-only jump to an in-room node with explicit ProxyCommand key (corrected -J path)
+
+```console
+$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /home/runner/work/_temp/tunn-ci-id_ed25519 -o ProxyCommand=ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /home/runner/work/_temp/tunn-ci-id_ed25519 -W %h:%p tunn.sh laptop hostname; id; uname -srm
+channel 0: open failed: administratively prohibited: permission denied
+stdio forwarding failed
+Connection closed by UNKNOWN port 65535
+[exit 255]
+```
+
+### raw single-hop relay forward (-W laptop:22) with explicit key
+
+```console
+$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /home/runner/work/_temp/tunn-ci-id_ed25519 -W laptop:22 tunn.sh
+channel 0: open failed: administratively prohibited: permission denied
+stdio forwarding failed
+[exit 255]
+```
+
+### naive `-J` on a bare runner is a harness artifact
+
+OpenSSH `-J` / ProxyJump does NOT forward `-i` or `-o` to the jump hop;
+it spawns a bare `ssh -F /dev/null -W '[target]:22' tunn.sh`. On a hosted
+runner with an empty `~/.ssh`, the hop offers no identity and fails at the
+relay's userauth (`Permission denied (publickey)`), masking the room-layer
+result. The ProxyCommand and `-W` commands above hand the key to the hop
+explicitly; the naive `-J` form is kept below only to document that artifact.
+
+### naive -J path (harness artifact: fails at jump-hop userauth, not at the room)
 
 ```console
 $ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /home/runner/work/_temp/tunn-ci-id_ed25519 -J tunn.sh laptop hostname; id; uname -srm
@@ -1046,134 +1085,11 @@ runner@tunn.sh: Permission denied (publickey).
 Connection closed by UNKNOWN port 65535
 [exit 255]
 ```
+````
 
-===== evidence (/tmp/tunn-probe-evidence.md) =====
+### macos-latest (run `49010633225`)
 
-### run context
-
-Linux 7.0.0-1018-aws x86_64 · runner Linux/X64 · image ubuntu26 20261129.15.1 · phase A · sleep 0s · client advertised by the relay will be linux/amd64
-
-### id
-
-```console
-$ id
-uid=1001(runner) gid=1001(runner) groups=1001(runner),4(adm),100(users),111(docker),999(systemd-journal)
-[exit 0]
-```
-
-### /dev/net/tun and /dev/tun* (Linux TUN; macOS has no /dev/tun*)
-
-```console
-$ sh -c ls -l /dev/net/tun 2>&1; ls -l /dev/tun* 2>&1; true
-crw-rw-rw- 1 root root 10, 200 Dec 12 18:15 /dev/net/tun
-ls: cannot access '/dev/tun*': No such file or directory
-[exit 0]
-```
-
-### sudo -n true (passwordless sudo available?)
-
-```console
-$ sudo -n true
-
-[exit 0]
-```
-
-### systemd --user (Linux user service)
-
-```console
-$ sh -c command -v systemctl >/dev/null 2>&1 && { systemctl --user is-system-running 2>&1 || true; } || echo "no systemctl on PATH"
-running
-[exit 0]
-```
-
-### launchd (macOS user service domain)
-
-```console
-$ sh -c command -v launchctl >/dev/null 2>&1 && { launchctl print "gui/$(id -u)" 2>&1 | head -3; } || echo "no launchctl on PATH"
-no launchctl on PATH
-[exit 0]
-```
-
-### user linger / XDG_RUNTIME_DIR
-
-```console
-$ sh -c echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-<unset>}"; ls -ld "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>&1; true
-XDG_RUNTIME_DIR=/run/user/1001
-drwx------ 4 runner runner 160 Dec 12 18:15 /run/user/1001
-[exit 0]
-```
-
-### no dialer present on this runner?
-
-```console
-$ sh -c command -v tunn || echo "no tunn binary on PATH (phase A installs nothing)"; ls "$HOME/.cache/tunn.sh/tunn" 2>&1 || true
-no tunn binary on PATH (phase A installs nothing)
-ls: cannot access '/home/runner/.cache/tunn.sh/tunn': No such file or directory
-[exit 0]
-```
-
-### no managed ssh config (a fresh runner has none)
-
-```console
-$ sh -c ls -l "$HOME/.ssh/config" 2>&1; true
-ls: cannot access '/home/runner/.ssh/config': No such file or directory
-[exit 0]
-```
-
-### fingerprint of the injected room key
-
-```console
-$ ssh-keygen -lf /home/runner/work/_temp/tunn-ci-id_ed25519
-256 SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI ci-runner (ED25519)
-[exit 0]
-```
-
-### room info over the relay, OpenSSH only
-
-```console
-$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /home/runner/work/_temp/tunn-ci-id_ed25519 tunn.sh info
-Warning: Permanently added 'tunn.sh' (ED25519) to the list of known hosts.
-tunn.sh: permission denied (this key is not in a room)
-[exit 1]
-```
-
-### room info --json over the relay
-
-```console
-$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /home/runner/work/_temp/tunn-ci-id_ed25519 tunn.sh info --json
-tunn.sh: permission denied (this key is not in a room)
-[exit 1]
-```
-
-### run a command on an in-room node over the relay-only -J path
-
-```console
-$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /home/runner/work/_temp/tunn-ci-id_ed25519 -J tunn.sh laptop hostname; id; uname -srm
-runner@tunn.sh: Permission denied (publickey).
-Connection closed by UNKNOWN port 65535
-[exit 255]
-```
-
-### the card's literal command `ssh -J tunn.sh info`
-
-With -J, OpenSSH parses `info` as the TARGET host, not as a relay-side
-command, so it resolves a node named `info`. The relay-side command is
-`ssh tunn.sh info` (no -J); both forms are exercised above.
-
-### card's literal form, for the record
-
-```console
-$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /home/runner/work/_temp/tunn-ci-id_ed25519 -J tunn.sh info
-Pseudo-terminal will not be allocated because stdin is not a terminal.
-runner@tunn.sh: Permission denied (publickey).
-Connection closed by UNKNOWN port 65535
-[exit 255]
-```
-```
-
-### macos-latest
-
-```text
+````text
 ### run context
 
 Darwin 25.6.0 arm64 · runner macOS/ARM64 · image macos26 20261207.0551.1 · phase A · sleep 0s · client advertised by the relay will be darwin/arm64
@@ -1217,7 +1133,7 @@ no systemctl on PATH
 $ sh -c command -v launchctl >/dev/null 2>&1 && { launchctl print "gui/$(id -u)" 2>&1 | head -3; } || echo "no launchctl on PATH"
 gui/501 = {
 	type = login
-	handle = 100002
+	handle = 100003
 [exit 0]
 ```
 
@@ -1272,7 +1188,35 @@ tunn.sh: permission denied (this key is not in a room)
 [exit 1]
 ```
 
-### run a command on an in-room node over the relay-only -J path
+### relay-only jump to an in-room node with explicit ProxyCommand key (corrected -J path)
+
+```console
+$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /Users/runner/work/_temp/tunn-ci-id_ed25519 -o ProxyCommand=ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /Users/runner/work/_temp/tunn-ci-id_ed25519 -W %h:%p tunn.sh laptop hostname; id; uname -srm
+channel 0: open failed: administratively prohibited: permission denied
+stdio forwarding failed
+Connection closed by UNKNOWN port 65535
+[exit 255]
+```
+
+### raw single-hop relay forward (-W laptop:22) with explicit key
+
+```console
+$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /Users/runner/work/_temp/tunn-ci-id_ed25519 -W laptop:22 tunn.sh
+channel 0: open failed: administratively prohibited: permission denied
+stdio forwarding failed
+[exit 255]
+```
+
+### naive `-J` on a bare runner is a harness artifact
+
+OpenSSH `-J` / ProxyJump does NOT forward `-i` or `-o` to the jump hop;
+it spawns a bare `ssh -F /dev/null -W '[target]:22' tunn.sh`. On a hosted
+runner with an empty `~/.ssh`, the hop offers no identity and fails at the
+relay's userauth (`Permission denied (publickey)`), masking the room-layer
+result. The ProxyCommand and `-W` commands above hand the key to the hop
+explicitly; the naive `-J` form is kept below only to document that artifact.
+
+### naive -J path (harness artifact: fails at jump-hop userauth, not at the room)
 
 ```console
 $ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /Users/runner/work/_temp/tunn-ci-id_ed25519 -J tunn.sh laptop hostname; id; uname -srm
@@ -1296,132 +1240,28 @@ runner@tunn.sh: Permission denied (publickey).
 Connection closed by UNKNOWN port 65535
 [exit 255]
 ```
+````
 
-===== evidence (/tmp/tunn-probe-evidence.md) =====
+## Verdict: PARTIAL
 
-### run context
+On both `ubuntu-latest` and `macos-latest`, the OpenSSH-only relay path reaches
+the relay with no dialer installed and is refused only at the room-authorization
+layer (`tunn.sh: permission denied (this key is not in a room)` for `info`, and
+`channel 0: open failed: administratively prohibited: permission denied` for
+explicit-key `ProxyCommand` / `-W laptop:22`). The room-member half is unrun
+pending human authorization of `ci-runner` in the room TUI.
 
-Darwin 25.6.0 arm64 · runner macOS/ARM64 · image macos26 20261207.0551.1 · phase A · sleep 0s · client advertised by the relay will be darwin/arm64
+---
 
-### id
+## phase B — install, join as a node with a fresh invite, hold for control
 
-```console
-$ id
-uid=501(runner) gid=20(staff) groups=20(staff),12(everyone),61(localaccounts),79(_appserverusr),80(admin),81(_appserveradm),264(_webdeveloper),701(com.apple.sharepoint.group.1),33(_appstore),98(_lpadmin),100(_lpoperator),204(_developer),250(_analyticsusers),395(com.apple.access_ftp),398(com.apple.access_screensharing),399(com.apple.access_ssh),400(com.apple.access_remote_ae)
-[exit 0]
-```
+Not executed. `probe_phase_b` requires a single-use 10-minute node invite code
+minted in the room TUI (`[1] nodes → i`) plus live TUI approval of the incoming
+fingerprint while the job waits, which this node-only seat cannot perform (see
+`README.md`, "The blocker"). The harness is implemented in `probe-lib.sh` and
+its door behaviour is exercised via phase C below.
 
-### /dev/net/tun and /dev/tun* (Linux TUN; macOS has no /dev/tun*)
-
-```console
-$ sh -c ls -l /dev/net/tun 2>&1; ls -l /dev/tun* 2>&1; true
-ls: /dev/net/tun: No such file or directory
-ls: /dev/tun*: No such file or directory
-[exit 0]
-```
-
-### sudo -n true (passwordless sudo available?)
-
-```console
-$ sudo -n true
-
-[exit 0]
-```
-
-### systemd --user (Linux user service)
-
-```console
-$ sh -c command -v systemctl >/dev/null 2>&1 && { systemctl --user is-system-running 2>&1 || true; } || echo "no systemctl on PATH"
-no systemctl on PATH
-[exit 0]
-```
-
-### launchd (macOS user service domain)
-
-```console
-$ sh -c command -v launchctl >/dev/null 2>&1 && { launchctl print "gui/$(id -u)" 2>&1 | head -3; } || echo "no launchctl on PATH"
-gui/501 = {
-	type = login
-	handle = 100002
-[exit 0]
-```
-
-### user linger / XDG_RUNTIME_DIR
-
-```console
-$ sh -c echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-<unset>}"; ls -ld "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" 2>&1; true
-XDG_RUNTIME_DIR=<unset>
-ls: /run/user/501: No such file or directory
-[exit 0]
-```
-
-### no dialer present on this runner?
-
-```console
-$ sh -c command -v tunn || echo "no tunn binary on PATH (phase A installs nothing)"; ls "$HOME/.cache/tunn.sh/tunn" 2>&1 || true
-no tunn binary on PATH (phase A installs nothing)
-ls: /Users/runner/.cache/tunn.sh/tunn: No such file or directory
-[exit 0]
-```
-
-### no managed ssh config (a fresh runner has none)
-
-```console
-$ sh -c ls -l "$HOME/.ssh/config" 2>&1; true
-ls: /Users/runner/.ssh/config: No such file or directory
-[exit 0]
-```
-
-### fingerprint of the injected room key
-
-```console
-$ ssh-keygen -lf /Users/runner/work/_temp/tunn-ci-id_ed25519
-256 SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI ci-runner (ED25519)
-[exit 0]
-```
-
-### room info over the relay, OpenSSH only
-
-```console
-$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /Users/runner/work/_temp/tunn-ci-id_ed25519 tunn.sh info
-Warning: Permanently added 'tunn.sh' (ED25519) to the list of known hosts.
-tunn.sh: permission denied (this key is not in a room)
-[exit 1]
-```
-
-### room info --json over the relay
-
-```console
-$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /Users/runner/work/_temp/tunn-ci-id_ed25519 tunn.sh info --json
-tunn.sh: permission denied (this key is not in a room)
-[exit 1]
-```
-
-### run a command on an in-room node over the relay-only -J path
-
-```console
-$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /Users/runner/work/_temp/tunn-ci-id_ed25519 -J tunn.sh laptop hostname; id; uname -srm
-runner@tunn.sh: Permission denied (publickey).
-Connection closed by UNKNOWN port 65535
-[exit 255]
-```
-
-### the card's literal command `ssh -J tunn.sh info`
-
-With -J, OpenSSH parses `info` as the TARGET host, not as a relay-side
-command, so it resolves a node named `info`. The relay-side command is
-`ssh tunn.sh info` (no -J); both forms are exercised above.
-
-### card's literal form, for the record
-
-```console
-$ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -o IdentitiesOnly=yes -i /Users/runner/work/_temp/tunn-ci-id_ed25519 -J tunn.sh info
-Pseudo-terminal will not be allocated because stdin is not a terminal.
-runner@tunn.sh: Permission denied (publickey).
-Connection closed by UNKNOWN port 65535
-[exit 255]
-```
-```
+## Verdict: NOT RUN — needs a room-minted invite
 
 ---
 
@@ -2160,6 +2000,14 @@ the outside controller dials it as `ssh -J tunn.sh <name> 'hostname; whoami; una
 
 sleep_seconds=0: the runner exits immediately after the probe.
 ```
+
+## Verdict: PARTIAL
+
+The code-less rejoin mechanism is proven in source (`cmdConnect` / `Enroll`) and
+executes cleanly on both `ubuntu-latest` and `macos-latest` with the restored
+key (`SHA256:90loyMQhtIhQJZWqOjN6Wx39kR7H77CNqihrPzHaoRI`), stopping at the
+relay's node-authorization prompt (`[1] nodes → a`). The run-to-run "same name,
+no invite" observation awaits authorizing that key in the room TUI.
 
 ---
 
