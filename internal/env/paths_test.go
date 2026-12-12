@@ -71,6 +71,7 @@ func TestCacheDirIOS(t *testing.T) {
 	clearPathEnv(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows home resolution
 	if got, want := cacheDirFor("ios"), filepath.Join(home, "Library", "Caches", "tunn.sh"); got != want {
 		t.Fatalf("cacheDirFor(ios) = %q, want %q", got, want)
 	}

@@ -5,14 +5,126 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/selfupdate"
 )
+
+const syncTestHelperArg = "-tunn-sync-helper="
+
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], syncTestHelperArg) {
+		mode := strings.TrimPrefix(os.Args[1], syncTestHelperArg)
+		os.Exit(runSyncTestHelper(mode, os.Args[2:]))
+	}
+	os.Exit(m.Run())
+}
+
+func testExe(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	return exe
+}
+
+func splitSyncHelperArgs(args []string) (params, sshArgs []string) {
+	for i, a := range args {
+		if a == "--" {
+			return args[:i], args[i+1:]
+		}
+	}
+	return args, nil
+}
+
+func hasArg(args []string, target string) bool {
+	for _, a := range args {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
+
+func runSyncTestHelper(mode string, args []string) int {
+	params, sshArgs := splitSyncHelperArgs(args)
+	switch mode {
+	case "touch":
+		if len(params) < 1 {
+			return 2
+		}
+		if err := os.WriteFile(params[0], nil, 0o644); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		return 0
+	case "cat":
+		if len(params) < 1 {
+			return 2
+		}
+		b, err := os.ReadFile(params[0])
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		_, _ = os.Stdout.Write(b)
+		return 0
+	case "exit":
+		if len(params) < 1 {
+			return 1
+		}
+		code, err := strconv.Atoi(params[0])
+		if err != nil {
+			return 1
+		}
+		return code
+	case "sync-cat":
+		if len(params) < 2 {
+			return 2
+		}
+		var path string
+		switch {
+		case hasArg(sshArgs, "sync"):
+			path = params[0]
+		case hasArg(sshArgs, "download"):
+			path = params[1]
+		default:
+			return 1
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		_, _ = os.Stdout.Write(b)
+		return 0
+	case "sync-inline":
+		if len(params) < 1 {
+			return 2
+		}
+		switch {
+		case hasArg(sshArgs, "sync"):
+			_, _ = fmt.Fprintln(os.Stdout, params[0])
+			return 0
+		case hasArg(sshArgs, "download"):
+			return 9
+		default:
+			return 1
+		}
+	default:
+		_, _ = fmt.Fprintf(os.Stderr, "unknown sync test helper mode: %q\n", mode)
+		return 2
+	}
+}
 
 func evalTempDir(t *testing.T) string {
 	t.Helper()
@@ -23,21 +135,9 @@ func evalTempDir(t *testing.T) string {
 	return dir
 }
 
-func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-
 func shaOf(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
-}
-
-// writeSyncSSH lays a stand-in `ssh` that dispatches on the remote command.
-func writeSyncSSH(t *testing.T, dir, body string) string {
-	t.Helper()
-	path := filepath.Join(dir, "ssh")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }
 
 func TestSyncInterval(t *testing.T) {
@@ -105,13 +205,13 @@ func TestRunFlockConcurrency(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
-	ssh := writeSyncSSH(t, dir, "touch "+shQuote(marker)+"; exit 0")
+	ssh := []string{testExe(t), syncTestHelperArg + "touch", marker, "--"}
 	unlock, ok := tryLock(filepath.Join(dir, "sync.lock"))
 	if !ok {
 		t.Fatal("lock")
 	}
 	defer unlock()
-	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err != nil {
 		t.Fatalf("Run under a held lock = %v, want nil", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -124,11 +224,11 @@ func TestRunCooldown(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
-	ssh := writeSyncSSH(t, dir, "touch "+shQuote(marker)+"; exit 0")
+	ssh := []string{testExe(t), syncTestHelperArg + "touch", marker, "--"}
 	if err := writeStamp(filepath.Join(dir, "sync.stamp"), stamp{last: time.Now().Unix(), failures: 0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err != nil {
 		t.Fatalf("Run within cooldown = %v, want nil", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -142,10 +242,11 @@ func TestRunCooldown(t *testing.T) {
 func TestRunApplies(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("TUNN_SYNC", "")
 	dir := evalTempDir(t)
 
-	bin := filepath.Join(dir, "tunn")
+	bin := filepath.Join(dir, selfupdate.BinaryName())
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -162,19 +263,19 @@ func TestRunApplies(t *testing.T) {
 	if err := os.WriteFile(reply, resp, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SYNC_REPLY", reply)
-	t.Setenv("DOWNLOAD_PAYLOAD", payload)
-	ssh := writeSyncSSH(t, dir, `case "$*" in
-  *" sync "*) cat "$SYNC_REPLY" ;;
-  *" download "*) cat "$DOWNLOAD_PAYLOAD" ;;
-  *) exit 1 ;;
-esac`)
+	ssh := []string{testExe(t), syncTestHelperArg + "sync-cat", reply, payload, "--"}
 
 	old := execPath
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return bin, nil }
 
-	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
+	if runtime.GOOS == "windows" {
+		oldPreflight := preflightCheck
+		t.Cleanup(func() { preflightCheck = oldPreflight })
+		preflightCheck = func(context.Context, string) error { return nil }
+	}
+
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err != nil {
 		t.Fatalf("Run = %v", err)
 	}
 	got, err := os.ReadFile(bin)
@@ -184,8 +285,10 @@ esac`)
 	if string(got) != string(body) {
 		t.Errorf("<cache>/tunn = %q, want the downloaded payload", got)
 	}
-	if fi, _ := os.Stat(bin); fi.Mode().Perm() != 0o755 {
-		t.Errorf("binary mode = %v, want 0755", fi.Mode())
+	if runtime.GOOS != "windows" {
+		if fi, _ := os.Stat(bin); fi.Mode().Perm() != 0o755 {
+			t.Errorf("binary mode = %v, want 0755", fi.Mode())
+		}
 	}
 	skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
 	if b, err := os.ReadFile(skillFile); err != nil || string(b) != "SKILL-FOR-ROOM" {
@@ -199,10 +302,12 @@ esac`)
 // A build whose sha does not match the download leaves the existing binary
 // untouched and records a failure.
 func TestRunShaMismatch(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("TUNN_SYNC", "")
 	dir := evalTempDir(t)
-	bin := filepath.Join(dir, "tunn")
+	bin := filepath.Join(dir, selfupdate.BinaryName())
 	if err := os.WriteFile(bin, []byte("KEEP-ME"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -215,19 +320,13 @@ func TestRunShaMismatch(t *testing.T) {
 	if err := os.WriteFile(reply, resp, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SYNC_REPLY", reply)
-	t.Setenv("DOWNLOAD_PAYLOAD", payload)
-	ssh := writeSyncSSH(t, dir, `case "$*" in
-  *" sync "*) cat "$SYNC_REPLY" ;;
-  *" download "*) cat "$DOWNLOAD_PAYLOAD" ;;
-  *) exit 1 ;;
-esac`)
+	ssh := []string{testExe(t), syncTestHelperArg + "sync-cat", reply, payload, "--"}
 
 	old := execPath
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return bin, nil }
 
-	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err == nil {
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err == nil {
 		t.Fatal("a checksum mismatch must return an error")
 	}
 	if got, _ := os.ReadFile(bin); string(got) != "KEEP-ME" {
@@ -241,25 +340,23 @@ esac`)
 // A dev/package binary (not <cache>/tunn) is never replaced, even though the
 // server advertises a different build.
 func TestRunSkipsIneligibleBinary(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("TUNN_SYNC", "")
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "tunn")
+	bin := filepath.Join(dir, selfupdate.BinaryName())
 	if err := os.WriteFile(bin, []byte("KEEP-ME"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// The download command must never run; if it does, exit non-zero loudly.
-	ssh := writeSyncSSH(t, dir, `case "$*" in
-  *" sync "*) echo '{"build":"deadbeef","skill":"S"}' ;;
-  *" download "*) exit 9 ;;
-  *) exit 1 ;;
-esac`)
+	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", `{"build":"deadbeef","skill":"S"}`, "--"}
 
 	old := execPath
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return filepath.Join(dir, "dev-tunn"), nil }
 
-	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err != nil {
 		t.Fatalf("Run = %v", err)
 	}
 	if got, _ := os.ReadFile(bin); string(got) != "KEEP-ME" {
@@ -298,19 +395,20 @@ func TestSyncBaseArgsForOS(t *testing.T) {
 func TestRunRespectsPrefsAllFalseSkipsEverything(t *testing.T) {
 	home := evalTempDir(t)
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	dataDir := filepath.Join(home, "data")
 	stateDir := filepath.Join(home, "state")
 	cacheDir := filepath.Join(home, "cache")
 	if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}); err != nil {
 		t.Fatal(err)
 	}
-	ssh := writeSyncSSH(t, home, "exit 99")
+	ssh := []string{testExe(t), syncTestHelperArg + "exit", "99", "--"}
 	if err := Run(context.Background(), Config{
 		Relay:    "tunn.sh",
 		CacheDir: cacheDir,
 		StateDir: stateDir,
 		DataDir:  dataDir,
-		SSH:      []string{ssh},
+		SSH:      ssh,
 	}); err != nil {
 		t.Fatalf("Run with all prefs false = %v, want nil", err)
 	}
@@ -325,6 +423,7 @@ func TestRunRespectsPrefsAllFalseSkipsEverything(t *testing.T) {
 func TestRunRespectsIndividualPrefs(t *testing.T) {
 	home := evalTempDir(t)
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("TUNN_SYNC", "1")
 	dir := evalTempDir(t)
 	dataDir := filepath.Join(dir, "data")
@@ -333,7 +432,7 @@ func TestRunRespectsIndividualPrefs(t *testing.T) {
 	if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: false}); err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(dir, "tunn")
+	bin := filepath.Join(dir, selfupdate.BinaryName())
 	if err := os.WriteFile(bin, []byte("ORIG"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -342,18 +441,14 @@ func TestRunRespectsIndividualPrefs(t *testing.T) {
 	execPath = func() (string, error) { return bin, nil }
 
 	// If download is called, fail loudly.
-	ssh := writeSyncSSH(t, dir, `case "$*" in
-  *" sync "*) echo '{"build":"deadbeef","skill":"# should not install"}' ;;
-  *" download "*) exit 9 ;;
-  *) exit 1 ;;
-esac`)
+	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", `{"build":"deadbeef","skill":"# should not install"}`, "--"}
 
 	if err := Run(context.Background(), Config{
 		Relay:    "tunn.sh",
 		CacheDir: dir,
 		StateDir: dir,
 		DataDir:  dataDir,
-		SSH:      []string{ssh},
+		SSH:      ssh,
 	}); err != nil {
 		t.Fatalf("Run = %v", err)
 	}

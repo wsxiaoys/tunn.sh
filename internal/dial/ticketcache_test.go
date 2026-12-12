@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -486,8 +487,10 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	if perm := fi.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("cache perms = %o; want 600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("cache perms = %o; want 600", perm)
+		}
 	}
 
 	// A Get with a DIFFERENT session key (the rotating punch-token SNI) still
