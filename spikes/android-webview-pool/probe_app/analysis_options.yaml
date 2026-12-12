@@ -1,0 +1,9 @@
+analyzer:
+  errors:
+    todo: ignore
+
+linter:
+  rules:
+    - avoid_print
+    - prefer_const_constructors
+    - unawaited_futures

@@ -1,0 +1,14 @@
+name: probe_app
+description: "Standalone throwaway Flutter probe app for the Android WebView keep-alive pool spike."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  uses-material-design: false

@@ -1,0 +1,17 @@
+# Ignore build outputs, tool caches, and local machine config in the spike
+probe_app/.dart_tool/
+probe_app/.flutter-plugins-dependencies
+probe_app/.idea/
+probe_app/.metadata
+probe_app/build/
+probe_app/pubspec.lock
+probe_app/android/.gradle/
+probe_app/android/.idea/
+probe_app/android/local.properties
+probe_app/android/app/build/
+probe_app/android/build/
+probe_app/android/gradlew.bat
+*.iml
+__pycache__/
+*.pyc
+results/
