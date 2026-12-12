@@ -183,7 +183,8 @@ func TestRelayPoolSharesOneConnection(t *testing.T) {
 	mk := func(relay, user, target string) *RelayClient {
 		return NewRelayClient(RelayClientConfig{
 			Relay: relay, User: user, Target: target, Port: "22",
-			Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+			Signer: signer, HostKey: ssh.FixedHostKey(fr.pub),
+			HostKeyPin: ssh.FingerprintSHA256(fr.pub), Pool: pool,
 		})
 	}
 	a := mk(proxy.addr, "", "gpu.tunn")             // bare host:port, default user
@@ -280,7 +281,8 @@ func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
 	mk := func(s ssh.Signer, relay string) *RelayClient {
 		return NewRelayClient(RelayClientConfig{
 			Relay: relay, Target: "gpu.tunn", Port: "22",
-			Signer: s, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+			Signer: s, HostKey: ssh.FixedHostKey(fr.pub),
+			HostKeyPin: ssh.FingerprintSHA256(fr.pub), Pool: pool,
 		})
 	}
 	a := mk(testSigner(t), fr.addr)
@@ -348,7 +350,8 @@ func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
 			defer wg.Done()
 			c := NewRelayClient(RelayClientConfig{
 				Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
-				Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+				Signer: signer, HostKey: ssh.FixedHostKey(fr.pub),
+				HostKeyPin: ssh.FingerprintSHA256(fr.pub), Pool: pool,
 			})
 			if _, err := c.connect(context.Background()); err == nil {
 				dialed.Add(1)
@@ -1078,6 +1081,214 @@ func TestRelayPoolHostKeyPinPreventsCollision(t *testing.T) {
 	}
 	if _, err := bad.connect(t.Context()); err == nil {
 		t.Fatal("mismatched HostKeyPin succeeded (reused pooled connection instead of verifying host key)")
+	}
+}
+
+// TestRelayPoolUnkeyedHostKeyCallbackNeverCollides verifies that two callers
+// supplying custom HostKey callbacks (such as ssh.FixedHostKey closures, which
+// share the same Go function code pointer) without setting HostKeyPin never
+// collide onto the same pool entry or bypass host-key verification, and that
+// closing/completing such calls leaves no leaked connections or pool entries.
+func TestRelayPoolUnkeyedHostKeyCallbackNeverCollides(t *testing.T) {
+	t.Parallel()
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	wrongPub := testSigner(t).PublicKey()
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+	signer := testSigner(t)
+
+	good := NewRelayClient(RelayClientConfig{
+		Relay:   fr.addr,
+		User:    "tunn",
+		Target:  "gpu.tunn",
+		Port:    "22",
+		Signer:  signer,
+		HostKey: ssh.FixedHostKey(fr.pub),
+		Pool:    pool,
+	})
+	bad := NewRelayClient(RelayClientConfig{
+		Relay:   fr.addr,
+		User:    "tunn",
+		Target:  "gpu.tunn",
+		Port:    "22",
+		Signer:  signer,
+		HostKey: ssh.FixedHostKey(wrongPub),
+		Pool:    pool,
+	})
+
+	if good.key == bad.key {
+		t.Fatal("unkeyed custom HostKey callbacks collided in relayPoolKey")
+	}
+
+	rc, err := good.connect(t.Context())
+	if err != nil {
+		t.Fatalf("good unkeyed connect: %v", err)
+	}
+	if _, err := bad.connect(t.Context()); err == nil {
+		t.Fatal("mismatched unkeyed HostKey callback succeeded (bypassed host-key verification via pool collision)")
+	}
+
+	// Closing an unkeyed RelayClient must retire and close its private entry.
+	if err := good.Close(); err != nil {
+		t.Fatalf("good.Close: %v", err)
+	}
+	if pool.cached(good.key) != nil {
+		t.Fatal("unkeyed RelayClient entry remained cached after Close")
+	}
+	rc.mu.Lock()
+	closed := rc.closed
+	rc.mu.Unlock()
+	if !closed {
+		t.Fatal("unkeyed RelayClient connection was not closed on Close")
+	}
+}
+
+// TestRoomInfoUnkeyedHostKeyNoCollisionNoLeak verifies that one-shot RoomInfo
+// and RoomWatch calls with a custom HostKey callback and empty HostKeyPin do
+// not share a pooled connection, enforce host-key verification on every call,
+// and close their underlying SSH connection immediately on return without
+// leaving entries in the pool.
+func TestRoomInfoUnkeyedHostKeyNoCollisionNoLeak(t *testing.T) {
+	t.Parallel()
+	var activeConns atomic.Int32
+	connClosed := make(chan struct{}, 4)
+
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			activeConns.Add(1)
+			go func(c net.Conn) {
+				defer func() {
+					_ = c.Close()
+					activeConns.Add(-1)
+					select {
+					case connClosed <- struct{}{}:
+					default:
+					}
+				}()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							_ = r.Reply(true, nil)
+							if strings.Contains(p.Command, "--watch") {
+								_, _ = ch.Write([]byte("{\"room\":\"r\"}\n"))
+								_, _ = io.Copy(io.Discard, ch)
+								return
+							}
+							_, _ = ch.Write([]byte(`{"room":"r"}`))
+							writeExitStatus0(ch)
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+	signer := testSigner(t)
+	wrongPub := testSigner(t).PublicKey()
+
+	// 1. RoomInfo with matching unkeyed FixedHostKey succeeds.
+	out, err := RoomInfo(t.Context(), RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  signer,
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	})
+	if err != nil {
+		t.Fatalf("RoomInfo(good unkeyed): %v", err)
+	}
+	if string(out) != `{"room":"r"}` {
+		t.Fatalf("RoomInfo output = %q, want %q", out, `{"room":"r"}`)
+	}
+
+	// 2. RoomInfo with a DIFFERENT unkeyed FixedHostKey must fail host-key check.
+	if _, err := RoomInfo(t.Context(), RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  signer,
+		HostKey: ssh.FixedHostKey(wrongPub),
+		Pool:    pool,
+	}); err == nil {
+		t.Fatal("RoomInfo(wrong unkeyed) succeeded (bypassed host-key verification)")
+	}
+
+	// 3. RoomWatch with matching unkeyed FixedHostKey delivers a line and closes cleanly on cancel.
+	wctx, wcancel := context.WithCancel(t.Context())
+	gotLine := false
+	err = RoomWatch(wctx, RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  signer,
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}, func(line []byte) {
+		gotLine = true
+		wcancel()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RoomWatch(unkeyed) err = %v, want context.Canceled", err)
+	}
+	if !gotLine {
+		t.Fatal("RoomWatch(unkeyed) did not deliver snapshot line")
+	}
+
+	// Pool must hold zero cached entries and zero idle reaper goroutines.
+	pool.mu.Lock()
+	nEntries := len(pool.entries)
+	reaperStarted := pool.stopReaper != nil
+	pool.mu.Unlock()
+	if nEntries != 0 {
+		t.Fatalf("pool.entries = %d after unkeyed calls, want 0", nEntries)
+	}
+	if reaperStarted {
+		t.Fatal("pool started idle reaper for unpooled unkeyed calls")
+	}
+
+	// All 3 server-side connections must close promptly (no leaked SSH clients).
+	deadline := time.After(2 * time.Second)
+	for activeConns.Load() > 0 {
+		select {
+		case <-connClosed:
+		case <-deadline:
+			t.Fatalf("active server connections = %d after unkeyed calls completed, want 0", activeConns.Load())
+		}
 	}
 }
 

@@ -255,7 +255,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 }
 
 // The Windows device-only build of cmd/tunn stays lean: no node daemon/muxers,
-// no server-side state, no Redis, and no TUI/Charm stack.
+// no server-side state, no Redis, no TUI/Charm stack, and no stdlib testing.
 func TestWindowsClientDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
@@ -271,11 +271,30 @@ func TestWindowsClientDeps(t *testing.T) {
 		"github.com/redis/go-redis",
 		"charm.land/",
 		"github.com/charmbracelet/",
+		"testing",
 	}
 	for _, d := range depsWithEnv(t, "./cmd/tunn", "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0") {
 		for _, b := range bad {
 			if matchesBadDep(d, b) {
 				t.Errorf("cmd/tunn (windows/amd64) links %s", d)
+			}
+		}
+	}
+}
+
+// Production entrypoints must not link the standard-library testing package
+// (which registers global -test.* flags on flag.CommandLine and bloats binaries).
+func TestNoTestingDeps(t *testing.T) {
+	t.Parallel()
+	targets := []string{
+		"./cmd/tunn",
+		"./cmd/tunn.sh",
+		"./cmd/libtunn",
+	}
+	for _, pkg := range targets {
+		for _, d := range deps(t, pkg) {
+			if matchesBadDep(d, "testing") {
+				t.Errorf("%s links %s", pkg, d)
 			}
 		}
 	}

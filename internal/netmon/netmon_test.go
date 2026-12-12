@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tunn.sh/internal/netiface"
@@ -551,4 +552,30 @@ func TestRealOSMonitorOpenClose(t *testing.T) {
 	}
 	// Idempotent second close.
 	_ = mon.Close()
+}
+
+// TestDefaultOSMonitorDisabledInSynctest verifies that defaultOSMonitor skips
+// opening a blocking OS route socket inside a testing/synctest bubble (where
+// fake time starts in year 2000) so callers starting a Watcher in synctest
+// bubbles fall back to polling without stalling fake time.
+func TestDefaultOSMonitorDisabledInSynctest(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		mon, err := defaultOSMonitor()
+		if err != nil {
+			t.Fatalf("defaultOSMonitor() err = %v, want nil", err)
+		}
+		if mon != nil {
+			_ = mon.Close()
+			t.Fatal("defaultOSMonitor() returned non-nil monitor inside synctest bubble")
+		}
+		w := New(Config{Interval: 100 * time.Millisecond})
+		w.snapFn = func() string { return "stable" }
+		ctx, cancel := context.WithCancel(t.Context())
+		w.Start(ctx)
+		synctest.Wait()
+		time.Sleep(250 * time.Millisecond)
+		cancel()
+		w.Stop()
+	})
 }

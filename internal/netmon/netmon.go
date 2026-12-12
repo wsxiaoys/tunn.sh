@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"tunn.sh/internal/netiface"
@@ -99,9 +98,11 @@ type Watcher struct {
 }
 
 func defaultOSMonitor() (osMonitor, error) {
-	if testing.Testing() && time.Now().Year() == 2000 {
-		// Inside a testing/synctest bubble, a blocking OS syscall (poll on
-		// netlink/PF_ROUTE) is not durably blocked and would stall fake time.
+	if time.Now().UTC().Year() == 2000 {
+		// Inside a testing/synctest bubble, the fake clock starts at
+		// 2000-01-01T00:00:00Z; a blocking OS syscall (poll on netlink/PF_ROUTE)
+		// is not durably blocked and would stall fake time. Falling back to the
+		// 2s polling loop is also safe on any real host with a year-2000 clock.
 		return nil, nil
 	}
 	return newOSMonitor()
