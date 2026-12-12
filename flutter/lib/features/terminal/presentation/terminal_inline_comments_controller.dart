@@ -69,6 +69,7 @@ class TerminalInlineCommentsController extends ChangeNotifier {
   TerminalInlineCommentDraft? _activeDraft;
   bool _trayOpen;
   bool _sending = false;
+  int _sendGeneration = 0;
   bool _disposed = false;
 
   /// Controller for the active inline comment composer input. Owned and
@@ -81,7 +82,9 @@ class TerminalInlineCommentsController extends ChangeNotifier {
   /// controller when internally created (not supplied externally).
   final TextEditingController summaryController;
 
-  /// Optional callback invoked whenever a scoped comment queue changes.
+  /// Optional callback invoked whenever a scoped comment queue changes,
+  /// receiving the mutated scope's unmodifiable comment list (intended for
+  /// single-scope callers).
   final ValueChanged<List<TerminalInlineComment>>? onCommentsChanged;
 
   /// Unmodifiable view of comments in [defaultScope].
@@ -177,7 +180,10 @@ class TerminalInlineCommentsController extends ChangeNotifier {
 
   /// Dismisses transient overlay UI (review tray and active draft), optionally
   /// clearing [commentController].
-  void dismissTransientUi({bool clearCommentInput = false}) {
+  ///
+  /// Pass [notify] as `false` when invoking during `didUpdateWidget` so
+  /// listeners are not notified mid-build.
+  void dismissTransientUi({bool clearCommentInput = false, bool notify = true}) {
     final hadTransient = _trayOpen || _activeDraft != null;
     if (!hadTransient &&
         !(clearCommentInput && commentController.text.isNotEmpty)) {
@@ -188,7 +194,9 @@ class TerminalInlineCommentsController extends ChangeNotifier {
     if (clearCommentInput) {
       commentController.clear();
     }
-    notifyListeners();
+    if (notify) {
+      notifyListeners();
+    }
   }
 
   /// Appends [comment] to [scopeKey] and keeps the internal ID sequence
@@ -301,16 +309,17 @@ class TerminalInlineCommentsController extends ChangeNotifier {
       );
     }
 
-    final mutated = trimmed.isNotEmpty;
     var addedNew = false;
+    var editedExisting = false;
     final current = List<TerminalInlineComment>.of(
       _commentsByScope[scopeKey] ?? const <TerminalInlineComment>[],
     );
-    if (mutated) {
+    if (trimmed.isNotEmpty) {
       if (editingId != null) {
         for (var i = 0; i < current.length; i++) {
           if (current[i].id == editingId) {
             current[i] = current[i].copyWith(comment: trimmed);
+            editedExisting = true;
             break;
           }
         }
@@ -329,6 +338,9 @@ class TerminalInlineCommentsController extends ChangeNotifier {
         );
         addedNew = true;
       }
+    }
+    final mutated = addedNew || editedExisting;
+    if (mutated) {
       _commentsByScope[scopeKey] = current;
     }
     _activeDraft = null;
@@ -368,6 +380,7 @@ class TerminalInlineCommentsController extends ChangeNotifier {
     if (_sending || effectivePayload.isEmpty) {
       return false;
     }
+    final generation = ++_sendGeneration;
     _sending = true;
     notifyListeners();
     var sent = false;
@@ -380,7 +393,7 @@ class TerminalInlineCommentsController extends ChangeNotifier {
     } catch (_) {
       sent = false;
     } finally {
-      if (!_disposed) {
+      if (!_disposed && generation == _sendGeneration) {
         _sending = false;
         if (sent) {
           _commentsByScope.remove(scopeKey);
@@ -418,6 +431,7 @@ class TerminalInlineCommentsController extends ChangeNotifier {
     _nextSeq = nextTerminalInlineCommentSeq(_allCommentIds());
     _activeDraft = initialDraft;
     _trayOpen = initialTrayOpen && initialComments.isNotEmpty;
+    _sendGeneration++;
     _sending = false;
     final text = initialDraft?.initialText ?? '';
     commentController

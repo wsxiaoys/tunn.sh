@@ -318,7 +318,7 @@ class _TerminalPageState extends State<TerminalPage>
       oldWidget.workspace.removeListener(_handleWorkspaceChanged);
       widget.workspace.addListener(_handleWorkspaceChanged);
       _paneListenable = _buildPaneListenable();
-      _handleWorkspaceChanged();
+      _syncWorkspace(notifyComments: false);
     }
     if (oldWidget.blockedTargets != widget.blockedTargets) {
       oldWidget.blockedTargets?.removeListener(_handleBlockedTargetsChanged);
@@ -370,8 +370,8 @@ class _TerminalPageState extends State<TerminalPage>
     _focusedSession?.notifyBlur();
     _scrollToBottomSignal.dispose();
     _terminalScrollController.dispose();
-    _composeController.dispose();
     _tuiCommentsController.dispose();
+    _composeController.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -476,13 +476,15 @@ class _TerminalPageState extends State<TerminalPage>
     return !blocked || _allowInputLineWhileBlocked;
   }
 
-  void _handleWorkspaceChanged() {
+  void _handleWorkspaceChanged() => _syncWorkspace();
+
+  void _syncWorkspace({bool notifyComments = true}) {
     final active = widget.workspace.activeSession;
     if (active == null) {
       _dismissedWhileBlockedScopeKey = null;
       _dismissNextBlockedPill();
       _wasActiveTabBlocked = false;
-      _tuiCommentsController.dismissTransientUi();
+      _tuiCommentsController.dismissTransientUi(notify: notifyComments);
       _draftBinder.clearActiveScope();
       return;
     }
@@ -522,7 +524,10 @@ class _TerminalPageState extends State<TerminalPage>
     _lastScopeKey = scopeKey;
     if (scopeChanged || active != _focusedSession) {
       _tapResolutionGeneration += 1;
-      _tuiCommentsController.dismissTransientUi(clearCommentInput: true);
+      _tuiCommentsController.dismissTransientUi(
+        clearCommentInput: true,
+        notify: notifyComments,
+      );
     }
     if (scopeChanged || sessionChanged || !blocked) {
       _dismissedWhileBlockedScopeKey = null;
