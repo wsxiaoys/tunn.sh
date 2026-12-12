@@ -1200,3 +1200,79 @@ func TestNetifaceSet(t *testing.T) {
 		t.Fatalf("netifaceSet(\"null\") = %v, want ok:true", got)
 	}
 }
+
+// TestSocksResetConcurrency exercises socksReset concurrently with
+// socksUpdateNodes, lookupSocks, and socksStop under the race detector,
+// verifying that socksReset does not hold socksMu across srv.Reset() and that a
+// stopped server is never re-inserted into socksServers.
+func TestSocksResetConcurrency(t *testing.T) {
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"laptop","host_key":"` + hostKey + `"}]`
+
+	start := decodeReply(t, socksStart("127.0.0.1:2222", "tunn", key, "", nodes))
+	addr, _ := start["addr"].(string)
+	if addr == "" {
+		t.Fatalf("socksStart reply missing addr: %v", start)
+	}
+	t.Cleanup(func() { socksStop(addr) })
+
+	// Phase 1: concurrent socksReset + socksUpdateNodes + lookupSocks.
+	var wg sync.WaitGroup
+	var curAddrMu sync.Mutex
+	curAddr := addr
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				curAddrMu.Lock()
+				a := curAddr
+				curAddrMu.Unlock()
+				reply := decodeReply(t, socksReset(a))
+				if next, ok := reply["addr"].(string); ok && next != "" {
+					curAddrMu.Lock()
+					curAddr = next
+					curAddrMu.Unlock()
+				}
+			}
+		}()
+	}
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				curAddrMu.Lock()
+				a := curAddr
+				curAddrMu.Unlock()
+				_ = decodeReply(t, socksUpdateNodes(a, nodes))
+				_ = lookupSocks(a)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Phase 2: concurrent socksReset + socksStop; stopped server must stay removed.
+	curAddrMu.Lock()
+	finalAddr := curAddr
+	curAddrMu.Unlock()
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			_ = decodeReply(t, socksReset(finalAddr))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		socksStop(finalAddr)
+	}()
+	wg.Wait()
+
+	// Clean up any address it may have moved to before stop, then verify gone.
+	socksStop(finalAddr)
+	if srv := lookupSocks(finalAddr); srv != nil {
+		t.Fatalf("lookupSocks(%q) = %v after stop, want nil", finalAddr, srv)
+	}
+}

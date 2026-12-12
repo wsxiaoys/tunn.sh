@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unsafe"
@@ -28,14 +29,9 @@ func TestRoomWatchStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	}
 
 	// Ensure dartAPIInit starts false for this test and restore afterward.
-	dartAPIMu.Lock()
-	origInit := dartAPIInit
-	dartAPIInit = false
-	dartAPIMu.Unlock()
+	origInit := dartAPIInit.Swap(false)
 	t.Cleanup(func() {
-		dartAPIMu.Lock()
-		dartAPIInit = origInit
-		dartAPIMu.Unlock()
+		dartAPIInit.Store(origInit)
 	})
 
 	// Uninitialized Dart API with a non-zero port must fail synchronously.
@@ -48,9 +44,7 @@ func TestRoomWatchStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	}
 
 	// port == 0 must fail synchronously even if the Dart API is initialized.
-	dartAPIMu.Lock()
-	dartAPIInit = true
-	dartAPIMu.Unlock()
+	dartAPIInit.Store(true)
 	got = decodeReply(t, roomWatchStartDart("127.0.0.1:22", "tunn", key, "", 0, nil))
 	if got["error"] == nil {
 		if id, _ := got["id"].(string); id != "" {
@@ -78,14 +72,9 @@ func TestDialStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 		return nil, nil
 	}
 
-	dartAPIMu.Lock()
-	origInit := dartAPIInit
-	dartAPIInit = false
-	dartAPIMu.Unlock()
+	origInit := dartAPIInit.Swap(false)
 	t.Cleanup(func() {
-		dartAPIMu.Lock()
-		dartAPIInit = origInit
-		dartAPIMu.Unlock()
+		dartAPIInit.Store(origInit)
 	})
 
 	// Uninitialized Dart API with a non-zero port must fail synchronously.
@@ -95,9 +84,7 @@ func TestDialStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	}
 
 	// port == 0 must fail synchronously even if the Dart API is initialized.
-	dartAPIMu.Lock()
-	dartAPIInit = true
-	dartAPIMu.Unlock()
+	dartAPIInit.Store(true)
 	got = decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", "tunn", key, "", 0, nil))
 	if got["error"] == nil {
 		t.Fatalf("port == 0 = %v, want synchronous error", got)
@@ -133,4 +120,40 @@ func TestDartCObjectLayout(t *testing.T) {
 			t.Fatalf("sizeof(tunn_dart_cobject_t) = %d, want >= 48", layout.cobjectSize)
 		}
 	}
+}
+
+// TestDartAPIConcurrentPostAndInit exercises lock-free dartAPIInit reads from
+// postDartBytes, postDartString, and dartAPIReady concurrently with initDartAPI
+// under the race detector.
+func TestDartAPIConcurrentPostAndInit(t *testing.T) {
+	origInit := dartAPIInit.Swap(false)
+	t.Cleanup(func() {
+		dartAPIInit.Store(origInit)
+	})
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				_ = initDartAPI(nil)
+				_ = dartAPIReady()
+				_ = postDartString(42, "hello")
+				_ = postDartBytes(42, []byte("bytes"))
+				if !postDartBytes(42, nil) {
+					t.Errorf("postDartBytes(empty) = false, want true")
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			dartAPIInit.Store(true)
+			dartAPIInit.Store(false)
+		}
+	}()
+	wg.Wait()
 }
