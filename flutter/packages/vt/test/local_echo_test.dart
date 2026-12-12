@@ -539,5 +539,52 @@ void main() {
         expect(engine.pendingCount, 1);
       });
     });
+
+    test('rolls back cleanly on BEL after speculative backspace at prompt', () {
+      fakeAsync((async) {
+        final engine = LocalEchoEngine();
+        addTearDown(engine.dispose);
+        engine.updateRouteRtt(const Duration(milliseconds: 200));
+
+        // User presses backspace on a prompt at col 4; shell rejects with BEL
+        // and leaves cursor unmoved at col 4.
+        engine.recordBackspace(_state(cursorX: 4, cursorY: 1));
+        expect(engine.overlay?.cells, const [
+          LocalEchoCell(col: 3, text: ' ', isErase: true),
+        ]);
+
+        engine.onServerOutput(
+          before: _state(cursorX: 4, cursorY: 1),
+          after: _state(cursorX: 4, cursorY: 1),
+          filteredOutput: '\x07',
+        );
+        expect(engine.overlay, isNull);
+        expect(engine.pendingCount, 0);
+        expect(engine.isMuted, isTrue);
+      });
+    });
+
+    test('confirms batched multi-backspace sequence cleanly', () {
+      fakeAsync((async) {
+        final engine = LocalEchoEngine();
+        addTearDown(engine.dispose);
+        engine.updateRouteRtt(const Duration(milliseconds: 200));
+
+        engine.recordBackspace(_state(cursorX: 8, cursorY: 0));
+        engine.recordBackspace(_state(cursorX: 8, cursorY: 0));
+        expect(engine.pendingCount, 2);
+        expect(engine.overlay?.cursorCol, 6);
+
+        // Server echoes two backspaces in one batch: BS BS SP SP BS BS.
+        engine.onServerOutput(
+          before: _state(cursorX: 8, cursorY: 0),
+          after: _state(cursorX: 6, cursorY: 0),
+          filteredOutput: '\b\b  \b\b',
+        );
+        expect(engine.pendingCount, 0);
+        expect(engine.overlay, isNull);
+        expect(engine.isMuted, isFalse);
+      });
+    });
   });
 }

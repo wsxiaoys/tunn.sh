@@ -839,6 +839,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
     if (widget.readOnly) {
       return PasteResult.rejected;
     }
+    widget.localEcho?.recordNonEchoInput(isEnter: false);
     scrollToBottom();
     return _keyboard.paste(text, allowUnsafe: allowUnsafe, source: source);
   }

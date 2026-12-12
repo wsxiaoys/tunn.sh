@@ -721,6 +721,9 @@ class TerminalSessionController extends ChangeNotifier {
     }
     final prev = _status;
     _status = next;
+    if (next != TerminalConnectionStatus.connected) {
+      localEcho.clear(resetMute: true);
+    }
     _routeTracker.syncNotice();
     _emit('status', {
       'from': prev.name,

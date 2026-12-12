@@ -132,8 +132,11 @@ class TerminalPainter {
   /// Paints [frame] onto [canvas] at [offset].
   ///
   /// Returns `false` without drawing when [paintAll] is `false` and
-  /// [VtFrame.dirty] is [RenderDirtyState.clean]. When [paintAll] is `false`
-  /// and [VtFrame.dirty] is [RenderDirtyState.partial], only the rows listed in
+  /// [VtFrame.dirty] is [RenderDirtyState.clean] and no [localEcho] overlay is
+  /// active. Callers using a retained canvas with `paintAll: false` should pass
+  /// `paintAll: true` when [localEcho] transitions from active to cleared on a
+  /// clean frame. When [paintAll] is `false` and [VtFrame.dirty] is
+  /// [RenderDirtyState.partial], only the rows listed in
   /// [VtFrame.dirtyRowIndices] are painted; otherwise all [VtFrame.viewportRows]
   /// are painted.
   ///
