@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
 
@@ -501,5 +503,153 @@ void main() {
 
       controller.dispose();
     });
+
+    test(
+      'reset mid-flight ignores stale sendQueued completion and preserves new state',
+      () async {
+        final onChangedEvents = <List<TerminalInlineComment>>[];
+        final controller = TerminalInlineCommentsController(
+          initialComments: [_comment('comment-1', text: 'Old file comment')],
+          onCommentsChanged: onChangedEvents.add,
+        );
+
+        final firstCompleter = Completer<bool>();
+        final firstSend = controller.sendQueued(
+          onSend: (_, _) => firstCompleter.future,
+        );
+        expect(controller.sending, isTrue);
+
+        // Switch file (reset) while first send is still awaiting.
+        controller.reset(
+          initialComments: [_comment('comment-2', text: 'New file comment')],
+          initialDraft: _draft(initialText: 'Keep me'),
+          initialTrayOpen: true,
+        );
+        controller.summaryController.text = 'New summary';
+        expect(controller.sending, isFalse);
+
+        // Start a second send on the new file so we verify the stale completion
+        // also does not flip sending=false prematurely.
+        final secondCompleter = Completer<bool>();
+        final secondSend = controller.sendQueued(
+          onSend: (_, _) => secondCompleter.future,
+        );
+        expect(controller.sending, isTrue);
+
+        // Stale first send completes with true; must be completely ignored.
+        firstCompleter.complete(true);
+        expect(await firstSend, isTrue);
+        expect(controller.sending, isTrue);
+        expect(controller.comments.map((c) => c.id), ['comment-2']);
+        expect(controller.activeDraft?.initialText, 'Keep me');
+        expect(controller.summaryController.text, 'New summary');
+        expect(onChangedEvents, isEmpty);
+
+        // Second send completes cleanly and clears the new file's state.
+        secondCompleter.complete(true);
+        expect(await secondSend, isTrue);
+        expect(controller.sending, isFalse);
+        expect(controller.comments, isEmpty);
+        expect(controller.summaryController.text, isEmpty);
+        expect(onChangedEvents, hasLength(1));
+
+        controller.dispose();
+      },
+    );
+
+    test('dismissTransientUi respects notify: false', () {
+      final controller = TerminalInlineCommentsController(
+        initialComments: [_comment('comment-1')],
+        initialDraft: _draft(initialText: 'In progress'),
+      );
+      var notifications = 0;
+      controller.addListener(() => notifications++);
+
+      controller.dismissTransientUi(clearCommentInput: true, notify: false);
+      expect(notifications, 0);
+      expect(controller.activeDraft, isNull);
+      expect(controller.trayOpen, isFalse);
+      expect(controller.commentController.text, isEmpty);
+
+      controller.dispose();
+    });
+
+    test(
+      'commitDraft with missing editingCommentId does not mutate or fire onCommentsChanged',
+      () {
+        final onChangedEvents = <List<TerminalInlineComment>>[];
+        final controller = TerminalInlineCommentsController(
+          onCommentsChanged: onChangedEvents.add,
+        );
+
+        controller.openDraft(
+          _draft(initialText: 'Updated text', editingCommentId: 'comment-999'),
+        );
+        final result = controller.commitDraft();
+
+        expect(result.committed, isTrue);
+        expect(result.mutatedQueue, isFalse);
+        expect(result.addedNew, isFalse);
+        expect(controller.comments, isEmpty);
+        expect(controller.activeDraft, isNull);
+        expect(onChangedEvents, isEmpty);
+
+        controller.dispose();
+      },
+    );
+
+    test(
+      'commitDraft(sendImmediately: true) with blank input still returns existing queue',
+      () {
+        final controller = TerminalInlineCommentsController(
+          initialComments: [_comment('comment-1', text: 'Existing')],
+        );
+        controller.openDraft(_draft());
+        controller.commentController.text = '   ';
+
+        final result = controller.commitDraft(sendImmediately: true);
+        expect(result.committed, isTrue);
+        expect(result.mutatedQueue, isFalse);
+        expect(result.queuedPayloadToSend?.map((c) => c.id), ['comment-1']);
+
+        controller.dispose();
+      },
+    );
+
+    test(
+      'editing a screenshot comment preserves screenshotBytes across DevPreview round-trip',
+      () {
+        final bytes = Uint8List.fromList(<int>[137, 80, 78, 71]);
+        final original = TerminalDevPreviewComment(
+          id: 'comment-1',
+          selectedText: 'Annotated screenshot',
+          selector: 'viewport',
+          comment: 'Initial note',
+          targetKind: TerminalDevPreviewCommentTargetKind.screenshot,
+          screenshotBytes: bytes,
+        );
+        final controller = TerminalInlineCommentsController(
+          initialComments: [original.toInlineComment()],
+        );
+
+        controller.editComment(controller.comments.single);
+        controller.commentController.text = 'Updated note';
+        final result = controller.commitDraft();
+
+        expect(result.mutatedQueue, isTrue);
+        final roundTripped = TerminalDevPreviewComment.fromInlineComment(
+          controller.comments.single,
+        );
+        expect(roundTripped.id, 'comment-1');
+        expect(
+          roundTripped.targetKind,
+          TerminalDevPreviewCommentTargetKind.screenshot,
+        );
+        expect(roundTripped.comment, 'Updated note');
+        expect(roundTripped.screenshotBytes, bytes);
+
+        controller.dispose();
+      },
+    );
   });
 }
