@@ -17,9 +17,7 @@ func (r *runner) setActiveDirect(w *winner) {
 	if w != nil && tierForKind(w.kind) == pathDirect {
 		qp, _ = w.rw.(*quicPipe)
 	}
-	r.activeDirectMu.Lock()
-	r.activeDirect = qp
-	r.activeDirectMu.Unlock()
+	r.activeDirect.Store(qp)
 	r.portHops.Store(0)
 	if qp != nil {
 		r.resetDirectHealth(qp.activeConn(), w.rtt, w.rttPending)
@@ -29,17 +27,12 @@ func (r *runner) setActiveDirect(w *winner) {
 }
 
 func (r *runner) clearActiveDirect() {
-	r.activeDirectMu.Lock()
-	r.activeDirect = nil
-	r.activeDirectMu.Unlock()
+	r.activeDirect.Store(nil)
 	r.resetDirectHealth(nil, 0, false)
 }
 
 func (r *runner) currentDirectPipe() *quicPipe {
-	r.activeDirectMu.Lock()
-	qp := r.activeDirect
-	r.activeDirectMu.Unlock()
-	return qp
+	return r.activeDirect.Load()
 }
 
 func (r *runner) activeMigrateTimeout() time.Duration {

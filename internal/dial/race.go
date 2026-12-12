@@ -18,12 +18,53 @@ import (
 	"tunn.sh/internal/proto"
 )
 
+// raceOpts selects the escalation and carryover policy for runRace.
+type raceOpts struct {
+	allowRelay     bool
+	allowPeerRelay bool
+	eagerPeerRelay bool
+	relayFirst     bool
+}
+
+// launchedSet deduplicates candidate dial targets (by normalized AddrPort)
+// across static stages and dynamic prflx PunchPing discoveries within one race.
+type launchedSet struct {
+	mu   sync.Mutex
+	seen map[netip.AddrPort]struct{}
+}
+
+func newLaunchedSet() *launchedSet {
+	return &launchedSet{seen: make(map[netip.AddrPort]struct{})}
+}
+
+func (s *launchedSet) mark(ap netip.AddrPort) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.seen[ap]; exists {
+		return false
+	}
+	s.seen[ap] = struct{}{}
+	return true
+}
+
+func (s *launchedSet) filter(cands []proto.Candidate) []proto.Candidate {
+	out := make([]proto.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if ap, ok := candidateAddrPort(c); ok && !s.mark(ap) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // race dials the candidates in parallel and, after each stage's window with no
 // winner, escalates: LAN head start → WAN punch window → in-room peer-relay
 // window → relay fallback. The first path to become ready wins and every other
 // attempt is closed.
 func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
-	return r.raceMode(ctx, p, true, true, false)
+	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: true})
+	return w, err
 }
 
 // maxDynamicPrflxProbes caps how many peer-reflexive (prflx) addresses observed
@@ -38,6 +79,83 @@ func validPrflxAddr(from net.Addr) (netip.AddrPort, bool) {
 	return ap, true
 }
 
+// watchPrflx listens for peer-reflexive (prflx) addresses arriving on punchCh
+// and invokes dial for up to maxDynamicPrflxProbes newly observed addresses.
+// When unwatch is non-nil, watchPrflx owns the punch watcher lifetime and holds
+// it open until ctx or stop closes before calling unwatch (even if canDial is
+// false or the probe cap is reached). When reserve is non-nil, it is called
+// before launched.mark so a carryover tracker cannot close between marking an
+// address and launching its dial goroutine; release is called if the address
+// was already launched. Returning false from dial stops watching immediately.
+func (r *runner) watchPrflx(
+	ctx context.Context,
+	stop <-chan struct{},
+	punchCh <-chan net.Addr,
+	unwatch func(),
+	launched *launchedSet,
+	canDial bool,
+	reserve func() (release func(), ok bool),
+	dial func(ap netip.AddrPort, cand proto.Candidate, kind string) bool,
+) {
+	if unwatch != nil {
+		defer unwatch()
+	}
+	if !canDial {
+		select {
+		case <-ctx.Done():
+		case <-stop:
+		}
+		return
+	}
+	prflxCount := 0
+	for {
+		if prflxCount >= maxDynamicPrflxProbes {
+			if unwatch == nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+			case <-stop:
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case from := <-punchCh:
+			ap, ok := validPrflxAddr(from)
+			if !ok {
+				continue
+			}
+			var release func()
+			if reserve != nil {
+				var ok bool
+				release, ok = reserve()
+				if !ok {
+					return
+				}
+			}
+			if !launched.mark(ap) {
+				if release != nil {
+					release()
+				}
+				continue
+			}
+			cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+			kind := directKindFor(cand)
+			if !dial(ap, cand, kind) {
+				if release != nil {
+					release()
+				}
+				return
+			}
+			prflxCount++
+		}
+	}
+}
+
 // raceMode is race with an explicit policy: allowRelay false omits the central
 // relay fallback (the background upgrade races only direct and peer-relay
 // paths, since the session already rides a relay) and lets the caller's
@@ -49,11 +167,19 @@ func validPrflxAddr(from net.Addr) (netip.AddrPort, bool) {
 // relay that fails lateral hysteresis cannot win at t=0 and starve a slower
 // reachable direct upgrade.
 func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRelay, eagerPeerRelay bool) (*winner, error) {
-	ctx, cancelAll := context.WithCancel(ctx)
-	defer cancelAll()
-	ch := make(chan *winner, 8)
-	cnt := newCounter()
-	run := r.newRace()
+	w, _, err := r.runRace(ctx, p, raceOpts{
+		allowRelay:     allowRelay,
+		allowPeerRelay: allowPeerRelay,
+		eagerPeerRelay: eagerPeerRelay,
+	})
+	return w, err
+}
+
+// runRace is the unified multi-stage transport race serving both sequential
+// escalation (race / raceMode) and Relay-First carryover (relayFirstRace).
+func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <-chan *winner, error) {
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
 
 	// Snapshot the per-race material once, so a reconnect's later mutation of
 	// r.token / r.tlsx cannot race a probe goroutine still winding down from
@@ -63,25 +189,10 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 
 	cands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, p.cands))
 
-	// Keep watchPunch(token) active for the full race (reusing any watcher
-	// already armed in learnPeerOpts so PunchPings arriving before raceMode
-	// starts are answered with PunchPong and buffered for prflx dialing).
+	// Keep watchPunch(token) active for the race (reusing any watcher already
+	// armed in learnPeerOpts so PunchPings arriving before the race starts are
+	// answered with PunchPong and buffered for prflx dialing).
 	punchCh, unwatchPunch := r.acquirePunchWatch(token)
-	defer unwatchPunch()
-
-	var (
-		launchedMu sync.Mutex
-		launched   = make(map[netip.AddrPort]struct{})
-	)
-	markLaunched := func(ap netip.AddrPort) bool {
-		launchedMu.Lock()
-		defer launchedMu.Unlock()
-		if _, exists := launched[ap]; exists {
-			return false
-		}
-		launched[ap] = struct{}{}
-		return true
-	}
 
 	lan := lanHostCandidates(cands)
 	// Whether any LAN candidate is one the caller can actually reach on its own
@@ -89,11 +200,38 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// network still advertises its private host interfaces, so `lan` is almost
 	// always non-empty; only a local match justifies the head start below.
 	lanLocal := hasLocalLan(netiface.List(), lan)
-	for _, c := range orderCandidates(lan) {
-		if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
-			continue
-		}
-		r.launchProbeOpts(ctx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, run)
+	wanDirect := wanDirectCandidates(cands)
+	wanPunch := filterHairpinCandidates(wanPunchCandidates(cands), r.srflx, r.noHairpin.Load())
+	wanUsable := p.wan && len(wanPunch) > 0
+	wantWan := wanUsable || len(wanDirect) > 0
+
+	var (
+		dt      *directTracker
+		handoff bool
+	)
+	if opts.relayFirst {
+		dt = newDirectTracker(ctx, r.carryoverTimeout(), wantWan)
+		defer func() {
+			if !handoff {
+				dt.cancel()
+			}
+		}()
+	}
+
+	ch := make(chan *winner, 8)
+	cnt := newCounter()
+	run := r.newRace()
+	launched := newLaunchedSet()
+
+	for _, c := range launched.filter(orderCandidates(lan)) {
+		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, run)
+	}
+
+	if dt != nil && wantWan {
+		// Hold one count until the escalation goroutine has either launched
+		// Track B (wanPunch) or exited without launching it, so dt.done and
+		// dt.carry close strictly after every active direct track finishes.
+		dt.tryAdd()
 	}
 
 	// Public-unicast host candidates (global IPv6 / public IPv4) and IPv6 srflx
@@ -103,153 +241,191 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// IPv6 and IPv4 candidates are present, give IPv6 a lightweight Happy
 	// Eyeballs head start (RFC 8305 style) that cancels immediately if all IPv6
 	// probes fail early.
-	wanDirect := wanDirectCandidates(cands)
 	if len(wanDirect) > 0 {
-		r.spray(ctx, wanDirect, token, r.wanWindow())
-		fresh := make([]proto.Candidate, 0, len(wanDirect))
-		for _, c := range orderCandidates(wanDirect) {
-			if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
-				continue
+		fresh := launched.filter(orderCandidates(wanDirect))
+		if dt != nil {
+			r.spray(dt.ctx, wanDirect, token, r.wanWindow())
+			if len(fresh) > 0 && dt.tryAdd() {
+				go func() {
+					defer dt.finish()
+					r.directTrack(dt.ctx, fresh, token, tlsx, run, ch, dt.carry, &dt.carrySent)
+				}()
 			}
-			fresh = append(fresh, c)
+		} else {
+			r.spray(raceCtx, wanDirect, token, r.wanWindow())
+			if len(fresh) > 0 {
+				r.launchWANDirect(raceCtx, fresh, ch, token, tlsx, cnt, run)
+			}
 		}
-		r.launchWANDirect(ctx, fresh, ch, token, tlsx, cnt, run)
 	}
 
 	// Dynamically dial peer-reflexive (prflx) addresses observed from incoming
-	// node PunchPings that were not already launched as static candidates.
-	if punchCh != nil && tlsx != nil {
-		go func() {
-			prflxCount := 0
-			for prflxCount < maxDynamicPrflxProbes {
-				select {
-				case <-ctx.Done():
-					return
-				case from := <-punchCh:
-					if run.chosen.Load() != nil {
-						return
-					}
-					ap, ok := validPrflxAddr(from)
-					if !ok || !markLaunched(ap) {
-						continue
-					}
-					prflxCount++
-					cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
-					kind := directKindFor(cand)
-					r.dbg("prflx punch from %s -> dialing (%s)", ap, kind)
-					r.launchProbeOpts(ctx, cand, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
-				}
+	// node PunchPings that were not already launched as static candidates. In
+	// Relay-First mode with wantWan, watchPunch stays active for directCtx
+	// (including carryover) until directCtx or dt.done closes.
+	if dt != nil && wantWan && punchCh != nil {
+		reserve := func() (func(), bool) {
+			if !dt.tryAdd() {
+				return nil, false
 			}
-		}()
-	}
-
-	// The caller's own candidates for the peer-relay signaling, snapshotted on
-	// the race's goroutine before any attempt starts, so the stage-3 goroutine
-	// never reads runner state a later reconnect might mutate. Computed only
-	// when the stage can run; a direct win never touches the relay for it.
-	var prCands []proto.Candidate
-	peerRelay := allowPeerRelay && r.peerRelayEnabled()
-	wan := filterHairpinCandidates(wanPunchCandidates(cands), r.srflx, r.noHairpin.Load())
-	wanUsable := p.wan && len(wan) > 0
-	if peerRelay {
-		prCands = r.callerCandidates(r.srflx, r.srflx6)
+			return dt.finish, true
+		}
+		go r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, tlsx != nil, reserve, func(ap netip.AddrPort, cand proto.Candidate, kind string) bool {
+			r.dbg("prflx punch from %s -> dialing (%s, relay-first)", ap, kind)
+			go func() {
+				defer dt.finish()
+				actx, acancel := context.WithTimeout(dt.ctx, candidateDialTimeout)
+				defer acancel()
+				w, err := r.dialWinner(actx, cand, kind, token, tlsx, nil, false)
+				if err != nil {
+					r.dbg("probe prflx %s: %v", cand.Host, err)
+					return
+				}
+				r.deliverDirectWinner(dt.ctx, w, run, ch, dt.carry, &dt.carrySent)
+			}()
+			return true
+		})
+	} else {
+		defer unwatchPunch()
+		if punchCh != nil && tlsx != nil {
+			go r.watchPrflx(raceCtx, nil, punchCh, nil, launched, true, nil, func(ap netip.AddrPort, cand proto.Candidate, kind string) bool {
+				if run.chosen.Load() != nil {
+					return false
+				}
+				r.dbg("prflx punch from %s -> dialing (%s)", ap, kind)
+				r.launchProbeOpts(raceCtx, cand, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
+				return true
+			})
+		}
 	}
 
 	// Fire the peer-relay signaling NOW, before the LAN head start and the WAN
 	// window, so its round trip overlaps them instead of adding to the path's
 	// critical time: when the direct stages lose, the signaling answer is
-	// already in hand (PRD #351 P3). The response channel is buffered so the
-	// signaling goroutine never blocks even if the race ends first.
+	// already in hand (PRD #351 P3). Snapshot the caller's candidates on the
+	// race goroutine so the signaling never reads runner state a later
+	// reconnect might mutate.
+	peerRelay := opts.allowPeerRelay && r.peerRelayEnabled()
 	var prCh chan peerRelayResp
 	if peerRelay {
 		prCh = make(chan peerRelayResp, 1)
-		go r.signalPeerRelay(ctx, prCh, prCands)
-		if eagerPeerRelay {
+		go r.signalPeerRelay(raceCtx, prCh, r.callerCandidates(r.srflx, r.srflx6))
+		if opts.eagerPeerRelay {
 			// Central-relay background upgrade probe: the session already rides
 			// the central relay, so start the peer-relay stage alongside direct
 			// instead of holding it behind wanWindow. Otherwise a slow-but-
 			// reachable direct-wan leg wins inside wanWindow, is rejected by
 			// acceptUpgrade, and starves a fast peer relay indefinitely.
-			go r.peerRelayStage(ctx, prCh, ch, cnt, run)
+			go r.peerRelayStage(raceCtx, prCh, ch, cnt, run)
 		}
 	}
 
 	go func() {
+		if dt != nil && wantWan {
+			defer dt.finish()
+		}
 		// Give the LAN candidates a head start only when one of them is on the
 		// caller's own link (see lanLocal). The probes were launched above
 		// either way, so a routed VLAN/VPN candidate can still win the race;
 		// waiting on a private address we cannot reach would just tax every
 		// remote dial before WAN punching / the relay can begin.
 		if lanLocal {
-			if !sleepCtx(ctx, r.headStart()) {
+			if !sleepCtx(raceCtx, r.headStart()) {
 				return
 			}
 			if run.chosen.Load() != nil {
 				return
 			}
+		}
+		if opts.relayFirst {
+			r.escalateRelayFirst(raceCtx, dt, wanUsable, wanPunch, launched, peerRelay, prCh, ch, token, tlsx, cnt, run)
+			return
 		}
 		if wanUsable {
-			r.spray(ctx, wan, token, r.wanWindow())
-			for _, c := range orderCandidates(wan) {
-				if ap, ok := candidateAddrPort(c); ok && !markLaunched(ap) {
-					continue
-				}
-				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
+			fresh := launched.filter(orderCandidates(wanPunch))
+			r.spray(raceCtx, wanPunch, token, r.wanWindow())
+			for _, c := range fresh {
+				r.launchProbe(raceCtx, c, "direct-wan", ch, token, tlsx, cnt, run)
 			}
 		}
-		if wanUsable || len(wanDirect) > 0 {
-			if !sleepCtx(ctx, r.wanWindow()) {
+		if wantWan {
+			if !sleepCtx(raceCtx, r.wanWindow()) {
 				return
 			}
 			if run.chosen.Load() != nil {
 				return
 			}
 		}
-		if peerRelay && !eagerPeerRelay {
+		if peerRelay && !opts.eagerPeerRelay {
 			// The signaling was fired above; hold the stage open for the rest
 			// of the window so a peer relay gets its chance after LAN/WAN (and
 			// before the central relay starts when allowRelay is true).
-			r.peerRelayStage(ctx, prCh, ch, cnt, run)
+			r.peerRelayStage(raceCtx, prCh, ch, cnt, run)
 			if run.chosen.Load() != nil {
 				return
 			}
 		}
-		if allowRelay {
-			r.startRelay(ctx, ch, cnt, run)
+		if opts.allowRelay {
+			r.startRelay(raceCtx, ch, cnt, run)
 		}
 	}()
 
-	select {
-	case w := <-ch:
+	settleWinner := func(w *winner) (*winner, <-chan *winner, error) {
 		run.chosen.Store(w)
-		if allowRelay {
+		if opts.allowRelay {
 			r.reportRoute(w)
 		}
 		run.abortLosers(w)
-		return w, nil
+		if dt != nil && wantWan && (w.kind == "relay" || w.kind == "peer-relay") {
+			// Keep the in-flight direct track alive for the carryover swap: a
+			// peer relay can be upgraded straight to a settled direct-wan path
+			// without waiting out the upgrade loop, exactly like the relay.
+			handoff = true
+			return w, dt.carry, nil
+		}
+		return w, nil, nil
+	}
+
+	select {
+	case w := <-ch:
+		return settleWinner(w)
 	case <-cnt.done:
-		// A winner may have claimed at the same instant every attempt
-		// finished; prefer it over reporting no path.
-		select {
-		case w := <-ch:
-			run.chosen.Store(w)
-			if allowRelay {
-				r.reportRoute(w)
+		if dt != nil && wantWan {
+			// All LAN + relay attempts finished without winning. While Track B
+			// (direct-wan) is still running, wait for it to either win on ch or
+			// finish on dt.done before declaring no path.
+			select {
+			case w := <-ch:
+				return settleWinner(w)
+			case <-dt.done:
+				select {
+				case w := <-ch:
+					return settleWinner(w)
+				default:
+				}
+			case <-ctx.Done():
+				run.abortLosers(nil)
+				return nil, nil, ctx.Err()
 			}
-			run.abortLosers(w)
-			return w, nil
-		default:
+		} else {
+			// A winner may have claimed at the same instant every attempt
+			// finished; prefer it over reporting no path.
+			select {
+			case w := <-ch:
+				return settleWinner(w)
+			default:
+			}
 		}
 		run.abortLosers(nil)
 		// Surface the relay's own message (an unknown/offline/denied target)
 		// when it has one, instead of hiding it behind the generic line.
 		if rerr := run.relayFailure(); rerr != nil {
-			return nil, rerr
+			return nil, nil, rerr
 		}
-		return nil, &noPathError{target: r.cfg.Target}
+		return nil, nil, &noPathError{target: r.cfg.Target}
 	case <-ctx.Done():
 		run.abortLosers(nil)
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 }
 
@@ -275,16 +451,14 @@ func (r *runner) reportRoute(w *winner) {
 }
 
 func (r *runner) setRouteKind(kind string) {
-	r.routeMu.Lock()
-	r.routeKind = kind
-	r.routeMu.Unlock()
+	r.routeKind.Store(&kind)
 }
 
 func (r *runner) currentRouteKind() string {
-	r.routeMu.Lock()
-	kind := r.routeKind
-	r.routeMu.Unlock()
-	return kind
+	if p := r.routeKind.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // reportLiveRTT forwards a fresh end-to-end RTT sample from the resume engine
@@ -503,15 +677,27 @@ func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string
 	r.launchProbeOpts(ctx, c, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
 }
 
-// launchWANDirect launches direct-wan probes for cands. When cands contains
-// both IPv6 and IPv4 addresses, IPv6 starts immediately and IPv4 waits up to
-// happyEyeballsDelay, canceling the stagger immediately if all IPv6 probes
-// finish early or ctx cancels. Single-family lists have zero stagger.
-func (r *runner) launchWANDirect(ctx context.Context, cands []proto.Candidate, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
+// launchHappyEyeballs launches cands with an RFC 8305-style IPv6 head start:
+// when cands contains both IPv6 and IPv4 addresses, IPv6 starts immediately and
+// IPv4 waits up to happyEyeballsDelay, canceling the stagger immediately if all
+// IPv6 probes finish early or ctx cancels. Single-family lists have zero
+// stagger.
+//
+// launch is called for each candidate; when done is non-nil (IPv6 in a mixed
+// list), launch must invoke done() when the probe finishes. onV4Cancel, if
+// non-nil, runs when ctx cancels before IPv4 launches. When cnt is non-nil, the
+// stagger goroutine is accounted for in cnt.
+func launchHappyEyeballs(
+	ctx context.Context,
+	cands []proto.Candidate,
+	cnt *counter,
+	launch func(c proto.Candidate, done func()),
+	onV4Cancel func(v4 []proto.Candidate),
+) {
 	v6, v4 := splitByIPFamily(cands)
 	if len(v6) == 0 || len(v4) == 0 {
 		for _, c := range cands {
-			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
+			launch(c, nil)
 		}
 		return
 	}
@@ -519,15 +705,7 @@ func (r *runner) launchWANDirect(ctx context.Context, cands []proto.Candidate, c
 	v6Done := make(chan struct{})
 	for _, c := range v6 {
 		v6WG.Add(1)
-		actx, acancel := context.WithTimeout(ctx, candidateDialTimeout)
-		a := run.register(acancel)
-		if cnt != nil {
-			cnt.launch()
-		}
-		go func(c proto.Candidate, actx context.Context, a *attempt) {
-			defer v6WG.Done()
-			r.probeQUIC(actx, a, c, "direct-wan", ch, token, tlsx, false, cnt, run)
-		}(c, actx, a)
+		launch(c, v6WG.Done)
 	}
 	go func() {
 		v6WG.Wait()
@@ -541,15 +719,38 @@ func (r *runner) launchWANDirect(ctx context.Context, cands []proto.Candidate, c
 			defer cnt.finish()
 		}
 		if !waitHappyEyeballs(ctx, v6Done, happyEyeballsDelay) {
-			return
-		}
-		if run.chosen.Load() != nil {
+			if onV4Cancel != nil {
+				onV4Cancel(v4)
+			}
 			return
 		}
 		for _, c := range v4 {
-			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
+			launch(c, nil)
 		}
 	}()
+}
+
+// launchWANDirect launches direct-wan probes for cands. When cands contains
+// both IPv6 and IPv4 addresses, IPv6 starts immediately and IPv4 waits up to
+// happyEyeballsDelay, canceling the stagger immediately if all IPv6 probes
+// finish early or ctx cancels. Single-family lists have zero stagger.
+func (r *runner) launchWANDirect(ctx context.Context, cands []proto.Candidate, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
+	launchHappyEyeballs(ctx, cands, cnt, func(c proto.Candidate, done func()) {
+		if done == nil && run.chosen.Load() != nil {
+			return
+		}
+		actx, acancel := context.WithTimeout(ctx, candidateDialTimeout)
+		a := run.register(acancel)
+		if cnt != nil {
+			cnt.launch()
+		}
+		go func() {
+			if done != nil {
+				defer done()
+			}
+			r.probeQUIC(actx, a, c, "direct-wan", ch, token, tlsx, false, cnt, run)
+		}()
+	}, nil)
 }
 
 // launchProbeOpts is launchProbe with an explicit per-candidate dial timeout and

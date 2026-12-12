@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -78,8 +79,9 @@ type directDegradeInfo struct {
 
 // directHealth tracks both transient liveness/quality metrics for the current
 // live direct transport and persistent post-downgrade state used for recovery
-// anti-oscillation. Protected by runner.healthMu (strictly a leaf lock).
+// anti-oscillation. Protected by mu (strictly a leaf lock).
 type directHealth struct {
+	mu           sync.Mutex
 	baseRTT      time.Duration
 	lastRTT      time.Duration
 	lastSampleAt time.Time
@@ -153,7 +155,7 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 		stats = qconn.ConnectionStats()
 		hasStats = true
 	}
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	r.health.baseRTT = 0
 	r.health.lastRTT = 0
 	r.health.lastSampleAt = time.Time{}
@@ -176,30 +178,30 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 		r.health.lastRTT = initialRTT
 		r.health.lastSampleAt = r.clockNow()
 	}
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 }
 
 func (r *runner) markDirectDegraded(info directDegradeInfo) {
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	r.health.directDegraded = true
 	r.health.degradedAt = r.clockNow()
 	r.health.degradedRTT = info.rtt
 	r.health.degradedLoss = info.lossDegraded
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 }
 
 func (r *runner) clearDirectDegraded() {
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	r.health.directDegraded = false
 	r.health.degradedAt = time.Time{}
 	r.health.degradedRTT = 0
 	r.health.degradedLoss = false
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 }
 
 func (r *runner) directDegradedState() (directDegradeInfo, bool) {
-	r.healthMu.Lock()
-	defer r.healthMu.Unlock()
+	r.health.mu.Lock()
+	defer r.health.mu.Unlock()
 	if !r.health.directDegraded {
 		return directDegradeInfo{}, false
 	}
@@ -213,10 +215,10 @@ func (r *runner) directDegradeHoldRemaining(hold time.Duration) time.Duration {
 	if hold <= 0 {
 		return 0
 	}
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	degraded := r.health.directDegraded
 	at := r.health.degradedAt
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 	if !degraded || at.IsZero() {
 		return 0
 	}
@@ -246,7 +248,7 @@ func (r *runner) clearSuspectLocked() {
 // counters when at least DirectDegradeMinPackets packets have been sent since
 // the prior baseline. Because QUIC declares packet loss ~1 RTT/PTO after send,
 // it also checks the combined (previous + current) window when newly declared
-// losses arrive in a smaller follow-up tick. healthMu must be held.
+// losses arrive in a smaller follow-up tick. r.health.mu must be held.
 func (r *runner) evalStatsWindowLocked(curRTT time.Duration) (enough, lossBad bool, smoothedRTT, latestRTT time.Duration) {
 	h := &r.health
 	if h.qconn == nil {
@@ -346,7 +348,7 @@ func (r *runner) observeDirectRTT(rtt time.Duration) {
 		return
 	}
 	activeConn := r.currentDirectPipe().activeConn()
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	r.syncDirectConnLocked(activeConn)
 	if r.health.baseRTT <= 0 || rtt < r.health.baseRTT {
 		r.health.baseRTT = rtt
@@ -361,7 +363,7 @@ func (r *runner) observeDirectRTT(rtt time.Duration) {
 	}
 	r.pollStatsLocked()
 	wake := r.health.suspect
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 	if wake {
 		r.wakeDegrade()
 	}
@@ -395,18 +397,18 @@ func (r *runner) confirmDirectDegradation(ctx context.Context, cl *resume.Client
 		return directDegradeInfo{}, false, false
 	}
 
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	initialLossSuspect := r.health.lossSuspect
 	suspectRTT := r.health.suspectRTT
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 
 	checkOnce := func() (info directDegradeInfo, decided, confirmed bool) {
 		rtt, ok := sampleDirectRTT(ctx, cl)
 		if !ok {
 			if ctx.Err() == nil && r.currentTier() == pathDirect && cl.Connected() {
-				r.healthMu.Lock()
+				r.health.mu.Lock()
 				r.clearSuspectLocked()
-				r.healthMu.Unlock()
+				r.health.mu.Unlock()
 				return directDegradeInfo{
 					rtt:          max(suspectRTT, DirectDegradeSampleTimeout),
 					lossDegraded: true,
@@ -416,8 +418,8 @@ func (r *runner) confirmDirectDegradation(ctx context.Context, cl *resume.Client
 		}
 
 		activeConn := r.currentDirectPipe().activeConn()
-		r.healthMu.Lock()
-		defer r.healthMu.Unlock()
+		r.health.mu.Lock()
+		defer r.health.mu.Unlock()
 		r.syncDirectConnLocked(activeConn)
 		if r.health.baseRTT <= 0 || rtt < r.health.baseRTT {
 			r.health.baseRTT = rtt
@@ -457,9 +459,9 @@ func (r *runner) confirmDirectDegradation(ctx context.Context, cl *resume.Client
 	// not mask sustained loss while a transient spike still clears quickly.
 	if ok, kicked := r.waitConfirmDelay(ctx, confirmDelay/2); !ok {
 		if !kicked {
-			r.healthMu.Lock()
+			r.health.mu.Lock()
 			r.clearSuspectLocked()
-			r.healthMu.Unlock()
+			r.health.mu.Unlock()
 		}
 		return directDegradeInfo{}, false, kicked
 	}
@@ -471,9 +473,9 @@ func (r *runner) confirmDirectDegradation(ctx context.Context, cl *resume.Client
 	if decided {
 		return info, confirmed, false
 	}
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	r.clearSuspectLocked()
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 	return directDegradeInfo{}, false, false
 }
 
@@ -537,11 +539,11 @@ func (r *runner) handleDirectHealth(ctx context.Context, cl *resume.Client) dire
 		}
 	}
 	activeConn := r.currentDirectPipe().activeConn()
-	r.healthMu.Lock()
+	r.health.mu.Lock()
 	r.syncDirectConnLocked(activeConn)
 	r.pollStatsLocked()
 	suspect := r.health.suspect
-	r.healthMu.Unlock()
+	r.health.mu.Unlock()
 	if !suspect {
 		return directHealthOK
 	}
