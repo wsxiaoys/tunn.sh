@@ -101,28 +101,35 @@ func (l *rollingDebugLog) configure(dir string, enabled bool) error {
 		return fmt.Errorf("debug log: create dir: %w", err)
 	}
 
-	f, err := os.OpenFile(l.logPath(0), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		l.enabled = false
-		l.enabledFlag.Store(false)
-		dial.SetDebug(false)
-		return fmt.Errorf("debug log: open file: %w", err)
-	}
-
-	st, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		l.enabled = false
-		l.enabledFlag.Store(false)
-		dial.SetDebug(false)
-		return fmt.Errorf("debug log: stat file: %w", err)
-	}
-
-	l.file = f
-	l.curSize = st.Size()
+	// Open debug.log lazily on the first writeLine so enabling or clearing
+	// never leaves an empty 0-byte file on disk.
 	l.enabled = true
 	l.enabledFlag.Store(true)
 	dial.SetDebug(true)
+	return nil
+}
+
+func (l *rollingDebugLog) openActiveLocked() error {
+	if l.file != nil {
+		return nil
+	}
+	if l.dir == "" {
+		return errors.New("debug log: no directory configured")
+	}
+	if err := os.MkdirAll(l.dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(l.logPath(0), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	l.file = f
+	l.curSize = st.Size()
 	return nil
 }
 
@@ -141,8 +148,13 @@ func (l *rollingDebugLog) writeLine(target, line string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if !l.enabled || l.file == nil {
+	if !l.enabled {
 		return
+	}
+	if l.file == nil {
+		if err := l.openActiveLocked(); err != nil {
+			return
+		}
 	}
 
 	formatted := fmt.Sprintf("%s [%s] %s\n", l.nowFn().Format("15:04:05.000"), target, trimmed)
@@ -198,15 +210,6 @@ func (l *rollingDebugLog) clear() error {
 				return fmt.Errorf("debug log: remove %s: %w", filepath.Base(l.logPath(i)), err)
 			}
 		}
-	}
-
-	if l.enabled && l.dir != "" {
-		f, err := os.OpenFile(l.logPath(0), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			return fmt.Errorf("debug log: reopen file: %w", err)
-		}
-		l.file = f
-		l.curSize = 0
 	}
 	return nil
 }

@@ -468,34 +468,91 @@ void main() {
       },
     );
 
-    test('clear calls clearNative and deletes rotated files on disk', () async {
-      final tempDir = Directory.systemTemp.createTempSync('debug_log_clear_');
+    test(
+      'clear falls back to deleting rotated files when clearNative returns false',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync('debug_log_clear_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final f0 = File('${tempDir.path}/debug.log')..writeAsStringSync('a\n');
+        final f1 = File('${tempDir.path}/debug.1.log')
+          ..writeAsStringSync('b\n');
+        final f2 = File('${tempDir.path}/debug.2.log')
+          ..writeAsStringSync('c\n');
+
+        var clearNativeCount = 0;
+        final store = DebugLogStore.persistent(
+          kvStore: MemoryKvStore(),
+          logDir: tempDir.path,
+          clearNative: () {
+            clearNativeCount++;
+            return false;
+          },
+        );
+        addTearDown(store.dispose);
+
+        await store.load();
+        expect(store.files, hasLength(3));
+
+        store.clear();
+        expect(clearNativeCount, 1);
+        expect(store.files, isEmpty);
+        expect(f0.existsSync(), isFalse);
+        expect(f1.existsSync(), isFalse);
+        expect(f2.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'clear delegates disk removal to native when clearNative returns true',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync(
+          'debug_log_native_clear_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final f0 = File('${tempDir.path}/debug.log')..writeAsStringSync('a\n');
+
+        var clearNativeCount = 0;
+        final store = DebugLogStore.persistent(
+          kvStore: MemoryKvStore(),
+          logDir: tempDir.path,
+          clearNative: () {
+            clearNativeCount++;
+            return true;
+          },
+        );
+        addTearDown(store.dispose);
+
+        await store.load();
+        expect(store.files, hasLength(1));
+
+        store.clear();
+        expect(clearNativeCount, 1);
+        expect(store.files, isEmpty);
+        // Dart must not unlink files when native reports it handled clear().
+        expect(f0.existsSync(), isTrue);
+      },
+    );
+
+    test('latestFile is null when active debug.log is empty', () async {
+      final tempDir = Directory.systemTemp.createTempSync('debug_log_empty_');
       addTearDown(() => tempDir.deleteSync(recursive: true));
 
-      final f0 = File('${tempDir.path}/debug.log')..writeAsStringSync('a\n');
-      final f1 = File('${tempDir.path}/debug.1.log')..writeAsStringSync('b\n');
-      final f2 = File('${tempDir.path}/debug.2.log')..writeAsStringSync('c\n');
+      File('${tempDir.path}/debug.log').writeAsStringSync('');
+      final kvStore = MemoryKvStore();
+      await kvStore.write(DebugLogStore.enabledPreferenceKey, 'true');
 
-      var clearNativeCount = 0;
       final store = DebugLogStore.persistent(
-        kvStore: MemoryKvStore(),
+        kvStore: kvStore,
         logDir: tempDir.path,
-        clearNative: () {
-          clearNativeCount++;
-          return true;
-        },
       );
       addTearDown(store.dispose);
 
       await store.load();
-      expect(store.files, hasLength(3));
-
-      store.clear();
-      expect(clearNativeCount, 1);
-      expect(store.files, isEmpty);
-      expect(f0.existsSync(), isFalse);
-      expect(f1.existsSync(), isFalse);
-      expect(f2.existsSync(), isFalse);
+      expect(store.enabled, isTrue);
+      expect(store.files, hasLength(1));
+      expect(store.latestFile, isNull);
     });
   });
 }

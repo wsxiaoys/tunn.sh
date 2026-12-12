@@ -392,6 +392,10 @@ class _LogLineRow extends StatelessWidget {
     r'^(\d{2}:\d{2}:\d{2}\.\d{3})\s+(INF|DBG|WRN|ERR)\s+(.*)$',
   );
 
+  static final RegExp _targetLinePattern = RegExp(
+    r'^(\d{2}:\d{2}:\d{2}\.\d{3})\s+(\[[^\]]+\])\s+(.*)$',
+  );
+
   @override
   Widget build(BuildContext context) {
     final b = Theme.of(context).brightness;
@@ -410,51 +414,94 @@ class _LogLineRow extends StatelessWidget {
     );
 
     final match = _linePattern.firstMatch(line);
-    if (match == null) {
-      return Text(line, style: baseStyle.copyWith(color: fg));
+    if (match != null) {
+      final timestamp = match.group(1)!;
+      final level = match.group(2)!;
+      final body = match.group(3)!;
+
+      final isHighlight =
+          body.startsWith('upgrade:') || body.startsWith('peer-relay:');
+
+      final Color levelColor = switch (level) {
+        'ERR' => danger,
+        'WRN' => warning,
+        'INF' => isHighlight ? accent : muted,
+        _ => subtle,
+      };
+
+      final Color bodyColor = switch (level) {
+        'ERR' => danger,
+        'WRN' => warning,
+        _ when isHighlight => accent,
+        'DBG' => muted,
+        _ => fg,
+      };
+
+      return Text.rich(
+        TextSpan(
+          style: baseStyle,
+          children: [
+            TextSpan(
+              text: '$timestamp ',
+              style: TextStyle(color: subtle),
+            ),
+            TextSpan(
+              text: '$level ',
+              style: TextStyle(color: levelColor, fontWeight: FontWeight.w600),
+            ),
+            TextSpan(
+              text: body,
+              style: TextStyle(color: bodyColor),
+            ),
+          ],
+        ),
+      );
     }
 
-    final timestamp = match.group(1)!;
-    final level = match.group(2)!;
-    final body = match.group(3)!;
+    final targetMatch = _targetLinePattern.firstMatch(line);
+    if (targetMatch != null) {
+      final timestamp = targetMatch.group(1)!;
+      final target = targetMatch.group(2)!;
+      final body = targetMatch.group(3)!;
 
-    final isHighlight =
-        body.startsWith('upgrade:') || body.startsWith('peer-relay:');
+      final isWarn =
+          body.contains('rejected') ||
+          body.contains('failed') ||
+          body.contains('downgraded');
+      final isHighlight =
+          !isWarn &&
+          (body.startsWith('upgrade:') ||
+              body.startsWith('upgraded ') ||
+              body.startsWith('peer-relay:'));
 
-    final Color levelColor = switch (level) {
-      'ERR' => danger,
-      'WRN' => warning,
-      'INF' => isHighlight ? accent : muted,
-      _ => subtle,
-    };
+      final Color bodyColor = isWarn
+          ? warning
+          : isHighlight
+          ? accent
+          : fg;
 
-    final Color bodyColor = switch (level) {
-      'ERR' => danger,
-      'WRN' => warning,
-      _ when isHighlight => accent,
-      'DBG' => muted,
-      _ => fg,
-    };
+      return Text.rich(
+        TextSpan(
+          style: baseStyle,
+          children: [
+            TextSpan(
+              text: '$timestamp ',
+              style: TextStyle(color: subtle),
+            ),
+            TextSpan(
+              text: '$target ',
+              style: TextStyle(color: muted, fontWeight: FontWeight.w600),
+            ),
+            TextSpan(
+              text: body,
+              style: TextStyle(color: bodyColor),
+            ),
+          ],
+        ),
+      );
+    }
 
-    return Text.rich(
-      TextSpan(
-        style: baseStyle,
-        children: [
-          TextSpan(
-            text: '$timestamp ',
-            style: TextStyle(color: subtle),
-          ),
-          TextSpan(
-            text: '$level ',
-            style: TextStyle(color: levelColor, fontWeight: FontWeight.w600),
-          ),
-          TextSpan(
-            text: body,
-            style: TextStyle(color: bodyColor),
-          ),
-        ],
-      ),
-    );
+    return Text(line, style: baseStyle.copyWith(color: fg));
   }
 }
 
