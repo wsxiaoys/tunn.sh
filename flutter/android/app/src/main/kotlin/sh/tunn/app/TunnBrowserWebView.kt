@@ -63,6 +63,22 @@ internal enum class BrowserSchemeDecision {
     BLOCK,
 }
 
+internal enum class PooledReuse {
+    REUSE_AS_IS,
+    REUSE_AND_LOAD,
+    RECREATE,
+}
+
+internal fun pooledReuseDecision(
+    hasLoadedOnce: Boolean,
+    hasCommittedUrl: Boolean,
+    targetUrl: String?,
+): PooledReuse = when {
+    hasLoadedOnce && hasCommittedUrl -> PooledReuse.REUSE_AS_IS
+    !targetUrl.isNullOrEmpty() -> PooledReuse.REUSE_AND_LOAD
+    else -> PooledReuse.RECREATE
+}
+
 object TunnBrowserWebView {
     const val VIEW_TYPE = "sh.tunn/browser_webview"
 
@@ -95,6 +111,7 @@ private class PooledEntry(
     val tabId: String,
     var webView: WebView,
     var lastUrl: String? = null,
+    var hasLoadedOnce: Boolean = false,
     var dead: Boolean = false,
     var released: Boolean = false,
     var owner: TunnBrowserPlatformView? = null,
@@ -148,18 +165,54 @@ private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
                 val fresh = createWebView()
                 existing.webView = fresh
                 existing.dead = false
+                existing.hasLoadedOnce = false
                 existing.released = false
                 existing.owner = owner
-                val targetUrl = initialUrl ?: existing.lastUrl?.takeIf { it.isNotEmpty() }
+                val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
+                    ?: existing.lastUrl?.takeIf { it.isNotEmpty() }
                 if (!targetUrl.isNullOrEmpty()) {
                     existing.lastUrl = targetUrl
                 }
                 return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
             }
-            (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
-            (existing.webView.context as? MutableContextWrapper)?.baseContext = context
-            existing.owner = owner
-            return PooledAcquire(entry = existing, reused = true, loadUrl = null)
+            val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
+                ?: existing.lastUrl?.takeIf { it.isNotEmpty() }
+            // Guard against the async ProxyController.setProxyOverride window:
+            // if the previous view was parked or handed off before applyProxy()
+            // issued the initial load (or before a page committed), never hand
+            // back a blank WebView as-is.
+            when (
+                pooledReuseDecision(
+                    hasLoadedOnce = existing.hasLoadedOnce,
+                    hasCommittedUrl = existing.webView.url?.isNotEmpty() == true,
+                    targetUrl = targetUrl,
+                )
+            ) {
+                PooledReuse.REUSE_AS_IS -> {
+                    (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
+                    (existing.webView.context as? MutableContextWrapper)?.baseContext = context
+                    existing.owner = owner
+                    return PooledAcquire(entry = existing, reused = true, loadUrl = null)
+                }
+                PooledReuse.REUSE_AND_LOAD -> {
+                    (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
+                    (existing.webView.context as? MutableContextWrapper)?.baseContext = context
+                    existing.owner = owner
+                    existing.hasLoadedOnce = false
+                    existing.lastUrl = targetUrl
+                    return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
+                }
+                PooledReuse.RECREATE -> {
+                    teardownWebView(existing.webView)
+                    val fresh = createWebView()
+                    existing.webView = fresh
+                    existing.dead = false
+                    existing.released = false
+                    existing.hasLoadedOnce = false
+                    existing.owner = owner
+                    return PooledAcquire(entry = existing, reused = false, loadUrl = null)
+                }
+            }
         }
 
         val fresh = createWebView()
@@ -769,6 +822,7 @@ private class TunnBrowserPlatformView(
             if (!entry.released && entry.owner === this) {
                 entry.webView = fresh
                 entry.dead = false
+                entry.hasLoadedOnce = false
                 if (!lastUrl.isNullOrEmpty()) {
                     entry.lastUrl = lastUrl
                 }
@@ -891,6 +945,15 @@ private class TunnBrowserPlatformView(
         return if (!host.isNullOrEmpty()) host else "Page"
     }
 
+    private fun issueLoad(url: String) {
+        poolEntry?.let { entry ->
+            if (!entry.released && entry.owner === this) {
+                entry.hasLoadedOnce = true
+            }
+        }
+        webView.loadUrl(url)
+    }
+
     private fun applyProxy(onDone: (() -> Unit)? = null) {
         val generation = ++proxyGeneration
         val complete = {
@@ -899,7 +962,7 @@ private class TunnBrowserPlatformView(
                 val queuedUrl = pendingLoadUrl
                 if (!disposed && !queuedUrl.isNullOrEmpty()) {
                     pendingLoadUrl = null
-                    webView.loadUrl(queuedUrl)
+                    issueLoad(queuedUrl)
                 }
             }
             onDone?.invoke()
@@ -962,7 +1025,7 @@ private class TunnBrowserPlatformView(
         if (!proxyReady) {
             pendingLoadUrl = url
         } else {
-            webView.loadUrl(url)
+            issueLoad(url)
         }
     }
 
