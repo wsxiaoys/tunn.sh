@@ -49,6 +49,20 @@ typedef TunnNetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnNetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnNetifaceSetNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnNetifaceSetDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnOpenRoomAgentsBlobNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnOpenRoomAgentsBlobDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
 typedef TunnPingNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -197,6 +211,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnNetifaceSetNative, TunnNetifaceSetDart>('tunn_netiface_set');
 
   TunnNetifaceSetDart? tryLookupTunnNetifaceSet() => _tryLookup(lookupTunnNetifaceSet);
+
+  TunnOpenRoomAgentsBlobDart lookupTunnOpenRoomAgentsBlob() =>
+      _lib.lookupFunction<TunnOpenRoomAgentsBlobNative, TunnOpenRoomAgentsBlobDart>('tunn_open_room_agents_blob');
+
+  TunnOpenRoomAgentsBlobDart? tryLookupTunnOpenRoomAgentsBlob() => _tryLookup(lookupTunnOpenRoomAgentsBlob);
 
   TunnPingDart lookupTunnPing() =>
       _lib.lookupFunction<TunnPingNative, TunnPingDart>('tunn_ping');

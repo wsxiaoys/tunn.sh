@@ -4,8 +4,6 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pinenacl/ed25519.dart' as ed;
-import 'package:pinenacl/x25519.dart' as x25519;
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/alert_id.dart';
@@ -283,7 +281,7 @@ void main() {
       final roomController = RoomController(
         repo,
         FakeRoomClient(info: room),
-        agentsDecoder: const CryptoRoomAgentsDecoder(),
+        agentsDecoder: const FakeRoomAgentsDecoder(),
       );
       final pushService = FakePushService(
         status: status,
@@ -317,7 +315,7 @@ void main() {
         pushService: pushService,
         relayClient: relayClient,
         roomController: roomController,
-        agentsDecoder: const CryptoRoomAgentsDecoder(),
+        agentsDecoder: const FakeRoomAgentsDecoder(),
       );
       addTearDown(() {
         pushController.dispose();
@@ -767,40 +765,20 @@ void main() {
       'excludes online nodes with absent or unverified agentsBlob from reconcileDeliveredNotifications',
       () async {
         final identity = _realEd25519Identity();
-        final recipSeed = identitySeed32(identity)!;
-        final recipPriv = x25519.PrivateKey.fromSeed(recipSeed);
-
-        final hostSeedVerified = Uint8List.fromList(
+        final hostKeyVerified = _sampleEd25519HostKey(
           List<int>.generate(32, (i) => i + 1),
         );
-        final hostSigningVerified = ed.SigningKey.fromSeed(hostSeedVerified);
-        final hostPubVerified = Uint8List.fromList(
-          hostSigningVerified.verifyKey.asTypedList,
-        );
-        final hostKeyVerified = _sampleEd25519HostKey(hostPubVerified);
 
-        // Seal a genuinely valid empty-agents blob for node-verified.
-        final dek = Uint8List.fromList(List<int>.generate(32, (i) => i + 40));
-        final sealedDek = x25519.SealedBox(recipPriv.publicKey).encrypt(dek);
-        final encrypted = x25519.SecretBox(dek).encrypt(
-          Uint8List.fromList(utf8.encode('{"agents":[]}')),
-        );
-        final ct = base64Encode(encrypted.asTypedList);
-        final sig = base64Encode(
-          hostSigningVerified
-              .sign(Uint8List.fromList(utf8.encode('room-verify:$ct')))
-              .signature
-              .asTypedList,
-        );
+        final validCt = base64Encode(utf8.encode('{"agents":[]}'));
         final validBlob = RoomAgentsBlob(
-          ct: ct,
-          sig: sig,
-          keys: {identity.fingerprintSha256: base64Encode(sealedDek)},
+          ct: validCt,
+          sig: 'fake-sig:room-verify',
+          keys: {identity.fingerprintSha256: 'fake-wrapped-dek'},
         );
         final tamperedBlob = RoomAgentsBlob(
-          ct: ct,
-          sig: base64Encode(Uint8List(64)),
-          keys: {identity.fingerprintSha256: base64Encode(sealedDek)},
+          ct: validCt,
+          sig: 'tampered-sig',
+          keys: {identity.fingerprintSha256: 'fake-wrapped-dek'},
         );
 
         final rawRoom = RoomInfo(
@@ -828,7 +806,7 @@ void main() {
         );
         final decodedRoom = rawRoom.withDecodedAgents(
           identity,
-          decoder: const CryptoRoomAgentsDecoder(),
+          decoder: const FakeRoomAgentsDecoder(),
         );
         expect(
           decodedRoom.nodes

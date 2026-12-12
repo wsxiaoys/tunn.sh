@@ -169,6 +169,11 @@ func parseAgentSince(s string) (time.Time, bool, bool) {
 	if err != nil {
 		return time.Time{}, false, false
 	}
+	// RFC 3339 restricts timezone offset hours to 00..23; Go's time.Parse
+	// accepts +24:00 / -24:00, so reject out-of-range offsets explicitly.
+	if _, offset := t.Zone(); offset <= -24*3600 || offset >= 24*3600 {
+		return time.Time{}, false, false
+	}
 	return t, true, true
 }
 

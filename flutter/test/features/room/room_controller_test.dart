@@ -3,11 +3,8 @@ import 'dart:convert';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pinenacl/ed25519.dart' as ed;
-import 'package:pinenacl/x25519.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -21,35 +18,6 @@ String _sealedWatchLine({
   required RoomIdentity recipient,
   required List<Map<String, Object?>> agents,
 }) {
-  final hostSigning = ed.SigningKey.fromSeed(
-    Uint8List.fromList(List<int>.generate(32, (i) => i)),
-  );
-  final hostPub = Uint8List.fromList(hostSigning.verifyKey.asTypedList);
-  final keyTypeBytes = ascii.encode('ssh-ed25519');
-  final wire = Uint8List(4 + keyTypeBytes.length + 4 + hostPub.length);
-  final view = ByteData.sublistView(wire);
-  view.setUint32(0, keyTypeBytes.length);
-  wire.setRange(4, 4 + keyTypeBytes.length, keyTypeBytes);
-  view.setUint32(4 + keyTypeBytes.length, hostPub.length);
-  wire.setRange(4 + keyTypeBytes.length + 4, wire.length, hostPub);
-  final hostKeyLine = 'ssh-ed25519 ${base64Encode(wire)}';
-
-  final recipientSeed = identitySeed32(recipient)!;
-  final recipientX = PrivateKey.fromSeed(recipientSeed);
-  final dek = Uint8List.fromList(List<int>.generate(32, (i) => i + 1));
-  final sealedDek = SealedBox(recipientX.publicKey).encrypt(dek);
-  final plaintext = jsonEncode({'agents': agents});
-  final ct = base64Encode(
-    SecretBox(
-      dek,
-    ).encrypt(Uint8List.fromList(utf8.encode(plaintext))).asTypedList,
-  );
-  final sig = base64Encode(
-    hostSigning
-        .sign(Uint8List.fromList(utf8.encode('$roomId:$ct')))
-        .signature
-        .asTypedList,
-  );
   return jsonEncode({
     'room': roomId,
     'self': self,
@@ -57,12 +25,12 @@ String _sealedWatchLine({
       {
         'name': nodeName,
         'online': true,
-        'host_key': hostKeyLine,
-        'blob': {
-          'ct': ct,
-          'sig': sig,
-          'keys': {recipient.fingerprintSha256: base64Encode(sealedDek)},
-        },
+        'host_key': 'ssh-ed25519 AAAA',
+        'blob': fakeAgentsBlobJson(
+          roomId: roomId,
+          agents: agents,
+          keyFingerprint: recipient.fingerprintSha256,
+        ),
       },
     ],
   });
@@ -76,7 +44,7 @@ void main() {
     return RoomController(
       repository,
       client,
-      agentsDecoder: const CryptoRoomAgentsDecoder(),
+      agentsDecoder: const FakeRoomAgentsDecoder(),
     );
   }
 

@@ -119,6 +119,18 @@ abstract interface class TunnDialBackend {
   /// Cancels the live room watch identified by [id] (from [roomWatchStart]).
   /// Idempotent.
   void roomWatchStop(String id);
+
+  /// Verifies, unseals, decrypts, and validates a node's sealed `AgentsBlob`
+  /// JSON in Go (`internal/proto.OpenAgentsBlob`). Returns:
+  ///
+  ///   `{"ok":true,"agents":[...]}` on success
+  ///   `{"ok":false}`               on failure
+  String openRoomAgentsBlob({
+    required String blobJson,
+    required String roomId,
+    required String hostKey,
+    required String recipientSeedB64,
+  });
 }
 
 const String _emptyDialReplyError =
@@ -156,6 +168,7 @@ class TunnDialLibrary implements TunnDialBackend {
     this._debugLogConfigure,
     this._debugLogClear,
     this._netifaceSet,
+    this._openRoomAgentsBlob,
   });
 
   final TunnDialStartDart _start;
@@ -182,6 +195,7 @@ class TunnDialLibrary implements TunnDialBackend {
   final TunnDebugLogConfigureDart? _debugLogConfigure;
   final TunnDebugLogClearDart? _debugLogClear;
   final TunnNetifaceSetDart? _netifaceSet;
+  final TunnOpenRoomAgentsBlobDart? _openRoomAgentsBlob;
 
   /// Binds the dial bridge symbols from an already-opened [lib] using the
   /// shared [free] function pointer. Returns null when any required symbol is
@@ -205,6 +219,7 @@ class TunnDialLibrary implements TunnDialBackend {
         debugLogConfigure: bindings.tryLookupTunnDebugLogConfigure(),
         debugLogClear: bindings.tryLookupTunnDebugLogClear(),
         netifaceSet: bindings.tryLookupTunnNetifaceSet(),
+        openRoomAgentsBlob: bindings.tryLookupTunnOpenRoomAgentsBlob(),
       );
     } catch (_) {
       return null;
@@ -389,6 +404,30 @@ class TunnDialLibrary implements TunnDialBackend {
     } finally {
       malloc.free(idC);
     }
+  }
+
+  @override
+  String openRoomAgentsBlob({
+    required String blobJson,
+    required String roomId,
+    required String hostKey,
+    required String recipientSeedB64,
+  }) {
+    final fn = _openRoomAgentsBlob;
+    if (fn == null) {
+      return '{"ok":false}';
+    }
+    return using((Arena arena) {
+      final blobC = blobJson.toNativeUtf8(allocator: arena);
+      final roomC = roomId.toNativeUtf8(allocator: arena);
+      final hostKeyC = hostKey.toNativeUtf8(allocator: arena);
+      final seedC = recipientSeedB64.toNativeUtf8(allocator: arena);
+      return consumeNativeUtf8(
+        fn(blobC, roomC, hostKeyC, seedC),
+        _free,
+        emptyError: '{"ok":false}',
+      );
+    });
   }
 
   /// Configures native rotated debug logging in [dir]. Returns `false` safely

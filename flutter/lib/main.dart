@@ -110,6 +110,19 @@ void main() {
     }
   }
 
+  // The embedded Go engine (`libtunn`), probed once so the dial bridge,
+  // SOCKS5 bridge, room-watch bridge, and RoomAgentsBlob decoder all share the
+  // same loaded library handle. Seed the default SSH dialer here so
+  // SshClientFactory does not probe `libtunn` a second time on the main
+  // isolate.
+  final nativeLibrary = TunnNativeLibrary.tryLoad();
+  final socksLibrary = nativeLibrary?.socks;
+  final BrowserSocksProxy? socksProxy = socksLibrary == null
+      ? null
+      : TunnSocksProxy(socksLibrary);
+  final dialLibrary = nativeLibrary?.dial;
+  final agentsDecoder = CryptoRoomAgentsDecoder(backend: dialLibrary);
+
   final RoomController roomController = RoomController(
     SecureRoomRepository(
       secureStorage,
@@ -123,7 +136,7 @@ void main() {
     // fails loudly rather than falling back to a cold SSH handshake.
     NativeRoomClient(),
     pairingClient: SocketPairingClient(),
-    agentsDecoder: const CryptoRoomAgentsDecoder(),
+    agentsDecoder: agentsDecoder,
   );
   final pushService = PigeonPushService();
   final pushRelayClient = NativePushRelayClient();
@@ -132,7 +145,7 @@ void main() {
     relayClient: pushRelayClient,
     roomController: roomController,
     latencyTracker: latencyTracker,
-    agentsDecoder: const CryptoRoomAgentsDecoder(),
+    agentsDecoder: agentsDecoder,
   );
   liveActivityController = LiveActivityController(
     pushService: pushService,
@@ -145,17 +158,6 @@ void main() {
   RoomTarget? resolveBastionHost(String id) =>
       roomController.isRelayHost(id) ? roomController.relayHost : null;
 
-  // The embedded Go engine (`libtunn`), probed once so the dial bridge,
-  // SOCKS5 bridge, and room-watch bridge all share the same loaded library
-  // handle. Seed the default SSH dialer here so SshClientFactory does not
-  // probe `libtunn` a second time on the main isolate.
-  final nativeLibrary = TunnNativeLibrary.tryLoad();
-  final socksLibrary = nativeLibrary?.socks;
-  final BrowserSocksProxy? socksProxy = socksLibrary == null
-      ? null
-      : TunnSocksProxy(socksLibrary);
-
-  final dialLibrary = nativeLibrary?.dial;
   configureDefaultTunnDial(
     dialLibrary == null ? null : NativeTunnDial(dialLibrary),
   );
