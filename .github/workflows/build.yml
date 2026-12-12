@@ -39,6 +39,7 @@ jobs:
       go: ${{ steps.filter.outputs.go }}
       flutter: ${{ steps.filter.outputs.flutter }}
       pbxproj: ${{ steps.filter.outputs.pbxproj }}
+      ios_test: ${{ steps.filter.outputs.ios_test }}
       release_ios: ${{ steps.filter.outputs.release_ios }}
       play_upload: ${{ steps.filter.outputs.play_upload }}
       web_app: ${{ steps.filter.outputs.web_app }}
@@ -51,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           emit_all_true() {
-            for out in go flutter pbxproj release_ios play_upload web_app; do
+            for out in go flutter pbxproj ios_test release_ios play_upload web_app; do
               echo "$out=true" >> "$GITHUB_OUTPUT"
             done
           }
@@ -80,6 +81,7 @@ jobs:
           go_changed=false
           flutter_changed=false
           pbxproj_changed=false
+          ios_test_changed=false
           release_ios_changed=false
           play_upload_changed=false
           web_app_changed=false
@@ -92,6 +94,9 @@ jobs:
           fi
           if grep -qE '(project\.pbxproj$|^\.github/workflows/build\.yml$)' <<< "$files"; then
             pbxproj_changed=true
+          fi
+          if grep -qE '^(flutter/(ios/|shared/|pubspec\.(yaml|lock)$|tool/build_tunn_dial_ios\.sh$)|cmd/libtunn/|testdata/envelopes/|\.github/workflows/build\.yml$)' <<< "$files"; then
+            ios_test_changed=true
           fi
           if grep -qE '^(scripts/release-ios\.sh|flutter/tool/test_release_ios\.sh|flutter/pubspec\.yaml|flutter/ios/ExportOptions\.plist|flutter/ios/Runner\.xcodeproj/project\.pbxproj|flutter/ios/Flutter/.*\.xcconfig(\.example)?|flutter/ios/Runner/tunn-exports\.txt|cmd/libtunn/export\.go|\.github/workflows/(build|ios)\.yml)$' <<< "$files"; then
             release_ios_changed=true
@@ -106,6 +111,7 @@ jobs:
           echo "go=$go_changed" >> "$GITHUB_OUTPUT"
           echo "flutter=$flutter_changed" >> "$GITHUB_OUTPUT"
           echo "pbxproj=$pbxproj_changed" >> "$GITHUB_OUTPUT"
+          echo "ios_test=$ios_test_changed" >> "$GITHUB_OUTPUT"
           echo "release_ios=$release_ios_changed" >> "$GITHUB_OUTPUT"
           echo "play_upload=$play_upload_changed" >> "$GITHUB_OUTPUT"
           echo "web_app=$web_app_changed" >> "$GITHUB_OUTPUT"
@@ -156,11 +162,11 @@ jobs:
         run: CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/libtunn.so ./cmd/libtunn
 
   macos:
-    name: go test & xcode lint (macos)
+    name: go test & ios unit tests (macos)
     needs: changes
-    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.pbxproj == 'true'
+    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.pbxproj == 'true' || needs.changes.outputs.ios_test == 'true'
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: lint Xcode project files
@@ -168,7 +174,7 @@ jobs:
           plutil -lint flutter/ios/Runner.xcodeproj/project.pbxproj
           plutil -lint flutter/macos/Runner.xcodeproj/project.pbxproj
       - uses: actions/setup-go@v7
-        if: needs.changes.outputs.go == 'true'
+        if: needs.changes.outputs.go == 'true' || needs.changes.outputs.ios_test == 'true'
         with:
           go-version-file: go.mod
           cache: true
@@ -181,6 +187,46 @@ jobs:
       - name: build libtunn.dylib (cgo)
         if: needs.changes.outputs.go == 'true'
         run: CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/libtunn.dylib ./cmd/libtunn
+      - uses: subosito/flutter-action@v2
+        if: needs.changes.outputs.ios_test == 'true'
+        with:
+          channel: stable
+          cache: true
+      - name: flutter pub get & iOS simulator config
+        if: needs.changes.outputs.ios_test == 'true'
+        working-directory: flutter
+        run: |
+          flutter pub get
+          flutter build ios --simulator --debug --config-only
+      - name: build TunnDial.xcframework
+        if: needs.changes.outputs.ios_test == 'true'
+        run: make dial-lib-ios
+      - name: ios swift unit tests
+        if: needs.changes.outputs.ios_test == 'true'
+        working-directory: flutter/ios
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          devices = json.load(sys.stdin).get("devices", {})
+          def ver_key(rt):
+              parts = re.findall(r"\d+", rt.split("SimRuntime.iOS-", 1)[1])
+              return tuple(int(x) for x in parts)
+          for rt in sorted((r for r in devices if "SimRuntime.iOS-" in r), key=ver_key, reverse=True):
+              iphones = [d for d in devices[rt] if d.get("isAvailable") and "iPhone" in d.get("name", "")]
+              if iphones:
+                  iphones.sort(key=lambda d: (d.get("state") != "Booted", d.get("name", "")))
+                  print(iphones[0]["udid"])
+                  sys.exit(0)
+          sys.exit("no available iPhone simulator found")
+          ')
+          echo "Using iOS Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -workspace Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -parallel-testing-enabled NO
 
   windows:
     name: go test & ps1 (windows)
