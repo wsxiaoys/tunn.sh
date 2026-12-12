@@ -1091,7 +1091,7 @@ void main() {
         expect(find.byType(TerminalFilesPanel), findsOneWidget);
         expect(find.text('other.txt'), findsOneWidget);
 
-        // Reopen and tap Float -> floats item and pops only the viewer.
+        // Reopen and tap Float -> floats item and dismisses both viewer and panel.
         await tester.tap(find.text('guide.txt'));
         await tester.pumpAndSettle();
         await tester.tap(
@@ -1102,9 +1102,11 @@ void main() {
         expect(floated.single.isFile, isTrue);
         expect(floated.single.path, '/home/dev/docs/guide.txt');
         expect(find.byType(TerminalFileViewer), findsNothing);
-        expect(find.byType(TerminalFilesPanel), findsOneWidget);
+        expect(find.byType(TerminalFilesPanel), findsNothing);
 
-        // Reopen and tap Insert path -> closes BOTH viewer and panel.
+        // Reopen Files panel and tap Insert path -> closes BOTH viewer and panel.
+        await tester.tap(find.text('Open Files'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('guide.txt'));
         await tester.pumpAndSettle();
         await tester.tap(find.byTooltip('Insert path'));
