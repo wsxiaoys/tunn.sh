@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"tunn.sh/internal/netiface"
 )
 
 // PacketConn is the datagram socket a STUN exchange runs over: the subset of
@@ -182,6 +185,9 @@ func (c client) bind(ctx context.Context, pc PacketConn, server *net.UDPAddr) (n
 // Success Response, so a gather can report the STUN latency alongside the
 // mapping (Bind and DetectSymmetric keep the narrower signature).
 func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr) (netip.AddrPort, time.Duration, error) {
+	if nat64, ok := netiface.NAT64(ctx); ok {
+		server = synthesizeUDPAddrForNAT64(server, nat64)
+	}
 	// Clear whatever deadline we set on the way out, so a later read on this
 	// socket (a second Bind, or QUIC after the punch) is not cut short.
 	defer func() { _ = pc.SetReadDeadline(time.Time{}) }()
@@ -311,6 +317,9 @@ func (r *stunReader) run() {
 // timeout up to the client's retry budget — the same per-attempt timing bindRTT
 // uses, so a single dropped datagram still does not fail the gather.
 func (c client) bindOne(ctx context.Context, pc PacketConn, server *net.UDPAddr, txID [12]byte, replies <-chan []byte) bindOutcome {
+	if nat64, ok := netiface.NAT64(ctx); ok {
+		server = synthesizeUDPAddrForNAT64(server, nat64)
+	}
 	req := EncodeBindingRequest(txID)
 	var lastErr error
 	for attempt := 0; attempt < c.retries; attempt++ {
@@ -737,18 +746,71 @@ func (c client) detectNAT(ctx context.Context, pc PacketConn, legs []Leg) (NATRe
 	return summarizeOutcomes(outcomes, false)
 }
 
+// resolveUDPAddr resolves a UDP address. Injectable for unit tests.
+var resolveUDPAddr = net.ResolveUDPAddr
+
+// synthesizeUDPAddrForNAT64 converts a public IPv4 *net.UDPAddr into its
+// RFC 6052 NAT64 IPv6 equivalent when nat64 is valid. Non-IPv4 and non-public
+// addresses (e.g. loopback, RFC1918) are returned unchanged.
+func synthesizeUDPAddrForNAT64(addr *net.UDPAddr, nat64 netiface.NAT64Prefix) *net.UDPAddr {
+	if addr == nil || !nat64.IsValid() || addr.IP == nil {
+		return addr
+	}
+	ip, ok := netip.AddrFromSlice(addr.IP)
+	if !ok {
+		return addr
+	}
+	ip = ip.Unmap()
+	if !ip.Is4() || !netiface.IsPublic(ip) {
+		return addr
+	}
+	v6, ok := nat64.Synthesize(ip)
+	if !ok {
+		return addr
+	}
+	return &net.UDPAddr{IP: net.IP(v6.AsSlice()), Port: addr.Port}
+}
+
+// resolveV4Leg resolves an IPv4 STUN server address. On an IPv6-only host with
+// a discovered NAT64 prefix, literal public IPv4 addresses and resolved A
+// records are synthesized into NAT64 IPv6 addresses, and hostnames that only
+// resolve via DNS64 AAAA records are accepted as well.
+func resolveV4Leg(server string, nat64 netiface.NAT64Prefix) (*net.UDPAddr, error) {
+	if nat64.IsValid() {
+		if host, portStr, err := net.SplitHostPort(server); err == nil {
+			if ip, err := netip.ParseAddr(host); err == nil {
+				ip = ip.Unmap()
+				if ip.Is4() {
+					port, perr := strconv.Atoi(portStr)
+					if perr == nil && port >= 0 && port <= 65535 {
+						raw := &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: port}
+						return synthesizeUDPAddrForNAT64(raw, nat64), nil
+					}
+				}
+			}
+		}
+		if a, err := resolveUDPAddr("udp4", server); err == nil && a != nil {
+			return synthesizeUDPAddrForNAT64(a, nat64), nil
+		}
+		if a6, err := resolveUDPAddr("udp6", server); err == nil && a6 != nil {
+			return a6, nil
+		}
+	}
+	return resolveUDPAddr("udp4", server)
+}
+
 // ResolveV6 resolves an IPv6 ("udp6") STUN server address from primary,
 // falling back to secondaries in order when primary has no AAAA record.
 // Returns nil when none resolves to an IPv6 address.
 func ResolveV6(primary string, secondaries []string) *net.UDPAddr {
-	if a, err := net.ResolveUDPAddr("udp6", primary); err == nil && a != nil {
+	if a, err := resolveUDPAddr("udp6", primary); err == nil && a != nil {
 		return a
 	}
 	for _, s := range secondaries {
 		if s == "" || s == "off" {
 			continue
 		}
-		if a, err := net.ResolveUDPAddr("udp6", s); err == nil && a != nil {
+		if a, err := resolveUDPAddr("udp6", s); err == nil && a != nil {
 			return a
 		}
 	}
@@ -762,6 +824,7 @@ func ResolveV6(primary string, secondaries []string) *net.UDPAddr {
 // earlier resolved leg's address are dropped. Returns an error only when
 // neither the primary nor the v6 server resolves.
 func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v6Server *net.UDPAddr, err error) {
+	nat64, _ := netiface.NAT64(context.Background())
 	var (
 		wg        sync.WaitGroup
 		v4Primary *net.UDPAddr
@@ -772,7 +835,7 @@ func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		v4Primary, err4 = net.ResolveUDPAddr("udp4", primary)
+		v4Primary, err4 = resolveV4Leg(primary, nat64)
 	}()
 	for i, s := range secondaries {
 		if s == "" || s == "off" {
@@ -781,7 +844,7 @@ func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v
 		wg.Add(1)
 		go func(idx int, server string) {
 			defer wg.Done()
-			secAddrs[idx], secErrs[idx] = net.ResolveUDPAddr("udp4", server)
+			secAddrs[idx], secErrs[idx] = resolveV4Leg(server, nat64)
 		}(i, s)
 	}
 	if wantV6 {

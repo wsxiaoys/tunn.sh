@@ -2,6 +2,7 @@ package netmon
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -420,4 +421,134 @@ func TestSubscribeConcurrent(t *testing.T) {
 	if left != nil || refs != 0 {
 		t.Fatalf("after concurrent release: shared watcher = %v, refs = %d, want nil/0", left, refs)
 	}
+}
+
+type fakeOSMon struct {
+	ch     chan struct{}
+	closed atomic.Bool
+}
+
+func newFakeOSMon() *fakeOSMon {
+	return &fakeOSMon{ch: make(chan struct{}, 8)}
+}
+
+func (f *fakeOSMon) Events() <-chan struct{} { return f.ch }
+func (f *fakeOSMon) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+// TestWatcherOSEventFastDetectionAndCoalescing verifies that OS network events
+// trigger change detection in <50ms (even with a long poll interval), coalesce
+// bursts into a single snapshot check, and close the OS monitor cleanly on Stop.
+func TestWatcherOSEventFastDetectionAndCoalescing(t *testing.T) {
+	t.Parallel()
+	clk := &stepClock{step: int64(10 * time.Millisecond)}
+	var snap atomic.Value
+	snap.Store("a")
+	var snapCalls atomic.Int32
+	baselineTaken := make(chan struct{})
+	var baseOnce sync.Once
+
+	mon := newFakeOSMon()
+	w := newWatcher(Config{Interval: time.Hour}, clk.now, func() string {
+		snapCalls.Add(1)
+		baseOnce.Do(func() { close(baselineTaken) })
+		return snap.Load().(string)
+	})
+	w.osMonFn = func() (osMonitor, error) { return mon, nil }
+	w.debounce = 15 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.Start(ctx)
+
+	select {
+	case <-baselineTaken:
+	case <-time.After(2 * time.Second):
+		t.Fatal("baseline not taken")
+	}
+
+	// Flip snapshot and fire a burst of 5 OS events.
+	snap.Store("b")
+	start := time.Now()
+	for i := 0; i < 5; i++ {
+		mon.ch <- struct{}{}
+	}
+
+	c := expectChange(t, w, 500*time.Millisecond)
+	elapsed := time.Since(start)
+	if c.Reason != ReasonIface {
+		t.Fatalf("reason = %q, want %q", c.Reason, ReasonIface)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("OS-event detection took %v, want fast (<200ms)", elapsed)
+	}
+	// Baseline (1) + 1 coalesced burst check = 2 calls (not 6).
+	if got := snapCalls.Load(); got != 2 {
+		t.Fatalf("snapCalls = %d, want 2 (1 baseline + 1 coalesced burst)", got)
+	}
+
+	w.Stop()
+	if !mon.closed.Load() {
+		t.Fatal("OS monitor was not closed on Watcher.Stop()")
+	}
+}
+
+// TestWatcherOSMonitorErrorFallsBackToPolling verifies that an OS monitor
+// creation error does not break the Watcher: it falls back to ticker polling.
+func TestWatcherOSMonitorErrorFallsBackToPolling(t *testing.T) {
+	t.Parallel()
+	clk := &stepClock{step: int64(10 * time.Millisecond)}
+	var snap atomic.Value
+	snap.Store("a")
+	baselineTaken := make(chan struct{})
+	var baseOnce sync.Once
+
+	w := newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now, func() string {
+		v := snap.Load().(string)
+		baseOnce.Do(func() { close(baselineTaken) })
+		return v
+	})
+	w.osMonFn = func() (osMonitor, error) { return nil, errors.New("netlink unavailable") }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.Start(ctx)
+	defer w.Stop()
+
+	select {
+	case <-baselineTaken:
+	case <-time.After(2 * time.Second):
+		t.Fatal("baseline not taken")
+	}
+	snap.Store("b")
+	if c := expectChange(t, w, 2*time.Second); c.Reason != ReasonIface {
+		t.Fatalf("reason = %q, want %q", c.Reason, ReasonIface)
+	}
+}
+
+// TestRealOSMonitorOpenClose verifies the platform-native OS monitor opens and
+// closes cleanly without blocking or racing.
+func TestRealOSMonitorOpenClose(t *testing.T) {
+	t.Parallel()
+	mon, err := newOSMonitor()
+	if err != nil {
+		t.Skipf("OS monitor unavailable in this environment: %v", err)
+	}
+	if mon == nil {
+		return // unsupported OS stub
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = mon.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("real OS monitor Close() blocked")
+	}
+	// Idempotent second close.
+	_ = mon.Close()
 }

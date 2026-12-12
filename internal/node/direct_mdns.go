@@ -112,6 +112,25 @@ func (d *directLink) startMDNS(ctx context.Context) {
 	svc.Run(ctx)
 }
 
+// reloadMDNS reloads mDNS multicast transports across the host's current active
+// LAN interfaces and refreshes the advertised Peer record. Called on netmon
+// network changes so newly attached interfaces join the multicast group without
+// restarting the node.
+func (d *directLink) reloadMDNS() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	svc := d.mdnsSvc
+	d.mu.Unlock()
+	if svc != nil {
+		if err := svc.Reload(); err != nil {
+			fmt.Fprintf(d.log, "tunn.sh: mdns reload: %v\n", err)
+		}
+	}
+	d.refreshMDNS()
+}
+
 // refreshMDNS updates the mDNS service's advertised Peer record from the node's
 // current room, node name, ed25519 host key, and local host candidates.
 func (d *directLink) refreshMDNS() {

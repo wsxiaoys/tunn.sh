@@ -1090,6 +1090,8 @@ func TestRelayConnDead(t *testing.T) {
 		{"econnreset", syscall.ECONNRESET, true},
 		{"wrapped_econnreset", fmt.Errorf("read: %w", syscall.ECONNRESET), true},
 		{"econnaborted", syscall.ECONNABORTED, true},
+		{"enotconn", syscall.ENOTCONN, true},
+		{"wrapped_enotconn", fmt.Errorf("read: %w", syscall.ENOTCONN), true},
 		{"net_op_error", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, true},
 		{"abandoned_session", errSessionAbandoned, false},
 		{"abandoned_wrapping_closed", fmt.Errorf("%w: %v", errSessionAbandoned, net.ErrClosed), false},

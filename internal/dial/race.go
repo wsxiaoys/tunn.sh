@@ -48,7 +48,9 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	token := r.token
 	tlsx := r.tlsx
 
-	lan := lanHostCandidates(p.cands)
+	cands := synthesizeNAT64Candidates(ctx, p.cands)
+
+	lan := lanHostCandidates(cands)
 	// Whether any LAN candidate is one the caller can actually reach on its own
 	// link (same subnet, or loopback for a same-host node). A node on another
 	// network still advertises its private host interfaces, so `lan` is almost
@@ -62,7 +64,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// are directly WAN-routable without IPv4 NAT punching: launch them
 	// immediately alongside LAN probes with WAN kind and WAN timeout, without
 	// waiting on the lanLocal head start or IPv4 symmetric-NAT gates.
-	wanDirect := wanDirectCandidates(p.cands)
+	wanDirect := wanDirectCandidates(cands)
 	if len(wanDirect) > 0 {
 		r.spray(ctx, wanDirect, token, r.wanWindow())
 		for _, c := range orderCandidates(wanDirect) {
@@ -76,7 +78,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// when the stage can run; a direct win never touches the relay for it.
 	var prCands []proto.Candidate
 	peerRelay := allowPeerRelay && r.peerRelayEnabled()
-	wan := filterHairpinCandidates(wanPunchCandidates(p.cands), r.srflx, r.noHairpin.Load())
+	wan := filterHairpinCandidates(wanPunchCandidates(cands), r.srflx, r.noHairpin.Load())
 	wanUsable := p.wan && len(wan) > 0
 	if peerRelay {
 		prCands = r.callerCandidates(r.srflx, r.srflx6)
@@ -362,9 +364,10 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 	// would report an unsettled latency sample and pay an extra RTT recovering
 	// the un-resumable stream. A warm leg resumes in 0-RTT.
 	allow0RTT := cache.hasTicket()
-	r.spray(ctx, wanCandidates(off.Candidates), off.Token, r.peerRelayWindow())
-	for _, c := range orderCandidates(off.Candidates) {
-		timeout, ok := peerRelayTargetTimeout(r.srflx, off.Candidates, c)
+	offerCands := synthesizeNAT64Candidates(ctx, off.Candidates)
+	r.spray(ctx, wanCandidates(offerCands), off.Token, r.peerRelayWindow())
+	for _, c := range orderCandidates(offerCands) {
+		timeout, ok := peerRelayTargetTimeout(r.srflx, offerCands, c)
 		if !ok {
 			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 			continue

@@ -399,12 +399,13 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	if allowEarly && cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
-				lan := lanHostCandidates(e.Candidates)
-				wanDirect := wanDirectCandidates(e.Candidates)
+				eCands := synthesizeNAT64Candidates(ctx, e.Candidates)
+				lan := lanHostCandidates(eCands)
+				wanDirect := wanDirectCandidates(eCands)
 				var wanPunch []proto.Candidate
 				wanUsable := srflx != nil || symmetric
 				if wanUsable {
-					wanPunch = filterHairpinCandidates(wanPunchCandidates(e.Candidates), srflx, r.noHairpin.Load())
+					wanPunch = filterHairpinCandidates(wanPunchCandidates(eCands), srflx, r.noHairpin.Load())
 				}
 				all := dedupeCandidates(append(append(append([]proto.Candidate{}, lan...), wanDirect...), wanPunch...))
 				if len(all) > 0 {

@@ -34,7 +34,9 @@ package mdns
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
+	"net"
 	"net/netip"
 	"sync"
 	"time"
@@ -81,13 +83,23 @@ type peerKey struct {
 	peerTag   string
 }
 
+type readerGroup struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // Service runs mDNS advertisement (when Advertise is true) and passive peer
 // discovery over one or more multicast Transports.
 type Service struct {
-	cfg        Config
-	transports []Transport
+	cfg              Config
+	customTransports bool
 
+	reloadMu    sync.Mutex
 	mu          sync.Mutex
+	transports  []Transport
+	runCtx      context.Context
+	readers     *readerGroup
+	isClosed    bool
 	self        Peer
 	hasSelf     bool
 	lastSent    time.Time
@@ -118,8 +130,9 @@ func New(cfg Config) (*Service, error) {
 	if cfg.ResponseJitter == 0 {
 		cfg.ResponseJitter = defaultResponseJitter
 	}
-	trs := cfg.Transports
-	if len(trs) == 0 {
+	trs := append([]Transport(nil), cfg.Transports...)
+	custom := len(trs) > 0
+	if !custom {
 		var err error
 		trs, err = ListenMulticast()
 		if err != nil {
@@ -127,13 +140,14 @@ func New(cfg Config) (*Service, error) {
 		}
 	}
 	return &Service{
-		cfg:         cfg,
-		transports:  trs,
-		peers:       map[peerKey]cachedPeer{},
-		waiters:     map[peerKey][]chan Peer{},
-		announceNow: make(chan struct{}, 1),
-		queryHit:    make(chan struct{}, 1),
-		closed:      make(chan struct{}),
+		cfg:              cfg,
+		customTransports: custom,
+		transports:       trs,
+		peers:            map[peerKey]cachedPeer{},
+		waiters:          map[peerKey][]chan Peer{},
+		announceNow:      make(chan struct{}, 1),
+		queryHit:         make(chan struct{}, 1),
+		closed:           make(chan struct{}),
 	}, nil
 }
 
@@ -176,21 +190,41 @@ func (s *Service) SetSelf(p Peer) {
 	}
 }
 
-// Run runs the multicast receive loops and (when Advertise is true) the
-// adaptive announcement loop until ctx is cancelled or Close is called.
-func (s *Service) Run(ctx context.Context) {
+func (s *Service) startReaders(parent context.Context, trs []Transport) *readerGroup {
+	rctx, rcancel := context.WithCancel(parent)
+	done := make(chan struct{})
 	var wg sync.WaitGroup
-	for _, tr := range s.transports {
+	for _, tr := range trs {
 		wg.Add(1)
 		go func(tr Transport) {
 			defer wg.Done()
-			s.readLoop(ctx, tr)
+			s.readLoop(rctx, tr)
 		}(tr)
 	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return &readerGroup{cancel: rcancel, done: done}
+}
+
+// Run runs the multicast receive loops and (when Advertise is true) the
+// adaptive announcement loop until ctx is cancelled or Close is called.
+func (s *Service) Run(ctx context.Context) {
+	s.reloadMu.Lock()
+	s.mu.Lock()
+	if !s.isClosed {
+		s.runCtx = ctx
+		s.readers = s.startReaders(ctx, s.transports)
+	}
+	s.mu.Unlock()
+	s.reloadMu.Unlock()
+
+	var announceWG sync.WaitGroup
 	if s.cfg.Advertise {
-		wg.Add(1)
+		announceWG.Add(1)
 		go func() {
-			defer wg.Done()
+			defer announceWG.Done()
 			s.announceLoop(ctx)
 		}()
 	}
@@ -199,13 +233,81 @@ func (s *Service) Run(ctx context.Context) {
 	case <-s.closed:
 	}
 	_ = s.Close()
-	wg.Wait()
+	announceWG.Wait()
+}
+
+// Reload re-opens multicast sockets across the current active LAN interfaces
+// (via ListenMulticast) and swaps them into the running Service. When custom
+// Transports were injected via Config.Transports, Reload is a no-op.
+func (s *Service) Reload() error {
+	if s.customTransports {
+		return nil
+	}
+	trs, err := ListenMulticast()
+	if err != nil {
+		return err
+	}
+	return s.ReloadTransports(trs)
+}
+
+// ReloadTransports cleanly swaps the Service's active multicast transports,
+// stopping old reader goroutines, starting new reader goroutines for
+// newTransports, and triggering an immediate re-announcement when Advertise is
+// enabled.
+func (s *Service) ReloadTransports(newTransports []Transport) error {
+	if len(newTransports) == 0 {
+		return errors.New("mdns: reload requires at least one transport")
+	}
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
+	s.mu.Lock()
+	if s.isClosed {
+		s.mu.Unlock()
+		for _, tr := range newTransports {
+			_ = tr.Close()
+		}
+		return net.ErrClosed
+	}
+	oldTransports := s.transports
+	oldReaders := s.readers
+	next := append([]Transport(nil), newTransports...)
+	s.transports = next
+	if s.runCtx != nil {
+		s.readers = s.startReaders(s.runCtx, next)
+	}
+	s.mu.Unlock()
+
+	if oldReaders != nil {
+		oldReaders.cancel()
+	}
+	for _, tr := range oldTransports {
+		_ = tr.Close()
+	}
+	if oldReaders != nil {
+		<-oldReaders.done
+	}
+
+	if s.cfg.Advertise {
+		select {
+		case s.announceNow <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (s *Service) snapshotTransports() []Transport {
+	s.mu.Lock()
+	trs := append([]Transport(nil), s.transports...)
+	s.mu.Unlock()
+	return trs
 }
 
 // Query sends a single mDNS PTR query for _tunn._udp.local. on all transports.
 func (s *Service) Query() {
 	pkt := EncodeQuery(ServiceType)
-	for _, tr := range s.transports {
+	for _, tr := range s.snapshotTransports() {
 		_, _ = tr.WriteTo(pkt, tr.GroupAddr())
 	}
 }
@@ -286,6 +388,7 @@ func (s *Service) Peers(roomToken string) []Peer {
 // all transports. Idempotent.
 func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
+		s.reloadMu.Lock()
 		s.mu.Lock()
 		var goodbye *Peer
 		if s.hasSelf && s.cfg.Advertise {
@@ -293,13 +396,29 @@ func (s *Service) Close() error {
 			g.TTL = 0
 			goodbye = &g
 		}
+		s.isClosed = true
+		trs := s.transports
+		rg := s.readers
 		s.mu.Unlock()
+
 		if goodbye != nil {
-			s.sendPeer(*goodbye, true)
+			pkt, err := EncodeResponse(*goodbye)
+			if err == nil {
+				for _, tr := range trs {
+					_, _ = tr.WriteTo(pkt, tr.GroupAddr())
+				}
+			}
 		}
 		close(s.closed)
-		for _, tr := range s.transports {
+		if rg != nil {
+			rg.cancel()
+		}
+		for _, tr := range trs {
 			_ = tr.Close()
+		}
+		s.reloadMu.Unlock()
+		if rg != nil {
+			<-rg.done
 		}
 	})
 	return nil
@@ -463,7 +582,7 @@ func (s *Service) sendPeer(p Peer, _ bool) {
 	if err != nil {
 		return
 	}
-	for _, tr := range s.transports {
+	for _, tr := range s.snapshotTransports() {
 		_, _ = tr.WriteTo(pkt, tr.GroupAddr())
 	}
 }

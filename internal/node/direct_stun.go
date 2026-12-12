@@ -246,7 +246,7 @@ func (d *directLink) networkChanged(ctx context.Context) {
 		d.refreshStun(ctx, false)
 	}
 	d.publish()
-	d.refreshMDNS()
+	d.reloadMDNS()
 	d.refreshStatus()
 }
 

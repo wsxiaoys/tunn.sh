@@ -338,6 +338,76 @@ func dedupeCandidates(cands []proto.Candidate) []proto.Candidate {
 	return out
 }
 
+// synthesizeNAT64Candidates appends RFC 6052 NAT64-synthesized IPv6 candidates
+// for remote public IPv4 candidates when the local host has no IPv4 route and
+// RFC 7050 discovered a NAT64 prefix. On dual-stack hosts (or when no NAT64
+// prefix is available) it returns cands unchanged with no allocations.
+//
+// Only globally routable public IPv4 addresses are synthesized (loopback,
+// link-local, RFC1918 private, and CGNAT 100.64/10 are skipped since NAT64
+// gateways only route public IPv4). Candidate metadata (Type, Port, Priority,
+// etc.) is preserved and duplicates against existing IPv6 candidates are
+// omitted.
+func synthesizeNAT64Candidates(ctx context.Context, cands []proto.Candidate) []proto.Candidate {
+	if len(cands) == 0 {
+		return cands
+	}
+	pfx, ok := netiface.NAT64(ctx)
+	if !ok {
+		return cands
+	}
+	return synthesizeCandidatesWithPrefix(cands, pfx)
+}
+
+func synthesizeCandidatesWithPrefix(cands []proto.Candidate, pfx netiface.NAT64Prefix) []proto.Candidate {
+	if len(cands) == 0 || !pfx.IsValid() {
+		return cands
+	}
+	type candKey struct {
+		host string
+		port int
+	}
+	seen := make(map[candKey]struct{}, len(cands))
+	for _, c := range cands {
+		h := c.Host
+		if ip, err := netip.ParseAddr(h); err == nil {
+			h = ip.Unmap().String()
+		}
+		seen[candKey{host: h, port: c.Port}] = struct{}{}
+	}
+	var added []proto.Candidate
+	for _, c := range cands {
+		ip, err := netip.ParseAddr(c.Host)
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.Is4() || !netiface.IsPublic(ip) {
+			continue
+		}
+		v6, ok := pfx.Synthesize(ip)
+		if !ok {
+			continue
+		}
+		h := v6.String()
+		k := candKey{host: h, port: c.Port}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		synth := c
+		synth.Host = h
+		added = append(added, synth)
+	}
+	if len(added) == 0 {
+		return cands
+	}
+	out := make([]proto.Candidate, 0, len(cands)+len(added))
+	out = append(out, cands...)
+	out = append(out, added...)
+	return out
+}
+
 // orderCandidates deduplicates by (Host, Port) and sorts candidates so local
 // (same-subnet/loopback) addresses come first, then public unicast addresses,
 // then other private addresses, then unparseable hosts.
