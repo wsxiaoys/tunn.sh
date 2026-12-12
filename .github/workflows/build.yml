@@ -199,7 +199,7 @@ jobs:
         run: go vet ./cmd/tunn
       - name: go test (windows caller packages)
         shell: pwsh
-        run: go test -v -count=1 ./internal/netwin ./internal/ssh443 ./internal/sshconfig ./internal/skill ./internal/selfupdate ./internal/usersvc ./internal/sysproxy ./internal/webproxy ./cmd/tunn
+        run: go test -v -count=1 ./internal/netmon ./internal/netwin ./internal/ssh443 ./internal/sshconfig ./internal/skill ./internal/selfupdate ./internal/usersvc ./internal/sysproxy ./internal/webproxy ./cmd/tunn
       - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
         shell: pwsh
         run: go test -v -count=1 ./internal/server -run 'TestWindowsPS1|TestParseClientName|TestDialSnippetPS1|TestCmdSkill'
@@ -286,6 +286,8 @@ jobs:
           cache-dependency-path: web/app/package-lock.json
       - name: syntax check public/app/app.js
         run: node --check public/app/app.js
+      - name: web app unit tests
+        run: npm test
       - name: install web app dependencies
         run: npm ci --no-audit --no-fund
       - name: dry-run wrangler deploy
