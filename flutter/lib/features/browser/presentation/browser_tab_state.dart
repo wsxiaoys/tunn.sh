@@ -6,6 +6,7 @@ import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_tab.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/terminal/domain/dev_preview_view_pool.dart';
 
 /// Open-tab, active-tab, and session-persistence state for the room Browser.
 ///
@@ -16,6 +17,7 @@ class BrowserTabState extends ChangeNotifier {
     BrowserWebViewDriver Function()? createDriver,
     BrowserStorage? storage,
     Iterable<String> Function()? knownNodeNames,
+    this._devPreviewViews,
   }) : _createDriver = createDriver ?? NativeBrowserController.new,
        _storage = storage,
        _knownNodeNames = knownNodeNames ?? _emptyNodeNames;
@@ -25,6 +27,10 @@ class BrowserTabState extends ChangeNotifier {
   final BrowserWebViewDriver Function() _createDriver;
   final BrowserStorage? _storage;
   final Iterable<String> Function() _knownNodeNames;
+  final DevPreviewViewPool? _devPreviewViews;
+
+  /// The global keep-alive pool for in-terminal Dev Preview views, if wired.
+  DevPreviewViewPool? get devPreviewViews => _devPreviewViews;
 
   final List<BrowserTab> _tabs = <BrowserTab>[];
   final Map<String, BrowserTab> _ephemeralTabs = <String, BrowserTab>{};
@@ -231,6 +237,7 @@ class BrowserTabState extends ChangeNotifier {
       return;
     }
     tab.dispose();
+    await _devPreviewViews?.release(id);
   }
 
   /// Opens a new tab. When [url] is given it is normalized (bare room node
@@ -395,6 +402,9 @@ class BrowserTabState extends ChangeNotifier {
     }
     for (final tab in ephemeralTabs) {
       tab.dispose();
+    }
+    if (includeEphemeral) {
+      await _devPreviewViews?.releaseAll();
     }
   }
 

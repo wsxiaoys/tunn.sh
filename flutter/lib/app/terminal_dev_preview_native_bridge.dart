@@ -69,6 +69,7 @@ class TerminalDevPreviewNativeBridge
   String? _lastReportedUrl;
   String? _pendingUrl;
   bool _disposed = false;
+  bool _controllerDisposed = false;
 
   @override
   String? get tabId => _tab?.id;
@@ -199,6 +200,7 @@ class TerminalDevPreviewNativeBridge
       proxyUser: endpoint?.user ?? '',
       proxyPass: endpoint?.password ?? '',
       initialUrl: initialUrl.isEmpty ? null : initialUrl,
+      tabId: _tab?.id,
       isIOS: _isIOS,
       isAndroid: _isAndroid,
     );
@@ -272,14 +274,15 @@ class TerminalDevPreviewNativeBridge
     _driver.navigation.removeListener(_handleNavigationChanged);
     _endpointListenable?.removeListener(_handleEndpointListenableChanged);
     _proxyState.dispose();
-    if (_ownsController) {
-      _nativeController?.dispose();
-    }
   }
 
   @override
   Future<void> close() async {
     await dispose();
+    if (_ownsController && !_controllerDisposed) {
+      _controllerDisposed = true;
+      _nativeController?.dispose();
+    }
     final workspace = _workspace;
     final tab = _tab;
     if (workspace != null && tab != null) {

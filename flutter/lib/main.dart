@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/app/dev_preview_view_pool_channel.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
@@ -57,6 +58,7 @@ import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dar
 import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
 import 'package:tunn_app/features/terminal/data/native_network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
+import 'package:tunn_app/features/terminal/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -190,10 +192,20 @@ void main() {
   final BrowserStorage browserStorage = BrowserStorageRepository(kvStore);
   final InboxRepository inboxRepository = KvInboxRepository(kvStore);
 
+  late final DevPreviewViewPool devPreviewViewPool;
+  final devPreviewViewPoolChannel = DevPreviewViewPoolChannel(
+    onViewDead: (tabId) => devPreviewViewPool.markViewDead(tabId),
+  );
+  devPreviewViewPool = DevPreviewViewPool(
+    releaseView: devPreviewViewPoolChannel.releaseView,
+    releaseAllViews: devPreviewViewPoolChannel.releaseAllViews,
+  );
+
   late final SocksSyncCoordinator socksSyncCoordinator;
   final browserWorkspace = BrowserWorkspaceController(
     startProxy: () => socksSyncCoordinator.ensureProxy(),
     storage: browserStorage,
+    devPreviewViews: devPreviewViewPool,
   );
   socksSyncCoordinator = SocksSyncCoordinator(
     roomController: roomController,

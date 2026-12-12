@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
+import 'package:tunn_app/app/dev_preview_view_pool_channel.dart';
 import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
@@ -54,6 +55,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
+import 'package:tunn_app/features/terminal/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -280,13 +282,31 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         disposeOwned: (store) => store.dispose(),
       );
 
+  DevPreviewViewPoolChannel? _ownedDevPreviewPoolChannel;
+
   late final _OwnedSlot<BrowserWorkspaceController> _browserWorkspaceSlot =
       _OwnedSlot<BrowserWorkspaceController>(
-        create: () => BrowserWorkspaceController(
-          startProxy: () => _socksSyncCoordinator.ensureProxy(),
-          storage: widget.browserStorage,
-        ),
-        disposeOwned: (workspace) => workspace.dispose(),
+        create: () {
+          late final DevPreviewViewPool pool;
+          final channel = DevPreviewViewPoolChannel(
+            onViewDead: (tabId) => pool.markViewDead(tabId),
+          );
+          pool = DevPreviewViewPool(
+            releaseView: channel.releaseView,
+            releaseAllViews: channel.releaseAllViews,
+          );
+          _ownedDevPreviewPoolChannel = channel;
+          return BrowserWorkspaceController(
+            startProxy: () => _socksSyncCoordinator.ensureProxy(),
+            storage: widget.browserStorage,
+            devPreviewViews: pool,
+          );
+        },
+        disposeOwned: (workspace) {
+          workspace.dispose();
+          _ownedDevPreviewPoolChannel?.dispose();
+          _ownedDevPreviewPoolChannel = null;
+        },
       );
 
   late final _OwnedSlot<SocksSyncCoordinator> _socksSyncSlot =
@@ -1252,6 +1272,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           ensureProxy: _socksSyncCoordinator.ensureProxy,
           endpointListenable: _socksSyncCoordinator.endpointListenable,
         ),
+        devPreviewViewPool: _browserWorkspace.devPreviewViews,
         blockedTargets: _blockedTargets,
         onSelectBlockedTarget: _onSelectBlockedTarget,
         screenshotEvents:

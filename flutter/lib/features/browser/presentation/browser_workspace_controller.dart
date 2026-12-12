@@ -10,6 +10,7 @@ import 'package:tunn_app/features/browser/presentation/browser_tab.dart';
 import 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/terminal/domain/dev_preview_view_pool.dart';
 
 export 'package:tunn_app/features/browser/presentation/browser_library_state.dart';
 export 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
@@ -37,6 +38,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
     required Future<TunnSocksEndpoint> Function() startProxy,
     BrowserWebViewDriver Function()? createDriver,
     BrowserStorage? storage,
+    DevPreviewViewPool? devPreviewViews,
   }) {
     final proxyState = BrowserProxyState(startProxy: startProxy);
     final libraryState = BrowserLibraryState(storage: storage);
@@ -44,6 +46,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
       createDriver: createDriver,
       storage: storage,
       knownNodeNames: () => libraryState.knownNodeNames,
+      devPreviewViews: devPreviewViews,
     );
     return BrowserWorkspaceController._(
       storage: storage,
@@ -85,6 +88,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   /// Whether this workspace has been disposed.
   bool get isDisposed => _disposed;
+
+  /// The global keep-alive pool for in-terminal Dev Preview views, if wired.
+  DevPreviewViewPool? get devPreviewViews => tabState.devPreviewViews;
 
   /// The open tabs, in order.
   List<BrowserTab> get tabs => tabState.tabs;

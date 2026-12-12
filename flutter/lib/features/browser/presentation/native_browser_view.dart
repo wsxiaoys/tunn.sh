@@ -536,6 +536,7 @@ class NativeBrowserView extends StatelessWidget {
     required this.proxyUser,
     required this.proxyPass,
     this.initialUrl,
+    this.tabId,
     this.isIOS,
     this.isAndroid,
   });
@@ -559,6 +560,11 @@ class NativeBrowserView extends StatelessWidget {
   /// null to leave the view blank.
   final String? initialUrl;
 
+  /// Stable tab identifier for a pooled Dev Preview view, forwarded to native
+  /// `creationParams` under `'tabId'`. Omitted when null or empty so plain
+  /// browser tabs continue using their per-mount platform view id.
+  final String? tabId;
+
   /// Test-only overrides of the host platform checks; null means "ask [Platform]".
   final bool? isIOS;
   final bool? isAndroid;
@@ -568,12 +574,14 @@ class NativeBrowserView extends StatelessWidget {
     final ios = isIOS ?? Platform.isIOS;
     final android = isAndroid ?? Platform.isAndroid;
     if (ios || android) {
+      final stableTabId = tabId;
       final params = <String, Object?>{
         'proxyHost': proxyHost,
         'proxyPort': proxyPort,
         'proxyUser': proxyUser,
         'proxyPass': proxyPass,
         if (initialUrl != null) 'initialUrl': initialUrl,
+        if (stableTabId != null && stableTabId.isNotEmpty) 'tabId': stableTabId,
       };
       if (ios) {
         return UiKitView(
