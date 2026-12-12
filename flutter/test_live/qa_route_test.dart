@@ -83,7 +83,14 @@ void main() {
             r'j=$((j+1)); done; sleep 0.02; i=$((i+1)); done'
             '\n',
           );
-          await Future<void>.delayed(const Duration(milliseconds: 100));
+          await qaWaitUntil(
+            () =>
+                harness.disconnectCount > 0 ||
+                !session.isConnected ||
+                activeScreenText(session.terminal).contains('LOAD-'),
+            timeout: const Duration(seconds: 5),
+            description: 'LOAD- stream actively emitting before UDP blackhole',
+          );
 
           final roamDeadline = DateTime.now().add(const Duration(seconds: 15));
           await qaPostFaultJson(
@@ -91,16 +98,32 @@ void main() {
             '/udp/blackhole',
             <String, Object?>{'mode': 'existing_flows'},
           );
+
+          // Wait until at least one packet hits the blackholed flow before
+          // calling probeLink(); on clean networks active migration can switch
+          // UDP ports in ~3ms while the shell loop is between bursts.
+          Map<String, dynamic> udpAfter = udpBefore;
+          final dropDeadline = DateTime.now().add(const Duration(seconds: 5));
+          while (DateTime.now().isBefore(dropDeadline) &&
+              DateTime.now().isBefore(roamDeadline)) {
+            if (harness.disconnectCount > 0 || !session.isConnected) {
+              break;
+            }
+            udpAfter = await qaGetFaultJson(env.faultCtrlUrl, '/udp/status');
+            if (qaUdpDroppedTotal(udpAfter) > droppedBefore) {
+              break;
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          }
+
           session.probeLink();
 
-          Map<String, dynamic> udpAfter = udpBefore;
           while (DateTime.now().isBefore(roamDeadline)) {
             if (harness.disconnectCount > 0 || !session.isConnected) {
               break;
             }
             udpAfter = await qaGetFaultJson(env.faultCtrlUrl, '/udp/status');
             if (qaUdpTotalFlows(udpAfter) > flowsBefore &&
-                qaUdpDroppedTotal(udpAfter) > droppedBefore &&
                 session.isConnected &&
                 !session.isCtrlDegraded) {
               break;

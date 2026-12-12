@@ -65,15 +65,20 @@ void main() {
         expect(sessionA.tunnelRoute?.kind, TunnelRouteKind.relay);
         expect(sessionB.tunnelRoute?.kind, TunnelRouteKind.relay);
 
-        // 1. Both sessions carry live PTY traffic concurrently over shared RelayPool.
-        sessionA.sendText(qaEchoMarker('POOL_A_1'));
-        sessionB.sendText(qaEchoMarker('POOL_B_1'));
-        await qaWaitUntil(
-          () =>
-              qaVtHasMarker(activeScreenText(sessionA.terminal), 'POOL_A_1') &&
-              qaVtHasMarker(activeScreenText(sessionB.terminal), 'POOL_B_1'),
+        // 1. Both sessions stay concurrently open on the shared RelayPool;
+        // serialize echo checks because qa-node and qa-node-wan share the same
+        // isolated muxer PTY.
+        await qaEchoAndWait(
+          harnessA,
+          'POOL_A_1',
           timeout: const Duration(seconds: 15),
-          description: 'POOL_A_1 and POOL_B_1 on concurrent pooled relay sessions',
+          description: 'POOL_A_1 on pooled relay session A',
+        );
+        await qaEchoAndWait(
+          harnessB,
+          'POOL_B_1',
+          timeout: const Duration(seconds: 15),
+          description: 'POOL_B_1 on pooled relay session B',
         );
 
         // 2. Drop the shared client->relay TCP connection; both sessions must
@@ -96,20 +101,17 @@ void main() {
           timeout: const Duration(seconds: 25),
           description: 'both pooled sessions healthy after shared TCP drop',
         );
-        sessionA.sendText(qaEchoMarker('POOL_A_AFTER_DROP'));
-        sessionB.sendText(qaEchoMarker('POOL_B_AFTER_DROP'));
-        await qaWaitUntil(
-          () =>
-              qaVtHasMarker(
-                activeScreenText(sessionA.terminal),
-                'POOL_A_AFTER_DROP',
-              ) &&
-              qaVtHasMarker(
-                activeScreenText(sessionB.terminal),
-                'POOL_B_AFTER_DROP',
-              ),
+        await qaEchoAndWait(
+          harnessA,
+          'POOL_A_AFTER_DROP',
           timeout: const Duration(seconds: 20),
-          description: 'both sessions responsive after shared TCP drop',
+          description: 'session A responsive after shared TCP drop',
+        );
+        await qaEchoAndWait(
+          harnessB,
+          'POOL_B_AFTER_DROP',
+          timeout: const Duration(seconds: 20),
+          description: 'session B responsive after shared TCP drop',
         );
 
         // 3. Sever ONLY qa-node's node->relay link so sessionA enters backoff
@@ -252,6 +254,12 @@ void main() {
         expect(session.isCtrlDegraded, isFalse);
 
         final tabAId = (session.activeTab ?? session.tabs.first).id;
+        await qaEchoAndWait(
+          harness,
+          'THROTTLE_TABA_PRE',
+          timeout: const Duration(seconds: 15),
+          description: 'THROTTLE_TABA_PRE on tabA before throttle',
+        );
 
         // Open a temp tab (tabB) to absorb the ~64 KiB stream.
         expect(
@@ -339,11 +347,18 @@ void main() {
           reason: 'selectTab(tabA) under throttle must succeed',
         );
         await qaWaitUntil(
-          () => session.activeTab?.id == tabAId,
-          timeout: const Duration(seconds: 15),
-          description: 'switched back to tabA under throttle',
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.activeTab?.id == tabAId &&
+                  qaVtHasMarker(
+                    activeScreenText(session.terminal),
+                    'THROTTLE_TABA_PRE',
+                  )),
+          timeout: const Duration(seconds: 25),
+          description: 'switched back to tabA with screen replayed under throttle',
         );
-        await Future<void>.delayed(const Duration(milliseconds: 200));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
 
         session.sendText(qaEchoMarker('THROTTLE_END_OK'));
         await qaWaitUntil(

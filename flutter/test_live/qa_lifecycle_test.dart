@@ -616,6 +616,12 @@ void main() {
             reason: 'inflight-tab-op-during-roam must start on direct',
           );
           final tabAId = (session.activeTab ?? session.tabs.first).id;
+          await qaEchoAndWait(
+            harness,
+            'INFLIGHT_TABA_PRE',
+            timeout: const Duration(seconds: 15),
+            description: 'INFLIGHT_TABA_PRE on tabA before newTab()',
+          );
 
           // Phase 1: Fire newTab() and immediately inject UDP existing_flows
           // blackhole + probeLink() while the RPC is in flight.
@@ -644,18 +650,24 @@ void main() {
           );
 
           await qaWaitUntil(
-            () =>
-                harness.disconnectCount > 0 ||
-                !session.isConnected ||
-                (session.tabs.length == 2 &&
-                    session.activeTab != null &&
-                    session.tabs.every(
-                      (t) => !TerminalSessionController.isPendingTabId(t.id),
-                    )),
+            () {
+              if (harness.disconnectCount > 0 || !session.isConnected) {
+                return true;
+              }
+              final screen = activeScreenText(session.terminal);
+              return session.tabs.length == 2 &&
+                  session.activeTab != null &&
+                  session.tabs.every(
+                    (t) => !TerminalSessionController.isPendingTabId(t.id),
+                  ) &&
+                  screen.trim().isNotEmpty &&
+                  !screen.contains('INFLIGHT_TABA_PRE');
+            },
             timeout: const Duration(seconds: 20),
             description:
-                'settled 2 non-pending tabs after in-flight newTab during UDP roam',
+                'settled 2 non-pending tabs with tabB painted after in-flight newTab during UDP roam',
           );
+          await Future<void>.delayed(const Duration(milliseconds: 300));
           final tabBId = session.tabs.firstWhere((t) => t.id != tabAId).id;
           harness.registerCleanupTab(tabBId);
           expect(harness.disconnectCount, 0);
@@ -687,11 +699,16 @@ void main() {
                     !session.isCtrlDegraded &&
                     session.tabs.every(
                       (t) => !TerminalSessionController.isPendingTabId(t.id),
+                    ) &&
+                    qaVtHasMarker(
+                      activeScreenText(session.terminal),
+                      'INFLIGHT_TABA_PRE',
                     )),
             timeout: const Duration(seconds: 25),
-            description: 'failover to relay with settled active tabA',
+            description:
+                'failover to relay with settled active tabA and tabA screen replayed',
           );
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+          await Future<void>.delayed(const Duration(milliseconds: 300));
 
           await qaEchoAndWait(
             harness,

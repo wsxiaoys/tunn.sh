@@ -96,8 +96,11 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		s.mu.Lock()
 		ps := s.proto
 		s.proto = nil
+		s.protoReady = false
 		s.protoSwitch = nil
 		s.protoCancel = nil
+		s.protoDone = true
+		s.broadcastInputLocked()
 		s.mu.Unlock()
 		if ps != nil {
 			_ = ps.Close()
@@ -105,16 +108,35 @@ func (s *session) runProto(src muxer.ProtoSource) {
 	}()
 
 	// Single reader goroutine for client keystrokes -> active protoStream.
+	// Hold keystrokes across transient retarget windows (while a previous
+	// stream is closing and the next stream is opening) so typing immediately
+	// after tabAction returns ok is never silently dropped.
 	go func() {
 		buf := make([]byte, 4096)
 		for {
 			n, err := s.ch.Read(buf)
 			if n > 0 {
-				s.mu.Lock()
-				ps := s.proto
-				s.mu.Unlock()
-				if ps != nil {
-					_, _ = ps.Write(buf[:n])
+				data := buf[:n]
+				for {
+					s.mu.Lock()
+					for (s.proto == nil || !s.protoReady || len(switchCh) > 0) && !s.hangingUp && !s.protoDone {
+						s.inputCondLocked().Wait()
+					}
+					ps := s.proto
+					done := s.hangingUp || s.protoDone
+					s.mu.Unlock()
+					if done || ps == nil {
+						break
+					}
+					if _, werr := ps.Write(data); werr != nil {
+						s.mu.Lock()
+						retargeted := (s.proto != ps || !s.protoReady || len(switchCh) > 0) && !s.hangingUp && !s.protoDone
+						s.mu.Unlock()
+						if retargeted {
+							continue
+						}
+					}
+					break
 				}
 			}
 			if err != nil {
@@ -203,6 +225,7 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		}
 		initialFallbackPending = false
 		s.proto = stream
+		s.protoReady = false
 		if u, ok := stream.(muxer.ProtoUnit); ok {
 			if resolved := u.UnitID(); resolved != "" {
 				unit = resolved
@@ -294,11 +317,22 @@ func (s *session) runProto(src muxer.ProtoSource) {
 			}
 		}
 
+		// Publish the stream for client keystrokes only after Replay() and
+		// preamble emission have completed so keystrokes never race with
+		// rexStream.Replay's liveBuf drain and lose their output.
+		s.mu.Lock()
+		if s.proto == stream && !s.hangingUp && len(switchCh) == 0 {
+			s.protoReady = true
+			s.broadcastInputLocked()
+		}
+		s.mu.Unlock()
+
 		_, copyErr := io.Copy(s.ch, stream)
 
 		s.mu.Lock()
 		if s.proto == stream {
 			s.proto = nil
+			s.protoReady = false
 		}
 		s.mu.Unlock()
 		_ = stream.Close()

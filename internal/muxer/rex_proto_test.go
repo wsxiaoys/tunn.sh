@@ -1393,6 +1393,91 @@ func TestRexStreamReplayDeduplication(t *testing.T) {
 	}
 }
 
+func TestRexHasVisibleText(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"empty", "", false},
+		{"whitespace_only", "   \r\n\t ", false},
+		{"csi_and_cursor_only", "\x1b[?25h\x1b[0m\x1b[1;1H\r\n", false},
+		{"osc_and_apc_only", "\x1b]0;shell\x07\x1b_GHOSTSNP\x1b\\\x1b(B", false},
+		{"prompt_after_csi", "\x1b[0m\x1b[1;1H$ ", true},
+		{"plain_text", "hello", true},
+	}
+	for _, tc := range cases {
+		if got := rexHasVisibleText([]byte(tc.in)); got != tc.want {
+			t.Errorf("%s: rexHasVisibleText(%q) = %v, want %v", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRexStreamReplayPreservesLiveBufWhenSnapshotBlank(t *testing.T) {
+	t.Parallel()
+	fs := newFakeRexServer(t)
+	fs.AddSession(&muxertest.FakeRexSession{
+		SessionID: "session:1",
+		Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "shell", FormatVT: "\x1b[?25h\x1b[0m\x1b[1;1H"}},
+	})
+
+	const testNonce uint64 = 123456789
+	fs.SetDataHandler(func(c *websocket.Conn) {
+		ctx := context.Background()
+		if _, _, err := c.Read(ctx); err != nil {
+			return
+		}
+		_ = c.Write(ctx, websocket.MessageBinary, rexWelcomeFrame(testNonce))
+		initAPC := "\x1b_rex1;123456789;{\"type\":\"resize\",\"cols\":80,\"rows\":24,\"owner\":null}\x1b\\"
+		_ = c.Write(ctx, websocket.MessageBinary, rexFinishSnapshot([]byte(initAPC+"user@host:~$ ")...))
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
+	if err != nil {
+		t.Fatalf("openRexStream: %v", err)
+	}
+	defer stream.Close()
+
+	select {
+	case <-stream.initDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initDone did not close after GHOSTSNP FINISH + resize APC")
+	}
+
+	// Wait until the initial prompt has landed in liveBuf before Replay runs.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stream.bufMu.Lock()
+		n := len(stream.liveBuf)
+		stream.bufMu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if _, err := stream.Replay(ctx); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+
+	buf := make([]byte, 128)
+	n, err := stream.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if got := string(buf[:n]); got != "user@host:~$ " {
+		t.Fatalf("Read after blank Replay = %q, want %q", got, "user@host:~$ ")
+	}
+}
+
 // TestRexStreamChunkedWrite verifies large UTF-8 + control-byte inputs are
 // split into safe JSON-encoded chunks without splitting multi-byte runes.
 func TestRexStreamChunkedWrite(t *testing.T) {
