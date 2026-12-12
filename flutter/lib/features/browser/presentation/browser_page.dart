@@ -104,17 +104,6 @@ class _BrowserPageState extends State<BrowserPage>
   /// attached while the display is showing.
   bool _addressEditing = false;
 
-  /// The status we last rebuilt for. Navigation events must not rebuild the
-  /// platform view (which would recreate the native web view), so only a
-  /// status change — which swaps the body between spinner / placeholder /
-  /// web view — triggers a setState here.
-  late BrowserProxyStatus _status = widget.workspace.status;
-
-  /// The standalone (fullscreen) state the Scaffold was last built for: the
-  /// Scaffold no longer sits inside a workspace listener, so a tab entering or
-  /// leaving fullscreen has to rebuild it explicitly.
-  late bool _standalone = _standaloneActive;
-
   bool _initialHandled = false;
 
   /// Whether the inline find-in-page bar is showing, and which tab it belongs
@@ -152,7 +141,7 @@ class _BrowserPageState extends State<BrowserPage>
   /// Whether this page has ever observed at least one open tab, so closing the
   /// last tab automatically returns to the Browser Hub while directly mounting
   /// an empty page in tests does not immediately pop.
-  late bool _hadTabs = widget.workspace.hasTabs;
+  bool _hadTabs = false;
 
   /// Guards against duplicate calls to [_exitToHub] while popping back to the
   /// Browser Hub.
@@ -167,7 +156,9 @@ class _BrowserPageState extends State<BrowserPage>
   @override
   void initState() {
     super.initState();
-    widget.workspace.addListener(_onWorkspaceChanged);
+    _hadTabs = widget.workspace.hasTabs;
+    widget.workspace.proxyState.addListener(_onProxyChanged);
+    widget.workspace.tabState.addListener(_onTabsChanged);
     widget.roomController.addListener(_syncNodes);
     _addressFocus.addListener(_onAddressFocusChanged);
     _addressController.addListener(_onAddressTextChanged);
@@ -182,7 +173,8 @@ class _BrowserPageState extends State<BrowserPage>
 
   @override
   void dispose() {
-    widget.workspace.removeListener(_onWorkspaceChanged);
+    widget.workspace.proxyState.removeListener(_onProxyChanged);
+    widget.workspace.tabState.removeListener(_onTabsChanged);
     widget.roomController.removeListener(_syncNodes);
     _addressFocus.removeListener(_onAddressFocusChanged);
     _addressController.removeListener(_onAddressTextChanged);
@@ -296,7 +288,11 @@ class _BrowserPageState extends State<BrowserPage>
     }
   }
 
-  void _onWorkspaceChanged() {
+  void _onProxyChanged() {
+    _syncChrome();
+  }
+
+  void _onTabsChanged() {
     if (widget.workspace.hasTabs) {
       _hadTabs = true;
     }
@@ -315,19 +311,6 @@ class _BrowserPageState extends State<BrowserPage>
     // different page.
     if (_findVisible && widget.workspace.activeTab != _findTab) {
       _hideFindBar();
-    }
-    if (widget.workspace.status != _status) {
-      _status = widget.workspace.status;
-      if (mounted) {
-        setState(() {});
-      }
-    }
-    final standalone = _standaloneActive;
-    if (standalone != _standalone) {
-      _standalone = standalone;
-      if (mounted) {
-        setState(() {});
-      }
     }
     _syncChrome();
     if (_hadTabs && widget.workspace.tabs.isEmpty && mounted) {
@@ -503,41 +486,47 @@ class _BrowserPageState extends State<BrowserPage>
   /// sits beneath the list (and over the page body), so the dropdown no longer
   /// visually slices the cards underneath; tapping the scrim blurs the bar and
   /// dismisses the overlay.
-  List<Widget> _suggestionOverlay() {
-    if (!_addressEditing) {
-      return const <Widget>[];
-    }
-    final suggestions = browserAddressSuggestions(
-      query: _addressEditedSinceFocus ? _addressController.text : '',
-      bookmarks: widget.workspace.bookmarks,
-      recents: widget.workspace.recentUrls,
-      nodes: widget.workspace.nodes,
+  Widget _suggestionOverlay() {
+    return Positioned.fill(
+      child: ListenableBuilder(
+        listenable: widget.workspace.libraryState,
+        builder: (context, _) {
+          final suggestions = browserAddressSuggestions(
+            query: _addressEditedSinceFocus ? _addressController.text : '',
+            bookmarks: widget.workspace.bookmarks,
+            recents: widget.workspace.recentUrls,
+            nodes: widget.workspace.nodes,
+          );
+          if (suggestions.isEmpty) {
+            return const SizedBox.shrink();
+          }
+          return Stack(
+            children: <Widget>[
+              Positioned.fill(
+                key: const ValueKey('address-suggestions-scrim'),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _endAddressEditing,
+                  child: ColoredBox(
+                    color: Colors.black.withValues(alpha: 0.45),
+                  ),
+                ),
+              ),
+              Positioned(
+                key: const ValueKey('address-suggestions'),
+                left: 0,
+                right: 0,
+                top: 0,
+                child: BrowserAddressSuggestionsList(
+                  suggestions: suggestions,
+                  onSelect: _selectSuggestion,
+                ),
+              ),
+            ],
+          );
+        },
+      ),
     );
-    if (suggestions.isEmpty) {
-      return const <Widget>[];
-    }
-    return <Widget>[
-      Positioned.fill(
-        key: const ValueKey('address-suggestions-scrim'),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: _endAddressEditing,
-          child: ColoredBox(
-            color: Colors.black.withValues(alpha: 0.45),
-          ),
-        ),
-      ),
-      Positioned(
-        key: const ValueKey('address-suggestions'),
-        left: 0,
-        right: 0,
-        top: 0,
-        child: BrowserAddressSuggestionsList(
-          suggestions: suggestions,
-          onSelect: _selectSuggestion,
-        ),
-      ),
-    ];
   }
 
   Future<void> _openTabSwitcher() async {
@@ -684,17 +673,19 @@ class _BrowserPageState extends State<BrowserPage>
   @override
   Widget build(BuildContext context) {
     final workspace = widget.workspace;
-    // Rebuild on every tick of the collapse animation so the reserved height of
-    // the AppBar (and the bottom bar) follows the bars' visible portion.
+    // Rebuild on every tick of the collapse animation or when fullscreen
+    // (standalone) mode toggles, so the reserved height of the AppBar (and the
+    // bottom bar) follows the bars' visible portion.
     return ListenableBuilder(
-      listenable: _chromeController,
+      listenable: Listenable.merge([
+        _chromeController,
+        workspace.tabState.standaloneListenable,
+      ]),
       builder: (context, _) {
         final size = _chromeController.value;
         // A fullscreen (standalone) tab drops only the browser header; the
         // bottom toolbar stays fully shown so the tab is never a dead end.
-        // Mirror the last rendered value so `_onWorkspaceChanged` never sees
-        // a stale `_standalone` after local UI toggles (address bar / find).
-        final standalone = _standalone = _standaloneActive;
+        final standalone = _standaloneActive;
         return Scaffold(
           appBar: standalone
               ? null
@@ -706,7 +697,10 @@ class _BrowserPageState extends State<BrowserPage>
                 children: [
                   Positioned.fill(
                     child: ListenableBuilder(
-                      listenable: workspace,
+                      listenable: Listenable.merge([
+                        workspace.proxyState,
+                        workspace.tabState,
+                      ]),
                       builder: (context, _) => _buildBody(context),
                     ),
                   ),
@@ -730,7 +724,7 @@ class _BrowserPageState extends State<BrowserPage>
           ),
           bottomNavigationBar: _chromeBottomBar(
             ListenableBuilder(
-              listenable: workspace,
+              listenable: workspace.tabState,
               builder: (context, _) => _toolbar(context),
             ),
             standalone ? 1.0 : size,
@@ -792,7 +786,7 @@ class _BrowserPageState extends State<BrowserPage>
       automaticallyImplyLeading: false,
       titleSpacing: TunnSpace.md,
       title: ListenableBuilder(
-        listenable: workspace,
+        listenable: workspace.tabState,
         builder: (context, _) => BrowserAddressBar(
           controller: _addressController,
           focusNode: _addressFocus,
@@ -825,7 +819,10 @@ class _BrowserPageState extends State<BrowserPage>
             ]
           : [
               ListenableBuilder(
-                listenable: workspace,
+                listenable: Listenable.merge([
+                  workspace.tabState,
+                  workspace.libraryState,
+                ]),
                 builder: (context, _) {
                   final url = workspace.url;
                   final bookmarked = workspace.isBookmarked(url);
@@ -855,7 +852,10 @@ class _BrowserPageState extends State<BrowserPage>
                 },
               ),
               ListenableBuilder(
-                listenable: workspace,
+                listenable: Listenable.merge([
+                  workspace.proxyState,
+                  workspace.tabState,
+                ]),
                 builder: (context, _) {
                   final surface = _surfaceState(workspace);
                   final showStop = surface.showStopAction;
@@ -877,7 +877,10 @@ class _BrowserPageState extends State<BrowserPage>
       bottom: PreferredSize(
         preferredSize: const Size.fromHeight(2),
         child: ListenableBuilder(
-          listenable: workspace,
+          listenable: Listenable.merge([
+            workspace.proxyState,
+            workspace.tabState,
+          ]),
           builder: (context, _) {
             final surface = _surfaceState(workspace);
             return SizedBox(
@@ -963,7 +966,7 @@ class _BrowserPageState extends State<BrowserPage>
           return Stack(
             children: <Widget>[
               const SizedBox.expand(),
-              ..._suggestionOverlay(),
+              if (_addressEditing) _suggestionOverlay(),
             ],
           );
         }
@@ -1003,32 +1006,39 @@ class _BrowserPageState extends State<BrowserPage>
         }
         final error = active.lastError;
         if (error != null) {
-          // A provisional failure often arrives with an empty URL (the web
-          // view's `url` is still nil), so fall back to the address the tab is
-          // on — host extraction must never see "".
-          final failingUrl = error.url.isNotEmpty ? error.url : active.url;
-          final offlineNode = browserOfflineNodeName(
-            failingUrl,
-            workspace.nodes,
-          );
           children.add(
             Positioned.fill(
               key: const ValueKey('browser-error'),
-              child: BrowserLoadErrorView(
-                title: browserLoadErrorTitle(
-                  error,
-                  workspace.nodes,
-                  fallbackUrl: active.url,
-                ),
-                hint: browserLoadErrorHint(
-                  error,
-                  workspace.nodes,
-                  fallbackUrl: active.url,
-                ),
-                message: error.message,
-                offline: offlineNode != null,
-                onRetry: () => unawaited(active.retry()),
-                onNodes: () => unawaited(_openNodePicker()),
+              child: ListenableBuilder(
+                listenable: workspace.libraryState,
+                builder: (context, _) {
+                  // A provisional failure often arrives with an empty URL (the
+                  // web view's `url` is still nil), so fall back to the address
+                  // the tab is on — host extraction must never see "".
+                  final failingUrl = error.url.isNotEmpty
+                      ? error.url
+                      : active.url;
+                  final offlineNode = browserOfflineNodeName(
+                    failingUrl,
+                    workspace.nodes,
+                  );
+                  return BrowserLoadErrorView(
+                    title: browserLoadErrorTitle(
+                      error,
+                      workspace.nodes,
+                      fallbackUrl: active.url,
+                    ),
+                    hint: browserLoadErrorHint(
+                      error,
+                      workspace.nodes,
+                      fallbackUrl: active.url,
+                    ),
+                    message: error.message,
+                    offline: offlineNode != null,
+                    onRetry: () => unawaited(active.retry()),
+                    onNodes: () => unawaited(_openNodePicker()),
+                  );
+                },
               ),
             ),
           );
@@ -1055,7 +1065,9 @@ class _BrowserPageState extends State<BrowserPage>
         }
         // The autocomplete dropdown sits above everything else in the body,
         // so it is never hidden behind the web view or the find bar.
-        children.addAll(_suggestionOverlay());
+        if (_addressEditing) {
+          children.add(_suggestionOverlay());
+        }
         return Stack(children: children);
     }
   }

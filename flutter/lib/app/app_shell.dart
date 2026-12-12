@@ -1065,7 +1065,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         children: [
           _buildInboxPage(controller),
           ListenableBuilder(
-            listenable: _browserWorkspace,
+            listenable: _browserWorkspace.tabState,
             builder: (context, _) => RoomPage(
               controller: controller,
               hasOpenWork: _hasOpenWork,
