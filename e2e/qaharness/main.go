@@ -288,9 +288,14 @@ func runMain(args []string) int {
 
 	// 7. Either run the child command or block until signal.
 	clientCache := filepath.Join(scratchDir, "client-cache")
-	if err := os.MkdirAll(clientCache, 0o700); err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: mkdir client-cache:", err)
-		return 1
+	clientState := filepath.Join(scratchDir, "client-state")
+	clientData := filepath.Join(scratchDir, "client-data")
+	clientRT := filepath.Join(scratchDir, "client-rt")
+	for _, d := range []string{clientCache, clientState, clientData, clientRT} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			fmt.Fprintln(os.Stderr, "qaharness: mkdir client dir:", err)
+			return 1
+		}
 	}
 	exitCode := 0
 	if len(childCmd) > 0 {
@@ -304,6 +309,10 @@ func runMain(args []string) int {
 		c.Env = mergeEnv(os.Environ(), []string{
 			"TUNN_QA_ENV=" + envPath,
 			"TUNN_CACHE=" + clientCache,
+			"TUNN_STATE=" + clientState,
+			"TUNN_DATA=" + clientData,
+			"TUNN_RUNTIME=" + clientRT,
+			"TUNN_SYNC=false",
 			"TUNN_STUN=" + stunSrv.Addr(),
 			"TUNN_STUN_SECONDARY=off",
 			"TUNN_UPGRADE=true",
