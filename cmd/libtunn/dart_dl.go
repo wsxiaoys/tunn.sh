@@ -13,6 +13,8 @@ package main
 // (major version 2, stable since Dart 2.9), so cmd/libtunn builds without
 // needing Dart SDK C headers installed on the host.
 
+#define TUNN_DART_API_DL_MAJOR_VERSION 2
+
 typedef int64_t tunn_dart_port_t;
 
 typedef struct {
@@ -62,7 +64,7 @@ static int tunn_dart_init_api_dl(void* data) {
 		return -1;
 	}
 	const tunn_dart_api_t* api = (const tunn_dart_api_t*)data;
-	if (api->major != 2 || api->functions == NULL) {
+	if (api->major != TUNN_DART_API_DL_MAJOR_VERSION || api->functions == NULL) {
 		return -2;
 	}
 	const tunn_dart_api_entry_t* entry = api->functions;
@@ -77,6 +79,22 @@ static int tunn_dart_init_api_dl(void* data) {
 		entry++;
 	}
 	return -3;
+}
+
+static int tunn_dart_api_dl_major_version(void) {
+	return TUNN_DART_API_DL_MAJOR_VERSION;
+}
+
+static int tunn_dart_cobject_kstring(void) {
+	return TUNN_DART_COBJECT_KSTRING;
+}
+
+static int tunn_dart_cobject_ktypeddata(void) {
+	return TUNN_DART_COBJECT_KTYPEDDATA;
+}
+
+static int tunn_dart_typed_data_kuint8(void) {
+	return TUNN_DART_TYPED_DATA_KUINT8;
 }
 
 static size_t tunn_dart_cobject_size(void) {
@@ -157,6 +175,23 @@ func initDartAPI(data unsafe.Pointer) error {
 	}
 	dartAPIInit.Store(true)
 	return nil
+}
+
+type dartDLConstants struct {
+	apiDLMajorVersion int
+	cobjectKString    int
+	cobjectKTypedData int
+	typedDataKUint8   int
+}
+
+// dartDLConsts returns the hand-written Dart DL version and enum constants for ABI tests.
+func dartDLConsts() dartDLConstants {
+	return dartDLConstants{
+		apiDLMajorVersion: int(C.tunn_dart_api_dl_major_version()),
+		cobjectKString:    int(C.tunn_dart_cobject_kstring()),
+		cobjectKTypedData: int(C.tunn_dart_cobject_ktypeddata()),
+		typedDataKUint8:   int(C.tunn_dart_typed_data_kuint8()),
+	}
 }
 
 type dartCObjectABI struct {
