@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -217,6 +218,10 @@ typedef _PingDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
+typedef _DebugLogConfigureNative = Pointer<Utf8> Function(Pointer<Utf8>, Int32);
+typedef _DebugLogConfigureDart = Pointer<Utf8> Function(Pointer<Utf8>, int);
+typedef _DebugLogClearNative = Pointer<Utf8> Function();
+typedef _DebugLogClearDart = Pointer<Utf8> Function();
 
 const String _emptyDialReplyError =
     '{"error":"the tunn dial bridge returned nothing"}';
@@ -249,8 +254,11 @@ class TunnDialLibrary implements TunnDialBackend {
     this._relayExec,
     this._resetRelay,
     this._roomWatchStart,
-    this._roomWatchStop,
-  );
+    this._roomWatchStop, {
+    _DebugLogConfigureDart? debugLogConfigure,
+    _DebugLogClearDart? debugLogClear,
+  }) : _debugLogConfigure = debugLogConfigure,
+       _debugLogClear = debugLogClear;
 
   final _StartDart _start;
   final _WriteDart _write;
@@ -270,11 +278,34 @@ class TunnDialLibrary implements TunnDialBackend {
   final _RoomWatchStartDart _roomWatchStart;
   final _RoomWatchStopDart _roomWatchStop;
 
+  /// Optional debug-log symbols. Resolved safely so older prebuilt binaries in
+  /// dev/test builds still load when these exports are absent.
+  final _DebugLogConfigureDart? _debugLogConfigure;
+  final _DebugLogClearDart? _debugLogClear;
+
   /// Binds the dial bridge symbols from an already-opened [lib] using the
   /// shared [free] function pointer. Returns null when any required symbol is
   /// missing.
   static TunnDialLibrary? tryBind(DynamicLibrary lib, TunnFreeDart free) {
     try {
+      _DebugLogConfigureDart? debugLogConfigure;
+      try {
+        debugLogConfigure = lib
+            .lookupFunction<_DebugLogConfigureNative, _DebugLogConfigureDart>(
+              'tunn_debug_log_configure',
+            );
+      } catch (_) {
+        debugLogConfigure = null;
+      }
+      _DebugLogClearDart? debugLogClear;
+      try {
+        debugLogClear = lib
+            .lookupFunction<_DebugLogClearNative, _DebugLogClearDart>(
+              'tunn_debug_log_clear',
+            );
+      } catch (_) {
+        debugLogClear = null;
+      }
       return TunnDialLibrary._(
         lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
         lib.lookupFunction<_WriteNative, _WriteDart>('tunn_dial_write'),
@@ -294,6 +325,8 @@ class TunnDialLibrary implements TunnDialBackend {
         lib.lookupFunction<_RoomWatchStopNative, _RoomWatchStopDart>(
           'tunn_room_watch_stop',
         ),
+        debugLogConfigure: debugLogConfigure,
+        debugLogClear: debugLogClear,
       );
     } catch (_) {
       return null;
@@ -489,11 +522,8 @@ class TunnDialLibrary implements TunnDialBackend {
   }
 
   @override
-  String resetRelay() => consumeNativeUtf8(
-    _resetRelay(),
-    _free,
-    emptyError: _emptyDialReplyError,
-  );
+  String resetRelay() =>
+      consumeNativeUtf8(_resetRelay(), _free, emptyError: _emptyDialReplyError);
 
   @override
   String roomWatchStart({
@@ -530,6 +560,59 @@ class TunnDialLibrary implements TunnDialBackend {
       _roomWatchStop(idC);
     } finally {
       malloc.free(idC);
+    }
+  }
+
+  /// Configures native rotated debug logging in [dir]. Returns `false` safely
+  /// if the symbol is absent from this library build or the native call returns
+  /// an error.
+  bool configureDebugLog({required String dir, required bool enabled}) {
+    final fn = _debugLogConfigure;
+    if (fn == null) return false;
+    final dirC = dir.toNativeUtf8();
+    try {
+      final raw = consumeNativeUtf8(
+        fn(dirC, enabled ? 1 : 0),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
+      return _isOkJsonReply(raw);
+    } catch (_) {
+      return false;
+    } finally {
+      malloc.free(dirC);
+    }
+  }
+
+  /// Clears native rotated debug log files. Returns `false` safely if the
+  /// symbol is absent from this library build or the native call returns an
+  /// error.
+  bool clearDebugLog() {
+    final fn = _debugLogClear;
+    if (fn == null) return false;
+    try {
+      final raw = consumeNativeUtf8(
+        fn(),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
+      return _isOkJsonReply(raw);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static bool _isOkJsonReply(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return false;
+      if (decoded['ok'] == true) return true;
+      if (decoded['ok'] == false) return false;
+      final err = decoded['error'];
+      if (err is String && err.isNotEmpty) return false;
+      return err == null;
+    } catch (_) {
+      return false;
     }
   }
 

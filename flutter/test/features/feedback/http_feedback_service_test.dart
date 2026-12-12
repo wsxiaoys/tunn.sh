@@ -51,10 +51,27 @@ void main() {
       () async {
         final service = HttpFeedbackService(endpoint: endpoint);
         final pngBytes = Uint8List.fromList(<int>[
-          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02,
+          0x89,
+          0x50,
+          0x4E,
+          0x47,
+          0x0D,
+          0x0A,
+          0x1A,
+          0x0A,
+          0x00,
+          0x01,
+          0x02,
         ]);
         final jpgBytes = Uint8List.fromList(<int>[
-          0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46,
+          0xFF,
+          0xD8,
+          0xFF,
+          0xE0,
+          0x00,
+          0x10,
+          0x4A,
+          0x46,
         ]);
 
         await service.submit(
@@ -92,20 +109,91 @@ void main() {
         expect(raw, contains('"osVersion":"18.2"'));
         expect(raw, contains('"deviceModel":"iPhone16,1"'));
         expect(raw, contains('"diagnostics":"room=ready, nodes=2/2 online"'));
-        expect(
-          raw,
-          contains('name="screenshot"; filename="screenshot-1.png"'),
-        );
+        expect(raw, contains('name="screenshot"; filename="screenshot-1.png"'));
         expect(raw, contains('Content-Type: image/png'));
-        expect(
-          raw,
-          contains('name="screenshot"; filename="screenshot-2.jpg"'),
-        );
+        expect(raw, contains('name="screenshot"; filename="screenshot-2.jpg"'));
         expect(raw, contains('Content-Type: image/jpeg'));
 
         // Verify exact raw image bytes appear verbatim in the multipart body.
         expect(raw, contains(latin1.decode(pngBytes)));
         expect(raw, contains(latin1.decode(jpgBytes)));
+        expect(raw, isNot(contains('name="log"')));
+      },
+    );
+
+    test(
+      'includes multipart log part when submission.debugLog is set',
+      () async {
+        final service = HttpFeedbackService(endpoint: endpoint);
+        const logContent =
+            '14:21:03.104 INF dial: start target=workstation-a\n'
+            '14:21:03.719 INF upgrade: peer-relay active';
+
+        await service.submit(
+          const FeedbackSubmission(
+            message: 'Attached log',
+            debugLog: DebugLogAttachment(
+              fileName: 'debug.log',
+              sizeBytes: 94,
+              content: logContent,
+            ),
+          ),
+        );
+
+        expect(capturedBody, isNotNull);
+        final raw = utf8.decode(capturedBody!);
+        expect(
+          raw,
+          contains(
+            'Content-Disposition: form-data; name="log"; filename="debug.log"',
+          ),
+        );
+        expect(raw, contains('Content-Type: text/plain; charset=utf-8'));
+        expect(raw, contains(logContent));
+      },
+    );
+
+    test(
+      'tail-truncates debug log cleanly to 1 MiB when content exceeds limit',
+      () async {
+        final service = HttpFeedbackService(endpoint: endpoint);
+        // Build content > 1 MiB with a distinct prefix, multi-byte UTF-8
+        // boundary characters, and a distinct tail sentinel.
+        const headMarker = 'HEAD_MARKER_SHOULD_BE_DROPPED\n';
+        const tailMarker = '\nTAIL_MARKER_MUST_BE_KEPT';
+        final filler = 'é' * 600000; // 1,200,000 UTF-8 bytes (> 1 MiB)
+        final content = '$headMarker$filler$tailMarker';
+
+        await service.submit(
+          FeedbackSubmission(
+            message: 'Large log',
+            debugLog: DebugLogAttachment(
+              fileName: 'debug.log',
+              sizeBytes: utf8.encode(content).length,
+              content: content,
+            ),
+          ),
+        );
+
+        expect(capturedBody, isNotNull);
+        // Must decode cleanly as valid UTF-8 (no split multi-byte char).
+        final raw = utf8.decode(capturedBody!);
+        expect(raw, contains('name="log"; filename="debug.log"'));
+        expect(raw, isNot(contains('HEAD_MARKER_SHOULD_BE_DROPPED')));
+        expect(raw, contains('TAIL_MARKER_MUST_BE_KEPT'));
+
+        // Extract the log part payload and confirm it is <= 1 MiB.
+        const header =
+            'Content-Disposition: form-data; name="log"; filename="debug.log"\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n';
+        final start = raw.indexOf(header) + header.length;
+        final end = raw.indexOf('\r\n--', start);
+        final logPartBytes = utf8.encode(raw.substring(start, end));
+        expect(
+          logPartBytes.length,
+          lessThanOrEqualTo(maxFeedbackDebugLogBytes),
+        );
+        expect(logPartBytes.length, greaterThan(maxFeedbackDebugLogBytes - 4));
       },
     );
 
@@ -119,7 +207,11 @@ void main() {
         throwsA(
           isA<FeedbackException>()
               .having((e) => e.statusCode, 'statusCode', 400)
-              .having((e) => e.message, 'message', contains('message is required')),
+              .having(
+                (e) => e.message,
+                'message',
+                contains('message is required'),
+              ),
         ),
       );
     });
@@ -149,7 +241,11 @@ void main() {
         throwsA(
           isA<FeedbackException>()
               .having((e) => e.statusCode, 'statusCode', 503)
-              .having((e) => e.message, 'message', contains('temporarily unavailable')),
+              .having(
+                (e) => e.message,
+                'message',
+                contains('temporarily unavailable'),
+              ),
         ),
       );
     });

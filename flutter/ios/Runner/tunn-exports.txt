@@ -36,6 +36,8 @@
 # scripts/release-ios.sh fails the upload when the finished binary is missing
 # any of them, and flutter/tool/build_tunn_dial_ios.sh checks the archive
 # defines them.
+_tunn_debug_log_clear
+_tunn_debug_log_configure
 _tunn_dial_free
 _tunn_dial_probe
 _tunn_dial_start

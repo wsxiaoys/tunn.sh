@@ -114,6 +114,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
   void initState() {
     super.initState();
     unawaited(_runNetcheck());
+    unawaited(_debugLogStore.refresh());
     _initNodes();
   }
 
@@ -130,10 +131,8 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
   Future<void> _openDebugLogs() async {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => DebugLogPage(
-          store: _debugLogStore,
-          palette: widget.palette,
-        ),
+        builder: (_) =>
+            DebugLogPage(store: _debugLogStore, palette: widget.palette),
       ),
     );
   }
@@ -261,50 +260,50 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                  const TunnSectionLabel('Local network'),
-                  const SizedBox(height: TunnSpace.md),
-                  _NetcheckCard(
-                    palette: widget.palette,
-                    loading: _netcheckLoading,
-                    result: _netcheck,
-                    error: _netcheckError,
-                    onReload: () => unawaited(_runNetcheck()),
-                  ),
-                  if (pinnedHostKey.isNotEmpty) ...[
-                    const SizedBox(height: TunnSpace.sm),
-                    _RelayHostKeyCard(
-                      endpoint: _controller.relay.endpoint,
-                      fingerprint: formatSshHostKeyFingerprint(pinnedHostKey),
-                      onReset: () => unawaited(
-                        confirmResetRelayHostKey(context, _controller),
-                      ),
+                    const TunnSectionLabel('Local network'),
+                    const SizedBox(height: TunnSpace.md),
+                    _NetcheckCard(
+                      palette: widget.palette,
+                      loading: _netcheckLoading,
+                      result: _netcheck,
+                      error: _netcheckError,
+                      onReload: () => unawaited(_runNetcheck()),
                     ),
-                  ],
-                  const SizedBox(height: TunnSpace.xl),
-                  const TunnSectionLabel('Nodes'),
-                  const SizedBox(height: TunnSpace.md),
-                  if (_pings.isEmpty)
-                    const _EmptyOnlineNodes()
-                  else
-                    for (final ping in _pings) ...[
-                      _NodePingCard(
-                        key: ValueKey('room-info-node-${ping.node.name}'),
-                        palette: widget.palette,
-                        ping: ping,
-                        onPing: () => _ping(ping),
-                        onToggle: () =>
-                            _setState(() => ping.expanded = !ping.expanded),
-                      ),
+                    if (pinnedHostKey.isNotEmpty) ...[
                       const SizedBox(height: TunnSpace.sm),
+                      _RelayHostKeyCard(
+                        endpoint: _controller.relay.endpoint,
+                        fingerprint: formatSshHostKeyFingerprint(pinnedHostKey),
+                        onReset: () => unawaited(
+                          confirmResetRelayHostKey(context, _controller),
+                        ),
+                      ),
                     ],
-                  const SizedBox(height: TunnSpace.xl),
-                  const TunnSectionLabel('Debug log'),
-                  const SizedBox(height: TunnSpace.md),
-                  _DebugLogCard(
-                    store: _debugLogStore,
-                    palette: widget.palette,
-                    onViewLogs: () => unawaited(_openDebugLogs()),
-                  ),
+                    const SizedBox(height: TunnSpace.xl),
+                    const TunnSectionLabel('Nodes'),
+                    const SizedBox(height: TunnSpace.md),
+                    if (_pings.isEmpty)
+                      const _EmptyOnlineNodes()
+                    else
+                      for (final ping in _pings) ...[
+                        _NodePingCard(
+                          key: ValueKey('room-info-node-${ping.node.name}'),
+                          palette: widget.palette,
+                          ping: ping,
+                          onPing: () => _ping(ping),
+                          onToggle: () =>
+                              _setState(() => ping.expanded = !ping.expanded),
+                        ),
+                        const SizedBox(height: TunnSpace.sm),
+                      ],
+                    const SizedBox(height: TunnSpace.xl),
+                    const TunnSectionLabel('Debug log'),
+                    const SizedBox(height: TunnSpace.md),
+                    _DebugLogCard(
+                      store: _debugLogStore,
+                      palette: widget.palette,
+                      onViewLogs: () => unawaited(_openDebugLogs()),
+                    ),
                   ],
                 ),
               );
@@ -415,9 +414,8 @@ class _NetcheckCardState extends State<_NetcheckCard> {
                           tooltip: _notesExpanded
                               ? 'Hide network notes'
                               : 'Show network notes',
-                          onPressed: () => setState(
-                            () => _notesExpanded = !_notesExpanded,
-                          ),
+                          onPressed: () =>
+                              setState(() => _notesExpanded = !_notesExpanded),
                           icon: Icon(
                             Icons.warning_amber_rounded,
                             size: 20,
@@ -676,9 +674,7 @@ class _NodePingCard extends StatelessWidget {
                       child: running
                           ? const SizedBox.square(
                               dimension: 16,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                              ),
+                              child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : queued
                           ? Icon(
@@ -690,17 +686,12 @@ class _NodePingCard extends StatelessWidget {
                               color: scheme.onSurfaceVariant,
                             )
                           : IconButton(
-                              key: ValueKey(
-                                'room-info-ping-${ping.node.name}',
-                              ),
+                              key: ValueKey('room-info-ping-${ping.node.name}'),
                               tooltip: idle
                                   ? 'Ping ${ping.node.name}'
                                   : 'Ping ${ping.node.name} again',
                               onPressed: onPing,
-                              icon: const Icon(
-                                Icons.refresh_rounded,
-                                size: 20,
-                              ),
+                              icon: const Icon(Icons.refresh_rounded, size: 20),
                             ),
                     ),
                   ),
@@ -1033,11 +1024,7 @@ class _DebugLogCard extends StatelessWidget {
                   ),
                 ),
               ),
-              Divider(
-                height: 1,
-                thickness: 1,
-                color: scheme.outlineVariant,
-              ),
+              Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
               InkWell(
                 key: const ValueKey('room-info-view-logs'),
                 onTap: onViewLogs,
@@ -1066,7 +1053,9 @@ class _DebugLogCard extends StatelessWidget {
                             const SizedBox(height: 2),
                             Text(
                               summary,
-                              key: const ValueKey('room-info-debug-log-summary'),
+                              key: const ValueKey(
+                                'room-info-debug-log-summary',
+                              ),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: muted,

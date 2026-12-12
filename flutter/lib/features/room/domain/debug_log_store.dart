@@ -1,4 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
 
 /// Formats a byte count for compact debug-log labels (`42 KB`, `1.0 MB`).
 String formatDebugLogSize(int bytes) {
@@ -38,27 +43,41 @@ class DebugLogFile {
 
   /// Full file content joined by newlines.
   String get content => lines.join('\n');
-
-  /// Tail snippet suitable for compact previews (e.g. in the feedback sheet).
-  String tailPreview({int maxLines = 16}) {
-    if (lines.length <= maxLines) {
-      return content;
-    }
-    return lines.sublist(lines.length - maxLines).join('\n');
-  }
 }
 
-/// In-memory mock store for rotated tunnel debug logs (UI mock PR).
+/// Store for rotated tunnel debug logs (`debug.log`, `debug.1.log`,
+/// `debug.2.log`) shared by [RoomInfoPage], [DebugLogPage], and
+/// [FeedbackSheet].
 ///
-/// Holds the user-facing opt-in toggle and rotated log files (`debug.log`,
-/// `debug.1.log`, `debug.2.log`) so [RoomInfoPage], [DebugLogPage], and
-/// [FeedbackSheet] share one consistent state.
+/// Use [DebugLogStore.persistent] in production to persist the opt-in toggle
+/// in [KvStore], drive the embedded `libtunn` logger, and read rotated files
+/// from disk. Use [DebugLogStore.mock] or the default constructor in widget
+/// tests.
 class DebugLogStore extends ChangeNotifier {
   DebugLogStore({
     bool enabled = false,
     List<DebugLogFile> files = const <DebugLogFile>[],
   }) : _enabled = enabled,
-       _files = List<DebugLogFile>.of(files);
+       _files = List<DebugLogFile>.of(files),
+       _kvStore = null,
+       _logDir = null,
+       _configureNative = null,
+       _clearNative = null;
+
+  /// Creates a disk- and [KvStore]-backed store for production use.
+  DebugLogStore.persistent({
+    required KvStore kvStore,
+    String? logDir,
+    bool Function(String dir, bool enabled)? configureNative,
+    bool Function()? clearNative,
+  }) : _enabled = false,
+       _files = <DebugLogFile>[],
+       _kvStore = kvStore,
+       _logDir = (logDir != null && logDir.isNotEmpty)
+           ? logDir
+           : defaultLogDir(),
+       _configureNative = configureNative,
+       _clearNative = clearNative;
 
   /// Creates a store pre-populated with three realistic rotated `tunn.sh` log
   /// files (newest first) using neutral hostnames and RFC 5737 / RFC 1918 IPs.
@@ -89,7 +108,34 @@ class DebugLogStore extends ChangeNotifier {
     );
   }
 
+  /// Persistence key in [KvStore] for the opt-in debug logging toggle.
+  static const String enabledPreferenceKey = 'debug_log_enabled';
+
+  /// Rotated file names scanned in newest-first order.
+  static const List<String> _logFileNames = <String>[
+    'debug.log',
+    'debug.1.log',
+    'debug.2.log',
+  ];
+
+  /// Default directory for rotated debug logs, matching [FileKvStore]'s base
+  /// directory convention.
+  static String defaultLogDir() {
+    final home = Platform.environment['HOME'];
+    if (home != null && home.isNotEmpty) {
+      return '$home/Library/Application Support/tunn.sh/logs';
+    }
+    return '${Directory.systemTemp.path}/tunn.sh/logs';
+  }
+
+  final KvStore? _kvStore;
+  final String? _logDir;
+  final bool Function(String dir, bool enabled)? _configureNative;
+  final bool Function()? _clearNative;
+
   bool _enabled;
+  bool _userToggled = false;
+  bool _disposed = false;
   final List<DebugLogFile> _files;
 
   /// Whether debug logging is currently enabled.
@@ -106,16 +152,107 @@ class DebugLogStore extends ChangeNotifier {
   DebugLogFile? get latestFile =>
       _enabled && _files.isNotEmpty ? _files.first : null;
 
+  /// Loads the persisted enabled state from [KvStore], configures native
+  /// logging, and scans rotated log files from disk. No-op for in-memory
+  /// stores.
+  Future<void> load() async {
+    final kv = _kvStore;
+    final dir = _logDir;
+    if (kv == null || dir == null) return;
+    final raw = await kv.read(enabledPreferenceKey);
+    if (_disposed) return;
+    if (!_userToggled) {
+      _enabled = raw == 'true';
+    }
+    _configureNative?.call(dir, _enabled);
+    await refresh();
+  }
+
+  /// Rescans rotated log files (`debug.log`, `debug.1.log`, `debug.2.log`)
+  /// from disk in newest-first order. No-op for in-memory/mock stores.
+  Future<void> refresh() async {
+    final dir = _logDir;
+    if (dir == null) return;
+    final loaded = <DebugLogFile>[];
+    for (final name in _logFileNames) {
+      final file = File('$dir${Platform.pathSeparator}$name');
+      try {
+        if (!await file.exists()) continue;
+        final stat = await file.stat();
+        final bytes = await file.readAsBytes();
+        final decoded = utf8.decode(bytes, allowMalformed: true);
+        final lines = decoded
+            .split(RegExp(r'\r?\n'))
+            .where((line) => line.isNotEmpty)
+            .toList(growable: false);
+        loaded.add(
+          DebugLogFile(
+            name: name,
+            updatedAt: stat.modified,
+            sizeBytes: stat.size,
+            lines: lines,
+          ),
+        );
+      } on FileSystemException {
+        // Ignore files rotated or deleted concurrently during scan.
+      }
+    }
+    if (_disposed) return;
+    _files
+      ..clear()
+      ..addAll(loaded);
+    _notify();
+  }
+
   void setEnabled(bool value) {
+    _userToggled = true;
     if (_enabled == value) return;
     _enabled = value;
-    notifyListeners();
+    _notify();
+    final kv = _kvStore;
+    if (kv != null) {
+      unawaited(kv.write(enabledPreferenceKey, value ? 'true' : 'false'));
+    }
+    final dir = _logDir;
+    if (dir != null) {
+      _configureNative?.call(dir, value);
+      unawaited(refresh());
+    }
   }
 
   void clear() {
+    final dir = _logDir;
+    if (dir != null) {
+      _clearNative?.call();
+      for (final name in _logFileNames) {
+        final file = File('$dir${Platform.pathSeparator}$name');
+        try {
+          if (file.existsSync()) {
+            file.deleteSync();
+          }
+        } on FileSystemException {
+          // Ignore missing or concurrently removed files.
+        }
+      }
+      _files.clear();
+      _notify();
+      return;
+    }
     if (_files.isEmpty) return;
     _files.clear();
-    notifyListeners();
+    _notify();
+  }
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 }
 

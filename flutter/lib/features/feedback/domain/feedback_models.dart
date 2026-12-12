@@ -61,6 +61,9 @@ const int maxFeedbackScreenshots = 4;
 /// Maximum size in bytes for a single feedback screenshot (2 MiB).
 const int maxFeedbackScreenshotBytes = 2 * 1024 * 1024;
 
+/// Maximum size in bytes for an attached debug log file (1 MiB).
+const int maxFeedbackDebugLogBytes = 1 * 1024 * 1024;
+
 /// Optional rotated debug log file attached to a feedback report when the user
 /// has enabled debug logging and keeps the attachment toggle checked.
 @immutable
