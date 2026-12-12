@@ -66,7 +66,7 @@ on:
         options:
           - probe
           - assert
-        default: probe
+        default: assert
       api_level:
         description: "Android API level for the AVD (the spike used android-35)"
         required: true
@@ -267,6 +267,10 @@ jobs:
             REC=$!
             bash "$GITHUB_WORKSPACE/scripts/pool-drive.sh"
             RC=$?
+            # Stop the recorder explicitly: on an early driver failure the
+            # `wait` below would otherwise block for the 900 s screenrecord
+            # limit before the run could finish.
+            adb shell pkill -INT screenrecord 2>/dev/null || true
             wait "$REC" 2>/dev/null || true
             adb pull /sdcard/pool-screenrecord.mp4 /tmp/pool-screenrecord.mp4 2>/dev/null || true
             exit "$RC"
