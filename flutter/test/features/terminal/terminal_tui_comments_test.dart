@@ -32,7 +32,11 @@ void main() {
   final palette = AppPalette.values.first;
 
   Future<
-    ({TerminalWorkspaceController workspace, ControllableAuxSession session})
+    ({
+      TerminalWorkspaceController workspace,
+      ControllableAuxSession session,
+      ThemeController themeController,
+    })
   >
   pumpTerminalPage(
     WidgetTester tester, {
@@ -70,7 +74,11 @@ void main() {
     session.emitStdout(output);
     await tester.pump();
 
-    return (workspace: workspace, session: session);
+    return (
+      workspace: workspace,
+      session: session,
+      themeController: themeController,
+    );
   }
 
   Future<void> selectFirstRowAndTapComment(
@@ -534,6 +542,7 @@ void main() {
         await tester.tap(find.byTooltip('Hide input line'));
         await tester.pumpAndSettle();
         expect(find.byType(TerminalComposeInputBar), findsNothing);
+        expect(h.themeController.terminalInputLineMode, isFalse);
 
         // Select text and tap Add comment on tab-1.
         await selectFirstRowAndTapComment(tester);
@@ -544,8 +553,10 @@ void main() {
         await tester.tap(find.byKey(TerminalPage.tuiCommentSubmitKey));
         await tester.pumpAndSettle();
 
-        // Compose Bar auto-opened, unfocused, with badge "1" on Send button.
+        // Compose Bar auto-opened transiently without overwriting the
+        // persisted OFF preference, unfocused, with badge "1" on Send button.
         expect(find.byType(TerminalComposeInputBar), findsOneWidget);
+        expect(h.themeController.terminalInputLineMode, isFalse);
         final composeField = tester.widget<TextField>(
           find.descendant(
             of: find.byType(TerminalComposeInputBar),

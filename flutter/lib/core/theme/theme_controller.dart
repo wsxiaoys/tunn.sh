@@ -16,6 +16,7 @@ class ThemeController extends ChangeNotifier {
   List<TerminalKeyboardRow> _terminalKeyboardRows = defaultTerminalKeyboardRows;
   bool _terminalMouseInput = true;
   bool _terminalAutoResize = false;
+  bool _terminalInputLineMode = true;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
@@ -28,6 +29,7 @@ class ThemeController extends ChangeNotifier {
       List.unmodifiable(_terminalKeyboardRows);
   bool get terminalMouseInput => _terminalMouseInput;
   bool get terminalAutoResize => _terminalAutoResize;
+  bool get terminalInputLineMode => _terminalInputLineMode;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
   String get terminalLastHarness => _terminalLastHarness;
 
@@ -50,6 +52,7 @@ class ThemeController extends ChangeNotifier {
     _terminalKeyboardRows = List.of(preferences.terminalKeyboardRows);
     _terminalMouseInput = preferences.terminalMouseInput;
     _terminalAutoResize = preferences.terminalAutoResize;
+    _terminalInputLineMode = preferences.terminalInputLineMode;
     _terminalEnterSequence = preferences.terminalEnterSequence;
     _terminalLastHarness = preferences.terminalLastHarness;
     _terminalRecentFolders = {
@@ -152,6 +155,15 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
+  Future<void> setTerminalInputLineMode(bool enabled) async {
+    if (_terminalInputLineMode == enabled) {
+      return;
+    }
+    _terminalInputLineMode = enabled;
+    notifyListeners();
+    await _save();
+  }
+
   Future<void> setTerminalEnterSequence(TerminalEnterSequence sequence) async {
     if (_terminalEnterSequence == sequence) {
       return;
@@ -219,6 +231,7 @@ class ThemeController extends ChangeNotifier {
         terminalKeyboardRows: _terminalKeyboardRows,
         terminalMouseInput: _terminalMouseInput,
         terminalAutoResize: _terminalAutoResize,
+        terminalInputLineMode: _terminalInputLineMode,
         terminalEnterSequence: _terminalEnterSequence,
         terminalLastHarness: _terminalLastHarness,
         terminalRecentFolders: _terminalRecentFolders,
