@@ -1072,3 +1072,101 @@ func TestRunProtoRexAttachNoticeEmittedOnce(t *testing.T) {
 		t.Fatalf("[tunn.sh] notice count = %d, want 1; output = %q", got, out)
 	}
 }
+
+// gatedProtoSource blocks Source() for a specific unit ID until release is closed.
+type gatedProtoSource struct {
+	fakeProtoSource
+	gateUnit string
+	entered  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (g *gatedProtoSource) Source(ctx context.Context, q muxer.Query, id string) (muxer.ProtoStream, error) {
+	if id == g.gateUnit {
+		g.once.Do(func() {
+			close(g.entered)
+			select {
+			case <-g.release:
+			case <-ctx.Done():
+			}
+		})
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return g.fakeProtoSource.Source(ctx, q, id)
+}
+
+// TestRunProtoInputBufferedAcrossRetarget verifies that client keystrokes read
+// from the SSH channel while runProto is switching streams (s.proto == nil or
+// switchCh non-empty) wait for the new stream instead of being silently dropped,
+// and that hangup unblocks a waiting stdin reader cleanly.
+func TestRunProtoInputBufferedAcrossRetarget(t *testing.T) {
+	t.Parallel()
+
+	t.Run("delivers_to_new_stream_after_retarget", func(t *testing.T) {
+		t.Parallel()
+		src := &gatedProtoSource{
+			gateUnit: "block:2",
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+		}
+		sess, ch := newProtoTestSession(t, "rex attach", 80, 24)
+		t.Cleanup(func() { hangupAndWait(t, sess) })
+		go sess.runProto(src)
+
+		// Initial input can arrive right away and must land on block:1.
+		ch.feedInput("one")
+		waitOutput(t, ch, "[block:1]one")
+
+		// Retarget to block:2; Source("block:2") blocks until release is closed.
+		if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:2"}); err != nil {
+			t.Fatalf("tabAction select block:2: %v", err)
+		}
+		select {
+		case <-src.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for runProto to enter Source(block:2)")
+		}
+
+		// feedInput writes to an unbuffered io.Pipe, so returning proves the
+		// stdin reader goroutine read the bytes while s.proto == nil.
+		ch.feedInput("during-switch")
+
+		// Unblock block:2 and verify the buffered keystrokes land on block:2.
+		close(src.release)
+		waitOutput(t, ch, "[block:2]during-switch")
+
+		st1 := src.stream("block:1")
+		st1.mu.Lock()
+		writes1 := append([]string(nil), st1.writes...)
+		st1.mu.Unlock()
+		for _, w := range writes1 {
+			if strings.Contains(w, "during-switch") {
+				t.Fatalf("block:1 unexpectedly received retarget input: %q", w)
+			}
+		}
+	})
+
+	t.Run("hangup_unblocks_waiting_stdin_reader", func(t *testing.T) {
+		t.Parallel()
+		src := &ctxBlockingProtoSource{
+			entered: make(chan struct{}),
+			ctxErr:  make(chan error, 1),
+		}
+		sess, ch := newProtoTestSession(t, "rex attach", 80, 24)
+		go sess.runProto(src)
+
+		select {
+		case <-src.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for runProto to enter Source")
+		}
+
+		// Feed input so the reader goroutine blocks on inputCond.Wait().
+		ch.feedInput("queued-before-hangup")
+
+		hangupAndWait(t, sess)
+	})
+}

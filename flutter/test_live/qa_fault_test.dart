@@ -997,7 +997,7 @@ void main() {
 
           // Launch delayed background output that fires during the node restart.
           session.sendText(
-            '(sleep 1; echo "L2_MISSED_""DURING_1"; sleep 1; echo "L2_MISSED_""DURING_2") &\n',
+            '(sleep 1; echo; echo "L2_MISSED_""DURING_1"; sleep 1; echo; echo "L2_MISSED_""DURING_2") &\n',
           );
           await Future<void>.delayed(const Duration(milliseconds: 250));
 
@@ -1222,7 +1222,7 @@ void main() {
             );
 
             // Delayed output that lands while the TCP hop is blackholed and L1 expires.
-            session.sendText('(sleep 2; echo "L2_GRACE_""MISSED_OK") &\n');
+            session.sendText('(sleep 2; echo; echo "L2_GRACE_""MISSED_OK") &\n');
             await Future<void>.delayed(const Duration(milliseconds: 250));
 
             log.log(

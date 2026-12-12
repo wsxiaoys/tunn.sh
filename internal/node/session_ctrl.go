@@ -200,6 +200,8 @@ func (s *session) tabAction(req tabRequest) error {
 			}
 			s.protoSwitch <- next
 			retarget = s.proto
+			s.proto = nil
+			s.protoReady = false
 		}
 	}
 	queuedAttach := false

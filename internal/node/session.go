@@ -53,7 +53,15 @@ type session struct {
 	proto       muxer.ProtoStream
 	protoSwitch chan string
 	protoCancel context.CancelFunc
+	protoDone   bool
+	protoReady  bool
 	focused     bool
+
+	// inputCond wakes the single stdin reader goroutine in runProto/runAttach
+	// when a new stream/sink is installed or the session ends. Lazily initialized
+	// via inputCondLocked() so zero-value session{} structs in tests work without
+	// constructor changes. Guarded by mu.
+	inputCond *sync.Cond
 
 	// attachSwitch carries the attach command to re-exec when an
 	// AttachRetargeter provider's focus moved via tabAction ("select", "new",
@@ -339,6 +347,24 @@ func (s *session) finish(err error) {
 	s.exit(ee.ExitCode())
 }
 
+// inputCondLocked returns the lazily initialized condition variable used to
+// coordinate stdin delivery across runProto/runAttach retargets. Caller must
+// hold s.mu.
+func (s *session) inputCondLocked() *sync.Cond {
+	if s.inputCond == nil {
+		s.inputCond = sync.NewCond(&s.mu)
+	}
+	return s.inputCond
+}
+
+// broadcastInputLocked wakes any goroutine waiting on inputCond. Caller must
+// hold s.mu.
+func (s *session) broadcastInputLocked() {
+	if s.inputCond != nil {
+		s.inputCond.Broadcast()
+	}
+}
+
 // hangup sends SIGHUP to a still-running process group after the caller
 // went away (like a closing terminal would).
 func (s *session) hangup() {
@@ -349,6 +375,7 @@ func (s *session) hangup() {
 	}
 	s.mu.Lock()
 	s.hangingUp = true
+	s.broadcastInputLocked()
 	cmd := s.cmd
 	ps := s.proto
 	cancel := s.protoCancel

@@ -626,6 +626,7 @@ func startIsolatedTuios() (*isolatedMuxer, error) {
 	}
 
 	newCmd := exec.Command(tuiosBin, "--server", serverName, "new", "--detach")
+	newCmd.Dir = sb.homeDir
 	newCmd.Env = tuiosEnv
 	if out, err := newCmd.CombinedOutput(); err != nil {
 		cleanupDaemon()
