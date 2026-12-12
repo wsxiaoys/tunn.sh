@@ -97,21 +97,26 @@ func findCCompiler() (string, []string) {
 func TestDartDLABIAgainstSDKHeaders(t *testing.T) {
 	t.Parallel()
 
+	skipOrFatal := t.Skipf
+	if os.Getenv("TUNN_REQUIRE_DART_ABI_CHECK") == "1" {
+		skipOrFatal = t.Fatalf
+	}
+
 	if unsafe.Sizeof(uintptr(0)) != 8 {
-		t.Skipf("Dart DL ABI drift check only targets 64-bit platforms (uintptr=%d bytes)", unsafe.Sizeof(uintptr(0)))
+		skipOrFatal("Dart DL ABI drift check only targets 64-bit platforms (uintptr=%d bytes)", unsafe.Sizeof(uintptr(0)))
 	}
 
 	includeDir, triedDirs := findDartSDKIncludeDir()
 	if includeDir == "" {
 		if len(triedDirs) == 0 {
-			t.Skipf("dart_api_dl.h not found; tried none (TUNN_DART_SDK_INCLUDE unset, FLUTTER_ROOT unset, flutter not on PATH); set TUNN_DART_SDK_INCLUDE or FLUTTER_ROOT")
+			skipOrFatal("dart_api_dl.h not found; tried none (TUNN_DART_SDK_INCLUDE unset, FLUTTER_ROOT unset, flutter not on PATH); set TUNN_DART_SDK_INCLUDE or FLUTTER_ROOT")
 		}
-		t.Skipf("dart_api_dl.h not found; tried %s; set TUNN_DART_SDK_INCLUDE or FLUTTER_ROOT", strings.Join(triedDirs, ", "))
+		skipOrFatal("dart_api_dl.h not found; tried %s; set TUNN_DART_SDK_INCLUDE or FLUTTER_ROOT", strings.Join(triedDirs, ", "))
 	}
 
 	cc, triedCC := findCCompiler()
 	if cc == "" {
-		t.Skipf("no C compiler found; tried %s; cannot compile Dart SDK ABI probe", strings.Join(triedCC, ", "))
+		skipOrFatal("no C compiler found; tried %s; cannot compile Dart SDK ABI probe", strings.Join(triedCC, ", "))
 	}
 
 	apiDLHeader := filepath.Join(includeDir, "dart_api_dl.h")

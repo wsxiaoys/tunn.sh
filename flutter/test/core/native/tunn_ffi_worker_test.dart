@@ -364,9 +364,8 @@ void main() {
   group('TunnFfiWorkerPool.instance native integration', () {
     test('runs isolateResetRelay and isolateSocksReset via shared pool',
         () async {
-      final existingDylib = findBuiltLibtunnDylib();
+      final existingDylib = requireOrSkipBuiltLibtunnDylib();
       if (existingDylib == null) {
-        markTestSkipped('libtunn is not built in this environment');
         return;
       }
 

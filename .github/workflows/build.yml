@@ -89,7 +89,7 @@ jobs:
           if grep -qEv '^(flutter|web/app)/' <<< "$files"; then
             go_changed=true
           fi
-          if grep -qE '^(flutter/|testdata/(envelopes|contracts|relayproto)/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if grep -qE '^(flutter/|cmd/libtunn/|testdata/(envelopes|contracts|relayproto)/|\.github/workflows/build\.yml$)' <<< "$files"; then
             flutter_changed=true
           fi
           if grep -qE '(project\.pbxproj$|^\.github/workflows/build\.yml$)' <<< "$files"; then
@@ -261,6 +261,10 @@ jobs:
         working-directory: flutter
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -274,7 +278,18 @@ jobs:
         run: flutter pub get
       - name: flutter analyze
         run: flutter analyze --no-fatal-infos
+      - name: build libtunn & check Dart DL ABI
+        working-directory: .
+        run: |
+          set -euo pipefail
+          make dial-lib-linux
+          out=$(TUNN_REQUIRE_DART_ABI_CHECK=1 go test -v ./cmd/libtunn -run '^TestDartDLABIAgainstSDKHeaders$' -count=1)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q -- '--- PASS: TestDartDLABIAgainstSDKHeaders'
       - name: flutter test
+        env:
+          TUNN_DIAL_LIB: ${{ github.workspace }}/bin/libtunn.so
+          TUNN_REQUIRE_NATIVE_LIB: '1'
         run: flutter test
       - name: pigeon generated-code drift check
         run: |
