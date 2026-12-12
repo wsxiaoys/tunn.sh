@@ -6,9 +6,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -74,56 +71,6 @@ class _EmittingTerminalSession implements SshTerminalSession {
 
   @override
   Future<void> send(List<int> data) async {}
-}
-
-class _MuxerAuxSession extends _EmittingTerminalSession
-    implements SshSessionAux {
-  _MuxerAuxSession({this.state, this.fetchStateGate});
-
-  TermState? state;
-  Future<void>? fetchStateGate;
-
-  @override
-  Future<TermState?> fetchState({
-    Duration timeout = const Duration(seconds: 4),
-  }) async {
-    final gate = fetchStateGate;
-    if (gate != null) {
-      await gate;
-    }
-    return state;
-  }
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-    Duration timeout = const Duration(seconds: 5),
-  }) async => state;
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
-
-  @override
-  Future<void> focus({Duration timeout = const Duration(seconds: 2)}) async {}
-
-  @override
-  Future<void> blur({Duration timeout = const Duration(seconds: 2)}) async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<SftpSession> openSftp() => throw UnimplementedError();
 }
 
 /// A session whose teardown fails: its stdout subscription refuses to cancel
@@ -479,27 +426,23 @@ void main() {
   });
 
   group('TerminalSessionController silent reconnect scrollback reset', () {
+    const rexState = TermState(
+      muxer: 'rex',
+      tabs: [TerminalTab(id: 'block:1', title: 'shell', active: true)],
+    );
+    const hcState = TermState(
+      muxer: 'hc',
+      tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
+    );
+
     test(
       'rex silent reconnect via fetchState keeps buffer until replay and does not duplicate across consecutive reconnects',
       () async {
-        const rexState = TermState(
-          muxer: 'rex',
-          tabs: [TerminalTab(id: 'block:1', title: 'shell', active: true)],
+        final (:sessions, :controller) = _createReconnectHarness(
+          'rex-resume',
+          (_) => ControllableAuxSession(state: rexState),
+          disablePolling: true,
         );
-        final sessions = <_MuxerAuxSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _MuxerAuxSession(state: rexState);
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('rex-resume'),
-          repository: repository,
-          statePollInterval: const Duration(minutes: 5),
-          cpuWarmupDelay: const Duration(minutes: 5),
-        );
-        addTearDown(controller.dispose);
-
         final replay = _buildScrollbackReplay();
 
         await controller.connect();
@@ -508,17 +451,10 @@ void main() {
 
         sessions[0].emitStdout('$_rexProtoAttachReset$replay');
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+        ]);
 
         // Track every terminal listener notification during silent reconnect to
         // verify there is no intermediate blank frame before replay arrives.
@@ -541,78 +477,40 @@ void main() {
         expect(controller.status, TerminalConnectionStatus.connected);
 
         // Buffer must NOT be blanked before the first stdout arrives.
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[1].emitStdout('$_rexProtoAttachReset$replay');
         await Future<void>.delayed(Duration.zero);
         expect(sawBlankFrame, isFalse);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-30',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+          'SCROLLBACK-LINE-30',
+        ]);
 
         // 2nd consecutive silent reconnect.
         sessions[1].alive = false;
         await controller.handleAppResumed();
         expect(sessions.length, 3);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[2].emitStdout('$_rexProtoAttachReset$replay');
         await Future<void>.delayed(Duration.zero);
         expect(sawBlankFrame, isFalse);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-30',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+          'SCROLLBACK-LINE-30',
+        ]);
       },
     );
 
     test(
       'rex silent reconnect via snapshotAgents resets before replay without fetchState',
       () async {
-        final sessions = <_EmittingTerminalSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _EmittingTerminalSession();
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('rex-snapshot'),
-          repository: repository,
+        final (:sessions, :controller) = _createReconnectHarness(
+          'rex-snapshot',
+          (_) => _EmittingTerminalSession(),
           snapshotAgents: const [
             RoomAgent(
               tab: 'block:1',
@@ -622,67 +520,39 @@ void main() {
             ),
           ],
         );
-        addTearDown(controller.dispose);
-
         final replay = _buildScrollbackReplay();
 
         await controller.connect();
         sessions[0].emitStdout(replay);
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[0].alive = false;
         await controller.handleAppResumed();
         expect(sessions.length, 2);
 
         // Still visible before first stdout arrives.
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         // Even a raw replay without CSI 2 J resets cleanly because snapshotAgents
         // marked this session as muxer-backed.
         sessions[1].emitStdout(replay);
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+        ]);
       },
     );
 
     test(
       'hc silent reconnect replaces raw history replay without CSI 2 J',
       () async {
-        const hcState = TermState(
-          muxer: 'hc',
-          tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
+        final (:sessions, :controller) = _createReconnectHarness(
+          'hc-resume',
+          (_) => ControllableAuxSession(state: hcState),
+          disablePolling: true,
         );
-        final sessions = <_MuxerAuxSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _MuxerAuxSession(state: hcState);
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('hc-resume'),
-          repository: repository,
-          statePollInterval: const Duration(minutes: 5),
-          cpuWarmupDelay: const Duration(minutes: 5),
-        );
-        addTearDown(controller.dispose);
-
         final rawHistory = _buildScrollbackReplay();
 
         await controller.connect();
@@ -691,42 +561,23 @@ void main() {
 
         sessions[0].emitStdout(rawHistory);
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[0].alive = false;
         await controller.handleAppResumed();
         expect(sessions.length, 2);
 
         // Before replay arrives, old scrollback remains on screen.
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         // hc emits raw history with no CSI 2 J at all.
         sessions[1].emitStdout(rawHistory);
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-30',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+          'SCROLLBACK-LINE-30',
+        ]);
       },
     );
 
@@ -734,29 +585,14 @@ void main() {
       'unexpected drop + scheduleAutoReconnect remembers muxer across clearStatus and resets before replay',
       () async {
         final fake = FakeAsync();
-        const hcState = TermState(
-          muxer: 'hc',
-          tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
+        final (:sessions, :controller) = _createReconnectHarness(
+          'auto-reconnect-muxer',
+          (_) => ControllableAuxSession(state: hcState),
+          disablePolling: true,
+          reconnectInitialDelay: const Duration(milliseconds: 10),
+          reconnectMaxDelay: const Duration(milliseconds: 20),
+          fake: fake,
         );
-        final sessions = <_MuxerAuxSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _MuxerAuxSession(state: hcState);
-          sessions.add(session);
-          return session;
-        });
-        late final TerminalSessionController controller;
-        fake.run((_) {
-          controller = TerminalSessionController(
-            host: buildHost('auto-reconnect-muxer'),
-            repository: repository,
-            reconnectInitialDelay: const Duration(milliseconds: 10),
-            reconnectMaxDelay: const Duration(milliseconds: 20),
-            statePollInterval: const Duration(minutes: 5),
-            cpuWarmupDelay: const Duration(minutes: 5),
-          );
-        });
-        addTearDown(() => fake.run((_) => controller.dispose()));
-
         final replay = _buildScrollbackReplay();
 
         fake.run((_) => unawaited(controller.connect()));
@@ -765,10 +601,7 @@ void main() {
 
         fake.run((_) => sessions[0].emitStdout(replay));
         await _pumpFakeMicrotasks(fake);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         // Unexpected remote drop triggers _ctrl.clearStatus() (clearing muxer
         // to '') before scheduleAutoReconnect() runs _reconnectSilently().
@@ -784,51 +617,30 @@ void main() {
         expect(controller.status, TerminalConnectionStatus.connected);
 
         // Still visible before first stdout arrives.
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         fake.run((_) => sessions[1].emitStdout(replay));
         await _pumpFakeMicrotasks(fake);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+        ]);
       },
     );
 
     test(
       'silent reconnect before any TermState poll resets when protoAttachReset arrives (single chunk and split chunks)',
       () async {
-        final sessions = <_EmittingTerminalSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _EmittingTerminalSession();
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('unknown-muxer-preamble'),
-          repository: repository,
+        final (:sessions, :controller) = _createReconnectHarness(
+          'unknown-muxer-preamble',
+          (_) => _EmittingTerminalSession(),
         );
-        addTearDown(controller.dispose);
-
         final replay = _buildScrollbackReplay();
 
         await controller.connect();
         sessions[0].emitStdout('$_rexProtoAttachReset$replay');
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         // 1st silent reconnect: protoAttachReset split across two chunks
         // before `\x1b[2J`.
@@ -841,24 +653,14 @@ void main() {
         sessions[1].emitStdout(_rexProtoAttachReset.substring(0, splitAt));
         await Future<void>.delayed(Duration.zero);
         // Old scrollback still intact after control-only prefix.
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[1].emitStdout('${_rexProtoAttachReset.substring(splitAt)}$replay');
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+        ]);
 
         // 2nd silent reconnect: split right inside `\x1b[2J` (`\x1b[2` | `J`).
         sessions[1].alive = false;
@@ -868,26 +670,16 @@ void main() {
         final splitMidCsi = splitAt + 3; // after `\x1b[2`
         sessions[2].emitStdout(_rexProtoAttachReset.substring(0, splitMidCsi));
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[2].emitStdout(
           '${_rexProtoAttachReset.substring(splitMidCsi)}$replay',
         );
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+        ]);
 
         // 3rd silent reconnect: split preamble that enters alt-screen in chunk
         // 1 (`\x1b[?1049h\x1b[2`) and finishes `CSI 2 J` in chunk 2 must stay
@@ -922,10 +714,7 @@ void main() {
         // still detect `CSI 2 J` and clear stale scrollback.
         sessions[3].emitStdout('\x1b[?1049l$replay');
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[3].alive = false;
         await controller.handleAppResumed();
@@ -933,51 +722,34 @@ void main() {
 
         sessions[4].emitStdout('\x1b]0;unterminated\x1b[2J\x1b[H$replay');
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+        ]);
       },
     );
 
     test(
       'fetchState resolving muxer between split alt-screen preamble chunks preserves alt-screen and parser state',
       () async {
-        const rexState = TermState(
+        const vimState = TermState(
           muxer: 'rex',
           tabs: [TerminalTab(id: 'block:1', title: 'vim', active: true)],
         );
         final initialGate = Completer<void>();
         final reconnectGate = Completer<void>();
-        final sessions = <_MuxerAuxSession>[];
-        final repository = CountingTerminalRepository((count) {
-          final session = _MuxerAuxSession(
-            state: rexState,
-            fetchStateGate: count == 0
-                ? initialGate.future
-                : reconnectGate.future,
-          );
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('race-split-alt'),
-          repository: repository,
-          statePollInterval: const Duration(minutes: 5),
-          cpuWarmupDelay: const Duration(minutes: 5),
+        final (:sessions, :controller) = _createReconnectHarness(
+          'race-split-alt',
+          (count) => ControllableAuxSession(
+            state: vimState,
+            fetchStateGate: count == 0 ? initialGate : reconnectGate,
+          ),
+          disablePolling: true,
+          onTearDown: () {
+            if (!initialGate.isCompleted) initialGate.complete();
+            if (!reconnectGate.isCompleted) reconnectGate.complete();
+          },
         );
-        addTearDown(() {
-          if (!initialGate.isCompleted) initialGate.complete();
-          if (!reconnectGate.isCompleted) reconnectGate.complete();
-          controller.dispose();
-        });
 
         await controller.connect();
         // Initial connection drops before fetchState ever resolves, so hadMuxer
@@ -1023,17 +795,10 @@ void main() {
     test(
       'split CSI 2 J without following home sequence does not print orphaned completion byte',
       () async {
-        final sessions = <_EmittingTerminalSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _EmittingTerminalSession();
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('split-csi-no-home'),
-          repository: repository,
+        final (:sessions, :controller) = _createReconnectHarness(
+          'split-csi-no-home',
+          (_) => _EmittingTerminalSession(),
         );
-        addTearDown(controller.dispose);
 
         await controller.connect();
         sessions[0].alive = false;
@@ -1057,44 +822,26 @@ void main() {
     test(
       'fetchState resolving hc muxer between control-only chunk 1 and raw history chunk 2 resets without duplicating',
       () async {
-        const hcState = TermState(
-          muxer: 'hc',
-          tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
-        );
         final initialGate = Completer<void>();
         final reconnectGate = Completer<void>();
-        final sessions = <_MuxerAuxSession>[];
-        final repository = CountingTerminalRepository((count) {
-          final session = _MuxerAuxSession(
+        final (:sessions, :controller) = _createReconnectHarness(
+          'race-hc-osc',
+          (count) => ControllableAuxSession(
             state: hcState,
-            fetchStateGate: count == 0
-                ? initialGate.future
-                : reconnectGate.future,
-          );
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('race-hc-osc'),
-          repository: repository,
-          statePollInterval: const Duration(minutes: 5),
-          cpuWarmupDelay: const Duration(minutes: 5),
+            fetchStateGate: count == 0 ? initialGate : reconnectGate,
+          ),
+          disablePolling: true,
+          onTearDown: () {
+            if (!initialGate.isCompleted) initialGate.complete();
+            if (!reconnectGate.isCompleted) reconnectGate.complete();
+          },
         );
-        addTearDown(() {
-          if (!initialGate.isCompleted) initialGate.complete();
-          if (!reconnectGate.isCompleted) reconnectGate.complete();
-          controller.dispose();
-        });
-
         final replay = _buildScrollbackReplay();
 
         await controller.connect();
         sessions[0].emitStdout(replay);
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[0].alive = false;
         await controller.handleAppResumed();
@@ -1112,25 +859,11 @@ void main() {
         // Chunk 2 emits raw history with no CSI 2 J.
         sessions[1].emitStdout(replay);
         await Future<void>.delayed(Duration.zero);
-
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-30',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+          'SCROLLBACK-LINE-30',
+        ]);
       },
     );
 
@@ -1138,16 +871,12 @@ void main() {
       'dropped session mid-OSC and mid-CSI does not corrupt output after silent or manual reconnect',
       () async {
         // 1. Plain shell silent reconnect after mid-OSC and mid-CSI drops.
-        final plainSessions = <_EmittingTerminalSession>[];
-        final plainController = TerminalSessionController(
-          host: buildHost('parser-reset-plain'),
-          repository: CountingTerminalRepository((_) {
-            final s = _EmittingTerminalSession();
-            plainSessions.add(s);
-            return s;
-          }),
+        final plain = _createReconnectHarness(
+          'parser-reset-plain',
+          (_) => _EmittingTerminalSession(),
         );
-        addTearDown(plainController.dispose);
+        final plainSessions = plain.sessions;
+        final plainController = plain.controller;
 
         await plainController.connect();
         plainSessions[0].emitStdout('BEFORE-OSC\r\n\x1b]0;partial');
@@ -1179,22 +908,18 @@ void main() {
         expect(manualText, isNot(contains('BEFORE-OSC')));
 
         // 2. hc muxer silent reconnect after mid-OSC drop.
-        const hcState = TermState(
-          muxer: 'hc',
-          tabs: [TerminalTab(id: 't1', title: 'shell', active: true)],
+        final hc = _createReconnectHarness(
+          'parser-reset-hc',
+          (_) => ControllableAuxSession(
+            state: const TermState(
+              muxer: 'hc',
+              tabs: [TerminalTab(id: 't1', title: 'shell', active: true)],
+            ),
+          ),
+          disablePolling: true,
         );
-        final hcSessions = <_MuxerAuxSession>[];
-        final hcController = TerminalSessionController(
-          host: buildHost('parser-reset-hc'),
-          repository: CountingTerminalRepository((_) {
-            final s = _MuxerAuxSession(state: hcState);
-            hcSessions.add(s);
-            return s;
-          }),
-          statePollInterval: const Duration(minutes: 5),
-          cpuWarmupDelay: const Duration(minutes: 5),
-        );
-        addTearDown(hcController.dispose);
+        final hcSessions = hc.sessions;
+        final hcController = hc.controller;
 
         await hcController.connect();
         await Future<void>.delayed(Duration.zero);
@@ -1214,34 +939,18 @@ void main() {
     test(
       'deferred reset is not consumed by a chunk stripped to empty by outputFilter',
       () async {
-        const hcState = TermState(
-          muxer: 'hc',
-          tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
+        final (:sessions, :controller) = _createReconnectHarness(
+          'apc-filtered',
+          (_) => ControllableAuxSession(state: hcState),
+          disablePolling: true,
         );
-        final sessions = <_MuxerAuxSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _MuxerAuxSession(state: hcState);
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('apc-filtered'),
-          repository: repository,
-          statePollInterval: const Duration(minutes: 5),
-          cpuWarmupDelay: const Duration(minutes: 5),
-        );
-        addTearDown(controller.dispose);
-
         final replay = _buildScrollbackReplay();
 
         await controller.connect();
         await Future<void>.delayed(Duration.zero);
         sessions[0].emitStdout(replay);
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         sessions[0].alive = false;
         await controller.handleAppResumed();
@@ -1251,42 +960,25 @@ void main() {
         // strips to an empty string; it must NOT consume the deferred reset.
         sessions[1].emitStdout('\x1b_foo\x1b\\');
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
+        _expectReplayOnce(controller);
 
         // Next chunk carries the real replay and must still reset cleanly.
         sessions[1].emitStdout(replay);
         await Future<void>.delayed(Duration.zero);
-        expect(
-          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
-          1,
-        );
-        expect(
-          _countOccurrences(
-            _terminalText(controller.terminal),
-            'SCROLLBACK-LINE-01',
-          ),
-          1,
-        );
+        _expectReplayOnce(controller, const [
+          'LOGO-BANNER',
+          'SCROLLBACK-LINE-01',
+        ]);
       },
     );
 
     test(
       'plain shell silent reconnect preserves old scrollback when login banner arrives',
       () async {
-        final sessions = <_EmittingTerminalSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _EmittingTerminalSession();
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('plain-shell-resume'),
-          repository: repository,
+        final (:sessions, :controller) = _createReconnectHarness(
+          'plain-shell-resume',
+          (_) => _EmittingTerminalSession(),
         );
-        addTearDown(controller.dispose);
 
         await controller.connect();
         // Push SENTINEL-BUFFER into scrollback above the 24-row viewport so a
@@ -1323,17 +1015,10 @@ void main() {
     test(
       'manual reconnect resets main and alt buffers, alt-screen, and synchronized output mode',
       () async {
-        final sessions = <_EmittingTerminalSession>[];
-        final repository = CountingTerminalRepository((_) {
-          final session = _EmittingTerminalSession();
-          sessions.add(session);
-          return session;
-        });
-        final controller = TerminalSessionController(
-          host: buildHost('full-reset-reconnect'),
-          repository: repository,
+        final (:sessions, :controller) = _createReconnectHarness(
+          'full-reset-reconnect',
+          (_) => _EmittingTerminalSession(),
         );
-        addTearDown(controller.dispose);
 
         await controller.connect();
 
@@ -1377,6 +1062,58 @@ void main() {
       },
     );
   });
+}
+
+({List<T> sessions, TerminalSessionController controller})
+_createReconnectHarness<T extends SshTerminalSession>(
+  String hostName,
+  T Function(int attempt) sessionFactory, {
+  List<RoomAgent> snapshotAgents = const [],
+  bool disablePolling = false,
+  Duration reconnectInitialDelay = const Duration(seconds: 1),
+  Duration reconnectMaxDelay = const Duration(seconds: 15),
+  FakeAsync? fake,
+  VoidCallback? onTearDown,
+}) {
+  final sessions = <T>[];
+  final repository = CountingTerminalRepository((count) {
+    final session = sessionFactory(count);
+    sessions.add(session);
+    return session;
+  });
+  TerminalSessionController build() => TerminalSessionController(
+    host: buildHost(hostName),
+    repository: repository,
+    snapshotAgents: snapshotAgents,
+    reconnectInitialDelay: reconnectInitialDelay,
+    reconnectMaxDelay: reconnectMaxDelay,
+    statePollInterval: disablePolling
+        ? const Duration(minutes: 5)
+        : const Duration(seconds: 3),
+    cpuWarmupDelay: disablePolling
+        ? const Duration(minutes: 5)
+        : const Duration(milliseconds: 1200),
+  );
+  final controller = fake != null ? fake.run((_) => build()) : build();
+  addTearDown(() {
+    onTearDown?.call();
+    if (fake != null) {
+      fake.run((_) => controller.dispose());
+    } else {
+      controller.dispose();
+    }
+  });
+  return (sessions: sessions, controller: controller);
+}
+
+void _expectReplayOnce(
+  TerminalSessionController controller, [
+  List<String> needles = const ['LOGO-BANNER'],
+]) {
+  final text = _terminalText(controller.terminal);
+  for (final needle in needles) {
+    expect(_countOccurrences(text, needle), 1, reason: needle);
+  }
 }
 
 /// Drains both [FakeAsync] microtasks and root-zone microtasks (such as

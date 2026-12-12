@@ -25,6 +25,14 @@ VtTerminal _createTerminal({int cols = 80, int rows = 24}) {
   return t;
 }
 
+VtTerminal _termWithRows(int cols, List<String> rows) {
+  final t = _createTerminal()..resize(cols, 10);
+  for (var i = 0; i < rows.length; i++) {
+    t.writeText('\x1b[${i + 1};1H${rows[i]}');
+  }
+  return t;
+}
+
 void main() {
   group('extractTerminalUrlAt', () {
     late VtTerminal terminal;
@@ -681,73 +689,26 @@ void main() {
       'does not over-join full-width URLs with prose sentences, closed '
       'delimiters, or Key: labels',
       () {
-        // 1) Full-width URL followed by Title-case prose sentence
-        final prose = _createTerminal()..resize(32, 10);
-        prose.writeText('\x1b[1;1Hhttps://example.com/auth/sign-in');
-        prose.writeText('\x1b[2;1HThen open your browser to finish');
-        expect(
-          extractTerminalUrlAt(prose, const VtCellOffset(5, 0)),
-          'https://example.com/auth/sign-in',
-        );
-        expect(extractTerminalUrlAt(prose, const VtCellOffset(2, 1)), isNull);
+        const cases = [
+          // 1) Full-width URL followed by Title-case prose sentence
+          (32, ['https://example.com/auth/sign-in', 'Then open your browser to finish'], 5, 'https://example.com/auth/sign-in', 2),
+          // 2) Sentence-punctuated URL followed by `Run make test` or `Done!`
+          (30, ['See https://example.com/guide.', 'Run make test'], 8, 'https://example.com/guide', 1),
+          (30, ['See https://example.com/guide.', 'Done!'], 8, 'https://example.com/guide', 1),
+          // 3) Closed paren `(https://...)` followed by `Done!`
+          (32, ['(https://example.com/auth/login)', 'Done!'], 5, 'https://example.com/auth/login', 1),
+          // 4) Closed bracket `[https://...]` and single-quoted `'https://...'`
+          (32, ['[https://example.com/auth/login]', 'next-token'], 5, 'https://example.com/auth/login', 1),
+          (32, ["'https://example.com/auth/login'", 'next-token'], 5, 'https://example.com/auth/login', 1),
+          // 5) `Key: ` label after full-width URL
+          (32, ['https://example.com/auth/sign-in', 'Status: 200 OK'], 5, 'https://example.com/auth/sign-in', 2),
+        ];
 
-        // 2) Sentence-punctuated URL followed by `Run make test` or `Done!`
-        final sentence = _createTerminal()..resize(30, 10);
-        sentence.writeText('\x1b[1;1HSee https://example.com/guide.');
-        sentence.writeText('\x1b[2;1HRun make test');
-        expect(
-          extractTerminalUrlAt(sentence, const VtCellOffset(8, 0)),
-          'https://example.com/guide',
-        );
-        expect(extractTerminalUrlAt(sentence, const VtCellOffset(1, 1)), isNull);
-
-        final exclaim = _createTerminal()..resize(30, 10);
-        exclaim.writeText('\x1b[1;1HSee https://example.com/guide.');
-        exclaim.writeText('\x1b[2;1HDone!');
-        expect(
-          extractTerminalUrlAt(exclaim, const VtCellOffset(8, 0)),
-          'https://example.com/guide',
-        );
-        expect(extractTerminalUrlAt(exclaim, const VtCellOffset(1, 1)), isNull);
-
-        // 3) Closed paren `(https://...)` followed by `Done!`
-        final paren = _createTerminal()..resize(32, 10);
-        paren.writeText('\x1b[1;1H(https://example.com/auth/login)');
-        paren.writeText('\x1b[2;1HDone!');
-        expect(
-          extractTerminalUrlAt(paren, const VtCellOffset(5, 0)),
-          'https://example.com/auth/login',
-        );
-        expect(extractTerminalUrlAt(paren, const VtCellOffset(1, 1)), isNull);
-
-        // 4) Closed bracket `[https://...]` and single-quoted `'https://...'`
-        final bracket = _createTerminal()..resize(32, 10);
-        bracket.writeText('\x1b[1;1H[https://example.com/auth/login]');
-        bracket.writeText('\x1b[2;1Hnext-token');
-        expect(
-          extractTerminalUrlAt(bracket, const VtCellOffset(5, 0)),
-          'https://example.com/auth/login',
-        );
-        expect(extractTerminalUrlAt(bracket, const VtCellOffset(1, 1)), isNull);
-
-        final quoted = _createTerminal()..resize(32, 10);
-        quoted.writeText("\x1b[1;1H'https://example.com/auth/login'");
-        quoted.writeText('\x1b[2;1Hnext-token');
-        expect(
-          extractTerminalUrlAt(quoted, const VtCellOffset(5, 0)),
-          'https://example.com/auth/login',
-        );
-        expect(extractTerminalUrlAt(quoted, const VtCellOffset(1, 1)), isNull);
-
-        // 5) `Key: ` label after full-width URL
-        final label = _createTerminal()..resize(32, 10);
-        label.writeText('\x1b[1;1Hhttps://example.com/auth/sign-in');
-        label.writeText('\x1b[2;1HStatus: 200 OK');
-        expect(
-          extractTerminalUrlAt(label, const VtCellOffset(5, 0)),
-          'https://example.com/auth/sign-in',
-        );
-        expect(extractTerminalUrlAt(label, const VtCellOffset(2, 1)), isNull);
+        for (final (cols, rows, hitCol, expected, missCol) in cases) {
+          final t = _termWithRows(cols, rows);
+          expect(extractTerminalUrlAt(t, VtCellOffset(hitCol, 0)), expected);
+          expect(extractTerminalUrlAt(t, VtCellOffset(missCol, 1)), isNull);
+        }
       },
     );
 
@@ -782,10 +743,10 @@ void main() {
       () {
         // Vite/Next.js dev-server banner at widths 36 and 40.
         for (final width in [36, 40]) {
-          final banner = _createTerminal()..resize(width, 10);
-          banner.writeText('\x1b[1;1H  Local:   http://localhost:5173/');
-          banner.writeText('\x1b[2;1H  Network: http://192.168.1.5:5173/');
-
+          final banner = _termWithRows(width, const [
+            '  Local:   http://localhost:5173/',
+            '  Network: http://192.168.1.5:5173/',
+          ]);
           expect(
             extractTerminalUrlAt(banner, const VtCellOffset(15, 0)),
             'http://localhost:5173/',
@@ -798,25 +759,16 @@ void main() {
           );
         }
 
-        // URL ending in `/` followed by `Status: 200 OK`
-        final statusTerm = _createTerminal()..resize(24, 10);
-        statusTerm.writeText('\x1b[1;1Hhttps://example.com/api/');
-        statusTerm.writeText('\x1b[2;1HStatus: 200 OK');
-        expect(
-          extractTerminalUrlAt(statusTerm, const VtCellOffset(5, 0)),
-          'https://example.com/api/',
-        );
-        expect(extractTerminalUrlAt(statusTerm, const VtCellOffset(2, 1)), isNull);
-
-        // URL ending in `/` followed by Title-case prose
-        final proseTerm = _createTerminal()..resize(25, 10);
-        proseTerm.writeText('\x1b[1;1Hhttps://example.com/auth/');
-        proseTerm.writeText('\x1b[2;1HThen open your browser');
-        expect(
-          extractTerminalUrlAt(proseTerm, const VtCellOffset(5, 0)),
-          'https://example.com/auth/',
-        );
-        expect(extractTerminalUrlAt(proseTerm, const VtCellOffset(2, 1)), isNull);
+        // URL ending in `/` followed by `Status: 200 OK` or Title-case prose
+        const trailingCases = [
+          (24, ['https://example.com/api/', 'Status: 200 OK'], 'https://example.com/api/'),
+          (25, ['https://example.com/auth/', 'Then open your browser'], 'https://example.com/auth/'),
+        ];
+        for (final (cols, rows, expected) in trailingCases) {
+          final t = _termWithRows(cols, rows);
+          expect(extractTerminalUrlAt(t, const VtCellOffset(5, 0)), expected);
+          expect(extractTerminalUrlAt(t, const VtCellOffset(2, 1)), isNull);
+        }
       },
     );
 
@@ -878,74 +830,37 @@ void main() {
       'does not glue HTTP route logs, filesystem paths, or sentence-period '
       'prose onto URLs while keeping http:/ + /host and wrapped host dots',
       () {
-        // HTTP route log (width 40)
-        final routeLog = _createTerminal()..resize(40, 10);
-        routeLog.writeText('\x1b[1;1HListening on http://localhost:5173');
-        routeLog.writeText('\x1b[2;1H/api/v1/health -> 200 OK');
-        expect(
-          extractTerminalUrlAt(routeLog, const VtCellOffset(16, 0)),
-          'http://localhost:5173',
-        );
-        expect(extractTerminalUrlAt(routeLog, const VtCellOffset(2, 1)), isNull);
+        const noJoinCases = [
+          (40, ['Listening on http://localhost:5173', '/api/v1/health -> 200 OK'], 16, 'http://localhost:5173', 2),
+          (80, ['Serving at http://127.0.0.1:8080/', '/Users/dev/my-long-project-name/packages/web/dist/index.html'], 15, 'http://127.0.0.1:8080/', 5),
+          (40, ['Visit https://example.com/docs.', 'configuration-file-path is /etc/tunn'], 10, 'https://example.com/docs', 5),
+        ];
+        for (final (cols, rows, hitCol, expected, missCol) in noJoinCases) {
+          final t = _termWithRows(cols, rows);
+          expect(extractTerminalUrlAt(t, VtCellOffset(hitCol, 0)), expected);
+          expect(extractTerminalUrlAt(t, VtCellOffset(missCol, 1)), isNull);
+        }
 
-        // Filesystem path after trailing `/` (width 80)
-        final fsPath = _createTerminal()..resize(80, 10);
-        fsPath.writeText('\x1b[1;1HServing at http://127.0.0.1:8080/');
-        fsPath.writeText(
-          '\x1b[2;1H/Users/dev/my-long-project-name/packages/web/dist/index.html',
-        );
-        expect(
-          extractTerminalUrlAt(fsPath, const VtCellOffset(15, 0)),
-          'http://127.0.0.1:8080/',
-        );
-        expect(extractTerminalUrlAt(fsPath, const VtCellOffset(5, 1)), isNull);
-
-        // Sentence-ending period + lowercase line (width 40)
-        final periodProse = _createTerminal()..resize(40, 10);
-        periodProse.writeText('\x1b[1;1HVisit https://example.com/docs.');
-        periodProse.writeText('\x1b[2;1Hconfiguration-file-path is /etc/tunn');
-        expect(
-          extractTerminalUrlAt(periodProse, const VtCellOffset(10, 0)),
-          'https://example.com/docs',
-        );
-        expect(
-          extractTerminalUrlAt(periodProse, const VtCellOffset(5, 1)),
-          isNull,
-        );
-
-        // Split inside `://` (`http:/` + `/localhost:8085`) still joins cleanly
-        final splitScheme = _createTerminal()..resize(40, 10);
-        splitScheme.writeText('\x1b[1;1HSee http:/');
-        splitScheme.writeText(
-          '\x1b[2;1H/localhost:8085/very/long/callback/path',
-        );
-        const expectedSplit = 'http://localhost:8085/very/long/callback/path';
-        expect(
-          extractTerminalUrlAt(splitScheme, const VtCellOffset(5, 0)),
-          expectedSplit,
-        );
-        expect(
-          extractTerminalUrlAt(splitScheme, const VtCellOffset(5, 1)),
-          expectedSplit,
-        );
-
-        // Continuation row ending with `.` inside a wrapped host still joins
-        final hostDot = _createTerminal()..resize(56, 10);
-        hostDot.writeText(
-          '\x1b[1;1Hhttps://accounts.google.com/o/oauth2/v2/auth?client_id=',
-        );
-        hostDot.writeText('\x1b[2;1H6qr4p6gpi6hn506pt8ejuq83di341hur.apps.');
-        hostDot.writeText('\x1b[3;1Hgoogleusercontent.com&scope=openid');
-        const expectedHostDot =
+        // Split inside `://` and wrapped host dots still join cleanly.
+        const joinCases = [
+          (40, ['See http:/', '/localhost:8085/very/long/callback/path'], 'http://localhost:8085/very/long/callback/path'),
+          (
+            56,
+            [
+              'https://accounts.google.com/o/oauth2/v2/auth?client_id=',
+              '6qr4p6gpi6hn506pt8ejuq83di341hur.apps.',
+              'googleusercontent.com&scope=openid',
+            ],
             'https://accounts.google.com/o/oauth2/v2/auth?client_id='
-            '6qr4p6gpi6hn506pt8ejuq83di341hur.apps.'
-            'googleusercontent.com&scope=openid';
-        for (var row = 0; row < 3; row++) {
-          expect(
-            extractTerminalUrlAt(hostDot, VtCellOffset(5, row)),
-            expectedHostDot,
-            reason: 'row $row should rejoin host dot wrap',
-          );
+                '6qr4p6gpi6hn506pt8ejuq83di341hur.apps.'
+                'googleusercontent.com&scope=openid',
+          ),
+        ];
+        for (final (cols, rows, expected) in joinCases) {
+          final t = _termWithRows(cols, rows);
+          for (var row = 0; row < rows.length; row++) {
+            expect(extractTerminalUrlAt(t, VtCellOffset(5, row)), expected);
+          }
         }
       },
     );
@@ -1356,70 +1271,29 @@ void main() {
     });
 
     test('rejoins hard-wrapped file paths across dashes, mid-extension, CJK prefixes, and indents', () {
-      // 1) Break after `-` with word-wrap gap
-      final dashAfter = _createTerminal()..resize(60, 10);
-      dashAfter.writeText(
-        '\x1b[1;1H~/.gemini/antigravity-cli/brain/12345678-1234-4123-',
-      );
-      dashAfter.writeText('\x1b[2;1H8123-1234567890ab/mock_1.png');
-      const expected1 =
+      const uuidPath =
           '~/.gemini/antigravity-cli/brain/12345678-1234-4123-8123-1234567890ab/mock_1.png';
-      expect(
-        extractTerminalTapTargetAt(dashAfter, const VtCellOffset(10, 0)),
-        const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
-      );
-      expect(
-        extractTerminalTapTargetAt(dashAfter, const VtCellOffset(5, 1)),
-        const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
-      );
+      const cases = [
+        // 1) Break after `-` with word-wrap gap
+        (60, ['~/.gemini/antigravity-cli/brain/12345678-1234-4123-', '8123-1234567890ab/mock_1.png'], [VtCellOffset(10, 0), VtCellOffset(5, 1)], uuidPath, null),
+        // 2) Break before `-` (`...12345678` + `-1234-...`)
+        (60, ['~/.gemini/antigravity-cli/brain/12345678', '-1234-4123-8123-1234567890ab/mock_1.png'], [VtCellOffset(10, 0), VtCellOffset(5, 1)], uuidPath, null),
+        // 3) CJK prefix + mid-extension wrap (`.pn` + `g`)
+        (54, ['截图：~/.gemini/antigravity-cli/brain/mock_2b_inbox.pn', 'g'], [VtCellOffset(12, 0), VtCellOffset(0, 1)], '~/.gemini/antigravity-cli/brain/mock_2b_inbox.png', null),
+        // 4) Indented wrapped relative path (leading indent spaces return null)
+        (60, ['     flutter/lib/features/terminal/presentation/widgets/ter', '     minal_switching_overlay.dart'], [VtCellOffset(10, 0), VtCellOffset(10, 1)], 'flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart', VtCellOffset(2, 1)),
+      ];
 
-      // 2) Break before `-` (`...12345678` + `-1234-...`)
-      final dashBefore = _createTerminal()..resize(60, 10);
-      dashBefore.writeText('\x1b[1;1H~/.gemini/antigravity-cli/brain/12345678');
-      dashBefore.writeText('\x1b[2;1H-1234-4123-8123-1234567890ab/mock_1.png');
-      expect(
-        extractTerminalTapTargetAt(dashBefore, const VtCellOffset(10, 0)),
-        const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
-      );
-      expect(
-        extractTerminalTapTargetAt(dashBefore, const VtCellOffset(5, 1)),
-        const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
-      );
-
-      // 3) CJK prefix + mid-extension wrap (`.pn` + `g`)
-      final cjkWrap = _createTerminal()..resize(54, 10);
-      cjkWrap.writeText(
-        '\x1b[1;1H截图：~/.gemini/antigravity-cli/brain/mock_2b_inbox.pn',
-      );
-      cjkWrap.writeText('\x1b[2;1Hg');
-      const expected3 = '~/.gemini/antigravity-cli/brain/mock_2b_inbox.png';
-      expect(
-        extractTerminalTapTargetAt(cjkWrap, const VtCellOffset(12, 0)),
-        const TerminalFilePathTarget(rawPath: expected3, fromOsc8: false),
-      );
-      expect(
-        extractTerminalTapTargetAt(cjkWrap, const VtCellOffset(0, 1)),
-        const TerminalFilePathTarget(rawPath: expected3, fromOsc8: false),
-      );
-
-      // 4) Indented wrapped relative path
-      final indented = _createTerminal()..resize(60, 10);
-      indented.writeText(
-        '\x1b[1;1H     flutter/lib/features/terminal/presentation/widgets/ter',
-      );
-      indented.writeText('\x1b[2;1H     minal_switching_overlay.dart');
-      const expected4 =
-          'flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
-      expect(
-        extractTerminalTapTargetAt(indented, const VtCellOffset(10, 0)),
-        const TerminalFilePathTarget(rawPath: expected4, fromOsc8: false),
-      );
-      expect(
-        extractTerminalTapTargetAt(indented, const VtCellOffset(10, 1)),
-        const TerminalFilePathTarget(rawPath: expected4, fromOsc8: false),
-      );
-      // Tapping the leading indent spaces on row 1 returns null.
-      expect(extractTerminalTapTargetAt(indented, const VtCellOffset(2, 1)), isNull);
+      for (final (cols, rows, hits, expected, miss) in cases) {
+        final t = _termWithRows(cols, rows);
+        final target = TerminalFilePathTarget(rawPath: expected, fromOsc8: false);
+        for (final cell in hits) {
+          expect(extractTerminalTapTargetAt(t, cell), target);
+        }
+        if (miss != null) {
+          expect(extractTerminalTapTargetAt(t, miss), isNull);
+        }
+      }
     });
 
     test('URLs always take priority over file paths and non-paths are rejected', () {

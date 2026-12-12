@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
@@ -70,157 +71,167 @@ void main() {
   group('TerminalSessionController optimistic unblock', () {
     test(
       'immediately flips isActiveTabBlocked to false, projects activeTab as working, and triggers accelerated reconcile poll',
-      () async {
-        final now = DateTime.utc(2026, 12, 11, 10, 0, 1);
-        final aux = ControllableAuxSession(state: _blockedState());
-        final controller = TerminalSessionController(
-          host: buildHost('laptop'),
-          repository: ImmediateTerminalRepository(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-          optimisticUnblockReconcileDelay: const Duration(milliseconds: 40),
-          clock: () => now,
-        );
-        addTearDown(controller.dispose);
+      () {
+        fakeAsync((async) {
+          final baseTime = DateTime.utc(2026, 12, 11, 10, 0, 1);
+          final aux = ControllableAuxSession(state: _blockedState());
+          final controller = TerminalSessionController(
+            host: buildHost('laptop'),
+            repository: ImmediateTerminalRepository(aux),
+            statePollInterval: const Duration(hours: 1),
+            cpuWarmupDelay: const Duration(hours: 1),
+            optimisticUnblockReconcileDelay: const Duration(milliseconds: 40),
+            clock: () => async.getClock(baseTime).now(),
+          );
+          addTearDown(controller.dispose);
 
-        await controller.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        expect(controller.isActiveTabBlocked, isTrue);
-        expect(controller.activeTab?.status?.state, AgentState.blocked);
-        final pollsBefore = aux.fetchStateCalls;
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          expect(controller.isActiveTabBlocked, isTrue);
+          expect(controller.activeTab?.status?.state, AgentState.blocked);
+          final pollsBefore = aux.fetchStateCalls;
 
-        var notifications = 0;
-        controller.addListener(() => notifications += 1);
+          var notifications = 0;
+          controller.addListener(() => notifications += 1);
 
-        // Node will confirm working on the accelerated reconcile poll.
-        aux.state = _blockedState(status: _workingT1);
-        controller.markActiveTabOptimisticallyUnblocked();
+          // Node will confirm working on the accelerated reconcile poll.
+          aux.state = _blockedState(status: _workingT1);
+          controller.markActiveTabOptimisticallyUnblocked();
 
-        // Immediate optimistic projection.
-        expect(controller.isActiveTabBlocked, isFalse);
-        expect(controller.activeTab?.status?.state, AgentState.working);
-        expect(controller.activeTab?.status?.since, isEmpty);
-        expect(notifications, 1);
+          // Immediate optimistic projection.
+          expect(controller.isActiveTabBlocked, isFalse);
+          expect(controller.activeTab?.status?.state, AgentState.working);
+          expect(controller.activeTab?.status?.since, isEmpty);
+          expect(notifications, 1);
 
-        // Accelerated reconcile fires without waiting for statePollInterval.
-        await Future<void>.delayed(const Duration(milliseconds: 80));
-        expect(aux.fetchStateCalls, greaterThan(pollsBefore));
-        expect(controller.isActiveTabBlocked, isFalse);
-        expect(controller.activeTab?.status, _workingT1);
+          // Accelerated reconcile fires without waiting for statePollInterval.
+          async.elapse(const Duration(milliseconds: 40));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, greaterThan(pollsBefore));
+          expect(controller.isActiveTabBlocked, isFalse);
+          expect(controller.activeTab?.status, _workingT1);
+        });
       },
     );
 
     test(
       'early poll returning the same blockedSince does not flicker back to blocked, and TTL expiry rolls back to blocked',
-      () async {
-        var now = DateTime.utc(2026, 12, 11, 10, 0, 1);
-        final aux = ControllableAuxSession(state: _blockedState());
-        final controller = TerminalSessionController(
-          host: buildHost('laptop'),
-          repository: ImmediateTerminalRepository(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-          optimisticUnblockTtl: const Duration(milliseconds: 80),
-          optimisticUnblockReconcileDelay: const Duration(milliseconds: 20),
-          clock: () => now,
-        );
-        addTearDown(controller.dispose);
+      () {
+        fakeAsync((async) {
+          final baseTime = DateTime.utc(2026, 12, 11, 10, 0, 1);
+          final aux = ControllableAuxSession(state: _blockedState());
+          final controller = TerminalSessionController(
+            host: buildHost('laptop'),
+            repository: ImmediateTerminalRepository(aux),
+            statePollInterval: const Duration(hours: 1),
+            cpuWarmupDelay: const Duration(hours: 1),
+            optimisticUnblockTtl: const Duration(milliseconds: 80),
+            optimisticUnblockReconcileDelay: const Duration(milliseconds: 20),
+            clock: () => async.getClock(baseTime).now(),
+          );
+          addTearDown(controller.dispose);
 
-        await controller.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        expect(controller.isActiveTabBlocked, isTrue);
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          expect(controller.isActiveTabBlocked, isTrue);
 
-        controller.markActiveTabOptimisticallyUnblocked();
-        expect(controller.isActiveTabBlocked, isFalse);
+          controller.markActiveTabOptimisticallyUnblocked();
+          expect(controller.isActiveTabBlocked, isFalse);
 
-        // Early poll at +25ms returns the SAME blockedSince: must stay working.
-        now = now.add(const Duration(milliseconds: 25));
-        await Future<void>.delayed(const Duration(milliseconds: 30));
-        expect(controller.isActiveTabBlocked, isFalse);
-        expect(controller.activeTab?.status?.state, AgentState.working);
+          // Early poll at +25ms returns the SAME blockedSince: must stay working.
+          async.elapse(const Duration(milliseconds: 25));
+          async.flushMicrotasks();
+          expect(controller.isActiveTabBlocked, isFalse);
+          expect(controller.activeTab?.status?.state, AgentState.working);
 
-        // Advance clock past TTL and let the expiry timer fire: rolls back!
-        var notificationsAfterTtl = 0;
-        controller.addListener(() => notificationsAfterTtl += 1);
-        now = now.add(const Duration(milliseconds: 100));
-        await Future<void>.delayed(const Duration(milliseconds: 90));
+          // Advance clock past TTL and let the expiry timer fire: rolls back!
+          var notificationsAfterTtl = 0;
+          controller.addListener(() => notificationsAfterTtl += 1);
+          async.elapse(const Duration(milliseconds: 60));
+          async.flushMicrotasks();
 
-        expect(controller.isActiveTabBlocked, isTrue);
-        expect(controller.activeTab?.status, _blockedT1);
-        expect(notificationsAfterTtl, greaterThanOrEqualTo(1));
+          expect(controller.isActiveTabBlocked, isTrue);
+          expect(controller.activeTab?.status, _blockedT1);
+          expect(notificationsAfterTtl, greaterThanOrEqualTo(1));
+        });
       },
     );
 
     test(
       'poll returning a newer blockedSince immediately clears optimistic unblock and surfaces blocked again',
-      () async {
-        final now = DateTime.utc(2026, 12, 11, 10, 0, 1);
-        final aux = ControllableAuxSession(state: _blockedState());
-        final controller = TerminalSessionController(
-          host: buildHost('laptop'),
-          repository: ImmediateTerminalRepository(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-          optimisticUnblockTtl: const Duration(seconds: 30),
-          optimisticUnblockReconcileDelay: const Duration(hours: 1),
-          clock: () => now,
-        );
-        addTearDown(controller.dispose);
+      () {
+        fakeAsync((async) {
+          final baseTime = DateTime.utc(2026, 12, 11, 10, 0, 1);
+          final aux = ControllableAuxSession(state: _blockedState());
+          final controller = TerminalSessionController(
+            host: buildHost('laptop'),
+            repository: ImmediateTerminalRepository(aux),
+            statePollInterval: const Duration(hours: 1),
+            cpuWarmupDelay: const Duration(hours: 1),
+            optimisticUnblockTtl: const Duration(seconds: 30),
+            optimisticUnblockReconcileDelay: const Duration(hours: 1),
+            clock: () => async.getClock(baseTime).now(),
+          );
+          addTearDown(controller.dispose);
 
-        await controller.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        expect(controller.isActiveTabBlocked, isTrue);
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          expect(controller.isActiveTabBlocked, isTrue);
 
-        controller.markActiveTabOptimisticallyUnblocked();
-        expect(controller.isActiveTabBlocked, isFalse);
+          controller.markActiveTabOptimisticallyUnblocked();
+          expect(controller.isActiveTabBlocked, isFalse);
 
-        var notifications = 0;
-        controller.addListener(() => notifications += 1);
+          var notifications = 0;
+          controller.addListener(() => notifications += 1);
 
-        // A brand-new blocked prompt arrives with a different `since`.
-        aux.state = _blockedState(status: _blockedT1Newer);
-        controller.refreshState();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
+          // A brand-new blocked prompt arrives with a different `since`.
+          aux.state = _blockedState(status: _blockedT1Newer);
+          controller.refreshState();
+          async.flushMicrotasks();
 
-        expect(controller.isActiveTabBlocked, isTrue);
-        expect(controller.activeTab?.status, _blockedT1Newer);
-        expect(notifications, greaterThanOrEqualTo(1));
+          expect(controller.isActiveTabBlocked, isTrue);
+          expect(controller.activeTab?.status, _blockedT1Newer);
+          expect(notifications, greaterThanOrEqualTo(1));
+        });
       },
     );
 
     test(
       'clears expectedBlockedTabId before live state arrives and protects against immediate stale blocked poll',
-      () async {
-        final now = DateTime.utc(2026, 12, 11, 10, 0, 1);
-        final completer = Completer<TermState?>();
-        final aux = ControllableAuxSession(state: _blockedState());
-        final controller = TerminalSessionController(
-          host: buildHost('laptop'),
-          repository: ImmediateTerminalRepository(
-            _PendingFirstPollAux(completer.future, aux),
-          ),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-          optimisticUnblockTtl: const Duration(seconds: 5),
-          optimisticUnblockReconcileDelay: const Duration(hours: 1),
-          clock: () => now,
-        );
-        addTearDown(controller.dispose);
+      () {
+        fakeAsync((async) {
+          final baseTime = DateTime.utc(2026, 12, 11, 10, 0, 1);
+          final completer = Completer<TermState?>();
+          final aux = ControllableAuxSession(state: _blockedState());
+          final controller = TerminalSessionController(
+            host: buildHost('laptop'),
+            repository: ImmediateTerminalRepository(
+              _PendingFirstPollAux(completer.future, aux),
+            ),
+            statePollInterval: const Duration(hours: 1),
+            cpuWarmupDelay: const Duration(hours: 1),
+            optimisticUnblockTtl: const Duration(seconds: 5),
+            optimisticUnblockReconcileDelay: const Duration(hours: 1),
+            clock: () => async.getClock(baseTime).now(),
+          );
+          addTearDown(controller.dispose);
 
-        controller.expectBlockedTab('t1');
-        await controller.connect();
-        expect(controller.isActiveTabBlocked, isTrue);
-        expect(controller.isExpectedBlockedTab, isTrue);
+          controller.expectBlockedTab('t1');
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          expect(controller.isActiveTabBlocked, isTrue);
+          expect(controller.isExpectedBlockedTab, isTrue);
 
-        controller.markActiveTabOptimisticallyUnblocked();
-        expect(controller.isExpectedBlockedTab, isFalse);
-        expect(controller.isActiveTabBlocked, isFalse);
+          controller.markActiveTabOptimisticallyUnblocked();
+          expect(controller.isExpectedBlockedTab, isFalse);
+          expect(controller.isActiveTabBlocked, isFalse);
 
-        // First live poll arrives still showing t1 blocked -> stays projected working.
-        completer.complete(_blockedState());
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        expect(controller.isActiveTabBlocked, isFalse);
-        expect(controller.activeTab?.status?.state, AgentState.working);
+          // First live poll arrives still showing t1 blocked -> stays projected working.
+          completer.complete(_blockedState());
+          async.flushMicrotasks();
+          expect(controller.isActiveTabBlocked, isFalse);
+          expect(controller.activeTab?.status?.state, AgentState.working);
+        });
       },
     );
   });
@@ -251,10 +262,8 @@ void main() {
       final focusNode = FocusNode();
       addTearDown(focusNode.dispose);
 
-      await tester.runAsync(() async {
-        await controller.connect();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      });
+      await controller.connect();
+      await tester.pump();
       expect(controller.isActiveTabBlocked, isTrue);
 
       await tester.pumpWidget(

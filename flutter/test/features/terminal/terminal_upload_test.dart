@@ -469,140 +469,39 @@ void main() {
   });
 
   group('insertSpacedToken', () {
-    test('returns current unchanged when token is empty or whitespace', () {
-      const value = TextEditingValue(
-        text: 'hello',
-        selection: TextSelection.collapsed(offset: 5),
-      );
-      expect(insertSpacedToken(value, ''), value);
-      expect(insertSpacedToken(value, '   '), value);
-    });
+    const cases = <(String, String, int, int, String, String, int?)>[
+      ('returns current unchanged when token is empty or whitespace (empty)', 'hello', 5, 5, '', 'hello', 5),
+      ('returns current unchanged when token is empty or whitespace (whitespace)', 'hello', 5, 5, '   ', 'hello', 5),
+      ('adds trailing space when inserting into an empty field', '', -1, -1, "'/a/my shot.png'", "'/a/my shot.png' ", 17),
+      ('adds leading and trailing space after existing non-space text', 'check this', 10, 10, "'/a/shot.png'", "check this '/a/shot.png' ", 25),
+      ('does not double-space when existing text ends with whitespace', 'check this ', 11, 11, "'/a/shot.png'", "check this '/a/shot.png' ", 25),
+      ('pads both sides when cursor is in the middle of non-space text', 'foobar', 3, 3, "'/a.png'", "foo '/a.png' bar", 13),
+      ('avoids extra spaces when cursor is adjacent to existing spaces (after space)', 'foo bar', 4, 4, "'/a.png'", "foo '/a.png' bar", null),
+      ('avoids extra spaces when cursor is adjacent to existing spaces (before space)', 'foo bar', 3, 3, "'/a.png'", "foo '/a.png' bar", 12),
+      ('avoids extra spaces when cursor is adjacent to existing spaces (between spaces)', 'foo  bar', 4, 4, "'/a.png'", "foo '/a.png' bar", 12),
+      ('replaces active selection cleanly (surrounded)', 'check OLD now', 6, 9, "'/a.png'", "check '/a.png' now", 14),
+      ('replaces active selection cleanly (tight)', 'fooBARbaz', 6, 3, "'/a.png'", "foo '/a.png' baz", null),
+      ('appends at end when selection is invalid', 'check this', -1, -1, "'/a.png'", "check this '/a.png' ", 20),
+      ('handles multi-path tokens with clean outer spacing', 'compare', 7, 7, " '/a/1.png' '/a/2.png' ", "compare '/a/1.png' '/a/2.png' ", 30),
+    ];
 
-    test('adds trailing space when inserting into an empty field', () {
-      final result = insertSpacedToken(
-        TextEditingValue.empty,
-        "'/a/my shot.png'",
-      );
-      expect(result.text, "'/a/my shot.png' ");
-      expect(
-        result.selection,
-        const TextSelection.collapsed(offset: "'/a/my shot.png' ".length),
-      );
-    });
-
-    test('adds leading and trailing space after existing non-space text', () {
-      const current = TextEditingValue(
-        text: 'check this',
-        selection: TextSelection.collapsed(offset: 10),
-      );
-      final result = insertSpacedToken(current, "'/a/shot.png'");
-      expect(result.text, "check this '/a/shot.png' ");
-      expect(
-        result.selection,
-        TextSelection.collapsed(offset: result.text.length),
-      );
-    });
-
-    test('does not double-space when existing text ends with whitespace', () {
-      const current = TextEditingValue(
-        text: 'check this ',
-        selection: TextSelection.collapsed(offset: 11),
-      );
-      final result = insertSpacedToken(current, "'/a/shot.png'");
-      expect(result.text, "check this '/a/shot.png' ");
-      expect(
-        result.selection,
-        TextSelection.collapsed(offset: result.text.length),
-      );
-    });
-
-    test('pads both sides when cursor is in the middle of non-space text', () {
-      const current = TextEditingValue(
-        text: 'foobar',
-        selection: TextSelection.collapsed(offset: 3),
-      );
-      final result = insertSpacedToken(current, "'/a.png'");
-      expect(result.text, "foo '/a.png' bar");
-      expect(
-        result.selection,
-        const TextSelection.collapsed(offset: "foo '/a.png' ".length),
-      );
-    });
-
-    test('avoids extra spaces when cursor is adjacent to existing spaces', () {
-      const afterSpace = TextEditingValue(
-        text: 'foo bar',
-        selection: TextSelection.collapsed(offset: 4),
-      );
-      expect(
-        insertSpacedToken(afterSpace, "'/a.png'").text,
-        "foo '/a.png' bar",
-      );
-
-      const beforeSpace = TextEditingValue(
-        text: 'foo bar',
-        selection: TextSelection.collapsed(offset: 3),
-      );
-      final beforeRes = insertSpacedToken(beforeSpace, "'/a.png'");
-      expect(beforeRes.text, "foo '/a.png' bar");
-      expect(
-        beforeRes.selection,
-        const TextSelection.collapsed(offset: "foo '/a.png'".length),
-      );
-
-      const betweenSpaces = TextEditingValue(
-        text: 'foo  bar',
-        selection: TextSelection.collapsed(offset: 4),
-      );
-      final betweenRes = insertSpacedToken(betweenSpaces, "'/a.png'");
-      expect(betweenRes.text, "foo '/a.png' bar");
-      expect(
-        betweenRes.selection,
-        const TextSelection.collapsed(offset: "foo '/a.png'".length),
-      );
-    });
-
-    test('replaces active selection cleanly', () {
-      const surrounded = TextEditingValue(
-        text: 'check OLD now',
-        selection: TextSelection(baseOffset: 6, extentOffset: 9),
-      );
-      final res = insertSpacedToken(surrounded, "'/a.png'");
-      expect(res.text, "check '/a.png' now");
-      expect(
-        res.selection,
-        const TextSelection.collapsed(offset: "check '/a.png'".length),
-      );
-
-      const tight = TextEditingValue(
-        text: 'fooBARbaz',
-        selection: TextSelection(baseOffset: 6, extentOffset: 3),
-      );
-      expect(insertSpacedToken(tight, "'/a.png'").text, "foo '/a.png' baz");
-    });
-
-    test('appends at end when selection is invalid', () {
-      const invalid = TextEditingValue(text: 'check this');
-      final result = insertSpacedToken(invalid, "'/a.png'");
-      expect(result.text, "check this '/a.png' ");
-      expect(
-        result.selection,
-        TextSelection.collapsed(offset: result.text.length),
-      );
-    });
-
-    test('handles multi-path tokens with clean outer spacing', () {
-      const current = TextEditingValue(
-        text: 'compare',
-        selection: TextSelection.collapsed(offset: 7),
-      );
-      final result = insertSpacedToken(current, " '/a/1.png' '/a/2.png' ");
-      expect(result.text, "compare '/a/1.png' '/a/2.png' ");
-      expect(
-        result.selection,
-        TextSelection.collapsed(offset: result.text.length),
-      );
-    });
+    for (final (name, text, base, extent, token, expectedText, expectedOffset)
+        in cases) {
+      test(name, () {
+        final value = TextEditingValue(
+          text: text,
+          selection: TextSelection(baseOffset: base, extentOffset: extent),
+        );
+        final result = insertSpacedToken(value, token);
+        expect(result.text, expectedText);
+        if (expectedOffset != null) {
+          expect(
+            result.selection,
+            TextSelection.collapsed(offset: expectedOffset),
+          );
+        }
+      });
+    }
   });
 
   group('Terminal upload flow', () {
