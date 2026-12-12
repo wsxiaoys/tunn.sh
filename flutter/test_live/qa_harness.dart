@@ -616,6 +616,12 @@ class QaSessionHarness {
     }
   }
 
+  final List<String> _cleanupTabIds = <String>[];
+
+  void registerCleanupTab(String tabId) {
+    _cleanupTabIds.add(tabId);
+  }
+
   Future<void> cleanupTabIfPresent(String? tabId) async {
     if (tabId == null || !session.isConnected) {
       return;
@@ -640,6 +646,119 @@ class QaSessionHarness {
     await session.disconnect();
     session.dispose();
     roomController.dispose();
+  }
+}
+
+/// Sends [marker] via [qaEchoMarker] and waits until [marker] appears in the
+/// active VT screen (or [guard] returns true, when provided).
+///
+/// Exactly one of [timeout] or [deadline] must be supplied.
+Future<void> qaEchoAndWait(
+  QaSessionHarness harness,
+  String marker, {
+  Duration? timeout,
+  DateTime? deadline,
+  bool Function()? guard,
+  String? description,
+}) async {
+  if ((timeout == null) == (deadline == null)) {
+    throw ArgumentError('qaEchoAndWait requires exactly one of timeout or deadline');
+  }
+  harness.session.sendText(qaEchoMarker(marker));
+  bool predicate() =>
+      (guard != null && guard()) ||
+      qaVtHasMarker(activeScreenText(harness.session.terminal), marker);
+  final desc = description ?? '$marker in vt';
+  if (deadline != null) {
+    await qaWaitUntilDeadline(
+      predicate,
+      deadline: deadline,
+      description: desc,
+    );
+  } else {
+    await qaWaitUntil(
+      predicate,
+      timeout: timeout!,
+      description: desc,
+    );
+  }
+}
+
+/// Runs a single-harness live QA scenario with standard fault-reset,
+/// failure-dump, tab-cleanup, and teardown scaffolding.
+///
+/// If [beforeOpen] returns a non-null node name, it is passed as `nodeName` to
+/// [QaSessionHarness.open]. Tabs registered via
+/// [QaSessionHarness.registerCleanupTab] are cleaned up in reverse order in
+/// `finally`, followed by [afterCleanup], fault reset (when
+/// [requiresFaultCtrl] is true), and [QaSessionHarness.close].
+Future<void> qaRunScenario(
+  QaEnv env, {
+  required String scenario,
+  bool requiresFaultCtrl = false,
+  int maxAutoReconnectAttempts = 0,
+  Duration statePollInterval = const Duration(milliseconds: 500),
+  Future<String?> Function()? beforeOpen,
+  Future<void> Function()? afterCleanup,
+  required Future<void> Function(QaSessionHarness harness) body,
+}) async {
+  final baseProfile = qaBaseNetProfile(env.netProfile);
+  if (requiresFaultCtrl) {
+    expect(
+      env.faultCtrlUrl,
+      isNotEmpty,
+      reason: 'env.json must provide fault_ctrl_url for $scenario',
+    );
+  }
+  QaSessionHarness? harness;
+  try {
+    if (requiresFaultCtrl) {
+      await qaBestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
+    }
+    final nodeName = beforeOpen != null ? await beforeOpen() : null;
+    harness = await QaSessionHarness.open(
+      env,
+      scenario: scenario,
+      nodeName: nodeName,
+      maxAutoReconnectAttempts: maxAutoReconnectAttempts,
+      statePollInterval: statePollInterval,
+    );
+    await body(harness);
+  } on Object catch (err) {
+    if (harness != null) {
+      harness.log.dumpVt('FAIL_$scenario', harness.session.terminal);
+      harness.log.log(
+        'assert_fail',
+        '[$scenario] $err',
+        extra: {'scenario': scenario},
+      );
+    }
+    rethrow;
+  } finally {
+    if (harness != null) {
+      for (final tabId in harness._cleanupTabIds.reversed) {
+        await harness.cleanupTabIfPresent(tabId);
+      }
+    }
+    if (afterCleanup != null) {
+      try {
+        await afterCleanup();
+      } catch (_) {}
+    }
+    if (requiresFaultCtrl) {
+      await qaBestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
+    }
+    if (harness != null) {
+      await harness.close();
+    }
   }
 }
 

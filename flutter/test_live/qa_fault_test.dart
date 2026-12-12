@@ -23,299 +23,212 @@ void main() {
   qaMain(
     <String, Future<void> Function(QaEnv env)>{
       // Scenario 13a: node-relay-fault (P1-6a)
-      'node-relay-fault': (env) async {
-      expect(
-        env.faultCtrlUrl,
-        isNotEmpty,
-        reason: 'env.json must provide fault_ctrl_url for node-relay-fault',
-      );
-      final baseProfile = qaBaseNetProfile(env.netProfile);
-      await qaBestEffortResetFaults(
-        env.faultCtrlUrl,
-        tcpProfile: baseProfile,
-      );
-      await qaPostFaultJson(
-        env.faultCtrlUrl,
-        '/node/profile',
-        <String, Object?>{'profile': 'clean'},
-      );
-      // Blackhole UDP so the session rides the node->relay TCP hop, then inject
-      // a 3s blackhole + drop on the node->relay side and verify transparent
-      // resume recovery (maxAutoReconnectAttempts: 0).
-      await qaPostFaultJson(
-        env.faultCtrlUrl,
-        '/udp/blackhole',
-        <String, Object?>{'mode': 'all'},
-      );
-      final harnessA = await QaSessionHarness.open(
+      'node-relay-fault': (env) => qaRunScenario(
         env,
         scenario: 'node-relay-fault',
-      );
-      try {
-        expect(harnessA.session.tunnelRoute?.kind, TunnelRouteKind.relay);
-        harnessA.session.sendText(qaEchoMarker('NODE_FAULT_PRE_OK'));
-        await qaWaitUntil(
-          () => qaVtHasMarker(
-            activeScreenText(harnessA.session.terminal),
-            'NODE_FAULT_PRE_OK',
-          ),
-          timeout: const Duration(seconds: 15),
-          description: 'NODE_FAULT_PRE_OK before node->relay fault',
-        );
-
-        await qaPostFaultJson(
-          env.faultCtrlUrl,
-          '/node/profile',
-          <String, Object?>{'profile': 'blackhole', 'duration_ms': 3000},
-        );
-        await qaPostFaultJson(env.faultCtrlUrl, '/node/drop');
-        await Future<void>.delayed(const Duration(milliseconds: 3500));
-        await qaPostFaultJson(
-          env.faultCtrlUrl,
-          '/node/profile',
-          <String, Object?>{'profile': 'clean'},
-        );
-
-        await qaWaitUntil(
-          () =>
-              harnessA.disconnectCount > 0 ||
-              !harnessA.session.isConnected ||
-              (harnessA.session.isConnected && !harnessA.session.isCtrlDegraded),
-          timeout: const Duration(seconds: 30),
-          description: 'recovery after 3s node->relay blackhole + drop',
-        );
-        harnessA.session.sendText(qaEchoMarker('NODE_FAULT_RECOVERED_OK'));
-        await qaWaitUntil(
-          () => qaVtHasMarker(
-            activeScreenText(harnessA.session.terminal),
-            'NODE_FAULT_RECOVERED_OK',
-          ),
-          timeout: const Duration(seconds: 20),
-          description: 'NODE_FAULT_RECOVERED_OK after node->relay recovery',
-        );
-        expect(harnessA.disconnectCount, 0);
-        expect(harnessA.session.isConnected, isTrue);
-      } on Object catch (err) {
-        harnessA.log.dumpVt('FAIL_node-relay-fault', harnessA.session.terminal);
-        harnessA.log.log(
-          'assert_fail',
-          '[node-relay-fault] $err',
-          extra: {'scenario': 'node-relay-fault'},
-        );
-        rethrow;
-      } finally {
-        try {
+        requiresFaultCtrl: true,
+        beforeOpen: () async {
           await qaPostFaultJson(
             env.faultCtrlUrl,
             '/node/profile',
             <String, Object?>{'profile': 'clean'},
           );
-        } catch (_) {}
-        await qaBestEffortResetFaults(
+          // Blackhole UDP so the session rides the node->relay TCP hop, then inject
+          // a 3s blackhole + drop on the node->relay side and verify transparent
+          // resume recovery (maxAutoReconnectAttempts: 0).
+          await qaPostFaultJson(
+            env.faultCtrlUrl,
+            '/udp/blackhole',
+            <String, Object?>{'mode': 'all'},
+          );
+          return null;
+        },
+        afterCleanup: () => qaPostFaultJson(
           env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-        await harnessA.close();
-      }
-      },
+          '/node/profile',
+          <String, Object?>{'profile': 'clean'},
+        ),
+        body: (harnessA) async {
+          expect(harnessA.session.tunnelRoute?.kind, TunnelRouteKind.relay);
+          await qaEchoAndWait(
+            harnessA,
+            'NODE_FAULT_PRE_OK',
+            timeout: const Duration(seconds: 15),
+            description: 'NODE_FAULT_PRE_OK before node->relay fault',
+          );
+
+          await qaPostFaultJson(
+            env.faultCtrlUrl,
+            '/node/profile',
+            <String, Object?>{'profile': 'blackhole', 'duration_ms': 3000},
+          );
+          await qaPostFaultJson(env.faultCtrlUrl, '/node/drop');
+          await Future<void>.delayed(const Duration(milliseconds: 3500));
+          await qaPostFaultJson(
+            env.faultCtrlUrl,
+            '/node/profile',
+            <String, Object?>{'profile': 'clean'},
+          );
+
+          await qaWaitUntil(
+            () =>
+                harnessA.disconnectCount > 0 ||
+                !harnessA.session.isConnected ||
+                (harnessA.session.isConnected &&
+                    !harnessA.session.isCtrlDegraded),
+            timeout: const Duration(seconds: 30),
+            description: 'recovery after 3s node->relay blackhole + drop',
+          );
+          await qaEchoAndWait(
+            harnessA,
+            'NODE_FAULT_RECOVERED_OK',
+            timeout: const Duration(seconds: 20),
+            description: 'NODE_FAULT_RECOVERED_OK after node->relay recovery',
+          );
+          expect(harnessA.disconnectCount, 0);
+          expect(harnessA.session.isConnected, isTrue);
+        },
+      ),
 
       // Scenario 15: peer-relay-failover (P2-8)
-      'peer-relay-failover': (env) async {
-        expect(
-          env.faultCtrlUrl,
-          isNotEmpty,
-          reason:
-              'env.json must provide fault_ctrl_url for peer-relay-failover',
-        );
-        final baseProfile = qaBaseNetProfile(env.netProfile);
-        await qaBestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-        );
-      await qaPostFaultJson(env.faultCtrlUrl, '/peer_relay/start');
-      final wanInfo = await qaPostFaultJson(env.faultCtrlUrl, '/wan_node/start');
-      final wanNodeName = wanInfo['node_name'] as String;
-      // Blackhole direct UDP to qa-node-wan so the caller must route through
-      // the in-room peer relay (qa-peer-relay, both advertising loopback srflx).
-      await qaPostFaultJson(
-        env.faultCtrlUrl,
-        '/wan_udp/blackhole',
-        <String, Object?>{'mode': 'all'},
-      );
-      final harness = await QaSessionHarness.open(
+      'peer-relay-failover': (env) => qaRunScenario(
         env,
         scenario: 'peer-relay-failover',
-        nodeName: wanNodeName,
-      );
-      final session = harness.session;
-      final log = harness.log;
-      try {
-        expect(
-          session.tunnelRoute?.kind,
-          TunnelRouteKind.peerRelay,
-          reason:
-              'peer-relay-failover must land on peer-relay when direct UDP is blackholed',
-        );
-        session.sendText(qaEchoMarker('PEER_RELAY_OK'));
-        await qaWaitUntil(
-          () => qaVtHasMarker(activeScreenText(session.terminal), 'PEER_RELAY_OK'),
-          timeout: const Duration(seconds: 15),
-          description: 'PEER_RELAY_OK over in-room peer relay',
-        );
+        requiresFaultCtrl: true,
+        beforeOpen: () async {
+          await qaPostFaultJson(env.faultCtrlUrl, '/peer_relay/start');
+          final wanInfo = await qaPostFaultJson(
+            env.faultCtrlUrl,
+            '/wan_node/start',
+          );
+          final wanNodeName = wanInfo['node_name'] as String;
+          // Blackhole direct UDP to qa-node-wan so the caller must route through
+          // the in-room peer relay (qa-peer-relay, both advertising loopback srflx).
+          await qaPostFaultJson(
+            env.faultCtrlUrl,
+            '/wan_udp/blackhole',
+            <String, Object?>{'mode': 'all'},
+          );
+          return wanNodeName;
+        },
+        afterCleanup: () async {
+          try {
+            await qaPostFaultJson(env.faultCtrlUrl, '/peer_relay/stop');
+          } catch (_) {}
+          try {
+            await qaPostFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
+          } catch (_) {}
+        },
+        body: (harness) async {
+          final session = harness.session;
+          expect(
+            session.tunnelRoute?.kind,
+            TunnelRouteKind.peerRelay,
+            reason:
+                'peer-relay-failover must land on peer-relay when direct UDP is blackholed',
+          );
+          await qaEchoAndWait(
+            harness,
+            'PEER_RELAY_OK',
+            timeout: const Duration(seconds: 15),
+            description: 'PEER_RELAY_OK over in-room peer relay',
+          );
 
-        // Kill the in-room peer relay mid-session; the session must fail over
-        // seamlessly to the central relay with zero disconnects.
-        await qaPostFaultJson(env.faultCtrlUrl, '/peer_relay/stop');
-        session.probeLink();
-
-        await qaWaitUntil(
-          () =>
-              harness.disconnectCount > 0 ||
-              !session.isConnected ||
-              (session.tunnelRoute?.kind == TunnelRouteKind.relay &&
-                  session.isConnected &&
-                  !session.isCtrlDegraded),
-          timeout: const Duration(seconds: 25),
-          description: 'peer-relay -> central relay failover within 25s',
-        );
-        session.sendText(qaEchoMarker('PEER_RELAY_FAILOVER_OK'));
-        await qaWaitUntil(
-          () => qaVtHasMarker(
-            activeScreenText(session.terminal),
-            'PEER_RELAY_FAILOVER_OK',
-          ),
-          timeout: const Duration(seconds: 15),
-          description: 'PEER_RELAY_FAILOVER_OK after peer relay died',
-        );
-        expect(session.tunnelRoute?.kind, TunnelRouteKind.relay);
-        expect(session.isConnected, isTrue);
-        expect(harness.disconnectCount, 0);
-        expect(session.isCtrlDegraded, isFalse);
-      } on Object catch (err) {
-        log.dumpVt('FAIL_peer-relay-failover', session.terminal);
-        log.log(
-          'assert_fail',
-          '[peer-relay-failover] $err',
-          extra: {'scenario': 'peer-relay-failover'},
-        );
-        rethrow;
-      } finally {
-        try {
+          // Kill the in-room peer relay mid-session; the session must fail over
+          // seamlessly to the central relay with zero disconnects.
           await qaPostFaultJson(env.faultCtrlUrl, '/peer_relay/stop');
-        } catch (_) {}
-        try {
-          await qaPostFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
-        } catch (_) {}
-        await qaBestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-        await harness.close();
-      }
-      },
+          session.probeLink();
+
+          await qaWaitUntil(
+            () =>
+                harness.disconnectCount > 0 ||
+                !session.isConnected ||
+                (session.tunnelRoute?.kind == TunnelRouteKind.relay &&
+                    session.isConnected &&
+                    !session.isCtrlDegraded),
+            timeout: const Duration(seconds: 25),
+            description: 'peer-relay -> central relay failover within 25s',
+          );
+          await qaEchoAndWait(
+            harness,
+            'PEER_RELAY_FAILOVER_OK',
+            timeout: const Duration(seconds: 15),
+            description: 'PEER_RELAY_FAILOVER_OK after peer relay died',
+          );
+          expect(session.tunnelRoute?.kind, TunnelRouteKind.relay);
+          expect(session.isConnected, isTrue);
+          expect(harness.disconnectCount, 0);
+          expect(session.isCtrlDegraded, isFalse);
+        },
+      ),
 
       // Scenario W2-3: mid-handshake-connect-fault
-      'mid-handshake-connect-fault': (env) async {
-      expect(
-        env.faultCtrlUrl,
-        isNotEmpty,
-        reason:
-            'env.json must provide fault_ctrl_url for mid-handshake-connect-fault',
-      );
-      final baseProfile = qaBaseNetProfile(env.netProfile);
-      QaSessionHarness? harness;
-      try {
-        await qaBestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-
-        // Inject a 1.5s TCP + UDP blackout BEFORE calling open().
-        await qaPostFaultJson(
-          env.faultCtrlUrl,
-          '/profile',
-          <String, Object?>{'profile': 'blackhole', 'duration_ms': 1500},
-        );
-        await qaPostFaultJson(
-          env.faultCtrlUrl,
-          '/udp/blackhole',
-          <String, Object?>{'mode': 'all', 'duration_ms': 1500},
-        );
-
-        harness = await QaSessionHarness.open(
+      'mid-handshake-connect-fault': (env) {
+        final baseProfile = qaBaseNetProfile(env.netProfile);
+        return qaRunScenario(
           env,
           scenario: 'mid-handshake-connect-fault',
+          requiresFaultCtrl: true,
           maxAutoReconnectAttempts: 3,
-        );
-        final session = harness.session;
-        final log = harness.log;
+          beforeOpen: () async {
+            // Inject a 1.5s TCP + UDP blackout BEFORE calling open().
+            await qaPostFaultJson(
+              env.faultCtrlUrl,
+              '/profile',
+              <String, Object?>{'profile': 'blackhole', 'duration_ms': 1500},
+            );
+            await qaPostFaultJson(
+              env.faultCtrlUrl,
+              '/udp/blackhole',
+              <String, Object?>{'mode': 'all', 'duration_ms': 1500},
+            );
+            return null;
+          },
+          body: (harness) async {
+            final session = harness.session;
+            final log = harness.log;
 
-        // Ensure base slow impairment is restored if running under slow net.
-        if (baseProfile == 'slow') {
-          await qaBestEffortResetFaults(
-            env.faultCtrlUrl,
-            tcpProfile: baseProfile,
-            restoreSlowUdp: true,
-          );
-        }
+            // Ensure base slow impairment is restored if running under slow net.
+            if (baseProfile == 'slow') {
+              await qaBestEffortResetFaults(
+                env.faultCtrlUrl,
+                tcpProfile: baseProfile,
+                restoreSlowUdp: true,
+              );
+            }
 
-        session.sendText(qaEchoMarker('MID_HANDSHAKE_OK'));
-        await qaWaitUntil(
-          () =>
-              !session.isConnected ||
-              qaVtHasMarker(activeScreenText(session.terminal), 'MID_HANDSHAKE_OK'),
-          timeout: const Duration(seconds: 15),
-          description: 'MID_HANDSHAKE_OK after mid-handshake connect fault',
-        );
-        log.dumpVt('w2_mid_handshake_ok', session.terminal);
+            await qaEchoAndWait(
+              harness,
+              'MID_HANDSHAKE_OK',
+              timeout: const Duration(seconds: 15),
+              guard: () => !session.isConnected,
+              description: 'MID_HANDSHAKE_OK after mid-handshake connect fault',
+            );
+            log.dumpVt('w2_mid_handshake_ok', session.terminal);
 
-        final screen = activeScreenText(session.terminal);
-        log.log(
-          'summary',
-          '[mid-handshake-connect-fault] route=${session.tunnelRoute?.kind} '
-              'isConnected=${session.isConnected} '
-              'isCtrlDegraded=${session.isCtrlDegraded}',
-          extra: {
-            'scenario': 'mid-handshake-connect-fault',
-            'route': session.tunnelRoute?.kind,
-            'is_connected': session.isConnected,
-            'is_ctrl_degraded': session.isCtrlDegraded,
+            final screen = activeScreenText(session.terminal);
+            log.log(
+              'summary',
+              '[mid-handshake-connect-fault] route=${session.tunnelRoute?.kind} '
+                  'isConnected=${session.isConnected} '
+                  'isCtrlDegraded=${session.isCtrlDegraded}',
+              extra: {
+                'scenario': 'mid-handshake-connect-fault',
+                'route': session.tunnelRoute?.kind,
+                'is_connected': session.isConnected,
+                'is_ctrl_degraded': session.isCtrlDegraded,
+              },
+            );
+
+            expect(session.isConnected, isTrue);
+            expect(session.isCtrlDegraded, isFalse);
+            expect(
+              qaVtHasMarker(screen, 'MID_HANDSHAKE_OK'),
+              isTrue,
+              reason: 'MID_HANDSHAKE_OK must appear in vt after recovery',
+            );
           },
         );
-
-        expect(session.isConnected, isTrue);
-        expect(session.isCtrlDegraded, isFalse);
-        expect(
-          qaVtHasMarker(screen, 'MID_HANDSHAKE_OK'),
-          isTrue,
-          reason: 'MID_HANDSHAKE_OK must appear in vt after recovery',
-        );
-      } on Object catch (err) {
-        if (harness != null) {
-          harness.log.dumpVt(
-            'FAIL_mid-handshake-connect-fault',
-            harness.session.terminal,
-          );
-          harness.log.log(
-            'assert_fail',
-            '[mid-handshake-connect-fault] $err',
-            extra: {'scenario': 'mid-handshake-connect-fault'},
-          );
-        }
-        rethrow;
-      } finally {
-        await qaBestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-        if (harness != null) {
-          await harness.close();
-        }
-      }
       },
 
       // Scenario W2-5: relay-server-restart
@@ -362,16 +275,12 @@ void main() {
         );
         expect(restartRespA['restarted'], isTrue);
 
-        directSession.sendText(qaEchoMarker('RELAY_RESTART_DIRECT_OK'));
-        await qaWaitUntil(
-          () =>
-              harnessDirect!.disconnectCount > 0 ||
-              !directSession.isConnected ||
-              qaVtHasMarker(
-                activeScreenText(directSession.terminal),
-                'RELAY_RESTART_DIRECT_OK',
-              ),
+        await qaEchoAndWait(
+          harnessDirect,
+          'RELAY_RESTART_DIRECT_OK',
           timeout: const Duration(seconds: 15),
+          guard: () =>
+              harnessDirect!.disconnectCount > 0 || !directSession.isConnected,
           description: 'RELAY_RESTART_DIRECT_OK after relay restart',
         );
         directLog.dumpVt('w2_relay_restart_direct', directSession.terminal);
@@ -562,13 +471,11 @@ void main() {
         final deadline = DateTime.now().add(
           env.responseBudget + const Duration(seconds: 5),
         );
-        session.sendText(qaEchoMarker(marker));
-        await qaWaitUntilDeadline(
-          () =>
-              harness.disconnectCount > 0 ||
-              !session.isConnected ||
-              qaVtHasMarker(activeScreenText(session.terminal), marker),
+        await qaEchoAndWait(
+          harness,
+          marker,
           deadline: deadline,
+          guard: () => harness.disconnectCount > 0 || !session.isConnected,
           description: '[chaos seed=$seed] $marker ($context)',
         );
         expect(
@@ -964,29 +871,14 @@ void main() {
       },
 
       // Scenario L2-1: l2-rehydrate-active-tab (Multi-Tab Active Tab Preservation)
-      'l2-rehydrate-active-tab': (env) async {
-        expect(
-          env.faultCtrlUrl,
-          isNotEmpty,
-          reason:
-              'env.json must provide fault_ctrl_url for l2-rehydrate-active-tab',
-        );
-        final baseProfile = qaBaseNetProfile(env.netProfile);
-        await qaBestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-        final harness = await QaSessionHarness.open(
-          env,
-          scenario: 'l2-rehydrate-active-tab',
-          maxAutoReconnectAttempts: 5,
-        );
-        final session = harness.session;
-        final log = harness.log;
-        String? tabBId;
-        String? tabCId;
-        try {
+      'l2-rehydrate-active-tab': (env) => qaRunScenario(
+        env,
+        scenario: 'l2-rehydrate-active-tab',
+        requiresFaultCtrl: true,
+        maxAutoReconnectAttempts: 5,
+        body: (harness) async {
+          final session = harness.session;
+          final log = harness.log;
           final baseTabIds = session.tabs.map((t) => t.id).toSet();
           final baseCount = baseTabIds.length;
 
@@ -996,11 +888,14 @@ void main() {
                 session.tabs.length == baseCount + 1 &&
                 session.activeTab != null &&
                 !baseTabIds.contains(session.activeTab!.id) &&
-                !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+                !TerminalSessionController.isPendingTabId(
+                  session.activeTab!.id,
+                ),
             timeout: const Duration(seconds: 15),
             description: 'tabB settled',
           );
-          tabBId = session.activeTab!.id;
+          final tabBId = session.activeTab!.id;
+          harness.registerCleanupTab(tabBId);
 
           expect(await session.newTab(), isTrue, reason: 'newTab(C)');
           await qaWaitUntil(
@@ -1009,11 +904,13 @@ void main() {
                 session.activeTab != null &&
                 !baseTabIds.contains(session.activeTab!.id) &&
                 session.activeTab!.id != tabBId &&
-                !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+                !TerminalSessionController.isPendingTabId(
+                  session.activeTab!.id,
+                ),
             timeout: const Duration(seconds: 15),
             description: 'tabC settled',
           );
-          tabCId = session.activeTab!.id;
+          harness.registerCleanupTab(session.activeTab!.id);
 
           // Switch to middle tab (tabBId) so active != first and != last.
           expect(await session.selectTab(tabBId), isTrue, reason: 'selectTab(B)');
@@ -1023,12 +920,9 @@ void main() {
             description: 'activeTab == tabBId ($tabBId)',
           );
           await Future<void>.delayed(const Duration(milliseconds: 250));
-          session.sendText(qaEchoMarker('L2_ACTIVE_TAB_B_PRE'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(session.terminal),
-              'L2_ACTIVE_TAB_B_PRE',
-            ),
+          await qaEchoAndWait(
+            harness,
+            'L2_ACTIVE_TAB_B_PRE',
             timeout: const Duration(seconds: 15),
             description: 'L2_ACTIVE_TAB_B_PRE on tabB',
           );
@@ -1075,64 +969,28 @@ void main() {
 
           // Allow TUI muxers (e.g. herdr) to finish attaching stdin after L2 reconnect.
           await Future<void>.delayed(const Duration(milliseconds: 300));
-          session.sendText(qaEchoMarker('L2_ACTIVE_TAB_B_POST'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(session.terminal),
-              'L2_ACTIVE_TAB_B_POST',
-            ),
+          await qaEchoAndWait(
+            harness,
+            'L2_ACTIVE_TAB_B_POST',
             timeout: const Duration(seconds: 15),
             description: 'L2_ACTIVE_TAB_B_POST after L2 reconnect',
           );
           expect(session.activeTab?.id, tabBId);
-        } on Object catch (err) {
-          log.dumpVt('FAIL_l2-rehydrate-active-tab', session.terminal);
-          log.log(
-            'assert_fail',
-            '[l2-rehydrate-active-tab] $err',
-            extra: {'scenario': 'l2-rehydrate-active-tab'},
-          );
-          rethrow;
-        } finally {
-          await harness.cleanupTabIfPresent(tabCId);
-          await harness.cleanupTabIfPresent(tabBId);
-          await qaBestEffortResetFaults(
-            env.faultCtrlUrl,
-            tcpProfile: baseProfile,
-            restoreSlowUdp: baseProfile == 'slow',
-          );
-          await harness.close();
-        }
-      },
+        },
+      ),
 
       // Scenario L2-2: l2-rehydrate-missed-output (Missed Output Resync)
-      'l2-rehydrate-missed-output': (env) async {
-        expect(
-          env.faultCtrlUrl,
-          isNotEmpty,
-          reason:
-              'env.json must provide fault_ctrl_url for l2-rehydrate-missed-output',
-        );
-        final baseProfile = qaBaseNetProfile(env.netProfile);
-        await qaBestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-        final harness = await QaSessionHarness.open(
-          env,
-          scenario: 'l2-rehydrate-missed-output',
-          maxAutoReconnectAttempts: 5,
-        );
-        final session = harness.session;
-        final log = harness.log;
-        try {
-          session.sendText(qaEchoMarker('L2_MISSED_PRE'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(session.terminal),
-              'L2_MISSED_PRE',
-            ),
+      'l2-rehydrate-missed-output': (env) => qaRunScenario(
+        env,
+        scenario: 'l2-rehydrate-missed-output',
+        requiresFaultCtrl: true,
+        maxAutoReconnectAttempts: 5,
+        body: (harness) async {
+          final session = harness.session;
+          final log = harness.log;
+          await qaEchoAndWait(
+            harness,
+            'L2_MISSED_PRE',
             timeout: const Duration(seconds: 15),
             description: 'L2_MISSED_PRE before disconnect',
           );
@@ -1175,32 +1033,14 @@ void main() {
                 'Both L2_MISSED_DURING_1 and L2_MISSED_DURING_2 visible after L2 reconnect',
           );
 
-          session.sendText(qaEchoMarker('L2_MISSED_POST'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(session.terminal),
-              'L2_MISSED_POST',
-            ),
+          await qaEchoAndWait(
+            harness,
+            'L2_MISSED_POST',
             timeout: const Duration(seconds: 15),
             description: 'L2_MISSED_POST after L2 reconnect',
           );
-        } on Object catch (err) {
-          log.dumpVt('FAIL_l2-rehydrate-missed-output', session.terminal);
-          log.log(
-            'assert_fail',
-            '[l2-rehydrate-missed-output] $err',
-            extra: {'scenario': 'l2-rehydrate-missed-output'},
-          );
-          rethrow;
-        } finally {
-          await qaBestEffortResetFaults(
-            env.faultCtrlUrl,
-            tcpProfile: baseProfile,
-            restoreSlowUdp: baseProfile == 'slow',
-          );
-          await harness.close();
-        }
-      },
+        },
+      ),
 
       // Scenario L2-3: l2-rehydrate-cold-start (Client kill & reattach / Jetsam)
       'l2-rehydrate-cold-start': (env) async {
@@ -1235,12 +1075,9 @@ void main() {
           tabBId = s1.activeTab!.id;
           await Future<void>.delayed(const Duration(milliseconds: 250));
 
-          s1.sendText(qaEchoMarker('L2_COLD_CONTEXT_B'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(s1.terminal),
-              'L2_COLD_CONTEXT_B',
-            ),
+          await qaEchoAndWait(
+            harness1,
+            'L2_COLD_CONTEXT_B',
             timeout: const Duration(seconds: 15),
             description: 'L2_COLD_CONTEXT_B on tabB before cold kill',
           );
@@ -1292,12 +1129,9 @@ void main() {
             description: 'L2_COLD_CONTEXT_B replayed on cold-start attach',
           );
 
-          s2.sendText(qaEchoMarker('L2_COLD_POST_OK'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(s2.terminal),
-              'L2_COLD_POST_OK',
-            ),
+          await qaEchoAndWait(
+            harness2,
+            'L2_COLD_POST_OK',
             timeout: const Duration(seconds: 15),
             description: 'L2_COLD_POST_OK interactive echo after cold start',
           );
@@ -1333,194 +1167,161 @@ void main() {
       },
 
       // Scenario L2-4: l2-rehydrate-grace-expired (GraceTTL expiry, daemon alive)
-      'l2-rehydrate-grace-expired': (env) async {
-        expect(
-          env.faultCtrlUrl,
-          isNotEmpty,
-          reason:
-              'env.json must provide fault_ctrl_url for l2-rehydrate-grace-expired',
-        );
+      'l2-rehydrate-grace-expired': (env) {
         final baseProfile = qaBaseNetProfile(env.netProfile);
-        await qaBestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
+        late int initialPid;
+        return qaRunScenario(
+          env,
+          scenario: 'l2-rehydrate-grace-expired',
+          requiresFaultCtrl: true,
+          maxAutoReconnectAttempts: 5,
+          beforeOpen: () async {
+            final nodeInfo = await qaPostFaultJson(
+              env.faultCtrlUrl,
+              '/short_grace_node/start',
+            );
+            final shortGraceNodeName = nodeInfo['node_name'] as String;
+            initialPid = (nodeInfo['pid'] as num).toInt();
+            await qaPostFaultJson(
+              env.faultCtrlUrl,
+              '/short_grace_udp/blackhole',
+              <String, Object?>{'mode': 'all'},
+            );
+            return shortGraceNodeName;
+          },
+          afterCleanup: () =>
+              qaPostFaultJson(env.faultCtrlUrl, '/short_grace_udp/clean'),
+          body: (harness) async {
+            final session = harness.session;
+            final log = harness.log;
+            final baseTabIds = session.tabs.map((t) => t.id).toSet();
+            final baseCount = baseTabIds.length;
 
-        final nodeInfo = await qaPostFaultJson(
-          env.faultCtrlUrl,
-          '/short_grace_node/start',
-        );
-        final shortGraceNodeName = nodeInfo['node_name'] as String;
-        final initialPid = (nodeInfo['pid'] as num).toInt();
+            expect(await session.newTab(), isTrue, reason: 'newTab(B)');
+            await qaWaitUntil(
+              () =>
+                  session.tabs.length == baseCount + 1 &&
+                  session.activeTab != null &&
+                  !baseTabIds.contains(session.activeTab!.id) &&
+                  !TerminalSessionController.isPendingTabId(
+                    session.activeTab!.id,
+                  ),
+              timeout: const Duration(seconds: 15),
+              description: 'tabB settled on short-grace node',
+            );
+            final tabBId = session.activeTab!.id;
+            harness.registerCleanupTab(tabBId);
+            final expectedTabIds = session.tabs.map((t) => t.id).toSet();
+            await Future<void>.delayed(const Duration(milliseconds: 250));
 
-        QaSessionHarness? harness;
-        String? tabBId;
-        try {
-          await qaPostFaultJson(
-            env.faultCtrlUrl,
-            '/short_grace_udp/blackhole',
-            <String, Object?>{'mode': 'all'},
-          );
-
-          harness = await QaSessionHarness.open(
-            env,
-            scenario: 'l2-rehydrate-grace-expired',
-            nodeName: shortGraceNodeName,
-            maxAutoReconnectAttempts: 5,
-          );
-          final session = harness.session;
-          final log = harness.log;
-          final baseTabIds = session.tabs.map((t) => t.id).toSet();
-          final baseCount = baseTabIds.length;
-
-          expect(await session.newTab(), isTrue, reason: 'newTab(B)');
-          await qaWaitUntil(
-            () =>
-                session.tabs.length == baseCount + 1 &&
-                session.activeTab != null &&
-                !baseTabIds.contains(session.activeTab!.id) &&
-                !TerminalSessionController.isPendingTabId(session.activeTab!.id),
-            timeout: const Duration(seconds: 15),
-            description: 'tabB settled on short-grace node',
-          );
-          tabBId = session.activeTab!.id;
-          final expectedTabIds = session.tabs.map((t) => t.id).toSet();
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-
-          session.sendText(qaEchoMarker('L2_GRACE_PRE_OK'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(session.terminal),
+            await qaEchoAndWait(
+              harness,
               'L2_GRACE_PRE_OK',
-            ),
-            timeout: const Duration(seconds: 15),
-            description: 'L2_GRACE_PRE_OK before GraceTTL expiry',
-          );
+              timeout: const Duration(seconds: 15),
+              description: 'L2_GRACE_PRE_OK before GraceTTL expiry',
+            );
 
-          // Delayed output that lands while the TCP hop is blackholed and L1 expires.
-          session.sendText('(sleep 2; echo "L2_GRACE_""MISSED_OK") &\n');
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+            // Delayed output that lands while the TCP hop is blackholed and L1 expires.
+            session.sendText('(sleep 2; echo "L2_GRACE_""MISSED_OK") &\n');
+            await Future<void>.delayed(const Duration(milliseconds: 250));
 
-          log.log(
-            'step',
-            '[l2-rehydrate-grace-expired] blackholing client->relay TCP 4000ms + /drop (pid=$initialPid)',
-            extra: {'scenario': 'l2-rehydrate-grace-expired', 'pid': initialPid},
-          );
-          await qaPostFaultJson(
-            env.faultCtrlUrl,
-            '/profile',
-            <String, Object?>{'profile': 'blackhole', 'duration_ms': 4000},
-          );
-          await qaPostFaultJson(env.faultCtrlUrl, '/drop');
+            log.log(
+              'step',
+              '[l2-rehydrate-grace-expired] blackholing client->relay TCP 4000ms + /drop (pid=$initialPid)',
+              extra: {
+                'scenario': 'l2-rehydrate-grace-expired',
+                'pid': initialPid,
+              },
+            );
+            await qaPostFaultJson(
+              env.faultCtrlUrl,
+              '/profile',
+              <String, Object?>{'profile': 'blackhole', 'duration_ms': 4000},
+            );
+            await qaPostFaultJson(env.faultCtrlUrl, '/drop');
 
-          await Future<void>.delayed(const Duration(milliseconds: 4500));
-          await qaPostFaultJson(
-            env.faultCtrlUrl,
-            '/profile',
-            <String, Object?>{'profile': baseProfile},
-          );
+            await Future<void>.delayed(const Duration(milliseconds: 4500));
+            await qaPostFaultJson(
+              env.faultCtrlUrl,
+              '/profile',
+              <String, Object?>{'profile': baseProfile},
+            );
 
-          await qaWaitUntil(
-            () =>
-                session.status == TerminalConnectionStatus.failed ||
-                (harness!.disconnectCount >= 1 &&
-                    session.isConnected &&
-                    !session.isCtrlDegraded &&
-                    session.tabs.isNotEmpty),
-            timeout: const Duration(seconds: 35),
-            description: 'L2 reconnect after GraceTTL expiry',
-          );
+            await qaWaitUntil(
+              () =>
+                  session.status == TerminalConnectionStatus.failed ||
+                  (harness.disconnectCount >= 1 &&
+                      session.isConnected &&
+                      !session.isCtrlDegraded &&
+                      session.tabs.isNotEmpty),
+              timeout: const Duration(seconds: 35),
+              description: 'L2 reconnect after GraceTTL expiry',
+            );
 
-          expect(harness.disconnectCount, greaterThanOrEqualTo(1));
-          expect(session.isConnected, isTrue);
-          expect(session.isReconnecting, isFalse);
-          expect(session.status, isNot(TerminalConnectionStatus.failed));
+            expect(harness.disconnectCount, greaterThanOrEqualTo(1));
+            expect(session.isConnected, isTrue);
+            expect(session.isReconnecting, isFalse);
+            expect(session.status, isNot(TerminalConnectionStatus.failed));
 
-          final settledDisconnects = harness.disconnectCount;
-          await Future<void>.delayed(const Duration(milliseconds: 1500));
-          expect(
-            harness.disconnectCount,
-            settledDisconnects,
-            reason: 'disconnectCount must not keep climbing (reconnect loop)',
-          );
-          expect(session.isConnected, isTrue);
+            final settledDisconnects = harness.disconnectCount;
+            await Future<void>.delayed(const Duration(milliseconds: 1500));
+            expect(
+              harness.disconnectCount,
+              settledDisconnects,
+              reason: 'disconnectCount must not keep climbing (reconnect loop)',
+            );
+            expect(session.isConnected, isTrue);
 
-          final statusInfo = await qaGetFaultJson(
-            env.faultCtrlUrl,
-            '/short_grace_node/status',
-          );
-          expect(statusInfo['alive'], isTrue, reason: 'daemon must stay alive');
-          expect(
-            (statusInfo['pid'] as num).toInt(),
-            initialPid,
-            reason: 'daemon PID must remain unchanged',
-          );
+            final statusInfo = await qaGetFaultJson(
+              env.faultCtrlUrl,
+              '/short_grace_node/status',
+            );
+            expect(
+              statusInfo['alive'],
+              isTrue,
+              reason: 'daemon must stay alive',
+            );
+            expect(
+              (statusInfo['pid'] as num).toInt(),
+              initialPid,
+              reason: 'daemon PID must remain unchanged',
+            );
 
-          expect(
-            session.tabs.length,
-            expectedTabIds.length,
-            reason:
-                'Tab count must remain ${expectedTabIds.length} (got ${session.tabs.map((t) => t.id).toList()})',
-          );
-          expect(
-            session.tabs.map((t) => t.id).toSet(),
-            equals(expectedTabIds),
-          );
-          expect(
-            session.activeTab?.id,
-            tabBId,
-            reason:
-                'Active tab must remain tabBId=$tabBId (got ${session.activeTab?.id})',
-          );
+            expect(
+              session.tabs.length,
+              expectedTabIds.length,
+              reason:
+                  'Tab count must remain ${expectedTabIds.length} (got ${session.tabs.map((t) => t.id).toList()})',
+            );
+            expect(
+              session.tabs.map((t) => t.id).toSet(),
+              equals(expectedTabIds),
+            );
+            expect(
+              session.activeTab?.id,
+              tabBId,
+              reason:
+                  'Active tab must remain tabBId=$tabBId (got ${session.activeTab?.id})',
+            );
 
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(session.terminal),
-              'L2_GRACE_MISSED_OK',
-            ),
-            timeout: const Duration(seconds: 15),
-            description: 'L2_GRACE_MISSED_OK visible after GraceTTL reconnect',
-          );
+            await qaWaitUntil(
+              () => qaVtHasMarker(
+                activeScreenText(session.terminal),
+                'L2_GRACE_MISSED_OK',
+              ),
+              timeout: const Duration(seconds: 15),
+              description:
+                  'L2_GRACE_MISSED_OK visible after GraceTTL reconnect',
+            );
 
-          session.sendText(qaEchoMarker('L2_GRACE_POST_OK'));
-          await qaWaitUntil(
-            () => qaVtHasMarker(
-              activeScreenText(session.terminal),
+            await qaEchoAndWait(
+              harness,
               'L2_GRACE_POST_OK',
-            ),
-            timeout: const Duration(seconds: 15),
-            description: 'L2_GRACE_POST_OK after GraceTTL reconnect',
-          );
-        } on Object catch (err) {
-          if (harness != null) {
-            harness.log.dumpVt(
-              'FAIL_l2-rehydrate-grace-expired',
-              harness.session.terminal,
+              timeout: const Duration(seconds: 15),
+              description: 'L2_GRACE_POST_OK after GraceTTL reconnect',
             );
-            harness.log.log(
-              'assert_fail',
-              '[l2-rehydrate-grace-expired] $err',
-              extra: {'scenario': 'l2-rehydrate-grace-expired'},
-            );
-          }
-          rethrow;
-        } finally {
-          if (harness != null) {
-            await harness.cleanupTabIfPresent(tabBId);
-          }
-          try {
-            await qaPostFaultJson(env.faultCtrlUrl, '/short_grace_udp/clean');
-          } catch (_) {}
-          await qaBestEffortResetFaults(
-            env.faultCtrlUrl,
-            tcpProfile: baseProfile,
-            restoreSlowUdp: baseProfile == 'slow',
-          );
-          if (harness != null) {
-            await harness.close();
-          }
-        }
+          },
+        );
       },
     },
     timeouts: const <String, Timeout>{
