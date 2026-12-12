@@ -251,6 +251,7 @@ void main() {
 
         await pumpDevPreviewOverlay(
           tester,
+          previewBody: const Center(child: Text('Preview content')),
           onReload: () => reloadCount++,
           onBookmark: () => bookmarkCount++,
           onFloat: () => floatCount++,
@@ -277,8 +278,7 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(find.text('tunn.sh · Node Telemetry'), findsOneWidget);
-        expect(find.text('14 ms'), findsOneWidget);
+        expect(find.text('Preview content'), findsOneWidget);
         expect(
           find.byKey(TerminalDevPreviewOverlay.commentButtonKey),
           findsOneWidget,
@@ -303,22 +303,29 @@ void main() {
     );
 
     testWidgets(
-      'default mode: tapping LatencyChart does not open comment popover; Comment opens text flow -> tray -> Send 1 to agent at 390x844',
+      'default mode: tapping preview does not open comment popover; Comment opens text flow -> tray -> Send 1 to agent at 390x844',
       (tester) async {
         List<TerminalDevPreviewComment>? sentComments;
+        final bridge = _FakeDevPreviewBridge(
+          initialUrl: 'http://workstation-a.tunn:5173/dashboard',
+        )
+          ..nextTextSelection = const TerminalDevPreviewSelection(
+            selectedText: 'P95 LATENCY',
+            selector: '.kpi-card[data-metric="p95"] .label',
+            targetKind: TerminalDevPreviewCommentTargetKind.text,
+          );
 
         await pumpDevPreviewOverlay(
           tester,
+          bridge: bridge,
           onSendComments: (comments, {summary}) {
             sentComments = comments;
             return true;
           },
         );
 
-        // Normal tap on LatencyChart does NOT open an element comment popover.
-        await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.elementTargetChartKey),
-        );
+        // Normal tap on preview view does NOT open an element comment popover.
+        await tester.tap(find.byKey(_FakeDevPreviewBridge.viewKey));
         await tester.pumpAndSettle();
         expect(
           find.byKey(TerminalDevPreviewOverlay.inlineCommentPopoverKey),
@@ -364,7 +371,6 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('1 comment'), findsOneWidget);
-        expect(find.text('#1'), findsOneWidget);
 
         // Open review tray and tap Send 1 to agent.
         await tester.tap(
@@ -403,12 +409,16 @@ void main() {
     );
 
     testWidgets(
-      'explicit Element Picker mode: toggle picker -> tap LatencyChart -> element comment queued at 390x844',
+      'explicit Element Picker mode: toggle picker -> bridge consumePickedElement -> element comment sent at 390x844',
       (tester) async {
         List<TerminalDevPreviewComment>? sentComments;
+        final bridge = _FakeDevPreviewBridge(
+          initialUrl: 'http://workstation-a.tunn:5173/dashboard',
+        );
 
         await pumpDevPreviewOverlay(
           tester,
+          bridge: bridge,
           onSendComments: (comments, {summary}) {
             sentComments = comments;
             return true;
@@ -419,27 +429,28 @@ void main() {
         await tester.tap(
           find.byKey(TerminalDevPreviewOverlay.elementPickerButtonKey),
         );
-        await tester.pumpAndSettle();
+        await tester.pump();
 
         expect(find.text('Select an element to comment'), findsOneWidget);
+        expect(bridge.pickerHistory, <bool>[true]);
 
-        // Tap LatencyChart to open element inline comment popover.
-        await tester.tap(
-          find.byKey(TerminalDevPreviewOverlay.elementTargetChartKey),
+        // Simulate picking an element in the WebView bridge.
+        bridge.nextPickedElement = const TerminalDevPreviewSelection(
+          selectedText: '<LatencyChart />',
+          selector: 'section.latency-chart',
+          targetKind: TerminalDevPreviewCommentTargetKind.element,
         );
+        await tester.pump(const Duration(milliseconds: 220));
         await tester.pumpAndSettle();
 
         expect(find.text('Select an element to comment'), findsNothing);
+        expect(bridge.pickerHistory, <bool>[true, false]);
         expect(
           find.byKey(TerminalDevPreviewOverlay.inlineCommentPopoverKey),
           findsOneWidget,
         );
         expect(find.text('<LatencyChart />'), findsOneWidget);
         expect(find.text('section.latency-chart'), findsOneWidget);
-        expect(
-          find.text('<LatencyChart /> · section.latency-chart'),
-          findsOneWidget,
-        );
 
         await tester.enterText(
           find.byKey(TerminalDevPreviewOverlay.inlineCommentInputKey),
@@ -457,7 +468,6 @@ void main() {
         expect(sentComments!.single.selectedText, '<LatencyChart />');
         expect(sentComments!.single.selector, 'section.latency-chart');
         expect(sentComments!.single.comment, 'Increase bar corner radius');
-        expect(find.text('#1'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );
@@ -477,8 +487,6 @@ void main() {
         );
 
         expect(find.text('3 comments'), findsOneWidget);
-        expect(find.text('#1'), findsOneWidget);
-        expect(find.text('#2'), findsOneWidget);
 
         // Open review tray.
         await tester.tap(
@@ -558,19 +566,14 @@ void main() {
     );
 
     testWidgets(
-      'preview control flags render highlighted element outline and open tray cleanly at 390x844',
+      'preview control flags render element picker hint and open tray cleanly at 390x844',
       (tester) async {
         await pumpDevPreviewOverlay(
           tester,
           initialElementPickerActive: true,
-          initialHighlightedElementSelector: 'section.latency-chart',
         );
 
         expect(find.text('Select an element to comment'), findsOneWidget);
-        expect(
-          find.text('<LatencyChart /> · section.latency-chart'),
-          findsOneWidget,
-        );
         expect(tester.takeException(), isNull);
 
         await pumpDevPreviewOverlay(
@@ -616,7 +619,6 @@ void main() {
           find.byKey(TerminalDevPreviewOverlay.inlineCommentPopoverKey),
           findsOneWidget,
         );
-        expect(find.text('#1'), findsOneWidget);
 
         await tester.tap(find.text('Send to agent'));
         await tester.pumpAndSettle();
@@ -769,7 +771,20 @@ void main() {
           find.byKey(TerminalFloatingDock.cardKeyFor(fileId)),
           findsOneWidget,
         );
-        expect(find.text('HMR'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(TerminalFloatingDock.cardKeyFor(previewId)),
+            matching: find.byIcon(Icons.language_rounded),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          workspace.floatingWindows
+              .itemsForNode('workstation-a')
+              .firstWhere((item) => item.id == previewId)
+              .hmrConnected,
+          isTrue,
+        );
 
         // Restore by tapping the Dev Preview PiP card; bridge is reused,
         // queued comments are preserved, and the file card remains floated.
@@ -2012,10 +2027,10 @@ Future<void> pumpDevPreviewOverlay(
   AppPalette palette = AppPalette.tunn,
   Brightness brightness = Brightness.dark,
   TerminalDevPreviewWebViewBridge? bridge,
+  Widget? previewBody,
   List<TerminalDevPreviewComment> initialComments =
       const <TerminalDevPreviewComment>[],
   bool initialElementPickerActive = false,
-  String? initialHighlightedElementSelector,
   bool initialCommentsTrayOpen = false,
   TerminalDevPreviewInlineDraft? initialInlineDraft,
   VoidCallback? onReload,
@@ -2042,9 +2057,9 @@ Future<void> pumpDevPreviewOverlay(
         palette: palette,
         brightness: brightness,
         bridge: bridge,
+        previewBody: previewBody,
         initialComments: initialComments,
         initialElementPickerActive: initialElementPickerActive,
-        initialHighlightedElementSelector: initialHighlightedElementSelector,
         initialCommentsTrayOpen: initialCommentsTrayOpen,
         initialInlineDraft: initialInlineDraft,
         onReload: onReload,

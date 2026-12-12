@@ -181,8 +181,7 @@ class TerminalDevPreviewPage extends StatelessWidget {
 ///   pill with live HMR indicator, reload, minimize-to-float (#756
 ///   `TerminalFloatingDock`), and open-in-browser actions.
 /// - Full-bleed preview canvas accepting an optional live WebView [previewBody]
-///   or falling back to a crisp local mock web app canvas with selectable copy,
-///   explicit element inspection, and inline comment pin badges.
+///   or [bridge] view.
 /// - Thumb-reachable floating action bar at the bottom-right with screenshot
 ///   markup (#759), explicit Element Picker mode, inline Comment, and a
 ///   multi-comment review tray for handing all queued items to the agent.
@@ -197,7 +196,6 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
     this.initialComments,
     this.initialElementPickerActive = false,
     this.initialCommentsTrayOpen = false,
-    this.initialHighlightedElementSelector,
     this.initialUrlEditing = false,
     this.onReload,
     this.onBookmark,
@@ -227,9 +225,6 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   static const Key commentsTrayTriggerKey = Key(
     'terminal_dev_preview_comments_tray_trigger',
   );
-  static const Key elementTargetChartKey = Key(
-    'terminal_dev_preview_element_chart',
-  );
   static const Key inlineCommentPopoverKey = Key(
     'terminal_dev_preview_inline_comment_popover',
   );
@@ -257,8 +252,8 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   /// and drive interactive DOM element picking.
   final TerminalDevPreviewWebViewBridge? bridge;
 
-  /// Optional live preview widget (e.g. an embedded WebView). Defaults to a
-  /// crisp mock Vite + React dev app when omitted.
+  /// Optional live preview widget (e.g. an embedded WebView). Falls back to
+  /// [bridge] or an empty themed surface when omitted.
   final Widget? previewBody;
 
   /// Optional initial inline comment draft to open immediately (useful for
@@ -275,10 +270,6 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   /// Optional initial state for the multi-comment review tray (useful for
   /// tests and visual previews).
   final bool initialCommentsTrayOpen;
-
-  /// Optional initial highlighted element selector (e.g.
-  /// `'section.latency-chart'`) to show an inspected element outline cleanly.
-  final String? initialHighlightedElementSelector;
 
   /// Optional initial state for inline URL editing in the top bar (useful for
   /// tests and visual previews).
@@ -377,17 +368,10 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
 }
 
 class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
-  static const TerminalDevPreviewInlineDraft _defaultDraft =
-      TerminalDevPreviewInlineDraft(
-        selectedText: 'P95 LATENCY',
-        selector: '.kpi-card[data-metric="p95"] .label',
-      );
-
   late List<TerminalDevPreviewComment> _comments;
   TerminalDevPreviewInlineDraft? _activeDraft;
   late bool _elementPickerActive;
   late bool _commentsTrayOpen;
-  String? _highlightedElementSelector;
   late final TextEditingController _commentController;
   final TextEditingController _summaryController = TextEditingController();
   late final TextEditingController _urlController;
@@ -408,7 +392,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     _activeDraft = widget.initialInlineDraft;
     _elementPickerActive = widget.initialElementPickerActive;
     _commentsTrayOpen = widget.initialCommentsTrayOpen && _comments.isNotEmpty;
-    _highlightedElementSelector = widget.initialHighlightedElementSelector;
     _commentController = TextEditingController(
       text: widget.initialInlineDraft?.initialText ?? '',
     );
@@ -568,7 +551,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       _stopElementPickerPolling(disableInBridge: true);
       setState(() {
         _elementPickerActive = false;
-        _highlightedElementSelector = null;
       });
     } else {
       _stopElementPickerPolling();
@@ -578,26 +560,24 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
 
   Future<void> _openDefaultTextComment() async {
     final bridge = widget.bridge;
-    if (bridge == null) {
-      _openDraft(_defaultDraft);
-      return;
-    }
-    TerminalDevPreviewSelection? selection;
-    try {
-      selection = await bridge.readTextSelection();
-    } catch (_) {
-      selection = null;
-    }
-    if (!mounted) return;
-    if (selection != null && selection.selectedText.isNotEmpty) {
-      _openDraft(
-        TerminalDevPreviewInlineDraft(
-          selectedText: selection.selectedText,
-          selector: selection.selector,
-          targetKind: selection.targetKind,
-        ),
-      );
-      return;
+    if (bridge != null) {
+      TerminalDevPreviewSelection? selection;
+      try {
+        selection = await bridge.readTextSelection();
+      } catch (_) {
+        selection = null;
+      }
+      if (!mounted) return;
+      if (selection != null && selection.selectedText.isNotEmpty) {
+        _openDraft(
+          TerminalDevPreviewInlineDraft(
+            selectedText: selection.selectedText,
+            selector: selection.selector,
+            targetKind: selection.targetKind,
+          ),
+        );
+        return;
+      }
     }
     _openDraft(
       TerminalDevPreviewInlineDraft(
@@ -616,10 +596,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       _activeDraft = draft;
       _elementPickerActive = false;
       _commentsTrayOpen = false;
-      _highlightedElementSelector =
-          draft.targetKind == TerminalDevPreviewCommentTargetKind.element
-          ? draft.selector
-          : null;
       _commentController
         ..text = draft.initialText
         ..selection = TextSelection.collapsed(offset: draft.initialText.length);
@@ -629,7 +605,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   void _cancelDraft() {
     setState(() {
       _activeDraft = null;
-      _highlightedElementSelector = null;
       _commentController.clear();
     });
   }
@@ -679,7 +654,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
         }
       }
       _activeDraft = null;
-      _highlightedElementSelector = null;
       _commentController.clear();
       if (sendImmediately && _comments.isNotEmpty) {
         toSend = List<TerminalDevPreviewComment>.unmodifiable(_comments);
@@ -700,8 +674,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       if (_elementPickerActive) {
         _commentsTrayOpen = false;
         _activeDraft = null;
-      } else {
-        _highlightedElementSelector = null;
       }
     });
     final bridge = widget.bridge;
@@ -719,15 +691,10 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     if (_comments.isEmpty) return;
     if (_elementPickerActive) {
       _stopElementPickerPolling(disableInBridge: true);
-      setState(() {
-        _elementPickerActive = false;
-        _highlightedElementSelector = null;
-      });
     }
     setState(() {
       _commentsTrayOpen = true;
       _elementPickerActive = false;
-      _highlightedElementSelector = null;
       _activeDraft = null;
     });
   }
@@ -781,7 +748,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       _stopElementPickerPolling(disableInBridge: true);
       setState(() {
         _elementPickerActive = false;
-        _highlightedElementSelector = null;
       });
     }
     final callback = widget.onCaptureScreenshot;
@@ -792,7 +758,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
         _comments = <TerminalDevPreviewComment>[..._comments, captured];
         _nextCommentSeq++;
         _elementPickerActive = false;
-        _highlightedElementSelector = null;
       });
       _notifyCommentsChanged();
       return;
@@ -811,7 +776,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
         ),
       ];
       _elementPickerActive = false;
-      _highlightedElementSelector = null;
     });
     _notifyCommentsChanged();
   }
@@ -839,7 +803,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
             _comments = <TerminalDevPreviewComment>[];
             _commentsTrayOpen = false;
             _activeDraft = null;
-            _highlightedElementSelector = null;
             _commentController.clear();
             _summaryController.clear();
           }
@@ -898,29 +861,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                   child:
                       widget.previewBody ??
                       widget.bridge?.buildView(context) ??
-                      _MockDevAppCanvas(
-                        session: widget.session,
-                        palette: widget.palette,
-                        brightness: widget.brightness,
-                        comments: _comments,
-                        activeSelectedText:
-                            activeDraft?.targetKind ==
-                                TerminalDevPreviewCommentTargetKind.text
-                            ? activeDraft?.selectedText
-                            : null,
-                        elementPickerActive: _elementPickerActive,
-                        highlightedElementSelector: _highlightedElementSelector,
-                        onSelectElement: (selectedText, selector) {
-                          _openDraft(
-                            TerminalDevPreviewInlineDraft(
-                              selectedText: selectedText,
-                              selector: selector,
-                              targetKind:
-                                  TerminalDevPreviewCommentTargetKind.element,
-                            ),
-                          );
-                        },
-                      ),
+                      ColoredBox(color: canvas),
                 ),
                 if (_elementPickerActive && activeDraft == null && !showTray)
                   Positioned(
@@ -1531,629 +1472,6 @@ class _FloatingIconButton extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-/// Healthy, crisp dark/light mock Vite + React local web app displayed inside
-/// the preview viewport when no live WebView [TerminalDevPreviewOverlay.previewBody]
-/// is supplied.
-class _MockDevAppCanvas extends StatelessWidget {
-  const _MockDevAppCanvas({
-    required this.session,
-    required this.palette,
-    required this.brightness,
-    required this.comments,
-    required this.activeSelectedText,
-    required this.elementPickerActive,
-    required this.highlightedElementSelector,
-    required this.onSelectElement,
-  });
-
-  final TerminalDevPreviewSession session;
-  final AppPalette palette;
-  final Brightness brightness;
-  final List<TerminalDevPreviewComment> comments;
-  final String? activeSelectedText;
-  final bool elementPickerActive;
-  final String? highlightedElementSelector;
-  final void Function(String selectedText, String selector) onSelectElement;
-
-  static const String _tunnelsCardSelector = '.kpi-card[data-metric="tunnels"]';
-  static const String _p95CardSelector = '.kpi-card[data-metric="p95"]';
-  static const String _chartSelector = 'section.latency-chart';
-
-  static const List<double> _latencyBars = <double>[
-    0.42,
-    0.58,
-    0.48,
-    0.72,
-    0.54,
-    0.66,
-    0.44,
-    0.51,
-  ];
-
-  int? _pinNumberForLabel(String label) {
-    final index = comments.indexWhere((c) => c.selectedText == label);
-    return index >= 0 ? index + 1 : null;
-  }
-
-  int? _pinNumberForSelector(String selector) {
-    final index = comments.indexWhere((c) => c.selector == selector);
-    return index >= 0 ? index + 1 : null;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = brightness == Brightness.dark;
-    final bg = dark ? const Color(0xFF0B0F17) : const Color(0xFFF6F8FC);
-    final card = dark ? const Color(0xFF131A26) : const Color(0xFFFFFFFF);
-    final border = dark ? const Color(0xFF222D3F) : const Color(0xFFDCE3EF);
-    final fg = dark ? const Color(0xFFE6EDF7) : const Color(0xFF0F172A);
-    final muted = dark ? const Color(0xFF8B9AB3) : const Color(0xFF5B6B84);
-    final green = palette.success;
-    final accent = palette.accentFor(brightness);
-    final onAccent = palette.onAccentFor(brightness);
-    final chartHighlighted = highlightedElementSelector == _chartSelector;
-    final chartPinNumber = _pinNumberForSelector(_chartSelector);
-
-    return ColoredBox(
-      color: bg,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(14, 14, 14, 76),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 26,
-                  height: 26,
-                  decoration: BoxDecoration(
-                    color: accent.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(7),
-                    border: Border.all(color: accent.withValues(alpha: 0.38)),
-                  ),
-                  child: Icon(Icons.bolt_rounded, size: 16, color: accent),
-                ),
-                const SizedBox(width: 9),
-                Expanded(
-                  child: Text(
-                    'tunn.sh · Node Telemetry',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: fg,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -0.2,
-                    ),
-                  ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: green.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: green.withValues(alpha: 0.35)),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: green,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        'Vite HMR',
-                        style: TextStyle(
-                          fontFamily: _monoFontFamily,
-                          color: green,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(
-                  child: _MockKpiCard(
-                    label: 'ACTIVE TUNNELS',
-                    value: '12',
-                    delta: '+3 in 1h',
-                    accent: green,
-                    selectionAccent: accent,
-                    onSelectionAccent: onAccent,
-                    cardColor: card,
-                    borderColor: border,
-                    fgColor: fg,
-                    mutedColor: muted,
-                    pinNumber: _pinNumberForLabel('ACTIVE TUNNELS'),
-                    isSelected: activeSelectedText == 'ACTIVE TUNNELS',
-                    inspectable: elementPickerActive,
-                    isHighlighted:
-                        highlightedElementSelector == _tunnelsCardSelector,
-                    onTap: elementPickerActive
-                        ? () => onSelectElement(
-                            '<KpiCard metric="tunnels" />',
-                            _tunnelsCardSelector,
-                          )
-                        : null,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: _MockKpiCard(
-                    label: 'P95 LATENCY',
-                    value: '14 ms',
-                    delta: '-2 ms vs 1h',
-                    accent: accent,
-                    selectionAccent: accent,
-                    onSelectionAccent: onAccent,
-                    cardColor: card,
-                    borderColor: border,
-                    fgColor: fg,
-                    mutedColor: muted,
-                    pinNumber: _pinNumberForLabel('P95 LATENCY'),
-                    isSelected: activeSelectedText == 'P95 LATENCY',
-                    inspectable: elementPickerActive,
-                    isHighlighted:
-                        highlightedElementSelector == _p95CardSelector,
-                    onTap: elementPickerActive
-                        ? () => onSelectElement(
-                            '<KpiCard metric="p95" />',
-                            _p95CardSelector,
-                          )
-                        : null,
-                  ),
-                ),
-              ],
-            ),
-            SizedBox(height: chartHighlighted ? 18 : 12),
-            Stack(
-              clipBehavior: Clip.none,
-              children: [
-                GestureDetector(
-                  key: TerminalDevPreviewOverlay.elementTargetChartKey,
-                  behavior: HitTestBehavior.opaque,
-                  onTap: elementPickerActive
-                      ? () =>
-                            onSelectElement('<LatencyChart />', _chartSelector)
-                      : null,
-                  child: Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: chartHighlighted
-                          ? Color.alphaBlend(
-                              accent.withValues(alpha: dark ? 0.12 : 0.06),
-                              card,
-                            )
-                          : card,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: chartHighlighted
-                            ? accent
-                            : elementPickerActive
-                            ? accent.withValues(alpha: 0.45)
-                            : border,
-                        width: chartHighlighted ? 1.8 : 1,
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                'LatencyChart',
-                                style: TextStyle(
-                                  color: fg,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                            if (chartPinNumber != null) ...[
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 5,
-                                  vertical: 1.5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: accent,
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                child: Text(
-                                  '#$chartPinNumber',
-                                  style: TextStyle(
-                                    fontFamily: _monoFontFamily,
-                                    color: onAccent,
-                                    fontSize: 9,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: accent.withValues(alpha: 0.14),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                'LIVE · 60S',
-                                style: TextStyle(
-                                  fontFamily: _monoFontFamily,
-                                  color: accent,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        Container(
-                          height: 84,
-                          padding: const EdgeInsets.fromLTRB(10, 12, 10, 8),
-                          decoration: BoxDecoration(
-                            color: accent.withValues(alpha: dark ? 0.10 : 0.06),
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(
-                              color: accent.withValues(alpha: 0.22),
-                            ),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              for (var i = 0; i < _latencyBars.length; i++) ...[
-                                if (i > 0) const SizedBox(width: 6),
-                                Expanded(
-                                  child: FractionallySizedBox(
-                                    heightFactor: _latencyBars[i],
-                                    alignment: Alignment.bottomCenter,
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        color: accent.withValues(
-                                          alpha: i == _latencyBars.length - 1
-                                              ? 0.95
-                                              : 0.55,
-                                        ),
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                if (chartHighlighted)
-                  Positioned(
-                    top: -11,
-                    left: 10,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: accent,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Text(
-                        '<LatencyChart /> · section.latency-chart',
-                        style: TextStyle(
-                          fontFamily: _monoFontFamily,
-                          color: onAccent,
-                          fontSize: 9,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: card,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: border),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'CONNECTED NODES',
-                    style: TextStyle(
-                      fontFamily: _monoFontFamily,
-                      color: muted,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.6,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  _MockNodeRow(
-                    name: session.nodeName,
-                    endpoint: ':${session.port}',
-                    status: 'online · 14ms',
-                    statusColor: green,
-                    fgColor: fg,
-                    mutedColor: muted,
-                  ),
-                  const SizedBox(height: 8),
-                  _MockNodeRow(
-                    name: 'build-runner-2',
-                    endpoint: ':8080',
-                    status: 'online · 29ms',
-                    statusColor: green,
-                    fgColor: fg,
-                    mutedColor: muted,
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _MockKpiCard extends StatelessWidget {
-  const _MockKpiCard({
-    required this.label,
-    required this.value,
-    required this.delta,
-    required this.accent,
-    required this.selectionAccent,
-    required this.onSelectionAccent,
-    required this.cardColor,
-    required this.borderColor,
-    required this.fgColor,
-    required this.mutedColor,
-    required this.pinNumber,
-    required this.isSelected,
-    required this.inspectable,
-    required this.isHighlighted,
-    required this.onTap,
-  });
-
-  final String label;
-  final String value;
-  final String delta;
-  final Color accent;
-  final Color selectionAccent;
-  final Color onSelectionAccent;
-  final Color cardColor;
-  final Color borderColor;
-  final Color fgColor;
-  final Color mutedColor;
-  final int? pinNumber;
-  final bool isSelected;
-  final bool inspectable;
-  final bool isHighlighted;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final labelText = Text(
-      label,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: TextStyle(
-        fontFamily: _monoFontFamily,
-        color: isSelected ? fgColor : mutedColor,
-        fontSize: 9,
-        fontWeight: FontWeight.w700,
-        letterSpacing: 0.6,
-      ),
-    );
-
-    final effectiveBorderColor = isHighlighted
-        ? selectionAccent
-        : isSelected
-        ? selectionAccent.withValues(alpha: 0.75)
-        : inspectable
-        ? selectionAccent.withValues(alpha: 0.45)
-        : borderColor;
-
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: cardColor,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: effectiveBorderColor,
-            width: isHighlighted
-                ? 1.8
-                : isSelected
-                ? 1.4
-                : 1,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: isSelected
-                      ? Align(
-                          alignment: Alignment.centerLeft,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 4,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: selectionAccent.withValues(alpha: 0.26),
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(
-                                color: selectionAccent.withValues(alpha: 0.9),
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Container(
-                                  width: 4,
-                                  height: 4,
-                                  decoration: BoxDecoration(
-                                    color: selectionAccent,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                                const SizedBox(width: 3),
-                                Flexible(child: labelText),
-                                const SizedBox(width: 3),
-                                Container(
-                                  width: 4,
-                                  height: 4,
-                                  decoration: BoxDecoration(
-                                    color: selectionAccent,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      : labelText,
-                ),
-                if (pinNumber != null) ...[
-                  const SizedBox(width: 4),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 5,
-                      vertical: 1.5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: selectionAccent,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      '#$pinNumber',
-                      style: TextStyle(
-                        fontFamily: _monoFontFamily,
-                        color: onSelectionAccent,
-                        fontSize: 9,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              value,
-              style: TextStyle(
-                color: fgColor,
-                fontSize: 20,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-            const SizedBox(height: 3),
-            Text(
-              delta,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontFamily: _monoFontFamily,
-                color: accent,
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _MockNodeRow extends StatelessWidget {
-  const _MockNodeRow({
-    required this.name,
-    required this.endpoint,
-    required this.status,
-    required this.statusColor,
-    required this.fgColor,
-    required this.mutedColor,
-  });
-
-  final String name;
-  final String endpoint;
-  final String status;
-  final Color statusColor;
-  final Color fgColor;
-  final Color mutedColor;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Container(
-          width: 7,
-          height: 7,
-          decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            '$name$endpoint',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontFamily: _monoFontFamily,
-              color: fgColor,
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
-        const SizedBox(width: 8),
-        Text(
-          status,
-          style: TextStyle(
-            fontFamily: _monoFontFamily,
-            color: mutedColor,
-            fontSize: 10,
-          ),
-        ),
-      ],
     );
   }
 }
