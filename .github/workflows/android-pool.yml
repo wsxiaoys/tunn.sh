@@ -219,6 +219,16 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
 
+      - name: android platform-tools and emulator on PATH
+        run: |
+          set -eu
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          sdkmanager=$(command -v sdkmanager || echo "$sdk_root/cmdline-tools/latest/bin/sdkmanager")
+          { yes || true; } | "$sdkmanager" "platform-tools" "emulator" || true
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+          echo "$sdk_root/emulator" >> "$GITHUB_PATH"
+          ls -l "$sdk_root/platform-tools/adb"
+
       - name: build the debug APK
         run: |
           set -euo pipefail
