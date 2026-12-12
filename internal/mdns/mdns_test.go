@@ -462,3 +462,111 @@ func loopbackInterface() *net.Interface {
 	}
 	return nil
 }
+
+func TestSelectMulticastIfaces(t *testing.T) {
+	t.Parallel()
+	ifaces := []net.Interface{
+		{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback | net.FlagMulticast},
+		{Index: 2, Name: "eth0", Flags: net.FlagUp | net.FlagMulticast},
+		{Index: 3, Name: "wlan0", Flags: net.FlagUp | net.FlagMulticast},
+		{Index: 4, Name: "eth1", Flags: net.FlagMulticast}, // down
+		{Index: 5, Name: "utun0", Flags: net.FlagUp | net.FlagMulticast | net.FlagPointToPoint},
+		{Index: 6, Name: "nomc", Flags: net.FlagUp}, // no multicast
+		{Index: 7, Name: "empty0", Flags: net.FlagUp | net.FlagMulticast},
+	}
+	addrsMap := map[string][]net.Addr{
+		"lo":     {&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)}},
+		"eth0":   {&net.IPNet{IP: net.IPv4(192, 168, 1, 10), Mask: net.CIDRMask(24, 32)}, &net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)}},
+		"wlan0":  {&net.IPNet{IP: net.ParseIP("2001:db8::5"), Mask: net.CIDRMask(64, 128)}},
+		"eth1":   {&net.IPNet{IP: net.IPv4(10, 0, 0, 2), Mask: net.CIDRMask(24, 32)}},
+		"utun0":  {&net.IPNet{IP: net.IPv4(100, 64, 0, 1), Mask: net.CIDRMask(32, 32)}},
+		"nomc":   {&net.IPNet{IP: net.IPv4(10, 1, 1, 1), Mask: net.CIDRMask(24, 32)}},
+		"empty0": nil,
+	}
+	got := selectMulticastIfaces(ifaces, func(i net.Interface) ([]net.Addr, error) {
+		return addrsMap[i.Name], nil
+	})
+	if len(got) != 2 {
+		t.Fatalf("selectMulticastIfaces = %+v, want 2 (eth0, wlan0)", got)
+	}
+	if got[0].Iface.Name != "eth0" || !got[0].IPv4 || !got[0].IPv6 {
+		t.Errorf("got[0] = %+v, want eth0 (v4=true, v6=true)", got[0])
+	}
+	if got[1].Iface.Name != "wlan0" || got[1].IPv4 || !got[1].IPv6 {
+		t.Errorf("got[1] = %+v, want wlan0 (v4=false, v6=true)", got[1])
+	}
+}
+
+func TestReloadTransports(t *testing.T) {
+	t.Parallel()
+	hub1 := NewHub()
+	hub2 := NewHub()
+
+	room := "reload-room"
+	pub := testKey(t)
+
+	adv, err := New(Config{
+		Advertise:       true,
+		Transports:      []Transport{hub1.Join()},
+		InitialInterval: 20 * time.Millisecond,
+		MaxInterval:     100 * time.Millisecond,
+		MinResponseGap:  10 * time.Millisecond,
+		ResponseJitter:  -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adv.SetSelf(Peer{
+		RoomToken: RoomToken(room),
+		PeerTag:   PeerTag(room, "node-a"),
+		HostPub:   pub,
+		Addrs:     []netip.Addr{netip.MustParseAddr("192.168.1.10")},
+		Port:      46100,
+	})
+
+	client2, err := New(Config{
+		Advertise:       false,
+		Transports:      []Transport{hub2.Join()},
+		InitialInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); adv.Run(ctx) }()
+	go func() { defer wg.Done(); client2.Run(ctx) }()
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	// Before reload, client2 on hub2 does not see adv on hub1.
+	time.Sleep(40 * time.Millisecond)
+	if peers := client2.Peers(RoomToken(room)); len(peers) != 0 {
+		t.Fatalf("expected 0 peers on hub2 before reload, got %d", len(peers))
+	}
+
+	// Reload adv onto hub2: old reader exits cleanly, new reader starts, and
+	// adv re-announces on hub2 so client2 discovers it promptly.
+	if err := adv.ReloadTransports([]Transport{hub2.Join()}); err != nil {
+		t.Fatalf("ReloadTransports: %v", err)
+	}
+
+	lctx, lcancel := context.WithTimeout(ctx, 2*time.Second)
+	defer lcancel()
+	got, ok := client2.Lookup(lctx, RoomToken(room), PeerTag(room, "node-a"))
+	if !ok {
+		t.Fatal("client2 did not discover adv after ReloadTransports")
+	}
+	if !got.HostPub.Equal(pub) || got.Port != 46100 {
+		t.Fatalf("unexpected peer after reload: port=%d keyMatch=%v", got.Port, got.HostPub.Equal(pub))
+	}
+
+	// Reload() is a safe no-op when custom transports were injected.
+	if err := adv.Reload(); err != nil {
+		t.Fatalf("Reload() on custom-transport service returned error: %v", err)
+	}
+}

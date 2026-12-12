@@ -18,9 +18,11 @@
 ///    rejoin with `,`. Tokens whose items are all dropped disappear.
 /// 4. Sort and dedupe the remaining tokens ascending, then rejoin with `|`.
 ///
-/// Note: interface lists are treated as a set (ordering is not preserved),
-/// while `exp`/`con` flag changes remain actionable. Never throws on arbitrary
-/// input.
+/// Note: `if=` interface lists are treated as a set so benign secondary
+/// interface reordering is suppressed, while the Swift emitter emits the active
+/// route interface separately as `primary=<iface>` so primary Wi-Fi <->
+/// cellular handoffs always change the canonical fingerprint. `exp`/`con` flag
+/// changes remain actionable. Never throws on arbitrary input.
 String canonicalNetworkPathFingerprint(String raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty) {

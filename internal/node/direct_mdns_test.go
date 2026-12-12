@@ -241,3 +241,47 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 		t.Fatalf("unexpected probe response")
 	}
 }
+
+func TestDirectMDNSReloadOnNetworkChange(t *testing.T) {
+	hub := mdns.NewHub()
+	room := "reload-netmon-room"
+	d, _ := testDirectNode(t, hub, room, "node-r")
+
+	// Wait until mdnsSvc is started.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		svc := d.mdnsSvc
+		d.mu.Unlock()
+		if svc != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Trigger networkChanged (which calls reloadMDNS -> svc.Reload() + refreshMDNS())
+	// and verify it completes cleanly under -race and keeps advertising.
+	d.networkChanged(t.Context())
+
+	client, err := mdns.New(mdns.Config{
+		Advertise:       false,
+		Transports:      []mdns.Transport{hub.Join()},
+		InitialInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go client.Run(ctx)
+
+	lctx, lcancel := context.WithTimeout(ctx, 2*time.Second)
+	defer lcancel()
+	got, ok := client.Lookup(lctx, mdns.RoomToken(room), mdns.PeerTag(room, "node-r"))
+	if !ok {
+		t.Fatal("mDNS peer not discoverable after networkChanged")
+	}
+	if got.Port != uint16(d.port) {
+		t.Fatalf("got port %d, want %d", got.Port, d.port)
+	}
+}

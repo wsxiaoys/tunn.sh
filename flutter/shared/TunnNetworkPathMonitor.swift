@@ -90,14 +90,20 @@ final class TunnNetworkPathMonitor: NSObject, FlutterStreamHandler {
     guard path.status == .satisfied else {
       return "unsatisfied"
     }
-    let interfaces = path.availableInterfaces
+    let ifaceEntries = path.availableInterfaces
       .map { "\($0.name):\(interfaceTypeName($0.type))" }
-      .joined(separator: ",")
+    // availableInterfaces is ordered by system route preference (index 0 is
+    // the active primary interface). Emit it separately as `primary=` so a
+    // primary Wi-Fi <-> cellular handoff always changes the canonical
+    // fingerprint even when both interfaces remain available, while benign
+    // secondary-interface reordering in `if=` still canonicalizes as a set.
+    let primary = ifaceEntries.first ?? ""
+    let interfaces = ifaceEntries.joined(separator: ",")
     let gateways = path.gateways
       .map { $0.debugDescription }
       .joined(separator: ",")
     let flags = "exp=\(path.isExpensive ? 1 : 0),con=\(path.isConstrained ? 1 : 0)"
-    return canonicalFingerprint("satisfied|if=\(interfaces)|gw=\(gateways)|\(flags)")
+    return canonicalFingerprint("satisfied|primary=\(primary)|if=\(interfaces)|gw=\(gateways)|\(flags)")
   }
 
   /// Normalizes a raw network path fingerprint using the same canonicalization

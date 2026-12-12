@@ -73,6 +73,31 @@ void main() {
       );
     });
 
+    test('preserves primary interface priority while canonicalizing secondary interface reordering', () {
+      const wifiPrimary =
+          'satisfied|primary=en0:wifi|if=en0:wifi,pdp_ip0:cellular,utun0:other|gw=192.168.1.1|exp=0,con=0';
+      const wifiPrimarySecondaryReordered =
+          'satisfied|primary=en0:wifi|if=en0:wifi,utun0:other,pdp_ip0:cellular|gw=192.168.1.1|con=0,exp=0';
+      const cellPrimary =
+          'satisfied|primary=pdp_ip0:cellular|if=pdp_ip0:cellular,en0:wifi,utun0:other|gw=192.168.1.1|exp=0,con=0';
+
+      // Benign reordering of secondary interfaces still collapses.
+      expect(
+        canonicalNetworkPathFingerprint(wifiPrimary),
+        canonicalNetworkPathFingerprint(wifiPrimarySecondaryReordered),
+      );
+      // Primary interface switch changes the canonical fingerprint even when
+      // the full interface set and flags are otherwise identical.
+      expect(
+        canonicalNetworkPathFingerprint(wifiPrimary),
+        isNot(canonicalNetworkPathFingerprint(cellPrimary)),
+      );
+      expect(
+        canonicalNetworkPathFingerprint(cellPrimary),
+        contains('|primary=pdp_ip0:cellular'),
+      );
+    });
+
     test('handles unsatisfied, lost, empty, and malformed inputs without throwing', () {
       expect(canonicalNetworkPathFingerprint('unsatisfied'), 'unsatisfied');
       expect(canonicalNetworkPathFingerprint('lost'), 'lost');

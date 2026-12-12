@@ -1,15 +1,8 @@
 // Package netmon detects userspace network changes and host sleep/wake with no
-// privileges and no external dependencies: it polls a fingerprint of the
-// machine's usable local addresses and compares the wall clock against the
-// monotonic clock to notice a suspend/resume, so a tunn.sh node can re-publish
-// its host candidates the instant its LAN changes, and a caller can probe a
-// live transport the instant its network moves instead of waiting out the
-// resume dead-link timeout.
-//
-// It is deliberately stdlib-only (plus internal/netiface, itself stdlib-only):
-// no netlink socket, no CoreFoundation CGO, no routing-table watch. A ~2s poll
-// is negligible CPU and works identically on macOS and Linux, which is what the
-// caller needs for a Wi-Fi↔5G roam and a laptop wake.
+// privileges: on Linux (AF_NETLINK / NETLINK_ROUTE) and Darwin (PF_ROUTE) it
+// listens for OS-native interface, address, and route events with brief burst
+// coalescing for sub-50ms roam detection, backed by a 2s polling fallback that
+// also compares wall vs. monotonic clocks to detect host suspend/resume.
 package netmon
 
 import (
@@ -18,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"tunn.sh/internal/netiface"
@@ -42,6 +36,17 @@ const DefaultInterval = 2 * time.Second
 // across one poll before it counts as a resume. It comfortably exceeds the poll
 // interval, so ordinary scheduling jitter never trips it.
 const DefaultWakeThreshold = 5 * time.Second
+
+// defaultOSDebounce coalesces bursts of OS link/address/route events into a
+// single snapshot check so interface transitions react in <50ms without storms.
+const defaultOSDebounce = 20 * time.Millisecond
+
+// osMonitor is the platform-native event stream (AF_NETLINK on Linux, PF_ROUTE
+// on Darwin). Close unblocks and stops the underlying reader goroutine.
+type osMonitor interface {
+	Events() <-chan struct{}
+	Close() error
+}
 
 // Config tunes a Watcher. Zero fields take their defaults.
 type Config struct {
@@ -71,6 +76,10 @@ type Watcher struct {
 	// snapFn returns a canonical fingerprint of the local addresses. Injectable
 	// for tests.
 	snapFn func() string
+	// osMonFn opens an optional OS-native network event monitor. Nil disables
+	// OS event watching (used by deterministic unit tests with custom clocks).
+	osMonFn  func() (osMonitor, error)
+	debounce time.Duration
 
 	changes chan Change
 	stopCh  chan struct{}
@@ -87,6 +96,15 @@ type Watcher struct {
 	started   atomic.Bool
 }
 
+func defaultOSMonitor() (osMonitor, error) {
+	if testing.Testing() && time.Now().Year() == 2000 {
+		// Inside a testing/synctest bubble, a blocking OS syscall (poll on
+		// netlink/PF_ROUTE) is not durably blocked and would stall fake time.
+		return nil, nil
+	}
+	return newOSMonitor()
+}
+
 // New returns a Watcher with the given config (zero fields defaulted).
 func New(cfg Config) *Watcher {
 	if cfg.Interval <= 0 {
@@ -99,6 +117,8 @@ func New(cfg Config) *Watcher {
 		interval:      cfg.Interval,
 		wakeThreshold: cfg.WakeThreshold,
 		snapFn:        func() string { return fingerprint(netiface.ListMonitor()) },
+		osMonFn:       defaultOSMonitor,
+		debounce:      defaultOSDebounce,
 		changes:       make(chan Change, 1),
 		stopCh:        make(chan struct{}),
 		done:          make(chan struct{}),
@@ -108,8 +128,11 @@ func New(cfg Config) *Watcher {
 }
 
 // newWatcher is New with an injected clock and snapshot function, for tests.
+// OS-native event monitoring is disabled by default so tests remain
+// deterministic; tests exercising OS events set w.osMonFn explicitly.
 func newWatcher(cfg Config, nowFn func() (wall, mono int64), snapFn func() string) *Watcher {
 	w := New(cfg)
+	w.osMonFn = nil
 	if nowFn != nil {
 		w.nowFn = nowFn
 	}
@@ -249,12 +272,32 @@ func (w *Watcher) now() (int64, int64) {
 	return t.UnixNano(), int64(t.Sub(w.start))
 }
 
-// loop samples until ctx is done or Stop is called. It is the only goroutine
-// the Watcher runs; Stop/ctx-cancel both make it exit and close done.
+// loop samples until ctx is done or Stop is called. Stop/ctx-cancel both make
+// it exit, close any OS monitor, and close done.
 func (w *Watcher) loop(ctx context.Context) {
 	defer close(w.done)
 	t := time.NewTicker(w.interval)
 	defer t.Stop()
+
+	var osEvents <-chan struct{}
+	if w.osMonFn != nil {
+		if mon, err := w.osMonFn(); err == nil && mon != nil {
+			defer func() { _ = mon.Close() }()
+			osEvents = mon.Events()
+		}
+	}
+
+	debounce := w.debounce
+	if debounce <= 0 {
+		debounce = defaultOSDebounce
+	}
+	var debounceTimer *time.Timer
+	var debounceCh <-chan time.Time
+	defer func() {
+		if debounceTimer != nil {
+			debounceTimer.Stop()
+		}
+	}()
 
 	prevWall, prevMono := w.now()
 	prev := w.snapFn()
@@ -264,6 +307,15 @@ func (w *Watcher) loop(ctx context.Context) {
 			return
 		case <-w.stopCh:
 			return
+		case <-osEvents:
+			if debounceTimer == nil {
+				debounceTimer = time.NewTimer(debounce)
+				debounceCh = debounceTimer.C
+			}
+			continue
+		case <-debounceCh:
+			debounceTimer = nil
+			debounceCh = nil
 		case <-t.C:
 		}
 		cur := w.snapFn()
@@ -283,9 +335,10 @@ func (w *Watcher) loop(ctx context.Context) {
 	}
 }
 
-// emit delivers c to the original Changes channel and every Subscribe stream
-// without ever blocking the poll loop.
+// emit invalidates cached NAT64 discovery state and delivers c to the original
+// Changes channel and every Subscribe stream without ever blocking the loop.
 func (w *Watcher) emit(c Change) {
+	netiface.InvalidateNAT64()
 	select {
 	case w.changes <- c:
 	default:

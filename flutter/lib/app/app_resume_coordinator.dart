@@ -7,6 +7,7 @@ import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 /// Returns true for lifecycle states representing an actual backgrounding
@@ -41,6 +42,7 @@ class AppResumeCoordinator {
     this.pushController,
     this.liveActivityController,
     this.latencyTracker,
+    this.connectivity,
     AppLifecycleState? initialState,
   }) {
     final state = initialState ?? WidgetsBinding.instance.lifecycleState;
@@ -48,6 +50,7 @@ class AppResumeCoordinator {
       _wasBackgrounded = true;
       _isForeground = false;
     }
+    _syncConnectivitySubscription();
   }
 
   RoomController roomController;
@@ -58,11 +61,14 @@ class AppResumeCoordinator {
   PushController? pushController;
   LiveActivityController? liveActivityController;
   ResumeLatencyTracker? latencyTracker;
+  NetworkConnectivity? connectivity;
 
   bool _wasBackgrounded = false;
   bool _isForeground = true;
   int _resumeGeneration = 0;
   bool _disposed = false;
+  StreamSubscription<void>? _connectivitySub;
+  NetworkConnectivity? _subscribedConnectivity;
 
   VoidCallback? _onBackground;
   VoidCallback? _onResumedAfterReset;
@@ -82,6 +88,7 @@ class AppResumeCoordinator {
     PushController? pushController,
     LiveActivityController? liveActivityController,
     ResumeLatencyTracker? latencyTracker,
+    NetworkConnectivity? connectivity,
   }) {
     this.roomController = roomController;
     this.workspaceController = workspaceController;
@@ -91,6 +98,74 @@ class AppResumeCoordinator {
     this.pushController = pushController;
     this.liveActivityController = liveActivityController;
     this.latencyTracker = latencyTracker;
+    this.connectivity = connectivity;
+    _syncConnectivitySubscription();
+  }
+
+  void _syncConnectivitySubscription() {
+    if (_disposed) return;
+    if (identical(_subscribedConnectivity, connectivity)) return;
+    unawaited(_connectivitySub?.cancel());
+    _connectivitySub = null;
+    _subscribedConnectivity = connectivity;
+    final conn = connectivity;
+    if (conn == null) return;
+    _connectivitySub = conn.onNetworkChanged.listen(
+      (_) => _onForegroundNetworkChanged(),
+      onError: (Object _) {},
+    );
+  }
+
+  void _onForegroundNetworkChanged() {
+    if (_disposed || !_isForeground) {
+      return;
+    }
+    final generation = ++_resumeGeneration;
+    unawaited(_handleForegroundNetworkChange(generation));
+  }
+
+  Future<void> _handleForegroundNetworkChange(int generation) async {
+    // Reset the standalone browser's SOCKS5 proxy in parallel in the
+    // background so browser teardown never delays relay pool recovery, room
+    // refresh, or watch restart during a foreground Wi-Fi <-> 5G roam.
+    final proxy = socksProxy;
+    if (proxy != null && proxy.isRunning) {
+      final beforeAddr = proxy.endpoint?.addr;
+      unawaited(
+        _runSafely(() async {
+          final endpoint = await proxy.resetAsync();
+          if (_disposed || _resumeGeneration != generation) {
+            return;
+          }
+          if (beforeAddr != null && endpoint.addr != beforeAddr) {
+            _onSocksEndpointChanged?.call(endpoint);
+          }
+        }),
+      );
+    }
+
+    final customResetRelay = resetRelay;
+    final dial = dialLibrary;
+    if (customResetRelay != null) {
+      await _runSafely(customResetRelay);
+    } else if (dial != null) {
+      await _runSafely(() => resetRelayOffUiThread(dial));
+    }
+
+    if (_disposed || !_isForeground || _resumeGeneration != generation) {
+      return;
+    }
+
+    if (dial != null) {
+      try {
+        dial.probe('');
+      } catch (_) {
+        // Non-fatal: a probe failure must not block room refresh or watch restart.
+      }
+    }
+
+    unawaited(roomController.refreshSilently());
+    _onResumedAfterReset?.call();
   }
 
   /// Attaches shell hooks so `AppShell` stops its watch on background, updates
@@ -240,6 +315,9 @@ class AppResumeCoordinator {
   void dispose() {
     _disposed = true;
     _resumeGeneration += 1;
+    unawaited(_connectivitySub?.cancel());
+    _connectivitySub = null;
+    _subscribedConnectivity = null;
     _onBackground = null;
     _onResumedAfterReset = null;
     _onSocksEndpointChanged = null;

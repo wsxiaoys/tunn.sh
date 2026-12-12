@@ -113,7 +113,7 @@ func List() []Addr {
 	if raw == nil {
 		return nil
 	}
-	return build(raw, defaultIfaceName())
+	return build(raw, defaultIfaceName(raw))
 }
 
 // ListMonitor returns the machine's local unicast addresses for network-change
@@ -129,7 +129,7 @@ func ListMonitor() []Addr {
 	if raw == nil {
 		return nil
 	}
-	return buildMonitor(raw, defaultIfaceName())
+	return buildMonitor(raw, defaultIfaceName(raw))
 }
 
 func enumerateRaw() []rawIface {
@@ -339,43 +339,59 @@ func prefixOf(n *net.IPNet) (netip.Prefix, bool) {
 	return netip.PrefixFrom(ip, ones), true
 }
 
-// defaultIfaceName is the interface the kernel would use for the default route.
-// A UDP "dial" only runs a route lookup — it sends nothing — so this works with
-// no network access as long as a default route exists. "" when it cannot be
-// determined (then no interface is prioritized).
-func defaultIfaceName() string {
-	c, err := net.Dial("udp", "8.8.8.8:53")
+// udpRouteLocalIP resolves the local IP the kernel would pick for a UDP route
+// to target (no packets are sent). Injectable for tests.
+var udpRouteLocalIP = defaultUDPRouteLocalIP
+
+func defaultUDPRouteLocalIP(target string) (netip.Addr, bool) {
+	c, err := net.Dial("udp", target)
 	if err != nil {
-		return ""
+		return netip.Addr{}, false
 	}
 	defer c.Close()
 	la, ok := c.LocalAddr().(*net.UDPAddr)
 	if !ok || la.IP == nil {
-		return ""
+		return netip.Addr{}, false
 	}
 	want, ok := netip.AddrFromSlice(la.IP)
 	if !ok {
-		return ""
+		return netip.Addr{}, false
 	}
+	return want.Unmap(), true
+}
+
+// matchRawIface returns the name of the interface in raw that owns want, or ""
+// when none matches.
+func matchRawIface(raw []rawIface, want netip.Addr) string {
 	want = want.Unmap()
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return ""
-	}
-	for _, ifc := range ifaces {
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			ipnet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip, ok := netip.AddrFromSlice(ipnet.IP)
-			if ok && ip.Unmap() == want {
+	for _, ifc := range raw {
+		for _, p := range ifc.Addrs {
+			if p.Addr().Unmap() == want {
 				return ifc.Name
 			}
+		}
+	}
+	return ""
+}
+
+// defaultIfaceName is the interface the kernel would use for the default route.
+// A UDP "dial" only runs a route lookup — it sends nothing — so this works with
+// no network access as long as a default route exists. It checks IPv4 first and
+// falls back to IPv6 so IPv6-only hosts still prioritize their default
+// interface, matching against the already-enumerated raw interface list so
+// net.Interfaces() is only called once. "" when it cannot be determined.
+func defaultIfaceName(raw []rawIface) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if want, ok := udpRouteLocalIP("8.8.8.8:53"); ok {
+		if name := matchRawIface(raw, want); name != "" {
+			return name
+		}
+	}
+	if want, ok := udpRouteLocalIP("[2001:4860:4860::8888]:53"); ok {
+		if name := matchRawIface(raw, want); name != "" {
+			return name
 		}
 	}
 	return ""

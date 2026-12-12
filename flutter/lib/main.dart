@@ -56,6 +56,7 @@ import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dar
 import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
 import 'package:tunn_app/features/terminal/data/native_network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
+import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
@@ -230,6 +231,7 @@ void main() {
       composeDraftStore: composeDraftStore,
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
+      networkConnectivity: networkConnectivity,
       roomWatch: roomWatch,
       pushController: pushController,
       liveActivityController: liveActivityController,
@@ -257,6 +259,7 @@ class TunnApp extends StatefulWidget {
     this.composeDraftStore,
     this.socksProxy,
     this.dialLibrary,
+    this.networkConnectivity,
     this.resetRelay,
     this.roomWatch,
     this.pushController,
@@ -302,6 +305,10 @@ class TunnApp extends StatefulWidget {
   /// The embedded dial engine, or null when this build has no engine. Used to
   /// drop pooled relay connections on a foreground resume.
   final TunnDialBackend? dialLibrary;
+
+  /// Native OS network path change stream, used by [AppResumeCoordinator] to
+  /// reset pooled relay and SOCKS5 connections on foreground Wi-Fi <-> 5G roams.
+  final NetworkConnectivity? networkConnectivity;
 
   /// Optional override for dropping pooled relay connections on foreground
   /// resume (used in tests to verify async resume ordering without FFI).
@@ -365,6 +372,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
       pushController: widget.pushController,
       liveActivityController: widget.liveActivityController,
       latencyTracker: widget.latencyTracker,
+      connectivity: widget.networkConnectivity,
     );
     WidgetsBinding.instance.addObserver(this);
     widget.themeController.addListener(_syncTerminalPreferences);
@@ -388,6 +396,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
       pushController: widget.pushController,
       liveActivityController: widget.liveActivityController,
       latencyTracker: widget.latencyTracker,
+      connectivity: widget.networkConnectivity,
     );
   }
 

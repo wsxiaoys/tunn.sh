@@ -39,10 +39,77 @@ func PacketTransport(pc net.PacketConn, group net.Addr) Transport {
 
 func (p *packetTransport) GroupAddr() net.Addr { return p.group }
 
+// multicastIface is one active LAN interface eligible for mDNS multicast joins
+// along with the address families present on it.
+type multicastIface struct {
+	Iface net.Interface
+	IPv4  bool
+	IPv6  bool
+}
+
+// selectMulticastIfaces filters network interfaces to active, up,
+// multicast-capable, non-loopback, non-point-to-point LAN interfaces and
+// determines which address families (IPv4/IPv6) each interface supports.
+func selectMulticastIfaces(ifaces []net.Interface, addrsFn func(net.Interface) ([]net.Addr, error)) []multicastIface {
+	var out []multicastIface
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 ||
+			ifc.Flags&net.FlagMulticast == 0 ||
+			ifc.Flags&net.FlagLoopback != 0 ||
+			ifc.Flags&net.FlagPointToPoint != 0 {
+			continue
+		}
+		addrs, err := addrsFn(ifc)
+		if err != nil || len(addrs) == 0 {
+			continue
+		}
+		var hasV4, hasV6 bool
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+				continue
+			}
+			if ip.To4() != nil {
+				hasV4 = true
+			} else if len(ip) == net.IPv6len {
+				hasV6 = true
+			}
+		}
+		if hasV4 || hasV6 {
+			out = append(out, multicastIface{Iface: ifc, IPv4: hasV4, IPv6: hasV6})
+		}
+	}
+	return out
+}
+
 // ListenMulticast joins the standard IPv4 (224.0.0.251:5353) and IPv6
-// ([ff02::fb]:5353) mDNS multicast groups. It succeeds as long as at least one
-// address family joins cleanly.
+// ([ff02::fb]:5353) mDNS multicast groups on each eligible active LAN
+// interface. If per-interface enumeration or all per-interface joins fail
+// (e.g. in a sandboxed environment), it falls back to joining on the OS default
+// multicast interface. It succeeds as long as at least one socket joins cleanly.
 func ListenMulticast() ([]Transport, error) {
+	if ifaces, err := net.Interfaces(); err == nil {
+		selected := selectMulticastIfaces(ifaces, func(i net.Interface) ([]net.Addr, error) {
+			return i.Addrs()
+		})
+		var out []Transport
+		for _, mi := range selected {
+			ifc := mi.Iface
+			trs, err := ListenMulticastOn(&ifc, mi.IPv4, mi.IPv6)
+			if err == nil {
+				out = append(out, trs...)
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
 	return ListenMulticastOn(nil, true, true)
 }
 

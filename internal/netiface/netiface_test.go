@@ -330,3 +330,62 @@ func TestSetPlatformInterfaces(t *testing.T) {
 		t.Fatal("platformSnapshot() still active after SetPlatformInterfaces(nil)")
 	}
 }
+
+func TestDefaultIfaceNameIPv6Fallback(t *testing.T) {
+	orig := udpRouteLocalIP
+	t.Cleanup(func() { udpRouteLocalIP = orig })
+
+	raw := []rawIface{
+		{Name: "en0", Up: true, Addrs: []netip.Prefix{pfx(t, "2001:db8::42/64")}},
+		{Name: "utun0", Up: true, Addrs: []netip.Prefix{pfx(t, "fd00::1/64")}},
+	}
+
+	// Simulate an IPv6-only host where the IPv4 route lookup fails and IPv6
+	// succeeds on en0.
+	udpRouteLocalIP = func(target string) (netip.Addr, bool) {
+		if target == "[2001:4860:4860::8888]:53" {
+			return addr(t, "2001:db8::42"), true
+		}
+		return netip.Addr{}, false
+	}
+	if got := defaultIfaceName(raw); got != "en0" {
+		t.Fatalf("defaultIfaceName(IPv6-only) = %q, want %q", got, "en0")
+	}
+
+	// When both IPv4 and IPv6 exist, IPv4 default route wins.
+	rawDual := []rawIface{
+		{Name: "en0", Up: true, Addrs: []netip.Prefix{pfx(t, "2001:db8::42/64")}},
+		{Name: "eth0", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.10/24")}},
+	}
+	udpRouteLocalIP = func(target string) (netip.Addr, bool) {
+		if target == "8.8.8.8:53" {
+			return addr(t, "192.168.1.10"), true
+		}
+		if target == "[2001:4860:4860::8888]:53" {
+			return addr(t, "2001:db8::42"), true
+		}
+		return netip.Addr{}, false
+	}
+	if got := defaultIfaceName(rawDual); got != "eth0" {
+		t.Fatalf("defaultIfaceName(dual-stack) = %q, want %q", got, "eth0")
+	}
+
+	// When IPv4 returns an address not in raw, fall back to IPv6.
+	udpRouteLocalIP = func(target string) (netip.Addr, bool) {
+		if target == "8.8.8.8:53" {
+			return addr(t, "10.99.99.99"), true
+		}
+		if target == "[2001:4860:4860::8888]:53" {
+			return addr(t, "2001:db8::42"), true
+		}
+		return netip.Addr{}, false
+	}
+	if got := defaultIfaceName(rawDual); got != "en0" {
+		t.Fatalf("defaultIfaceName(unmatched v4 -> v6 fallback) = %q, want %q", got, "en0")
+	}
+
+	// Empty raw returns "".
+	if got := defaultIfaceName(nil); got != "" {
+		t.Fatalf("defaultIfaceName(nil) = %q, want empty", got)
+	}
+}
