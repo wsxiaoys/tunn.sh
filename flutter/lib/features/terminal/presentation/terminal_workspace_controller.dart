@@ -246,7 +246,6 @@ class TerminalWorkspaceController extends ChangeNotifier {
     final wasActive = identical(session, activeSession);
     session.notifyBlur();
     _sessions.removeAt(index);
-    floatingWindows.clearNode(session.host.id);
     if (_sessions.isEmpty) {
       _activeIndex = 0;
     } else if (_activeIndex >= _sessions.length) {
@@ -270,9 +269,6 @@ class TerminalWorkspaceController extends ChangeNotifier {
   Future<void> closeAll() async {
     final sessions = List<TerminalSessionController>.from(_sessions);
     _sessions.clear();
-    for (final session in sessions) {
-      floatingWindows.clearNode(session.host.id);
-    }
     _activeIndex = 0;
     notifyListeners();
 

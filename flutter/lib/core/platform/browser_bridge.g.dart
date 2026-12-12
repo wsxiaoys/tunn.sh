@@ -735,3 +735,100 @@ abstract class TunnBrowserFlutterApi {
     }
   }
 }
+
+/// Pool-level channel for the Dev Preview keep-alive pool. Unlike
+/// [TunnBrowserHostApi] / [TunnBrowserFlutterApi] — which are PER VIEW (their
+/// channel is suffixed by the platform view id) — this channel is the DEFAULT
+/// (unsuffixed) channel: it addresses parked views by their stable tab id,
+/// across every platform view.
+class TunnBrowserViewPoolHostApi {
+  /// Constructor for [TunnBrowserViewPoolHostApi]. The [binaryMessenger] named argument is
+  /// available for dependency injection. If it is left null, the default
+  /// BinaryMessenger will be used which routes to the host platform.
+  TunnBrowserViewPoolHostApi({
+      BinaryMessenger? binaryMessenger, 
+      String messageChannelSuffix = '', 
+      })
+      : pigeonVar_binaryMessenger = binaryMessenger,
+        pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
+
+  final BinaryMessenger? pigeonVar_binaryMessenger;
+  static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
+
+  final String pigeonVar_messageChannelSuffix;
+
+
+  /// Destroys the parked native view for [tabId] NOW. Dart state — the tab, its
+  /// float item, its thumbnail, its comments — is untouched.
+  Future<void> releaseView(String tabId) async {
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolHostApi.releaseView$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[tabId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    _extractReplyValueOrThrow(
+        pigeonVar_replyList,
+        pigeonVar_channelName,
+        isNullValid: true,
+    )
+    ;
+  }
+
+  /// Destroys every parked native view (tab close-all / session teardown).
+  Future<void> releaseAllViews() async {
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolHostApi.releaseAllViews$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    _extractReplyValueOrThrow(
+        pigeonVar_replyList,
+        pigeonVar_channelName,
+        isNullValid: true,
+    )
+    ;
+  }
+}
+
+/// Native -> Dart: the parked view for [tabId] is dead (e.g. its renderer was
+/// killed) and the next reopen must reload instead of presenting a blank page.
+abstract class TunnBrowserViewPoolFlutterApi {
+  static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
+
+  void onViewDead(String tabId);
+
+  static void setUp(TunnBrowserViewPoolFlutterApi? api, {
+    BinaryMessenger? binaryMessenger,
+    String messageChannelSuffix = '',
+  }) 
+{
+    messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
+    {
+      final pigeonVar_channel = BasicMessageChannel<Object?>(
+          'dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolFlutterApi.onViewDead$messageChannelSuffix', pigeonChannelCodec,
+          binaryMessenger: binaryMessenger);
+      if (api == null) {
+        pigeonVar_channel.setMessageHandler(null);
+      } else {
+        pigeonVar_channel.setMessageHandler((Object? message) async {
+          final List<Object?> args = message! as List<Object?>;
+          final String arg_tabId = args[0]! as String;
+          try {
+            api.onViewDead(arg_tabId);
+            return wrapResponse(empty: true);
+          } on PlatformException catch (e) {
+            return wrapResponse(error: e);
+          }          catch (e) {
+            return wrapResponse(error: PlatformException(code: 'error', message: e.toString()));
+          }
+        });
+      }
+    }
+  }
+}

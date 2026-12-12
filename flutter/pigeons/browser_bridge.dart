@@ -112,3 +112,27 @@ abstract class TunnBrowserFlutterApi {
 
   void onFavicon(String? iconDataUrl);
 }
+
+/// Pool-level channel for the Dev Preview keep-alive pool. Unlike
+/// [TunnBrowserHostApi] / [TunnBrowserFlutterApi] — which are PER VIEW (their
+/// channel is suffixed by the platform view id) — this channel is the DEFAULT
+/// (unsuffixed) channel: it addresses parked views by their stable tab id,
+/// across every platform view.
+@HostApi()
+abstract class TunnBrowserViewPoolHostApi {
+  /// Destroys the parked native view for [tabId] NOW. Dart state — the tab, its
+  /// float item, its thumbnail, its comments — is untouched.
+  @async
+  void releaseView(String tabId);
+
+  /// Destroys every parked native view (tab close-all / session teardown).
+  @async
+  void releaseAllViews();
+}
+
+/// Native -> Dart: the parked view for [tabId] is dead (e.g. its renderer was
+/// killed) and the next reopen must reload instead of presenting a blank page.
+@FlutterApi()
+abstract class TunnBrowserViewPoolFlutterApi {
+  void onViewDead(String tabId);
+}

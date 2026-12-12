@@ -13,6 +13,7 @@ import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/terminal/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
@@ -1991,6 +1992,227 @@ void main() {
         await tester.pumpAndSettle();
         expect(browserWorkspace.ephemeralTabCount, 1);
         expect(browserWorkspace.ephemeralTab(tabId5173), isNotNull);
+      },
+    );
+
+    testWidgets(
+      'NativeBrowserView carries tabId in creationParams when provided and omits it when null',
+      (tester) async {
+        final controllerA = NativeBrowserController();
+        final controllerB = NativeBrowserController();
+        addTearDown(controllerA.dispose);
+        addTearDown(controllerB.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Column(
+              children: [
+                Expanded(
+                  child: NativeBrowserView(
+                    controller: controllerA,
+                    proxyHost: '127.0.0.1',
+                    proxyPort: 43210,
+                    proxyUser: 'u',
+                    proxyPass: 'p',
+                    initialUrl: 'http://box.tunn:5173/',
+                    tabId: 'ephemeral-7',
+                    isIOS: true,
+                    isAndroid: false,
+                  ),
+                ),
+                Expanded(
+                  child: NativeBrowserView(
+                    controller: controllerB,
+                    proxyHost: '127.0.0.1',
+                    proxyPort: 43210,
+                    proxyUser: 'u',
+                    proxyPass: 'p',
+                    initialUrl: 'http://box.tunn:3000/',
+                    isIOS: true,
+                    isAndroid: false,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+
+        final views = tester.widgetList<UiKitView>(find.byType(UiKitView)).toList();
+        expect(views, hasLength(2));
+        final paramsWithTabId = views[0].creationParams as Map<String, Object?>;
+        final paramsWithoutTabId =
+            views[1].creationParams as Map<String, Object?>;
+        expect(paramsWithTabId['tabId'], 'ephemeral-7');
+        expect(paramsWithoutTabId.containsKey('tabId'), isFalse);
+      },
+    );
+
+    test(
+      'TerminalDevPreviewNativeBridge dispose parks without disposing owned controller; close disposes it',
+      () async {
+        final bridge = TerminalDevPreviewNativeBridge(
+          initialUrl: 'http://box.tunn:5173/',
+          onUrlChanged: null,
+        );
+        final controller = bridge.controller;
+
+        // dispose() parks: owned controller must remain usable (not disposed).
+        await bridge.dispose();
+        expect(() => controller.clearError(), returnsNormally);
+
+        // close() destroys: owned controller is disposed.
+        await bridge.close();
+        expect(() => controller.navigation.addListener(() {}), throwsFlutterError);
+      },
+    );
+
+    testWidgets(
+      'open Dev Preview -> minimize -> switch node -> reopen keeps single ephemeral tab, preserves tabId, and tracks pool visibility',
+      (tester) async {
+        _usePhoneViewport(tester);
+
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        final sessionA = TrackableTerminalSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(sessionA),
+        );
+        addTearDown(workspace.dispose);
+        final controllerA = workspace.open(
+          buildHost('workstation-a').copyWith(name: 'workstation-a'),
+        );
+
+        const endpoint = TunnSocksEndpoint(
+          addr: '127.0.0.1:43210',
+          user: 'u',
+          password: 'p',
+        );
+        final released = <String>[];
+        final pool = DevPreviewViewPool(
+          releaseView: (tabId) async => released.add(tabId),
+        );
+        var driverCreates = 0;
+        final browserWorkspace = BrowserWorkspaceController(
+          startProxy: () async => endpoint,
+          createDriver: () {
+            driverCreates++;
+            return NativeBrowserController();
+          },
+          devPreviewViews: pool,
+        );
+        addTearDown(browserWorkspace.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: NoNetworkSftpRepository(),
+              onOpenBrowserUrl: (_) {},
+              devPreviewViewPool: pool,
+              devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
+                workspace: browserWorkspace,
+                ensureProxy: () async => endpoint,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // 1. Open Dev Preview on workstation-a.
+        controllerA.writeTerminal('Ready at http://localhost:5173/app\r\n');
+        await tester.pump();
+        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(14, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        expect(browserWorkspace.ephemeralTabCount, 1);
+        expect(driverCreates, 1);
+        final firstNativeView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        final tabId = firstNativeView.tabId;
+        expect(tabId, isNotNull);
+        expect(pool.isVisible(tabId!), isTrue);
+        expect(pool.isHidden(tabId), isFalse);
+
+        // 2. Minimize -> parked in pool as hidden.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
+        await tester.pumpAndSettle();
+        expect(pool.isVisible(tabId), isFalse);
+        expect(pool.isHidden(tabId), isTrue);
+        expect(released, isEmpty);
+
+        // 3. Switch to workstation-b and back to workstation-a -> still parked,
+        //    driver count and ephemeral tab count do not grow.
+        workspace.open(
+          buildHost('workstation-b').copyWith(name: 'workstation-b'),
+        );
+        await tester.pumpAndSettle();
+        expect(pool.isHidden(tabId), isTrue);
+        expect(driverCreates, 1);
+        expect(browserWorkspace.ephemeralTabCount, 1);
+        expect(
+          workspace.floatingWindows.hasItemsForNode('workstation-a'),
+          isTrue,
+        );
+
+        workspace.activate(controllerA);
+        await tester.pumpAndSettle();
+
+        // 4. Reopen from floating dock -> same tabId, same controller, no new
+        //    ephemeral tab or driver created.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(
+            TerminalFloatingDock.cardKeyFor(
+              TerminalFloatingItem.idForDevPreview('workstation-a.tunn:5173'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(driverCreates, 1);
+        expect(browserWorkspace.ephemeralTabCount, 1);
+        final reopenedView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(reopenedView.tabId, tabId);
+        expect(identical(reopenedView.controller, firstNativeView.controller), isTrue);
+        expect(pool.isVisible(tabId), isTrue);
+        expect(released, isEmpty);
+
+        // 5. Minimize, mark view dead, and reopen -> dead flag consumed and
+        //    reopen seeds initialUrl with the live URL.
+        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
+        await tester.pumpAndSettle();
+        pool.markViewDead(tabId);
+        expect(pool.isDead(tabId), isTrue);
+
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(
+            TerminalFloatingDock.cardKeyFor(
+              TerminalFloatingItem.idForDevPreview('workstation-a.tunn:5173'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(pool.isDead(tabId), isFalse);
+        final reloadedView = tester.widget<NativeBrowserView>(
+          find.byType(NativeBrowserView),
+        );
+        expect(reloadedView.tabId, tabId);
+        expect(reloadedView.initialUrl, 'http://workstation-a.tunn:5173/app');
       },
     );
   });

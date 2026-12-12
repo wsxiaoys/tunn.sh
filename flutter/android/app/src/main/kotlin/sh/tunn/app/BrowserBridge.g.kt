@@ -785,3 +785,104 @@ class TunnBrowserFlutterApi(private val binaryMessenger: BinaryMessenger, privat
     }
   }
 }
+/**
+ * Pool-level channel for the Dev Preview keep-alive pool. Unlike
+ * [TunnBrowserHostApi] / [TunnBrowserFlutterApi] — which are PER VIEW (their
+ * channel is suffixed by the platform view id) — this channel is the DEFAULT
+ * (unsuffixed) channel: it addresses parked views by their stable tab id,
+ * across every platform view.
+ *
+ * Generated interface from Pigeon that represents a handler of messages from Flutter.
+ */
+interface TunnBrowserViewPoolHostApi {
+  /**
+   * Destroys the parked native view for [tabId] NOW. Dart state — the tab, its
+   * float item, its thumbnail, its comments — is untouched.
+   */
+  suspend fun releaseView(tabId: String)
+  /** Destroys every parked native view (tab close-all / session teardown). */
+  suspend fun releaseAllViews()
+
+  companion object {
+    /** The codec used by TunnBrowserViewPoolHostApi. */
+    val codec: MessageCodec<Any?> by lazy {
+      BrowserBridgePigeonCodec()
+    }
+    /** Sets up an instance of `TunnBrowserViewPoolHostApi` to handle messages through the `binaryMessenger`. */
+    @JvmOverloads
+    fun setUp(binaryMessenger: BinaryMessenger, api: TunnBrowserViewPoolHostApi?, messageChannelSuffix: String = "") {
+      val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolHostApi.releaseView$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val tabIdArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                api.releaseView(tabIdArg)
+                listOf(null)
+              } catch (exception: Throwable) {
+                BrowserBridgePigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolHostApi.releaseAllViews$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                api.releaseAllViews()
+                listOf(null)
+              } catch (exception: Throwable) {
+                BrowserBridgePigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+    }
+  }
+}
+/**
+ * Native -> Dart: the parked view for [tabId] is dead (e.g. its renderer was
+ * killed) and the next reopen must reload instead of presenting a blank page.
+ *
+ * Generated class from Pigeon that represents Flutter messages that can be called from Kotlin.
+ */
+class TunnBrowserViewPoolFlutterApi(private val binaryMessenger: BinaryMessenger, private val messageChannelSuffix: String = "") {
+  companion object {
+    /** The codec used by TunnBrowserViewPoolFlutterApi. */
+    val codec: MessageCodec<Any?> by lazy {
+      BrowserBridgePigeonCodec()
+    }
+  }
+  suspend fun onViewDead(tabIdArg: String)
+{
+    val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+    return suspendCancellableCoroutine { continuation ->
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolFlutterApi.onViewDead$separatedMessageChannelSuffix"
+      val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
+      channel.send(listOf(tabIdArg)) {
+        if (it is List<*>) {
+          if (it.size > 1) {
+            continuation.resumeWithException(BrowserBridgeError(it[0] as String, it[1] as String, it[2] as String?))
+          } else {
+            continuation.resume(Unit)
+          }
+        } else {
+          continuation.resumeWithException(BrowserBridgePigeonUtils.createConnectionError(channelName))
+        } 
+      }
+    }
+  }
+}

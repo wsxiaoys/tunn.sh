@@ -758,3 +758,100 @@ class TunnBrowserFlutterApi: TunnBrowserFlutterApiProtocol {
     }
   }
 }
+/// Pool-level channel for the Dev Preview keep-alive pool. Unlike
+/// [TunnBrowserHostApi] / [TunnBrowserFlutterApi] — which are PER VIEW (their
+/// channel is suffixed by the platform view id) — this channel is the DEFAULT
+/// (unsuffixed) channel: it addresses parked views by their stable tab id,
+/// across every platform view.
+///
+/// Generated protocol from Pigeon that represents a handler of messages from Flutter.
+protocol TunnBrowserViewPoolHostApi {
+  /// Destroys the parked native view for [tabId] NOW. Dart state — the tab, its
+  /// float item, its thumbnail, its comments — is untouched.
+  func releaseView(tabId: String) async throws
+  /// Destroys every parked native view (tab close-all / session teardown).
+  func releaseAllViews() async throws
+}
+
+/// Generated setup class from Pigeon to handle messages through the `binaryMessenger`.
+class TunnBrowserViewPoolHostApiSetup {
+  static var codec: FlutterStandardMessageCodec { BrowserBridgePigeonCodec.shared }
+  /// Sets up an instance of `TunnBrowserViewPoolHostApi` to handle messages through the `binaryMessenger`.
+  static func setUp(binaryMessenger: FlutterBinaryMessenger, api: TunnBrowserViewPoolHostApi?, messageChannelSuffix: String = "") {
+    let channelSuffix = messageChannelSuffix.count > 0 ? ".\(messageChannelSuffix)" : ""
+    /// Destroys the parked native view for [tabId] NOW. Dart state — the tab, its
+    /// float item, its thumbnail, its comments — is untouched.
+    let releaseViewChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolHostApi.releaseView\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      releaseViewChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let tabIdArg = args[0] as! String
+        Task { @MainActor in
+          do {
+            try await api.releaseView(tabId: tabIdArg)
+            reply(wrapResult(nil))
+          } catch {
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      releaseViewChannel.setMessageHandler(nil)
+    }
+    /// Destroys every parked native view (tab close-all / session teardown).
+    let releaseAllViewsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolHostApi.releaseAllViews\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      releaseAllViewsChannel.setMessageHandler { _, reply in
+        Task { @MainActor in
+          do {
+            try await api.releaseAllViews()
+            reply(wrapResult(nil))
+          } catch {
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      releaseAllViewsChannel.setMessageHandler(nil)
+    }
+  }
+}
+
+/// Native -> Dart: the parked view for [tabId] is dead (e.g. its renderer was
+/// killed) and the next reopen must reload instead of presenting a blank page.
+///
+/// Generated protocol from Pigeon that represents Flutter messages that can be called from Swift.
+protocol TunnBrowserViewPoolFlutterApiProtocol {
+  @MainActor func onViewDead(tabId tabIdArg: String) async throws
+}
+class TunnBrowserViewPoolFlutterApi: TunnBrowserViewPoolFlutterApiProtocol {
+  private let binaryMessenger: FlutterBinaryMessenger
+  private let messageChannelSuffix: String
+  init(binaryMessenger: FlutterBinaryMessenger, messageChannelSuffix: String = "") {
+    self.binaryMessenger = binaryMessenger
+    self.messageChannelSuffix = messageChannelSuffix.count > 0 ? ".\(messageChannelSuffix)" : ""
+  }
+  var codec: BrowserBridgePigeonCodec {
+    return BrowserBridgePigeonCodec.shared
+  }
+  @MainActor func onViewDead(tabId tabIdArg: String) async throws {
+    return try await withCheckedThrowingContinuation { continuation in
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnBrowserViewPoolFlutterApi.onViewDead\(messageChannelSuffix)"
+      let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
+      channel.sendMessage([tabIdArg] as [Any?]) { response in
+        guard let listResponse = response as? [Any?] else {
+          continuation.resume(throwing: createConnectionError(withChannelName: channelName))
+          return
+        }
+        if listResponse.count > 1 {
+          let code: String = listResponse[0] as! String
+          let message: String? = nilOrValue(listResponse[1])
+          let details: String? = nilOrValue(listResponse[2])
+          continuation.resume(throwing: BrowserBridgeError(code: code, message: message, details: details))
+        } else {
+          continuation.resume()
+        }
+      }
+    }
+  }
+}
