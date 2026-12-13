@@ -81,11 +81,17 @@ String? sliceRecordedDebugLog(
       }
     }
   } else {
-    final beforeRotated1 = _fileNamed(before, 'debug.1.log');
-    if (beforeRotated1 != null && beforeRotated1.lines.isNotEmpty) {
+    DebugLogFile? beforeRotated;
+    for (final file in before) {
+      if (file.name != 'debug.log' && file.lines.isNotEmpty) {
+        beforeRotated = file;
+        break;
+      }
+    }
+    if (beforeRotated != null) {
       var matchIndex = -1;
       for (var i = 0; i < after.length; i++) {
-        if (_linesEqual(after[i].lines, beforeRotated1.lines)) {
+        if (_linesEqual(after[i].lines, beforeRotated.lines)) {
           matchIndex = i;
           break;
         }

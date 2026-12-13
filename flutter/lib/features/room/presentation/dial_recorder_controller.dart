@@ -231,6 +231,15 @@ class DialRecorderController extends ChangeNotifier {
       }
     } finally {
       await _applyWakelock(false);
+      if (!_disposed && _round > 0) {
+        await debugLogStore.refresh();
+        if (!_disposed) {
+          _recordedLogContent = sliceRecordedDebugLog(
+            beforeLogFiles,
+            debugLogStore.files,
+          );
+        }
+      }
       _isRecording = false;
       _activeNode = null;
       _activeRoute = null;
@@ -244,13 +253,6 @@ class DialRecorderController extends ChangeNotifier {
     }
 
     if (_disposed) return;
-
-    await debugLogStore.refresh();
-    if (_disposed) return;
-    _recordedLogContent = sliceRecordedDebugLog(
-      beforeLogFiles,
-      debugLogStore.files,
-    );
 
     if (_autoShareFeedback &&
         _round > 0 &&
