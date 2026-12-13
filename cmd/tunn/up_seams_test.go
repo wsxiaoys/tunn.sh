@@ -1,0 +1,147 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/webproxy"
+)
+
+func TestUpSeamsRoundTrip(t *testing.T) {
+	saveUpSeams(t)
+
+	errA := errors.New("sentinel-A")
+	errB := errors.New("sentinel-B")
+	var detachMarker string
+
+	// Set every one of the 20 seams to a distinct value A.
+	upGOOS = "goos-A"
+	upUserHome = func() (string, error) { return "home-A", nil }
+	upExecutable = func() (string, error) { return "exe-A", nil }
+	upRunService = func(string, ...string) ([]byte, error) { return []byte("run-A"), nil }
+	upSystemdReachable = func() bool { return true }
+	upLaunchdReachable = func() bool { return true }
+	upSchtasksReachable = func() bool { return true }
+	upCurrentUserID = func() (string, error) { return "uid-A", nil }
+	upDetachConsole = func() { detachMarker = "detach-A" }
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+		return sysproxy.ApplyResult{Applied: []string{"apply-A"}}, nil
+	}
+	upRestorePAC = func(string) ([]string, []string, error) {
+		return []string{"restore-A"}, nil, nil
+	}
+	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+		return sysproxy.State{PACURL: "pac-A"}, true, nil
+	}
+	upProbe = func(string) bool { return true }
+	upWaitReady = func(string, time.Duration) error { return errA }
+	upFetchStatus = func(string) ([]byte, bool) { return []byte("status-A"), true }
+	upNewProxyHandler = func(webproxy.Config, http.Handler) (*webproxy.Handler, error) {
+		return nil, errA
+	}
+	upRunSignal = func(context.Context, dialcli.SignalProxyConfig) error { return errA }
+	upOpenBrowser = func(string) error { return errA }
+	upIsHeadless = func() bool { return true }
+	upDefaultPort = 11111
+
+	snap := currentUpSeams()
+
+	// Overwrite every one of the 20 seams with a distinct value B.
+	upGOOS = "goos-B"
+	upUserHome = func() (string, error) { return "home-B", nil }
+	upExecutable = func() (string, error) { return "exe-B", nil }
+	upRunService = func(string, ...string) ([]byte, error) { return []byte("run-B"), nil }
+	upSystemdReachable = func() bool { return false }
+	upLaunchdReachable = func() bool { return false }
+	upSchtasksReachable = func() bool { return false }
+	upCurrentUserID = func() (string, error) { return "uid-B", nil }
+	upDetachConsole = func() { detachMarker = "detach-B" }
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+		return sysproxy.ApplyResult{Applied: []string{"apply-B"}}, nil
+	}
+	upRestorePAC = func(string) ([]string, []string, error) {
+		return []string{"restore-B"}, nil, nil
+	}
+	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+		return sysproxy.State{PACURL: "pac-B"}, false, nil
+	}
+	upProbe = func(string) bool { return false }
+	upWaitReady = func(string, time.Duration) error { return errB }
+	upFetchStatus = func(string) ([]byte, bool) { return []byte("status-B"), false }
+	upNewProxyHandler = func(webproxy.Config, http.Handler) (*webproxy.Handler, error) {
+		return nil, errB
+	}
+	upRunSignal = func(context.Context, dialcli.SignalProxyConfig) error { return errB }
+	upOpenBrowser = func(string) error { return errB }
+	upIsHeadless = func() bool { return false }
+	upDefaultPort = 22222
+
+	applyUpSeams(snap)
+
+	if upGOOS != "goos-A" {
+		t.Errorf("upGOOS = %q, want goos-A", upGOOS)
+	}
+	if v, _ := upUserHome(); v != "home-A" {
+		t.Errorf("upUserHome() = %q, want home-A", v)
+	}
+	if v, _ := upExecutable(); v != "exe-A" {
+		t.Errorf("upExecutable() = %q, want exe-A", v)
+	}
+	if b, _ := upRunService("cmd"); string(b) != "run-A" {
+		t.Errorf("upRunService() = %q, want run-A", string(b))
+	}
+	if !upSystemdReachable() {
+		t.Errorf("upSystemdReachable() = false, want true")
+	}
+	if !upLaunchdReachable() {
+		t.Errorf("upLaunchdReachable() = false, want true")
+	}
+	if !upSchtasksReachable() {
+		t.Errorf("upSchtasksReachable() = false, want true")
+	}
+	if v, _ := upCurrentUserID(); v != "uid-A" {
+		t.Errorf("upCurrentUserID() = %q, want uid-A", v)
+	}
+	upDetachConsole()
+	if detachMarker != "detach-A" {
+		t.Errorf("upDetachConsole marker = %q, want detach-A", detachMarker)
+	}
+	if res, _ := upApplyPAC("", ""); len(res.Applied) != 1 || res.Applied[0] != "apply-A" {
+		t.Errorf("upApplyPAC() = %+v, want [apply-A]", res.Applied)
+	}
+	if res, _, _ := upRestorePAC(""); len(res) != 1 || res[0] != "restore-A" {
+		t.Errorf("upRestorePAC() = %+v, want [restore-A]", res)
+	}
+	if st, ok, _ := upLoadPACState(""); !ok || st.PACURL != "pac-A" {
+		t.Errorf("upLoadPACState() = (%+v, %v), want (pac-A, true)", st, ok)
+	}
+	if !upProbe("") {
+		t.Errorf("upProbe() = false, want true")
+	}
+	if err := upWaitReady("", 0); err != errA {
+		t.Errorf("upWaitReady() = %v, want %v", err, errA)
+	}
+	if b, ok := upFetchStatus(""); !ok || string(b) != "status-A" {
+		t.Errorf("upFetchStatus() = (%q, %v), want (status-A, true)", string(b), ok)
+	}
+	if _, err := upNewProxyHandler(webproxy.Config{}, nil); err != errA {
+		t.Errorf("upNewProxyHandler() = %v, want %v", err, errA)
+	}
+	if err := upRunSignal(context.Background(), dialcli.SignalProxyConfig{}); err != errA {
+		t.Errorf("upRunSignal() = %v, want %v", err, errA)
+	}
+	if err := upOpenBrowser(""); err != errA {
+		t.Errorf("upOpenBrowser() = %v, want %v", err, errA)
+	}
+	if !upIsHeadless() {
+		t.Errorf("upIsHeadless() = false, want true")
+	}
+	if upDefaultPort != 11111 {
+		t.Errorf("upDefaultPort = %d, want 11111", upDefaultPort)
+	}
+}
