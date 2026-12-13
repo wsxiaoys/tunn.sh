@@ -15,6 +15,165 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+private const val PUSH_STORE_TAG = "TunnPushKeyStore"
+private const val PUSH_STORE_PREFS_NAME = "sh_tunn_push_store"
+
+/** Key/value surface the store persists into. */
+internal interface PushStoreBackend {
+    fun allKeys(): Set<String>
+    fun allStrings(): Map<String, String>
+    fun getString(key: String): String?
+    fun putString(key: String, value: String): Boolean
+    fun remove(keys: Collection<String>): Boolean
+    fun getBoolean(key: String, default: Boolean): Boolean
+    fun putBoolean(key: String, value: Boolean): Boolean
+}
+
+/** Encryption surface: AES-256-GCM under the Android Keystore key in production. */
+internal interface PushStoreCipher {
+    fun encrypt(plaintext: ByteArray): String?
+    fun decrypt(encoded: String): ByteArray?
+}
+
+internal class SharedPreferencesPushStore(context: Context) : PushStoreBackend {
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences(PUSH_STORE_PREFS_NAME, Context.MODE_PRIVATE)
+
+    override fun allKeys(): Set<String> = prefs.all.keys.toSet()
+
+    override fun allStrings(): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for ((key, value) in prefs.all) {
+            if (value is String) {
+                out[key] = value
+            }
+        }
+        return out
+    }
+
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
+    override fun putString(key: String, value: String): Boolean =
+        prefs.edit().putString(key, value).commit()
+
+    override fun remove(keys: Collection<String>): Boolean {
+        if (keys.isEmpty()) return true
+        val editor = prefs.edit()
+        for (key in keys) {
+            editor.remove(key)
+        }
+        return editor.commit()
+    }
+
+    override fun getBoolean(key: String, default: Boolean): Boolean =
+        prefs.getBoolean(key, default)
+
+    override fun putBoolean(key: String, value: Boolean): Boolean =
+        prefs.edit().putBoolean(key, value).commit()
+}
+
+internal class AndroidKeystoreCipher : PushStoreCipher {
+    override fun encrypt(plaintext: ByteArray): String? {
+        return try {
+            encryptWithKey(getOrCreateSecretKey(), plaintext)
+        } catch (firstError: Throwable) {
+            if (!isPermanentKeyInvalidation(firstError)) {
+                Log.w(PUSH_STORE_TAG, "Android Keystore encrypt failed transiently; preserving existing key", firstError)
+                return null
+            }
+            Log.w(PUSH_STORE_TAG, "Android Keystore key permanently invalidated; regenerating key", firstError)
+            try {
+                deleteSecretKey()
+                encryptWithKey(getOrCreateSecretKey(), plaintext)
+            } catch (secondError: Throwable) {
+                Log.w(PUSH_STORE_TAG, "Android Keystore unavailable; skipping encrypted write", secondError)
+                null
+            }
+        }
+    }
+
+    override fun decrypt(encoded: String): ByteArray? {
+        return try {
+            val combined = Base64.decode(encoded)
+            if (combined.size <= GCM_IV_LENGTH + GCM_TAG_BYTES) return null
+            val key = getExistingSecretKey() ?: return null
+            val iv = combined.copyOfRange(0, GCM_IV_LENGTH)
+            val ciphertext = combined.copyOfRange(GCM_IV_LENGTH, combined.size)
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(ciphertext)
+        } catch (e: Throwable) {
+            Log.w(PUSH_STORE_TAG, "Failed to decrypt stored push entry", e)
+            null
+        }
+    }
+
+    private fun isPermanentKeyInvalidation(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur is KeyPermanentlyInvalidatedException ||
+                cur is UnrecoverableKeyException ||
+                cur is InvalidKeyException
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun encryptWithKey(key: SecretKey, plaintext: ByteArray): String {
+        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        require(iv.size == GCM_IV_LENGTH) { "Unexpected GCM IV length: ${iv.size}" }
+        val ciphertext = cipher.doFinal(plaintext)
+        val combined = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+        return String(Base64.encode(combined), Charsets.US_ASCII)
+    }
+
+    private fun getExistingSecretKey(): SecretKey? {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val entry = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        return entry?.secretKey
+    }
+
+    private fun getOrCreateSecretKey(): SecretKey {
+        getExistingSecretKey()?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        generator.init(spec)
+        return generator.generateKey()
+    }
+
+    private fun deleteSecretKey() {
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
+        }
+    }
+
+    private companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "sh.tunn.app.push.v1"
+        private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_IV_LENGTH = 12
+        private const val GCM_TAG_BITS = 128
+        private const val GCM_TAG_BYTES = 16
+    }
+}
+
 /**
  * Encrypted local store for the shared push decryption keychain, the
  * persistent delivered-alert inbox queue, and the dismissed-alert tombstone
@@ -30,10 +189,14 @@ import javax.crypto.spec.GCMParameterSpec
  * [TunnFirebaseMessagingService] writes and foreground [MainActivity] drains
  * never lose alerts or dismissals.
  */
-class PushKeyStore(context: Context) {
-    private val appContext: Context = context.applicationContext
-    private val prefs: SharedPreferences =
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class PushKeyStore internal constructor(
+    private val store: PushStoreBackend,
+    private val cipher: PushStoreCipher,
+) {
+    constructor(context: Context) : this(
+        SharedPreferencesPushStore(context.applicationContext),
+        AndroidKeystoreCipher(),
+    )
 
     private val inboxQueue = PushQueue(
         prefix = INBOX_PREFIX,
@@ -60,18 +223,18 @@ class PushKeyStore(context: Context) {
     fun writeKeychainData(data: ByteArray): Boolean {
         if (data.isEmpty()) return false
         synchronized(lock) {
-            val encoded = encrypt(data) ?: return false
-            return prefs.edit().putString(KEY_KEYCHAIN, encoded).commit()
+            val encoded = cipher.encrypt(data) ?: return false
+            return store.putString(KEY_KEYCHAIN, encoded)
         }
     }
 
     fun readKeychainData(): ByteArray? {
         synchronized(lock) {
-            val raw = prefs.getString(KEY_KEYCHAIN, null) ?: return null
-            val decrypted = decrypt(raw)
+            val raw = store.getString(KEY_KEYCHAIN) ?: return null
+            val decrypted = cipher.decrypt(raw)
             if (decrypted == null) {
-                Log.w(TAG, "Clearing unreadable encrypted push keychain entry")
-                prefs.edit().remove(KEY_KEYCHAIN).commit()
+                Log.w(PUSH_STORE_TAG, "Clearing unreadable encrypted push keychain entry")
+                store.remove(listOf(KEY_KEYCHAIN))
             }
             return decrypted
         }
@@ -84,19 +247,19 @@ class PushKeyStore(context: Context) {
 
     fun clearKeychain(): Boolean {
         synchronized(lock) {
-            return prefs.edit().remove(KEY_KEYCHAIN).commit()
+            return store.remove(listOf(KEY_KEYCHAIN))
         }
     }
 
     fun isLiveActivityEnabled(): Boolean {
         synchronized(lock) {
-            return prefs.getBoolean(KEY_LIVE_ACTIVITY_ENABLED, false)
+            return store.getBoolean(KEY_LIVE_ACTIVITY_ENABLED, false)
         }
     }
 
     fun setLiveActivityEnabled(enabled: Boolean): Boolean {
         synchronized(lock) {
-            return prefs.edit().putBoolean(KEY_LIVE_ACTIVITY_ENABLED, enabled).commit()
+            return store.putBoolean(KEY_LIVE_ACTIVITY_ENABLED, enabled)
         }
     }
 
@@ -223,15 +386,15 @@ class PushKeyStore(context: Context) {
 
     fun clearAll(): Boolean {
         synchronized(lock) {
-            val editor = prefs.edit()
-                .remove(KEY_KEYCHAIN)
-                .remove(KEY_LIVE_ACTIVITY_ENABLED)
-            for (key in prefs.all.keys) {
+            val keysToRemove = ArrayList<String>()
+            keysToRemove.add(KEY_KEYCHAIN)
+            keysToRemove.add(KEY_LIVE_ACTIVITY_ENABLED)
+            for (key in store.allKeys()) {
                 if (key.startsWith(INBOX_PREFIX) || key.startsWith(DISMISSED_PREFIX)) {
-                    editor.remove(key)
+                    keysToRemove.add(key)
                 }
             }
-            return editor.commit()
+            return store.remove(keysToRemove)
         }
     }
 
@@ -253,8 +416,8 @@ class PushKeyStore(context: Context) {
     ) {
         fun enqueueLocked(item: T, maxItems: Int): Boolean {
             val plain = toJson(item).toByteArray(Charsets.UTF_8)
-            val encoded = encrypt(plain) ?: return false
-            val ok = prefs.edit().putString(prefix + idOf(item), encoded).commit()
+            val encoded = cipher.encrypt(plain) ?: return false
+            val ok = store.putString(prefix + idOf(item), encoded)
             if (ok && maxItems > 0) {
                 pruneExcessLocked(maxItems)
             }
@@ -263,8 +426,8 @@ class PushKeyStore(context: Context) {
 
         fun drainAllLocked(): List<T> {
             val snapshot = LinkedHashMap<String, String>()
-            for ((key, value) in prefs.all) {
-                if (key.startsWith(prefix) && value is String) {
+            for ((key, value) in store.allStrings()) {
+                if (key.startsWith(prefix)) {
                     snapshot[key] = value
                 }
             }
@@ -274,16 +437,12 @@ class PushKeyStore(context: Context) {
             val keysToDelete = ArrayList<String>(snapshot.size)
             for ((key, encoded) in snapshot) {
                 keysToDelete.add(key)
-                val plain = decrypt(encoded) ?: continue
+                val plain = cipher.decrypt(encoded) ?: continue
                 val item = fromJson(String(plain, Charsets.UTF_8)) ?: continue
                 items.add(item)
             }
 
-            val editor = prefs.edit()
-            for (key in keysToDelete) {
-                editor.remove(key)
-            }
-            editor.commit()
+            store.remove(keysToDelete)
 
             items.sortWith(order)
             return items
@@ -294,9 +453,9 @@ class PushKeyStore(context: Context) {
             node: String? = null,
             room: String? = null,
         ): Boolean {
-            val raw = prefs.getString(prefix + id, null) ?: return false
+            val raw = store.getString(prefix + id) ?: return false
             if (node == null && room == null) return true
-            val plain = decrypt(raw) ?: return false
+            val plain = cipher.decrypt(raw) ?: return false
             val decoded = fromJson(String(plain, Charsets.UTF_8)) ?: return false
             if (node != null && nodeOf(decoded) != node) return false
             if (room != null && roomOf(decoded) != room) return false
@@ -309,9 +468,9 @@ class PushKeyStore(context: Context) {
             room: String? = null,
         ): Boolean {
             val prefKey = prefix + id
-            val raw = prefs.getString(prefKey, null) ?: return true
+            val raw = store.getString(prefKey) ?: return true
             if (node != null || room != null) {
-                val plain = decrypt(raw)
+                val plain = cipher.decrypt(raw)
                 val decoded = plain?.let { fromJson(String(it, Charsets.UTF_8)) }
                 if (decoded != null) {
                     if (node != null && nodeOf(decoded) != node) return true
@@ -320,23 +479,19 @@ class PushKeyStore(context: Context) {
                 // If the stored entry cannot be decrypted or decoded, fall through
                 // and delete the corrupted entry rather than leaving garbage behind.
             }
-            return prefs.edit().remove(prefKey).commit()
+            return store.remove(listOf(prefKey))
         }
 
         fun clearLocked(): Boolean {
-            val keys = prefs.all.keys.filter { it.startsWith(prefix) }
+            val keys = store.allKeys().filter { it.startsWith(prefix) }
             if (keys.isEmpty()) return true
-            val editor = prefs.edit()
-            for (key in keys) {
-                editor.remove(key)
-            }
-            return editor.commit()
+            return store.remove(keys)
         }
 
         private fun pruneExcessLocked(maxItems: Int) {
             val entries = ArrayList<Pair<String, String>>()
-            for ((key, value) in prefs.all) {
-                if (key.startsWith(prefix) && value is String) {
+            for ((key, value) in store.allStrings()) {
+                if (key.startsWith(prefix)) {
                     entries.add(key to value)
                 }
             }
@@ -344,7 +499,7 @@ class PushKeyStore(context: Context) {
 
             val sortable = entries.map { (prefKey, encoded) ->
                 val itemId = prefKey.removePrefix(prefix)
-                val timestampMillis = decrypt(encoded)
+                val timestampMillis = cipher.decrypt(encoded)
                     ?.let { fromJson(String(it, Charsets.UTF_8)) }
                     ?.let { DeliveredPushAlert.parseTimestampMillis(timestampOf(it)) }
                     ?: Long.MIN_VALUE
@@ -355,118 +510,19 @@ class PushKeyStore(context: Context) {
             )
 
             val dropCount = sortable.size - maxItems
-            val editor = prefs.edit()
+            val keysToRemove = ArrayList<String>(dropCount)
             for (i in 0 until dropCount) {
-                editor.remove(sortable[i].prefKey)
+                keysToRemove.add(sortable[i].prefKey)
             }
-            editor.commit()
-        }
-    }
-
-    private fun encrypt(plaintext: ByteArray): String? {
-        return try {
-            encryptWithKey(getOrCreateSecretKey(), plaintext)
-        } catch (firstError: Throwable) {
-            if (!isPermanentKeyInvalidation(firstError)) {
-                Log.w(TAG, "Android Keystore encrypt failed transiently; preserving existing key", firstError)
-                return null
-            }
-            Log.w(TAG, "Android Keystore key permanently invalidated; regenerating key", firstError)
-            try {
-                deleteSecretKey()
-                encryptWithKey(getOrCreateSecretKey(), plaintext)
-            } catch (secondError: Throwable) {
-                Log.w(TAG, "Android Keystore unavailable; skipping encrypted write", secondError)
-                null
-            }
-        }
-    }
-
-    private fun isPermanentKeyInvalidation(error: Throwable): Boolean {
-        var cur: Throwable? = error
-        while (cur != null) {
-            if (cur is KeyPermanentlyInvalidatedException ||
-                cur is UnrecoverableKeyException ||
-                cur is InvalidKeyException
-            ) {
-                return true
-            }
-            cur = cur.cause
-        }
-        return false
-    }
-
-    private fun encryptWithKey(key: SecretKey, plaintext: ByteArray): String {
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        require(iv.size == GCM_IV_LENGTH) { "Unexpected GCM IV length: ${iv.size}" }
-        val ciphertext = cipher.doFinal(plaintext)
-        val combined = ByteArray(iv.size + ciphertext.size)
-        System.arraycopy(iv, 0, combined, 0, iv.size)
-        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
-        return String(Base64.encode(combined), Charsets.US_ASCII)
-    }
-
-    private fun decrypt(encoded: String): ByteArray? {
-        return try {
-            val combined = Base64.decode(encoded)
-            if (combined.size <= GCM_IV_LENGTH + GCM_TAG_BYTES) return null
-            val key = getExistingSecretKey() ?: return null
-            val iv = combined.copyOfRange(0, GCM_IV_LENGTH)
-            val ciphertext = combined.copyOfRange(GCM_IV_LENGTH, combined.size)
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.doFinal(ciphertext)
-        } catch (e: Throwable) {
-            Log.w(TAG, "Failed to decrypt stored push entry", e)
-            null
-        }
-    }
-
-    private fun getExistingSecretKey(): SecretKey? {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val entry = ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
-        return entry?.secretKey
-    }
-
-    private fun getOrCreateSecretKey(): SecretKey {
-        getExistingSecretKey()?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        generator.init(spec)
-        return generator.generateKey()
-    }
-
-    private fun deleteSecretKey() {
-        runCatching {
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (ks.containsAlias(KEY_ALIAS)) {
-                ks.deleteEntry(KEY_ALIAS)
-            }
+            store.remove(keysToRemove)
         }
     }
 
     companion object {
-        private const val TAG = "TunnPushKeyStore"
-        private const val PREFS_NAME = "sh_tunn_push_store"
         private const val KEY_KEYCHAIN = "keychain"
         private const val KEY_LIVE_ACTIVITY_ENABLED = "live_activity_enabled"
         private const val INBOX_PREFIX = "inbox:"
         private const val DISMISSED_PREFIX = "dismissed:"
-        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val KEY_ALIAS = "sh.tunn.app.push.v1"
-        private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val GCM_IV_LENGTH = 12
-        private const val GCM_TAG_BITS = 128
-        private const val GCM_TAG_BYTES = 16
         const val DEFAULT_MAX_ITEMS = 100
 
         private val lock = Any()

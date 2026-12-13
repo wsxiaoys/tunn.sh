@@ -83,7 +83,7 @@ class TunnShareBridge(activity: Activity) :
             runCatching {
                 val root = File(appContext.cacheDir, SHARED_INCOMING_DIR)
                 val target = File(root, batchId)
-                if (target.exists() && target.canonicalPath.startsWith(root.canonicalPath + File.separator)) {
+                if (target.exists() && ShareStaging.isWithinBatchRoot(root, target)) {
                     target.deleteRecursively()
                 }
             }
@@ -237,9 +237,9 @@ class TunnShareBridge(activity: Activity) :
                 val resolvedMime = resolver.getType(uri)?.takeIf { it.isNotBlank() }
                     ?: fallbackMimeType
                 val rawName = resolveDisplayName(uri)
-                    ?: defaultFileName(index, resolvedMime)
-                val safeName = deduplicateFileName(
-                    sanitizeFileName(rawName, index, resolvedMime),
+                    ?: ShareStaging.defaultFileName(index, resolvedMime)
+                val safeName = ShareStaging.deduplicateFileName(
+                    ShareStaging.sanitizeFileName(rawName, index, resolvedMime),
                     usedNames,
                 )
                 val destFile = File(batchDir, safeName)
@@ -271,19 +271,7 @@ class TunnShareBridge(activity: Activity) :
         val input = appContext.contentResolver.openInputStream(uri) ?: return null
         return input.use { src ->
             FileOutputStream(destFile).use { dst ->
-                val buffer = ByteArray(COPY_BUFFER_BYTES)
-                var total = 0L
-                while (true) {
-                    val read = src.read(buffer)
-                    if (read <= 0) break
-                    total += read
-                    if (total > MAX_FILE_BYTES) {
-                        return null
-                    }
-                    dst.write(buffer, 0, read)
-                }
-                dst.flush()
-                total
+                ShareStaging.copyBounded(src, dst)
             }
         }
     }
@@ -311,58 +299,6 @@ class TunnShareBridge(activity: Activity) :
         return uri.lastPathSegment?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
     }
 
-    private fun defaultFileName(index: Int, mimeType: String?): String {
-        val ext = mimeType?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
-            ?.takeIf { it.isNotBlank() }
-        return if (ext != null) {
-            "shared_${index + 1}.$ext"
-        } else {
-            "shared_${index + 1}"
-        }
-    }
-
-    private fun sanitizeFileName(raw: String, index: Int, mimeType: String?): String {
-        val stripped = raw
-            .replace('/', '_')
-            .replace('\\', '_')
-            .replace("\u0000", "")
-            .trim()
-            .trimStart('.')
-        val cleaned = stripped.replace(Regex("[\\r\\n\\t]+"), "_")
-        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
-            return defaultFileName(index, mimeType)
-        }
-        return if (cleaned.length > MAX_FILENAME_LENGTH) {
-            val dot = cleaned.lastIndexOf('.')
-            if (dot > 0 && cleaned.length - dot <= 12) {
-                val ext = cleaned.substring(dot)
-                cleaned.substring(0, MAX_FILENAME_LENGTH - ext.length) + ext
-            } else {
-                cleaned.substring(0, MAX_FILENAME_LENGTH)
-            }
-        } else {
-            cleaned
-        }
-    }
-
-    private fun deduplicateFileName(candidate: String, usedNames: MutableSet<String>): String {
-        val lower = candidate.lowercase(Locale.US)
-        if (usedNames.add(lower)) {
-            return candidate
-        }
-        val dot = candidate.lastIndexOf('.')
-        val stem = if (dot > 0) candidate.substring(0, dot) else candidate
-        val ext = if (dot > 0) candidate.substring(dot) else ""
-        var counter = 2
-        while (true) {
-            val next = "${stem}_$counter$ext"
-            if (usedNames.add(next.lowercase(Locale.US))) {
-                return next
-            }
-            counter++
-        }
-    }
-
     private fun guessMimeTypeFromName(fileName: String): String? {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
         if (ext.isEmpty()) return null
@@ -380,10 +316,7 @@ class TunnShareBridge(activity: Activity) :
     companion object {
         private const val SHARED_INCOMING_DIR = "shared_incoming"
         private const val EXTRA_SHARE_CONSUMED = "sh.tunn.app.SHARE_CONSUMED"
-        private const val COPY_BUFFER_BYTES = 64 * 1024
-        private const val MAX_FILE_BYTES = 100L * 1024L * 1024L // 100 MiB
         private const val MAX_ATTACHMENTS = 20
-        private const val MAX_FILENAME_LENGTH = 120
         private val BATCH_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
         private val IMAGE_EXTENSIONS = setOf(
             "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "svg", "avif", "tif", "tiff",
