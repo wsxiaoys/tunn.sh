@@ -153,7 +153,7 @@ class _TerminalAppearanceControls extends StatelessWidget {
               ButtonSegment(
                 value: font,
                 icon: Icon(
-                  font == TerminalFontOption.atkynsonNerdFont
+                  font == TerminalFontOption.ioskeleyNerdFont
                       ? Icons.extension_rounded
                       : Icons.terminal_rounded,
                 ),
