@@ -83,7 +83,7 @@ type Prefs struct {
 	Skill      bool     `json:"skill"`
 	AutoUpdate bool     `json:"auto_update"`
 	SSH443     bool     `json:"ssh_443,omitempty"`
-	Web        WebPrefs `json:"web,omitempty"`
+	Web        WebPrefs `json:"web,omitzero"`
 }
 
 // Default returns the default preferences (setup items enabled, SSH443 false).

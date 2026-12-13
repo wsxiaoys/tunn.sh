@@ -234,8 +234,8 @@ func extractRejectionSnippet(body []byte) string {
 		}
 	}
 	s := strings.Join(strings.Fields(b.String()), " ")
-	if len(s) > maxRejectionSnippetLen {
-		s = s[:maxRejectionSnippetLen-1] + "…"
+	if runes := []rune(s); len(runes) > maxRejectionSnippetLen {
+		s = string(runes[:maxRejectionSnippetLen-1]) + "…"
 	}
 	return s
 }
