@@ -452,7 +452,7 @@ class _ControlsCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        'Upload timeline and debug.log automatically when done',
+                        'Anonymize node names & IPs, then upload timeline and debug.log when done',
                         style: muted,
                       ),
                     ],
