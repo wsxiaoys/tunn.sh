@@ -375,11 +375,7 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 			newSocket:    newSocket,
 			learnPeer:    func(context.Context) (peer, error) { return peer{resume: true, cands: []proto.Candidate{}}, nil },
 			startRelayFn: startRelay,
-			onActiveMigrate: func(ok bool) {
-				if ok {
-					migrated.Add(1)
-				}
-			},
+			onActiveMigrate: func(bool) { migrated.Add(1) },
 		})
 	}()
 
@@ -400,7 +396,7 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 		}
 	}
 	if got := migrated.Load(); got != 0 {
-		t.Fatalf("onActiveMigrate(true) called %d times on pathRelay, want 0 (active migration must be skipped)", got)
+		t.Fatalf("onActiveMigrate called %d times on pathRelay, want 0 (active migration must be skipped)", got)
 	}
 
 	cancel()
