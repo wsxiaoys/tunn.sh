@@ -1,0 +1,1044 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/usersvc"
+)
+
+// saveUpSeams restores every up test seam on cleanup, so a test can swap the
+// side-effecting ones freely.
+func saveUpSeams(t *testing.T) {
+	t.Helper()
+	runService, goos := upRunService, upGOOS
+	systemd, launchd, schtasks := upSystemdReachable, upLaunchdReachable, upSchtasksReachable
+	uid, detach := upCurrentUserID, upDetachConsole
+	exe, apply, restore, load := upExecutable, upApplyPAC, upRestorePAC, upLoadPACState
+	probe, wait, fetch := upProbe, upWaitReady, upFetchStatus
+	newHandler, signalFn := upNewProxyHandler, upRunSignal
+	openFn, headlessFn := upOpenBrowser, upIsHeadless
+	t.Cleanup(func() {
+		upRunService, upGOOS = runService, goos
+		upSystemdReachable, upLaunchdReachable, upSchtasksReachable = systemd, launchd, schtasks
+		upCurrentUserID, upDetachConsole = uid, detach
+		upExecutable, upApplyPAC, upRestorePAC, upLoadPACState = exe, apply, restore, load
+		upProbe, upWaitReady, upFetchStatus = probe, wait, fetch
+		upNewProxyHandler, upRunSignal = newHandler, signalFn
+		upOpenBrowser, upIsHeadless = openFn, headlessFn
+	})
+}
+
+func stubUpLinux(t *testing.T) *[][]string {
+	t.Helper()
+	saveUpSeams(t)
+	calls := &[][]string{}
+	upGOOS = "linux"
+	upSystemdReachable = func() bool { return true }
+	upLaunchdReachable = func() bool { return true }
+	upExecutable = func() (string, error) { return "/opt/tunn", nil }
+	upRunService = func(name string, args ...string) ([]byte, error) {
+		*calls = append(*calls, append([]string{name}, args...))
+		return nil, nil
+	}
+	upWaitReady = func(string, time.Duration) error { return nil }
+	upProbe = func(string) bool { return false }
+	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
+	upIsHeadless = func() bool { return true }
+	upOpenBrowser = func(string) error { return nil }
+	return calls
+}
+
+func stubUpDarwin(t *testing.T) *[][]string {
+	t.Helper()
+	saveUpSeams(t)
+	calls := &[][]string{}
+	upGOOS = "darwin"
+	upLaunchdReachable = func() bool { return true }
+	upExecutable = func() (string, error) { return "/usr/local/bin/tunn", nil }
+	upRunService = func(name string, args ...string) ([]byte, error) {
+		*calls = append(*calls, append([]string{name}, args...))
+		return nil, nil
+	}
+	upWaitReady = func(string, time.Duration) error { return nil }
+	upProbe = func(string) bool { return false }
+	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
+	upIsHeadless = func() bool { return true }
+	upOpenBrowser = func(string) error { return nil }
+	return calls
+}
+
+func stubUpWindows(t *testing.T) *[][]string {
+	t.Helper()
+	saveUpSeams(t)
+	calls := &[][]string{}
+	upGOOS = "windows"
+	upSchtasksReachable = func() bool { return true }
+	upCurrentUserID = func() (string, error) { return "S-1-5-21-100-200-300-1001", nil }
+	upExecutable = func() (string, error) { return `C:\Users\u\.cache\tunn.sh\tunn.exe`, nil }
+	upRunService = func(name string, args ...string) ([]byte, error) {
+		*calls = append(*calls, append([]string{name}, args...))
+		return nil, nil
+	}
+	upWaitReady = func(string, time.Duration) error { return nil }
+	upProbe = func(string) bool { return false }
+	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
+	upIsHeadless = func() bool { return true }
+	upOpenBrowser = func(string) error { return nil }
+	return calls
+}
+
+func hasCall(calls [][]string, name string, args ...string) bool {
+	for _, call := range calls {
+		if len(call) != len(args)+1 || call[0] != name {
+			continue
+		}
+		ok := true
+		for i, a := range args {
+			if call[i+1] != a {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// usageTo advertises `tunn up` / `tunn down` and hides `_up` and removed verbs.
+func TestUsageListsUpDown(t *testing.T) {
+	t.Parallel()
+	var b strings.Builder
+	usageTo(&b)
+	out := b.String()
+	for _, want := range []string{usageUp, usageDown, "tunn up [--port 22879]", "tunn down"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("usage missing %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"tunn proxy", usageUpInternal} {
+		if strings.Contains(out, bad) {
+			t.Errorf("usage must not list %q:\n%s", bad, out)
+		}
+	}
+}
+
+// Clean break: removed verbs exit 2 (usage), and invalid `up`/`down` args exit 2.
+func TestUpDownDispatchUsage(t *testing.T) {
+	statusEnv(t)
+	stubUpLinux(t)
+	cases := [][]string{
+		{"web"},
+		{"web", "on"},
+		{"web", "off"},
+		{"_" + "web"},
+		{"up", "extra"},
+		{"down", "extra"},
+		{"up", "--port", "0"},
+		{"up", "--port", "70000"},
+		{"up", "--nope"},
+		{"down", "--nope"},
+	}
+	for _, args := range cases {
+		var out, errb strings.Builder
+		if code := run(args, &out, &errb); code != exitUsage {
+			t.Errorf("run(%v) exit = %d, want %d (stderr %q)", args, code, exitUsage, errb.String())
+		}
+	}
+}
+
+func TestUpInternalDispatchUsage(t *testing.T) {
+	statusEnv(t)
+	var out, errb strings.Builder
+	if code := run([]string{"_up", "extra"}, &out, &errb); code != exitUsage {
+		t.Fatalf("_up extra exit = %d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(errb.String(), "usage: "+usageUpInternal) {
+		t.Errorf("_up usage not printed: %q", errb.String())
+	}
+}
+
+func TestUpServiceEnvOmitsSSHAuthSock(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "/run/agent/deadbeef.sock")
+	for k, v := range upServiceEnv() {
+		if k == "SSH_AUTH_SOCK" || strings.Contains(v, "deadbeef") {
+			t.Fatalf("upServiceEnv leaked SSH_AUTH_SOCK: %s=%s", k, v)
+		}
+	}
+}
+
+// `tunn up` on Linux installs `tunn-up.service`, removes a leftover old unit,
+// and opens the browser only when not headless and not --no-open.
+func TestUpInstallsSystemdAndRemovesLegacy(t *testing.T) {
+	home, _ := statusEnv(t)
+	calls := stubUpLinux(t)
+
+	// Plant a leftover pre-rename unit to verify opportunistic cleanup.
+	legacyUnit := strings.Join([]string{"tunn", "web"}, "-")
+	legacyPath := usersvc.UnitPath(home, legacyUnit)
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var opened []string
+	upIsHeadless = func() bool { return false }
+	upOpenBrowser = func(u string) error {
+		opened = append(opened, u)
+		return nil
+	}
+
+	var out, errb strings.Builder
+	if code := runUp([]string{"--port", "22879"}, &out, &errb); code != 0 {
+		t.Fatalf("up exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	got := out.String()
+	for _, want := range []string{"✔ tunn up", "http://127.0.0.1:22879/", "http://127.0.0.1:22879/proxy.pac", "systemd"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("up output missing %q:\n%s", want, got)
+		}
+	}
+	if !hasCall(*calls, "systemctl", "--user", "enable", "--now", upUnitName) {
+		t.Errorf("up did not enable %s: %v", upUnitName, *calls)
+	}
+	if !hasCall(*calls, "systemctl", "--user", "disable", "--now", legacyUnit) {
+		t.Errorf("up did not disable legacy unit %s: %v", legacyUnit, *calls)
+	}
+	if usersvc.FileExists(legacyPath) {
+		t.Errorf("legacy unit file still present at %s", legacyPath)
+	}
+
+	unitBytes, err := os.ReadFile(usersvc.UnitPath(home, upUnitName))
+	if err != nil {
+		t.Fatalf("read up unit: %v", err)
+	}
+	if !strings.Contains(string(unitBytes), `"_up" "--port" "22879"`) {
+		t.Errorf("up unit missing _up argv:\n%s", unitBytes)
+	}
+	if strings.Contains(string(unitBytes), "KillMode=process") {
+		t.Errorf("up systemd unit must not set KillMode=process:\n%s", unitBytes)
+	}
+	if len(opened) != 1 || opened[0] != "http://127.0.0.1:22879/" {
+		t.Errorf("opened = %v, want [http://127.0.0.1:22879/]", opened)
+	}
+
+	// --no-open suppresses browser launch.
+	opened = nil
+	out.Reset()
+	errb.Reset()
+	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
+		t.Fatalf("up --no-open exit = %d, want 0", code)
+	}
+	if len(opened) != 0 {
+		t.Errorf("--no-open still opened browser: %v", opened)
+	}
+}
+
+func TestUpInstallsLaunchd(t *testing.T) {
+	home, _ := statusEnv(t)
+	calls := stubUpDarwin(t)
+
+	var out, errb strings.Builder
+	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
+		t.Fatalf("up darwin exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	plistPath := usersvc.PlistPath(home, upLaunchLabel)
+	plistBytes, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	for _, want := range []string{upLaunchLabel, "<string>_up</string>", "up.log"} {
+		if !strings.Contains(string(plistBytes), want) {
+			t.Errorf("plist missing %q:\n%s", want, plistBytes)
+		}
+	}
+	if !hasCall(*calls, "launchctl", "bootstrap", usersvc.LaunchdDomain(), plistPath) {
+		t.Errorf("missing launchctl bootstrap: %v", *calls)
+	}
+}
+
+func TestUpInstallsSchtasksWindows(t *testing.T) {
+	_, state := statusEnv(t)
+	calls := stubUpWindows(t)
+
+	var out, errb strings.Builder
+	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
+		t.Fatalf("up windows exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	got := out.String()
+	for _, want := range []string{"✔ tunn up", "schtasks"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("up windows output missing %q:\n%s", want, got)
+		}
+	}
+	taskXML := usersvc.TaskXMLPath(state, upUnitName)
+	if !usersvc.FileExists(taskXML) {
+		t.Fatalf("task XML %s not written", taskXML)
+	}
+	if !hasCall(*calls, "schtasks", "/Create", "/TN", upUnitName, "/XML", taskXML, "/F") {
+		t.Errorf("missing schtasks /Create call: %v", *calls)
+	}
+	if !hasCall(*calls, "schtasks", "/Run", "/TN", upUnitName) {
+		t.Errorf("missing schtasks /Run call: %v", *calls)
+	}
+}
+
+// `tunn down` restores the PAC (using web-pac.json) and removes `tunn-up`.
+func TestDownRestoresPACAndUninstallsLinux(t *testing.T) {
+	home, _ := statusEnv(t)
+	calls := stubUpLinux(t)
+	unit := usersvc.UnitPath(home, upUnitName)
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveUpState(upStatePath(), upState{Port: 22879, WebEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	upRestorePAC = func(path string) ([]string, []string, error) {
+		if filepath.Base(path) != "web-pac.json" {
+			t.Errorf("restore path = %q, want basename web-pac.json", path)
+		}
+		return []string{"Wi-Fi"}, nil, nil
+	}
+
+	var errb strings.Builder
+	if code := runDown(nil, &errb); code != 0 {
+		t.Fatalf("down exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	got := errb.String()
+	for _, want := range []string{"restored system PAC on Wi-Fi", "stopped and disabled " + upUnitName, "removed " + unit, "tunn down"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("down output missing %q:\n%s", want, got)
+		}
+	}
+	if usersvc.FileExists(unit) {
+		t.Errorf("unit file still present after down")
+	}
+	if usersvc.FileExists(upStatePath()) {
+		t.Errorf("up.json still present after down")
+	}
+	if !hasCall(*calls, "systemctl", "--user", "disable", "--now", upUnitName) {
+		t.Errorf("down did not disable %s: %v", upUnitName, *calls)
+	}
+}
+
+func TestDownWindows(t *testing.T) {
+	_, state := statusEnv(t)
+	calls := stubUpWindows(t)
+	taskXML := usersvc.TaskXMLPath(state, upUnitName)
+	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskXML, []byte("xml"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	upRestorePAC = func(string) ([]string, []string, error) {
+		return []string{"Internet Settings"}, nil, nil
+	}
+
+	var errb strings.Builder
+	if code := runDown(nil, &errb); code != 0 {
+		t.Fatalf("down windows exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	got := errb.String()
+	for _, want := range []string{"restored system PAC on Internet Settings", "deleted scheduled task " + upUnitName, "removed " + taskXML, "tunn down"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("down windows output missing %q:\n%s", want, got)
+		}
+	}
+	if usersvc.FileExists(taskXML) {
+		t.Error("task XML still present after down")
+	}
+	if !hasCall(*calls, "schtasks", "/Delete", "/TN", upUnitName, "/F") {
+		t.Errorf("missing schtasks /Delete call: %v", *calls)
+	}
+}
+
+func TestDownIdempotent(t *testing.T) {
+	statusEnv(t)
+	stubUpLinux(t)
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	var errb strings.Builder
+	if code := runDown(nil, &errb); code != 0 {
+		t.Fatalf("down exit = %d, want 0", code)
+	}
+	if !strings.Contains(errb.String(), "already down") {
+		t.Errorf("down output = %q", errb.String())
+	}
+}
+
+// startTestUpServer starts serveUp on 127.0.0.1:0 with stubbed signal & PAC
+// seams and returns the bound host:port, a cancel func, and the exit code chan.
+func startTestUpServer(t *testing.T, foreground bool) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
+	t.Helper()
+	signalStarts = &atomic.Int32{}
+	upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
+		signalStarts.Add(1)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	ctx, cancelFn := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	doneCh := make(chan int, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		doneCh <- serveUp(ctx, upDaemonConfig{
+			Addr:       "127.0.0.1:0",
+			Relay:      "127.0.0.1:9",
+			LogPath:    upLogPath(),
+			Foreground: foreground,
+			OnReady:    func(bound string) { readyCh <- bound },
+		}, &strings.Builder{})
+	}()
+
+	select {
+	case addr = <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancelFn()
+		t.Fatal("serveUp did not become ready")
+	}
+	t.Cleanup(func() {
+		cancelFn()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	return addr, cancelFn, doneCh, signalStarts
+}
+
+// Foreground lifecycle: web_enabled starts false, POST /v1/web flips proxy
+// forwarding (403 while off), `/` and `/v1/*` answer in every state, `_signal`
+// is never restarted, and PAC restore happens on shutdown.
+func TestUpForegroundLifecycleAndToggle(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	var applied, restored atomic.Int32
+	upApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
+		applied.Add(1)
+		if filepath.Base(statePath) != "web-pac.json" {
+			t.Errorf("statePath = %q, want web-pac.json", statePath)
+		}
+		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
+	}
+	upRestorePAC = func(statePath string) ([]string, []string, error) {
+		restored.Add(1)
+		return []string{"Wi-Fi"}, nil, nil
+	}
+	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+		return sysproxy.State{}, false, nil
+	}
+
+	addr, cancel, done, signalStarts := startTestUpServer(t, true)
+	baseURL := "http://" + addr
+
+	// 1. Starts with web_enabled=false and up.json persisted.
+	st, ok, err := loadUpState(upStatePath())
+	if err != nil || !ok || st.WebEnabled {
+		t.Fatalf("initial up.json = (%+v, %v, %v), want web_enabled=false", st, ok, err)
+	}
+	if applied.Load() != 0 {
+		t.Fatalf("ApplyPAC called %d times on first run, want 0", applied.Load())
+	}
+
+	// 2. UI, PAC, and LocalAPI all answer 200 while web proxy is OFF.
+	for _, path := range []string{"/", "/app.js", "/style.css", "/proxy.pac", "/v1/status", "/v1/logs"} {
+		resp, err := http.Get(baseURL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	// 3. A *.tunn proxy request answers 403 while web proxy is OFF.
+	proxyClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: addr}),
+		},
+		Timeout: 2 * time.Second,
+	}
+	resp, err := proxyClient.Get("http://box.tunn:8080/hello")
+	if err != nil {
+		t.Fatalf("proxied GET while off: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("proxied GET while off status = %d, want 403", resp.StatusCode)
+	}
+
+	// 4. POST /v1/web {"enabled":true} enables forwarding and applies PAC.
+	postToggle := func(enabled bool) webToggleResp {
+		t.Helper()
+		body := fmt.Sprintf(`{"enabled":%v}`, enabled)
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/web", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/web(%v): %v", enabled, err)
+		}
+		defer r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(r.Body)
+			t.Fatalf("POST /v1/web(%v) status = %d: %s", enabled, r.StatusCode, b)
+		}
+		var out webToggleResp
+		if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
+			t.Fatalf("decode toggle resp: %v", err)
+		}
+		return out
+	}
+
+	onResp := postToggle(true)
+	if !onResp.Enabled || onResp.PACState != "active" || applied.Load() != 1 {
+		t.Fatalf("toggle on resp = %+v, applied = %d", onResp, applied.Load())
+	}
+	st, ok, _ = loadUpState(upStatePath())
+	if !ok || !st.WebEnabled {
+		t.Fatalf("up.json after enable = %+v, want web_enabled=true", st)
+	}
+
+	// While ON, a *.tunn proxy request is no longer rejected with 403 (with a
+	// fake non-existent ssh it fails with 502 instead of 403).
+	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
+	resp, err = proxyClient.Get("http://box.tunn:8080/hello")
+	if err != nil {
+		t.Fatalf("proxied GET while on: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		t.Fatalf("proxied GET while on returned 403, want forwarding attempt (e.g. 502)")
+	}
+
+	// 5. POST /v1/web {"enabled":false} disables forwarding and restores PAC.
+	offResp := postToggle(false)
+	if offResp.Enabled || offResp.PACState != "off" || restored.Load() != 1 {
+		t.Fatalf("toggle off resp = %+v, restored = %d", offResp, restored.Load())
+	}
+	resp, err = proxyClient.Get("http://box.tunn:8080/hello")
+	if err != nil {
+		t.Fatalf("proxied GET after disable: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("proxied GET after disable status = %d, want 403", resp.StatusCode)
+	}
+
+	// 6. `/` and `/v1/status` still answer, and `_signal` was never restarted.
+	if resp, err := http.Get(baseURL + "/v1/status"); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /v1/status after disable failed: %v", err)
+	} else {
+		resp.Body.Close()
+	}
+	if got := signalStarts.Load(); got != 1 {
+		t.Fatalf("signal supervisor started %d times, want 1 (must not restart on toggle)", got)
+	}
+
+	// 7. Shutdown restores PAC.
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("serveUp exit = %d, want 0", code)
+	}
+	if restored.Load() < 2 {
+		t.Errorf("RestorePAC calls = %d, want >= 2 (toggle off + shutdown)", restored.Load())
+	}
+}
+
+// Conflict when enabling web proxy returns copyable Clash/Surge rules in both
+// POST /v1/web and GET /v1/status.
+func TestUpConflictReturnsRules(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+		return sysproxy.ApplyResult{
+			Conflicts: []sysproxy.Conflict{
+				{Target: "Wi-Fi", Kind: "http", Detail: "HTTP proxy already enabled (127.0.0.1:7890)"},
+			},
+		}, nil
+	}
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+
+	addr, _, _, _ := startTestUpServer(t, true)
+	baseURL := "http://" + addr
+
+	resp, err := http.Post(baseURL+"/v1/web", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var toggle webToggleResp
+	if err := json.NewDecoder(resp.Body).Decode(&toggle); err != nil {
+		t.Fatal(err)
+	}
+	if toggle.PACState != "conflict" || !strings.Contains(toggle.Rules, "DOMAIN-SUFFIX,tunn,tunn-local") {
+		t.Fatalf("toggle conflict resp = %+v, want conflict + rules", toggle)
+	}
+
+	// GET /v1/status reflects the same conflict + rules.
+	sresp, err := http.Get(baseURL + "/v1/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sresp.Body.Close()
+	var rep statusReport
+	if err := json.NewDecoder(sresp.Body).Decode(&rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Device.PACState != "conflict" || !strings.Contains(rep.Device.Rules, "DOMAIN-SUFFIX,tunn,tunn-local") {
+		t.Fatalf("status device = %+v, want conflict + rules", rep.Device)
+	}
+}
+
+// PAC restore happens on both SIGINT and SIGTERM in `tunn up -f`.
+func TestUpRestoresPACOnSIGINTAndSIGTERM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SIGINT/SIGTERM self-signal test")
+	}
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"SIGINT", syscall.SIGINT},
+		{"SIGTERM", syscall.SIGTERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusEnv(t)
+			saveUpSeams(t)
+
+			var restored atomic.Int32
+			upRestorePAC = func(string) ([]string, []string, error) {
+				restored.Add(1)
+				return []string{"Wi-Fi"}, nil, nil
+			}
+			upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			upIsHeadless = func() bool { return true }
+
+			// Pick a free loopback port.
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := ln.Addr().(*net.TCPAddr).Port
+			ln.Close()
+			addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+			done := make(chan int, 1)
+			go func() {
+				var out, errb strings.Builder
+				done <- runUp([]string{"-f", "--no-open", "--port", fmt.Sprintf("%d", port)}, &out, &errb)
+			}()
+
+			waitFor(t, func() bool { return probeUp(addr) })
+
+			if err := syscall.Kill(os.Getpid(), tc.sig); err != nil {
+				t.Fatalf("kill %s: %v", tc.name, err)
+			}
+			select {
+			case code := <-done:
+				if code != 0 {
+					t.Fatalf("runUp -f exit on %s = %d, want 0", tc.name, code)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("runUp -f did not exit after %s", tc.name)
+			}
+			if restored.Load() == 0 {
+				t.Errorf("RestorePAC was not called on %s", tc.name)
+			}
+		})
+	}
+}
+
+// LocalAPI security: 403 on foreign Host and on cross-site POST /v1/*.
+func TestLocalAPISecurityHostAndCSRF(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+
+	addr, _, _, _ := startTestUpServer(t, true)
+	_, portStr, _ := net.SplitHostPort(addr)
+	baseURL := "http://" + addr
+
+	// Foreign Host on GET / and GET /v1/status -> 403.
+	for _, path := range []string{"/", "/v1/status", "/v1/logs"} {
+		req, _ := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		req.Host = "evil.example:" + portStr
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s foreign host: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("GET %s foreign host status = %d, want 403", path, resp.StatusCode)
+		}
+	}
+
+	// localhost:<port> Host is allowed.
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/status", nil)
+	req.Host = "localhost:" + portStr
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /v1/status localhost host status = %d, want 200", resp.StatusCode)
+	}
+
+	// Cross-site POST /v1/web -> 403.
+	postCases := []struct {
+		name   string
+		origin string
+		sfs    string
+		want   int
+	}{
+		{"cross-site Sec-Fetch-Site", "", "cross-site", http.StatusForbidden},
+		{"foreign Origin", "https://evil.example", "", http.StatusForbidden},
+		{"wrong-port Origin", "http://127.0.0.1:9999", "", http.StatusForbidden},
+		{"null Origin", "null", "", http.StatusForbidden},
+		{"same-origin Sec-Fetch-Site", "", "same-origin", http.StatusOK},
+		{"matching 127.0.0.1 Origin", "http://127.0.0.1:" + portStr, "", http.StatusOK},
+		{"matching localhost Origin", "http://localhost:" + portStr, "", http.StatusOK},
+		{"non-browser no Origin no SFS", "", "", http.StatusOK},
+	}
+	for _, tc := range postCases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/web", strings.NewReader(`{"enabled":false}`))
+			r.Header.Set("Content-Type", "application/json")
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			if tc.sfs != "" {
+				r.Header.Set("Sec-Fetch-Site", tc.sfs)
+			}
+			res, err := http.DefaultClient.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != tc.want {
+				t.Errorf("%s: status = %d, want %d", tc.name, res.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
+// GET /v1/status is byte-equal to `tunn status --json` when `_up` is running,
+// and `tunn status --json` returns the same struct with device.running=false
+// when `_up` is not running.
+func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("status is Unix-only (device-only Windows build)")
+	}
+	statusEnv(t)
+	saveUpSeams(t)
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+
+	addr, cancel, done, _ := startTestUpServer(t, true)
+
+	// Live: GET /v1/status vs `tunn status --json` must be byte-equal.
+	resp, err := http.Get("http://" + addr + "/v1/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiBytes, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	_ = statusCmd([]string{"--json"}, &out, &errb)
+	if !bytes.Equal(apiBytes, out.Bytes()) {
+		t.Fatalf("tunn status --json != GET /v1/status:\napi: %s\ncli: %s", apiBytes, out.Bytes())
+	}
+
+	// Human output reports running device + log path.
+	out.Reset()
+	_ = statusCmd(nil, &out, &errb)
+	for _, want := range []string{"device:  running (" + addr + ")", "up.log"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("human status missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Stop `_up` and verify offline fallback reports device.running=false.
+	cancel()
+	<-done
+
+	out.Reset()
+	errb.Reset()
+	if code := statusCmd([]string{"--json"}, &out, &errb); code != exitErr {
+		t.Fatalf("offline status --json exit = %d, want %d", code, exitErr)
+	}
+	var rep statusReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("offline status --json invalid: %v\n%s", err, out.String())
+	}
+	if rep.Device.Running {
+		t.Errorf("offline status device.running = true, want false")
+	}
+	if !strings.HasSuffix(rep.Device.LogPath, "up.log") {
+		t.Errorf("offline status device.log_path = %q, want suffix up.log", rep.Device.LogPath)
+	}
+}
+
+// GET /v1/logs snapshot and follow=1 SSE streaming.
+func TestLocalAPILogsSnapshotAndSSE(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+
+	addr, _, _, _ := startTestUpServer(t, true)
+	baseURL := "http://" + addr
+
+	// Snapshot includes the startup line.
+	resp, err := http.Get(baseURL + "/v1/logs?n=50")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap struct {
+		Lines []string `json:"lines"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(snap.Lines) == 0 || !strings.Contains(strings.Join(snap.Lines, "\n"), "tunn up: listening on") {
+		t.Fatalf("snapshot lines = %v, want startup line", snap.Lines)
+	}
+
+	// SSE follow=1 delivers initial lines and live toggle events.
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/v1/logs?n=10&follow=1", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if ct := sseResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("SSE Content-Type = %q, want text/event-stream", ct)
+	}
+
+	events := make(chan string, 32)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "data: ") {
+				events <- strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+
+	// Wait for the initial startup event.
+	select {
+	case ev := <-events:
+		if !strings.Contains(ev, "tunn up: listening on") {
+			t.Errorf("first SSE event = %q, want startup line", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial SSE event")
+	}
+
+	// Trigger a live log line via POST /v1/web.
+	r, err := http.Post(baseURL+"/v1/web", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if strings.Contains(ev, "web proxy enabled") {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for live SSE event after POST /v1/web")
+		}
+	}
+}
+
+// `_up` hosts the persistent `_signal` Unix socket so `tunn dial` reuses it
+// while `_up` runs, and removes the socket on teardown so `tunn dial` falls
+// back to ephemeral `_signal` after `tunn down`.
+func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a #!/bin/sh fake ssh script")
+	}
+	statusEnv(t)
+
+	dir, err := os.MkdirTemp("", "uprt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("TUNN_RUNTIME", dir)
+	t.Setenv("TUNN_SSH_443", "off")
+
+	script := filepath.Join(t.TempDir(), "fakessh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TUNN_SSH", script)
+
+	saveUpSeams(t)
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	// upRunSignal stays the real dialcli.RunSignalProxyPersistent.
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	done := make(chan int, 1)
+	go func() {
+		done <- serveUp(ctx, upDaemonConfig{
+			Addr:    "127.0.0.1:0",
+			Relay:   "127.0.0.1:9",
+			LogPath: upLogPath(),
+			OnReady: func(bound string) { readyCh <- bound },
+		}, &strings.Builder{})
+	}()
+
+	var addr string
+	select {
+	case addr = <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("serveUp did not start")
+	}
+	waitFor(t, func() bool { return probeUp(addr) })
+
+	sockGlob := filepath.Join(dir, "signal-*.sock")
+	var sock string
+	waitFor(t, func() bool {
+		matches, _ := filepath.Glob(sockGlob)
+		if len(matches) == 0 {
+			return false
+		}
+		sock = matches[0]
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			return false
+		}
+		c.Close()
+		return true
+	})
+
+	// Both LocalAPI and persistent signal socket are live simultaneously.
+	if !probeUp(addr) {
+		t.Fatal("LocalAPI not serving")
+	}
+	if c, err := net.Dial("unix", sock); err != nil {
+		t.Fatalf("signal socket not serving: %v", err)
+	} else {
+		c.Close()
+	}
+
+	// Tear down `_up`: listener closes and signal socket is removed.
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serveUp exit = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveUp did not return after cancel")
+	}
+
+	if probeUp(addr) {
+		t.Error("LocalAPI still serving after teardown")
+	}
+	if matches, _ := filepath.Glob(sockGlob); len(matches) != 0 {
+		t.Errorf("signal socket not removed after teardown: %v", matches)
+	}
+}
+
+func TestUpDaemonLogFlag(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	detached := 0
+	upDetachConsole = func() { detached++ }
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
+		return nil // clean exit triggers immediate return from serveUp
+	}
+
+	// Pick a free loopback port.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := fmt.Sprintf("%d", ln.Addr().(*net.TCPAddr).Port)
+	ln.Close()
+
+	logPath := filepath.Join(t.TempDir(), "nested", "up.log")
+	var errb strings.Builder
+	code := runUpDaemon([]string{"--port", port, "--log", logPath}, &errb)
+	if code != 0 {
+		t.Fatalf("runUpDaemon exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if detached != 1 {
+		t.Errorf("upDetachConsole called %d times, want 1", detached)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	if !strings.Contains(string(data), "tunn up: listening on http://127.0.0.1:"+port) {
+		t.Errorf("log file missing startup line: %q", string(data))
+	}
+
+	// Verify that a signal error is also captured in the log file.
+	upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
+		return errors.New("boom")
+	}
+	if code := runUpDaemon([]string{"--port", port, "--log", logPath}, &errb); code != exitErr {
+		t.Fatalf("runUpDaemon on signal err = %d, want %d", code, exitErr)
+	}
+	data, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "boom") {
+		t.Errorf("log file missing error line: %q", string(data))
+	}
+}

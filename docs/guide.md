@@ -136,16 +136,22 @@ A few `tunn.sh`-specific behaviors to know:
 ## 4. Open remote web apps in your browser
 
 To open remote dev servers and web UIs directly in your desktop browser without
-setting up `-L` forwards for every port, turn on the local browser proxy:
+setting up `-L` forwards for every port, start the local device runtime and
+control panel:
 
 ```sh
-tunn web on
+tunn up
 ```
 
-`tunn web on` installs a persistent user service on `127.0.0.1:22879`
+`tunn up` installs a persistent user service on `127.0.0.1:22879`
 (`launchd` on macOS, `systemd --user` on Linux, Task Scheduler on Windows) and
-automatically configures the system PAC on macOS, Linux (GNOME/KDE), and
-Windows.
+opens the local control panel at `http://127.0.0.1:22879/` (use `-f` /
+`--foreground` to run in the foreground without installing a service, or
+`--no-open` to skip opening the browser).
+
+The `*.tunn` browser proxy starts **off** on first run. Flip it on in the local
+panel to enable forwarding and automatically configure the system PAC on macOS,
+Linux (GNOME/KDE), and Windows.
 
 Once enabled, open any loopback service on a node at
 `http://<node>.tunn:<port>` (or `https://<node>.tunn:<port>`):
@@ -161,16 +167,18 @@ routed (multi-label names like `a.b.tunn` are rejected).
 
 - **First-time host-key trust:** connect to the node once in a terminal
   (`ssh builder.tunn`) to trust its host key before opening it in the
-  browser. Otherwise, `tunn web` returns a `502` diagnostic page explaining how
+  browser. Otherwise, the proxy returns a `502` diagnostic page explaining how
   to trust it.
-- **Using Clash, Mihomo, Surge, or another proxy manager:** `tunn web on` never
-  overwrites an existing system PAC or proxy configuration. When another tool
-  owns the system proxy, `tunn web on` leaves it untouched and prints
-  ready-to-paste rules routing `DOMAIN-SUFFIX,tunn,tunn-local` to
+- **Using Clash, Mihomo, Surge, or another proxy manager:** enabling the
+  browser proxy never overwrites an existing system PAC or proxy configuration.
+  When another tool owns the system proxy, `tunn` leaves it untouched and shows
+  copyable rules in the local panel routing `DOMAIN-SUFFIX,tunn,tunn-local` to
   `127.0.0.1:22879` (or you can point your browser at
   `http://127.0.0.1:22879/proxy.pac`).
-- **Turn it off:** run `tunn web off` to stop and remove the user service and
-  restore only the system PAC settings that `tunn web on` applied.
+- **Turn it off:** toggle the browser proxy off in the local panel (keeping the
+  panel and persistent signal socket running), or run `tunn down` to restore
+  only the system PAC settings that `tunn` applied and stop and remove the user
+  service.
 
 ## 5. Access from a phone or Mac
 
@@ -296,5 +304,5 @@ access, run `tunn disconnect` on the node.
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |
 | Connection works but isn't direct | On your computer, run `tunn netcheck` and `tunn ping builder` to compare routes. `tunn ping --bw builder` also measures throughput. Symmetric NAT can rule out a direct WAN path; using a relay is expected in that case. |
 | Network blocks outbound TCP `:22` | `tunn` probes `:22` and automatically falls back to SSH over WebSocket on `:443`. Set `TUNN_SSH_443=always` to force `:443` without probing, or `TUNN_SSH_443=off` to disable the fallback. |
-| `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh <node>.tunn` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager (Clash, Mihomo, Surge) owns system PAC, add the rules printed by `tunn web on`. |
+| `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh <node>.tunn` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager (Clash, Mihomo, Surge) owns system PAC, copy the rules shown in the `tunn up` local panel (`http://127.0.0.1:22879/`). |
 | `tunn` isn't on `PATH` | Try `~/.cache/tunn.sh/tunn` with the same subcommand. If you installed the dialer and it linked the command into `~/.local/bin`, add that directory to `PATH`. |

@@ -20,8 +20,8 @@
 //	<tunn> install [--relay tunn.sh]
 //	<tunn> dial [--relay tunn.sh] <target> [port]
 //	<tunn> daemon [--relay tunn.sh] [--shell '<cmd>']
-//	<tunn> web on [--port 22879] [--relay tunn.sh]   # caller browser proxy + system PAC
-//	<tunn> web off                                   # undo both
+//	<tunn> up [--port 22879] [--relay tunn.sh] [-f]  # local device panel + browser proxy
+//	<tunn> down                                      # restore PAC and remove service
 //	<tunn> status [--json]           # is the node daemon running?
 //	<tunn> logs [-f] [-n N]          # show / follow the node daemon's log
 //	<tunn> disconnect                # stop and remove the node install
@@ -93,10 +93,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runNetcheck(args[1:], stdout, stderr)
 	case "ping":
 		return runPing(args[1:], stdout, stderr)
-	case "web":
-		return runWeb(args[1:], stdout, stderr)
-	case "_web":
-		return runWebDaemon(args[1:], stderr)
+	case "up":
+		return runUp(args[1:], stdout, stderr)
+	case "down":
+		return runDown(args[1:], stderr)
+	case "_up":
+		return runUpDaemon(args[1:], stderr)
 	case "_ssh443":
 		return runSSH443Bridge(args[1:], stderr)
 	case "_signal":
@@ -123,15 +125,15 @@ const (
 	usageDisconnect = "tunn disconnect"
 	usageNetcheck   = "tunn netcheck [--relay <host[:port]>] [--json]"
 	usagePing       = "tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>"
-	usageWebOn      = "tunn web on [--port 22879] [--relay <host[:port]>]"
-	usageWebOff     = "tunn web off"
+	usageUp         = "tunn up [--port 22879] [--relay <host[:port]>] [-f|--foreground] [--no-open]"
+	usageDown       = "tunn down"
 	usageVersion    = "tunn version"
 
 	usageSync             = "tunn _sync [--relay <host[:port]>] [--cache <dir>] [--state <dir>]"
 	usageRefreshSSHConfig = "tunn _refresh-ssh-config [--relay <host[:port]>]"
 	usageSSH443           = "tunn _ssh443 [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
-	usageWebInternal      = "tunn _web [--port 22879] [--relay <host[:port]>] [--log <path>]"
+	usageUpInternal       = "tunn _up [--port 22879] [--relay <host[:port]>] [--log <path>]"
 )
 
 // usageTo writes the usage block, so a test can assert it without exiting.
@@ -139,7 +141,7 @@ func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
 	for _, line := range []string{
 		usageConnect, usageInstall, usageDaemon, usageDial, usageStatus, usageLogs,
-		usageDisconnect, usageNetcheck, usagePing, usageWebOn, usageWebOff,
+		usageDisconnect, usageNetcheck, usagePing, usageUp, usageDown,
 		usageVersion,
 	} {
 		fmt.Fprintln(w, "  "+line)

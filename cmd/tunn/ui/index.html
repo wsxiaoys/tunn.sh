@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tunn.sh · device</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="conn-dot"></span>
+      <h1>tunn.sh</h1>
+      <span class="subtitle">device panel</span>
+    </div>
+    <div class="meta" id="listen-meta">connecting…</div>
+  </header>
+
+  <main class="grid">
+    <section class="card">
+      <div class="card-head">
+        <h2>Browser Proxy (<code>*.tunn</code>)</h2>
+        <button id="web-toggle" class="toggle" type="button" role="switch" aria-checked="false" disabled>
+          <span class="toggle-knob"></span>
+          <span class="toggle-label" id="web-toggle-label">OFF</span>
+        </button>
+      </div>
+      <p class="hint">
+        Route <code>http(s)://&lt;node&gt;.tunn:&lt;port&gt;</code> in your desktop browser without a VPN or root.
+      </p>
+      <dl class="kv" id="web-kv">
+        <dt>Proxy</dt><dd id="kv-listen">—</dd>
+        <dt>PAC URL</dt><dd id="kv-pac">—</dd>
+        <dt>System PAC</dt><dd id="kv-pac-state">—</dd>
+      </dl>
+      <div id="web-error" class="alert alert-err" hidden></div>
+      <div id="rules-box" class="rules-box" hidden>
+        <div class="rules-head">
+          <span id="rules-reason">System proxy slot is managed by another tool.</span>
+          <button id="copy-rules" class="btn" type="button">Copy rules</button>
+        </div>
+        <pre id="rules-pre"></pre>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Status</h2>
+        <button id="refresh-status" class="btn" type="button">Refresh</button>
+      </div>
+      <div class="status-group">
+        <h3>Device</h3>
+        <dl class="kv">
+          <dt>State</dt><dd id="st-dev-state">—</dd>
+          <dt>Mode</dt><dd id="st-dev-mode">—</dd>
+          <dt>Relay</dt><dd id="st-dev-relay">—</dd>
+          <dt>Log</dt><dd id="st-dev-log">—</dd>
+        </dl>
+      </div>
+      <div class="status-group">
+        <h3>Node Daemon</h3>
+        <dl class="kv">
+          <dt>State</dt><dd id="st-node-state">—</dd>
+          <dt>Node</dt><dd id="st-node-id">—</dd>
+          <dt>Relay</dt><dd id="st-node-relay">—</dd>
+          <dt>Mode</dt><dd id="st-node-mode">—</dd>
+          <dt>Log</dt><dd id="st-node-log">—</dd>
+        </dl>
+      </div>
+    </section>
+
+    <section class="card card-wide">
+      <div class="card-head">
+        <h2>Live Logs</h2>
+        <div class="actions">
+          <span class="badge" id="log-stream-state">connecting…</span>
+          <label class="check"><input type="checkbox" id="log-autoscroll" checked> Auto-scroll</label>
+          <button id="log-clear" class="btn" type="button">Clear</button>
+        </div>
+      </div>
+      <pre id="log-output" class="logs"></pre>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
