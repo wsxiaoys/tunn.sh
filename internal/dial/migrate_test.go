@@ -369,12 +369,12 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:    10 * time.Millisecond,
-			UpgradeDelay: time.Hour,
-			Probe:        probeCh,
-			newSocket:    newSocket,
-			learnPeer:    func(context.Context) (peer, error) { return peer{resume: true, cands: []proto.Candidate{}}, nil },
-			startRelayFn: startRelay,
+			HeadStart:       10 * time.Millisecond,
+			UpgradeDelay:    time.Hour,
+			Probe:           probeCh,
+			newSocket:       newSocket,
+			learnPeer:       func(context.Context) (peer, error) { return peer{resume: true, cands: []proto.Candidate{}}, nil },
+			startRelayFn:    startRelay,
 			onActiveMigrate: func(bool) { migrated.Add(1) },
 		})
 	}()
