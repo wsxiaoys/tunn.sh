@@ -159,29 +159,6 @@ Related: `flutter/lib/features/terminal/presentation/terminal_session_io_bridge.
 
 ---
 
-## OS Share Extension / Android `ACTION_SEND` to Agent
-
-Allow sharing screenshots, images, files, or text snippets from any other app
-directly into a running node/tab via the native OS share sheet (iOS Share
-Extension + App Group handoff; Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE`
-intent).
-
-- **Flow:** share from Safari / Photos / Screenshot preview → pick `tunn.sh` →
-  choose target node/tab (defaulting to the most recently active tab) →
-  optionally pass images through the existing `TerminalImageMarkupPage` → upload
-  via the existing SFTP upload path and insert the remote path / text into the
-  Compose bar or active terminal.
-- **Trigger:** recurring mobile workflow of spotting a visual bug, screenshot,
-  or error snippet in another app and handing it straight to an active coding
-  agent without saving to Photos and re-picking inside `tunn.sh`.
-
-Related: `flutter/lib/features/terminal/presentation/widgets/terminal_upload_sheet.dart`,
-`flutter/lib/features/terminal/presentation/widgets/terminal_image_markup_page.dart`,
-`flutter/ios/Runner/AppDelegate.swift`,
-`flutter/android/app/src/main/kotlin/sh/tunn/app/MainActivity.kt`.
-
----
-
 ## Technical debt backlog (2026-12-12 status)
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
