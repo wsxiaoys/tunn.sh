@@ -14,8 +14,9 @@ type raceOpts struct {
 	eagerPeerRelay bool
 	relayFirst     bool
 	// acceptDirect, when non-nil, filters completed direct/direct-wan probes
-	// before they claim run.chosen. A rejected probe closes its connection and
-	// exits without canceling other in-flight stages (such as peer-relay).
+	// in non-relayFirst races before they claim run.chosen. A rejected probe
+	// closes its connection and exits without canceling other in-flight stages
+	// (such as peer-relay).
 	acceptDirect func(*winner) bool
 }
 

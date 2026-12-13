@@ -1541,10 +1541,11 @@ func TestProbeDowngradePeerRelayUsesUpgradeWindowAfterSignaling(t *testing.T) {
 		UpgradeWindow:   1500 * time.Millisecond,
 	}, tr)
 	r.dialFn = func(ctx context.Context, _ net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-		// 80ms signaling + 100ms dial = 180ms > PeerRelayWindow (120ms),
-		// but well within UpgradeWindow (1500ms).
+		// Dial alone (200ms) exceeds PeerRelayWindow (120ms), so this test
+		// proves probeDowngradePeerRelay waits on upgradeWindow (1500ms)
+		// rather than capping dialing to peerRelayWindow after signaling.
 		select {
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(200 * time.Millisecond):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
