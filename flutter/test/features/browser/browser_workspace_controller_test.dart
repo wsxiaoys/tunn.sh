@@ -1471,4 +1471,62 @@ void main() {
       },
     );
   });
+
+  group('rewrite Host to localhost', () {
+    test('defaults off, toggles per origin, and isolates across ports', () async {
+      final controller = build();
+      var notifications = 0;
+      controller.addListener(() => notifications += 1);
+
+      // No active tab -> no-op.
+      expect(controller.activeRewriteHost, isFalse);
+      expect(controller.toggleRewriteHostForActivePage(), isFalse);
+      expect(notifications, 0);
+
+      final tabA = controller.newTab(url: 'http://laptop.tunn:5173/app');
+      final tabB = controller.newTab(url: 'http://laptop.tunn:3000/api');
+      controller.switchTab(tabA.id);
+      notifications = 0;
+
+      expect(controller.activeRewriteHost, isFalse);
+      expect(
+        controller.rewriteHostEnabledForUrl('http://laptop.tunn:5173/other'),
+        isFalse,
+      );
+
+      // Toggling ON affects only laptop.tunn:5173 (case-insensitive, any path).
+      expect(controller.toggleRewriteHostForActivePage(), isTrue);
+      expect(notifications, 1);
+      expect(controller.activeRewriteHost, isTrue);
+      expect(
+        controller.rewriteHostEnabledForUrl('http://LAPTOP.TUNN:5173/settings'),
+        isTrue,
+      );
+      expect(
+        controller.rewriteHostEnabledForUrl('http://laptop.tunn:3000/api'),
+        isFalse,
+      );
+
+      // Switching to port 3000 shows OFF.
+      controller.switchTab(tabB.id);
+      expect(controller.activeRewriteHost, isFalse);
+
+      // Switching back to port 5173 preserves ON, then toggling OFF disables it.
+      controller.switchTab(tabA.id);
+      expect(controller.activeRewriteHost, isTrue);
+      expect(controller.toggleRewriteHostForActivePage(), isFalse);
+      expect(controller.activeRewriteHost, isFalse);
+    });
+
+    test('is a no-op on https://*.tunn and non-.tunn URLs', () {
+      final controller = build();
+      controller.newTab(url: 'https://laptop.tunn:5173');
+      expect(controller.toggleRewriteHostForActivePage(), isFalse);
+      expect(controller.activeRewriteHost, isFalse);
+
+      controller.newTab(url: 'https://example.com');
+      expect(controller.toggleRewriteHostForActivePage(), isFalse);
+      expect(controller.activeRewriteHost, isFalse);
+    });
+  });
 }

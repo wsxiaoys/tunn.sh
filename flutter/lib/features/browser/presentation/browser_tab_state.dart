@@ -148,6 +148,9 @@ class BrowserTabState extends ChangeNotifier {
   Future<void> clearFindInPage() =>
       activeTab?.clearFindInPage() ?? Future<void>.value();
 
+  /// Reloads the active tab. A no-op with no tab open.
+  Future<void> reload() => activeTab?.reload() ?? Future<void>.value();
+
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData() =>
       activeTab?.clearSiteData() ?? Future<void>.value();

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
@@ -73,6 +74,7 @@ Future<bool> showTerminalDevPreview({
   Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot,
   ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
   ValueChanged<String>? onNavigateUrl,
+  ValueChanged<bool>? onRewriteHostChanged,
   ValueChanged<MaterialPageRoute<bool>>? onRouteCreated,
   Alignment Function()? floatTargetAlignment,
   bool expandFromFloat = false,
@@ -95,6 +97,7 @@ Future<bool> showTerminalDevPreview({
       onCaptureScreenshot: onCaptureScreenshot,
       onCommentsChanged: onCommentsChanged,
       onNavigateUrl: onNavigateUrl,
+      onRewriteHostChanged: onRewriteHostChanged,
     ),
   );
   onRouteCreated?.call(route);
@@ -121,6 +124,7 @@ class TerminalDevPreviewPage extends StatelessWidget {
     this.onCaptureScreenshot,
     this.onCommentsChanged,
     this.onNavigateUrl,
+    this.onRewriteHostChanged,
     super.key,
   });
 
@@ -142,6 +146,7 @@ class TerminalDevPreviewPage extends StatelessWidget {
   final Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot;
   final ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged;
   final ValueChanged<String>? onNavigateUrl;
+  final ValueChanged<bool>? onRewriteHostChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -169,6 +174,7 @@ class TerminalDevPreviewPage extends StatelessWidget {
             onCaptureScreenshot: onCaptureScreenshot,
             onCommentsChanged: onCommentsChanged,
             onNavigateUrl: onNavigateUrl,
+            onRewriteHostChanged: onRewriteHostChanged,
           );
         },
       ),
@@ -209,6 +215,7 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
     this.onCaptureScreenshot,
     this.onCommentsChanged,
     this.onNavigateUrl,
+    this.onRewriteHostChanged,
     super.key,
   });
 
@@ -218,6 +225,7 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   static const Key urlCancelKey = Key('terminal_dev_preview_url_cancel');
   static const Key reloadButtonKey = Key('terminal_dev_preview_reload');
   static const Key bookmarkButtonKey = Key('terminal_dev_preview_bookmark');
+  static const Key optionsButtonKey = ValueKey('dev-preview-options-button');
   static const Key floatButtonKey = Key('terminal_dev_preview_float');
   static const Key commentButtonKey = Key('terminal_dev_preview_comment');
   static const Key elementPickerButtonKey = Key(
@@ -315,6 +323,10 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   /// the inline URL editor in the top bar.
   final ValueChanged<String>? onNavigateUrl;
 
+  /// Optional callback invoked when the user toggles "Rewrite Host to
+  /// localhost" in the Preview Options sheet.
+  final ValueChanged<bool>? onRewriteHostChanged;
+
   /// Normalizes user input from the inline Dev Preview URL editor into a full
   /// room URL (supporting `<node>.tunn:<port>`, `localhost:<port>`,
   /// `<node>:<port>`, `:<port>`, and relative `/path` entries).
@@ -373,6 +385,7 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
 class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   late final TerminalInlineCommentsController _commentsController;
   late bool _elementPickerActive;
+  late bool _rewriteHostToLocalhost;
   late final TextEditingController _urlController;
   final FocusNode _urlFocusNode = FocusNode();
   bool _editingUrl = false;
@@ -405,6 +418,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     );
     _commentsController.addListener(_handleCommentsControllerChanged);
     _elementPickerActive = widget.initialElementPickerActive;
+    _rewriteHostToLocalhost = widget.session.rewriteHostToLocalhost;
     _urlController = TextEditingController(text: widget.session.url);
     _editingUrl = widget.initialUrlEditing;
     _urlFocusNode.addListener(_handleUrlFocusChanged);
@@ -417,6 +431,11 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   @override
   void didUpdateWidget(covariant TerminalDevPreviewOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.session.rewriteHostToLocalhost !=
+            widget.session.rewriteHostToLocalhost ||
+        oldWidget.session.scheme != widget.session.scheme) {
+      _rewriteHostToLocalhost = widget.session.rewriteHostToLocalhost;
+    }
     if (oldWidget.bridge != widget.bridge) {
       _elementPickerTimer?.cancel();
       _elementPickerTimer = null;
@@ -554,6 +573,43 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
       unawaited(bridge.reload());
     }
     widget.onReload?.call();
+  }
+
+  void _handleRewriteHostChanged(bool enabled) {
+    if (!widget.session.supportsRewriteHost) {
+      return;
+    }
+    setState(() {
+      _rewriteHostToLocalhost = enabled;
+    });
+    widget.onRewriteHostChanged?.call(enabled);
+    _handleReload();
+  }
+
+  Future<void> _openOptionsSheet() async {
+    final session = widget.session;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: widget.palette.panelFor(widget.brightness),
+      builder: (sheetContext) => _DevPreviewOptionsSheet(
+        session: session,
+        initialRewriteHost: _rewriteHostToLocalhost,
+        palette: widget.palette,
+        brightness: widget.brightness,
+        onToggleRewriteHost: (next) {
+          _handleRewriteHostChanged(next);
+          if (mounted && Scaffold.maybeOf(context) != null) {
+            showTunnToast(
+              context,
+              next
+                  ? 'Host rewrite on · ${session.localhostHostHeader}'
+                  : 'Host rewrite off',
+            );
+          }
+        },
+      ),
+    );
   }
 
   void _handleFloat() {
@@ -730,6 +786,9 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                 : null,
             onBookmark: widget.onBookmark,
             isBookmarked: widget.isBookmarked,
+            rewriteHostActive:
+                widget.session.supportsRewriteHost && _rewriteHostToLocalhost,
+            onOptions: () => unawaited(_openOptionsSheet()),
             onFloat: widget.onFloat == null ? null : _handleFloat,
           ),
           Expanded(
@@ -881,6 +940,8 @@ class _DevPreviewTopBar extends StatelessWidget {
     required this.onReload,
     required this.onBookmark,
     required this.isBookmarked,
+    required this.rewriteHostActive,
+    required this.onOptions,
     required this.onFloat,
   });
 
@@ -897,6 +958,8 @@ class _DevPreviewTopBar extends StatelessWidget {
   final VoidCallback? onReload;
   final VoidCallback? onBookmark;
   final bool isBookmarked;
+  final bool rewriteHostActive;
+  final VoidCallback? onOptions;
   final VoidCallback? onFloat;
 
   @override
@@ -1056,6 +1119,13 @@ class _DevPreviewTopBar extends StatelessWidget {
                       ? palette.accentFor(brightness)
                       : muted,
                   onPressed: onBookmark,
+                ),
+                _TopBarIconButton(
+                  buttonKey: TerminalDevPreviewOverlay.optionsButtonKey,
+                  icon: Icons.tune_rounded,
+                  tooltip: 'Preview options',
+                  color: rewriteHostActive ? accent : muted,
+                  onPressed: onOptions,
                 ),
                 // Plugs into #756 `TerminalFloatingDock` and preserves the
                 // WebView bridge and session state across float/restore.
@@ -1347,6 +1417,141 @@ class _FloatingIconButton extends StatelessWidget {
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DevPreviewOptionsSheet extends StatefulWidget {
+  const _DevPreviewOptionsSheet({
+    required this.session,
+    required this.initialRewriteHost,
+    required this.palette,
+    required this.brightness,
+    required this.onToggleRewriteHost,
+  });
+
+  final TerminalDevPreviewSession session;
+  final bool initialRewriteHost;
+  final AppPalette palette;
+  final Brightness brightness;
+  final ValueChanged<bool> onToggleRewriteHost;
+
+  @override
+  State<_DevPreviewOptionsSheet> createState() =>
+      _DevPreviewOptionsSheetState();
+}
+
+class _DevPreviewOptionsSheetState extends State<_DevPreviewOptionsSheet> {
+  late bool _rewriteHost = widget.initialRewriteHost;
+
+  String get _urlSubtitle {
+    final s = widget.session;
+    final isDefaultPort =
+        (s.scheme == 'http' && s.port == 80) ||
+        (s.scheme == 'https' && s.port == 443);
+    return isDefaultPort
+        ? '${s.scheme}://${s.nodeName}.tunn'
+        : '${s.scheme}://${s.nodeName}.tunn:${s.port}';
+  }
+
+  void _toggle(bool next) {
+    if (!widget.session.supportsRewriteHost) {
+      return;
+    }
+    setState(() {
+      _rewriteHost = next;
+    });
+    widget.onToggleRewriteHost(next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = widget.session;
+    final canRewrite = session.supportsRewriteHost;
+    final effective = canRewrite && _rewriteHost;
+    final foreground = widget.palette.foregroundFor(widget.brightness);
+    final muted = widget.palette.mutedForegroundFor(widget.brightness);
+    final accent = widget.palette.accentFor(widget.brightness);
+    final hairline = widget.palette.hairlineFor(widget.brightness);
+
+    final subtitleText = !canRewrite
+        ? 'Only available for http:// pages'
+        : effective
+        ? 'Sending Host: ${session.localhostHostHeader}'
+        : 'Sending Host: ${session.hostLabel}';
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Dev Preview',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      color: foreground,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _urlSubtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: _monoFontFamily,
+                      fontSize: 12,
+                      color: muted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Divider(height: 1, color: hairline),
+            ListTile(
+              key: const ValueKey('dev-preview-rewrite-host-tile'),
+              enabled: canRewrite,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 20,
+                vertical: 4,
+              ),
+              leading: Icon(
+                Icons.swap_horiz_rounded,
+                size: 22,
+                color: effective ? accent : muted,
+              ),
+              title: Text(
+                'Rewrite Host to localhost',
+                style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                  fontSize: 15,
+                  color: canRewrite ? foreground : muted,
+                ),
+              ),
+              subtitle: Text(
+                subtitleText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: muted),
+              ),
+              trailing: Switch.adaptive(
+                key: const ValueKey('dev-preview-rewrite-host-switch'),
+                value: effective,
+                onChanged: canRewrite ? _toggle : null,
+              ),
+              onTap: canRewrite ? () => _toggle(!_rewriteHost) : null,
+            ),
+          ],
         ),
       ),
     );

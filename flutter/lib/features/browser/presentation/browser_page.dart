@@ -544,6 +544,7 @@ class _BrowserPageState extends State<BrowserPage>
   /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
   Future<void> _openPageActions() async {
     final workspace = widget.workspace;
+    final pageUrl = workspace.hasPage ? workspace.url : '';
     final action = await showModalBottomSheet<BrowserPageAction>(
       context: context,
       showDragHandle: true,
@@ -556,7 +557,12 @@ class _BrowserPageState extends State<BrowserPage>
         canZoomOut: workspace.hasPage && workspace.canZoomOut,
         standalone: workspace.activeStandalone,
         pageTitle: workspace.hasPage ? workspace.title : '',
-        pageUrl: workspace.hasPage ? workspace.url : '',
+        pageUrl: pageUrl,
+        showRewriteHost: workspace.hasPage && isTunnHostUrl(pageUrl),
+        canRewriteHost:
+            workspace.hasPage && isRewriteHostSupportedUrl(pageUrl),
+        rewriteHostEnabled: workspace.activeRewriteHost,
+        rewriteHostTarget: rewriteHostLocalhostTarget(pageUrl),
       ),
     );
     if (!mounted || action == null) {
@@ -566,6 +572,18 @@ class _BrowserPageState extends State<BrowserPage>
       case BrowserPageAction.toggleStandalone:
         workspace.setStandalone(!workspace.activeStandalone);
         _syncChrome();
+      case BrowserPageAction.toggleRewriteHost:
+        final target = rewriteHostLocalhostTarget(workspace.url);
+        final enabled = workspace.toggleRewriteHostForActivePage();
+        await workspace.reload();
+        if (!mounted) {
+          return;
+        }
+        _showSnackBar(
+          enabled
+              ? 'Host rewrite on · ${target ?? 'localhost'}'
+              : 'Host rewrite off',
+        );
       case BrowserPageAction.copyUrl:
         await Clipboard.setData(ClipboardData(text: workspace.url));
         _showSnackBar('URL copied');
@@ -786,13 +804,14 @@ class _BrowserPageState extends State<BrowserPage>
       automaticallyImplyLeading: false,
       titleSpacing: TunnSpace.md,
       title: ListenableBuilder(
-        listenable: workspace.tabState,
+        listenable: workspace,
         builder: (context, _) => BrowserAddressBar(
           controller: _addressController,
           focusNode: _addressFocus,
           url: workspace.url,
           accent: widget.palette.accentFor(Theme.of(context).brightness),
           editing: editing,
+          rewriteHostActive: workspace.activeRewriteHost,
           onTap: _beginAddressEditing,
           onSubmitted: _submit,
           onChanged: _onAddressEdited,
