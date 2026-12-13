@@ -721,21 +721,15 @@ func (r *runner) probeDowngradePeerRelay(ctx context.Context) *winner {
 	prCh := make(chan peerRelayResp, 1)
 	go r.signalPeerRelay(pctx, prCh, r.callerCandidates(r.srflx, r.srflx6))
 
-	offers, deadline, ok := r.resolvePeerRelay(pctx, prCh)
+	offers, _, ok := r.resolvePeerRelay(pctx, prCh)
 	var w *winner
 	if ok {
 		r.dialPeerRelays(pctx, offers, ch, cnt, run)
 		cnt.relayStarted()
-		if wait := time.Until(deadline); wait > 0 {
-			timer := time.NewTimer(wait)
-			w = waitRaceWinner(pctx, ch, timer.C, cnt.done)
-			timer.Stop()
-		} else {
-			select {
-			case w = <-ch:
-			default:
-			}
-		}
+		// Give dialing the remaining upgradeWindow budget (pctx) rather than
+		// capping to the cold-start peerRelayWindow, while still exiting early
+		// via cnt.done if all offered candidates fail.
+		w = waitRaceWinner(pctx, ch, nil, cnt.done)
 	}
 	run.abortLosers(w)
 	return w

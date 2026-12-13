@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -41,6 +42,11 @@ func TestAcceptUpgradePolicy(t *testing.T) {
 		{"direct-within-asymmetry", "direct-wan", 100 * time.Millisecond, true, rtt, true},
 		{"direct-dramatically-slower", "direct", 200 * time.Millisecond, true, rtt, false},
 		{"direct-unknown-relay", "direct", time.Second, false, 0, true},
+		{"direct-wan-at-hard-rtt-from-healthy-relay", "direct-wan", DirectDegradeHardRTT, true, 283 * time.Millisecond, false},
+		{"direct-wan-above-hard-rtt-from-healthy-relay", "direct-wan", 550 * time.Millisecond, true, 283 * time.Millisecond, false},
+		{"direct-wan-just-below-hard-rtt-from-healthy-relay", "direct-wan", DirectDegradeHardRTT - time.Millisecond, true, 283 * time.Millisecond, true},
+		{"direct-wan-above-hard-rtt-from-degraded-relay", "direct-wan", 550 * time.Millisecond, true, 600 * time.Millisecond, true},
+		{"direct-wan-too-slow-from-degraded-relay", "direct-wan", 1300 * time.Millisecond, true, 600 * time.Millisecond, false},
 		{"peer-relay-faster", "peer-relay", 10 * time.Millisecond, true, rtt, true},
 		{"peer-relay-within-margin", "peer-relay", rtt + 20*time.Millisecond, true, rtt, true},
 		{"peer-relay-slower", "peer-relay", rtt + 26*time.Millisecond, true, rtt, false},
@@ -1412,5 +1418,148 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 		}
 	case <-time.After(6 * time.Second):
 		t.Fatal("upgradeLoop did not recover to direct after impairment cleared")
+	}
+}
+
+// TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay verifies that when upgrading
+// from pathRelay, a slow direct-wan candidate that settles before peer-relay
+// and fails acceptUpgrade is discarded in-race without canceling the in-flight
+// peer-relay attempt, so the session upgrades to peer-relay.
+func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
+	t.Parallel()
+	// Live relay RTT on loopback is a few milliseconds, so a direct-wan probe
+	// whose handshake takes >= 150ms fails acceptUpgrade (candRTT > curRTT*2+50ms).
+	cl, mgr := loopbackResumeClient(t)
+	sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if _, ok := cl.SampleRTT(sctx); !ok {
+		scancel()
+		t.Fatal("failed to sample initial relay RTT")
+	}
+	scancel()
+
+	directKey := testHostKey(t)
+	directNode := startTestNode(t, directKey, "", func(c net.Conn) { _ = mgr.Serve(c) })
+	prNode := startTestNode(t, testHostKey(t), "tok-pr", func(c net.Conn) { _ = mgr.Serve(c) })
+
+	directSettled := make(chan struct{})
+	var directOnce sync.Once
+	var directDials atomic.Int32
+
+	// Delay peer-relay signaling until after the slow direct-wan probe has
+	// completed its QUIC handshake, guaranteeing direct-wan settles first.
+	tr := &prTransport{
+		delay: 250 * time.Millisecond,
+		resp: proto.RelayResp{
+			OK:     true,
+			Relays: []proto.RelayOffer{peerRelayOffer("r-fast", "tok-pr", prNode)},
+		},
+	}
+
+	routes := make(chan Route, 8)
+	r := newPeerRelayRunner(t, Config{
+		Target:          "x",
+		HeadStart:       10 * time.Millisecond,
+		WanWindow:       500 * time.Millisecond,
+		PeerRelayWindow: 800 * time.Millisecond,
+		UpgradeDelay:    10 * time.Millisecond,
+		UpgradeWindow:   2 * time.Second,
+		UpgradeCooldown: 50 * time.Millisecond,
+		UpgradeBackoff:  []time.Duration{50 * time.Millisecond},
+		OnRoute:         func(rt Route) { routes <- rt },
+	}, tr)
+	r.resumeMode = true
+	r.setPathTier(pathRelay)
+	r.cfg.learnPeer = func(context.Context) (peer, error) {
+		return peer{
+			resume:  true,
+			wan:     true,
+			hostPub: directKey.Public().(ed25519.PublicKey),
+			cands:   []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: directNode.port}},
+		}, nil
+	}
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		if _, isUDP := addr.(*net.UDPAddr); isUDP {
+			directDials.Add(1)
+			select {
+			case <-time.After(150 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			conn, err := r.udpTransport.dialQUIC(ctx, addr, tlsx, qc, false)
+			if err == nil {
+				directOnce.Do(func() { close(directSettled) })
+			}
+			return conn, err
+		}
+		// Peer-relay leg: ensure direct-wan already settled before finishing.
+		select {
+		case <-directSettled:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		prAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: prNode.port}
+		return r.udpTransport.dialQUIC(ctx, prAddr, tlsx, qc, false)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.upgradeLoop(ctx, cl)
+
+	select {
+	case rt := <-routes:
+		if rt.Kind != "peer-relay" {
+			t.Fatalf("upgraded to %q, want peer-relay", rt.Kind)
+		}
+		if got := r.currentTier(); got != pathPeerRelay {
+			t.Fatalf("tier = %v, want peer-relay", got)
+		}
+		if directDials.Load() == 0 {
+			t.Fatal("expected slow direct-wan candidate to be dialed and rejected")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgradeLoop did not upgrade to peer-relay after rejecting slow direct-wan")
+	}
+}
+
+// TestProbeDowngradePeerRelayUsesUpgradeWindowAfterSignaling verifies that
+// probeDowngradePeerRelay does not cap dialing to the cold-start
+// peerRelayWindow once signaling returns: when signaling + dial exceeds
+// peerRelayWindow (but fits within upgradeWindow), dialing still succeeds.
+func TestProbeDowngradePeerRelayUsesUpgradeWindowAfterSignaling(t *testing.T) {
+	t.Parallel()
+	prNode := startTestNode(t, testHostKey(t), "tok-dg", echoBackend)
+	tr := &prTransport{
+		delay: 80 * time.Millisecond,
+		resp: proto.RelayResp{
+			OK:     true,
+			Relays: []proto.RelayOffer{peerRelayOffer("r-dg", "tok-dg", prNode)},
+		},
+	}
+	r := newPeerRelayRunner(t, Config{
+		Target:          "x",
+		PeerRelayWindow: 120 * time.Millisecond,
+		UpgradeWindow:   1500 * time.Millisecond,
+	}, tr)
+	r.dialFn = func(ctx context.Context, _ net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		// 80ms signaling + 100ms dial = 180ms > PeerRelayWindow (120ms),
+		// but well within UpgradeWindow (1500ms).
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		prAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: prNode.port}
+		return r.udpTransport.dialQUIC(ctx, prAddr, tlsx, qc, false)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w := r.probeDowngradePeerRelay(ctx)
+	if w == nil {
+		t.Fatal("probeDowngradePeerRelay returned nil; expected peer-relay winner within upgradeWindow")
+	}
+	defer w.rw.Close()
+	if w.kind != "peer-relay" {
+		t.Fatalf("probeDowngradePeerRelay kind = %q, want peer-relay", w.kind)
 	}
 }

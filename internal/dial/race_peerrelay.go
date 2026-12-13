@@ -55,12 +55,12 @@ func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, 
 // signaling answer and reports the offers to dial. ok=false means the room
 // offers no relay — an error, !OK, or no offers — or the answer did not arrive
 // in the window, so the caller falls back to the central relay at once.
-// deadline is when the peer relay's hold ends (the window measured from this
-// call), so a caller that launches other tracks between the answer and the dial
-// still holds the peer relay for the same total budget.
+// deadline is computed once the signaling answer arrives with offers (a full
+// peerRelayWindow from that point), so holdPeerRelay gives dialPeerRelays the
+// full peerRelayWindow instead of peerRelayWindow minus the signaling RTT.
 func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp) (offers []proto.RelayOffer, deadline time.Time, ok bool) {
-	deadline = time.Now().Add(r.peerRelayWindow())
-	timer := time.NewTimer(r.peerRelayWindow())
+	window := r.peerRelayWindow()
+	timer := time.NewTimer(window)
 	defer timer.Stop()
 	select {
 	case pr := <-prCh:
@@ -70,18 +70,18 @@ func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp
 			} else {
 				r.dbg("peer-relay: no relay offered (using the relay)")
 			}
-			return nil, deadline, false
+			return nil, time.Time{}, false
 		}
 		offers = pr.resp.Relays
 		if len(offers) > maxPeerRelays {
 			offers = offers[:maxPeerRelays]
 		}
-		return offers, deadline, true
+		return offers, time.Now().Add(window), true
 	case <-timer.C:
-		r.dbg("peer-relay: no signaling answer within %s (using the relay)", r.peerRelayWindow())
-		return nil, deadline, false
+		r.dbg("peer-relay: no signaling answer within %s (using the relay)", window)
+		return nil, time.Time{}, false
 	case <-ctx.Done():
-		return nil, deadline, false
+		return nil, time.Time{}, false
 	}
 }
 
