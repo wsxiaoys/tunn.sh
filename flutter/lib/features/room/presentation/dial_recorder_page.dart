@@ -517,14 +517,9 @@ class _TimelineCard extends StatelessWidget {
                   height: 1.35,
                 ),
               )
-            : Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (var i = 0; i < events.length; i++) ...[
-                    if (i > 0) const SizedBox(height: TunnSpace.xs),
-                    SelectableText(events[i].formatLine(), style: mono),
-                  ],
-                ],
+            : SelectableText(
+                events.map((event) => event.formatLine()).join('\n'),
+                style: mono,
               ),
       ),
     );

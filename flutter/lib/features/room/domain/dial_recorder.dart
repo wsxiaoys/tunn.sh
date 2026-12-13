@@ -19,6 +19,9 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 /// The relay's SSH username for ping and dial probes.
 const String _relayUsername = 'tunn.sh';
 
+/// Maximum number of timeline events retained in memory during long loop runs.
+const int maxDialRecorderEvents = 1000;
+
 /// Current execution phase of [DialRecorderController].
 enum DialRecorderPhase {
   idle,
@@ -186,6 +189,8 @@ class DialRecorderController extends ChangeNotifier {
     await _applyWakelock(true);
 
     try {
+      if (_cancelled || _disposed) return;
+
       if (!debugLogStore.enabled) {
         debugLogStore.setEnabled(true);
         _recordEvent('Enabled debug log capture');
@@ -263,6 +268,16 @@ class DialRecorderController extends ChangeNotifier {
       }
     } finally {
       await _applyWakelock(false);
+      _isRecording = false;
+      _activeNode = null;
+      _activeRoute = null;
+      _holdRemaining = null;
+      if (!_disposed) {
+        _phase = _statusError != null
+            ? DialRecorderPhase.failed
+            : DialRecorderPhase.done;
+        _notify();
+      }
     }
 
     if (_disposed) return;
@@ -270,19 +285,12 @@ class DialRecorderController extends ChangeNotifier {
     await debugLogStore.refresh();
     if (_disposed) return;
 
-    if (_autoShareFeedback && _events.isNotEmpty && feedbackService != null) {
+    if (_autoShareFeedback &&
+        _round > 0 &&
+        _statusError == null &&
+        feedbackService != null) {
       await shareFeedback();
-      if (_disposed) return;
     }
-
-    _isRecording = false;
-    _activeNode = null;
-    _activeRoute = null;
-    _holdRemaining = null;
-    _phase = _statusError != null
-        ? DialRecorderPhase.failed
-        : DialRecorderPhase.done;
-    _notify();
   }
 
   /// Stops an active recording immediately, cancelling any in-flight hold and
@@ -598,9 +606,11 @@ class DialRecorderController extends ChangeNotifier {
         content: rawContent,
       );
     }
-    final tailBytes = rawBytes.sublist(
-      rawBytes.length - maxFeedbackDebugLogBytes,
-    );
+    var start = rawBytes.length - maxFeedbackDebugLogBytes;
+    while (start < rawBytes.length && (rawBytes[start] & 0xC0) == 0x80) {
+      start++;
+    }
+    final tailBytes = rawBytes.sublist(start);
     final truncated = utf8.decode(tailBytes, allowMalformed: true);
     final finalBytes = utf8.encode(truncated);
     return DebugLogAttachment(
@@ -618,7 +628,13 @@ class DialRecorderController extends ChangeNotifier {
 
   void _closeSocketSafely(SSHSocket socket) {
     try {
-      unawaited(socket.close());
+      unawaited(
+        socket.close().catchError((_) {
+          try {
+            socket.destroy();
+          } catch (_) {}
+        }),
+      );
     } catch (_) {
       try {
         socket.destroy();
@@ -642,6 +658,9 @@ class DialRecorderController extends ChangeNotifier {
     String? routeKind,
     int? rttMs,
   }) {
+    if (_events.length >= maxDialRecorderEvents) {
+      _events.removeRange(0, _events.length - maxDialRecorderEvents + 1);
+    }
     _events.add(
       DialRecorderEvent(
         timestamp: _clock(),
