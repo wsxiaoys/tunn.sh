@@ -175,12 +175,22 @@ func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
 				return netChanges, func() {}
 			},
-			now:             clock.Now,
-			newTimer:        clock.NewTimer,
-			newSocket:       newSocket,
-			learnPeer:       resumePeerSeam(key, node.port, true),
-			startRelayFn:    func(context.Context, chan<- *winner) {},
-			onActiveMigrate: func(ok bool) { migrateDone <- ok },
+			now:          clock.Now,
+			newTimer:     clock.NewTimer,
+			newSocket:    newSocket,
+			learnPeer:    resumePeerSeam(key, node.port, true),
+			startRelayFn: func(context.Context, chan<- *winner) {},
+			onActiveMigrate: func(ok bool) {
+				// A handling pass outlives activeChangeCoalesceWindow: handleChange
+				// blocks this single goroutine inside tryActiveMigrate for up to
+				// ActiveMigrateTimeout, so the paired Probe is still queued when
+				// the handling returns. Advancing the clock here is what the fake
+				// clock previously could not express. With the window measured
+				// from the START of handling (the defect) the queued Probe then
+				// falls outside the window and the roam is handled twice.
+				clock.Advance(200 * time.Millisecond)
+				migrateDone <- ok
+			},
 		})
 	}()
 
@@ -206,9 +216,11 @@ func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 		t.Fatal("timed out waiting for first active migrate")
 	}
 
-	// Same roam reported on Probe 2ms later (within activeChangeCoalesceWindow).
-	// Send a second Probe on the unbuffered channel to prove the first Probe was
-	// consumed and returned from handle before we assert.
+	// Same roam reported on Probe while/just after that slow netmon handling:
+	// even though handling took 200ms (> activeChangeCoalesceWindow), the
+	// paired Probe must still be coalesced. Send a second Probe on the
+	// unbuffered channel to prove the first Probe was consumed and returned
+	// from handle before we assert.
 	clock.Advance(2 * time.Millisecond)
 	for i := 0; i < 2; i++ {
 		select {

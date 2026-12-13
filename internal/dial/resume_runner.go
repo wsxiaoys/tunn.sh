@@ -59,24 +59,30 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	}
 	// Coalesce only a duplicate trigger from the OTHER source: netmon publishes
 	// an interface change and the Flutter caller's Probe follows within 1–2ms
-	// for the same roam, so without this one roam is handled twice. A
-	// same-source repeat (two Probes, or two netmon changes) is never coalesced,
-	// and a ReasonIface change is never dropped.
+	// for the same roam, so without this one roam is handled twice. The window
+	// is measured from when the PREVIOUS handling FINISHED, not from when it
+	// started: handleChange blocks this single goroutine (tryActiveMigrate waits
+	// up to ActiveMigrateTimeout for its 1-RTT path probe), so the paired event
+	// sits queued for the whole handling duration and is only re-examined right
+	// after it returns. Anchoring on the completion makes the drop independent of
+	// how long that probe took. A same-source repeat (two Probes, or two netmon
+	// changes) is never coalesced, and a netmon.ReasonIface change is never
+	// dropped.
 	var (
 		lastHandled time.Time
 		lastSource  string
 	)
 	handle := func(source string, reason netmon.Reason) {
-		now := r.clockNow()
-		if reason != netmon.ReasonIface && lastSource != "" && source != lastSource &&
-			now.Sub(lastHandled) < activeChangeCoalesceWindow {
-			r.dbg("resume: coalesced duplicate %s trigger (%.1fms after %s)",
-				source, float64(now.Sub(lastHandled).Milliseconds()), lastSource)
-			return
+		if reason != netmon.ReasonIface && lastSource != "" && source != lastSource {
+			if d := r.clockNow().Sub(lastHandled); d >= 0 && d < activeChangeCoalesceWindow {
+				r.dbg("resume: coalesced duplicate %s trigger (%.1fms after %s)",
+					source, float64(d)/float64(time.Millisecond), lastSource)
+				return
+			}
 		}
-		lastHandled = now
-		lastSource = source
 		handleChange(reason)
+		lastHandled = r.clockNow()
+		lastSource = source
 	}
 	for {
 		select {
