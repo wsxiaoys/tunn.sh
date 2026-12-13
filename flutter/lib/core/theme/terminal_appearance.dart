@@ -1,4 +1,4 @@
-const String kMonospaceFontFamily = 'IoskeleyMonoNLNerdFontMono';
+const String kMonospaceFontFamily = 'IoskeleyMonoTermNerdFontMono';
 
 const List<String> kMonospaceFontFallback = <String>[
   'Menlo',
