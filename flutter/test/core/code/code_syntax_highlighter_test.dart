@@ -69,8 +69,8 @@ void main() {
       expect(resolveCodeLanguage('   '), isNull);
     });
 
-    test('registers only curated ~25 languages', () {
-      expect(kRegisteredCodeLanguages.length, 25);
+    test('registers only curated ~27 languages', () {
+      expect(kRegisteredCodeLanguages.length, 27);
     });
   });
 

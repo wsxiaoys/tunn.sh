@@ -3,6 +3,7 @@ import 'package:flutter/painting.dart';
 import 'package:re_highlight/languages/bash.dart';
 import 'package:re_highlight/languages/c.dart';
 import 'package:re_highlight/languages/cpp.dart';
+import 'package:re_highlight/languages/csharp.dart';
 import 'package:re_highlight/languages/css.dart';
 import 'package:re_highlight/languages/dart.dart';
 import 'package:re_highlight/languages/dockerfile.dart';
@@ -14,6 +15,7 @@ import 'package:re_highlight/languages/json.dart';
 import 'package:re_highlight/languages/kotlin.dart';
 import 'package:re_highlight/languages/makefile.dart';
 import 'package:re_highlight/languages/markdown.dart';
+import 'package:re_highlight/languages/objectivec.dart';
 import 'package:re_highlight/languages/protobuf.dart';
 import 'package:re_highlight/languages/python.dart';
 import 'package:re_highlight/languages/ruby.dart';
@@ -132,7 +134,7 @@ class CodeSyntaxTheme {
   }
 }
 
-/// Curated set of 25 high-frequency language IDs registered with `re_highlight`.
+/// Curated set of 27 high-frequency language IDs registered with `re_highlight`.
 const Set<String> kRegisteredCodeLanguages = <String>{
   'go',
   'dart',
@@ -145,6 +147,8 @@ const Set<String> kRegisteredCodeLanguages = <String>{
   'java',
   'c',
   'cpp',
+  'csharp',
+  'objectivec',
   'bash',
   'shell',
   'json',
@@ -177,6 +181,8 @@ Highlight _getHighlightEngine() {
       'java': langJava,
       'c': langC,
       'cpp': langCpp,
+      'csharp': langCsharp,
+      'objectivec': langObjectivec,
       'bash': langBash,
       'shell': langShell,
       'json': langJson,
@@ -314,6 +320,60 @@ String? resolveCodeLanguage(String fileNameOrPath) {
   }
   final ext = base.substring(dot + 1);
   return _extensionLanguageMap[ext];
+}
+
+const Map<String, String> _fenceLanguageAliasMap = <String, String>{
+  'golang': 'go',
+  'js': 'javascript',
+  'jsx': 'javascript',
+  'mjs': 'javascript',
+  'cjs': 'javascript',
+  'ts': 'typescript',
+  'tsx': 'typescript',
+  'py': 'python',
+  'python3': 'python',
+  'rs': 'rust',
+  'kt': 'kotlin',
+  'cs': 'csharp',
+  'objc': 'objectivec',
+  'sh': 'bash',
+  'zsh': 'bash',
+  'fish': 'bash',
+  'console': 'shell',
+  'yml': 'yaml',
+  'toml': 'ini',
+  'conf': 'ini',
+  'cfg': 'ini',
+  'properties': 'ini',
+  'env': 'ini',
+  'make': 'makefile',
+  'jsonc': 'json',
+  'json5': 'json',
+  'html': 'xml',
+  'htm': 'xml',
+  'c++': 'cpp',
+  'h': 'c',
+  'cc': 'cpp',
+  'cxx': 'cpp',
+  'hpp': 'cpp',
+  'md': 'markdown',
+};
+
+/// Resolves a Markdown fence info word (e.g. `sh`, `ts`, `golang`) to a
+/// registered `re_highlight` language id, or `null` when it is not one we
+/// highlight. A canonical id from [kRegisteredCodeLanguages] resolves to itself.
+String? resolveFenceLanguage(String? infoWord) {
+  if (infoWord == null) {
+    return null;
+  }
+  final normalized = infoWord.trim().toLowerCase();
+  if (normalized.isEmpty) {
+    return null;
+  }
+  if (kRegisteredCodeLanguages.contains(normalized)) {
+    return normalized;
+  }
+  return _fenceLanguageAliasMap[normalized];
 }
 
 /// Splits [source] into display lines, matching the code viewer's line model

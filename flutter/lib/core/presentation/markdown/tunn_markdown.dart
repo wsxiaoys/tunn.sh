@@ -10,7 +10,7 @@ import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
 // ignore: implementation_imports
 import 'package:markdown_engine_flutter/src/built_in_mermaid.dart'
     show BuiltInMermaidDiagram;
-import 'package:tunn_app/core/presentation/markdown/tunn_code_highlight.dart';
+import 'package:tunn_app/core/presentation/code/code_syntax_highlighter.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 
 /// The one Markdown dialect every surface renders: GitHub-flavoured
@@ -296,7 +296,7 @@ class _TunnMarkdownState extends State<TunnMarkdown> {
 }
 
 /// A fenced code block: a language badge, a copy button, and the code
-/// coloured by [highlightCode] with the palette's terminal colours. Long
+/// coloured by [highlightCodeLineList] with the palette's terminal colours. Long
 /// lines scroll sideways rather than wrap.
 class TunnCodeBlock extends StatefulWidget {
   const TunnCodeBlock({
@@ -360,27 +360,24 @@ class _TunnCodeBlockState extends State<TunnCodeBlock> {
     if (cached != null && _spansFor == code && _spansTheme == widget.theme) {
       return cached;
     }
-    final ansi = widget.palette.terminalThemeFor(widget.brightness);
-    final muted = widget.theme.muted;
-    TextStyle? styleFor(CodeTokenKind kind) => switch (kind) {
-      CodeTokenKind.plain => null,
-      CodeTokenKind.keyword => TextStyle(color: ansi.magenta),
-      CodeTokenKind.literal => TextStyle(color: ansi.yellow),
-      CodeTokenKind.type => TextStyle(color: ansi.cyan),
-      CodeTokenKind.string => TextStyle(color: ansi.green),
-      CodeTokenKind.number => TextStyle(color: ansi.yellow),
-      CodeTokenKind.comment => TextStyle(
-        color: muted,
-        fontStyle: FontStyle.italic,
-      ),
-    };
-    final spans = TextSpan(
-      style: widget.theme.codeTextStyle(),
-      children: [
-        for (final token in highlightCode(code, widget.language))
-          TextSpan(text: token.text, style: styleFor(token.kind)),
-      ],
+    final syntax = CodeSyntaxTheme.fromPalette(widget.palette, widget.brightness);
+    final base = widget.theme.codeTextStyle();
+    final lines = highlightCodeLineList(
+      code.split('\n'),
+      resolveFenceLanguage(widget.language),
     );
+    final children = <TextSpan>[];
+    for (var i = 0; i < lines.length; i++) {
+      for (final segment in lines[i]) {
+        children.add(
+          TextSpan(text: segment.text, style: syntax.styleFor(segment.token, base)),
+        );
+      }
+      if (i != lines.length - 1) {
+        children.add(const TextSpan(text: '\n'));
+      }
+    }
+    final spans = TextSpan(style: widget.theme.codeTextStyle(), children: children);
     _spans = spans;
     _spansFor = code;
     _spansTheme = widget.theme;
