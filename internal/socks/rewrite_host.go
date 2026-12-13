@@ -21,7 +21,7 @@ func (s *Server) spliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.Rea
 		return
 	}
 	if head[0] < 'A' || head[0] > 'Z' {
-		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, remote)
+		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, remote, 0)
 		return
 	}
 
@@ -52,7 +52,7 @@ func (s *Server) spliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.Rea
 				_ = remote.Close()
 				return
 			}
-			httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, &bufRWC{ReadWriteCloser: remote, r: rbr})
+			httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, &bufRWC{ReadWriteCloser: remote, r: rbr}, 0)
 			return
 		}
 		writeErr := resp.Write(c)

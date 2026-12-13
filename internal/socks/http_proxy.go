@@ -97,7 +97,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			s.spliceOrRewriteHTTP(c, br, remote, normHost, port)
 			return
 		}
-		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, remote)
+		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, remote, 0)
 		return
 	}
 
@@ -162,7 +162,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			_ = remote.Close()
 			return
 		}
-		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, &bufRWC{ReadWriteCloser: remote, r: rbr})
+		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, &bufRWC{ReadWriteCloser: remote, r: rbr}, 0)
 		return
 	}
 

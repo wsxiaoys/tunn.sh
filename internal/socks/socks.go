@@ -484,7 +484,7 @@ func (s *Server) handle(c net.Conn) {
 		s.spliceOrRewriteHTTP(c, br, remote, req.host, req.port)
 		return
 	}
-	httprewrite.Splice(bc, nil, remote)
+	httprewrite.Splice(bc, nil, remote, 0)
 }
 
 // handshake runs the SOCKS5 greeting, the RFC 1929 auth exchange and the

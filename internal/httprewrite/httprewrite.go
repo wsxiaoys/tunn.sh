@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"tunn.sh/internal/naming"
 )
@@ -123,7 +124,13 @@ func IsUpgrade(h http.Header) bool {
 // clean EOF in both directions. clientReader is the reader for the
 // client->remote direction (nil means read from client), so a caller with
 // already-buffered bytes can pass its buffered reader.
-func Splice(client net.Conn, clientReader io.Reader, remote io.ReadWriteCloser) {
+//
+// When clientIdle > 0, once the remote->client direction ends and client's
+// write side is half-closed, Splice sets a read deadline of clientIdle on
+// client so a client that never half-closes cannot pin the splice (or any
+// pooled backend slot) forever. When clientIdle <= 0, Splice waits
+// indefinitely for client->remote to finish.
+func Splice(client net.Conn, clientReader io.Reader, remote io.ReadWriteCloser, clientIdle time.Duration) {
 	if clientReader == nil {
 		clientReader = client
 	}
@@ -135,6 +142,9 @@ func Splice(client net.Conn, clientReader io.Reader, remote io.ReadWriteCloser) 
 	}()
 	_, _ = io.Copy(client, remote)
 	closeWrite(client)
+	if clientIdle > 0 {
+		_ = client.SetReadDeadline(time.Now().Add(clientIdle))
+	}
 	<-done
 	_ = remote.Close()
 }

@@ -37,6 +37,11 @@ const DefaultPort = 22879
 // PACPath is the origin-form path the handler serves the PAC file on.
 const PACPath = "/proxy.pac"
 
+// hijackHalfCloseGrace bounds how long a hijacked browser connection may stay
+// open after the node backend has closed, so a dead backend cannot pin a pooled
+// backend slot.
+const hijackHalfCloseGrace = 5 * time.Second
+
 // Config configures a Handler or Server.
 type Config struct {
 	// Addr is the loopback listen address. Default "127.0.0.1:22879"; it must
@@ -396,7 +401,7 @@ func (h *Handler) handleUpgrade(w http.ResponseWriter, r *http.Request, t target
 	if brw != nil {
 		clientReader = brw
 	}
-	httprewrite.Splice(client, clientReader, conn)
+	httprewrite.Splice(client, clientReader, conn, hijackHalfCloseGrace)
 }
 
 // handleConnect tunnels an HTTPS/WSS CONNECT request. No first-byte TLS
@@ -433,7 +438,7 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	httprewrite.Splice(client, nil, conn)
+	httprewrite.Splice(client, nil, conn, hijackHalfCloseGrace)
 }
 
 // writeUpgradeRequest writes the request in origin-form, preserving the

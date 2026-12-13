@@ -476,6 +476,15 @@ func (c *poolConn) Close() error {
 	return err
 }
 
+// CloseWrite forwards a half-close to the embedded connection so
+// httprewrite.Splice delivers a clean EOF to the node instead of a hard close.
+func (c *poolConn) CloseWrite() error {
+	if hc, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return hc.CloseWrite()
+	}
+	return c.Close()
+}
+
 // execProcess is the production process implementation backed by `ssh`.
 type execProcess struct {
 	cmd    *exec.Cmd

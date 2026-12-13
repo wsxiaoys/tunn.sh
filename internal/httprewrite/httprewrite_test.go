@@ -219,7 +219,7 @@ func TestSpliceHalfClose(t *testing.T) {
 	spliceDone := make(chan struct{})
 	go func() {
 		defer close(spliceDone)
-		Splice(proxyClient, nil, backendConn)
+		Splice(proxyClient, nil, backendConn, 0)
 	}()
 
 	if _, err := io.WriteString(clientConn, "ping"); err != nil {
