@@ -45,6 +45,94 @@ class DebugLogFile {
   String get content => lines.join('\n');
 }
 
+/// Extracts only the log lines written between a [before] snapshot and an
+/// [after] snapshot of rotated debug log files (`debug.log`, `debug.1.log`,
+/// `debug.2.log`, ordered newest first as in [DebugLogStore.files]).
+///
+/// Returns the newly written lines joined with `'\n'` in chronological order,
+/// or `null` when no new lines were written.
+String? sliceRecordedDebugLog(
+  List<DebugLogFile> before,
+  List<DebugLogFile> after,
+) {
+  if (after.isEmpty) return null;
+
+  final beforeActive = _fileNamed(before, 'debug.log');
+  final collected = <String>[];
+
+  if (beforeActive != null && beforeActive.lines.isNotEmpty) {
+    var matchIndex = -1;
+    for (var i = 0; i < after.length; i++) {
+      if (_hasLinePrefix(after[i].lines, beforeActive.lines)) {
+        matchIndex = i;
+        break;
+      }
+    }
+    if (matchIndex != -1) {
+      collected.addAll(
+        after[matchIndex].lines.sublist(beforeActive.lines.length),
+      );
+      for (var i = matchIndex - 1; i >= 0; i--) {
+        collected.addAll(after[i].lines);
+      }
+    } else {
+      for (var i = after.length - 1; i >= 0; i--) {
+        collected.addAll(after[i].lines);
+      }
+    }
+  } else {
+    final beforeRotated1 = _fileNamed(before, 'debug.1.log');
+    if (beforeRotated1 != null && beforeRotated1.lines.isNotEmpty) {
+      var matchIndex = -1;
+      for (var i = 0; i < after.length; i++) {
+        if (_linesEqual(after[i].lines, beforeRotated1.lines)) {
+          matchIndex = i;
+          break;
+        }
+      }
+      if (matchIndex != -1) {
+        for (var i = matchIndex - 1; i >= 0; i--) {
+          collected.addAll(after[i].lines);
+        }
+      } else {
+        for (var i = after.length - 1; i >= 0; i--) {
+          collected.addAll(after[i].lines);
+        }
+      }
+    } else {
+      for (var i = after.length - 1; i >= 0; i--) {
+        collected.addAll(after[i].lines);
+      }
+    }
+  }
+
+  if (collected.isEmpty) return null;
+  return collected.join('\n');
+}
+
+DebugLogFile? _fileNamed(List<DebugLogFile> files, String name) {
+  for (final file in files) {
+    if (file.name == name) return file;
+  }
+  return null;
+}
+
+bool _hasLinePrefix(List<String> lines, List<String> prefix) {
+  if (lines.length < prefix.length) return false;
+  for (var i = 0; i < prefix.length; i++) {
+    if (lines[i] != prefix[i]) return false;
+  }
+  return true;
+}
+
+bool _linesEqual(List<String> a, List<String> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
 /// Store for rotated tunnel debug logs (`debug.log`, `debug.1.log`,
 /// `debug.2.log`) shared by [RoomInfoPage], [DebugLogPage], and
 /// [FeedbackSheet].

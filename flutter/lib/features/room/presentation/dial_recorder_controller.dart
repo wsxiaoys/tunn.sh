@@ -38,8 +38,9 @@ Future<void> _defaultSetWakelock(bool enabled) async {
 ///    session for [holdDuration] to exercise `relay-first`, `peer-relay`,
 ///    background path upgrades, degrade, and resume while recording live route
 ///    transitions.
-/// 4. Refreshes [DebugLogStore] and optionally auto-submits the timeline and
-///    rotated debug log via [onSubmitFeedback].
+/// 4. Refreshes [DebugLogStore], slices out only the debug log lines written
+///    during the pass, and optionally auto-submits the timeline and log slice
+///    via [onSubmitFeedback].
 class DialRecorderController extends ChangeNotifier {
   DialRecorderController({
     required this.roomController,
@@ -79,6 +80,7 @@ class DialRecorderController extends ChangeNotifier {
   Duration? _holdRemaining;
   final List<DialRecorderEvent> _events = <DialRecorderEvent>[];
   String? _statusError;
+  String? _recordedLogContent;
   bool _feedbackSubmitted = false;
   bool _isSubmittingFeedback = false;
 
@@ -137,11 +139,14 @@ class DialRecorderController extends ChangeNotifier {
     _holdRemaining = null;
     _events.clear();
     _statusError = null;
+    _recordedLogContent = null;
     _feedbackSubmitted = false;
     _onlineNodeCount = 0;
     _notify();
 
     await _applyWakelock(true);
+
+    var beforeLogFiles = List<DebugLogFile>.of(debugLogStore.files);
 
     try {
       if (_cancelled || _disposed) return;
@@ -150,6 +155,9 @@ class DialRecorderController extends ChangeNotifier {
         debugLogStore.setEnabled(true);
         _recordEvent('Enabled debug log capture');
       }
+      await debugLogStore.refresh();
+      if (_cancelled || _disposed) return;
+      beforeLogFiles = List<DebugLogFile>.of(debugLogStore.files);
 
       final identity = roomController.identity;
       final relay = roomController.relay;
@@ -239,6 +247,10 @@ class DialRecorderController extends ChangeNotifier {
 
     await debugLogStore.refresh();
     if (_disposed) return;
+    _recordedLogContent = sliceRecordedDebugLog(
+      beforeLogFiles,
+      debugLogStore.files,
+    );
 
     if (_autoShareFeedback &&
         _round > 0 &&
@@ -270,8 +282,8 @@ class DialRecorderController extends ChangeNotifier {
     _notify();
   }
 
-  /// Submits the recorded timeline and latest `debug.log` via
-  /// [onSubmitFeedback].
+  /// Submits the recorded timeline and the debug log slice captured during the
+  /// pass via [onSubmitFeedback].
   Future<void> shareFeedback() async {
     if (_isSubmittingFeedback || _disposed) return;
     final submitter = onSubmitFeedback;
@@ -287,24 +299,14 @@ class DialRecorderController extends ChangeNotifier {
     _notify();
 
     try {
-      await debugLogStore.refresh();
-      if (_disposed) return;
-
-      final files = debugLogStore.files;
-      final logFile = files.isEmpty
-          ? null
-          : files.firstWhere(
-              (f) => f.name == 'debug.log',
-              orElse: () => files.first,
-            );
       final payload = DialRecorderFeedbackPayload(
         message: '[dial-probe] $_onlineNodeCount node(s), $_round round(s)',
         diagnostics: _events.map((e) => e.formatLine()).join('\n'),
         knownNodes: (roomController.room?.nodes ?? const <RoomNode>[])
             .map((node) => node.name)
             .toList(growable: false),
-        debugLogFileName: logFile?.name,
-        debugLogContent: logFile?.content,
+        debugLogFileName: _recordedLogContent != null ? 'debug.log' : null,
+        debugLogContent: _recordedLogContent,
       );
 
       await submitter(payload);
@@ -454,7 +456,12 @@ class DialRecorderController extends ChangeNotifier {
                     '${route.reconnect != null ? ' · ${route.reconnect!.summary}' : ''})'
               : 'dial ${node.name}: route=${route.kind}'
                     '${rttMs != null ? ' rtt=${rttMs}ms' : ''}';
-          _recordEvent(msg, node: node.name, routeKind: route.kind, rttMs: rttMs);
+          _recordEvent(
+            msg,
+            node: node.name,
+            routeKind: route.kind,
+            rttMs: rttMs,
+          );
         } else {
           _notify();
         }
