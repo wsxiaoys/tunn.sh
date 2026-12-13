@@ -18,15 +18,18 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	errA := errors.New("sentinel-A")
 	errB := errors.New("sentinel-B")
 	var detachMarker string
+	// The four func() bool seams share the same {true,false} domain, so give
+	// each a distinct side-effecting marker to catch a cross-wired assignment.
+	var sysdMarker, launchdMarker, schtasksMarker, headlessMarker string
 
 	// Set every one of the 20 seams to a distinct value A.
 	upGOOS = "goos-A"
 	upUserHome = func() (string, error) { return "home-A", nil }
 	upExecutable = func() (string, error) { return "exe-A", nil }
 	upRunService = func(string, ...string) ([]byte, error) { return []byte("run-A"), nil }
-	upSystemdReachable = func() bool { return true }
-	upLaunchdReachable = func() bool { return true }
-	upSchtasksReachable = func() bool { return true }
+	upSystemdReachable = func() bool { sysdMarker = "A"; return true }
+	upLaunchdReachable = func() bool { launchdMarker = "A"; return true }
+	upSchtasksReachable = func() bool { schtasksMarker = "A"; return true }
 	upCurrentUserID = func() (string, error) { return "uid-A", nil }
 	upDetachConsole = func() { detachMarker = "detach-A" }
 	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
@@ -46,7 +49,7 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	}
 	upRunSignal = func(context.Context, dialcli.SignalProxyConfig) error { return errA }
 	upOpenBrowser = func(string) error { return errA }
-	upIsHeadless = func() bool { return true }
+	upIsHeadless = func() bool { headlessMarker = "A"; return true }
 	upDefaultPort = 11111
 
 	snap := currentUpSeams()
@@ -56,9 +59,9 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	upUserHome = func() (string, error) { return "home-B", nil }
 	upExecutable = func() (string, error) { return "exe-B", nil }
 	upRunService = func(string, ...string) ([]byte, error) { return []byte("run-B"), nil }
-	upSystemdReachable = func() bool { return false }
-	upLaunchdReachable = func() bool { return false }
-	upSchtasksReachable = func() bool { return false }
+	upSystemdReachable = func() bool { sysdMarker = "B"; return false }
+	upLaunchdReachable = func() bool { launchdMarker = "B"; return false }
+	upSchtasksReachable = func() bool { schtasksMarker = "B"; return false }
 	upCurrentUserID = func() (string, error) { return "uid-B", nil }
 	upDetachConsole = func() { detachMarker = "detach-B" }
 	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
@@ -78,7 +81,7 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	}
 	upRunSignal = func(context.Context, dialcli.SignalProxyConfig) error { return errB }
 	upOpenBrowser = func(string) error { return errB }
-	upIsHeadless = func() bool { return false }
+	upIsHeadless = func() bool { headlessMarker = "B"; return false }
 	upDefaultPort = 22222
 
 	applyUpSeams(snap)
@@ -95,14 +98,14 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	if b, _ := upRunService("cmd"); string(b) != "run-A" {
 		t.Errorf("upRunService() = %q, want run-A", string(b))
 	}
-	if !upSystemdReachable() {
-		t.Errorf("upSystemdReachable() = false, want true")
+	if ok := upSystemdReachable(); !ok || sysdMarker != "A" {
+		t.Errorf("upSystemdReachable() = %v, marker = %q; want true, A", ok, sysdMarker)
 	}
-	if !upLaunchdReachable() {
-		t.Errorf("upLaunchdReachable() = false, want true")
+	if ok := upLaunchdReachable(); !ok || launchdMarker != "A" {
+		t.Errorf("upLaunchdReachable() = %v, marker = %q; want true, A", ok, launchdMarker)
 	}
-	if !upSchtasksReachable() {
-		t.Errorf("upSchtasksReachable() = false, want true")
+	if ok := upSchtasksReachable(); !ok || schtasksMarker != "A" {
+		t.Errorf("upSchtasksReachable() = %v, marker = %q; want true, A", ok, schtasksMarker)
 	}
 	if v, _ := upCurrentUserID(); v != "uid-A" {
 		t.Errorf("upCurrentUserID() = %q, want uid-A", v)
@@ -138,8 +141,8 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	if err := upOpenBrowser(""); err != errA {
 		t.Errorf("upOpenBrowser() = %v, want %v", err, errA)
 	}
-	if !upIsHeadless() {
-		t.Errorf("upIsHeadless() = false, want true")
+	if ok := upIsHeadless(); !ok || headlessMarker != "A" {
+		t.Errorf("upIsHeadless() = %v, marker = %q; want true, A", ok, headlessMarker)
 	}
 	if upDefaultPort != 11111 {
 		t.Errorf("upDefaultPort = %d, want 11111", upDefaultPort)

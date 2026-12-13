@@ -64,8 +64,12 @@ var (
 	upIsHeadless = isHeadlessEnv
 )
 
-// upSeams holds optional test seams for the `tunn up` device runtime. A zero
-// value for any field falls back to the real production default.
+// upSeams is a full snapshot of the `tunn up` device runtime's 20 package-level
+// test seams, in declaration order. It has no zero-value fallback: applyUpSeams
+// writes every field verbatim, so a zero field clears the corresponding seam
+// (a nil func pointer, "", or 0) rather than restoring the production default.
+// A partial literal such as upSeams{GOOS: "darwin"} therefore nils the other 19
+// seams; a test that mutates one seam must start from currentUpSeams().
 type upSeams struct {
 	GOOS              string
 	UserHome          func() (string, error)
@@ -116,9 +120,13 @@ func currentUpSeams() upSeams {
 	}
 }
 
-// applyUpSeams writes every field of s back to the package's `tunn up` test
-// seams. Together with currentUpSeams, it is the single place tests set and
-// restore seams.
+// applyUpSeams writes every field of s verbatim back to the package's 20
+// `tunn up` test seams, unconditionally and without a zero-value fallback. It is
+// the counterpart to currentUpSeams: snapshot with currentUpSeams(), restore
+// with applyUpSeams(snapshot). Because all 20 fields are written, a
+// partially-populated upSeams clears the seams it leaves zero, so callers that
+// mutate a single seam must build on currentUpSeams() rather than a bare
+// literal.
 func applyUpSeams(s upSeams) {
 	upGOOS = s.GOOS
 	upUserHome = s.UserHome
