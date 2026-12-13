@@ -210,15 +210,19 @@ String? browserHostOf(String url) {
   return host.isEmpty ? null : host;
 }
 
-/// Whether [url] targets a room tunnel host (`<node>.tunn`, case-insensitive,
-/// with a non-empty label before `.tunn`).
+/// Whether [url] targets a single-label room tunnel host (`<node>.tunn`,
+/// case-insensitive, with a non-empty label containing no dots before `.tunn`).
 bool isTunnHostUrl(String url) {
   final host = browserHostOf(url)?.toLowerCase();
   if (host == null) {
     return false;
   }
   const suffix = '.tunn';
-  return host.endsWith(suffix) && host.length > suffix.length;
+  if (!host.endsWith(suffix)) {
+    return false;
+  }
+  final label = host.substring(0, host.length - suffix.length);
+  return label.isNotEmpty && !label.contains('.');
 }
 
 /// Whether [url] supports rewriting the HTTP `Host` header to `localhost`:

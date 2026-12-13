@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
@@ -597,17 +596,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
         initialRewriteHost: _rewriteHostToLocalhost,
         palette: widget.palette,
         brightness: widget.brightness,
-        onToggleRewriteHost: (next) {
-          _handleRewriteHostChanged(next);
-          if (mounted && Scaffold.maybeOf(context) != null) {
-            showTunnToast(
-              context,
-              next
-                  ? 'Host rewrite on · ${session.localhostHostHeader}'
-                  : 'Host rewrite off',
-            );
-          }
-        },
+        onToggleRewriteHost: _handleRewriteHostChanged,
       ),
     );
   }

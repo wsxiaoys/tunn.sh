@@ -34,6 +34,7 @@ class BrowserTabState extends ChangeNotifier {
 
   final List<BrowserTab> _tabs = <BrowserTab>[];
   final Map<String, BrowserTab> _ephemeralTabs = <String, BrowserTab>{};
+  final Map<String, bool> _rewriteHostByOrigin = <String, bool>{};
   int _activeIndex = 0;
   int _tabSeq = 0;
 
@@ -147,6 +148,39 @@ class BrowserTabState extends ChangeNotifier {
   /// Removes the active tab's find-in-page highlights.
   Future<void> clearFindInPage() =>
       activeTab?.clearFindInPage() ?? Future<void>.value();
+
+  /// Whether "Rewrite Host to localhost" is enabled for [url]'s origin.
+  /// Always `false` unless [url] is a supported `http://*.tunn` URL and the
+  /// origin has been toggled on.
+  bool rewriteHostEnabledForUrl(String url) {
+    final originKey = rewriteHostOriginKey(url);
+    if (originKey == null) {
+      return false;
+    }
+    return _rewriteHostByOrigin[originKey] ?? false;
+  }
+
+  /// Whether the active page currently has Host rewriting enabled.
+  bool get activeRewriteHost => hasPage && rewriteHostEnabledForUrl(url);
+
+  /// Flips the Host-rewrite flag for the active page's origin, notifies
+  /// listeners, and returns the new boolean state. Returns `null` (no-op) if
+  /// the active URL is not a supported `http://*.tunn` URL.
+  bool? toggleRewriteHostForActivePage() {
+    if (!hasPage) {
+      return null;
+    }
+    final originKey = rewriteHostOriginKey(url);
+    if (originKey == null) {
+      return null;
+    }
+    final next = !(_rewriteHostByOrigin[originKey] ?? false);
+    _rewriteHostByOrigin[originKey] = next;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return next;
+  }
 
   /// Reloads the active tab. A no-op with no tab open.
   Future<void> reload() => activeTab?.reload() ?? Future<void>.value();
