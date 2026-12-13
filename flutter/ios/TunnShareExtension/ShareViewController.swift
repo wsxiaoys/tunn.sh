@@ -5,11 +5,7 @@ import UniformTypeIdentifiers
 /// images, and files into the shared App Group container and hands off to the
 /// host app via `tunn://share?batch=<batchId>`.
 final class ShareViewController: UIViewController {
-  private static let sharedIncomingDirName = "shared_incoming"
-  private static let manifestFileName = "manifest.json"
   private static let maxAttachments = 10
-  private static let maxFileBytes: Int64 = 100 * 1024 * 1024 // 100 MiB
-  private static let maxFileNameLength = 120
 
   private var didStartHandling = false
 
@@ -68,18 +64,9 @@ final class ShareViewController: UIViewController {
 
   // MARK: - Share Staging
 
-  private var appGroupID: String {
-    let extBundleID = Bundle.main.bundleIdentifier ?? "sh.tunn.app.ShareExtension"
-    let suffix = ".ShareExtension"
-    let hostBundleID = extBundleID.hasSuffix(suffix)
-      ? String(extBundleID.dropLast(suffix.count))
-      : extBundleID
-    return "group.\(hostBundleID)"
-  }
-
   private func processIncomingShare() async {
     guard let containerURL = FileManager.default.containerURL(
-      forSecurityApplicationGroupIdentifier: appGroupID
+      forSecurityApplicationGroupIdentifier: ShareStaging.appGroupID
     ) else {
       finishWithCancel()
       return
@@ -94,7 +81,7 @@ final class ShareViewController: UIViewController {
 
     let batchId = UUID().uuidString
     let batchDir = containerURL
-      .appendingPathComponent(Self.sharedIncomingDirName, isDirectory: true)
+      .appendingPathComponent(ShareStaging.sharedIncomingDirName, isDirectory: true)
       .appendingPathComponent(batchId, isDirectory: true)
 
     let fm = FileManager.default
@@ -195,7 +182,7 @@ final class ShareViewController: UIViewController {
       sharedUrl: sharedUrl,
       attachments: attachments
     )
-    let manifestURL = batchDir.appendingPathComponent(Self.manifestFileName)
+    let manifestURL = batchDir.appendingPathComponent(ShareStaging.manifestFileName)
     do {
       let encoded = try JSONEncoder().encode(manifest)
       try encoded.write(to: manifestURL, options: .atomic)
@@ -356,7 +343,7 @@ final class ShareViewController: UIViewController {
           }
           let fm = FileManager.default
           let size = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-          if size > Self.maxFileBytes {
+          if ShareStaging.exceedsSizeCap(size) {
             continuation.resume(returning: nil)
             return
           }
@@ -376,8 +363,8 @@ final class ShareViewController: UIViewController {
       }
 
     guard let info = copiedInfo else { return nil }
-    let safeName = Self.deduplicateFileName(
-      Self.sanitizeFileName(info.originalName, index: index, fallbackExt: preferredType?.preferredFilenameExtension),
+    let safeName = ShareStaging.deduplicateFileName(
+      ShareStaging.sanitizeFileName(info.originalName, index: index, fallbackExt: preferredType?.preferredFilenameExtension),
       usedNames: &usedNames
     )
     let destURL = batchDir.appendingPathComponent(safeName)
@@ -419,13 +406,13 @@ final class ShareViewController: UIViewController {
     }
     let fm = FileManager.default
     let size = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-    guard size <= Self.maxFileBytes else { return nil }
+    guard !ShareStaging.exceedsSizeCap(size) else { return nil }
 
     let rawName = sourceURL.lastPathComponent.isEmpty
       ? "shared_\(index + 1)"
       : sourceURL.lastPathComponent
-    let safeName = Self.deduplicateFileName(
-      Self.sanitizeFileName(rawName, index: index, fallbackExt: preferredType?.preferredFilenameExtension),
+    let safeName = ShareStaging.deduplicateFileName(
+      ShareStaging.sanitizeFileName(rawName, index: index, fallbackExt: preferredType?.preferredFilenameExtension),
       usedNames: &usedNames
     )
     let destURL = batchDir.appendingPathComponent(safeName)
@@ -460,9 +447,9 @@ final class ShareViewController: UIViewController {
     isImage: Bool,
     usedNames: inout Set<String>
   ) -> ShareManifestAttachment? {
-    guard Int64(data.count) <= Self.maxFileBytes else { return nil }
-    let safeName = Self.deduplicateFileName(
-      Self.sanitizeFileName(rawName, index: index, fallbackExt: nil),
+    guard !ShareStaging.exceedsSizeCap(Int64(data.count)) else { return nil }
+    let safeName = ShareStaging.deduplicateFileName(
+      ShareStaging.sanitizeFileName(rawName, index: index, fallbackExt: nil),
       usedNames: &usedNames
     )
     let destURL = batchDir.appendingPathComponent(safeName)
@@ -554,66 +541,4 @@ final class ShareViewController: UIViewController {
     if name.contains(".") { return name }
     return "\(name).\(ext)"
   }
-
-  private static func sanitizeFileName(_ raw: String, index: Int, fallbackExt: String?) -> String {
-    var cleaned = raw
-      .replacingOccurrences(of: "/", with: "_")
-      .replacingOccurrences(of: "\\", with: "_")
-      .replacingOccurrences(of: "\0", with: "")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    while cleaned.hasPrefix(".") {
-      cleaned.removeFirst()
-    }
-    if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
-      if let ext = fallbackExt, !ext.isEmpty {
-        return "shared_\(index + 1).\(ext)"
-      }
-      return "shared_\(index + 1)"
-    }
-    if cleaned.count > maxFileNameLength {
-      let ns = cleaned as NSString
-      let ext = ns.pathExtension
-      if !ext.isEmpty && ext.count <= 10 {
-        let stemLen = maxFileNameLength - ext.count - 1
-        let stem = String(ns.deletingPathExtension.prefix(max(1, stemLen)))
-        return "\(stem).\(ext)"
-      }
-      return String(cleaned.prefix(maxFileNameLength))
-    }
-    return cleaned
-  }
-
-  private static func deduplicateFileName(_ candidate: String, usedNames: inout Set<String>) -> String {
-    let lower = candidate.lowercased()
-    if usedNames.insert(lower).inserted {
-      return candidate
-    }
-    let ns = candidate as NSString
-    let ext = ns.pathExtension
-    let stem = ext.isEmpty ? candidate : ns.deletingPathExtension
-    var counter = 2
-    while true {
-      let next = ext.isEmpty ? "\(stem)_\(counter)" : "\(stem)_\(counter).\(ext)"
-      if usedNames.insert(next.lowercased()).inserted {
-        return next
-      }
-      counter += 1
-    }
-  }
-}
-
-private struct ShareManifest: Encodable {
-  let batchId: String
-  let sharedText: String?
-  let sharedUrl: String?
-  let attachments: [ShareManifestAttachment]
-}
-
-private struct ShareManifestAttachment: Encodable {
-  let id: String
-  let fileName: String
-  let relativePath: String
-  let sizeBytes: Int64
-  let mimeType: String?
-  let isImage: Bool
 }

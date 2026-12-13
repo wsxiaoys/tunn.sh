@@ -27,14 +27,17 @@
 		7884E8712EC3CC0700C636F3 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */; };
 		78F400112EC4000100C636F1 /* silent.caf in Resources */ = {isa = PBXBuildFile; fileRef = 78F400012EC4000100C636F1 /* silent.caf */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
-		78F100112EC4000100C636F1 /* PushAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100012EC4000100C636F1 /* PushAlert.swift */; };
-		78F100122EC4000100C636F1 /* PushAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100012EC4000100C636F1 /* PushAlert.swift */; };
+		78F100822EC4000100C636F1 /* PushAlertModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100812EC4000100C636F1 /* PushAlertModels.swift */; };
+		78F100832EC4000100C636F1 /* PushAlertModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100812EC4000100C636F1 /* PushAlertModels.swift */; };
+		78F100842EC4000100C636F1 /* PushAlertModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100812EC4000100C636F1 /* PushAlertModels.swift */; };
+		78F100922EC4000100C636F1 /* PushAlertCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100912EC4000100C636F1 /* PushAlertCrypto.swift */; };
+		78F100932EC4000100C636F1 /* PushAlertCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100912EC4000100C636F1 /* PushAlertCrypto.swift */; };
+		78F100942EC4000100C636F1 /* PushAlertCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100912EC4000100C636F1 /* PushAlertCrypto.swift */; };
 		78F100132EC4000100C636F1 /* PushKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100022EC4000100C636F1 /* PushKeychainStore.swift */; };
 		78F100142EC4000100C636F1 /* PushKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100022EC4000100C636F1 /* PushKeychainStore.swift */; };
 		78F100152EC4000100C636F1 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100032EC4000100C636F1 /* NotificationService.swift */; };
 		78F100162EC4000100C636F1 /* AlertEnvelopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100072EC4000100C636F1 /* AlertEnvelopeTests.swift */; };
 		78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100022EC4000100C636F1 /* PushKeychainStore.swift */; };
-		78F100442EC4000100C636F1 /* PushAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100012EC4000100C636F1 /* PushAlert.swift */; };
 		78F100722EC4000100C636F1 /* BrowserNavigationPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100712EC4000100C636F1 /* BrowserNavigationPolicy.swift */; };
 		78F100732EC4000100C636F1 /* BrowserNavigationPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100712EC4000100C636F1 /* BrowserNavigationPolicy.swift */; };
 		78F100182EC4000100C636F1 /* PushKeychainStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */; };
@@ -52,6 +55,10 @@
 		78F500112EC4000100C636F1 /* ShareBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500012EC4000100C636F1 /* ShareBridge.g.swift */; };
 		78F500122EC4000100C636F1 /* TunnShareBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500022EC4000100C636F1 /* TunnShareBridge.swift */; };
 		78F500152EC4000100C636F1 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500032EC4000100C636F1 /* ShareViewController.swift */; };
+		78F500822EC4000100C636F1 /* ShareStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500812EC4000100C636F1 /* ShareStaging.swift */; };
+		78F500832EC4000100C636F1 /* ShareStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500812EC4000100C636F1 /* ShareStaging.swift */; };
+		78F500842EC4000100C636F1 /* ShareStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500812EC4000100C636F1 /* ShareStaging.swift */; };
+		78F500922EC4000100C636F1 /* ShareStagingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500912EC4000100C636F1 /* ShareStagingTests.swift */; };
 		78F500172EC4000100C636F1 /* TunnShareExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F500062EC4000100C636F1 /* TunnShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
@@ -147,7 +154,8 @@
 		7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		78F400012EC4000100C636F1 /* silent.caf */ = {isa = PBXFileReference; lastKnownFileType = file; path = silent.caf; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
-		78F100012EC4000100C636F1 /* PushAlert.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushAlert.swift; sourceTree = "<group>"; };
+		78F100812EC4000100C636F1 /* PushAlertModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushAlertModels.swift; sourceTree = "<group>"; };
+		78F100912EC4000100C636F1 /* PushAlertCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushAlertCrypto.swift; sourceTree = "<group>"; };
 		78F100022EC4000100C636F1 /* PushKeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushKeychainStore.swift; sourceTree = "<group>"; };
 		78F100712EC4000100C636F1 /* BrowserNavigationPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserNavigationPolicy.swift; sourceTree = "<group>"; };
 		78F100032EC4000100C636F1 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
@@ -172,6 +180,8 @@
 		78F500042EC4000100C636F1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		78F500052EC4000100C636F1 /* TunnShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TunnShareExtension.entitlements; sourceTree = "<group>"; };
 		78F500062EC4000100C636F1 /* TunnShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = TunnShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		78F500812EC4000100C636F1 /* ShareStaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareStaging.swift; sourceTree = "<group>"; };
+		78F500912EC4000100C636F1 /* ShareStagingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareStagingTests.swift; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -224,6 +234,7 @@
 				78F100072EC4000100C636F1 /* AlertEnvelopeTests.swift */,
 				78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */,
 				78F200072EC4000100C636F1 /* LiveActivityTests.swift */,
+				78F500912EC4000100C636F1 /* ShareStagingTests.swift */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -231,10 +242,12 @@
 		78F100212EC4000100C636F1 /* Shared */ = {
 			isa = PBXGroup;
 			children = (
-				78F100012EC4000100C636F1 /* PushAlert.swift */,
+				78F100812EC4000100C636F1 /* PushAlertModels.swift */,
+				78F100912EC4000100C636F1 /* PushAlertCrypto.swift */,
 				78F100022EC4000100C636F1 /* PushKeychainStore.swift */,
 				78F200012EC4000100C636F1 /* LiveActivityAttributes.swift */,
 				78F100712EC4000100C636F1 /* BrowserNavigationPolicy.swift */,
+				78F500812EC4000100C636F1 /* ShareStaging.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -589,10 +602,13 @@
 				78F100162EC4000100C636F1 /* AlertEnvelopeTests.swift in Sources */,
 				78F100182EC4000100C636F1 /* PushKeychainStoreTests.swift in Sources */,
 				78F200172EC4000100C636F1 /* LiveActivityTests.swift in Sources */,
-				78F100122EC4000100C636F1 /* PushAlert.swift in Sources */,
+				78F500922EC4000100C636F1 /* ShareStagingTests.swift in Sources */,
+				78F100832EC4000100C636F1 /* PushAlertModels.swift in Sources */,
+				78F100932EC4000100C636F1 /* PushAlertCrypto.swift in Sources */,
 				78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
 				78F200132EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */,
 				78F100732EC4000100C636F1 /* BrowserNavigationPolicy.swift in Sources */,
+				78F500842EC4000100C636F1 /* ShareStaging.swift in Sources */,
 				78F300162EC4000100C636F1 /* TunnNetworkPathMonitor.swift in Sources */,
 				78F300172EC4000100C636F1 /* NetworkBridge.g.swift in Sources */,
 			);
@@ -603,7 +619,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				78F100152EC4000100C636F1 /* NotificationService.swift in Sources */,
-				78F100112EC4000100C636F1 /* PushAlert.swift in Sources */,
+				78F100822EC4000100C636F1 /* PushAlertModels.swift in Sources */,
+				78F100922EC4000100C636F1 /* PushAlertCrypto.swift in Sources */,
 				78F100142EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -623,6 +640,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				78F500152EC4000100C636F1 /* ShareViewController.swift in Sources */,
+				78F500832EC4000100C636F1 /* ShareStaging.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -646,10 +664,12 @@
 				78F500112EC4000100C636F1 /* ShareBridge.g.swift in Sources */,
 				78F500122EC4000100C636F1 /* TunnShareBridge.swift in Sources */,
 				78F200142EC4000100C636F1 /* TunnLiveActivityManager.swift in Sources */,
-				78F100442EC4000100C636F1 /* PushAlert.swift in Sources */,
+				78F100842EC4000100C636F1 /* PushAlertModels.swift in Sources */,
+				78F100942EC4000100C636F1 /* PushAlertCrypto.swift in Sources */,
 				78F100132EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
 				78F200112EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */,
 				78F100722EC4000100C636F1 /* BrowserNavigationPolicy.swift in Sources */,
+				78F500822EC4000100C636F1 /* ShareStaging.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

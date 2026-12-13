@@ -37,22 +37,8 @@ import (
 // side-effecting ones freely.
 func saveUpSeams(t *testing.T) {
 	t.Helper()
-	runService, goos := upRunService, upGOOS
-	systemd, launchd, schtasks := upSystemdReachable, upLaunchdReachable, upSchtasksReachable
-	uid, detach := upCurrentUserID, upDetachConsole
-	exe, apply, restore, load := upExecutable, upApplyPAC, upRestorePAC, upLoadPACState
-	probe, wait, fetch := upProbe, upWaitReady, upFetchStatus
-	newHandler, signalFn := upNewProxyHandler, upRunSignal
-	openFn, headlessFn := upOpenBrowser, upIsHeadless
-	t.Cleanup(func() {
-		upRunService, upGOOS = runService, goos
-		upSystemdReachable, upLaunchdReachable, upSchtasksReachable = systemd, launchd, schtasks
-		upCurrentUserID, upDetachConsole = uid, detach
-		upExecutable, upApplyPAC, upRestorePAC, upLoadPACState = exe, apply, restore, load
-		upProbe, upWaitReady, upFetchStatus = probe, wait, fetch
-		upNewProxyHandler, upRunSignal = newHandler, signalFn
-		upOpenBrowser, upIsHeadless = openFn, headlessFn
-	})
+	snap := currentUpSeams()
+	t.Cleanup(func() { applyUpSeams(snap) })
 }
 
 func stubUpLinux(t *testing.T) *[][]string {

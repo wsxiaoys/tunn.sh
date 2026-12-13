@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -45,10 +46,15 @@ var newTransport = func(cfg dial.RelayClientConfig) dial.RelayTransport {
 func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
 	target := node + naming.TargetSuffix
 	local, remote := net.Pipe()
-	ctx, cancel := context.WithCancel(ctx)
+	// runCtx governs the long-lived dial.Run session after Dial returns; it is
+	// decoupled from the dial-scoped ctx so cancelling ctx once openNode
+	// finishes does not tear down the pooled connection. While the handshake is
+	// in flight, any failure or ctx cancellation tears down runCtx via release.
+	runCtx, runCancel := context.WithCancel(context.Background())
 	release := func() {
-		cancel()
+		runCancel()
 		_ = local.Close()
+		_ = remote.Close()
 	}
 	cfg := dial.Config{
 		Relay: d.relay, Target: target, Port: "22", Log: d.log,
@@ -60,7 +66,7 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 	}
 	dialErrCh := make(chan error, 1)
 	go func() {
-		dialErrCh <- dial.Run(ctx, cfg)
+		dialErrCh <- dial.Run(runCtx, cfg)
 		_ = local.Close()
 	}()
 
@@ -69,11 +75,9 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(d.signer)},
 		HostKeyCallback: ssh.FixedHostKey(hostKey),
 	}
-	sc, chans, reqs, err := ssh.NewClientConn(remote, target, auth)
+	cl, err := dialSSHConn(ctx, remote, target, auth)
 	if err != nil {
-		cancel()
-		_ = remote.Close()
-		_ = local.Close()
+		release()
 		select {
 		case derr := <-dialErrCh:
 			if derr != nil {
@@ -83,5 +87,61 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 		}
 		return nil, nil, err
 	}
-	return ssh.NewClient(sc, chans, reqs), release, nil
+	return cl, release, nil
+}
+
+// dialSSHConn runs ssh.NewClientConn over conn with a real handshake deadline
+// and context cancellation. ssh.ClientConfig.Timeout is only honoured by
+// ssh.Dial (for the TCP dial) and ignored by ssh.NewClientConn, so the deadline
+// must be enforced directly on conn and cleared once the handshake succeeds.
+// On any error (including deadline or cancellation), conn is closed so the
+// remote end of a net.Pipe unblocks immediately.
+func dialSSHConn(ctx context.Context, conn net.Conn, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	deadline := time.Now().Add(nodeDialTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
+
+	type result struct {
+		client *ssh.Client
+		err    error
+	}
+	resCh := make(chan result)
+	abandoned := make(chan struct{})
+	go func() {
+		sc, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+		if err != nil {
+			select {
+			case resCh <- result{err: err}:
+			case <-abandoned:
+			}
+			return
+		}
+		cl := ssh.NewClient(sc, chans, reqs)
+		select {
+		case resCh <- result{client: cl}:
+		case <-abandoned:
+			_ = cl.Close()
+		}
+	}()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			_ = conn.Close()
+			return nil, res.err
+		}
+		_ = conn.SetDeadline(time.Time{})
+		return res.client, nil
+	case <-ctx.Done():
+		close(abandoned)
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 }

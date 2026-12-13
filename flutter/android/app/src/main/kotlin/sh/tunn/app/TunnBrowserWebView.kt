@@ -18,7 +18,6 @@ import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
 import android.util.Base64
-import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -80,15 +79,6 @@ internal fun pooledReuseDecision(
     else -> PooledReuse.RECREATE
 }
 
-/**
- * One greppable line per pool transition so the pool's contract is observable
- * from logcat (`adb logcat -s TunnPool`). Transition narration only — the
- * tabId, the transition and the URL — no page content and no credentials.
- */
-private const val POOL_LOG_TAG = "TunnPool"
-
-private fun poolLog(message: String) = Log.i(POOL_LOG_TAG, message)
-
 object TunnBrowserWebView {
     const val VIEW_TYPE = "sh.tunn/browser_webview"
 
@@ -116,216 +106,6 @@ object TunnBrowserWebView {
     }
 }
 
-/** One pooled Dev Preview [WebView], keyed by the tab's stable `tabId`. */
-private class PooledEntry(
-    val tabId: String,
-    var webView: WebView,
-    var lastUrl: String? = null,
-    var hasLoadedOnce: Boolean = false,
-    var dead: Boolean = false,
-    var released: Boolean = false,
-    var owner: TunnBrowserPlatformView? = null,
-)
-
-/** What the pool hands a newly created platform view: a reused or fresh view. */
-private class PooledAcquire(
-    val entry: PooledEntry,
-    val reused: Boolean,
-    val loadUrl: String?,
-)
-
-/**
- * Process-wide keep-alive pool of parked [WebView] instances for Dev Preview
- * tabs, keyed by the stable `tabId` forwarded in `creationParams["tabId"]`.
- *
- * The pool enforces no cap and keeps no LRU order of its own: Dart owns the
- * 15-view cap and eviction policy and calls [releaseView] / [releaseAllViews]
- * over the default (unsuffixed) [TunnBrowserViewPoolHostApi] channel to
- * execute destroys.
- */
-private object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
-    private val entries = LinkedHashMap<String, PooledEntry>()
-    private var flutterApi: TunnBrowserViewPoolFlutterApi? = null
-    private val poolScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-
-    fun attach(messenger: BinaryMessenger) {
-        flutterApi = TunnBrowserViewPoolFlutterApi(binaryMessenger = messenger)
-    }
-
-    /**
-     * Hands [owner] the web view for [tabId]: the parked one when a live entry
-     * exists (zero-reload re-attach), a freshly created one when the parked
-     * entry's renderer died, or a brand-new entry when [tabId] is unknown.
-     */
-    fun acquire(
-        tabId: String,
-        context: Context,
-        owner: TunnBrowserPlatformView,
-        initialUrl: String?,
-        createWebView: () -> WebView,
-    ): PooledAcquire {
-        val existing = entries[tabId]
-        if (existing != null) {
-            val previousOwner = existing.owner
-            if (previousOwner != null && previousOwner !== owner) {
-                previousOwner.detachForHandoff()
-            }
-            if (existing.dead) {
-                teardownWebView(existing.webView)
-                val fresh = createWebView()
-                existing.webView = fresh
-                existing.dead = false
-                existing.hasLoadedOnce = false
-                existing.released = false
-                existing.owner = owner
-                val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
-                    ?: existing.lastUrl?.takeIf { it.isNotEmpty() }
-                if (!targetUrl.isNullOrEmpty()) {
-                    existing.lastUrl = targetUrl
-                }
-                poolLog("recreate tabId=$tabId reason=parked-renderer-dead")
-                return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
-            }
-            val targetUrl = initialUrl?.takeIf { it.isNotEmpty() }
-                ?: existing.lastUrl?.takeIf { it.isNotEmpty() }
-            // Guard against the async ProxyController.setProxyOverride window:
-            // if the previous view was parked or handed off before applyProxy()
-            // issued the initial load (or before a page committed), never hand
-            // back a blank WebView as-is.
-            when (
-                pooledReuseDecision(
-                    hasLoadedOnce = existing.hasLoadedOnce,
-                    hasCommittedUrl = existing.webView.url?.isNotEmpty() == true,
-                    targetUrl = targetUrl,
-                )
-            ) {
-                PooledReuse.REUSE_AS_IS -> {
-                    (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
-                    (existing.webView.context as? MutableContextWrapper)?.baseContext = context
-                    existing.owner = owner
-                    poolLog("reuseAsIs tabId=$tabId (zero reload)")
-                    return PooledAcquire(entry = existing, reused = true, loadUrl = null)
-                }
-                PooledReuse.REUSE_AND_LOAD -> {
-                    (existing.webView.parent as? ViewGroup)?.removeView(existing.webView)
-                    (existing.webView.context as? MutableContextWrapper)?.baseContext = context
-                    existing.owner = owner
-                    existing.hasLoadedOnce = false
-                    existing.lastUrl = targetUrl
-                    poolLog("reuseAndLoad tabId=$tabId url=$targetUrl")
-                    return PooledAcquire(entry = existing, reused = false, loadUrl = targetUrl)
-                }
-                PooledReuse.RECREATE -> {
-                    teardownWebView(existing.webView)
-                    val fresh = createWebView()
-                    existing.webView = fresh
-                    existing.dead = false
-                    existing.released = false
-                    existing.hasLoadedOnce = false
-                    existing.owner = owner
-                    poolLog("recreate tabId=$tabId reason=no-committed-page")
-                    return PooledAcquire(entry = existing, reused = false, loadUrl = null)
-                }
-            }
-        }
-
-        val fresh = createWebView()
-        val entry = PooledEntry(
-            tabId = tabId,
-            webView = fresh,
-            lastUrl = initialUrl,
-            owner = owner,
-        )
-        entries[tabId] = entry
-        poolLog("acquire tabId=$tabId fresh=true loadUrl=$initialUrl")
-        return PooledAcquire(entry = entry, reused = false, loadUrl = initialUrl)
-    }
-
-    fun park(entry: PooledEntry, owner: TunnBrowserPlatformView) {
-        (entry.webView.parent as? ViewGroup)?.removeView(entry.webView)
-        val currentUrl = entry.webView.url?.takeIf { it.isNotEmpty() }
-        if (currentUrl != null) {
-            entry.lastUrl = currentUrl
-        }
-        if (entry.owner === owner) {
-            entry.owner = null
-        }
-        clearListeners(entry.webView)
-        entry.webView.webViewClient = parkedLivenessClient(entry)
-        poolLog("park tabId=${entry.tabId} lastUrl=${entry.lastUrl}")
-    }
-
-    fun clearListeners(webView: WebView) {
-        webView.webChromeClient = null
-        webView.setOnLongClickListener(null)
-        webView.setFindListener(null)
-        webView.setOnScrollChangeListener(null)
-    }
-
-    fun teardownWebView(webView: WebView) {
-        clearListeners(webView)
-        webView.webViewClient = WebViewClient()
-        (webView.parent as? ViewGroup)?.removeView(webView)
-        runCatching { webView.stopLoading() }
-        runCatching { webView.destroy() }
-    }
-
-    private fun parkedLivenessClient(entry: PooledEntry): WebViewClient = object : WebViewClient() {
-        override fun onRenderProcessGone(
-            view: WebView?,
-            detail: RenderProcessGoneDetail?
-        ): Boolean {
-            if (view === entry.webView &&
-                !entry.released &&
-                entry.owner == null &&
-                entries[entry.tabId] === entry
-            ) {
-                if (!entry.dead) {
-                    entry.dead = true
-                    poolLog("dead tabId=${entry.tabId} parkedRendererGone=true")
-                    val api = flutterApi
-                    if (api != null) {
-                        poolScope.launch {
-                            runCatching { api.onViewDead(entry.tabId) }
-                        }
-                    }
-                    return@onRenderProcessGone true
-                }
-                poolLog("dead tabId=${entry.tabId} alreadyFlagged=true")
-            }
-            return true
-        }
-    }
-
-    override suspend fun releaseView(tabId: String) {
-        val entry = entries.remove(tabId) ?: return
-        entry.released = true
-        poolLog("release tabId=$tabId ownerless=${entry.owner == null}")
-        if (entry.owner == null) {
-            teardownWebView(entry.webView)
-        }
-    }
-
-    /** Drops [entry] from the pool if it is still the entry registered for its tab. */
-    fun forget(entry: PooledEntry) {
-        if (entries[entry.tabId] === entry) {
-            entries.remove(entry.tabId)
-        }
-    }
-
-    override suspend fun releaseAllViews() {
-        val snapshot = entries.values.toList()
-        entries.clear()
-        poolLog("releaseAll count=${snapshot.size}")
-        for (entry in snapshot) {
-            entry.released = true
-            if (entry.owner == null) {
-                teardownWebView(entry.webView)
-            }
-        }
-    }
-}
-
 private class TunnBrowserViewFactory(
     private val messenger: BinaryMessenger
 ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
@@ -342,7 +122,7 @@ private class TunnBrowserPlatformView(
     private val messenger: BinaryMessenger,
     private val viewId: Int,
     params: Map<String, Any?>
-) : PlatformView, TunnBrowserHostApi {
+) : PlatformView, TunnBrowserHostApi, PooledViewOwner {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { runnable -> mainHandler.post(runnable) }
@@ -459,7 +239,7 @@ private class TunnBrowserPlatformView(
      * latches `disposed`, so the [dispose] that follows leaves the adopted web
      * view completely alone.
      */
-    fun detachForHandoff() {
+    override fun detachForHandoff() {
         if (disposed) return
         disposed = true
         poolLog("detachForHandoff tabId=${poolEntry?.tabId}")

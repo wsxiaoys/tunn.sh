@@ -574,7 +574,7 @@ func disabledStun(s string) bool { return s == "" || s == "off" }
 // mapping on u so callerCandidates can advertise the stride pair.
 func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secondaries []string, timeout, v6Grace time.Duration) (stun.DualNATResult, *proto.Candidate, *proto.Candidate, error) {
 	u.setSrflxAlt(nil)
-	v4Legs, v6s, err := stun.ResolveDual(primary, secondaries, u.hasPublicIPv6())
+	v4Legs, v6s, err := stun.ResolveDual(ctx, primary, secondaries, u.hasPublicIPv6())
 	if err != nil {
 		return stun.DualNATResult{}, nil, nil, fmt.Errorf("%w: %w", errStunResolve, err)
 	}

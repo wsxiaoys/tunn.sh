@@ -104,7 +104,7 @@ Widget fittedAccessory(BuildContext context, Widget child) {
 /// 3. Optional secondary `msg` when an explicit title occupies line 1.
 /// 4. Bottom row: plain SSH-colon [AgentLocationText] on the left and a
 ///    state-appropriate trailing indicator on the right (compact chromatic pill
-///    for `blocked` / `error`, mint dot for `done`, muted dot + optional
+///    for `blocked` / `error`, muted mint dot for `done`, muted dot + optional
 ///    progress % for `working`, nothing for `idle`).
 class AgentListRow extends StatelessWidget {
   const AgentListRow({
@@ -189,7 +189,10 @@ class AgentListRow extends StatelessWidget {
     } else if (isDone) {
       trailingStatus = Tooltip(
         message: agentStatusPillLabel(agent.status),
-        child: AgentStatusDot(color: palette.success, size: 8),
+        child: AgentStatusDot(
+          color: palette.success.withValues(alpha: 0.5),
+          size: 8,
+        ),
       );
     } else if (isWorking) {
       final progress = agent.status.progress;

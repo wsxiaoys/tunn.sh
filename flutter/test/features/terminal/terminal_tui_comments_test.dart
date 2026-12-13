@@ -99,8 +99,10 @@ void main() {
       find.byType(AdaptiveTextSelectionToolbar),
     );
     expect(toolbar.buttonItems, isNotNull);
-    expect(toolbar.buttonItems!.first.label, 'Comment');
-    expect(toolbar.buttonItems![1].type, ContextMenuButtonType.copy);
+    expect(toolbar.buttonItems, hasLength(3));
+    expect(toolbar.buttonItems![0].type, ContextMenuButtonType.copy);
+    expect(toolbar.buttonItems![1].type, ContextMenuButtonType.selectAll);
+    expect(toolbar.buttonItems![2].label, 'Comment');
 
     await tester.tap(find.text('Comment'));
     await tester.pumpAndSettle();

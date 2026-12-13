@@ -37,6 +37,15 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 		if reason == netmon.ReasonIface {
 			r.resetHedgeHoldOnRoam()
 			r.clearDirectDegraded()
+			// A roam can leave the cached relay pool connection half-open: an
+			// OpenChannel on it does not fail fast, it blocks to the relay setup
+			// timeout. Retire it now, at the roam, so ProbeNow's hedged dial (which
+			// borrows the pool) opens a fresh connection instead of stalling on the
+			// pre-roam one — the same defence redialWithReason already applies to its
+			// own dial. activeRefs-aware: in-flight streams keep running.
+			if pr, ok := r.transport.(stalePoolRetirer); ok {
+				pr.RetireStalePool(r.clockNow())
+			}
 		}
 		if r.currentTier() != pathDirect {
 			r.rebindNeeded.Store(true)

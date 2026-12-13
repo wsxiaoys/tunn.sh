@@ -69,6 +69,14 @@ android {
             }
         }
     }
+
+    // Pool transitions log via android.util.Log and teardownWebView instantiates WebViewClient();
+    // return default values so plain JVM unit tests do not throw RuntimeException("Stub!").
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
+    }
 }
 
 kotlin {
@@ -86,6 +94,7 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    testImplementation("org.mockito:mockito-core:5.14.2")
 }
 
 flutter {
