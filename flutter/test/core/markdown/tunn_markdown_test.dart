@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
-import 'package:tunn_app/core/presentation/markdown/tunn_code_highlight.dart';
+import 'package:tunn_app/core/presentation/code/code_syntax_highlighter.dart';
 import 'package:tunn_app/core/presentation/markdown/tunn_markdown.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 
@@ -258,6 +258,61 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets(
+      'a fenced code block renders colourised spans for the fence language',
+      (tester) async {
+        await tester.pumpWidget(
+          _host(_md('```go\nfunc main() {\n\t// hi\n\tx := 1\n}\n```')),
+        );
+        await tester.pump();
+
+        final block = find.byType(TunnCodeBlock);
+        expect(block, findsOneWidget);
+        final richText = tester.widget<Text>(
+          find.descendant(
+            of: block,
+            matching: find.byWidgetPredicate(
+              (w) => w is Text && w.textSpan != null,
+            ),
+          ),
+        );
+        final root = richText.textSpan! as TextSpan;
+        final children = root.children!.whereType<TextSpan>().toList();
+        final joined = children.map((s) => s.text ?? '').join();
+        expect(joined, 'func main() {\n    // hi\n    x := 1\n}');
+        final styles = children.map((s) => s.style).whereType<TextStyle>().toSet();
+        expect(styles.length, greaterThanOrEqualTo(2));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('an unknown fence language renders with a single flat style', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _host(_md('```cobol\nDISPLAY "HELLO".\nSTOP RUN.\n```')),
+      );
+      await tester.pump();
+
+      final block = find.byType(TunnCodeBlock);
+      expect(block, findsOneWidget);
+      final richText = tester.widget<Text>(
+        find.descendant(
+          of: block,
+          matching: find.byWidgetPredicate(
+            (w) => w is Text && w.textSpan != null,
+          ),
+        ),
+      );
+      final root = richText.textSpan! as TextSpan;
+      final children = root.children!.whereType<TextSpan>().toList();
+      final joined = children.map((s) => s.text ?? '').join();
+      expect(joined, 'DISPLAY "HELLO".\nSTOP RUN.');
+      final styles = children.map((s) => s.style).whereType<TextStyle>().toSet();
+      expect(styles, hasLength(1));
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('a long CJK paragraph wraps without spaces', (tester) async {
       final para = '这条隧道的第四跳走加密的隧道绕开中间节点' * 6;
       await tester.pumpWidget(_host(_md('$para `ssh -W` 结束。')));
@@ -345,39 +400,15 @@ void main() {
     }, skip: !_goldenHost);
   });
 
-  group('highlightCode', () {
-    String kinds(String code, String lang) => highlightCode(code, lang)
-        .where((t) => t.kind != CodeTokenKind.plain)
-        .map((t) => '${t.kind.name}:${t.text}')
-        .join(' ');
-
-    test('round-trips the source exactly', () {
-      const src = 'func main() {\n\t// hi\n\tx := "a\\"b" + `raw`\n}\n';
-      final joined = highlightCode(src, 'go').map((t) => t.text).join();
-      expect(joined, src);
-    });
-
-    test('colours keywords, strings, numbers, comments and types', () {
-      expect(
-        kinds('final x = Foo(42, "s"); // done', 'dart'),
-        'keyword:final type:Foo number:42 string:"s" comment:// done',
-      );
-      expect(
-        kinds('def f():\n    return None  # nil', 'python'),
-        'keyword:def keyword:return literal:None comment:# nil',
-      );
-    });
-
-    test('a shell # mid-word is not a comment', () {
-      expect(kinds('echo a#b # c', 'sh'), 'keyword:echo comment:# c');
-    });
-
-    test('an unknown language only gets strings and numbers', () {
-      expect(kinds('if x == "y" then 3', 'cobol'), 'string:"y" number:3');
-    });
-
-    test('an unclosed block comment runs to the end', () {
-      expect(kinds('a /* open', 'c'), 'comment:/* open');
+  group('resolveFenceLanguage', () {
+    test('maps fence info words and aliases to registered language ids', () {
+      expect(resolveFenceLanguage('sh'), 'bash');
+      expect(resolveFenceLanguage('GOLANG'), 'go');
+      expect(resolveFenceLanguage('ts'), 'typescript');
+      expect(resolveFenceLanguage('yml'), 'yaml');
+      expect(resolveFenceLanguage('cs'), 'csharp');
+      expect(resolveFenceLanguage('cobol'), isNull);
+      expect(resolveFenceLanguage(null), isNull);
     });
   });
 }
