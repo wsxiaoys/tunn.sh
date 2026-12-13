@@ -186,11 +186,14 @@ func extractExports(dir string) ([]exportedFunc, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", otherPath, err)
 		}
-		// A file the default build excludes (a build constraint other than
-		// `cgo`) cannot contribute a shipped export — its //export directives
-		// belong to a tagged build (e.g. the test-only tunn_dart_selftest
-		// seam) and are deliberately not part of export.go's SSOT surface.
-		if excludedFromDefaultBuild(other) {
+		// A file that requires a build tag no shipped build enables (e.g. the
+		// test-only tunn_dart_selftest seam, or `ignore`) cannot contribute a
+		// shipped export — its //export directives are deliberately not part
+		// of export.go's SSOT surface. Files gated only on tags a shipped
+		// build *does* enable (cgo, GOOS/GOARCH such as darwin/ios/android,
+		// release tags) stay in scope, so a stray //export in one still trips
+		// the guard below.
+		if excludedFromShippedBuilds(other) {
 			continue
 		}
 		for _, cg := range other.Comments {
@@ -211,11 +214,23 @@ func extractExports(dir string) ([]exportedFunc, error) {
 	return exports, nil
 }
 
-// excludedFromDefaultBuild reports whether f carries a //go:build constraint the
-// default (untagged, cgo-enabled) build does not satisfy, so its //export
-// directives cannot be part of the shipped export surface.
-func excludedFromDefaultBuild(f *ast.File) bool {
+// excludedFromShippedBuilds reports whether f carries a //go:build constraint
+// that no shipped build satisfies, so its //export directives cannot be part
+// of the shipped export surface.
+//
+// The shipped libtunn builds (the macOS dylib, iOS, Android and the desktop
+// shared libraries) all enable cgo and cover the normal GOOS/GOARCH matrix, so
+// only a constraint demanding an *explicit* opt-in tag — the test-only
+// tunn_dart_selftest seam, or `ignore` — puts a file out of scope. A stray
+// //export in a file gated on cgo or a platform tag (darwin, ios, android,
+// linux, arm64, …) is therefore still rejected by the caller's guard.
+func excludedFromShippedBuilds(f *ast.File) bool {
+	// Build constraints are only valid before the package clause; a later
+	// //go:build line is an ordinary comment and must not be honoured.
 	for _, cg := range f.Comments {
+		if cg.Pos() >= f.Package {
+			break
+		}
 		for _, c := range cg.List {
 			if !strings.HasPrefix(c.Text, "//go:build ") {
 				continue
@@ -224,7 +239,12 @@ func excludedFromDefaultBuild(f *ast.File) bool {
 			if err != nil {
 				return false
 			}
-			return !expr.Eval(func(tag string) bool { return tag == "cgo" })
+			// "Satisfied" means a shipped build could enable the tag. Every
+			// tag qualifies except the ones that only ever gate non-shipped
+			// builds.
+			return !expr.Eval(func(tag string) bool {
+				return tag != "tunn_dart_selftest" && tag != "ignore"
+			})
 		}
 	}
 	return false
