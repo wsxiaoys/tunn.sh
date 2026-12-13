@@ -203,10 +203,12 @@ func (r *runner) upgradeBackoff(idx int) time.Duration {
 
 // acceptUpgrade is the speed-selection policy: never switch to a path slower
 // than the one the session is on now (the live transport's 1-RTT sample). A
-// direct LAN/WAN path is preferred unless it is dramatically slower; a peer
-// relay is preferred only when it is at least as fast as the current path
-// (within a small margin). With no current RTT sample yet, any answer is
-// accepted (a direct/peer-relay path is generally preferable).
+// direct LAN/WAN path is preferred unless it is dramatically slower or would
+// land at/above DirectDegradeHardRTT while the current path is healthy (below
+// DirectDegradeHardRTT); a peer relay is preferred only when it is at least as
+// fast as the current path (within a small margin). With no current RTT sample
+// yet, any answer is accepted (a direct/peer-relay path is generally
+// preferable).
 func acceptUpgrade(kind string, candRTT, curRTT time.Duration, haveCur bool) bool {
 	if !haveCur {
 		return true
@@ -215,6 +217,9 @@ func acceptUpgrade(kind string, candRTT, curRTT time.Duration, haveCur bool) boo
 	case "peer-relay":
 		return candRTT <= curRTT+PeerRelayRTTMargin
 	default: // direct, direct-wan
+		if candRTT >= DirectDegradeHardRTT && curRTT < DirectDegradeHardRTT {
+			return false
+		}
 		return candRTT <= curRTT*2+DirectRTTMargin
 	}
 }
@@ -429,12 +434,38 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = rem
 			continue
 		}
+		// Sample the live path's RTT before racing so slow direct/direct-wan
+		// probes that would fail acceptUpgrade can be discarded in-race without
+		// canceling an in-flight peer-relay attempt.
+		curRTT, haveCur := cl.LastRTT()
+		if !haveCur {
+			sctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
+			curRTT, haveCur = cl.SampleRTT(sctx)
+			cancel()
+		}
+		if !cl.Connected() {
+			backoff = 0
+			delay = r.upgradeCooldown()
+			continue
+		}
+		var acceptDirect func(*winner) bool
+		if haveCur {
+			acceptDirect = func(w *winner) bool {
+				if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, haveCur) {
+					return false
+				}
+				if _, isDeg := r.directDegradedState(); isDeg && w.rtt >= DirectDegradeHardRTT {
+					return false
+				}
+				return true
+			}
+		}
 		// On the relay, race direct + peer-relay; on a peer relay, race direct
 		// + peer-relay too — a laterally faster peer relay (mostly, e.g., a
 		// nearer room relay than the one first-finisher racing picked) can now
 		// take over, gated by the hysteresis margin in acceptUpgradeForTier so
 		// two comparable relays never trade the session back and forth.
-		w, err := r.probeUpgrade(ctx, tier == pathRelay || tier == pathPeerRelay)
+		w, err := r.probeUpgradeOpts(ctx, tier == pathRelay || tier == pathPeerRelay, acceptDirect)
 		if !cl.Connected() {
 			if w != nil && w.rw != nil {
 				_ = w.rw.Close()
@@ -450,8 +481,12 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		}
 		// The live path's RTT is the current transport's end-to-end sample,
 		// whatever tier it rides, so a candidate is always compared against
-		// the path the session actually has now.
-		curRTT, ok := cl.LastRTT()
+		// the path the session actually has now. Refresh if we did not have a
+		// sample before the race.
+		ok := haveCur
+		if !ok {
+			curRTT, ok = cl.LastRTT()
+		}
 		if !ok {
 			sctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
 			curRTT, ok = cl.SampleRTT(sctx)
@@ -577,6 +612,10 @@ func (r *runner) cancelUpgradeProbe() {
 // lateral relay cannot starve a slower reachable direct upgrade). It holds
 // raceMu so it never shares the reconnect race's one-shot state.
 func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner, error) {
+	return r.probeUpgradeOpts(ctx, allowPeerRelay, nil)
+}
+
+func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
 	pctx, cleanup := r.beginUpgradeProbe(ctx)
 	defer cleanup()
 	if r.detachAt.Load() != 0 {
@@ -628,5 +667,11 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 	}
 	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
 	defer cancel()
-	return r.raceMode(rctx, p, false, allowPeerRelay, tier == pathRelay)
+	w, _, err := r.runRace(rctx, p, raceOpts{
+		allowRelay:     false,
+		allowPeerRelay: allowPeerRelay,
+		eagerPeerRelay: tier == pathRelay,
+		acceptDirect:   acceptDirect,
+	})
+	return w, err
 }

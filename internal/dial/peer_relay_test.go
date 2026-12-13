@@ -403,3 +403,40 @@ func TestPeerRelayWarmTicketFailsOverWhenR1TargetUnbound(t *testing.T) {
 		t.Fatalf("echo = %q; want %q", out.String(), "failover-ok\n")
 	}
 }
+
+// TestResolvePeerRelayGrantsFullWindowAfterSignaling verifies that
+// resolvePeerRelay computes the hold deadline after signaling returns with
+// offers, so holdPeerRelay grants dialPeerRelays the full peerRelayWindow
+// rather than peerRelayWindow minus the signaling RTT.
+func TestResolvePeerRelayGrantsFullWindowAfterSignaling(t *testing.T) {
+	t.Parallel()
+	const (
+		window      = 200 * time.Millisecond
+		signalDelay = 100 * time.Millisecond
+	)
+	r := &runner{cfg: Config{Target: "x", PeerRelayWindow: window, Log: io.Discard}}
+	prCh := make(chan peerRelayResp, 1)
+	go func() {
+		time.Sleep(signalDelay)
+		prCh <- peerRelayResp{
+			resp: proto.RelayResp{
+				OK:     true,
+				Relays: []proto.RelayOffer{{Name: "r1", VNI: 1, Token: "t"}},
+			},
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh)
+	if !ok || len(offers) != 1 {
+		t.Fatalf("resolvePeerRelay = (%d offers, ok=%v), want (1, true)", len(offers), ok)
+	}
+	holdStart := time.Now()
+	r.holdPeerRelay(ctx, deadline)
+	held := time.Since(holdStart)
+	// Without the fix, held would be ~window - signalDelay (~100ms).
+	if held < 170*time.Millisecond {
+		t.Fatalf("holdPeerRelay waited %s after signaling, want full peerRelayWindow (~%s)", held, window)
+	}
+}
