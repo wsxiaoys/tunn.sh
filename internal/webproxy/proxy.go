@@ -11,6 +11,7 @@ package webproxy
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"html"
@@ -26,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
 )
 
@@ -48,6 +50,14 @@ type Config struct {
 	IdleTimeout time.Duration
 	// Log receives diagnostic lines; nil discards them.
 	Log io.Writer
+	// RewriteRules sets initial Host-header rewrite rules ("*" or canonical
+	// <node>.tunn:<port> -> bool). May be updated at runtime via SetRewriteRules.
+	RewriteRules map[string]bool
+	// OnHostRejected is an optional hook invoked when a top-level browser
+	// document GET receives a dev-server Host-header rejection while rewrite is
+	// off with no explicit per-origin rule. Returning a non-empty URL attaches
+	// a delayed Refresh header redirecting the browser to that URL.
+	OnHostRejected func(HostRejection) string
 
 	// spawn overrides the backend spawner; tests set it to run without ssh.
 	spawn spawnFunc
@@ -63,6 +73,12 @@ type Handler struct {
 	logw    io.Writer
 	next    http.Handler
 	enabled atomic.Bool
+
+	rewriteMu    sync.RWMutex
+	rewriteRules map[string]bool
+
+	recentMu sync.Mutex
+	recent   []RecentOrigin
 
 	closeOnce sync.Once
 }
@@ -93,10 +109,11 @@ func NewHandler(cfg Config, next http.Handler) (*Handler, error) {
 	}
 
 	h := &Handler{
-		cfg:  cfg,
-		addr: addr,
-		logw: logw,
-		next: next,
+		cfg:          cfg,
+		addr:         addr,
+		logw:         logw,
+		next:         next,
+		rewriteRules: normalizeRewriteRules(cfg.RewriteRules),
 	}
 	h.enabled.Store(true)
 	spawn := cfg.spawn
@@ -279,12 +296,20 @@ func (h *Handler) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	origHost := t.node + naming.TargetSuffix
+	portStr := strconv.Itoa(t.port)
+	originKey := origHost + ":" + portStr
+	rewrite, explicit := h.shouldRewrite(origHost, t.port)
+
 	outreq := r.Clone(r.Context())
 	outreq.RequestURI = ""
 	outreq.URL.Scheme = "http"
-	outreq.URL.Host = net.JoinHostPort("127.0.0.1", strconv.Itoa(t.port))
+	outreq.URL.Host = net.JoinHostPort("127.0.0.1", portStr)
 	outreq.Header = r.Header.Clone()
 	stripHopByHop(outreq.Header)
+	if rewrite {
+		httprewrite.RewriteRequestHeaders(outreq, origHost, portStr)
+	}
 
 	if err := outreq.Write(conn); err != nil {
 		h.writeBadGateway(w, r, t, &DialError{Node: t.node, Err: err})
@@ -297,10 +322,38 @@ func (h *Handler) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	h.recordRecentOrigin(originKey, resp.StatusCode)
+
+	if rewrite {
+		httprewrite.RewriteResponseHeaders(resp, origHost, portStr)
+	}
 	stripHopByHop(resp.Header)
 	copyHeader(w.Header(), resp.Header)
+	if rewrite {
+		w.Header().Set("X-Tunn-Rewrite-Host", httprewrite.LocalhostHeader(portStr))
+	}
+
+	var body io.Reader = resp.Body
+	if !rewrite && !explicit && h.cfg.OnHostRejected != nil &&
+		isTopLevelDocNav(r) && isSniffableRejectionResponse(resp) {
+		sniffed, _ := io.ReadAll(io.LimitReader(resp.Body, hostRejectionSniffLimit))
+		body = io.MultiReader(bytes.NewReader(sniffed), resp.Body)
+		if matchesHostRejectionBody(sniffed) {
+			origURL := "http://" + httprewrite.OrigHostHeader(origHost, portStr) + r.URL.RequestURI()
+			if promptURL := h.cfg.OnHostRejected(HostRejection{
+				Origin:  originKey,
+				URL:     origURL,
+				Status:  resp.StatusCode,
+				Snippet: extractRejectionSnippet(sniffed),
+			}); promptURL != "" {
+				w.Header().Set("Refresh", "3; url="+promptURL)
+				w.Header().Set("Cache-Control", "no-store")
+			}
+		}
+	}
+
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = io.Copy(w, body)
 }
 
 // handleUpgrade tunnels a WebSocket / upgrade request bidirectionally so the
@@ -325,7 +378,17 @@ func (h *Handler) handleUpgrade(w http.ResponseWriter, r *http.Request, t target
 	}
 	defer client.Close()
 
-	if err := writeUpgradeRequest(conn, r); err != nil {
+	outreq := r
+	origHost := t.node + naming.TargetSuffix
+	if rewrite, _ := h.shouldRewrite(origHost, t.port); rewrite {
+		cp := r.Clone(r.Context())
+		cp.Host = hostHeader(r)
+		cp.Header = r.Header.Clone()
+		httprewrite.RewriteRequestHeaders(cp, origHost, strconv.Itoa(t.port))
+		outreq = cp
+	}
+
+	if err := writeUpgradeRequest(conn, outreq); err != nil {
 		h.logf("webproxy: write upgrade request: %v", err)
 		return
 	}

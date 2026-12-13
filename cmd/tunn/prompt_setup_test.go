@@ -3,6 +3,7 @@
 package main
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -64,7 +65,7 @@ func sendSetupMsg(t *testing.T, m setupModel, msg tea.Msg) (setupModel, tea.Cmd)
 func TestSetupModelDefaultsAndToggle(t *testing.T) {
 	t.Parallel()
 	m := newSetupModel(prefs.Default(), true, setupContext{})
-	if got := m.prefs(); got != prefs.Default() {
+	if got := m.prefs(); !reflect.DeepEqual(got, prefs.Default()) {
 		t.Fatalf("initial prefs = %+v, want Default()", got)
 	}
 	// Toggle SSH config off, move down to Coding agent skill, toggle off, confirm.
@@ -73,7 +74,7 @@ func TestSetupModelDefaultsAndToggle(t *testing.T) {
 		t.Fatalf("enter should quit uncancelled: cmd=%v cancelled=%v", cmd, m.cancelled)
 	}
 	want := prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: true}
-	if got := m.prefs(); got != want {
+	if got := m.prefs(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("prefs = %+v, want %+v", got, want)
 	}
 }
@@ -82,31 +83,55 @@ func TestSetupModelPrepopulatesFromSavedPrefs(t *testing.T) {
 	t.Parallel()
 	saved := prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: false}
 	m := newSetupModel(saved, false, setupContext{})
-	if got := m.prefs(); got != saved {
+	if got := m.prefs(); !reflect.DeepEqual(got, saved) {
 		t.Fatalf("initial prefs = %+v, want %+v", got, saved)
 	}
 	// Navigate up (wraps to Auto-update) and toggle it on.
 	m, _ = pressSetup(t, m, "up", "space")
 	want := prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: true}
-	if got := m.prefs(); got != want {
+	if got := m.prefs(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("after wrap+toggle: %+v, want %+v", got, want)
 	}
 }
 
-func TestSetupModelPreservesSSH443(t *testing.T) {
+func TestSetupModelPreservesSSH443AndWeb(t *testing.T) {
 	t.Parallel()
-	saved := prefs.Prefs{SSHConfig: true, Skill: true, AutoUpdate: true, SSH443: true}
+	saved := prefs.Prefs{
+		SSHConfig:  true,
+		Skill:      true,
+		AutoUpdate: true,
+		SSH443:     true,
+		Web: prefs.WebPrefs{
+			Enabled: true,
+			Rewrite: map[string]bool{
+				"*":                true,
+				"laptop.tunn:5173": false,
+			},
+		},
+	}
 	m := newSetupModel(saved, false, setupContext{})
 	if len(m.items) != 3 {
-		t.Fatalf("items len = %d, want 3 (ssh_443 must not add a checklist item)", len(m.items))
+		t.Fatalf("items len = %d, want 3 (ssh_443/web must not add checklist items)", len(m.items))
 	}
-	// Toggle one checklist item and confirm; SSH443 must remain true.
+	// Toggle one checklist item and confirm; SSH443 and Web must remain intact.
 	m, cmd := pressSetup(t, m, "space", "enter")
 	if cmd == nil || m.cancelled {
 		t.Fatalf("enter should quit uncancelled: cmd=%v cancelled=%v", cmd, m.cancelled)
 	}
-	want := prefs.Prefs{SSHConfig: false, Skill: true, AutoUpdate: true, SSH443: true}
-	if got := m.prefs(); got != want {
+	want := prefs.Prefs{
+		SSHConfig:  false,
+		Skill:      true,
+		AutoUpdate: true,
+		SSH443:     true,
+		Web: prefs.WebPrefs{
+			Enabled: true,
+			Rewrite: map[string]bool{
+				"*":                true,
+				"laptop.tunn:5173": false,
+			},
+		},
+	}
+	if got := m.prefs(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("prefs() = %+v, want %+v", got, want)
 	}
 }

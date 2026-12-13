@@ -7,20 +7,83 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"tunn.sh/internal/httprewrite"
 )
 
 // FileName is the preferences file stored inside DataDir.
 const FileName = "prefs.json"
 
+// RewriteWildcard is the map key in WebPrefs.Rewrite representing the global
+// default for all HTTP <node>.tunn:<port> origins without an explicit override.
+const RewriteWildcard = "*"
+
+// WebPrefs stores persistent browser-proxy preferences.
+type WebPrefs struct {
+	Enabled bool            `json:"enabled,omitempty"`
+	Rewrite map[string]bool `json:"rewrite,omitempty"`
+}
+
+// Clone returns a deep copy of w so mutating Rewrite does not alias the source.
+func (w WebPrefs) Clone() WebPrefs {
+	out := WebPrefs{Enabled: w.Enabled}
+	if len(w.Rewrite) > 0 {
+		out.Rewrite = maps.Clone(w.Rewrite)
+	}
+	return out
+}
+
+// RewriteFor reports whether Host-header rewriting is enabled for origin and
+// whether an explicit per-origin rule matched (as opposed to the "*" wildcard
+// or implicit false default). Only valid <node>.tunn[:port] origins can match.
+func (w WebPrefs) RewriteFor(origin string) (enabled bool, explicit bool) {
+	norm := httprewrite.NormalizeOrigin(origin)
+	if norm == "" {
+		return false, false
+	}
+	if v, ok := w.Rewrite[norm]; ok {
+		return v, true
+	}
+	if v, ok := w.Rewrite[RewriteWildcard]; ok {
+		return v, false
+	}
+	return false, false
+}
+
+// NormalizeRewrite keeps "*" and valid normalized <node>.tunn:<port> keys,
+// dropping invalid entries. Returns nil when empty.
+func NormalizeRewrite(rules map[string]bool) map[string]bool {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(rules))
+	for k, v := range rules {
+		if strings.TrimSpace(k) == RewriteWildcard {
+			out[RewriteWildcard] = v
+			continue
+		}
+		if norm := httprewrite.NormalizeOrigin(k); norm != "" {
+			out[norm] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // Prefs records what tunn.sh is allowed to manage on this machine and
 // persistent connection preferences.
 type Prefs struct {
-	SSHConfig  bool `json:"ssh_config"`
-	Skill      bool `json:"skill"`
-	AutoUpdate bool `json:"auto_update"`
-	SSH443     bool `json:"ssh_443,omitempty"`
+	SSHConfig  bool     `json:"ssh_config"`
+	Skill      bool     `json:"skill"`
+	AutoUpdate bool     `json:"auto_update"`
+	SSH443     bool     `json:"ssh_443,omitempty"`
+	Web        WebPrefs `json:"web,omitempty"`
 }
 
 // Default returns the default preferences (setup items enabled, SSH443 false).
@@ -56,6 +119,7 @@ func Load(dataDir string) (Prefs, error) {
 	if err := json.Unmarshal(b, &p); err != nil {
 		return Default(), err
 	}
+	p.Web.Rewrite = NormalizeRewrite(p.Web.Rewrite)
 	return p, nil
 }
 
@@ -68,6 +132,7 @@ func Save(dataDir string, p Prefs) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return err
 	}
+	p.Web.Rewrite = NormalizeRewrite(p.Web.Rewrite)
 	b, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return err

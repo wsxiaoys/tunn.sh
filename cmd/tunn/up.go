@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,6 +30,8 @@ import (
 
 	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
@@ -67,6 +72,10 @@ const (
 	// `GET /v1/logs`.
 	upLogRingCap      = 1000
 	upDefaultLogLines = 200
+
+	// Short-lived in-memory Host-rejection prompt bounds.
+	rewritePromptTTL  = 5 * time.Minute
+	maxRewritePrompts = 32
 )
 
 // upDefaultPort is the loopback port the device runtime listens on by default.
@@ -129,10 +138,10 @@ type upDaemonConfig struct {
 	OnReady    func(string) // optional callback invoked with the bound host:port once listening
 }
 
-// upState is the persistent device runtime state stored in $TUNN_STATE/up.json.
+// upState is the runtime port-discovery file stored in $TUNN_STATE/up.json.
+// Persistent browser-proxy settings live in $TUNN_DATA/prefs.json.
 type upState struct {
-	Port       int  `json:"port"`
-	WebEnabled bool `json:"web_enabled"`
+	Port int `json:"port"`
 }
 
 // upPACStatePath is the file sysproxy records its changes in. The filename
@@ -391,12 +400,11 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	actualAddr := ln.Addr().String()
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 
-	// Load persisted web_enabled state (false on first run).
-	initialWebEnabled := false
-	if st, ok, err := loadUpState(upStatePath()); err == nil && ok {
-		initialWebEnabled = st.WebEnabled
-	}
-	_ = saveUpState(upStatePath(), upState{Port: actualPort, WebEnabled: initialWebEnabled})
+	// Load persisted browser-proxy preferences from prefs.json.
+	initialPrefs, _ := prefs.Load(env.DataDir())
+	initialWebEnabled := initialPrefs.Web.Enabled
+	initialRewrite := initialPrefs.Web.Rewrite
+	_ = saveUpState(upStatePath(), upState{Port: actualPort})
 
 	rt := &upRuntime{
 		addr:       actualAddr,
@@ -407,6 +415,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		ring:       ring,
 		logw:       logWriter,
 		webEnabled: initialWebEnabled,
+		prompts:    make(map[string]rewritePrompt),
 		shutdownCh: make(chan struct{}),
 	}
 	if rt.logPath == "" {
@@ -417,8 +426,10 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	secured := localSecurityMiddleware(actualPort, localMux)
 
 	proxyHandler, err := upNewProxyHandler(webproxy.Config{
-		Addr: actualAddr,
-		Log:  logWriter,
+		Addr:           actualAddr,
+		Log:            logWriter,
+		RewriteRules:   initialRewrite,
+		OnHostRejected: rt.recordRewritePrompt,
 	}, secured)
 	if err != nil {
 		_ = ln.Close()
@@ -514,6 +525,15 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 
 // ── LocalAPI & embedded UI ──────────────────────────────────────────────────
 
+type rewritePrompt struct {
+	ID        string `json:"id"`
+	Origin    string `json:"origin"`
+	URL       string `json:"url"`
+	Status    int    `json:"status"`
+	Snippet   string `json:"snippet,omitempty"`
+	createdAt time.Time
+}
+
 type upRuntime struct {
 	addr       string
 	port       int
@@ -528,6 +548,9 @@ type upRuntime struct {
 	webMu      sync.Mutex
 	webEnabled bool
 	pacResult  sysproxy.ApplyResult
+
+	promptMu sync.Mutex
+	prompts  map[string]rewritePrompt
 }
 
 func (rt *upRuntime) pacURL() string {
@@ -542,6 +565,8 @@ func (rt *upRuntime) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/status", rt.handleStatus)
 	mux.HandleFunc("/v1/web", rt.handleWeb)
+	mux.HandleFunc("/v1/web/rewrite", rt.handleWebRewrite)
+	mux.HandleFunc("/v1/web/rewrite-prompt", rt.handleWebRewritePrompt)
 	mux.HandleFunc("/v1/logs", rt.handleLogs)
 
 	sub, err := fs.Sub(uiFS, "ui")
@@ -665,7 +690,9 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		rt.proxy.SetEnabled(true)
 		rt.webEnabled = true
 		rt.pacResult = res
-		_ = saveUpState(upStatePath(), upState{Port: rt.port, WebEnabled: true})
+		if err := updateWebEnabledPref(true); err != nil {
+			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
+		}
 		resp.Applied = res.Applied
 		resp.Conflicts = res.Conflicts
 		resp.Unsupported = res.Unsupported
@@ -691,7 +718,9 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		rt.proxy.SetEnabled(false)
 		rt.webEnabled = false
 		rt.pacResult = sysproxy.ApplyResult{}
-		_ = saveUpState(upStatePath(), upState{Port: rt.port, WebEnabled: false})
+		if err := updateWebEnabledPref(false); err != nil {
+			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
+		}
 		resp.PACState = "off"
 		resp.Restored = restored
 		resp.Skipped = skipped
@@ -702,6 +731,193 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(&resp)
+}
+
+func updateWebEnabledPref(enabled bool) error {
+	dataDir := env.DataDir()
+	p, err := prefs.Load(dataDir)
+	if err != nil {
+		return err
+	}
+	p.Web.Enabled = enabled
+	return prefs.Save(dataDir, p)
+}
+
+type webRewriteReq struct {
+	Default *bool  `json:"default,omitempty"`
+	Origin  string `json:"origin,omitempty"`
+	Enabled *bool  `json:"enabled,omitempty"`
+	Remove  bool   `json:"remove,omitempty"`
+}
+
+type webRewriteResp struct {
+	Rewrite map[string]bool `json:"rewrite"`
+}
+
+func (rt *upRuntime) handleWebRewrite(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req webRewriteReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.Default == nil && strings.TrimSpace(req.Origin) == "" {
+		writeJSONError(w, http.StatusBadRequest, "expected \"default\" and/or \"origin\"")
+		return
+	}
+	var normOrigin string
+	if strings.TrimSpace(req.Origin) != "" {
+		normOrigin = httprewrite.NormalizeOrigin(req.Origin)
+		if normOrigin == "" {
+			writeJSONError(w, http.StatusBadRequest, "invalid origin: expected <node>.tunn[:port]")
+			return
+		}
+		if !req.Remove && req.Enabled == nil {
+			writeJSONError(w, http.StatusBadRequest, "expected \"enabled\" or \"remove\" for origin")
+			return
+		}
+	}
+
+	rt.webMu.Lock()
+	defer rt.webMu.Unlock()
+
+	select {
+	case <-rt.shutdownCh:
+		writeJSONError(w, http.StatusServiceUnavailable, "shutting down")
+		return
+	default:
+	}
+
+	dataDir := env.DataDir()
+	p, err := prefs.Load(dataDir)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("load prefs: %v", err))
+		return
+	}
+	rules := maps.Clone(p.Web.Rewrite)
+	if rules == nil {
+		rules = make(map[string]bool)
+	}
+	if req.Default != nil {
+		if *req.Default {
+			rules[prefs.RewriteWildcard] = true
+		} else {
+			delete(rules, prefs.RewriteWildcard)
+		}
+	}
+	if normOrigin != "" {
+		if req.Remove {
+			delete(rules, normOrigin)
+		} else {
+			rules[normOrigin] = *req.Enabled
+		}
+	}
+	p.Web.Rewrite = prefs.NormalizeRewrite(rules)
+	if err := prefs.Save(dataDir, p); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", err))
+		return
+	}
+	rt.proxy.SetRewriteRules(p.Web.Rewrite)
+
+	out := p.Web.Rewrite
+	if out == nil {
+		out = map[string]bool{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(webRewriteResp{Rewrite: out})
+}
+
+func validTunnHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.User != nil || u.Host == "" {
+		return false
+	}
+	return httprewrite.NormalizeOrigin(u.Host) != ""
+}
+
+func (rt *upRuntime) recordRewritePrompt(hr webproxy.HostRejection) string {
+	normOrigin := httprewrite.NormalizeOrigin(hr.Origin)
+	if normOrigin == "" || !validTunnHTTPURL(hr.URL) {
+		return ""
+	}
+	var rawID [16]byte
+	if _, err := rand.Read(rawID[:]); err != nil {
+		return ""
+	}
+	id := hex.EncodeToString(rawID[:])
+	now := time.Now()
+
+	rt.promptMu.Lock()
+	defer rt.promptMu.Unlock()
+	if rt.prompts == nil {
+		rt.prompts = make(map[string]rewritePrompt)
+	}
+	// Prune expired entries.
+	for k, p := range rt.prompts {
+		if now.Sub(p.createdAt) > rewritePromptTTL {
+			delete(rt.prompts, k)
+		}
+	}
+	// Evict oldest if at capacity.
+	for len(rt.prompts) >= maxRewritePrompts {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, p := range rt.prompts {
+			if oldestKey == "" || p.createdAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = p.createdAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(rt.prompts, oldestKey)
+	}
+	rt.prompts[id] = rewritePrompt{
+		ID:        id,
+		Origin:    normOrigin,
+		URL:       hr.URL,
+		Status:    hr.Status,
+		Snippet:   hr.Snippet,
+		createdAt: now,
+	}
+	return rt.panelURL() + "?rewrite_prompt=" + id
+}
+
+func (rt *upRuntime) handleWebRewritePrompt(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusNotFound, "prompt not found")
+		return
+	}
+	now := time.Now()
+	rt.promptMu.Lock()
+	p, ok := rt.prompts[id]
+	if ok && now.Sub(p.createdAt) > rewritePromptTTL {
+		delete(rt.prompts, id)
+		ok = false
+	}
+	rt.promptMu.Unlock()
+
+	if !ok || !validTunnHTTPURL(p.URL) {
+		writeJSONError(w, http.StatusNotFound, "prompt not found or expired")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(p)
 }
 
 func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -799,6 +1015,23 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 	ds.WebEnabled = rt.webEnabled
 	res := rt.pacResult
 	rt.webMu.Unlock()
+
+	if rt.proxy != nil {
+		rules := rt.proxy.RewriteRules()
+		ds.Rewrite = rules
+		wp := prefs.WebPrefs{Rewrite: rules}
+		if recents := rt.proxy.RecentOrigins(); len(recents) > 0 {
+			ds.RecentOrigins = make([]recentOriginStatus, 0, len(recents))
+			for _, ro := range recents {
+				enabled, _ := wp.RewriteFor(ro.Origin)
+				ds.RecentOrigins = append(ds.RecentOrigins, recentOriginStatus{
+					Origin:         ro.Origin,
+					LastStatus:     ro.LastStatus,
+					RewriteEnabled: enabled,
+				})
+			}
+		}
+	}
 
 	if ds.WebEnabled {
 		ds.Applied = res.Applied
@@ -1146,25 +1379,33 @@ func detectInstalledUpService() (installed bool, mode, unitPath string) {
 	return false, "none", ""
 }
 
+type recentOriginStatus struct {
+	Origin         string `json:"origin"`
+	LastStatus     int    `json:"last_status"`
+	RewriteEnabled bool   `json:"rewrite_enabled"`
+}
+
 // deviceStatus is the caller-side `tunn up` device section of statusReport,
 // shared between `GET /v1/status` and `tunn status --json`.
 type deviceStatus struct {
-	Installed         bool                `json:"installed"`
-	Running           bool                `json:"running"`
-	Mode              string              `json:"mode"`
-	UnitPath          string              `json:"unit_path,omitempty"`
-	Listen            string              `json:"listen,omitempty"`
-	PanelURL          string              `json:"panel_url,omitempty"`
-	Relay             string              `json:"relay,omitempty"`
-	LogPath           string              `json:"log_path"`
-	WebEnabled        bool                `json:"web_enabled"`
-	PAC               string              `json:"pac,omitempty"`
-	PACState          string              `json:"pac_state"`
-	Applied           []string            `json:"applied,omitempty"`
-	Conflicts         []sysproxy.Conflict `json:"conflicts,omitempty"`
-	Unsupported       bool                `json:"unsupported,omitempty"`
-	UnsupportedReason string              `json:"unsupported_reason,omitempty"`
-	Rules             string              `json:"rules,omitempty"`
+	Installed         bool                 `json:"installed"`
+	Running           bool                 `json:"running"`
+	Mode              string               `json:"mode"`
+	UnitPath          string               `json:"unit_path,omitempty"`
+	Listen            string               `json:"listen,omitempty"`
+	PanelURL          string               `json:"panel_url,omitempty"`
+	Relay             string               `json:"relay,omitempty"`
+	LogPath           string               `json:"log_path"`
+	WebEnabled        bool                 `json:"web_enabled"`
+	Rewrite           map[string]bool      `json:"rewrite,omitempty"`
+	RecentOrigins     []recentOriginStatus `json:"recent_origins,omitempty"`
+	PAC               string               `json:"pac,omitempty"`
+	PACState          string               `json:"pac_state"`
+	Applied           []string             `json:"applied,omitempty"`
+	Conflicts         []sysproxy.Conflict  `json:"conflicts,omitempty"`
+	Unsupported       bool                 `json:"unsupported,omitempty"`
+	UnsupportedReason string               `json:"unsupported_reason,omitempty"`
+	Rules             string               `json:"rules,omitempty"`
 }
 
 // localDeviceStatus builds the read-only deviceStatus when `tunn _up` is not
@@ -1183,8 +1424,9 @@ func localDeviceStatus() deviceStatus {
 		PAC:       "http://" + listen + webproxy.PACPath,
 		PACState:  "off",
 	}
-	if st, ok, err := loadUpState(upStatePath()); err == nil && ok {
-		ds.WebEnabled = st.WebEnabled
+	if p, err := prefs.Load(env.DataDir()); err == nil {
+		ds.WebEnabled = p.Web.Enabled
+		ds.Rewrite = p.Web.Rewrite
 	}
 	if pst, ok, err := upLoadPACState(upPACStatePath()); err == nil && ok {
 		ds.PACState = "active"

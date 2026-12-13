@@ -96,7 +96,8 @@ func claudeDirExists() bool {
 
 type setupModel struct {
 	items     []setupItem
-	ssh443    bool // preserved from initial prefs; not a checklist item
+	ssh443    bool           // preserved from initial prefs; not a checklist item
+	web       prefs.WebPrefs // preserved from initial prefs; not a checklist item
 	ctx       setupContext
 	cursor    int
 	cancelled bool
@@ -117,6 +118,7 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 	}
 	m := setupModel{
 		ssh443: initial.SSH443,
+		web:    initial.Web.Clone(),
 		ctx:    ctx,
 		width:  defaultTermWidth,
 		height: defaultTermHeight,
@@ -156,6 +158,7 @@ func (m setupModel) prefs() prefs.Prefs {
 		Skill:      m.items[1].checked,
 		AutoUpdate: m.items[2].checked,
 		SSH443:     m.ssh443,
+		Web:        m.web.Clone(),
 	}
 }
 

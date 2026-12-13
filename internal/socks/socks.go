@@ -38,6 +38,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/dial"
+	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
 )
 
@@ -237,7 +238,7 @@ func (s *Server) UpdateNodes(nodes []NodeEntry) {
 func (s *Server) SetRewriteHosts(origins []string) {
 	next := make(map[string]struct{}, len(origins))
 	for _, raw := range origins {
-		if key := normalizeRewriteOrigin(raw); key != "" {
+		if key := httprewrite.NormalizeOrigin(raw); key != "" {
 			next[key] = struct{}{}
 		}
 	}

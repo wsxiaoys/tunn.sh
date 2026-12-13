@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"tunn.sh/internal/httprewrite"
 )
 
 // bufConn pairs a net.Conn with a bufio.Reader that has already peeked or
@@ -131,7 +133,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	req.Header.Del("Proxy-Authorization")
 	req.Header.Del("Proxy-Connection")
 	if rewrite {
-		rewriteRequestHeaders(req, normHost, port)
+		httprewrite.RewriteRequestHeaders(req, normHost, port)
 	}
 	if !upgrade {
 		req.Header.Set("Connection", "close")
@@ -150,7 +152,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		return
 	}
 	if rewrite {
-		rewriteResponseHeaders(resp, normHost, port)
+		httprewrite.RewriteResponseHeaders(resp, normHost, port)
 	}
 
 	if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {

@@ -3,6 +3,7 @@ package prefs
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -13,10 +14,10 @@ func TestLoadMissingReturnsDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load missing: %v", err)
 	}
-	if got != Default() {
+	if !reflect.DeepEqual(got, Default()) {
 		t.Fatalf("got %+v, want %+v", got, Default())
 	}
-	if got, err := Load(""); err != nil || got != Default() {
+	if got, err := Load(""); err != nil || !reflect.DeepEqual(got, Default()) {
 		t.Fatalf("Load empty dir: got %+v, err=%v", got, err)
 	}
 }
@@ -32,7 +33,7 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	fi, err := os.Stat(Path(dir))
@@ -55,7 +56,7 @@ func TestLoadPartialJSONDefaultsOmittedToTrue(t *testing.T) {
 		t.Fatalf("Load partial: %v", err)
 	}
 	want := Prefs{SSHConfig: true, Skill: false, AutoUpdate: true}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
@@ -70,7 +71,7 @@ func TestLoadInvalidJSONReturnsError(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load invalid JSON: expected error, got nil")
 	}
-	if got != Default() {
+	if !reflect.DeepEqual(got, Default()) {
 		t.Fatalf("Load invalid JSON returned %+v, want Default()", got)
 	}
 }
@@ -110,7 +111,84 @@ func TestSSH443DefaultAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestWebPrefsRewriteForAndNormalize(t *testing.T) {
+	t.Parallel()
+
+	w := WebPrefs{
+		Enabled: true,
+		Rewrite: NormalizeRewrite(map[string]bool{
+			" * ":                  true,
+			"Laptop.TUNN:5173":     false,
+			"http://dev.tunn":      true,
+			"https://bad.tunn:443": true,
+			"example.com:80":       true,
+			"a.b.tunn:80":          true,
+		}),
+	}
+	wantMap := map[string]bool{
+		"*":                true,
+		"laptop.tunn:5173": false,
+		"dev.tunn:80":      true,
+	}
+	if !reflect.DeepEqual(w.Rewrite, wantMap) {
+		t.Fatalf("NormalizeRewrite = %v, want %v", w.Rewrite, wantMap)
+	}
+
+	cases := []struct {
+		origin       string
+		wantEnabled  bool
+		wantExplicit bool
+	}{
+		{"laptop.tunn:5173", false, true},
+		{"LAPTOP.TUNN:5173", false, true},
+		{"dev.tunn", true, true},
+		{"dev.tunn:80", true, true},
+		{"other.tunn:3000", true, false}, // wildcard
+		{"example.com:80", false, false}, // invalid origin
+		{"", false, false},
+	}
+	for _, tc := range cases {
+		en, exp := w.RewriteFor(tc.origin)
+		if en != tc.wantEnabled || exp != tc.wantExplicit {
+			t.Errorf("RewriteFor(%q) = (%v, %v), want (%v, %v)", tc.origin, en, exp, tc.wantEnabled, tc.wantExplicit)
+		}
+	}
+
+	// Empty WebPrefs defaults to (false, false).
+	if en, exp := (WebPrefs{}).RewriteFor("laptop.tunn:5173"); en || exp {
+		t.Errorf("empty WebPrefs.RewriteFor = (%v, %v), want (false, false)", en, exp)
+	}
+}
+
+func TestWebPrefsSaveLoadRoundTrip(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	want := Prefs{
+		SSHConfig:  true,
+		Skill:      false,
+		AutoUpdate: true,
+		SSH443:     true,
+		Web: WebPrefs{
+			Enabled: true,
+			Rewrite: map[string]bool{
+				"*":                true,
+				"laptop.tunn:5173": false,
+			},
+		},
+	}
+	if err := Save(dir, want); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }

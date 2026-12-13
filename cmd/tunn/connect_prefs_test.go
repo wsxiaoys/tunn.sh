@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -93,7 +94,7 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 		}
 	}
 	gotPrefs, err := prefs.Load(dataDir)
-	if err != nil || gotPrefs != (prefs.Prefs{}) {
+	if err != nil || !reflect.DeepEqual(gotPrefs, prefs.Prefs{}) {
 		t.Fatalf("saved prefs = %+v, err=%v", gotPrefs, err)
 	}
 }
