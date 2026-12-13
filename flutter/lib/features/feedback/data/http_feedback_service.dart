@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_redactor.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 
 /// Zero-dependency `dart:io` [HttpClient] implementation of [FeedbackService]
@@ -96,6 +97,11 @@ class HttpFeedbackService implements FeedbackService {
     DebugLogAttachment? debugLog,
     List<Uint8List> screenshots = const <Uint8List>[],
   }) {
+    final redactor = FeedbackRedactor();
+    final redactedDiagnostics =
+        diagnostics != null && diagnostics.isNotEmpty
+        ? redactor.redact(diagnostics)
+        : diagnostics;
     final builder = BytesBuilder(copy: false);
 
     void addTextField(String name, String value) {
@@ -117,14 +123,14 @@ class HttpFeedbackService implements FeedbackService {
     }
 
     if (deviceInfo != null) {
-      final metaMap = deviceInfo.toMetaMap(diagnostics: diagnostics);
+      final metaMap = deviceInfo.toMetaMap(diagnostics: redactedDiagnostics);
       if (metaMap.isNotEmpty) {
         addTextField('meta', jsonEncode(metaMap));
       }
-    } else if (diagnostics != null && diagnostics.isNotEmpty) {
+    } else if (redactedDiagnostics != null && redactedDiagnostics.isNotEmpty) {
       addTextField(
         'meta',
-        jsonEncode(<String, Object?>{'diagnostics': diagnostics}),
+        jsonEncode(<String, Object?>{'diagnostics': redactedDiagnostics}),
       );
     }
 
@@ -148,8 +154,9 @@ class HttpFeedbackService implements FeedbackService {
     }
 
     if (debugLog != null && debugLog.content.isNotEmpty) {
+      final redactedLog = redactor.redact(debugLog.content);
       final logBytes = _tailTruncateUtf8(
-        utf8.encode(debugLog.content),
+        utf8.encode(redactedLog),
         maxFeedbackDebugLogBytes,
       );
       builder.add(

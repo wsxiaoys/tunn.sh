@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_redactor.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
@@ -412,11 +413,19 @@ class DialRecorderController extends ChangeNotifier {
       }
       if (_disposed) return;
 
+      final redactor = FeedbackRedactor(
+        knownNodes: (roomController.room?.nodes ?? const <RoomNode>[]).map(
+          (node) => node.name,
+        ),
+      );
+      final redactedDiagnostics = redactor.redact(
+        _events.map((e) => e.formatLine()).join('\n'),
+      );
       final submission = FeedbackSubmission(
         message: '[dial-probe] $_onlineNodeCount node(s), $_round round(s)',
         deviceInfo: deviceInfo,
-        diagnostics: _events.map((e) => e.formatLine()).join('\n'),
-        debugLog: _buildDebugLogAttachment(),
+        diagnostics: redactedDiagnostics,
+        debugLog: _buildDebugLogAttachment(redactor),
       );
 
       await service.submit(submission);
@@ -656,7 +665,7 @@ class DialRecorderController extends ChangeNotifier {
     }
   }
 
-  DebugLogAttachment? _buildDebugLogAttachment() {
+  DebugLogAttachment? _buildDebugLogAttachment(FeedbackRedactor redactor) {
     final files = debugLogStore.files;
     if (files.isEmpty) return null;
     final file = files.firstWhere(
@@ -665,12 +674,13 @@ class DialRecorderController extends ChangeNotifier {
     );
     final rawContent = file.content;
     if (rawContent.isEmpty) return null;
-    final rawBytes = utf8.encode(rawContent);
+    final redactedContent = redactor.redact(rawContent);
+    final rawBytes = utf8.encode(redactedContent);
     if (rawBytes.length <= maxFeedbackDebugLogBytes) {
       return DebugLogAttachment(
         fileName: file.name,
         sizeBytes: rawBytes.length,
-        content: rawContent,
+        content: redactedContent,
       );
     }
     var start = rawBytes.length - maxFeedbackDebugLogBytes;

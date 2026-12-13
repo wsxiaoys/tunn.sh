@@ -8,6 +8,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_redactor.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
@@ -960,6 +961,19 @@ class _DebugLogAttachmentCard extends StatelessWidget {
                               fontSize: 11.5,
                             ),
                           ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Node names & IPs anonymized before upload',
+                            key: const ValueKey(
+                              'feedback-debug-log-redaction-note',
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: muted,
+                              fontSize: 11,
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -1017,7 +1031,7 @@ class _DebugLogAttachmentCard extends StatelessWidget {
                 ),
                 child: SingleChildScrollView(
                   child: SelectableText(
-                    attachment.tailPreview(),
+                    redactFeedbackText(attachment.tailPreview()),
                     style: theme.textTheme.bodySmall?.copyWith(
                       fontFamily: kMonospaceFontFamily,
                       fontFamilyFallback: kMonospaceFontFallback,
