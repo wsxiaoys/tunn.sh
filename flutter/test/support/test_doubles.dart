@@ -27,7 +27,6 @@ import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
@@ -396,17 +395,6 @@ class FakeRoamingTerminalSession
   Future<void> rehome() async {
     rehomeCount += 1;
   }
-}
-
-class FakeNetworkConnectivity implements NetworkConnectivity {
-  final StreamController<void> _controller = StreamController<void>.broadcast();
-
-  void emit() => _controller.add(null);
-
-  Future<void> close() => _controller.close();
-
-  @override
-  Stream<void> get onNetworkChanged => _controller.stream;
 }
 
 class NoNetworkSftpRepository implements SftpRepository {
