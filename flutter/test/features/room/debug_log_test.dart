@@ -16,7 +16,7 @@ import 'package:tunn_app/features/room/presentation/debug_log_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
 
 class _StubNetcheck implements NetcheckProbe {
   @override

@@ -18,7 +18,9 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_p
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_page.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 SftpEntry _dir(String path, String name) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.directory);
@@ -1344,7 +1346,7 @@ class _FakeFilesSession extends TerminalSessionController {
     this.openSftpGate,
   }) : super(
          host: buildHost('files'),
-         repository: NoNetworkTerminalRepository(),
+         repository: FakeTerminalRepository.noNetwork(),
        );
 
   final SftpSession sftp;
@@ -1441,7 +1443,7 @@ class _NoAuxFilesSession extends TerminalSessionController {
   _NoAuxFilesSession({this.cwdValue})
     : super(
         host: buildHost('files'),
-        repository: NoNetworkTerminalRepository(),
+        repository: FakeTerminalRepository.noNetwork(),
       );
 
   final String? cwdValue;

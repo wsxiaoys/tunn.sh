@@ -22,7 +22,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 ControllableAuxSession _switchableSession({required TermState state}) =>
     ControllableAuxSession(
@@ -42,7 +45,7 @@ ControllableAuxSession _switchableSession({required TermState state}) =>
   final session = _switchableSession(state: state);
   final controller = TerminalSessionController(
     host: buildHost('box'),
-    repository: repository ?? ImmediateTerminalRepository(session),
+    repository: repository ?? FakeTerminalRepository.immediate(session),
     statePollInterval: const Duration(hours: 1),
     cpuWarmupDelay: const Duration(hours: 1),
     switchRedrawGrace: switchRedrawGrace ?? const Duration(milliseconds: 200),
@@ -438,7 +441,7 @@ void main() {
     test('connection failure clears pre-connect beginTabSwitch cwd and placeholder', () async {
       final controller = TerminalSessionController(
         host: buildHost('box'),
-        repository: NoNetworkTerminalRepository(),
+        repository: FakeTerminalRepository.noNetwork(),
         snapshotAgents: const [
           RoomAgent(
             tab: 'tab3',
@@ -530,7 +533,7 @@ void main() {
             ],
           ),
         );
-        final repo = ImmediateTerminalRepository(fakeSession);
+        final repo = FakeTerminalRepository.immediate(fakeSession);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
 
@@ -806,7 +809,7 @@ void main() {
             ],
           ),
         );
-        final repo = ImmediateTerminalRepository(fakeSession);
+        final repo = FakeTerminalRepository.immediate(fakeSession);
         final controller = TerminalSessionController(
           host: const RoomTarget(
             id: 'workstation',
@@ -1175,7 +1178,7 @@ void main() {
             ],
           ),
         );
-        final repo = ImmediateTerminalRepository(fakeSession);
+        final repo = FakeTerminalRepository.immediate(fakeSession);
         final workspace = TerminalWorkspaceController(repo);
         final themeController = ThemeController(InMemoryThemePreferences());
         addTearDown(() {
@@ -1307,7 +1310,7 @@ void main() {
         );
         final firstSession = _switchableSession(state: initialState);
         final secondSession = _switchableSession(state: initialState);
-        final repo = CallbackTerminalRepository(
+        final repo = FakeTerminalRepository.callback(
           (_, _, callIndex) => callIndex == 0 ? firstSession : secondSession,
         );
 

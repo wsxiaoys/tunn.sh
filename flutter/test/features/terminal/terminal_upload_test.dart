@@ -18,7 +18,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 SftpEntry _entryNamed(String name) {
   return SftpEntry(name: name, path: '/x/$name', kind: SftpEntryKind.file);
@@ -148,7 +151,7 @@ class _FailOnWriteSftpSession extends FakeSftpSession {
 }
 
 Future<
-  ({TrackableTerminalSession terminalSession, FakeSftpSession sftpSession})
+  ({FakeTerminalSession terminalSession, FakeSftpSession sftpSession})
 >
 _pumpUploadPage(
   WidgetTester tester, {
@@ -159,9 +162,9 @@ _pumpUploadPage(
   Duration recentScreenshotTtl = const Duration(seconds: 30),
   GlobalKey<NavigatorState>? navigatorKey,
 }) async {
-  final terminalSession = TrackableTerminalSession();
+  final terminalSession = FakeTerminalSession();
   final workspace = TerminalWorkspaceController(
-    ImmediateTerminalRepository(terminalSession),
+    FakeTerminalRepository.immediate(terminalSession),
   );
   final themeController = ThemeController(InMemoryThemePreferences());
   final sftpSession = FakeSftpSession(home: '/home/u', tree: {'/home/u': []});

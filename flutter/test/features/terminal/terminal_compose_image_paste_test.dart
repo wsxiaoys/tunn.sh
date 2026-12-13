@@ -8,7 +8,10 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 Future<Uint8List> _createTinyPng() async {
   final recorder = ui.PictureRecorder();
@@ -133,9 +136,9 @@ void main() {
   testWidgets(
     'pasting an image into TerminalPage compose bar opens markup, uploads PNG, and inserts path',
     (tester) async {
-      final terminalSession = TrackableTerminalSession();
+      final terminalSession = FakeTerminalSession();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(terminalSession),
+        FakeTerminalRepository.immediate(terminalSession),
       );
       final themeController = ThemeController(InMemoryThemePreferences());
       final sftpSession = FakeSftpSession(

@@ -15,7 +15,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../support/test_doubles.dart';
+import '../support/core_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/sftp_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 void main() {
   Future<void> settle(WidgetTester tester) async {
@@ -64,7 +67,7 @@ void main() {
           host: 'laptop.tunn',
           port: 22,
         ),
-        repository: ImmediateTerminalRepository(muxedSession),
+        repository: FakeTerminalRepository.immediate(muxedSession),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
       );
@@ -75,7 +78,7 @@ void main() {
           host: 'gpu.tunn',
           port: 22,
         ),
-        repository: ImmediateTerminalRepository(emptyMuxedSession),
+        repository: FakeTerminalRepository.immediate(emptyMuxedSession),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
       );
@@ -86,7 +89,7 @@ void main() {
           host: 'plain.tunn',
           port: 22,
         ),
-        repository: ImmediateTerminalRepository(plainSession),
+        repository: FakeTerminalRepository.immediate(plainSession),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
       );
@@ -97,7 +100,7 @@ void main() {
           host: 'offline.tunn',
           port: 22,
         ),
-        repository: NoNetworkTerminalRepository(),
+        repository: FakeTerminalRepository.noNetwork(),
       );
       addTearDown(() {
         s1.dispose();
@@ -152,7 +155,7 @@ void main() {
     final auxSession = ControllableAuxSession(
       state: TermState(muxer: 'herdr', tabs: tabs),
     );
-    final terminalRepo = ImmediateTerminalRepository(auxSession);
+    final terminalRepo = FakeTerminalRepository.immediate(auxSession);
     final workspace = TerminalWorkspaceController(terminalRepo);
     addTearDown(workspace.dispose);
 

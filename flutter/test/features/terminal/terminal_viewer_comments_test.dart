@@ -20,7 +20,10 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_vi
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 const String _testRepo = '/home/u/repo';
 
@@ -796,7 +799,7 @@ Specific detail sentence here.
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        FakeTerminalRepository.immediate(session),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost(initialHostId));

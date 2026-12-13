@@ -17,7 +17,7 @@ import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 
-import '../support/test_doubles.dart';
+import '../support/room_doubles.dart';
 
 void main() {
   const palette = AppPalette.catppuccin;

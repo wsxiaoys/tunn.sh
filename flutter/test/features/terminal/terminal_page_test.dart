@@ -19,19 +19,22 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   /// Pumps a [TerminalPage] with one connected session and returns the live
-  /// [TrackableTerminalSession] so tests can inspect what reached the wire.
-  Future<TrackableTerminalSession> pumpInputLineTerminal(
+  /// [FakeTerminalSession] so tests can inspect what reached the wire.
+  Future<FakeTerminalSession> pumpInputLineTerminal(
     WidgetTester tester,
   ) async {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
-    final session = TrackableTerminalSession();
+    final session = FakeTerminalSession();
     final workspace = TerminalWorkspaceController(
-      ImmediateTerminalRepository(session),
+      FakeTerminalRepository.immediate(session),
     );
     addTearDown(workspace.dispose);
     workspace.open(buildHost('input-line'));
@@ -190,9 +193,9 @@ void main() {
       await themeController.load();
       expect(themeController.terminalInputLineMode, isTrue);
 
-      final session = TrackableTerminalSession();
+      final session = FakeTerminalSession();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        FakeTerminalRepository.immediate(session),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost('persist-input-line'));
@@ -338,7 +341,7 @@ void main() {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
-      ImmediateTerminalRepository(FakeTerminalSession()),
+      FakeTerminalRepository.immediate(FakeTerminalSession()),
     );
     addTearDown(workspace.dispose);
     workspace.open(buildHost('zoom'));
@@ -412,7 +415,7 @@ void main() {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
-      CompletingTerminalRepository(),
+      FakeTerminalRepository.completing(),
     );
     addTearDown(workspace.dispose);
     final sessionA = workspace.open(buildHost('a'));
@@ -480,7 +483,7 @@ void main() {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(TrackableTerminalSession()),
+        FakeTerminalRepository.immediate(FakeTerminalSession()),
       );
       addTearDown(workspace.dispose);
       final controller = workspace.open(buildHost('box').copyWith(name: 'box'));
@@ -673,7 +676,7 @@ void main() {
       );
       final session = ControllableAuxSession(sftpSession: sftp);
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        FakeTerminalRepository.immediate(session),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost('files-compose'));
@@ -727,7 +730,7 @@ void main() {
         ),
       );
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        FakeTerminalRepository.immediate(session),
       );
       addTearDown(workspace.dispose);
       final controller = workspace.open(buildHost('blocked-direct'));

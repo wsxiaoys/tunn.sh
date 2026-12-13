@@ -8,7 +8,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   group('OSC 10 / 11 color queries', () {
@@ -56,10 +57,10 @@ void main() {
     testWidgets(
       'readOnly terminal reports taps and invokes onTapTerminal when mouse tracking is on',
       (tester) async {
-        final wireSession = TrackableTerminalSession();
+        final wireSession = FakeTerminalSession();
         final controller = TerminalSessionController(
           host: buildHost('mouse-node'),
-          repository: ImmediateTerminalRepository(wireSession),
+          repository: FakeTerminalRepository.immediate(wireSession),
         );
         addTearDown(controller.dispose);
         var taps = 0;
@@ -102,10 +103,10 @@ void main() {
     testWidgets(
       'readOnly terminal falls through to onTapTerminal when tracking is off',
       (tester) async {
-        final wireSession = TrackableTerminalSession();
+        final wireSession = FakeTerminalSession();
         final controller = TerminalSessionController(
           host: buildHost('mouse-node-off'),
-          repository: ImmediateTerminalRepository(wireSession),
+          repository: FakeTerminalRepository.immediate(wireSession),
         );
         addTearDown(controller.dispose);
         var taps = 0;

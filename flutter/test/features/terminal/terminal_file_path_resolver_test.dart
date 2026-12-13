@@ -7,7 +7,7 @@ import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.d
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/sftp_doubles.dart';
 
 SftpEntry _file(String path, String name, {int size = 12}) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.file, size: size);

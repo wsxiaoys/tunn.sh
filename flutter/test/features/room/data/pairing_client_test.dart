@@ -11,7 +11,7 @@ import 'package:tunn_app/features/room/domain/pairing_link.dart';
 import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 
-import '../../../support/test_doubles.dart';
+import '../../../support/room_doubles.dart';
 import '../../../support/test_ssh_key.dart';
 
 Uint8List _hex(String s) => Uint8List.fromList([

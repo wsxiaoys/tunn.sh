@@ -13,7 +13,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 /// Synthetic fixture shaped like the captured Ink-style SIGWINCH redraw:
 /// 1) old-grid partial erase with hidden cursor leaving only the footer row,
@@ -211,8 +212,8 @@ void main() {
     final controller = TerminalSessionController(
       host: buildHost('resize-hold-node'),
       repository: connect
-          ? ImmediateTerminalRepository(session)
-          : PendingTerminalRepository(),
+          ? FakeTerminalRepository.immediate(session)
+          : FakeTerminalRepository.pending(),
     );
     final sizeNotifier = ValueNotifier<Size>(initialSize);
     final fontSizeNotifier = ValueNotifier<double>(initialFontSize);

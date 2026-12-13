@@ -22,7 +22,10 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconn
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 /// The embedded dial bridge detaches its transport on a drop but holds the
 /// session in the resume engine, so the terminal must show a non-destructive
@@ -37,8 +40,8 @@ void main() {
   Future<
     ({
       ValueNotifier<TunnelRoute?> route,
-      CountingTerminalRepository repository,
-      List<TrackableTerminalSession> sessions,
+      FakeTerminalRepository repository,
+      List<FakeTerminalSession> sessions,
       TerminalSessionController controller,
     })
   >
@@ -55,9 +58,9 @@ void main() {
 
     final route = ValueNotifier<TunnelRoute?>(initialRoute);
     addTearDown(route.dispose);
-    final sessions = <TrackableTerminalSession>[];
-    final repository = CountingTerminalRepository((_) {
-      final session = TrackableTerminalSession(tunnelRoute: route);
+    final sessions = <FakeTerminalSession>[];
+    final repository = FakeTerminalRepository.counting((_) {
+      final session = FakeTerminalSession(tunnelRoute: route);
       sessions.add(session);
       return session;
     });
@@ -214,14 +217,14 @@ void main() {
       // Session liveness tracks the in-process FFI TunnDialSocket directly:
       // because no 127.0.0.1 TCP socket exists, backgrounding the app does not
       // close the socket or flip isAlive to false.
-      final session = TrackableTerminalSession(tunnelRoute: socket.route);
+      final session = FakeTerminalSession(tunnelRoute: socket.route);
       unawaited(
         socket.done.then((_) {
           session.alive = false;
         }),
       );
 
-      final terminalRepo = CountingTerminalRepository((_) => session);
+      final terminalRepo = FakeTerminalRepository.counting((_) => session);
       final workspace = TerminalWorkspaceController(terminalRepo);
       addTearDown(workspace.dispose);
 
@@ -401,8 +404,8 @@ void main() {
       addTearDown(route.dispose);
       final controller = TerminalSessionController(
         host: buildHost('timer-cleanup'),
-        repository: CountingTerminalRepository(
-          (_) => TrackableTerminalSession(tunnelRoute: route),
+        repository: FakeTerminalRepository.counting(
+          (_) => FakeTerminalSession(tunnelRoute: route),
         ),
       );
       await tester.runAsync(controller.connect);
@@ -449,8 +452,8 @@ void main() {
       addTearDown(route.dispose);
       final controller = TerminalSessionController(
         host: buildHost('zero-delay'),
-        repository: CountingTerminalRepository(
-          (_) => TrackableTerminalSession(tunnelRoute: route),
+        repository: FakeTerminalRepository.counting(
+          (_) => FakeTerminalSession(tunnelRoute: route),
         ),
         linkReconnectNoticeDelay: Duration.zero,
       );
@@ -484,8 +487,8 @@ void main() {
       addTearDown(route.dispose);
       final controller = TerminalSessionController(
         host: buildHost('connect-down'),
-        repository: CountingTerminalRepository(
-          (_) => TrackableTerminalSession(tunnelRoute: route),
+        repository: FakeTerminalRepository.counting(
+          (_) => FakeTerminalSession(tunnelRoute: route),
         ),
       );
       addTearDown(controller.dispose);

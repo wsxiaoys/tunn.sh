@@ -23,7 +23,10 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_pre
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   group('TerminalDevPreviewSession domain model', () {
@@ -1829,9 +1832,9 @@ void main() {
 
         final themeController = ThemeController(InMemoryThemePreferences());
         await themeController.load();
-        final terminalSession = TrackableTerminalSession();
+        final terminalSession = FakeTerminalSession();
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+          FakeTerminalRepository.immediate(terminalSession),
         );
         addTearDown(workspace.dispose);
         final sessionController = workspace.open(
@@ -2073,9 +2076,9 @@ void main() {
 
         final themeController = ThemeController(InMemoryThemePreferences());
         await themeController.load();
-        final sessionA = TrackableTerminalSession();
+        final sessionA = FakeTerminalSession();
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(sessionA),
+          FakeTerminalRepository.immediate(sessionA),
         );
         addTearDown(workspace.dispose);
         final controllerA = workspace.open(
@@ -2487,7 +2490,7 @@ Future<void> pumpDevPreviewOverlay(
 Future<
   ({
     TerminalWorkspaceController workspace,
-    TrackableTerminalSession terminalSession,
+    FakeTerminalSession terminalSession,
     List<_FakeDevPreviewBridge> bridges,
   })
 >
@@ -2507,9 +2510,9 @@ pumpTerminalPageAndOpenDevPreview(
 
   final themeController = ThemeController(InMemoryThemePreferences());
   await themeController.load();
-  final terminalSession = TrackableTerminalSession();
+  final terminalSession = FakeTerminalSession();
   final workspace = TerminalWorkspaceController(
-    ImmediateTerminalRepository(terminalSession),
+    FakeTerminalRepository.immediate(terminalSession),
   );
   addTearDown(workspace.dispose);
   final sessionController = workspace.open(

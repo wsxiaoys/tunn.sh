@@ -11,7 +11,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
 
 /// A netcheck held open until the test settles it.
 class _NetcheckProbe implements NetcheckProbe {

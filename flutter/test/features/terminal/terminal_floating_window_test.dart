@@ -23,7 +23,10 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floatin
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class _AuxTerminalSession extends ControllableAuxSession {
   _AuxTerminalSession({
@@ -106,7 +109,7 @@ void main() {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
-      MapTerminalRepository(sessions, fallback: (_) => TrackableTerminalSession()),
+      FakeTerminalRepository.mapped(sessions, fallback: (_) => FakeTerminalSession()),
     );
     addTearDown(workspace.dispose);
     workspace.open(buildHost(initialHostId));
@@ -350,7 +353,7 @@ void main() {
     (tester) async {
       final env = await pumpPage(
         tester,
-        sessions: {'node-a': TrackableTerminalSession()},
+        sessions: {'node-a': FakeTerminalSession()},
       );
 
       for (final name in ['first.md', 'second.md']) {
@@ -387,7 +390,7 @@ void main() {
     (tester) async {
       final env = await pumpPage(
         tester,
-        sessions: {'node-a': TrackableTerminalSession()},
+        sessions: {'node-a': FakeTerminalSession()},
       );
 
       env.workspace.floatingWindows.floatItem(
@@ -503,7 +506,7 @@ void main() {
   ) async {
     final env = await pumpPage(
       tester,
-      sessions: {'node-a': TrackableTerminalSession()},
+      sessions: {'node-a': FakeTerminalSession()},
     );
 
     env.workspace.floatingWindows.floatItem(
@@ -562,7 +565,7 @@ void main() {
   ) async {
     final env = await pumpPage(
       tester,
-      sessions: {'node-a': TrackableTerminalSession()},
+      sessions: {'node-a': FakeTerminalSession()},
     );
 
     env.workspace.floatingWindows.floatItem(
@@ -632,7 +635,7 @@ void main() {
     (tester) async {
       final env = await pumpPage(
         tester,
-        sessions: {'node-a': TrackableTerminalSession()},
+        sessions: {'node-a': FakeTerminalSession()},
       );
       final session = env.workspace.activeSession!;
 
@@ -714,7 +717,7 @@ void main() {
     (tester) async {
       final env = await pumpPage(
         tester,
-        sessions: {'node-a': TrackableTerminalSession()},
+        sessions: {'node-a': FakeTerminalSession()},
       );
       final session = env.workspace.activeSession!;
 
@@ -803,7 +806,7 @@ void main() {
     (tester) async {
       final env = await pumpPage(
         tester,
-        sessions: {'node-a': TrackableTerminalSession()},
+        sessions: {'node-a': FakeTerminalSession()},
       );
       env.workspace.floatingWindows.floatItem(
         _floatingItem('/a.txt', subtitle: '/'),
@@ -927,7 +930,7 @@ void main() {
     (tester) async {
       final env = await pumpPage(
         tester,
-        sessions: {'node-a': TrackableTerminalSession()},
+        sessions: {'node-a': FakeTerminalSession()},
       );
 
       // (a) Single floated item starts tucked (edge handle visible, card hidden).
@@ -995,7 +998,7 @@ void main() {
     (tester) async {
       final env = await pumpPage(
         tester,
-        sessions: {'node-a': TrackableTerminalSession()},
+        sessions: {'node-a': FakeTerminalSession()},
       );
       for (var i = 1; i <= 5; i++) {
         env.workspace.floatingWindows.floatItem(

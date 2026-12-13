@@ -11,7 +11,8 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 const _rexProtoAttachReset =
     '\x1b[?1049l\x1b[?1047l'
@@ -121,8 +122,8 @@ class ThrowingTeardownSession implements SshTerminalSession {
 void main() {
   group('TerminalSessionController foreground resume', () {
     test('a still-alive session is resized, not reconnected', () async {
-      final session = TrackableTerminalSession();
-      final repository = CountingTerminalRepository((_) => session);
+      final session = FakeTerminalSession();
+      final repository = FakeTerminalRepository.counting((_) => session);
       final controller = TerminalSessionController(
         host: buildHost('resume-alive'),
         repository: repository,
@@ -140,9 +141,9 @@ void main() {
     });
 
     test('a dead session reconnects silently without a banner or replay', () async {
-      final dead = TrackableTerminalSession()..alive = false;
-      final fresh = TrackableTerminalSession();
-      final repository = CountingTerminalRepository(
+      final dead = FakeTerminalSession()..alive = false;
+      final fresh = FakeTerminalSession();
+      final repository = FakeTerminalRepository.counting(
         (count) => count == 0 ? dead : fresh,
       );
       final controller = TerminalSessionController(
@@ -180,10 +181,10 @@ void main() {
       'unexpected session drop auto-reconnects silently with backoff',
       () async {
         final fake = FakeAsync();
-        final first = TrackableTerminalSession();
-        final second = TrackableTerminalSession();
+        final first = FakeTerminalSession();
+        final second = FakeTerminalSession();
         var attempts = 0;
-        final repository = CountingTerminalRepository((_) {
+        final repository = FakeTerminalRepository.counting((_) {
           attempts += 1;
           if (attempts == 1) return first;
           if (attempts == 2) {
@@ -228,8 +229,8 @@ void main() {
       'explicit disconnect disables auto-reconnect and resume reconnect',
       () async {
         final fake = FakeAsync();
-        final first = TrackableTerminalSession();
-        final repository = CountingTerminalRepository((_) => first);
+        final first = FakeTerminalSession();
+        final repository = FakeTerminalRepository.counting((_) => first);
         late final TerminalSessionController controller;
         fake.run((_) {
           controller = TerminalSessionController(
@@ -255,9 +256,9 @@ void main() {
     );
 
     test('handleAppResumed recovers a failed session with null _session', () async {
-      final recovered = TrackableTerminalSession();
+      final recovered = FakeTerminalSession();
       var attempts = 0;
-      final repository = CountingTerminalRepository((_) {
+      final repository = FakeTerminalRepository.counting((_) {
         attempts += 1;
         if (attempts == 1) {
           throw Exception('offline on initial connect');
@@ -281,9 +282,9 @@ void main() {
 
     test('auto-reconnect stops after maxAutoReconnectAttempts', () async {
       final fake = FakeAsync();
-      final first = TrackableTerminalSession();
+      final first = FakeTerminalSession();
       var attempts = 0;
-      final repository = CountingTerminalRepository((_) {
+      final repository = FakeTerminalRepository.counting((_) {
         attempts += 1;
         if (attempts == 1) return first;
         throw Exception('still unreachable');
@@ -324,8 +325,8 @@ void main() {
 
     test('a slow teardown stops reporting a live session first', () async {
       final release = Completer<void>();
-      final session = TrackableTerminalSession(closeGate: release.future);
-      final repository = CountingTerminalRepository((_) => session);
+      final session = FakeTerminalSession(closeGate: release.future);
+      final repository = FakeTerminalRepository.counting((_) => session);
       final controller = TerminalSessionController(
         host: buildHost('slow-close'),
         repository: repository,
@@ -352,9 +353,9 @@ void main() {
     test('a teardown that throws leaves the controller recoverable', () async {
       final throwing = ThrowingTeardownSession();
       var attempts = 0;
-      final repository = CountingTerminalRepository((_) {
+      final repository = FakeTerminalRepository.counting((_) {
         attempts += 1;
-        return attempts == 1 ? throwing : TrackableTerminalSession();
+        return attempts == 1 ? throwing : FakeTerminalSession();
       });
       final controller = TerminalSessionController(
         host: buildHost('teardown-throws'),
@@ -382,9 +383,9 @@ void main() {
     });
 
     test('isReconnecting is true while an automatic retry is pending', () async {
-      final first = TrackableTerminalSession();
-      final repository = CountingTerminalRepository(
-        (count) => count == 0 ? first : TrackableTerminalSession(),
+      final first = FakeTerminalSession();
+      final repository = FakeTerminalRepository.counting(
+        (count) => count == 0 ? first : FakeTerminalSession(),
       );
       final controller = TerminalSessionController(
         host: buildHost('pending'),
@@ -402,9 +403,9 @@ void main() {
     });
 
     test('reconnect() tears down and connects again', () async {
-      final sessions = <TrackableTerminalSession>[];
-      final repository = CountingTerminalRepository((_) {
-        final session = TrackableTerminalSession();
+      final sessions = <FakeTerminalSession>[];
+      final repository = FakeTerminalRepository.counting((_) {
+        final session = FakeTerminalSession();
         sessions.add(session);
         return session;
       });
@@ -1076,7 +1077,7 @@ _createReconnectHarness<T extends SshTerminalSession>(
   VoidCallback? onTearDown,
 }) {
   final sessions = <T>[];
-  final repository = CountingTerminalRepository((count) {
+  final repository = FakeTerminalRepository.counting((count) {
     final session = sessionFactory(count);
     sessions.add(session);
     return session;

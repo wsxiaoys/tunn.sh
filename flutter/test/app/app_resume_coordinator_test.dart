@@ -13,7 +13,9 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../support/test_doubles.dart';
+import '../support/core_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 class _FakeConnectivity implements NetworkConnectivity {
   final StreamController<void> _controller = StreamController<void>.broadcast();
@@ -45,7 +47,7 @@ void main() {
         final initialFetchCount = roomClient.fetchCount;
 
         final workspace = TerminalWorkspaceController(
-          NoNetworkTerminalRepository(),
+          FakeTerminalRepository.noNetwork(),
         );
         addTearDown(workspace.dispose);
 
@@ -117,7 +119,7 @@ void main() {
       );
       addTearDown(roomController.dispose);
       final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
+        FakeTerminalRepository.noNetwork(),
       );
       addTearDown(workspace.dispose);
 
@@ -171,7 +173,7 @@ void main() {
         );
         addTearDown(roomController.dispose);
         final workspace = TerminalWorkspaceController(
-          NoNetworkTerminalRepository(),
+          FakeTerminalRepository.noNetwork(),
         );
         addTearDown(workspace.dispose);
 
@@ -224,7 +226,7 @@ void main() {
       );
       addTearDown(roomController.dispose);
       final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
+        FakeTerminalRepository.noNetwork(),
       );
       addTearDown(workspace.dispose);
 
@@ -273,7 +275,7 @@ void main() {
         await roomController.init();
 
         final workspace = TerminalWorkspaceController(
-          NoNetworkTerminalRepository(),
+          FakeTerminalRepository.noNetwork(),
         );
         addTearDown(workspace.dispose);
 
@@ -338,7 +340,7 @@ void main() {
 
         final roamingSession = _ProbingRoamingSession(socket.probe);
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(roamingSession),
+          FakeTerminalRepository.immediate(roamingSession),
         );
         addTearDown(workspace.dispose);
         final sessionController = workspace.open(buildHost('node-2'));

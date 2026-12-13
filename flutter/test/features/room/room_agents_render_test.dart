@@ -11,7 +11,8 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 import '../../support/test_ssh_key.dart';
 
 void main() {
@@ -52,7 +53,7 @@ void main() {
   }
 
   Widget wrap(RoomController controller) {
-    final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
     addTearDown(ws.dispose);
     final bws = browserWorkspace();
     return MaterialApp(

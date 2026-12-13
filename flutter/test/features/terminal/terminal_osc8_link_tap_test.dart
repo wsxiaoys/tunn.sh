@@ -11,7 +11,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 /// Taps on OSC 8 hyperlinks driven through the real gesture path
 /// (`TerminalView` → `TerminalGestureHandler`), with the app's default
@@ -24,12 +27,12 @@ void main() {
   /// SGR mouse reporting on, as herdr / a mouse-aware TUI enables it.
   const enableMouseReporting = '\x1b[?1000h\x1b[?1006h';
 
-  late TrackableTerminalSession session;
+  late FakeTerminalSession session;
   late List<String> opened;
   late List<String> external;
 
   setUp(() {
-    session = TrackableTerminalSession();
+    session = FakeTerminalSession();
     opened = <String>[];
     external = <String>[];
   });
@@ -47,7 +50,7 @@ void main() {
     await themeController.load();
     expect(themeController.terminalMouseInput, isTrue);
     final workspace = TerminalWorkspaceController(
-      ImmediateTerminalRepository(session),
+      FakeTerminalRepository.immediate(session),
     );
     addTearDown(workspace.dispose);
     final controller = workspace.open(buildHost('box').copyWith(name: 'box'));

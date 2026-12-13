@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
 
 void main() {
   const target = TunnDialTarget(

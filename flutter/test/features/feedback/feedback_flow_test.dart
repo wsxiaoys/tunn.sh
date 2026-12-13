@@ -21,7 +21,10 @@ import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/main.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class _FakeScreenshotSignal implements ScreenshotSignal {
   _FakeScreenshotSignal();
@@ -911,7 +914,7 @@ void main() {
     WidgetTester tester, {
     required Widget Function({
       required RoomController roomController,
-      required NoNetworkTerminalRepository terminalRepository,
+      required FakeTerminalRepository terminalRepository,
       required TerminalWorkspaceController workspaceController,
       required _FakeFeedbackService feedbackService,
       required _FakeScreenshotSignal screenshotSignal,
@@ -928,7 +931,7 @@ void main() {
     final service = _FakeFeedbackService();
     addTearDown(signal.dispose);
 
-    final terminalRepo = NoNetworkTerminalRepository();
+    final terminalRepo = FakeTerminalRepository.noNetwork();
     final workspace = TerminalWorkspaceController(terminalRepo);
     addTearDown(workspace.dispose);
 

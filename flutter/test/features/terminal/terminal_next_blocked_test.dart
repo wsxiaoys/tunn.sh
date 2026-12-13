@@ -12,7 +12,9 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_bl
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 RoomTarget _namedHost(String name) => RoomTarget(
   id: 'room-node-$name',
@@ -107,7 +109,7 @@ void main() {
       ),
     );
 
-    final repo = MapTerminalRepository(
+    final repo = FakeTerminalRepository.mapped(
       {'laptop': laptopAux, 'server': serverAux},
       byName: true,
     );

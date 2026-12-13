@@ -6,7 +6,10 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/main.dart';
 
-import 'support/test_doubles.dart';
+import 'support/core_doubles.dart';
+import 'support/room_doubles.dart';
+import 'support/sftp_doubles.dart';
+import 'support/terminal_doubles.dart';
 
 void main() {
   testWidgets('boots into the room onboarding on a fresh install', (
@@ -21,9 +24,9 @@ void main() {
       TunnApp(
         themeController: themeController,
         roomController: roomController,
-        terminalRepository: NoNetworkTerminalRepository(),
+        terminalRepository: FakeTerminalRepository.noNetwork(),
         workspaceController: TerminalWorkspaceController(
-          NoNetworkTerminalRepository(),
+          FakeTerminalRepository.noNetwork(),
         ),
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),

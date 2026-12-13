@@ -10,7 +10,8 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class _ReconnectFakeSession
     implements SshTerminalSession, SshSessionAux, InitialTabAwareSession {
@@ -108,7 +109,7 @@ void main() {
       late _ReconnectFakeSession secondSession;
       final reconnected = Completer<void>();
 
-      final repo = CallbackTerminalRepository((_, initialTabId, attempt) {
+      final repo = FakeTerminalRepository.callback((_, initialTabId, attempt) {
         if (attempt == 0) {
           firstSession = _ReconnectFakeSession(
             initialTabAccepted: false,

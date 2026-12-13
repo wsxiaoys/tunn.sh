@@ -13,7 +13,10 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/main.dart';
 
-import 'support/test_doubles.dart';
+import 'support/core_doubles.dart';
+import 'support/room_doubles.dart';
+import 'support/sftp_doubles.dart';
+import 'support/terminal_doubles.dart';
 
 void main() {
   const testRoom = RoomInfo(
@@ -36,7 +39,7 @@ void main() {
       List<String> events,
       FakeRoomClient roomClient,
       FakeRoomWatchSource watchSource,
-      CountingTerminalRepository? terminalRepo,
+      FakeTerminalRepository? terminalRepo,
     })
   >
   pumpTunnApp(
@@ -57,18 +60,18 @@ void main() {
       roomClient,
     );
 
-    CountingTerminalRepository? countingRepo;
+    FakeTerminalRepository? countingRepo;
     final SshTerminalRepository terminalRepo;
-    TrackableTerminalSession? initialSession;
+    FakeTerminalSession? initialSession;
     if (openDeadTerminal) {
-      initialSession = TrackableTerminalSession();
-      countingRepo = CountingTerminalRepository((count) {
+      initialSession = FakeTerminalSession();
+      countingRepo = FakeTerminalRepository.counting((count) {
         if (count > 0) events.add('terminal_reconnect');
-        return count == 0 ? initialSession! : TrackableTerminalSession();
+        return count == 0 ? initialSession! : FakeTerminalSession();
       });
       terminalRepo = countingRepo;
     } else {
-      terminalRepo = NoNetworkTerminalRepository();
+      terminalRepo = FakeTerminalRepository.noNetwork();
     }
 
     final workspaceController = TerminalWorkspaceController(terminalRepo);

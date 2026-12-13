@@ -24,7 +24,10 @@ import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class _HangingNetcheckProbe implements NetcheckProbe {
   @override
@@ -65,7 +68,7 @@ void main() {
           client,
         );
         await controller.init();
-        final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
         addTearDown(ws.dispose);
 
         await tester.pumpWidget(
@@ -136,7 +139,7 @@ void main() {
         );
         await controller.init();
         final initialFetches = client.fetchCount;
-        final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
         addTearDown(ws.dispose);
 
         await tester.pumpWidget(
@@ -257,14 +260,14 @@ void main() {
             connect: (uri, {required origin}) async => socket,
           ),
         );
-        final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
         addTearDown(ws.dispose);
 
         await tester.pumpWidget(
           MaterialApp(
             home: AppShell(
               roomController: controller,
-              terminalRepository: NoNetworkTerminalRepository(),
+              terminalRepository: FakeTerminalRepository.noNetwork(),
               workspaceController: ws,
               themeController: ThemeController(InMemoryThemePreferences()),
               sftpRepository: NoNetworkSftpRepository(),
@@ -320,7 +323,7 @@ void main() {
         final client = FakeRoomClient()..gate = Completer<void>();
         final controller = RoomController(repo, client);
         unawaited(controller.init());
-        final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
         addTearDown(ws.dispose);
 
         await tester.pumpWidget(
@@ -388,14 +391,14 @@ void main() {
           _HangingRoomRepository(),
           FakeRoomClient(),
         );
-        final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
         addTearDown(ws.dispose);
 
         await tester.pumpWidget(
           MaterialApp(
             home: AppShell(
               roomController: controller,
-              terminalRepository: NoNetworkTerminalRepository(),
+              terminalRepository: FakeTerminalRepository.noNetwork(),
               workspaceController: ws,
               themeController: ThemeController(InMemoryThemePreferences()),
               sftpRepository: NoNetworkSftpRepository(),

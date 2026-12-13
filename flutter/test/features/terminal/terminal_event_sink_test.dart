@@ -17,7 +17,8 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   group('TerminalEventSink — no-op and exception safety', () {
@@ -298,7 +299,7 @@ void main() {
       final plainSession = _FakePlainSession();
       final fallbackController = TerminalSessionController(
         host: buildHost('fallback'),
-        repository: ImmediateTerminalRepository(plainSession),
+        repository: FakeTerminalRepository.immediate(plainSession),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         eventSink: fallbackEvents.add,
@@ -479,7 +480,7 @@ TerminalSessionController _controllerFor(
 }) {
   return TerminalSessionController(
     host: buildHost('node'),
-    repository: ImmediateTerminalRepository(session),
+    repository: FakeTerminalRepository.immediate(session),
     statePollInterval: const Duration(hours: 1),
     cpuWarmupDelay: const Duration(hours: 1),
     eventSink: eventSink,

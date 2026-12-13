@@ -21,7 +21,11 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../features/push/push_controller_test.dart';
-import '../support/test_doubles.dart';
+import '../support/core_doubles.dart';
+import '../support/push_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/sftp_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 void main() {
   Future<void> settle(WidgetTester tester) async {
@@ -37,13 +41,13 @@ void main() {
     LiveActivityController? liveActivityController,
   }) async {
     final workspace = TerminalWorkspaceController(
-      NoNetworkTerminalRepository(),
+      FakeTerminalRepository.noNetwork(),
     );
     addTearDown(workspace.dispose);
     return MaterialApp(
       home: AppShell(
         roomController: controller,
-        terminalRepository: NoNetworkTerminalRepository(),
+        terminalRepository: FakeTerminalRepository.noNetwork(),
         workspaceController: workspace,
         themeController: ThemeController(InMemoryThemePreferences()),
         sftpRepository: NoNetworkSftpRepository(),
@@ -543,7 +547,7 @@ void main() {
       addTearDown(tester.view.reset);
 
       final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
+        FakeTerminalRepository.noNetwork(),
       );
       addTearDown(workspace.dispose);
 
@@ -567,7 +571,7 @@ void main() {
           theme: theme,
           home: AppShell(
             roomController: controller,
-            terminalRepository: NoNetworkTerminalRepository(),
+            terminalRepository: FakeTerminalRepository.noNetwork(),
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
             sftpRepository: NoNetworkSftpRepository(),

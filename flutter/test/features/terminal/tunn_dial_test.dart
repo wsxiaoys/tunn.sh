@@ -15,8 +15,10 @@ import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
+import '../../support/core_doubles.dart';
 import '../../support/native_test_helpers.dart';
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class FakeTunnDial implements TunnDial {
   FakeTunnDial({this.fail = false});
@@ -949,7 +951,7 @@ void main() {
 
         final controller = TerminalSessionController(
           host: buildHost('roam-node'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
         );
         addTearDown(controller.dispose);
 

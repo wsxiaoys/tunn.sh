@@ -9,7 +9,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.da
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   /// Builds the bar the terminal page builds: the shipped default key set, at
@@ -53,7 +54,7 @@ void main() {
 
   Future<
     ({
-      TrackableTerminalSession session,
+      FakeTerminalSession session,
       TerminalSessionController controller,
       FocusNode focusNode,
     })
@@ -76,12 +77,12 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
 
-    final session = TrackableTerminalSession();
+    final session = FakeTerminalSession();
     final actualController =
         controller ??
         TerminalSessionController(
           host: buildHost(hostName),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
         );
     addTearDown(actualController.dispose);
     final focusNode = FocusNode();
@@ -662,7 +663,7 @@ void main() {
     testWidgets(
       'auto-appears when blocked and auto-dismisses when blocked clears',
       (tester) async {
-        final session = TrackableTerminalSession();
+        final session = FakeTerminalSession();
         final controller = _BlockedController(session: session);
         await pumpBar(tester, controller: controller, withFocusWrapper: true);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
@@ -687,7 +688,7 @@ void main() {
     testWidgets(
       'sends exact bytes for all keys without summoning soft keyboard focus',
       (tester) async {
-        final session = TrackableTerminalSession();
+        final session = FakeTerminalSession();
         final controller = _BlockedController(
           session: session,
           status: blockedStatus,
@@ -759,7 +760,7 @@ void main() {
     testWidgets(
       'falls back to standard bar when keyboardUp or inputLineActive is true and returns when keyboardUp clears',
       (tester) async {
-        final session = TrackableTerminalSession();
+        final session = FakeTerminalSession();
         final controller = _BlockedController(
           session: session,
           status: blockedStatus,
@@ -809,7 +810,7 @@ void main() {
     testWidgets('Show keyboard button requests focus on focusNode', (
       tester,
     ) async {
-      final session = TrackableTerminalSession();
+      final session = FakeTerminalSession();
       final controller = _BlockedController(
         session: session,
         status: blockedStatus,
@@ -833,7 +834,7 @@ void main() {
     testWidgets(
       'Standard keys button dismisses keypad for current block and re-opens on next block cycle',
       (tester) async {
-        final session = TrackableTerminalSession();
+        final session = FakeTerminalSession();
         final controller = _BlockedController(
           session: session,
           status: blockedStatus,
@@ -863,7 +864,7 @@ void main() {
     testWidgets(
       'requestSnapToBottom resets dismissed blocked keypad on the same blocked tab',
       (tester) async {
-        final session = TrackableTerminalSession();
+        final session = FakeTerminalSession();
         final controller = _BlockedController(
           session: session,
           status: blockedStatus,
@@ -889,7 +890,7 @@ void main() {
       testWidgets(
         'renders without layout overflow at ${viewport.width.toInt()}x${viewport.height.toInt()}',
         (tester) async {
-          final session = TrackableTerminalSession();
+          final session = FakeTerminalSession();
           final controller = _BlockedController(
             session: session,
             status: blockedStatus,
@@ -927,12 +928,12 @@ void main() {
 /// blocked quick-reply keypad can be driven without a live node.
 class _BlockedController extends TerminalSessionController {
   _BlockedController({
-    required TrackableTerminalSession session,
+    required FakeTerminalSession session,
     AgentStatus? status,
   }) : _statusOverride = status,
        super(
          host: buildHost('blocked'),
-         repository: ImmediateTerminalRepository(session),
+         repository: FakeTerminalRepository.immediate(session),
        );
 
   AgentStatus? _statusOverride;
@@ -961,7 +962,7 @@ class _TabbedController extends TerminalSessionController {
   }) : _tabsValue = tabs,
        super(
          host: buildHost('tabbed'),
-         repository: NoNetworkTerminalRepository(),
+         repository: FakeTerminalRepository.noNetwork(),
        );
 
   List<TerminalTab> _tabsValue;

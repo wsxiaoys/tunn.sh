@@ -5,16 +5,17 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   testWidgets(
     'TerminalSurface orders TUI selection toolbar buttons as Copy, Select All, Comment',
     (tester) async {
-      final wireSession = TrackableTerminalSession();
+      final wireSession = FakeTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('toolbar-order-node'),
-        repository: ImmediateTerminalRepository(wireSession),
+        repository: FakeTerminalRepository.immediate(wireSession),
       );
       addTearDown(controller.dispose);
 

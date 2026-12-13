@@ -14,7 +14,8 @@ import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class _StubNetcheckProbe implements NetcheckProbe {
   @override
@@ -157,7 +158,7 @@ void main() {
 
   group('RoomPage & InboxPage host-key mismatch recovery', () {
     Widget wrapRoomPage(RoomController controller) {
-      final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+      final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
       addTearDown(ws.dispose);
       return MaterialApp(
         home: RoomPage(
@@ -173,7 +174,7 @@ void main() {
     }
 
     Widget wrapInboxPage(RoomController controller) {
-      final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+      final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
       addTearDown(ws.dispose);
       return MaterialApp(
         home: InboxPage(

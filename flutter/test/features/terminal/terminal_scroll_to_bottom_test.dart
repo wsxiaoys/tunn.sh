@@ -9,7 +9,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 
 class _VtBox {
@@ -301,9 +304,9 @@ void main() {
     (tester) async {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
-      final wireSession = TrackableTerminalSession();
+      final wireSession = FakeTerminalSession();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(wireSession),
+        FakeTerminalRepository.immediate(wireSession),
       );
       addTearDown(workspace.dispose);
       final session = workspace.open(buildHost('agent-node'));
@@ -445,9 +448,9 @@ void main() {
 
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
-      final wireSession = TrackableTerminalSession();
+      final wireSession = FakeTerminalSession();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(wireSession),
+        FakeTerminalRepository.immediate(wireSession),
       );
       addTearDown(workspace.dispose);
       final session = workspace.open(buildHost('agent-node'));
@@ -668,9 +671,9 @@ void main() {
 
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
-      final wireSession = TrackableTerminalSession();
+      final wireSession = FakeTerminalSession();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(wireSession),
+        FakeTerminalRepository.immediate(wireSession),
       );
       addTearDown(workspace.dispose);
       final session = workspace.open(buildHost('agent-node'));

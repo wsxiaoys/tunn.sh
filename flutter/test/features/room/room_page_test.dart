@@ -11,7 +11,8 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   Future<RoomController> readyController(List<RoomNode> nodes) async {
@@ -46,7 +47,7 @@ void main() {
     DateTime Function() clock = DateTime.now,
   }) {
     final ws =
-        workspace ?? TerminalWorkspaceController(NoNetworkTerminalRepository());
+        workspace ?? TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
     addTearDown(ws.dispose);
     final bws = browser ?? browserWorkspace();
     return MaterialApp(
@@ -101,7 +102,7 @@ void main() {
       const offlineNode = RoomNode(name: 'gpu', online: false);
       final controller = await readyController(const [onlineNode, offlineNode]);
       final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
+        FakeTerminalRepository.noNetwork(),
       );
       workspace.open(controller.hostFor(onlineNode));
 
@@ -325,7 +326,7 @@ void main() {
     const node = RoomNode(name: 'laptop', online: true);
     final controller = await readyController(const [node]);
     final workspace = TerminalWorkspaceController(
-      NoNetworkTerminalRepository(),
+      FakeTerminalRepository.noNetwork(),
     );
     workspace.open(controller.hostFor(node));
     var disconnects = 0;

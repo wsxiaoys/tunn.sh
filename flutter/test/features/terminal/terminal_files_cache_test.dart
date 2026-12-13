@@ -10,7 +10,9 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 const String _cwd = '/home/u/project';
 
@@ -737,7 +739,7 @@ TerminalSessionController _controllerFor(
 }) {
   return TerminalSessionController(
     host: buildHost('files'),
-    repository: ImmediateTerminalRepository(session),
+    repository: FakeTerminalRepository.immediate(session),
     statePollInterval: const Duration(milliseconds: 10),
     cpuWarmupDelay: const Duration(seconds: 30),
     prefetchDebounce: debounce,

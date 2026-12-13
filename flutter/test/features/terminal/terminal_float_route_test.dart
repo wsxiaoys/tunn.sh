@@ -14,7 +14,9 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_pre
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_page.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 TerminalSessionController _buildSessionController() {
   final sftp = FakeSftpSession(
@@ -43,7 +45,7 @@ TerminalSessionController _buildSessionController() {
   );
   return TerminalSessionController(
     host: buildHost('node-a'),
-    repository: MapTerminalRepository({'node-a': aux}),
+    repository: FakeTerminalRepository.mapped({'node-a': aux}),
   );
 }
 

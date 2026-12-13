@@ -9,7 +9,10 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:vt/vt.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   setUp(() {
@@ -35,9 +38,9 @@ void main() {
   })> pumpTerminalPage(WidgetTester tester) async {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
-    final wireSession = TrackableTerminalSession();
+    final wireSession = FakeTerminalSession();
     final workspace = TerminalWorkspaceController(
-      ImmediateTerminalRepository(wireSession),
+      FakeTerminalRepository.immediate(wireSession),
     );
     addTearDown(workspace.dispose);
     final session = workspace.open(buildHost('agent-node'));

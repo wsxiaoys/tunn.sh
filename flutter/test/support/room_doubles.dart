@@ -1,0 +1,316 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/room/data/pairing_client.dart';
+import 'package:tunn_app/features/room/data/room_agents_codec.dart'
+    as agents_codec;
+import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
+import 'package:tunn_app/features/room/domain/room_client.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_repository.dart';
+import 'package:tunn_app/features/room/domain/room_watch_source.dart';
+
+import 'test_ssh_key.dart';
+
+RoomTarget buildHost(
+  String id, {
+  String username = 'user',
+  String platform = '',
+}) {
+  return RoomTarget(
+    id: id,
+    name: 'Host $id',
+    host: '192.168.1.1',
+    port: 22,
+    username: username,
+    privateKey: 'test-key',
+    platform: platform,
+  );
+}
+
+/// An in-memory [RoomRepository] for room tests. [paired] mirrors the
+/// tri-state persisted flag: null (unset), true (paired) or false (explicitly
+/// disconnected).
+class InMemoryRoomRepository implements RoomRepository {
+  InMemoryRoomRepository({
+    this.identity,
+    this.relay = const RelayConfig(),
+    this.paired,
+    this.cachedRoom,
+  });
+
+  RoomIdentity? identity;
+  RelayConfig relay;
+  bool? paired;
+  int createCount = 0;
+
+  @override
+  Future<RoomIdentity?> loadIdentity() async => identity;
+
+  @override
+  Future<RoomIdentity> createIdentity() async {
+    createCount += 1;
+    final generated = const TestSshKeyService().generateEd25519(
+      comment: defaultTargetPlatform == TargetPlatform.iOS
+          ? 'tunn-ios'
+          : 'tunn-macos',
+    );
+    return identity = RoomIdentity(
+      privateKeyPem: generated.privateKeyPem,
+      publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
+      fingerprintSha256: generated.details.fingerprintSha256,
+      comment: generated.details.comment,
+    );
+  }
+
+  @override
+  Future<void> clearIdentity() async {
+    identity = null;
+    paired = false;
+    cachedRoom = null;
+  }
+
+  @override
+  Future<RelayConfig> loadRelay() async => relay;
+
+  @override
+  Future<void> saveRelay(RelayConfig config) async => relay = config;
+
+  @override
+  Future<bool?> loadPaired() async => paired;
+
+  @override
+  Future<void> savePaired(bool isPaired) async => paired = isPaired;
+
+  RoomInfo? cachedRoom;
+  int saveCachedRoomCount = 0;
+
+  @override
+  Future<RoomInfo?> loadCachedRoom() async => cachedRoom;
+
+  @override
+  Future<void> saveCachedRoom(RoomInfo? room) async {
+    saveCachedRoomCount += 1;
+    cachedRoom = room;
+  }
+}
+
+/// A [RoomClient] that returns a canned room (or throws it).
+class FakeRoomClient implements RoomClient {
+  FakeRoomClient({this.info, this.error, this.onFetch});
+
+  RoomInfo? info;
+  Object? error;
+  void Function()? onFetch;
+  int fetchCount = 0;
+  RelayConfig? lastRelay;
+
+  /// When set, every fetch waits on it before answering, so a test can observe
+  /// the controller while the relay round-trip is still in flight.
+  Completer<void>? gate;
+
+  @override
+  Future<RoomInfo> fetchRoom({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) async {
+    fetchCount += 1;
+    lastRelay = relay;
+    onFetch?.call();
+    final pending = gate;
+    if (pending != null) {
+      await pending.future;
+    }
+    final failure = error;
+    if (failure != null) {
+      throw failure;
+    }
+    return info ??
+        const RoomInfo(room: 'r', self: 'me', nodes: []);
+  }
+}
+
+class FakeWatchHandle implements RoomWatchHandle {
+  final StreamController<String> controller = StreamController<String>();
+  int stopCount = 0;
+  bool get stopped => stopCount > 0;
+
+  @override
+  Stream<String> get lines => controller.stream;
+
+  @override
+  void stop() {
+    stopCount += 1;
+    if (!controller.isClosed) {
+      unawaited(controller.close());
+    }
+  }
+}
+
+class FakeRoomWatchSource implements RoomWatchSource {
+  FakeRoomWatchSource({this.onStart});
+
+  final void Function()? onStart;
+  final List<FakeWatchHandle> handles = <FakeWatchHandle>[];
+  final List<String> relayHostKeys = <String>[];
+
+  @override
+  RoomWatchHandle start({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    String relayHostKey = '',
+  }) {
+    relayHostKeys.add(relayHostKey);
+    onStart?.call();
+    final handle = FakeWatchHandle();
+    handles.add(handle);
+    return handle;
+  }
+}
+
+/// Builds a synthetic `blob` JSON object accepted by [FakeRoomAgentsDecoder].
+Map<String, Object?> fakeAgentsBlobJson({
+  required String roomId,
+  required List<Map<String, Object?>> agents,
+  String keyFingerprint = 'SHA256:test',
+  String? sig,
+}) {
+  return {
+    'ct': base64Encode(utf8.encode(jsonEncode({'agents': agents}))),
+    'sig': sig ?? 'fake-sig:$roomId',
+    'keys': {keyFingerprint: 'fake-wrapped-dek'},
+  };
+}
+
+/// Pure-Dart [RoomAgentsDecoder] test double for unit/widget tests that do not
+/// load `libtunn.so`.
+class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
+  const FakeRoomAgentsDecoder({this.onOpen});
+
+  final List<RoomAgent>? Function({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required Uint8List recipientSeed,
+  })?
+  onOpen;
+
+  @override
+  Uint8List? identitySeed32(RoomIdentity identity) =>
+      agents_codec.identitySeed32(identity);
+
+  @override
+  List<RoomAgent>? tryOpenRoomAgentsBlob({
+    required RoomAgentsBlob blob,
+    required String roomId,
+    required String hostKey,
+    required Uint8List recipientSeed,
+  }) {
+    final handler = onOpen;
+    if (handler != null) {
+      return handler(
+        blob: blob,
+        roomId: roomId,
+        hostKey: hostKey,
+        recipientSeed: recipientSeed,
+      );
+    }
+    if (roomId.isEmpty ||
+        recipientSeed.length != 32 ||
+        blob.ct.isEmpty ||
+        blob.sig != 'fake-sig:$roomId' ||
+        blob.keys.length != 1) {
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(utf8.decode(base64Decode(blob.ct)));
+      if (decoded is! Map) return null;
+      final rawList = decoded['agents'];
+      if (rawList is! List) return null;
+      final agents = <RoomAgent>[];
+      for (final raw in rawList) {
+        if (raw is! Map) continue;
+        final tab = raw['tab'];
+        if (tab is! String || tab.isEmpty) continue;
+        final state = AgentState.fromWire(raw['state']);
+        if (state == null) continue;
+        final rawKind = raw['kind'];
+        final kind = rawKind is String && rawKind.isNotEmpty
+            ? AgentBlockedKind.fromWire(rawKind)
+            : null;
+        final msg = raw['msg'] is String ? raw['msg']! as String : '';
+        final since = raw['since'] is String ? raw['since']! as String : '';
+        final progress = raw['progress'] is int ? raw['progress']! as int : null;
+        agents.add(
+          RoomAgent(
+            tab: tab,
+            status: AgentStatus(
+              state: state,
+              kind: kind,
+              msg: msg,
+              prevMsg: msg.isNotEmpty && raw['prev_msg'] == true,
+              progress: progress,
+              since: since,
+            ),
+            title: raw['title'] is String ? raw['title']! as String : '',
+            app: raw['app'] is String ? raw['app']! as String : '',
+            workspace: raw['workspace'] is String
+                ? raw['workspace']! as String
+                : '',
+            workspaceLabel: raw['workspace_label'] is String
+                ? raw['workspace_label']! as String
+                : '',
+            cwd: raw['cwd'] is String ? raw['cwd']! as String : '',
+            cwdLabel: raw['cwd_label'] is String
+                ? raw['cwd_label']! as String
+                : '',
+            since: since,
+          ),
+        );
+      }
+      return List<RoomAgent>.unmodifiable(agents);
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Scripted [PairingSocket] that records client JSON frames and lets tests
+/// push server messages (including a standard challenge frame).
+class ScriptedPairingSocket implements PairingSocket {
+  final StreamController<Object?> server = StreamController<Object?>();
+  final List<Map<String, Object?>> sent = <Map<String, Object?>>[];
+  final Completer<void> sentHello = Completer<void>();
+  bool closed = false;
+
+  @override
+  Stream<Object?> get messages => server.stream;
+
+  @override
+  void send(String text) {
+    final decoded = (jsonDecode(text) as Map).cast<String, Object?>();
+    sent.add(decoded);
+    if (decoded['type'] == 'hello' && !sentHello.isCompleted) {
+      sentHello.complete();
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    if (!server.isClosed) {
+      unawaited(server.close());
+    }
+  }
+
+  void push(Map<String, Object?> message) => server.add(jsonEncode(message));
+
+  void challenge() => push({
+    'type': 'challenge',
+    'nonce': base64.encode(List<int>.filled(32, 7)),
+  });
+}

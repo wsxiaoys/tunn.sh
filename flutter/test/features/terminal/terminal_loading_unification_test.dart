@@ -30,7 +30,10 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class _HangingConnectSftpRepo implements SftpRepository {
   @override
@@ -81,7 +84,7 @@ void main() {
           ),
         );
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(session),
+          FakeTerminalRepository.immediate(session),
         );
         addTearDown(workspace.dispose);
         final ctrl = workspace.open(buildHost('workstation-a'));
@@ -153,13 +156,13 @@ void main() {
         await theme.load();
 
         var attempts = 0;
-        late TrackableTerminalSession first;
+        late FakeTerminalSession first;
         final hangSecond = Completer<SshTerminalSession>();
         final workspace = TerminalWorkspaceController(
-          CallbackTerminalRepository((_, _, _) {
+          FakeTerminalRepository.callback((_, _, _) {
             attempts += 1;
             if (attempts == 1) {
-              first = TrackableTerminalSession();
+              first = FakeTerminalSession();
               return Future.value(first);
             }
             return hangSecond.future;
@@ -230,7 +233,7 @@ void main() {
           state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
         );
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(session),
+          FakeTerminalRepository.immediate(session),
         );
         addTearDown(workspace.dispose);
         workspace.open(buildHost('workstation-a'));
@@ -262,7 +265,7 @@ void main() {
         await theme.load();
 
         final connectGate = Completer<SshTerminalSession>();
-        final repo = CallbackTerminalRepository((_, _, _) => connectGate.future);
+        final repo = FakeTerminalRepository.callback((_, _, _) => connectGate.future);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final ctrl = workspace.open(buildHost('workstation-a'));
@@ -300,7 +303,7 @@ void main() {
         addTearDown(tester.view.reset);
 
         final connectGate = Completer<SshTerminalSession>();
-        final repo = CallbackTerminalRepository((_, _, _) => connectGate.future);
+        final repo = FakeTerminalRepository.callback((_, _, _) => connectGate.future);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final roomController = RoomController(
@@ -366,7 +369,7 @@ void main() {
           state: const TermState(muxer: 'herdr'),
         );
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(session),
+          FakeTerminalRepository.immediate(session),
         );
         addTearDown(workspace.dispose);
         final ctrl = workspace.open(
@@ -498,7 +501,7 @@ void main() {
         );
         final ctrl = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
         );
@@ -577,7 +580,7 @@ void main() {
         );
         final ctrl = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
         );

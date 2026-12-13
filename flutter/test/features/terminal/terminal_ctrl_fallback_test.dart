@@ -21,7 +21,10 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class _RoamingControllableAuxSession extends ControllableAuxSession
     implements RoamingTerminalSession {
@@ -146,7 +149,7 @@ void main() {
         final auxSession = ControllableAuxSession();
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: ImmediateTerminalRepository(auxSession),
+          repository: FakeTerminalRepository.immediate(auxSession),
           statePollInterval: const Duration(minutes: 5),
           snapshotAgents: _sampleAgents,
         );
@@ -300,7 +303,7 @@ void main() {
         );
         final controller = TerminalSessionController(
           host: buildHost('plain-shell'),
-          repository: ImmediateTerminalRepository(auxSession),
+          repository: FakeTerminalRepository.immediate(auxSession),
           statePollInterval: const Duration(minutes: 5),
         );
         addTearDown(controller.dispose);
@@ -338,7 +341,7 @@ void main() {
         final auxSession = ControllableAuxSession();
         final controller = TerminalSessionController(
           host: buildHost('workstation-b'),
-          repository: ImmediateTerminalRepository(auxSession),
+          repository: FakeTerminalRepository.immediate(auxSession),
           statePollInterval: const Duration(minutes: 5),
           snapshotAgents: _sampleAgents,
         );
@@ -390,7 +393,7 @@ void main() {
     test('TerminalWorkspaceController.syncRoomNodes updates open sessions', () async {
       final auxSession = ControllableAuxSession();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(auxSession),
+        FakeTerminalRepository.immediate(auxSession),
       );
       addTearDown(workspace.dispose);
 
@@ -448,7 +451,7 @@ void main() {
         final aux = ControllableAuxSession(state: liveState);
         final (:session, :theme, workspace: _) = await _pumpTerminalPage(
           tester,
-          repository: ImmediateTerminalRepository(aux),
+          repository: FakeTerminalRepository.immediate(aux),
         );
 
         // Simulate a full-screen TUI on the alternate screen buffer.
@@ -544,7 +547,7 @@ void main() {
         final aux = ControllableAuxSession(route: route);
         final (:session, :theme, workspace: _) = await _pumpTerminalPage(
           tester,
-          repository: ImmediateTerminalRepository(aux),
+          repository: FakeTerminalRepository.immediate(aux),
           roomNodes: const [
             RoomNode(
               name: 'workstation-a',
@@ -613,7 +616,7 @@ void main() {
         );
         final (:session, theme: _, workspace: _) = await _pumpTerminalPage(
           tester,
-          repository: ImmediateTerminalRepository(aux),
+          repository: FakeTerminalRepository.immediate(aux),
         );
 
         aux.emitStdout('\x1b[?1049h\x1b[2J\x1b[1;1HTUI Intact');
@@ -657,7 +660,7 @@ void main() {
         state: const TermState(cwd: '/repo', muxer: 'herdr'),
       );
       var connectCount = 0;
-      final repo = CountingTerminalRepository((_) {
+      final repo = FakeTerminalRepository.counting((_) {
         connectCount += 1;
         return connectCount == 1 ? first : second;
       });
@@ -713,7 +716,7 @@ void main() {
       final sessionB = ControllableAuxSession(
         state: const TermState(cwd: '/b'),
       );
-      final repo = CountingTerminalRepository(
+      final repo = FakeTerminalRepository.counting(
         (count) => count == 0 ? sessionA : sessionB,
       );
       final workspace = TerminalWorkspaceController(repo);
@@ -740,7 +743,7 @@ void main() {
     test('AppResumeCoordinator wires inactive/paused -> blur and resumed -> focus', () async {
       final aux = ControllableAuxSession(state: const TermState(cwd: '/repo'));
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(aux),
+        FakeTerminalRepository.immediate(aux),
       );
       addTearDown(workspace.dispose);
 
@@ -788,7 +791,7 @@ void main() {
       final aux = ControllableAuxSession(state: const TermState(cwd: '/repo'));
       final (:session, theme: _, workspace: _) = await _pumpTerminalPage(
         tester,
-        repository: ImmediateTerminalRepository(aux),
+        repository: FakeTerminalRepository.immediate(aux),
         connectBeforePump: true,
         postPumpDuration: const Duration(milliseconds: 350),
       );
@@ -825,7 +828,7 @@ void main() {
         final aux = ControllableAuxSession(route: route);
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: ImmediateTerminalRepository(aux),
+          repository: FakeTerminalRepository.immediate(aux),
           statePollInterval: const Duration(minutes: 5),
           snapshotAgents: _sampleAgents,
         );
@@ -872,7 +875,7 @@ void main() {
         final aux = ControllableAuxSession(route: route);
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: ImmediateTerminalRepository(aux),
+          repository: FakeTerminalRepository.immediate(aux),
           statePollInterval: const Duration(minutes: 5),
           snapshotAgents: _sampleAgents,
         );
@@ -927,7 +930,7 @@ void main() {
         final roaming = _RoamingControllableAuxSession(state: liveState);
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: ImmediateTerminalRepository(roaming),
+          repository: FakeTerminalRepository.immediate(roaming),
           statePollInterval: const Duration(minutes: 5),
         );
         addTearDown(controller.dispose);
@@ -968,7 +971,7 @@ void main() {
         final plainRoaming = _RoamingControllableAuxSession();
         final plainController = TerminalSessionController(
           host: buildHost('plain-ssh'),
-          repository: ImmediateTerminalRepository(plainRoaming),
+          repository: FakeTerminalRepository.immediate(plainRoaming),
           statePollInterval: const Duration(minutes: 5),
         );
         addTearDown(plainController.dispose);
@@ -992,7 +995,7 @@ void main() {
         final detachedRoaming = _RoamingControllableAuxSession(route: downRoute);
         final detachedController = TerminalSessionController(
           host: buildHost('detached-node'),
-          repository: ImmediateTerminalRepository(detachedRoaming),
+          repository: FakeTerminalRepository.immediate(detachedRoaming),
           statePollInterval: const Duration(minutes: 5),
           snapshotAgents: _sampleAgents,
         );
@@ -1016,7 +1019,7 @@ void main() {
         final first = ControllableAuxSession(state: liveState);
         final second = ControllableAuxSession(state: liveState);
         var connectCount = 0;
-        final repo = CountingTerminalRepository((_) {
+        final repo = FakeTerminalRepository.counting((_) {
           connectCount += 1;
           return connectCount == 1 ? first : second;
         });
@@ -1103,7 +1106,7 @@ void main() {
         final aux = ControllableAuxSession(state: emptyMuxerState);
         final controller = TerminalSessionController(
           host: buildHost('workstation-a'),
-          repository: ImmediateTerminalRepository(aux),
+          repository: FakeTerminalRepository.immediate(aux),
           statePollInterval: const Duration(minutes: 5),
         );
         addTearDown(controller.dispose);

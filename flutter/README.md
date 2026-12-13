@@ -193,7 +193,7 @@ Tick these on the device after `flutter run -d <device-id>`:
 
 ## Testing
 
-- Reuse or extend a double from `test/support/test_doubles.dart` instead of writing a private `_Fake…` in the test file.
+- Reuse or extend a double from the per-feature `test/support/*_doubles.dart` files (`terminal_doubles.dart`, `room_doubles.dart`, `sftp_doubles.dart`, `core_doubles.dart`, `push_doubles.dart`) instead of writing a private `_Fake…` in the test file.
 - Do not sleep on wall time in a widget test — use `package:fake_async`, a completion seam, or an injected clock.
 - Keep one `pump…`/`settle` helper per test file and call it from every `testWidgets` in that file.
 

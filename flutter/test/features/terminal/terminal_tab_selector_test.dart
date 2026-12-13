@@ -11,7 +11,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   const palette = AppPalette.catppuccin;
@@ -1600,7 +1602,7 @@ class _TabsController extends TerminalSessionController {
        _sftpValue = sftp,
        super(
          host: buildHost('tabs'),
-         repository: NoNetworkTerminalRepository(),
+         repository: FakeTerminalRepository.noNetwork(),
        );
 
   final String _muxerValue;

@@ -16,7 +16,8 @@ import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart'
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../support/test_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 void main() {
   Future<
@@ -57,7 +58,7 @@ void main() {
     await roomController.init();
 
     final workspace = TerminalWorkspaceController(
-      terminalRepository ?? NoNetworkTerminalRepository(),
+      terminalRepository ?? FakeTerminalRepository.noNetwork(),
     );
     addTearDown(workspace.dispose);
     final alerts = InAppAlertController();
@@ -169,7 +170,7 @@ void main() {
 
     final harness = await createCoordinator(
       nodes: const [targetNode],
-      terminalRepository: CompletingTerminalRepository(),
+      terminalRepository: FakeTerminalRepository.completing(),
       isTerminalOpen: () => true,
       onAgentTargetOpened: (nodeName, tab) =>
           openedTargets.add((nodeName, tab)),
@@ -208,7 +209,7 @@ void main() {
       unawaited(
         createCoordinator(
           nodes: const [targetNode],
-          terminalRepository: CompletingTerminalRepository(),
+          terminalRepository: FakeTerminalRepository.completing(),
           tabJumpTimeout: const Duration(milliseconds: 25),
         ).then((harness) {
           coordinator = harness.coordinator;
@@ -383,7 +384,7 @@ void main() {
 
     final harness = await createCoordinator(
       nodes: const [onlineNode],
-      terminalRepository: CountingTerminalRepository((_) => roamingSession),
+      terminalRepository: FakeTerminalRepository.counting((_) => roamingSession),
     );
 
     // Open and connect the session first.
@@ -408,7 +409,7 @@ void main() {
   });
 }
 
-class _ProbingTerminalSession extends TrackableTerminalSession
+class _ProbingTerminalSession extends FakeTerminalSession
     implements RoamingTerminalSession {
   _ProbingTerminalSession({super.tunnelRoute});
 

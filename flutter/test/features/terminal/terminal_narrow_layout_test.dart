@@ -8,7 +8,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   Future<void> pumpTerminalChrome(
@@ -24,7 +27,7 @@ void main() {
     addTearDown(tester.view.reset);
 
     final workspace = TerminalWorkspaceController(
-      NoNetworkTerminalRepository(),
+      FakeTerminalRepository.noNetwork(),
     );
     addTearDown(workspace.dispose);
     final session = workspace.open(buildHost('narrow'));
@@ -152,7 +155,7 @@ void main() {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
-      NoNetworkTerminalRepository(),
+      FakeTerminalRepository.noNetwork(),
     );
     addTearDown(workspace.dispose);
     workspace.open(buildHost('input-line-narrow'));
