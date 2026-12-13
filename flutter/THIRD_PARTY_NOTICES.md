@@ -15,4 +15,4 @@ This file lists third-party components and assets included in or fetched for `./
 
 | Asset | Source | License |
 | --- | --- | --- |
-| `assets/fonts/IoskeleyMonoNLNerdFontMono-Regular.ttf` | [Ioskeley Mono](https://github.com/ahatem/IoskeleyMono) v2.2.0 (NL Nerd Font Mono build) | SIL Open Font License 1.1 — see [`assets/fonts/LICENSE-IoskeleyMono.txt`](assets/fonts/LICENSE-IoskeleyMono.txt) |
+| `assets/fonts/IoskeleyMonoTermNerdFontMono-Regular.ttf` | [Ioskeley Mono](https://github.com/ahatem/IoskeleyMono) v2.2.0 (Term Nerd Font Mono build) | SIL Open Font License 1.1 — see [`assets/fonts/LICENSE-IoskeleyMono.txt`](assets/fonts/LICENSE-IoskeleyMono.txt) |

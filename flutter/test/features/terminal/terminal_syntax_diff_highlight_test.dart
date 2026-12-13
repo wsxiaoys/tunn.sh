@@ -33,7 +33,7 @@ void main() {
 
   group('Monospace font constants and fallbacks', () {
     test('TerminalFontOption exposes Menlo / Courier New / monospace fallback', () {
-      expect(kMonospaceFontFamily, 'IoskeleyMonoNLNerdFontMono');
+      expect(kMonospaceFontFamily, 'IoskeleyMonoTermNerdFontMono');
       expect(kMonospaceFontFallback, const <String>[
         'Menlo',
         'Courier New',
