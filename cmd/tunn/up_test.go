@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,12 +16,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 )
@@ -279,6 +283,22 @@ func TestUpInstallsLaunchd(t *testing.T) {
 	}
 }
 
+func decodeUTF16LEBOM(t *testing.T, b []byte) string {
+	t.Helper()
+	if len(b) < 2 || b[0] != 0xFF || b[1] != 0xFE {
+		t.Fatalf("missing UTF-16 LE BOM: got prefix %x", b[:min(len(b), 4)])
+	}
+	body := b[2:]
+	if len(body)%2 != 0 {
+		t.Fatalf("odd UTF-16 LE byte length: %d", len(body))
+	}
+	u := make([]uint16, len(body)/2)
+	for i := range u {
+		u[i] = binary.LittleEndian.Uint16(body[i*2:])
+	}
+	return string(utf16.Decode(u))
+}
+
 func TestUpInstallsSchtasksWindows(t *testing.T) {
 	_, state := statusEnv(t)
 	calls := stubUpWindows(t)
@@ -294,8 +314,18 @@ func TestUpInstallsSchtasksWindows(t *testing.T) {
 		}
 	}
 	taskXML := usersvc.TaskXMLPath(state, upUnitName)
-	if !usersvc.FileExists(taskXML) {
-		t.Fatalf("task XML %s not written", taskXML)
+	if !strings.Contains(filepath.Base(taskXML), upUnitName) {
+		t.Errorf("task XML basename %q does not contain %q", filepath.Base(taskXML), upUnitName)
+	}
+	rawXML, err := os.ReadFile(taskXML)
+	if err != nil {
+		t.Fatalf("read task XML %s: %v", taskXML, err)
+	}
+	xmlText := decodeUTF16LEBOM(t, rawXML)
+	for _, want := range []string{"_up", "--port 22879", "--log", "up.log", "tunn up"} {
+		if !strings.Contains(xmlText, want) {
+			t.Errorf("task XML missing %q:\n%s", want, xmlText)
+		}
 	}
 	if !hasCall(*calls, "schtasks", "/Create", "/TN", upUnitName, "/XML", taskXML, "/F") {
 		t.Errorf("missing schtasks /Create call: %v", *calls)
@@ -344,6 +374,45 @@ func TestDownRestoresPACAndUninstallsLinux(t *testing.T) {
 	}
 	if !hasCall(*calls, "systemctl", "--user", "disable", "--now", upUnitName) {
 		t.Errorf("down did not disable %s: %v", upUnitName, *calls)
+	}
+}
+
+func TestDownDarwin(t *testing.T) {
+	home, _ := statusEnv(t)
+	calls := stubUpDarwin(t)
+	plistPath := usersvc.PlistPath(home, upLaunchLabel)
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, []byte("<plist/>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveUpState(upStatePath(), upState{Port: 22879, WebEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	upRestorePAC = func(string) ([]string, []string, error) {
+		return []string{"Wi-Fi"}, nil, nil
+	}
+
+	var errb strings.Builder
+	if code := runDown(nil, &errb); code != 0 {
+		t.Fatalf("down darwin exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	job := usersvc.LaunchdDomain() + "/" + upLaunchLabel
+	got := errb.String()
+	for _, want := range []string{"restored system PAC on Wi-Fi", "booted out " + job, "removed " + plistPath, "tunn down"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("down darwin output missing %q:\n%s", want, got)
+		}
+	}
+	if usersvc.FileExists(plistPath) {
+		t.Error("plist still present after down")
+	}
+	if usersvc.FileExists(upStatePath()) {
+		t.Error("up.json still present after down")
+	}
+	if !hasCall(*calls, "launchctl", "bootout", job) {
+		t.Errorf("missing launchctl bootout call: %v", *calls)
 	}
 }
 
@@ -617,6 +686,210 @@ func TestUpConflictReturnsRules(t *testing.T) {
 	}
 	if rep.Device.PACState != "conflict" || !strings.Contains(rep.Device.Rules, "DOMAIN-SUFFIX,tunn,tunn-local") {
 		t.Fatalf("status device = %+v, want conflict + rules", rep.Device)
+	}
+}
+
+// If ApplyPAC or RestorePAC fails, POST /v1/web returns 500 without mutating
+// proxy state, rt.webEnabled, or up.json.
+func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	var applyErr error
+	var restoreErr error
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+		if applyErr != nil {
+			return sysproxy.ApplyResult{}, applyErr
+		}
+		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
+	}
+	upRestorePAC = func(string) ([]string, []string, error) {
+		if restoreErr != nil {
+			return nil, nil, restoreErr
+		}
+		return []string{"Wi-Fi"}, nil, nil
+	}
+
+	addr, _, _, _ := startTestUpServer(t, true)
+	baseURL := "http://" + addr
+	proxyURL, _ := url.Parse(baseURL)
+	proxyClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	// 1. Enable fails with PAC error -> 500, stays disabled everywhere.
+	applyErr = errors.New("networksetup failed")
+	resp, err := http.Post(baseURL+"/v1/web", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("POST /v1/web enable on PAC err status = %d, want 500", resp.StatusCode)
+	}
+
+	// Status reports web_enabled=false.
+	sresp, err := http.Get(baseURL + "/v1/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep statusReport
+	if err := json.NewDecoder(sresp.Body).Decode(&rep); err != nil {
+		sresp.Body.Close()
+		t.Fatal(err)
+	}
+	sresp.Body.Close()
+	if rep.Device.WebEnabled {
+		t.Fatal("status web_enabled = true after failed enable, want false")
+	}
+
+	// up.json still has web_enabled=false.
+	st, ok, err := loadUpState(upStatePath())
+	if err != nil || !ok || st.WebEnabled {
+		t.Fatalf("up.json after failed enable = (%+v, %v, %v), want WebEnabled=false", st, ok, err)
+	}
+
+	// Proxy still rejects *.tunn forwarding (403).
+	presp, err := proxyClient.Get("http://box.tunn/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	presp.Body.Close()
+	if presp.StatusCode != http.StatusForbidden {
+		t.Fatalf("proxy status after failed enable = %d, want 403", presp.StatusCode)
+	}
+
+	// 2. Now enable succeeds, then disable fails with RestorePAC error -> 500, stays enabled everywhere.
+	applyErr = nil
+	resp, err = http.Post(baseURL+"/v1/web", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/web enable status = %d, want 200", resp.StatusCode)
+	}
+
+	restoreErr = errors.New("restore failed")
+	resp, err = http.Post(baseURL+"/v1/web", "application/json", strings.NewReader(`{"enabled":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("POST /v1/web disable on PAC err status = %d, want 500", resp.StatusCode)
+	}
+
+	// Status still reports web_enabled=true and active PAC.
+	sresp, err = http.Get(baseURL + "/v1/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep = statusReport{}
+	if err := json.NewDecoder(sresp.Body).Decode(&rep); err != nil {
+		sresp.Body.Close()
+		t.Fatal(err)
+	}
+	sresp.Body.Close()
+	if !rep.Device.WebEnabled || rep.Device.PACState != "active" {
+		t.Fatalf("status after failed disable = (web_enabled=%v, pac_state=%q), want (true, active)",
+			rep.Device.WebEnabled, rep.Device.PACState)
+	}
+
+	// up.json still has web_enabled=true.
+	st, ok, err = loadUpState(upStatePath())
+	if err != nil || !ok || !st.WebEnabled {
+		t.Fatalf("up.json after failed disable = (%+v, %v, %v), want WebEnabled=true", st, ok, err)
+	}
+
+	// Proxy still accepts forwarding (not 403; fails dialing box.tunn with 502).
+	presp, err = proxyClient.Get("http://box.tunn/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	presp.Body.Close()
+	if presp.StatusCode == http.StatusForbidden {
+		t.Fatalf("proxy status after failed disable = 403, want enabled (non-403)")
+	}
+
+	// Clear restoreErr so test cleanup teardown restores cleanly.
+	restoreErr = nil
+}
+
+// Teardown drains an in-flight POST /v1/web handler and acquires webMu before
+// running the final upRestorePAC, so shutdown cannot be raced by a concurrent
+// enable re-applying the PAC after restore.
+func TestUpTeardownDrainsInFlightWebToggleBeforeRestorePAC(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	var mu sync.Mutex
+	var events []string
+	applyEntered := make(chan struct{})
+	applyRelease := make(chan struct{})
+
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+		close(applyEntered)
+		<-applyRelease
+		mu.Lock()
+		events = append(events, "apply-done")
+		mu.Unlock()
+		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
+	}
+	upRestorePAC = func(string) ([]string, []string, error) {
+		mu.Lock()
+		events = append(events, "restore")
+		mu.Unlock()
+		return []string{"Wi-Fi"}, nil, nil
+	}
+
+	addr, cancel, done, _ := startTestUpServer(t, true)
+	baseURL := "http://" + addr
+
+	toggleDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Post(baseURL+"/v1/web", "application/json", strings.NewReader(`{"enabled":true}`))
+		if err != nil {
+			toggleDone <- err
+			return
+		}
+		resp.Body.Close()
+		toggleDone <- nil
+	}()
+
+	select {
+	case <-applyEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight upApplyPAC")
+	}
+
+	// Trigger shutdown while POST /v1/web is still inside upApplyPAC.
+	cancel()
+	// Give serveUp a moment to enter Shutdown; restore must not run yet.
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	earlyEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(earlyEvents) != 0 {
+		t.Fatalf("teardown ran %v while POST /v1/web was still in flight", earlyEvents)
+	}
+
+	close(applyRelease)
+	if err := <-toggleDone; err != nil {
+		t.Fatalf("in-flight POST /v1/web error: %v", err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serveUp exit = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveUp did not finish after releasing in-flight handler")
+	}
+
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 2 || gotEvents[0] != "apply-done" || gotEvents[1] != "restore" {
+		t.Fatalf("event order = %v, want [apply-done restore]", gotEvents)
 	}
 }
 
@@ -915,11 +1188,16 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	t.Setenv("TUNN_RUNTIME", dir)
 	t.Setenv("TUNN_SSH_443", "off")
 
+	// Fake ssh answering SignalReq lines on stdin with a valid SignalResp so a
+	// real dialcli caller can complete a signaling round-trip over `_up`'s socket.
 	script := filepath.Join(t.TempDir(), "fakessh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+	fakeSSHBody := "#!/bin/sh\nid=0\nwhile IFS= read -r _line; do\n  id=$((id + 1))\n  printf '{\"id\":%d,\"ok\":true,\"payload\":{\"ok\":true}}\\n' \"$id\"\ndone\n"
+	if err := os.WriteFile(script, []byte(fakeSSHBody), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TUNN_SSH", script)
+
+	const relay = "127.0.0.1:9"
 
 	saveUpSeams(t)
 	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
@@ -931,7 +1209,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	go func() {
 		done <- serveUp(ctx, upDaemonConfig{
 			Addr:    "127.0.0.1:0",
-			Relay:   "127.0.0.1:9",
+			Relay:   relay,
 			LogPath: upLogPath(),
 			OnReady: func(bound string) { readyCh <- bound },
 		}, &strings.Builder{})
@@ -946,30 +1224,31 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	}
 	waitFor(t, func() bool { return probeUp(addr) })
 
-	sockGlob := filepath.Join(dir, "signal-*.sock")
-	var sock string
-	waitFor(t, func() bool {
-		matches, _ := filepath.Glob(sockGlob)
-		if len(matches) == 0 {
-			return false
-		}
-		sock = matches[0]
-		c, err := net.Dial("unix", sock)
-		if err != nil {
-			return false
-		}
-		c.Close()
-		return true
-	})
+	// Wait until `_up`'s persistent signal socket is warm and reused by dialcli.
+	// WarmSignal only returns nil without spawning when the socket is already
+	// dialable; trying to spawn from a `go test` binary fails in defaultSignalExec.
+	waitFor(t, func() bool { return dialcli.WarmSignal(relay) == nil })
 
 	// Both LocalAPI and persistent signal socket are live simultaneously.
 	if !probeUp(addr) {
 		t.Fatal("LocalAPI not serving")
 	}
-	if c, err := net.Dial("unix", sock); err != nil {
-		t.Fatalf("signal socket not serving: %v", err)
-	} else {
-		c.Close()
+
+	// Exercise the real `tunn dial` caller path: a signaling request through
+	// dialcli.Transport must reuse `_up`'s socket and complete end-to-end.
+	tr := dialcli.NewTransport(dialcli.TransportConfig{
+		Relay:  relay,
+		Target: "peer",
+		SSH:    []string{script},
+	})
+	rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer rcancel()
+	resp, err := tr.Relay(rctx, proto.RelayReq{})
+	if err != nil {
+		t.Fatalf("dialcli Relay over _up signal socket failed: %v", err)
+	}
+	if !resp.OK {
+		t.Fatalf("dialcli Relay resp.OK = false, want true (%+v)", resp)
 	}
 
 	// Tear down `_up`: listener closes and signal socket is removed.
@@ -986,8 +1265,23 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	if probeUp(addr) {
 		t.Error("LocalAPI still serving after teardown")
 	}
+	sockGlob := filepath.Join(dir, "signal-*.sock")
 	if matches, _ := filepath.Glob(sockGlob); len(matches) != 0 {
 		t.Errorf("signal socket not removed after teardown: %v", matches)
+	}
+
+	// After teardown, the `tunn dial` caller path must fall back to attempting
+	// to spawn an ephemeral `tunn _signal` (which fails here in defaultSignalExec
+	// because the test binary is not named `tunn`).
+	if err := dialcli.WarmSignal(relay); err == nil {
+		t.Fatal("WarmSignal succeeded after teardown; expected fallback spawn attempt")
+	} else if !strings.Contains(err.Error(), "not the tunn client binary") {
+		t.Fatalf("WarmSignal after teardown err = %v, want fallback spawn error", err)
+	}
+	if _, err := tr.Relay(rctx, proto.RelayReq{}); err == nil {
+		t.Fatal("dialcli Relay succeeded after teardown; expected fallback spawn attempt")
+	} else if !strings.Contains(err.Error(), "not the tunn client binary") {
+		t.Fatalf("dialcli Relay after teardown err = %v, want fallback spawn error", err)
 	}
 }
 

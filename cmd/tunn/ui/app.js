@@ -160,6 +160,7 @@
   function connectLogs() {
     const es = new EventSource("/v1/logs?n=200&follow=1");
     es.onopen = () => {
+      logOutput.textContent = "";
       logStreamState.textContent = "live";
     };
     es.onmessage = (ev) => {

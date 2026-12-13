@@ -488,21 +488,27 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 
 	close(rt.shutdownCh)
 	sigCancel()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), upShutdownWait)
+	if err := httpSrv.Shutdown(shutCtx); err != nil {
+		_ = httpSrv.Close()
+	}
+	shutCancel()
 	if !sigDone {
 		select {
 		case <-sigErr:
 		case <-time.After(upShutdownWait):
 		}
 	}
-	_ = httpSrv.Close()
 	_ = proxyHandler.Close()
 
 	// Always restore any system PAC tunn applied on shutdown (SIGINT/SIGTERM).
+	rt.webMu.Lock()
 	if restored, _, rerr := upRestorePAC(upPACStatePath()); rerr != nil {
 		fmt.Fprintf(logWriter, "tunn up: restore system PAC failed: %v\n", rerr)
 	} else if len(restored) > 0 {
 		fmt.Fprintf(logWriter, "tunn up: restored system PAC on %s\n", strings.Join(restored, ", "))
 	}
+	rt.webMu.Unlock()
 	return exitCode
 }
 
@@ -636,6 +642,13 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	rt.webMu.Lock()
 	defer rt.webMu.Unlock()
 
+	select {
+	case <-rt.shutdownCh:
+		writeJSONError(w, http.StatusServiceUnavailable, "shutting down")
+		return
+	default:
+	}
+
 	want := *req.Enabled
 	resp := webToggleResp{
 		Enabled: want,
@@ -643,14 +656,14 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if want {
-		rt.proxy.SetEnabled(true)
-		rt.webEnabled = true
 		res, err := upApplyPAC(rt.pacURL(), upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: web on: system PAC error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		rt.proxy.SetEnabled(true)
+		rt.webEnabled = true
 		rt.pacResult = res
 		_ = saveUpState(upStatePath(), upState{Port: rt.port, WebEnabled: true})
 		resp.Applied = res.Applied
@@ -669,15 +682,15 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(rt.logw, "tunn up: web proxy enabled (pac=%s)\n", resp.PACState)
 	} else {
-		rt.proxy.SetEnabled(false)
-		rt.webEnabled = false
-		rt.pacResult = sysproxy.ApplyResult{}
 		restored, skipped, err := upRestorePAC(upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: web off: system PAC restore error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		rt.proxy.SetEnabled(false)
+		rt.webEnabled = false
+		rt.pacResult = sysproxy.ApplyResult{}
 		_ = saveUpState(upStatePath(), upState{Port: rt.port, WebEnabled: false})
 		resp.PACState = "off"
 		resp.Restored = restored
