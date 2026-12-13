@@ -358,12 +358,14 @@ void main() {
   });
 
   group('rewrite Host to localhost helpers', () {
-    test('isTunnHostUrl matches *.tunn hosts case-insensitively', () {
+    test('isTunnHostUrl matches single-label *.tunn hosts case-insensitively', () {
       expect(isTunnHostUrl('http://laptop.tunn:5173'), isTrue);
       expect(isTunnHostUrl('https://laptop.tunn:5173'), isTrue);
       expect(isTunnHostUrl('http://LAPTOP.TUNN/app'), isTrue);
       expect(isTunnHostUrl('https://example.com'), isFalse);
       expect(isTunnHostUrl('http://.tunn:5173'), isFalse);
+      expect(isTunnHostUrl('http://..tunn:5173'), isFalse);
+      expect(isTunnHostUrl('http://a.b.tunn:5173'), isFalse);
       expect(isTunnHostUrl(''), isFalse);
     });
 

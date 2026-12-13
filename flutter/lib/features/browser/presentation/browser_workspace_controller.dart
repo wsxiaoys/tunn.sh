@@ -80,7 +80,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// this workspace does not persist (a test that only drives tabs).
   final BrowserStorage? _storage;
 
-  final Map<String, bool> _rewriteHostByOrigin = <String, bool>{};
   bool _storageLoaded = false;
   bool _disposed = false;
 
@@ -298,35 +297,17 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Whether "Rewrite Host to localhost" is enabled for [url]'s origin.
   /// Always `false` unless [url] is a supported `http://*.tunn` URL and the
   /// origin has been toggled on.
-  bool rewriteHostEnabledForUrl(String url) {
-    final originKey = rewriteHostOriginKey(url);
-    if (originKey == null) {
-      return false;
-    }
-    return _rewriteHostByOrigin[originKey] ?? false;
-  }
+  bool rewriteHostEnabledForUrl(String url) =>
+      tabState.rewriteHostEnabledForUrl(url);
 
   /// Whether the active page currently has Host rewriting enabled.
-  bool get activeRewriteHost => hasPage && rewriteHostEnabledForUrl(url);
+  bool get activeRewriteHost => tabState.activeRewriteHost;
 
   /// Flips the Host-rewrite flag for the active page's origin, notifies
-  /// listeners, and returns the new boolean state. Returns `false` (no-op) if
+  /// listeners, and returns the new boolean state. Returns `null` (no-op) if
   /// the active URL is not a supported `http://*.tunn` URL.
-  bool toggleRewriteHostForActivePage() {
-    if (!hasPage) {
-      return false;
-    }
-    final originKey = rewriteHostOriginKey(url);
-    if (originKey == null) {
-      return false;
-    }
-    final next = !(_rewriteHostByOrigin[originKey] ?? false);
-    _rewriteHostByOrigin[originKey] = next;
-    if (!_disposed) {
-      notifyListeners();
-    }
-    return next;
-  }
+  bool? toggleRewriteHostForActivePage() =>
+      tabState.toggleRewriteHostForActivePage();
 
   /// Reloads the active tab. A no-op with no tab open.
   Future<void> reload() => tabState.reload();

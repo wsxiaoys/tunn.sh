@@ -575,6 +575,9 @@ class _BrowserPageState extends State<BrowserPage>
       case BrowserPageAction.toggleRewriteHost:
         final target = rewriteHostLocalhostTarget(workspace.url);
         final enabled = workspace.toggleRewriteHostForActivePage();
+        if (enabled == null) {
+          return;
+        }
         await workspace.reload();
         if (!mounted) {
           return;
@@ -804,7 +807,7 @@ class _BrowserPageState extends State<BrowserPage>
       automaticallyImplyLeading: false,
       titleSpacing: TunnSpace.md,
       title: ListenableBuilder(
-        listenable: workspace,
+        listenable: workspace.tabState,
         builder: (context, _) => BrowserAddressBar(
           controller: _addressController,
           focusNode: _addressFocus,
