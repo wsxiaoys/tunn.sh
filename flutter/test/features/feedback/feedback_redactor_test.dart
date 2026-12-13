@@ -102,5 +102,35 @@ void main() {
         expect(out, contains('full=<pub-v6-2>'));
       },
     );
+
+    test(
+      'redacts unbracketed IPv6 with trailing colon and IPv4-mapped IPv6 '
+      'without leaking octets',
+      () {
+        final redactor = FeedbackRedactor();
+        final out = redactor.redact(
+          '03:41:40.426 probe peer-relay '
+          '2001:db8:8d5c:2a00:74:4a34:1f59:e440: context canceled\n'
+          'peer 2001:db8::1: connected\n'
+          'prefix 2001:db8:: ok\n'
+          'mapped_bare=::ffff:192.168.1.48 '
+          'mapped_bracket=[::ffff:203.0.113.42]:443',
+        );
+
+        expect(out, contains('03:41:40.426'));
+        expect(
+          out,
+          contains('probe peer-relay <pub-v6-2>: context canceled'),
+        );
+        expect(out, contains('peer <pub-v6-3>: connected'));
+        expect(out, contains('prefix <pub-v6-4> ok'));
+        expect(out, contains('mapped_bare=<pub-v6-5>'));
+        expect(out, contains('mapped_bracket=[<pub-v6-1>]:443'));
+        expect(out, isNot(contains('192.168')));
+        expect(out, isNot(contains('168.1.48')));
+        expect(out, isNot(contains('203.0.113.42')));
+        expect(out, isNot(contains('e440')));
+      },
+    );
   });
 }

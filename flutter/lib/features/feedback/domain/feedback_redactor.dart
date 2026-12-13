@@ -47,7 +47,7 @@ class FeedbackRedactor {
     r'(peer-relay:\s*dialing\s+)([A-Za-z0-9][A-Za-z0-9._-]*)',
   );
   static final RegExp _peerRelayPrefix = RegExp(
-    r'(peer-relay\s+)([A-Za-z0-9][A-Za-z0-9._-]*)(:)',
+    r'(?<!probe )(peer-relay\s+)([A-Za-z0-9][A-Za-z0-9._-]*)(:\s)',
   );
   static final RegExp _viaNode = RegExp(
     r'(\bvia\s+)([a-z0-9][a-z0-9-]{0,31})\b',
@@ -70,7 +70,7 @@ class FeedbackRedactor {
     r'\[([0-9A-Fa-f:.]+)(?:%[^\]]+)?\]',
   );
   static final RegExp _unbracketedIpv6 = RegExp(
-    r'(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9._-]+)?(?![0-9A-Za-z:])',
+    r'(?<![0-9A-Za-z:])((?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4}))(?:%[A-Za-z0-9._-]+)?(:)?(?![0-9A-Za-z:.])',
   );
   static final RegExp _ipv4 = RegExp(
     r'(?<![0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9.])',
@@ -115,9 +115,18 @@ class FeedbackRedactor {
     });
     out = out.replaceAllMapped(_unbracketedIpv6, (m) {
       final raw = m.group(0)!;
-      final zoneIdx = raw.indexOf('%');
-      final literal = zoneIdx >= 0 ? raw.substring(0, zoneIdx) : raw;
-      return _redactIpv6Literal(literal) ?? raw;
+      var literal = m.group(1)!;
+      var trailingColon = m.group(2) ?? '';
+      var replacement = _redactIpv6Literal(literal);
+      if (replacement == null &&
+          trailingColon.isEmpty &&
+          literal.endsWith(':') &&
+          !literal.endsWith('::')) {
+        literal = literal.substring(0, literal.length - 1);
+        trailingColon = ':';
+        replacement = _redactIpv6Literal(literal);
+      }
+      return replacement == null ? raw : '$replacement$trailingColon';
     });
 
     // 4. IPv4 addresses (ports like `:51820` are outside the match and kept).
