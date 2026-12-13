@@ -349,22 +349,27 @@
   }
 
   async function updateRewrite(payload) {
-    if (rewriteBusy) return;
+    if (rewriteBusy) return false;
     rewriteBusy = true;
     rewriteDefaultToggle.disabled = true;
     rewriteAddBtn.disabled = true;
+    if (lastDev) renderRewriteSection(lastDev);
     setRewriteError("");
+    let ok = false;
     try {
       await postRewrite(payload);
       lastRewriteSignature = "";
       await fetchStatus();
+      ok = true;
     } catch (err) {
       setRewriteError(`Failed to update rewrite rule: ${err.message}`);
     } finally {
       rewriteBusy = false;
       rewriteDefaultToggle.disabled = false;
       rewriteAddBtn.disabled = false;
+      if (lastDev) renderRewriteSection(lastDev);
     }
+    return ok;
   }
 
   async function loadRewritePrompt() {
@@ -686,10 +691,11 @@
 
   rewriteAddForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    if (rewriteBusy) return;
     const raw = rewriteAddInput.value.trim();
     if (!raw) return;
-    await updateRewrite({ origin: raw, enabled: true });
-    if (rewriteErrorEl.hidden) {
+    const ok = await updateRewrite({ origin: raw, enabled: true });
+    if (ok) {
       rewriteAddInput.value = "";
     }
   });

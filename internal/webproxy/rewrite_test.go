@@ -421,6 +421,22 @@ func TestHostRejectionRefreshPrompt(t *testing.T) {
 		})
 	}
 
+	// Positive case for plain http://*.tunn browser navigation where browsers
+	// omit Sec-Fetch-* headers and send Accept: text/html.
+	t.Run("trigger_accept_html_without_sec_fetch", func(t *testing.T) {
+		setResp(403, "text/plain", "", `Blocked request. This host ("laptop.tunn") is not allowed.`)
+		req, _ := http.NewRequest(http.MethodGet, "http://"+origin+"/app?q=1", nil)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := resp.Header.Get("Refresh"); got != "3; url=http://127.0.0.1:22879/?rewrite_prompt=abc123" {
+			t.Fatalf("Refresh = %q, want prompt redirect", got)
+		}
+	})
+
 	// Verify captured rejection metadata.
 	rejMu.Lock()
 	last := rejs[len(rejs)-1]
