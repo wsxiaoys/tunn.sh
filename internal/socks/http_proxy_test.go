@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/httprewrite"
 )
 
 type noopDialer struct{}
@@ -358,7 +360,7 @@ func TestHTTPProxyWebSocketUpgrade(t *testing.T) {
 			reqErrCh <- fmt.Errorf("Upgrade header = %q, want websocket", req.Header.Get("Upgrade"))
 			return
 		}
-		if !isUpgradeRequest(req.Header) {
+		if !httprewrite.IsUpgrade(req.Header) {
 			reqErrCh <- fmt.Errorf("Connection header missing upgrade token: %v", req.Header.Values("Connection"))
 			return
 		}

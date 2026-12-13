@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/netmon"
 )
 
@@ -1283,4 +1284,219 @@ func TestMountedHandlerCloseLeavesListenerServingFallback(t *testing.T) {
 	if fbResp.StatusCode != http.StatusOK || string(fbBody) != "still-alive" {
 		t.Fatalf("fallback after Close: status=%d body=%q, want 200 still-alive", fbResp.StatusCode, fbBody)
 	}
+}
+
+func tcpLoopbackPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback pair: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srvCh := make(chan net.Conn, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		srvCh <- c
+	}()
+
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial loopback pair: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	select {
+	case srv := <-srvCh:
+		t.Cleanup(func() { _ = srv.Close() })
+		return client, srv
+	case err := <-errCh:
+		t.Fatalf("accept loopback pair: %v", err)
+		return nil, nil
+	}
+}
+
+func backendActive(b *nodeBackend) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.active
+}
+
+func TestPoolConnHalfCloseAndBoundedSplice(t *testing.T) {
+	t.Parallel()
+
+	t.Run("half_close_forwards_eof_without_hard_close", func(t *testing.T) {
+		t.Parallel()
+		deadline := time.Now().Add(5 * time.Second)
+
+		peerErr := make(chan error, 1)
+		spawn := func(node string, socksPort int) (process, error) {
+			ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
+			if err != nil {
+				return nil, err
+			}
+			p := &fakeProcess{ln: ln, exit: make(chan struct{})}
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						_ = c.SetDeadline(deadline)
+						// Complete the RFC 1928 handshake (skipping waitForAccept's probe).
+						var greet [2]byte
+						if _, err := io.ReadFull(c, greet[:]); err != nil || greet[0] != 5 {
+							return
+						}
+						if _, err := io.ReadFull(c, make([]byte, int(greet[1]))); err != nil {
+							return
+						}
+						if _, err := c.Write([]byte{5, 0}); err != nil {
+							return
+						}
+						var req [4]byte
+						if _, err := io.ReadFull(c, req[:]); err != nil {
+							return
+						}
+						if req[3] == 3 {
+							var l [1]byte
+							if _, err := io.ReadFull(c, l[:]); err != nil {
+								return
+							}
+							if _, err := io.ReadFull(c, make([]byte, int(l[0])+2)); err != nil {
+								return
+							}
+						}
+						if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+							return
+						}
+
+						// Read until EOF (requires poolConn.CloseWrite to send a TCP FIN),
+						// then reply on the same conn (requires poolConn NOT to hard-close).
+						data, err := io.ReadAll(c)
+						if err != nil {
+							peerErr <- err
+							return
+						}
+						_, err = c.Write([]byte("echo:" + string(data)))
+						peerErr <- err
+					}(c)
+				}
+			}()
+			return p, nil
+		}
+
+		p := newPool(time.Minute, spawn, func(string, ...any) {})
+		t.Cleanup(p.close)
+
+		remote, err := p.dial(context.Background(), "laptop", 8080)
+		if err != nil {
+			t.Fatalf("pool.dial: %v", err)
+		}
+		pc, ok := remote.(*poolConn)
+		if !ok {
+			t.Fatalf("pool.dial returned %T, want *poolConn", remote)
+		}
+		t.Cleanup(func() { _ = remote.Close() })
+		if got := backendActive(pc.backend); got != 1 {
+			t.Fatalf("backend active after dial = %d, want 1", got)
+		}
+
+		clientConn, proxyClient := tcpLoopbackPair(t)
+		_ = clientConn.SetDeadline(deadline)
+		_ = proxyClient.SetDeadline(deadline)
+
+		spliceDone := make(chan struct{})
+		go func() {
+			defer close(spliceDone)
+			httprewrite.Splice(proxyClient, nil, remote, hijackHalfCloseGrace)
+		}()
+
+		if _, err := io.WriteString(clientConn, "ping"); err != nil {
+			t.Fatalf("client write: %v", err)
+		}
+		if err := clientConn.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatalf("client CloseWrite: %v", err)
+		}
+
+		got, err := io.ReadAll(clientConn)
+		if err != nil {
+			t.Fatalf("client ReadAll: %v", err)
+		}
+		if string(got) != "echo:ping" {
+			t.Fatalf("client received %q, want %q", string(got), "echo:ping")
+		}
+		if err := <-peerErr; err != nil {
+			t.Fatalf("peer error: %v", err)
+		}
+		<-spliceDone
+		if got := backendActive(pc.backend); got != 0 {
+			t.Fatalf("backend active after splice = %d, want 0", got)
+		}
+	})
+
+	t.Run("backend_closes_first_bounds_splice_and_releases_slot", func(t *testing.T) {
+		t.Parallel()
+
+		targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen target: %v", err)
+		}
+		t.Cleanup(func() { _ = targetLn.Close() })
+		go func() {
+			c, err := targetLn.Accept()
+			if err == nil {
+				_ = c.Close()
+			}
+		}()
+		targetPort := targetLn.Addr().(*net.TCPAddr).Port
+
+		s, _ := newTestServer(t, fakeOpts{}, time.Minute)
+		remote, err := s.handler.pool.dial(context.Background(), "laptop", targetPort)
+		if err != nil {
+			t.Fatalf("pool.dial: %v", err)
+		}
+		pc, ok := remote.(*poolConn)
+		if !ok {
+			t.Fatalf("pool.dial returned %T, want *poolConn", remote)
+		}
+		t.Cleanup(func() { _ = remote.Close() })
+		if got := backendActive(pc.backend); got != 1 {
+			t.Fatalf("backend active after dial = %d, want 1", got)
+		}
+
+		// Client stays open and never writes or half-closes.
+		clientConn, proxyClient := tcpLoopbackPair(t)
+
+		const grace = 100 * time.Millisecond
+		spliceDone := make(chan struct{})
+		go func() {
+			defer close(spliceDone)
+			httprewrite.Splice(proxyClient, nil, remote, grace)
+		}()
+
+		select {
+		case <-spliceDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Splice hung after backend closed first while client stayed open")
+		}
+
+		if got := backendActive(pc.backend); got != 0 {
+			t.Fatalf("backend active after bounded splice = %d, want 0", got)
+		}
+
+		// Client should observe EOF from proxyClient's half-close.
+		_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1)
+		if n, err := clientConn.Read(buf); n != 0 || err != io.EOF {
+			t.Fatalf("client Read after backend close = (%d, %v), want (0, io.EOF)", n, err)
+		}
+	})
 }
