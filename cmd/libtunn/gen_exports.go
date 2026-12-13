@@ -22,6 +22,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,7 +42,16 @@ type exportedFunc struct {
 
 func main() {
 	check := flag.Bool("check", false, "verify generated files match export.go without modifying them")
+	selftest := flag.Bool("selftest", false, "run gen_exports' own unit checks (build-tag predicate) and exit")
 	flag.Parse()
+
+	if *selftest {
+		if err := runBuildTagPredicateSelftest(os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "gen_exports: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	exports, err := extractExports(".")
 	if err != nil {
@@ -215,15 +225,18 @@ func extractExports(dir string) ([]exportedFunc, error) {
 }
 
 // excludedFromShippedBuilds reports whether f carries a //go:build constraint
-// that no shipped build satisfies, so its //export directives cannot be part
+// that no shipped build can satisfy, so its //export directives cannot be part
 // of the shipped export surface.
 //
 // The shipped libtunn builds (the macOS dylib, iOS, Android and the desktop
-// shared libraries) all enable cgo and cover the normal GOOS/GOARCH matrix, so
-// only a constraint demanding an *explicit* opt-in tag — the test-only
-// tunn_dart_selftest seam, or `ignore` — puts a file out of scope. A stray
-// //export in a file gated on cgo or a platform tag (darwin, ios, android,
-// linux, arm64, …) is therefore still rejected by the caller's guard.
+// shared libraries) all enable cgo and never enable the explicit opt-in tags
+// tunn_dart_selftest or ignore, but they may enable any GOOS/GOARCH/release
+// tag. A file is therefore out of scope only when its constraint is
+// unsatisfiable with cgo fixed true and those opt-in tags fixed false — the
+// remaining tags are left free, and if any assignment to them satisfies the
+// constraint the file is a shipped candidate that stays under the caller's
+// SSOT guard. A stray //export in a file gated on cgo or a platform tag
+// (darwin, ios, android, linux, arm64, …) is thus still rejected.
 func excludedFromShippedBuilds(f *ast.File) bool {
 	// Build constraints are only valid before the package clause; a later
 	// //go:build line is an ordinary comment and must not be honoured.
@@ -232,22 +245,146 @@ func excludedFromShippedBuilds(f *ast.File) bool {
 			break
 		}
 		for _, c := range cg.List {
-			if !strings.HasPrefix(c.Text, "//go:build ") {
+			if !constraint.IsGoBuild(c.Text) {
 				continue
 			}
 			expr, err := constraint.Parse(c.Text)
 			if err != nil {
+				// Unparsable constraint: keep the file in scope (guard fires).
 				return false
 			}
-			// "Satisfied" means a shipped build could enable the tag. Every
-			// tag qualifies except the ones that only ever gate non-shipped
-			// builds.
-			return !expr.Eval(func(tag string) bool {
-				return tag != "tunn_dart_selftest" && tag != "ignore"
-			})
+			return !couldBeShipped(expr)
 		}
 	}
 	return false
+}
+
+// shrunkBuildTags are the tags whose value is fixed when deciding whether a
+// constraint can be met by a shipped build: a shipped build always sets cgo and
+// never sets the explicit non-shipped opt-ins.
+var shrunkBuildTags = map[string]bool{
+	"cgo":                true,
+	"tunn_dart_selftest": false,
+	"ignore":             false,
+}
+
+// maxFreeBuildTags bounds the brute-force satisfiability search. Real build
+// constraints name only a handful of tags; past this bound the generator fails
+// closed and leaves the file in scope so a stray //export still errors.
+const maxFreeBuildTags = 12
+
+// couldBeShipped reports whether some assignment to expr's free tags satisfies
+// it while cgo stays true and tunn_dart_selftest/ignore stay false. It is a
+// deliberate over-approximation: the free GOOS/GOARCH tags are treated as
+// independently assignable, so a constraint that no real build can satisfy
+// (e.g. darwin && linux) still counts as "could be shipped" and the file stays
+// under the guard.
+func couldBeShipped(expr constraint.Expr) bool {
+	free := map[string]bool{}
+	var walk func(constraint.Expr)
+	walk = func(e constraint.Expr) {
+		switch e := e.(type) {
+		case *constraint.TagExpr:
+			if _, fixed := shrunkBuildTags[e.Tag]; !fixed {
+				free[e.Tag] = true
+			}
+		case *constraint.NotExpr:
+			walk(e.X)
+		case *constraint.AndExpr:
+			walk(e.X)
+			walk(e.Y)
+		case *constraint.OrExpr:
+			walk(e.X)
+			walk(e.Y)
+		}
+	}
+	walk(expr)
+
+	tags := make([]string, 0, len(free))
+	for t := range free {
+		tags = append(tags, t)
+	}
+	if len(tags) > maxFreeBuildTags {
+		// Too many free tags to decide cheaply: fail closed, keep in scope.
+		return true
+	}
+
+	assign := make(map[string]bool, len(tags))
+	for mask := 0; mask < 1<<len(tags); mask++ {
+		for i, t := range tags {
+			assign[t] = mask&(1<<i) != 0
+		}
+		if expr.Eval(func(tag string) bool {
+			if v, fixed := shrunkBuildTags[tag]; fixed {
+				return v
+			}
+			return assign[tag]
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+// runBuildTagPredicateSelftest exercises excludedFromShippedBuilds against a
+// table of //go:build constraints, reporting every mismatch. It is driven by
+// `go run gen_exports.go -selftest`, which TestGenExportsBuildTagPredicate
+// invokes: the predicate lives behind //go:build ignore, so it cannot be unit
+// tested in-process.
+func runBuildTagPredicateSelftest(w io.Writer) error {
+	cases := []struct {
+		constraint string
+		excluded   bool
+	}{
+		// Constraints a shipped libtunn build does satisfy stay in scope
+		// (excluded=false), so a stray //export in such a file trips the guard.
+		{"cgo", false},
+		{"darwin", false},
+		{"linux", false},
+		{"ios", false},
+		{"android", false},
+		{"amd64", false},
+		{"arm64", false},
+		{"darwin && cgo", false},
+		{"darwin && !ios", false},
+		{"linux && !android", false},
+		{"!windows", false},
+		{"!ios", false},
+		{"cgo && !windows", false},
+		{"darwin || linux", false},
+		{"darwin && linux", false},
+		{"!darwin", false},
+
+		// Constraints no shipped build can satisfy are out of scope
+		// (excluded=true): the shipped builds always set cgo and never the
+		// explicit non-shipped opt-ins.
+		{"!cgo", true},
+		{"ignore", true},
+		{"tunn_dart_selftest", true},
+		{"tunn_dart_selftest && cgo", true},
+		{"ignore || tunn_dart_selftest", true},
+		{"!cgo && darwin", true},
+	}
+
+	var failed int
+	for _, tc := range cases {
+		expr, err := constraint.Parse("//go:build " + tc.constraint)
+		if err != nil {
+			return fmt.Errorf("selftest: parse %q: %w", tc.constraint, err)
+		}
+		got := !couldBeShipped(expr)
+		status := "ok"
+		if got != tc.excluded {
+			status = "MISMATCH"
+			failed++
+		}
+		fmt.Fprintf(w, "%-40s excluded=%-5t want=%-5t %s\n", tc.constraint, got, tc.excluded, status)
+	}
+	if failed > 0 {
+		return fmt.Errorf("build-tag predicate selftest: %d/%d cases failed", failed, len(cases))
+	}
+	fmt.Fprintf(w, "build-tag predicate selftest: %d/%d cases pass\n", len(cases), len(cases))
+	return nil
 }
 
 func extractSignature(fset *token.FileSet, sym string, fn *ast.FuncDecl) (exportedFunc, error) {
