@@ -8,7 +8,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   void writeLines(
@@ -21,12 +24,12 @@ void main() {
     }
   }
 
-  List<String> sentStrings(TrackableTerminalSession wireSession) {
+  List<String> sentStrings(FakeTerminalSession wireSession) {
     return wireSession.sent.map(utf8.decode).toList();
   }
 
   Future<({
-    TrackableTerminalSession wireSession,
+    FakeTerminalSession wireSession,
     ScrollController scrollController,
     VtTerminalViewState viewState,
     TerminalSessionController session,
@@ -35,9 +38,9 @@ void main() {
 
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
-    final wireSession = TrackableTerminalSession();
+    final wireSession = FakeTerminalSession();
     final workspace = TerminalWorkspaceController(
-      ImmediateTerminalRepository(wireSession),
+      FakeTerminalRepository.immediate(wireSession),
     );
     addTearDown(workspace.dispose);
     final session = workspace.open(buildHost('agent-node'));

@@ -7,7 +7,10 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 Future<void> _pumpUntilCondition(
   WidgetTester tester,
@@ -367,9 +370,9 @@ void main() {
       (tester) async {
         addTearDown(installNoopWakelock());
 
-        final terminalSession = TrackableTerminalSession();
+        final terminalSession = FakeTerminalSession();
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+          FakeTerminalRepository.immediate(terminalSession),
         );
         final themeController = ThemeController(InMemoryThemePreferences());
         final sftpSession = FakeSftpSession(
@@ -447,9 +450,9 @@ void main() {
       (tester) async {
         addTearDown(installNoopWakelock());
 
-        final terminalSession = TrackableTerminalSession();
+        final terminalSession = FakeTerminalSession();
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+          FakeTerminalRepository.immediate(terminalSession),
         );
         final themeController = ThemeController(InMemoryThemePreferences());
         final sftpSession = FakeSftpSession(
@@ -522,9 +525,9 @@ void main() {
       (tester) async {
         addTearDown(installNoopWakelock());
 
-        final terminalSession = TrackableTerminalSession();
+        final terminalSession = FakeTerminalSession();
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(terminalSession),
+          FakeTerminalRepository.immediate(terminalSession),
         );
         final themeController = ThemeController(InMemoryThemePreferences());
         final sessionController = workspace.open(buildHost('h3'));

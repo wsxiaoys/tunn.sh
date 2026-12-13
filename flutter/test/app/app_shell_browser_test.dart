@@ -19,7 +19,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../support/test_doubles.dart';
+import '../support/core_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/sftp_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 void main() {
   late FakeSocksBackend backend;
@@ -63,10 +66,10 @@ void main() {
     return MaterialApp(
       home: AppShell(
         roomController: controller,
-        terminalRepository: NoNetworkTerminalRepository(),
+        terminalRepository: FakeTerminalRepository.noNetwork(),
         workspaceController:
             workspaceController ??
-            TerminalWorkspaceController(NoNetworkTerminalRepository()),
+            TerminalWorkspaceController(FakeTerminalRepository.noNetwork()),
         themeController: ThemeController(InMemoryThemePreferences()),
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage:
@@ -493,7 +496,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyController();
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    final workspace = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
     addTearDown(workspace.dispose);
 
     await tester.pumpWidget(shell(controller, workspaceController: workspace));
@@ -542,14 +545,14 @@ void main() {
     // A transport whose close() never returns: a half-open socket after the
     // app was backgrounded.
     late Completer<void> stalled;
-    late TrackableTerminalSession transport;
+    late FakeTerminalSession transport;
     late TerminalWorkspaceController workspace;
 
     setUp(() {
       stalled = Completer<void>();
-      transport = TrackableTerminalSession(closeGate: stalled.future);
+      transport = FakeTerminalSession(closeGate: stalled.future);
       workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(transport),
+        FakeTerminalRepository.immediate(transport),
       );
     });
 
@@ -914,9 +917,9 @@ void main() {
                 }
                 return AppShell(
                   roomController: controller,
-                  terminalRepository: NoNetworkTerminalRepository(),
+                  terminalRepository: FakeTerminalRepository.noNetwork(),
                   workspaceController: TerminalWorkspaceController(
-                    NoNetworkTerminalRepository(),
+                    FakeTerminalRepository.noNetwork(),
                   ),
                   themeController: ThemeController(InMemoryThemePreferences()),
                   sftpRepository: NoNetworkSftpRepository(),

@@ -15,7 +15,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floatin
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_video_player.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/sftp_doubles.dart';
 
 class _FakeVideoPlayerPlatform extends VideoPlayerPlatform {
   int _nextId = 1;

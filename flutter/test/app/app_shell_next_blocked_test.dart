@@ -13,7 +13,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_blocked_pill.dart';
 
-import '../support/test_doubles.dart';
+import '../support/core_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/sftp_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 void main() {
   Future<void> settle(WidgetTester tester) async {
@@ -136,7 +139,7 @@ void main() {
       );
       addTearDown(roomController.dispose);
 
-      final terminalRepo = MapTerminalRepository(
+      final terminalRepo = FakeTerminalRepository.mapped(
         {'laptop': laptopAux, 'server': serverAux},
         byName: true,
       );

@@ -4,12 +4,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   test('workspace opens, focuses, and closes machine tabs', () async {
     final workspace = TerminalWorkspaceController(
-      CompletingTerminalRepository(),
+      FakeTerminalRepository.completing(),
     );
     const firstHost = RoomTarget(
       id: 'first',
@@ -59,10 +60,10 @@ void main() {
     final gates = [Completer<void>(), Completer<void>()];
     final transports = [
       for (final gate in gates)
-        TrackableTerminalSession(closeGate: gate.future),
+        FakeTerminalSession(closeGate: gate.future),
     ];
     final workspace = TerminalWorkspaceController(
-      CountingTerminalRepository((count) => transports[count]),
+      FakeTerminalRepository.counting((count) => transports[count]),
     );
     addTearDown(workspace.dispose);
     final first = workspace.open(buildHost('first'));

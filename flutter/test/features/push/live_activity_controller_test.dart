@@ -14,7 +14,8 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 import '../../support/test_ssh_key.dart';
 import 'push_controller_test.dart';
 
@@ -1077,7 +1078,7 @@ void main() {
       relayCmds.clear();
 
       final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
+        FakeTerminalRepository.noNetwork(),
       );
       final coordinator = AppResumeCoordinator(
         roomController: roomController,

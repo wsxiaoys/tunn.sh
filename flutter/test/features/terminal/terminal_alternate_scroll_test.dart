@@ -10,7 +10,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   const enterAltScreen = '\x1b[?1049h';
@@ -20,7 +21,7 @@ void main() {
   const disableAltScroll = '\x1b[?1007l';
 
   Future<({
-    TrackableTerminalSession wire,
+    FakeTerminalSession wire,
     TerminalSessionController controller,
     VtTerminalViewState viewState,
     RenderBox viewBox,
@@ -32,10 +33,10 @@ void main() {
     bool terminalMouseInput = true,
     ScrollController? scrollController,
   }) async {
-    final wire = TrackableTerminalSession();
+    final wire = FakeTerminalSession();
     final controller = TerminalSessionController(
       host: buildHost(hostId),
-      repository: ImmediateTerminalRepository(wire),
+      repository: FakeTerminalRepository.immediate(wire),
     );
     addTearDown(controller.dispose);
 
@@ -95,7 +96,7 @@ void main() {
     return viewBox.localToGlobal(local);
   }
 
-  List<String> sentStrings(TrackableTerminalSession wire) =>
+  List<String> sentStrings(FakeTerminalSession wire) =>
       wire.sent.map(utf8.decode).toList();
 
   testWidgets(

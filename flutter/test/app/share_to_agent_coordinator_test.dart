@@ -19,7 +19,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/share_to_agent_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 
-import '../support/test_doubles.dart';
+import '../support/core_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/sftp_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 // Valid 1x1 transparent PNG bytes.
 final Uint8List _kOneByOnePng = Uint8List.fromList(const <int>[
@@ -186,7 +189,7 @@ _pumpCoordinatorHost(
       ],
     ),
   );
-  final terminalRepo = MapTerminalRepository(
+  final terminalRepo = FakeTerminalRepository.mapped(
     <String, _RecordingAuxSession>{
       'workstation-a': auxSession,
       'build-box': auxSession,

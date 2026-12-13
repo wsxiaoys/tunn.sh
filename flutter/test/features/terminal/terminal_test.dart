@@ -14,13 +14,14 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   group('TerminalSessionController', () {
     test('ignores a connection that completes after disconnect', () async {
-      final repository = PendingTerminalRepository();
-      final session = TrackableTerminalSession();
+      final repository = FakeTerminalRepository.pending();
+      final session = FakeTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('late'),
         repository: repository,
@@ -40,10 +41,10 @@ void main() {
     });
 
     test('sendModifierChord applies the armed modifier and consumes it', () async {
-      final session = TrackableTerminalSession();
+      final session = FakeTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('chord'),
-        repository: ImmediateTerminalRepository(session),
+        repository: FakeTerminalRepository.immediate(session),
       );
       addTearDown(controller.dispose);
       await controller.connect();
@@ -70,7 +71,7 @@ void main() {
       final session = FakeRoamingTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('roam'),
-        repository: ImmediateTerminalRepository(session),
+        repository: FakeTerminalRepository.immediate(session),
       );
 
       await controller.connect();
@@ -89,10 +90,10 @@ void main() {
     });
 
     test('probeLink is a safe no-op for a non-roaming session', () async {
-      final session = TrackableTerminalSession();
+      final session = FakeTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('ssh'),
-        repository: ImmediateTerminalRepository(session),
+        repository: FakeTerminalRepository.immediate(session),
       );
 
       await controller.connect();
@@ -351,10 +352,10 @@ void main() {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-        final session = TrackableTerminalSession();
+        final session = FakeTerminalSession();
         final controller = TerminalSessionController(
           host: buildHost('ios-enter'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
         );
         addTearDown(controller.dispose);
 
@@ -372,10 +373,10 @@ void main() {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-        final session = TrackableTerminalSession();
+        final session = FakeTerminalSession();
         final controller = TerminalSessionController(
           host: buildHost('ios-mixed-enter'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
         );
         addTearDown(controller.dispose);
 
@@ -388,10 +389,10 @@ void main() {
     );
 
     test('normalizes enter key output to the configured sequence', () async {
-      final session = TrackableTerminalSession();
+      final session = FakeTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('enter-sequence'),
-        repository: ImmediateTerminalRepository(session),
+        repository: FakeTerminalRepository.immediate(session),
         enterSequence: TerminalEnterSequence.crlf,
       );
       addTearDown(controller.dispose);
@@ -403,10 +404,10 @@ void main() {
     });
 
     test('normalizes raw LF enter output to the configured sequence', () async {
-      final session = TrackableTerminalSession();
+      final session = FakeTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('enter-lf'),
-        repository: ImmediateTerminalRepository(session),
+        repository: FakeTerminalRepository.immediate(session),
       );
       addTearDown(controller.dispose);
 
@@ -489,8 +490,8 @@ void main() {
       );
       final controller = TerminalSessionController(
         host: buildHost('route'),
-        repository: ImmediateTerminalRepository(
-          TrackableTerminalSession(tunnelRoute: route),
+        repository: FakeTerminalRepository.immediate(
+          FakeTerminalSession(tunnelRoute: route),
         ),
       );
       addTearDown(controller.dispose);
@@ -554,8 +555,8 @@ void main() {
       );
       final controller = TerminalSessionController(
         host: buildHost('chip'),
-        repository: ImmediateTerminalRepository(
-          TrackableTerminalSession(tunnelRoute: route),
+        repository: FakeTerminalRepository.immediate(
+          FakeTerminalSession(tunnelRoute: route),
         ),
       );
       addTearDown(controller.dispose);
@@ -598,7 +599,7 @@ class _RecordingTerminalSessionController extends TerminalSessionController {
   _RecordingTerminalSessionController({RoomTarget? host})
     : super(
         host: host ?? buildHost('repeat'),
-        repository: NoNetworkTerminalRepository(),
+        repository: FakeTerminalRepository.noNetwork(),
       );
 
   final List<VtKey> sentKeys = <VtKey>[];

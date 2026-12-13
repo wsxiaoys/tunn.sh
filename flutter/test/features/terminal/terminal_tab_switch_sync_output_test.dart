@@ -7,7 +7,8 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   group('TerminalTabSwitchTracker synchronized output awareness', () {
@@ -174,7 +175,7 @@ void main() {
         );
         final controller = TerminalSessionController(
           host: buildHost('box'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
         );
@@ -223,7 +224,7 @@ void main() {
         );
         final controller = TerminalSessionController(
           host: buildHost('box'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
           switchRedrawGrace: const Duration(milliseconds: 200),

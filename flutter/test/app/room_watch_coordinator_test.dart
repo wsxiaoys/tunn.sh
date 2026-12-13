@@ -7,7 +7,7 @@ import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
-import '../support/test_doubles.dart';
+import '../support/room_doubles.dart';
 
 void main() {
   Future<RoomController> readyRoomController() async {

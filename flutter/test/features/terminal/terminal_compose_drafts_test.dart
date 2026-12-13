@@ -26,10 +26,13 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 import '../../support/test_ssh_key.dart';
 
-class _TabbedAuxSession extends TrackableTerminalSession
+class _TabbedAuxSession extends FakeTerminalSession
     implements SshSessionAux {
   _TabbedAuxSession({
     required this.state,
@@ -237,7 +240,7 @@ void main() {
     (tester) async {
       final drafts = await createDraftStore();
       final workspace = createWorkspace(
-        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       final controller = workspace.open(buildHost('workstation-a'));
 
@@ -292,9 +295,9 @@ void main() {
       final sessionA = _TabbedAuxSession(state: _twoTabState());
       final sessionB = _TabbedAuxSession(state: _twoTabState());
       final workspace = createWorkspace(
-        MapTerminalRepository(
+        FakeTerminalRepository.mapped(
           <String, SshTerminalSession>{hostA.id: sessionA, hostB.id: sessionB},
-          fallback: (_) => TrackableTerminalSession(),
+          fallback: (_) => FakeTerminalSession(),
         ),
       );
       final ctrlA = workspace.open(hostA);
@@ -334,7 +337,7 @@ void main() {
       final drafts = await createDraftStore();
       final fetchGate = Completer<TermState?>();
       final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
-      final workspace = createWorkspace(ImmediateTerminalRepository(session));
+      final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       workspace.open(buildHost('host-1'));
 
       await pumpDraftTerminal(
@@ -368,7 +371,7 @@ void main() {
       );
       final fetchGate = Completer<TermState?>();
       final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
-      final workspace = createWorkspace(ImmediateTerminalRepository(session));
+      final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       workspace.open(buildHost('host-1'));
 
       await pumpDraftTerminal(
@@ -403,7 +406,7 @@ void main() {
       );
       final fetchGate = Completer<TermState?>();
       final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
-      final workspace = createWorkspace(ImmediateTerminalRepository(session));
+      final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       workspace.open(buildHost('host-1'));
 
       await pumpDraftTerminal(
@@ -446,7 +449,7 @@ void main() {
         loadGate: loadGate,
       );
       final session = _TabbedAuxSession(state: _twoTabState());
-      final workspace = createWorkspace(ImmediateTerminalRepository(session));
+      final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       final ctrl = workspace.open(buildHost('host-1'));
 
       await pumpDraftTerminal(
@@ -491,7 +494,7 @@ void main() {
       );
       final fetchGate = Completer<TermState?>();
       final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
-      final workspace = createWorkspace(ImmediateTerminalRepository(session));
+      final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       final ctrl = workspace.open(buildHost('host-1'));
 
       await pumpDraftTerminal(
@@ -535,7 +538,7 @@ void main() {
         state: _twoTabState(),
         newTabGate: newTabGate,
       );
-      final workspace = createWorkspace(ImmediateTerminalRepository(session));
+      final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       final ctrl = workspace.open(buildHost('host-1'));
 
       await pumpDraftTerminal(
@@ -588,7 +591,7 @@ void main() {
       final drafts = await createDraftStore();
       final reconnectFetchGate = Completer<TermState?>();
       final workspace = createWorkspace(
-        CountingTerminalRepository(
+        FakeTerminalRepository.counting(
           (count) => count == 0
               ? _TabbedAuxSession(state: _twoTabState())
               : _TabbedAuxSession(state: null, fetchGate: reconnectFetchGate),
@@ -650,9 +653,9 @@ void main() {
       final sessionA = _TabbedAuxSession(state: _twoTabState());
       final sessionB = _TabbedAuxSession(state: _twoTabState());
       final workspace = createWorkspace(
-        MapTerminalRepository(
+        FakeTerminalRepository.mapped(
           {'box-a': sessionA, 'box-b': sessionB},
-          fallback: (_) => TrackableTerminalSession(),
+          fallback: (_) => FakeTerminalSession(),
         ),
       );
       final ctrlA = workspace.open(buildHost('box-a'));
@@ -690,8 +693,8 @@ void main() {
     'non-muxer host persists and restores draft under hostId: scope across reopen',
     (tester) async {
       final first = await createDraftStore();
-      final session = TrackableTerminalSession();
-      final workspace = createWorkspace(ImmediateTerminalRepository(session));
+      final session = FakeTerminalSession();
+      final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       workspace.open(buildHost('plain-host'));
 
       final theme = await pumpDraftTerminal(
@@ -726,7 +729,7 @@ void main() {
     (tester) async {
       final drafts = await createDraftStore();
       final workspace = createWorkspace(
-        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       workspace.open(buildHost('host-1'));
 
@@ -766,7 +769,7 @@ void main() {
     (tester) async {
       final drafts = await createDraftStore();
       final workspace = createWorkspace(
-        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       workspace.open(buildHost('host-1'));
 
@@ -801,7 +804,7 @@ void main() {
         state: _twoTabState(),
         sftp: sftpSession,
       );
-      final workspace = createWorkspace(ImmediateTerminalRepository(session));
+      final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       final controller = workspace.open(buildHost('host-1'));
 
       final theme = await pumpDraftTerminal(
@@ -872,7 +875,7 @@ void main() {
         debounceDuration: const Duration(seconds: 5),
       );
       final workspace = createWorkspace(
-        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       workspace.open(buildHost('host-1'));
 
@@ -903,7 +906,7 @@ void main() {
         debounceDuration: const Duration(seconds: 5),
       );
       final workspace = createWorkspace(
-        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       workspace.open(buildHost('host-1'));
 
@@ -1002,13 +1005,13 @@ void main() {
       final roomController = RoomController(roomRepo, roomClient);
       addTearDown(roomController.dispose);
 
-      final workspace = createWorkspace(NoNetworkTerminalRepository());
+      final workspace = createWorkspace(FakeTerminalRepository.noNetwork());
 
       await tester.pumpWidget(
         MaterialApp(
           home: AppShell(
             roomController: roomController,
-            terminalRepository: NoNetworkTerminalRepository(),
+            terminalRepository: FakeTerminalRepository.noNetwork(),
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
             sftpRepository: NoNetworkSftpRepository(),

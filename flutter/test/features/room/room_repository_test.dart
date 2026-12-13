@@ -4,7 +4,7 @@ import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
 import '../../support/test_ssh_key.dart';
 
 void main() {

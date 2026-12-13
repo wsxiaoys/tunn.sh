@@ -11,7 +11,8 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   group('TerminalSessionController status polling', () {
@@ -179,7 +180,7 @@ void main() {
       fakeAsync((async) {
         final controller = TerminalSessionController(
           host: buildHost('plain'),
-          repository: ImmediateTerminalRepository(TrackableTerminalSession()),
+          repository: FakeTerminalRepository.immediate(FakeTerminalSession()),
           statePollInterval: const Duration(milliseconds: 20),
         );
         try {
@@ -388,7 +389,7 @@ void main() {
     test('exec and openSftp throw when not connected', () {
       final controller = TerminalSessionController(
         host: buildHost('offline'),
-        repository: NoNetworkTerminalRepository(),
+        repository: FakeTerminalRepository.noNetwork(),
       );
       addTearDown(controller.dispose);
 
@@ -659,7 +660,7 @@ TerminalSessionController _controllerFor(
 }) {
   return TerminalSessionController(
     host: buildHost('status'),
-    repository: ImmediateTerminalRepository(session),
+    repository: FakeTerminalRepository.immediate(session),
     statePollInterval: statePollInterval,
     cpuWarmupDelay: cpuWarmupDelay,
   );
@@ -768,7 +769,7 @@ class _StubStatusController extends TerminalSessionController {
     this.branchValue,
     this.statsValue,
     this.switchingTab = false,
-  }) : super(host: buildHost('stub'), repository: NoNetworkTerminalRepository());
+  }) : super(host: buildHost('stub'), repository: FakeTerminalRepository.noNetwork());
 
   final bool connected;
   final String? cwdValue;

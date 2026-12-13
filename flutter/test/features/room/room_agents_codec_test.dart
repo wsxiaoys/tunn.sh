@@ -10,7 +10,7 @@ import 'package:tunn_app/features/room/data/room_agents_codec.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
 
 Uint8List _hexDecode(String hex) {
   final out = Uint8List(hex.length ~/ 2);

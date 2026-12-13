@@ -20,7 +20,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_blocked_keypad.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_blocked_pill.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 const _blockedT1 = AgentStatus(
   state: AgentState.blocked,
@@ -76,7 +79,7 @@ void main() {
           final aux = ControllableAuxSession(state: _blockedState());
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
-            repository: ImmediateTerminalRepository(aux),
+            repository: FakeTerminalRepository.immediate(aux),
             statePollInterval: const Duration(hours: 1),
             cpuWarmupDelay: const Duration(hours: 1),
             optimisticUnblockReconcileDelay: const Duration(milliseconds: 40),
@@ -121,7 +124,7 @@ void main() {
           final aux = ControllableAuxSession(state: _blockedState());
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
-            repository: ImmediateTerminalRepository(aux),
+            repository: FakeTerminalRepository.immediate(aux),
             statePollInterval: const Duration(hours: 1),
             cpuWarmupDelay: const Duration(hours: 1),
             optimisticUnblockTtl: const Duration(milliseconds: 80),
@@ -164,7 +167,7 @@ void main() {
           final aux = ControllableAuxSession(state: _blockedState());
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
-            repository: ImmediateTerminalRepository(aux),
+            repository: FakeTerminalRepository.immediate(aux),
             statePollInterval: const Duration(hours: 1),
             cpuWarmupDelay: const Duration(hours: 1),
             optimisticUnblockTtl: const Duration(seconds: 30),
@@ -204,7 +207,7 @@ void main() {
           final aux = ControllableAuxSession(state: _blockedState());
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
-            repository: ImmediateTerminalRepository(
+            repository: FakeTerminalRepository.immediate(
               _PendingFirstPollAux(completer.future, aux),
             ),
             statePollInterval: const Duration(hours: 1),
@@ -251,7 +254,7 @@ void main() {
       final aux = ControllableAuxSession(state: _blockedState());
       final controller = TerminalSessionController(
         host: buildHost('laptop'),
-        repository: ImmediateTerminalRepository(aux),
+        repository: FakeTerminalRepository.immediate(aux),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         optimisticUnblockTtl: const Duration(seconds: 30),
@@ -349,7 +352,7 @@ void main() {
 
         final aux = ControllableAuxSession(state: _blockedState());
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(aux),
+          FakeTerminalRepository.immediate(aux),
         );
         addTearDown(workspace.dispose);
         workspace.open(buildHost('laptop'));
@@ -411,7 +414,7 @@ void main() {
 
         final aux = ControllableAuxSession(state: _blockedState());
         final workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(aux),
+          FakeTerminalRepository.immediate(aux),
         );
         addTearDown(workspace.dispose);
         workspace.open(buildHost('laptop'));
@@ -502,7 +505,7 @@ void main() {
             ],
           ),
         );
-        final terminalRepo = ImmediateTerminalRepository(auxSession);
+        final terminalRepo = FakeTerminalRepository.immediate(auxSession);
         final workspace = TerminalWorkspaceController(terminalRepo);
         addTearDown(workspace.dispose);
 

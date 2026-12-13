@@ -4,7 +4,7 @@ import 'package:tunn_app/core/presentation/theme_sheet.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 
-import '../support/test_doubles.dart';
+import '../support/core_doubles.dart';
 
 void main() {
   testWidgets('appearance sheet toggles terminal mouse input', (tester) async {

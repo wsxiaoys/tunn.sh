@@ -16,7 +16,10 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_p
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 SftpEntry _dir(String path, String name) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.directory);
@@ -63,7 +66,7 @@ void main() {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
-      ImmediateTerminalRepository(wire),
+      FakeTerminalRepository.immediate(wire),
     );
     addTearDown(workspace.dispose);
     final controller = workspace.open(
@@ -321,7 +324,7 @@ void main() {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();
     final workspace = TerminalWorkspaceController(
-      PendingTerminalRepository(),
+      FakeTerminalRepository.pending(),
     );
     addTearDown(workspace.dispose);
     final controller = workspace.open(
@@ -652,10 +655,10 @@ void main() {
   testWidgets(
     'TerminalSurface invokes onTapTerminal once and forwards one mouse click for a non-file plain-text path',
     (tester) async {
-      final wireSession = TrackableTerminalSession();
+      final wireSession = FakeTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('surface-race-2'),
-        repository: ImmediateTerminalRepository(wireSession),
+        repository: FakeTerminalRepository.immediate(wireSession),
       );
       addTearDown(controller.dispose);
       var taps = 0;

@@ -1,7 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/sftp_doubles.dart';
 
 void main() {
   group('SftpEntry', () {

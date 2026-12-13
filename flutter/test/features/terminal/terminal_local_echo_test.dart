@@ -8,9 +8,10 @@ import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
-class _InteractiveSession extends TrackableTerminalSession {
+class _InteractiveSession extends FakeTerminalSession {
   _InteractiveSession({super.tunnelRoute});
 
   final StreamController<List<int>> _stdout =
@@ -45,7 +46,7 @@ void main() {
         final session = _InteractiveSession(tunnelRoute: route);
         final controller = TerminalSessionController(
           host: buildHost('node-a'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
           clock: () => now,
         );
         addTearDown(() async {
@@ -120,7 +121,7 @@ void main() {
         final session = _InteractiveSession(tunnelRoute: route);
         final controller = TerminalSessionController(
           host: buildHost('node-b'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
         );
         addTearDown(() async {
           controller.dispose();
@@ -152,7 +153,7 @@ void main() {
         final session = _InteractiveSession(tunnelRoute: route);
         final controller = TerminalSessionController(
           host: buildHost('node-c'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
         );
         addTearDown(() async {
           controller.dispose();
@@ -213,7 +214,7 @@ void main() {
         final session = _InteractiveSession(tunnelRoute: route);
         final controller = TerminalSessionController(
           host: buildHost('node-d'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
         );
         addTearDown(() async {
           controller.dispose();

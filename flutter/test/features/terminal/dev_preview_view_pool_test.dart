@@ -12,7 +12,8 @@ import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -230,7 +231,7 @@ void main() {
         addTearDown(browserWorkspace.dispose);
 
         final terminalWorkspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(TrackableTerminalSession()),
+          FakeTerminalRepository.immediate(FakeTerminalSession()),
         );
         addTearDown(terminalWorkspace.dispose);
 
@@ -298,7 +299,7 @@ void main() {
       'closing a terminal session (node switch / close / closeAll) preserves the node floating items and their comments',
       () async {
         final terminalWorkspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(TrackableTerminalSession()),
+          FakeTerminalRepository.immediate(FakeTerminalSession()),
         );
         addTearDown(terminalWorkspace.dispose);
 

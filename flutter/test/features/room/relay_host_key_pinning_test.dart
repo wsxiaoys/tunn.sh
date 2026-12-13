@@ -27,7 +27,10 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 class _FakeTunnDial implements TunnDial {
   final List<TunnDialTarget> targets = <TunnDialTarget>[];
@@ -473,9 +476,9 @@ void main() {
           MaterialApp(
             home: AppShell(
               roomController: controller,
-              terminalRepository: NoNetworkTerminalRepository(),
+              terminalRepository: FakeTerminalRepository.noNetwork(),
               workspaceController: TerminalWorkspaceController(
-                NoNetworkTerminalRepository(),
+                FakeTerminalRepository.noNetwork(),
               ),
               themeController: ThemeController(InMemoryThemePreferences()),
               sftpRepository: NoNetworkSftpRepository(),

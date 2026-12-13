@@ -7,9 +7,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_contro
 import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
-class _RecordingResizeSession extends TrackableTerminalSession {
+class _RecordingResizeSession extends FakeTerminalSession {
   final List<(int, int, int, int)> resizes = <(int, int, int, int)>[];
 
   @override

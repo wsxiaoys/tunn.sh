@@ -11,7 +11,8 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 /// iPhone 13/14 portrait, in physical pixels (3x device pixel ratio).
 const _iphonePortraitPhysical = Size(390 * 3, 844 * 3);
@@ -42,7 +43,7 @@ void main() {
 
   Widget roomPage(RoomController controller) {
     final workspace = TerminalWorkspaceController(
-      NoNetworkTerminalRepository(),
+      FakeTerminalRepository.noNetwork(),
     );
     addTearDown(workspace.dispose);
     return MaterialApp(

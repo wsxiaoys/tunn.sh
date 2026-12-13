@@ -15,7 +15,11 @@ import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/push_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 import '../push/push_controller_test.dart';
 
 const _link = 'https://tunn.sh/app#t=secret123';
@@ -340,7 +344,7 @@ void main() {
       );
       addTearDown(liveActivityController.dispose);
       final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
+        FakeTerminalRepository.noNetwork(),
       );
       addTearDown(workspace.dispose);
 
@@ -354,7 +358,7 @@ void main() {
         MaterialApp(
           home: AppShell(
             roomController: h.controller,
-            terminalRepository: NoNetworkTerminalRepository(),
+            terminalRepository: FakeTerminalRepository.noNetwork(),
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
             sftpRepository: NoNetworkSftpRepository(),
@@ -400,7 +404,7 @@ void main() {
         );
         addTearDown(liveActivityController.dispose);
         final workspace = TerminalWorkspaceController(
-          NoNetworkTerminalRepository(),
+          FakeTerminalRepository.noNetwork(),
         );
         addTearDown(workspace.dispose);
 
@@ -419,7 +423,7 @@ void main() {
           MaterialApp(
             home: AppShell(
               roomController: h.controller,
-              terminalRepository: NoNetworkTerminalRepository(),
+              terminalRepository: FakeTerminalRepository.noNetwork(),
               workspaceController: workspace,
               themeController: ThemeController(InMemoryThemePreferences()),
               sftpRepository: NoNetworkSftpRepository(),

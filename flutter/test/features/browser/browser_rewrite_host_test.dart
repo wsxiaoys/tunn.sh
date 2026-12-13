@@ -14,7 +14,8 @@ import 'package:tunn_app/features/browser/presentation/widgets/browser_page_acti
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
 
 void main() {

@@ -28,7 +28,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 import '../../support/test_ssh_key.dart';
 import '../push/push_controller_test.dart';
 
@@ -135,7 +138,7 @@ void main() {
         await roomController.init();
 
         final sessions = <ControllableAuxSession>[];
-        final repo = CallbackTerminalRepository((host, initialTabId, _) async {
+        final repo = FakeTerminalRepository.callback((host, initialTabId, _) async {
           final session = ControllableAuxSession(
             state: TermState(
               muxer: 'rex',
@@ -228,10 +231,10 @@ void main() {
         final slowInactive2Gate = Completer<void>();
         final started = <String>[];
 
-        final initialByHost = <String, TrackableTerminalSession>{};
-        final repo = CallbackTerminalRepository((host, _, index) async {
+        final initialByHost = <String, FakeTerminalSession>{};
+        final repo = FakeTerminalRepository.callback((host, _, index) async {
           if (index < 3) {
-            final s = TrackableTerminalSession();
+            final s = FakeTerminalSession();
             initialByHost[host.id] = s;
             return s;
           }
@@ -243,7 +246,7 @@ void main() {
           } else if (host.id == 'active-node') {
             await slowActiveGate.future;
           }
-          return TrackableTerminalSession();
+          return FakeTerminalSession();
         });
 
         final workspace = TerminalWorkspaceController(
@@ -317,15 +320,15 @@ void main() {
       'fast active session unlocks inactive sessions immediately without waiting full head start',
       () async {
         final started = <String>[];
-        final initialByHost = <String, TrackableTerminalSession>{};
-        final repo = CallbackTerminalRepository((host, _, index) async {
+        final initialByHost = <String, FakeTerminalSession>{};
+        final repo = FakeTerminalRepository.callback((host, _, index) async {
           if (index < 2) {
-            final s = TrackableTerminalSession();
+            final s = FakeTerminalSession();
             initialByHost[host.id] = s;
             return s;
           }
           started.add(host.id);
-          return TrackableTerminalSession();
+          return FakeTerminalSession();
         });
 
         final workspace = TerminalWorkspaceController(
@@ -373,7 +376,7 @@ void main() {
             tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
           ),
         );
-        final repo = CallbackTerminalRepository((_, _, _) async => auxSession);
+        final repo = FakeTerminalRepository.callback((_, _, _) async => auxSession);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final alerts = InAppAlertController();
@@ -432,7 +435,7 @@ void main() {
           FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'ios', nodes: [])),
         );
         addTearDown(roomController.dispose);
-        final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        final workspace = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
         addTearDown(workspace.dispose);
 
         final socksGate = Completer<String>();
@@ -480,7 +483,7 @@ void main() {
         PushController pushController,
         FakePushService pushService,
         FakeRoomClient roomClient,
-        CallbackTerminalRepository terminalRepo,
+        FakeTerminalRepository terminalRepo,
         List<TerminalEvent> events,
       })
     >
@@ -506,7 +509,7 @@ void main() {
         ),
         roomClient,
       );
-      final terminalRepo = CallbackTerminalRepository(connectFactory);
+      final terminalRepo = FakeTerminalRepository.callback(connectFactory);
       final workspaceController = TerminalWorkspaceController(
         terminalRepo,
         latencyTracker: tracker,
@@ -850,7 +853,7 @@ void main() {
       () async {
         final closeGate = Completer<void>();
         final sessions = <ControllableAuxSession>[];
-        final repo = CallbackTerminalRepository((host, initialTabId, index) async {
+        final repo = FakeTerminalRepository.callback((host, initialTabId, index) async {
           final session = ControllableAuxSession(
             state: TermState(
               muxer: 'rex',
@@ -925,7 +928,7 @@ void main() {
             tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
           ),
         );
-        final repo = CallbackTerminalRepository((_, _, _) async => auxSession);
+        final repo = FakeTerminalRepository.callback((_, _, _) async => auxSession);
         final controller = TerminalSessionController(
           host: buildHost('mac'),
           repository: repo,
@@ -989,7 +992,7 @@ void main() {
             ],
           ),
         );
-        final repo = CallbackTerminalRepository((_, _, callIndex) async {
+        final repo = FakeTerminalRepository.callback((_, _, callIndex) async {
           return callIndex == 0 ? initialSession : reconnectedSession;
         });
         final controller = TerminalSessionController(
@@ -1053,7 +1056,7 @@ void main() {
         final degradedSession = ControllableAuxSession(
           state: const TermState(muxer: 'rex'),
         )..failFetchState = true;
-        final repo = CallbackTerminalRepository((_, _, callIndex) async {
+        final repo = FakeTerminalRepository.callback((_, _, callIndex) async {
           return callIndex == 0 ? initialSession : degradedSession;
         });
         final controller = TerminalSessionController(

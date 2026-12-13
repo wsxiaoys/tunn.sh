@@ -19,7 +19,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.da
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/sftp_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 String _sealedWatchLine({
   required String roomId,
@@ -96,7 +99,7 @@ void main() {
       FakeRoomClient(info: info),
       agentsDecoder: const FakeRoomAgentsDecoder(),
     );
-    final repo = terminalRepository ?? NoNetworkTerminalRepository();
+    final repo = terminalRepository ?? FakeTerminalRepository.noNetwork();
     final workspace = TerminalWorkspaceController(repo);
     addTearDown(workspace.dispose);
 
@@ -184,7 +187,7 @@ void main() {
           self: 'meng',
           nodes: [RoomNode(name: 'laptop', online: true)],
         ),
-        terminalRepository: CompletingTerminalRepository(),
+        terminalRepository: FakeTerminalRepository.completing(),
         roomWatch: watchSource,
         openRoom: false,
       );
@@ -339,7 +342,7 @@ void main() {
             ),
           ],
         ),
-        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        terminalRepository: FakeTerminalRepository.immediate(fakeSession),
       );
 
       await tester.tap(
@@ -403,7 +406,7 @@ void main() {
             ),
           ],
         ),
-        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        terminalRepository: FakeTerminalRepository.immediate(fakeSession),
       );
 
       await tester.tap(
@@ -464,7 +467,7 @@ void main() {
             ),
           ],
         ),
-        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        terminalRepository: FakeTerminalRepository.immediate(fakeSession),
         roomWatch: _FakeRoomWatchSource(),
       );
 
@@ -520,7 +523,7 @@ void main() {
             ),
           ],
         ),
-        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        terminalRepository: FakeTerminalRepository.immediate(fakeSession),
         roomWatch: _FakeRoomWatchSource(),
       );
 
@@ -586,7 +589,7 @@ void main() {
             ),
           ],
         ),
-        terminalRepository: ImmediateTerminalRepository(fakeSession),
+        terminalRepository: FakeTerminalRepository.immediate(fakeSession),
         roomWatch: _FakeRoomWatchSource(),
       );
 
@@ -630,7 +633,7 @@ void main() {
       );
       final controller = RoomController(repository, client);
       final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
+        FakeTerminalRepository.noNetwork(),
       );
       addTearDown(workspace.dispose);
       final themeController = ThemeController(InMemoryThemePreferences());
@@ -644,7 +647,7 @@ void main() {
       }) => MaterialApp(
         home: AppShell(
           roomController: controller,
-          terminalRepository: NoNetworkTerminalRepository(),
+          terminalRepository: FakeTerminalRepository.noNetwork(),
           workspaceController: workspace,
           themeController: themeController,
           sftpRepository: NoNetworkSftpRepository(),

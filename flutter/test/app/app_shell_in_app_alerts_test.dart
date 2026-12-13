@@ -20,7 +20,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:vt/vt.dart';
 
-import '../support/test_doubles.dart';
+import '../support/core_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/sftp_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 RoomAgent _agent(
   String tab,
@@ -130,14 +133,14 @@ void main() {
     final SshTerminalRepository repo =
         terminalRepository ??
         (sessions != null
-            ? MapTerminalRepository(
+            ? FakeTerminalRepository.mapped(
                 sessions,
                 byName: true,
                 fallback: (_) => ControllableAuxSession(
                   state: const TermState(muxer: 'herdr'),
                 ),
               )
-            : NoNetworkTerminalRepository());
+            : FakeTerminalRepository.noNetwork());
     final workspace = TerminalWorkspaceController(repo);
     addTearDown(workspace.dispose);
     await mountShell(
@@ -1109,7 +1112,7 @@ void main() {
       // connecting (activeTab == null, isSwitchingTab == true) on back-out.
       final shell = await bootShell(
         tester,
-        terminalRepository: PendingTerminalRepository(),
+        terminalRepository: FakeTerminalRepository.pending(),
         withInboxRepo: true,
       );
 

@@ -15,7 +15,9 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../features/push/push_controller_test.dart';
-import '../support/test_doubles.dart';
+import '../support/push_doubles.dart';
+import '../support/room_doubles.dart';
+import '../support/terminal_doubles.dart';
 
 class _DelayedInboxRepository implements InboxRepository {
   final Completer<List<InboxEntry>> loadCompleter =
@@ -189,13 +191,13 @@ void main() {
       if (activeTerminalState != null) {
         final auxSession = ControllableAuxSession(state: activeTerminalState);
         workspace = TerminalWorkspaceController(
-          ImmediateTerminalRepository(auxSession),
+          FakeTerminalRepository.immediate(auxSession),
         );
         final session = workspace.open(roomController.hostFor(room.nodes.first));
         await session.connect();
         await Future<void>.delayed(Duration.zero);
       } else {
-        workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        workspace = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
       }
       addTearDown(workspace.dispose);
 

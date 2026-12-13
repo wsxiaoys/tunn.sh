@@ -10,7 +10,9 @@ import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
 import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
-import '../../support/test_doubles.dart';
+import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -51,7 +53,7 @@ void main() {
           themeController: themeController,
           // Throws on any use: the demo must never route a connect through it.
           terminalRepository: DemoSshTerminalRepository(
-            fallback: NoNetworkTerminalRepository(),
+            fallback: FakeTerminalRepository.noNetwork(),
           ),
           sftpRepository: const DemoSftpRepository(),
           target: demoRoomTarget,

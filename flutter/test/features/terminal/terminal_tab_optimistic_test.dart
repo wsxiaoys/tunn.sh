@@ -15,7 +15,8 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 
-import '../../support/test_doubles.dart';
+import '../../support/room_doubles.dart';
+import '../../support/terminal_doubles.dart';
 
 void main() {
   group('optimistic closeTab', () {
@@ -932,7 +933,7 @@ void main() {
       final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = TerminalSessionController(
         host: buildHost('tabs'),
-        repository: ImmediateTerminalRepository(session),
+        repository: FakeTerminalRepository.immediate(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
       );
@@ -976,7 +977,7 @@ void main() {
       final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = TerminalSessionController(
         host: buildHost('tabs'),
-        repository: ImmediateTerminalRepository(session),
+        repository: FakeTerminalRepository.immediate(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
       );
@@ -1023,7 +1024,7 @@ void main() {
           ..holdTabs = true;
         final controller = TerminalSessionController(
           host: buildHost('snapshot-swipe'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
           snapshotAgents: _snapshotAgents(),
@@ -1304,7 +1305,7 @@ void main() {
           ..holdTabs = true;
         final controller = TerminalSessionController(
           host: buildHost('optimistic-last-snapshot'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
           snapshotAgents: const [
@@ -1335,7 +1336,7 @@ void main() {
         final session = _GatedAuxSession(muxer: 'herdr', tabs: _threeTabs());
         final controller = TerminalSessionController(
           host: buildHost('disconnected-snapshot'),
-          repository: ImmediateTerminalRepository(session),
+          repository: FakeTerminalRepository.immediate(session),
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
           snapshotAgents: _snapshotAgents(),
@@ -1402,7 +1403,7 @@ Future<TerminalSessionController> _connectedPreLive(
 }) async {
   final controller = TerminalSessionController(
     host: buildHost('optimistic-snapshot'),
-    repository: ImmediateTerminalRepository(session),
+    repository: FakeTerminalRepository.immediate(session),
     statePollInterval: const Duration(hours: 1),
     cpuWarmupDelay: const Duration(hours: 1),
     snapshotAgents: _snapshotAgents(),
@@ -1425,7 +1426,7 @@ Future<TerminalSessionController> _connected(
 }) async {
   final controller = TerminalSessionController(
     host: buildHost('optimistic'),
-    repository: ImmediateTerminalRepository(session),
+    repository: FakeTerminalRepository.immediate(session),
     statePollInterval: const Duration(hours: 1),
     cpuWarmupDelay: cpuWarmupDelay,
     onTabCloseStarted: onTabCloseStarted,
@@ -1445,7 +1446,7 @@ TerminalSessionController _connectedSync(
 }) {
   final controller = TerminalSessionController(
     host: buildHost('optimistic'),
-    repository: ImmediateTerminalRepository(session),
+    repository: FakeTerminalRepository.immediate(session),
     statePollInterval: const Duration(hours: 1),
     cpuWarmupDelay: cpuWarmupDelay,
   );
