@@ -90,6 +90,15 @@ func TestSocksStartReplyShape(t *testing.T) {
 	if got := decodeReply(t, socksUpdateNodes(addr, "")); got["ok"] != true {
 		t.Fatalf("update_nodes(empty) = %v, want ok", got)
 	}
+	if got := decodeReply(t, socksSetRewriteHosts(addr, `["laptop.tunn:5173","laptop.tunn:80"]`)); got["ok"] != true {
+		t.Fatalf("set_rewrite_hosts = %v, want ok", got)
+	}
+	if got := decodeReply(t, socksSetRewriteHosts(addr, "")); got["ok"] != true {
+		t.Fatalf("set_rewrite_hosts(empty) = %v, want ok", got)
+	}
+	if got := decodeReply(t, socksSetRewriteHosts(addr, "{bad json")); got["error"] == nil {
+		t.Fatalf("set_rewrite_hosts(bad json) = %v, want error", got)
+	}
 	if got := decodeReply(t, socksReset(addr)); got["ok"] != true || got["addr"] != addr {
 		t.Fatalf("reset = %v, want ok with addr %q", got, addr)
 	}
@@ -102,6 +111,9 @@ func TestSocksStartReplyShape(t *testing.T) {
 	}
 	if got := decodeReply(t, socksUpdateNodes(addr, "[]")); got["error"] == nil {
 		t.Fatalf("update_nodes after stop = %v, want an error", got)
+	}
+	if got := decodeReply(t, socksSetRewriteHosts(addr, "[]")); got["error"] == nil {
+		t.Fatalf("set_rewrite_hosts after stop = %v, want an error", got)
 	}
 }
 

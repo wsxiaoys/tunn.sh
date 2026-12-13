@@ -24,6 +24,12 @@ abstract interface class TunnSocksBackend {
   /// Returns the bridge's raw JSON reply: `{"ok":true}` or `{"error":"..."}`.
   String updateNodes(String addr, String nodesJson);
 
+  /// Replaces the set of `<host>:<port>` origins whose HTTP `Host` header is
+  /// rewritten to `localhost:<port>` on the proxy at [addr]. [originsJson] is
+  /// a JSON array of origin strings (e.g. `["laptop.tunn:5173"]`). Returns the
+  /// bridge's raw JSON reply: `{"ok":true}` or `{"error":"..."}`.
+  String setRewriteHosts(String addr, String originsJson);
+
   /// Drops the proxy's pooled node connections while keeping its listener, so
   /// a foregrounded browser keeps the address it is configured with. Returns
   /// the bridge's raw JSON reply: `{"ok":true}` or `{"error":"..."}`.
@@ -37,9 +43,10 @@ const String _emptySocksReplyError =
     '{"error":"the tunn socks bridge returned nothing"}';
 
 /// The embedded Go SOCKS5 engine (`internal/socks`), exposed to dart:ffi through
-/// its C API: `tunn_socks_start`, `tunn_socks_update_nodes`, `tunn_socks_reset`
-/// and `tunn_socks_stop`. Returned strings are released with `tunn_dial_free`,
-/// the free shared with the `tunn dial` bridge.
+/// its C API: `tunn_socks_start`, `tunn_socks_update_nodes`,
+/// `tunn_socks_set_rewrite_hosts`, `tunn_socks_reset` and `tunn_socks_stop`.
+/// Returned strings are released with `tunn_dial_free`, the free shared with
+/// the `tunn dial` bridge.
 ///
 /// On macOS the engine ships inside the same `libtunn.dylib` the dial bridge
 /// loads (built by `make dial-lib`) and is loaded with [DynamicLibrary.open]; on
@@ -52,6 +59,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
   TunnSocksLibrary._(
     this._start,
     this._updateNodes,
+    this._setRewriteHosts,
     this._reset,
     this._stop,
     this._free,
@@ -59,6 +67,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
 
   final TunnSocksStartDart _start;
   final TunnSocksUpdateNodesDart _updateNodes;
+  final TunnSocksSetRewriteHostsDart _setRewriteHosts;
   final TunnSocksResetDart _reset;
   final TunnSocksStopDart _stop;
   final TunnFreeDart _free;
@@ -72,6 +81,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
       return TunnSocksLibrary._(
         bindings.lookupTunnSocksStart(),
         bindings.lookupTunnSocksUpdateNodes(),
+        bindings.lookupTunnSocksSetRewriteHosts(),
         bindings.lookupTunnSocksReset(),
         bindings.lookupTunnSocksStop(),
         free,
@@ -130,6 +140,19 @@ class TunnSocksLibrary implements TunnSocksBackend {
       final nodesC = nodesJson.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
         _updateNodes(addrC, nodesC),
+        _free,
+        emptyError: _emptySocksReplyError,
+      );
+    });
+  }
+
+  @override
+  String setRewriteHosts(String addr, String originsJson) {
+    return using((Arena arena) {
+      final addrC = addr.toNativeUtf8(allocator: arena);
+      final originsC = originsJson.toNativeUtf8(allocator: arena);
+      return consumeNativeUtf8(
+        _setRewriteHosts(addrC, originsC),
         _free,
         emptyError: _emptySocksReplyError,
       );

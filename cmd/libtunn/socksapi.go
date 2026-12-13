@@ -75,6 +75,22 @@ func socksUpdateNodes(addr, nodesJSON string) string {
 	return okJSON()
 }
 
+// socksSetRewriteHosts replaces the set of <node>.tunn:<port> origins whose
+// HTTP Host/Origin/Referer headers are rewritten to localhost on the running
+// proxy. An empty originsJSON means "no origins".
+func socksSetRewriteHosts(addr, originsJSON string) string {
+	srv := lookupSocks(addr)
+	if srv == nil {
+		return errorJSON(errUnknownSocks)
+	}
+	origins, err := parseOrigins(originsJSON)
+	if err != nil {
+		return errorJSON(err)
+	}
+	srv.SetRewriteHosts(origins)
+	return okJSON()
+}
+
 // socksReset drops the proxy's pooled node connections, closes its stale
 // loopback connections, and re-binds its listener, rendering the reply the C API
 // returns:
@@ -138,6 +154,18 @@ func parseNodes(raw string) ([]socks.NodeEntry, error) {
 		return nil, fmt.Errorf("nodes: %w", err)
 	}
 	return nodes, nil
+}
+
+// parseOrigins decodes the rewrite-host origins JSON array the C API takes.
+func parseOrigins(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var origins []string
+	if err := json.Unmarshal([]byte(raw), &origins); err != nil {
+		return nil, fmt.Errorf("origins: %w", err)
+	}
+	return origins, nil
 }
 
 // jsonString renders any JSON reply the C API returns.

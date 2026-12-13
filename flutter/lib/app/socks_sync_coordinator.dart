@@ -120,6 +120,14 @@ class SocksSyncCoordinator {
       nodes: nodes,
     );
     _socksNodesSynced = nodes;
+    final rewriteHosts = _browserWorkspace.effectiveRewriteHostOrigins;
+    if (rewriteHosts.isNotEmpty) {
+      try {
+        proxy.setRewriteHosts(rewriteHosts);
+      } catch (_) {
+        // Best-effort sync on startup.
+      }
+    }
     if (!_disposed) {
       _endpointNotifier.value = endpoint;
     }

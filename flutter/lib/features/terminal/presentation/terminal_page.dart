@@ -100,6 +100,8 @@ class TerminalPage extends StatefulWidget {
     this.onBookmarkPreview,
     this.isPreviewBookmarked,
     this.previewBookmarkListenable,
+    this.resolvePreviewRewriteHost,
+    this.onPreviewRewriteHostChanged,
     this.devPreviewBridgeFactory,
     this.devPreviewViewPool,
     this.blockedTargets,
@@ -130,6 +132,14 @@ class TerminalPage extends StatefulWidget {
   /// Notifies when bookmark state changes so an open Dev Preview updates its
   /// star icon reactively.
   final Listenable? previewBookmarkListenable;
+
+  /// Resolves whether a Dev Preview URL should rewrite its HTTP `Host` header
+  /// to `localhost`, registering the origin with the shared Browser workspace.
+  final bool Function(String url)? resolvePreviewRewriteHost;
+
+  /// Persists and syncs a user-initiated Host-rewrite toggle for a Dev Preview
+  /// URL.
+  final void Function(String url, bool enabled)? onPreviewRewriteHostChanged;
 
   /// Optional factory that creates a live WebView bridge for the in-terminal
   /// Dev Preview overlay. When null, loopback links open in [onOpenBrowserUrl].

@@ -377,6 +377,89 @@ void main() {
     });
   });
 
+  group('rewrite hosts', () {
+    test('missing key loads an empty map', () async {
+      expect(await BrowserStorageRepository(store).loadRewriteHosts(), isEmpty);
+    });
+
+    test('round-trip preserves origin keys, values, and order', () async {
+      final repository = BrowserStorageRepository(store);
+      final overrides = <String, bool>{
+        'laptop.tunn:5173': true,
+        'gpu.tunn:8080': false,
+      };
+
+      await repository.saveRewriteHosts(overrides);
+      final loaded = await BrowserStorageRepository(store).loadRewriteHosts();
+
+      expect(loaded, overrides);
+      expect(loaded.keys.toList(), ['laptop.tunn:5173', 'gpu.tunn:8080']);
+    });
+
+    test('filters invalid keys and non-bool values and normalizes case', () async {
+      await store.write(
+        BrowserStorageRepository.rewriteHostsKey,
+        jsonEncode({
+          'Laptop.TUNN:5173': true,
+          '': true,
+          'no-port': true,
+          'bad.tunn:0': true,
+          'bad.tunn:99999': true,
+          'bad.tunn:abc': true,
+          'gpu.tunn:3000': 'yes',
+          'dev.tunn:80': false,
+        }),
+      );
+
+      final loaded = await BrowserStorageRepository(store).loadRewriteHosts();
+      expect(loaded, {
+        'laptop.tunn:5173': true,
+        'dev.tunn:80': false,
+      });
+    });
+
+    test('caps to the last maxRewriteHosts entries on save and load', () async {
+      final repository = BrowserStorageRepository(store, maxRewriteHosts: 2);
+      await repository.saveRewriteHosts({
+        'a.tunn:3000': true,
+        'b.tunn:3000': false,
+        'c.tunn:3000': true,
+      });
+
+      final raw = await store.read(BrowserStorageRepository.rewriteHostsKey);
+      expect(jsonDecode(raw!), {
+        'b.tunn:3000': false,
+        'c.tunn:3000': true,
+      });
+
+      await store.write(
+        BrowserStorageRepository.rewriteHostsKey,
+        jsonEncode({
+          'a.tunn:1': true,
+          'b.tunn:2': true,
+          'c.tunn:3': false,
+        }),
+      );
+      final loaded = await repository.loadRewriteHosts();
+      expect(loaded, {
+        'b.tunn:2': true,
+        'c.tunn:3': false,
+      });
+    });
+
+    test('unreadable or wrong-shaped JSON loads an empty map', () async {
+      final repository = BrowserStorageRepository(store);
+      for (final raw in ['{"a":', 'not json', '["a.tunn:80"]', '42', '  ']) {
+        await store.write(BrowserStorageRepository.rewriteHostsKey, raw);
+        expect(
+          await repository.loadRewriteHosts(),
+          isEmpty,
+          reason: 'raw: $raw',
+        );
+      }
+    });
+  });
+
   group('corrupt storage', () {
     test('unreadable JSON loads as empty lists', () async {
       final repository = BrowserStorageRepository(store);

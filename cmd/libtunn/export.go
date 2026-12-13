@@ -162,6 +162,17 @@ func tunn_socks_update_nodes(cAddr, cNodesJSON *C.char) *C.char {
 	return C.CString(socksUpdateNodes(cGoString(cAddr), cGoString(cNodesJSON)))
 }
 
+// tunn_socks_set_rewrite_hosts replaces the set of <node>.tunn:<port> origins
+// whose HTTP Host/Origin/Referer headers are rewritten to localhost on the
+// proxy whose address tunn_socks_start returned. An empty originsJSON means
+// "no origins". It returns {"ok":true} or {"error":"..."}. The caller owns the
+// returned string and frees it with tunn_dial_free.
+//
+//export tunn_socks_set_rewrite_hosts
+func tunn_socks_set_rewrite_hosts(cAddr, cOriginsJSON *C.char) *C.char {
+	return C.CString(socksSetRewriteHosts(cGoString(cAddr), cGoString(cOriginsJSON)))
+}
+
 // tunn_socks_reset drops the proxy's pooled node connections, closes its stale
 // loopback connections, and re-binds its 127.0.0.1 listener, so an app returning
 // to the foreground (whose suspended process had its listening socket reclaimed)

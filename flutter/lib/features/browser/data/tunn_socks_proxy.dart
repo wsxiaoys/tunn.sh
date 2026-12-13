@@ -154,6 +154,14 @@ class TunnSocksProxy implements BrowserSocksProxy {
   }
 
   @override
+  void setRewriteHosts(List<String> origins) {
+    final endpoint = _requireEndpoint('update rewrite hosts on');
+    parseTunnSocksAck(
+      _backend.setRewriteHosts(endpoint.addr, jsonEncode(origins)),
+    );
+  }
+
+  @override
   TunnSocksEndpoint reset() {
     final endpoint = _requireEndpoint('reset');
     final updated = parseTunnSocksReset(_backend.reset(endpoint.addr), endpoint);

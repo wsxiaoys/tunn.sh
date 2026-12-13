@@ -136,9 +136,10 @@ type Server struct {
 	logMu sync.Mutex
 	log   io.Writer
 
-	mu    sync.Mutex
-	nodes map[string]*nodeState
-	conns map[net.Conn]struct{}
+	mu           sync.Mutex
+	nodes        map[string]*nodeState
+	conns        map[net.Conn]struct{}
+	rewriteHosts map[string]struct{}
 }
 
 // Start listens on 127.0.0.1:0, generates this run's SOCKS5 credentials and
@@ -180,6 +181,7 @@ func Start(cfg Config) (*Server, error) {
 		ln: ln, user: user, pass: pass, dialer: d,
 		ctx: ctx, cancel: cancel, log: logw,
 		nodes: map[string]*nodeState{}, conns: map[net.Conn]struct{}{},
+		rewriteHosts: map[string]struct{}{},
 	}
 	s.UpdateNodes(cfg.Nodes)
 	s.wg.Add(1)
@@ -227,6 +229,39 @@ func (s *Server) UpdateNodes(nodes []NodeEntry) {
 			old.close()
 		}
 	}
+}
+
+// SetRewriteHosts atomically replaces the set of <node>.tunn:<port> origins
+// whose HTTP Host/Origin/Referer headers are rewritten to localhost. Invalid or
+// empty entries are ignored. The set is preserved across Reset.
+func (s *Server) SetRewriteHosts(origins []string) {
+	next := make(map[string]struct{}, len(origins))
+	for _, raw := range origins {
+		if key := normalizeRewriteOrigin(raw); key != "" {
+			next[key] = struct{}{}
+		}
+	}
+	s.mu.Lock()
+	s.rewriteHosts = next
+	s.mu.Unlock()
+}
+
+// shouldRewriteHost reports whether HTTP traffic for host:port has localhost
+// Host-header rewriting enabled. Only valid single-label <node>.tunn hosts can
+// match.
+func (s *Server) shouldRewriteHost(host, port string) bool {
+	norm := normalizeHost(host)
+	if _, ok := tunnNode(norm); !ok {
+		return false
+	}
+	if port == "" {
+		port = "80"
+	}
+	key := norm + ":" + port
+	s.mu.Lock()
+	_, ok := s.rewriteHosts[key]
+	s.mu.Unlock()
+	return ok
 }
 
 // Reset drops every pooled SSH client and every active loopback connection, then
@@ -379,6 +414,10 @@ func (s *Server) handle(c net.Conn) {
 	}
 	if err := writeReply(c, repSuccess); err != nil {
 		_ = remote.Close()
+		return
+	}
+	if s.shouldRewriteHost(req.host, req.port) {
+		s.spliceOrRewriteHTTP(c, br, remote, req.host, req.port)
 		return
 	}
 	splice(bc, remote)

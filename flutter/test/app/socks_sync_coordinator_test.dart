@@ -15,6 +15,7 @@ class _FakeSocksProxy implements BrowserSocksProxy {
   int startCalls = 0;
   int stopCalls = 0;
   final List<List<SocksNode>> updatedNodes = <List<SocksNode>>[];
+  final List<List<String>> rewriteHostUpdates = <List<String>>[];
   String? lastRelay;
   String? lastRelayHostKey;
 
@@ -47,6 +48,11 @@ class _FakeSocksProxy implements BrowserSocksProxy {
   @override
   void updateNodes(List<SocksNode> nodes) {
     updatedNodes.add(List<SocksNode>.of(nodes));
+  }
+
+  @override
+  void setRewriteHosts(List<String> origins) {
+    rewriteHostUpdates.add(List<String>.of(origins));
   }
 
   @override
@@ -238,5 +244,37 @@ void main() {
     await Future<void>.delayed(Duration.zero);
 
     expect(browserWorkspace.endpoint, rebound);
+  });
+
+  test('ensureProxy pushes effective rewrite hosts immediately after start', () async {
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'me', nodes: [])),
+    );
+    addTearDown(roomController.dispose);
+    await roomController.init();
+
+    final proxy = _FakeSocksProxy();
+    late final SocksSyncCoordinator coordinator;
+    final browserWorkspace = BrowserWorkspaceController(
+      startProxy: () => coordinator.ensureProxy(),
+      socksProxy: proxy,
+      createDriver: FakeBrowserWebViewDriver.new,
+    );
+    addTearDown(browserWorkspace.dispose);
+    coordinator = SocksSyncCoordinator(
+      roomController: roomController,
+      browserWorkspace: browserWorkspace,
+      socksProxy: proxy,
+    );
+    addTearDown(coordinator.dispose);
+
+    browserWorkspace.resolveDevPreviewRewriteHost('http://a.tunn:5173');
+    expect(proxy.rewriteHostUpdates, isEmpty);
+
+    await coordinator.ensureProxy();
+    expect(proxy.rewriteHostUpdates, [
+      ['a.tunn:5173'],
+    ]);
   });
 }

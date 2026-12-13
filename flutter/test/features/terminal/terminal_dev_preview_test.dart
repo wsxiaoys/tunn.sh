@@ -2356,6 +2356,52 @@ void main() {
         expect(sw.onChanged, isNull);
         expect(toggledValues, isEmpty);
       });
+
+      testWidgets(
+        'TerminalPage wires resolvePreviewRewriteHost and onPreviewRewriteHostChanged',
+        (tester) async {
+          final resolvedUrls = <String>[];
+          final changedEvents = <(String, bool)>[];
+          var reloadCountWhenChanged = -1;
+          late List<_FakeDevPreviewBridge> bridges;
+
+          final result = await pumpTerminalPageAndOpenDevPreview(
+            tester,
+            resolvePreviewRewriteHost: (url) {
+              resolvedUrls.add(url);
+              // Simulate a persisted OFF override for this origin.
+              return false;
+            },
+            onPreviewRewriteHostChanged: (url, enabled) {
+              changedEvents.add((url, enabled));
+              reloadCountWhenChanged = bridges.single.reloadCount;
+            },
+          );
+          bridges = result.bridges;
+
+          expect(resolvedUrls, ['http://workstation-a.tunn:5173/dashboard']);
+
+          // Open options sheet: switch reflects resolved false state.
+          await tester.tap(
+            find.byKey(TerminalDevPreviewOverlay.optionsButtonKey),
+          );
+          await tester.pumpAndSettle();
+          final switchFinder = find.byKey(
+            const ValueKey('dev-preview-rewrite-host-switch'),
+          );
+          expect(tester.widget<Switch>(switchFinder).value, isFalse);
+
+          // Toggle ON: callback fires BEFORE bridge.reload().
+          await tester.tap(switchFinder);
+          await tester.pumpAndSettle();
+
+          expect(changedEvents, [
+            ('http://workstation-a.tunn:5173/dashboard', true),
+          ]);
+          expect(reloadCountWhenChanged, 0);
+          expect(bridges.single.reloadCount, 1);
+        },
+      );
     });
   });
 }
@@ -2454,6 +2500,8 @@ pumpTerminalPageAndOpenDevPreview(
   void Function(TerminalWorkspaceController workspace)? beforePump,
   bool openDevPreview = true,
   VoidCallback? onLinkSheetOpen,
+  bool Function(String url)? resolvePreviewRewriteHost,
+  void Function(String url, bool enabled)? onPreviewRewriteHostChanged,
 }) async {
   _usePhoneViewport(tester);
 
@@ -2481,6 +2529,8 @@ pumpTerminalPageAndOpenDevPreview(
               FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
             ),
         onOpenBrowserUrl: (_) {},
+        resolvePreviewRewriteHost: resolvePreviewRewriteHost,
+        onPreviewRewriteHostChanged: onPreviewRewriteHostChanged,
         screenshotEvents: screenshotEvents,
         devPreviewBridgeFactory:
             ({

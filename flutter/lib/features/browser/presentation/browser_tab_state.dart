@@ -34,7 +34,8 @@ class BrowserTabState extends ChangeNotifier {
 
   final List<BrowserTab> _tabs = <BrowserTab>[];
   final Map<String, BrowserTab> _ephemeralTabs = <String, BrowserTab>{};
-  final Map<String, bool> _rewriteHostByOrigin = <String, bool>{};
+  final Map<String, bool> _rewriteHostOverrides = <String, bool>{};
+  final Set<String> _devPreviewDefaultRewriteOrigins = <String>{};
   int _activeIndex = 0;
   int _tabSeq = 0;
 
@@ -149,15 +150,90 @@ class BrowserTabState extends ChangeNotifier {
   Future<void> clearFindInPage() =>
       activeTab?.clearFindInPage() ?? Future<void>.value();
 
+  /// Replaces the explicit per-origin Host-rewrite overrides (e.g. after
+  /// loading from persisted storage) and notifies listeners if anything
+  /// changed.
+  void hydrateRewriteHostOverrides(Map<String, bool> overrides) {
+    if (_disposed) {
+      return;
+    }
+    if (mapEquals(_rewriteHostOverrides, overrides)) {
+      return;
+    }
+    _rewriteHostOverrides
+      ..clear()
+      ..addAll(overrides);
+    notifyListeners();
+  }
+
+  /// Explicit user Host-rewrite overrides (`"<host>:<port>" -> bool`),
+  /// ordered from oldest to most recently updated.
+  Map<String, bool> get rewriteHostOverrides =>
+      Map<String, bool>.unmodifiable(_rewriteHostOverrides);
+
+  /// Sorted list of `<host>:<port>` origins that should currently rewrite
+  /// `Host` to `localhost`: every explicit `true` override plus every active
+  /// Dev Preview origin without an explicit override.
+  List<String> get effectiveRewriteHostOrigins {
+    final enabled = <String>[
+      for (final entry in _rewriteHostOverrides.entries)
+        if (entry.value) entry.key,
+      for (final key in _devPreviewDefaultRewriteOrigins)
+        if (!_rewriteHostOverrides.containsKey(key)) key,
+    ];
+    enabled.sort();
+    return enabled;
+  }
+
   /// Whether "Rewrite Host to localhost" is enabled for [url]'s origin.
-  /// Always `false` unless [url] is a supported `http://*.tunn` URL and the
-  /// origin has been toggled on.
+  /// Always `false` unless [url] is a supported `http://*.tunn` URL and either
+  /// an explicit override is `true` or the origin is an active Dev Preview
+  /// origin without an explicit override.
   bool rewriteHostEnabledForUrl(String url) {
-    final originKey = rewriteHostOriginKey(url);
-    if (originKey == null) {
+    if (!isRewriteHostSupportedUrl(url)) {
       return false;
     }
-    return _rewriteHostByOrigin[originKey] ?? false;
+    final key = rewriteHostOriginKey(url)!;
+    final override = _rewriteHostOverrides[key];
+    if (override != null) {
+      return override;
+    }
+    return _devPreviewDefaultRewriteOrigins.contains(key);
+  }
+
+  /// Registers [url]'s origin as an active Dev Preview origin (which defaults
+  /// to Host rewriting ON unless the user has saved an explicit override) and
+  /// returns the effective boolean state.
+  bool registerDevPreviewOrigin(String url) {
+    if (!isRewriteHostSupportedUrl(url)) {
+      return false;
+    }
+    final key = rewriteHostOriginKey(url)!;
+    final override = _rewriteHostOverrides[key];
+    if (override != null) {
+      return override;
+    }
+    if (_devPreviewDefaultRewriteOrigins.add(key) && !_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// Records an explicit Host-rewrite override for [url]'s origin, refreshes
+  /// its recency, notifies listeners, and returns [enabled]. Returns `null`
+  /// (no-op) when [url] is not a supported `http://*.tunn` URL.
+  bool? setRewriteHostForUrl(String url, bool enabled) {
+    if (!isRewriteHostSupportedUrl(url)) {
+      return null;
+    }
+    final key = rewriteHostOriginKey(url)!;
+    _devPreviewDefaultRewriteOrigins.remove(key);
+    _rewriteHostOverrides.remove(key);
+    _rewriteHostOverrides[key] = enabled;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return enabled;
   }
 
   /// Whether the active page currently has Host rewriting enabled.
@@ -170,16 +246,8 @@ class BrowserTabState extends ChangeNotifier {
     if (!hasPage) {
       return null;
     }
-    final originKey = rewriteHostOriginKey(url);
-    if (originKey == null) {
-      return null;
-    }
-    final next = !(_rewriteHostByOrigin[originKey] ?? false);
-    _rewriteHostByOrigin[originKey] = next;
-    if (!_disposed) {
-      notifyListeners();
-    }
-    return next;
+    final current = rewriteHostEnabledForUrl(url);
+    return setRewriteHostForUrl(url, !current);
   }
 
   /// Reloads the active tab. A no-op with no tab open.

@@ -128,12 +128,16 @@ extension _TerminalPageDevPreview on _TerminalPageState {
             ? _devPreviewBridge!.tabId == targetTabId
             : (_devPreviewFloatingItemId == null &&
                   _devPreviewSession?.url == parsed.url));
+    final rewriteHost =
+        widget.resolvePreviewRewriteHost?.call(parsed.url) ??
+        parsed.rewriteHostToLocalhost;
     if (matchesCurrent) {
       _devPreviewSessionNotifier!.value = _devPreviewSession!.copyWith(
         nodeName: parsed.nodeName,
         port: parsed.port,
         path: parsed.path,
         scheme: parsed.scheme,
+        rewriteHostToLocalhost: rewriteHost,
       );
       unawaited(_pushDevPreviewRoute(expandFromFloat: expandFromFloat));
       return;
@@ -146,9 +150,10 @@ extension _TerminalPageDevPreview on _TerminalPageState {
           _handleDevPreviewUrlChanged(nodeId, fallbackName, nextUrl),
       tabId: targetTabId,
     );
+    final baseSession = parsed.copyWith(rewriteHostToLocalhost: rewriteHost);
     final initialSession = existingFloating == null
-        ? parsed
-        : parsed.copyWith(
+        ? baseSession
+        : baseSession.copyWith(
             hmrConnected: existingFloating.hmrConnected,
             comments: _previewCommentsFromFloating(existingFloating.comments),
           );
@@ -209,6 +214,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
         if (current == null || _devPreviewSessionNotifier == null) {
           return;
         }
+        widget.onPreviewRewriteHostChanged?.call(current.url, enabled);
         _devPreviewSessionNotifier!.value = current.copyWith(
           rewriteHostToLocalhost: enabled,
         );
@@ -308,11 +314,15 @@ extension _TerminalPageDevPreview on _TerminalPageState {
     if (updated == null) {
       return;
     }
+    final rewriteHost =
+        widget.resolvePreviewRewriteHost?.call(updated.url) ??
+        updated.rewriteHostToLocalhost;
     notifier.value = notifier.value.copyWith(
       nodeName: updated.nodeName,
       port: updated.port,
       path: updated.path,
       scheme: updated.scheme,
+      rewriteHostToLocalhost: rewriteHost,
     );
   }
 

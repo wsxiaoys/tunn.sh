@@ -79,7 +79,8 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			return
 		}
-		remote, err := s.open(request{host: normalizeHost(host), port: port})
+		normHost := normalizeHost(host)
+		remote, err := s.open(request{host: normHost, port: port})
 		if err != nil {
 			body := "502 Bad Gateway (CONNECT): " + err.Error() + "\n"
 			_, _ = fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
@@ -88,6 +89,10 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		}
 		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			_ = remote.Close()
+			return
+		}
+		if s.shouldRewriteHost(normHost, port) {
+			s.spliceOrRewriteHTTP(c, br, remote, normHost, port)
 			return
 		}
 		splice(&bufConn{Conn: c, r: br}, remote)
@@ -104,7 +109,8 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
-	remote, err := s.open(request{host: normalizeHost(host), port: port})
+	normHost := normalizeHost(host)
+	remote, err := s.open(request{host: normHost, port: port})
 	if err != nil {
 		body := "502 Bad Gateway (HTTP): " + err.Error() + "\n"
 		_, _ = fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
@@ -113,6 +119,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	}
 
 	upgrade := isUpgradeRequest(req.Header)
+	rewrite := s.shouldRewriteHost(normHost, port)
 
 	// Rewrite proxy-form request into origin-form and strip hop-by-hop proxy headers.
 	if req.Host == "" {
@@ -123,6 +130,9 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	req.URL.Host = ""
 	req.Header.Del("Proxy-Authorization")
 	req.Header.Del("Proxy-Connection")
+	if rewrite {
+		rewriteRequestHeaders(req, normHost, port)
+	}
 	if !upgrade {
 		req.Header.Set("Connection", "close")
 		req.Close = true
@@ -138,6 +148,9 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	if err != nil {
 		_ = remote.Close()
 		return
+	}
+	if rewrite {
+		rewriteResponseHeaders(resp, normHost, port)
 	}
 
 	if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
