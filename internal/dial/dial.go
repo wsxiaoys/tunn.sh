@@ -352,7 +352,7 @@ func Run(ctx context.Context, cfg Config) error {
 //     upgradeProbeMu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, routeKind, pathTier, portHops,
-//     rebindNeeded, detachAt, curRun, no0RTT, noHairpin.
+//     rebindNeeded, peerRelayRoamProbe, detachAt, curRun, no0RTT, noHairpin.
 type runner struct {
 	cfg       Config
 	transport RelayTransport
@@ -373,6 +373,11 @@ type runner struct {
 	// rebindNeeded requests a fresh UDP socket before the next resume redial
 	// (set on wake/network-change probes and on redial race failures).
 	rebindNeeded atomic.Bool
+	// peerRelayRoamProbe requests that the next background upgrade probe while
+	// on pathPeerRelay run over a freshly bound temporary UDP socket (without
+	// closing the live socket in r.udpTransport). Set ONLY on a genuine
+	// interface change (netmon.ReasonIface), never on same-network Probe/Wake.
+	peerRelayRoamProbe atomic.Bool
 	// detachAt holds the UnixNano timestamp when the current detached reconnect
 	// cycle began (0 while connected), so repeated backoff redials against an
 	// offline node do not retire a healthy relay connection dialed after the

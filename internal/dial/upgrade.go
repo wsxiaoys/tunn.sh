@@ -644,7 +644,16 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		// Safe only while on the central relay (never on pathPeerRelay, which
 		// rides r.tr). Recovers direct upgrades after a transient UDP bind()
 		// failure during an earlier redial or an asynchronously closed socket.
+		r.peerRelayRoamProbe.Store(false)
 		r.rebind(ctx)
+	}
+	if tier == pathPeerRelay && r.peerRelayRoamProbe.Swap(false) {
+		// On pathPeerRelay the live session rides r.tr, so we must NOT rebind
+		// r.udpTransport in place. Instead, after a genuine interface change
+		// (netmon.ReasonIface), run the probe over a freshly bound temporary
+		// UDP socket: if it produces a winner, retire the temporary bundle tied
+		// to that winner's QUIC conn lifetime; otherwise tear it down at once.
+		return r.probeUpgradeOnTempSocket(ctx, pctx, allowPeerRelay, acceptDirect)
 	}
 	r.token = newToken()
 	r.earlyW = nil
@@ -687,6 +696,122 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		acceptDirect:   acceptDirect,
 	})
 	return w, err
+}
+
+// runnerLogWriter serializes log writes from a temporary probe runner through
+// the parent runner's logMu so cfg.Log (which may be a non-thread-safe buffer
+// in tests) is never written concurrently.
+type runnerLogWriter struct {
+	r *runner
+}
+
+func (w runnerLogWriter) Write(p []byte) (int, error) {
+	if w.r == nil || w.r.cfg.Log == nil {
+		return len(p), nil
+	}
+	w.r.logMu.Lock()
+	defer w.r.logMu.Unlock()
+	return w.r.cfg.Log.Write(p)
+}
+
+// probeUpgradeOnTempSocket runs one background upgrade probe over a freshly
+// bound temporary UDP socket without touching r.udpTransport (the live
+// pathPeerRelay socket). Caller holds r.raceMu.
+//
+// The temporary socket's non-QUIC reader is rooted on the session ctx (not the
+// ephemeral probe pctx) so a winning peer-relay or direct QUIC connection stays
+// alive after probeUpgradeOpts returns. When a QUIC winner is produced, the
+// temporary bundle is handed to r.retireUDP tied to the winner's *quic.Conn
+// context (so a rejected swap or later close tears it down cleanly); when no
+// winner is produced, the temporary bundle is shut down immediately.
+func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
+	prCfg := r.cfg
+	prCfg.Log = runnerLogWriter{r: r}
+	pr := &runner{
+		cfg:        prCfg,
+		transport:  r.transport,
+		port:       r.port,
+		resumeMode: r.resumeMode,
+		dialFn:     r.dialFn,
+		now:        r.now,
+		newTimer:   r.newTimer,
+		udpTransport: udpTransport{
+			newSocket:   r.udpTransport.newSocket,
+			hasPublicV6: r.udpTransport.hasPublicV6,
+			hasLocalV6:  r.udpTransport.hasLocalV6,
+		},
+	}
+	pr.no0RTT.Store(r.no0RTT.Load())
+	pr.noHairpin.Store(r.noHairpin.Load())
+
+	if err := pr.initUDP(ctx, &pr.waiter); err != nil {
+		if !errors.Is(err, errUDPShutdown) {
+			r.dbg("upgrade: temp UDP bind failed (%v)", err)
+		}
+		return nil, err
+	}
+
+	pr.token = newToken()
+	defer pr.clearPendingPunch()
+	lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
+	p, err := pr.learnNoEarly(lctx)
+	lcancel()
+	if pctx.Err() != nil {
+		pr.shutdownUDP()
+		return nil, pctx.Err()
+	}
+	if err != nil {
+		if len(r.lastPeer.cands) == 0 {
+			pr.shutdownUDP()
+			return nil, err
+		}
+		p = r.lastPeer
+	} else {
+		r.lastPeer = p
+	}
+	if p.hostPub != nil {
+		pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
+	}
+	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
+	defer cancel()
+	w, _, err := pr.runRace(rctx, p, raceOpts{
+		allowRelay:     false,
+		allowPeerRelay: allowPeerRelay,
+		eagerPeerRelay: false,
+		acceptDirect:   acceptDirect,
+	})
+	if err != nil || w == nil {
+		pr.shutdownUDP()
+		return w, err
+	}
+
+	var qconn *quic.Conn
+	if qp, ok := w.rw.(*quicPipe); ok {
+		qconn = qp.activeConn()
+	}
+	if qconn == nil {
+		pr.shutdownUDP()
+		return w, nil
+	}
+
+	pr.udpMu.Lock()
+	tr := pr.tr
+	relayTr := pr.relayTr
+	genevePC := pr.genevePC
+	pc := pr.pc
+	udpCancel := pr.udpCancel
+	pr.tr = nil
+	pr.relayTr = nil
+	pr.genevePC = nil
+	pr.pc = nil
+	pr.udpCancel = nil
+	pr.udpMu.Unlock()
+
+	if udpCancel != nil {
+		context.AfterFunc(qconn.Context(), udpCancel)
+	}
+	r.retireUDP(qconn, tr, relayTr, genevePC, pc)
+	return w, nil
 }
 
 // upgradeNoWinnerReason formats the no-winner outcome for debug logging without
