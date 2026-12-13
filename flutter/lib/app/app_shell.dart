@@ -38,6 +38,7 @@ import 'package:tunn_app/features/push/presentation/live_activity_controller.dar
 import 'package:tunn_app/features/push/presentation/live_activity_section.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
@@ -46,6 +47,7 @@ import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
+import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -269,6 +271,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _webHubSheetOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
+  bool _dialRecorderPageOpen = false;
 
   late final _OwnedSlot<InAppAlertController> _alertSlot =
       _OwnedSlot<InAppAlertController>(
@@ -910,6 +913,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _navigationCoordinator.navigateToInboxTab();
       if (widget.roomController.status != RoomStatus.needsSetup) {
         unawaited(widget.roomController.refreshSilently());
+      }
+      return;
+    }
+    final diagnostic = parseNetworkDiagnosticDeepLink(url);
+    if (diagnostic != null) {
+      if (widget.roomController.status != RoomStatus.needsSetup) {
+        unawaited(_openDialRecorder(launch: diagnostic));
       }
       return;
     }

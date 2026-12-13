@@ -37,6 +37,10 @@ class DialRecorderPage extends StatefulWidget {
     this.relayHostKey = '',
     this.setWakelock,
     this.clock = DateTime.now,
+    this.autoStart = false,
+    this.initialHoldDuration,
+    this.initialLoop,
+    this.initialAutoShareFeedback,
     super.key,
   }) : assert(
          controller != null ||
@@ -60,6 +64,10 @@ class DialRecorderPage extends StatefulWidget {
   final String relayHostKey;
   final Future<void> Function(bool enabled)? setWakelock;
   final DateTime Function() clock;
+  final bool autoStart;
+  final Duration? initialHoldDuration;
+  final bool? initialLoop;
+  final bool? initialAutoShareFeedback;
 
   @override
   State<DialRecorderPage> createState() => _DialRecorderPageState();
@@ -86,7 +94,17 @@ class _DialRecorderPageState extends State<DialRecorderPage> {
         relayHostKey: widget.relayHostKey,
         setWakelock: widget.setWakelock,
         clock: widget.clock,
+        holdDuration:
+            widget.initialHoldDuration ?? const Duration(seconds: 45),
+        loop: widget.initialLoop ?? false,
+        autoShareFeedback: widget.initialAutoShareFeedback ?? true,
       );
+    }
+    if (widget.autoStart) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(_controller.start());
+      });
     }
   }
 
@@ -354,6 +372,11 @@ class _ControlsCard extends StatelessWidget {
     );
     final showShareButton =
         !controller.isRecording && controller.events.isNotEmpty;
+    final holdOptions = <Duration>[
+      ..._holdDurationOptions,
+      if (!_holdDurationOptions.contains(controller.holdDuration))
+        controller.holdDuration,
+    ]..sort();
 
     return Card(
       key: const ValueKey('dial-recorder-controls-card'),
@@ -369,7 +392,7 @@ class _ControlsCard extends StatelessWidget {
             Wrap(
               spacing: TunnSpace.sm,
               children: [
-                for (final option in _holdDurationOptions)
+                for (final option in holdOptions)
                   ChoiceChip(
                     key: ValueKey('dial-recorder-hold-${option.inSeconds}s'),
                     label: Text('${option.inSeconds}s'),
