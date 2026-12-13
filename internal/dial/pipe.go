@@ -161,6 +161,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 				r.detachAt.Store(0)
 			} else {
 				r.detachAt.CompareAndSwap(0, time.Now().UnixNano())
+				r.cancelUpgradeProbe()
 			}
 			if onLink == nil {
 				return
