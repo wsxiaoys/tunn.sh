@@ -593,6 +593,20 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
                     ),
                   ),
                 ],
+                const SizedBox(height: 8),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Text(
+                    'Node names and IP addresses in diagnostics and debug logs '
+                    'are anonymized before upload.',
+                    key: const ValueKey('feedback-debug-log-redaction-note'),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: muted,
+                      fontSize: 11.5,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
                 if (_errorMessage != null) ...[
                   const SizedBox(height: 12),
                   Container(
@@ -959,19 +973,6 @@ class _DebugLogAttachmentCard extends StatelessWidget {
                               fontFamily: kMonospaceFontFamily,
                               fontFamilyFallback: kMonospaceFontFallback,
                               fontSize: 11.5,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            'Node names & IPs anonymized before upload',
-                            key: const ValueKey(
-                              'feedback-debug-log-redaction-note',
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: muted,
-                              fontSize: 11,
                             ),
                           ),
                         ],
