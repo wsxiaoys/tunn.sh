@@ -980,78 +980,37 @@ func TestLocalAPISecurityHostAndCSRF(t *testing.T) {
 		}
 	}
 
-	// localhost:<port> and valid <node>.tunn:<port> Hosts are allowed.
-	for _, h := range []string{
-		"localhost:" + portStr,
-		"workstation-a.tunn:" + portStr,
-		"WORKSTATION-A.TUNN:" + portStr,
-		"workstation-a.tunn.:" + portStr,
-	} {
-		req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/status", nil)
-		req.Host = h
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("GET /v1/status host %q: %v", h, err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("GET /v1/status host %q status = %d, want 200", h, resp.StatusCode)
-		}
+	// localhost:<port> Host is allowed.
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/status", nil)
+	req.Host = "localhost:" + portStr
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Malformed or wrong-port *.tunn Hosts are rejected -> 403.
-	for _, h := range []string{
-		".tunn:" + portStr,
-		"a.b.tunn:" + portStr,
-		"-bad.tunn:" + portStr,
-		"workstation-a.tunn..:" + portStr,
-		"workstation-a.tunn:9999",
-		"workstation-a.tunn",
-		"evil.tunn.example:" + portStr,
-	} {
-		req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/status", nil)
-		req.Host = h
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("GET /v1/status bad host %q: %v", h, err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden {
-			t.Errorf("GET /v1/status bad host %q status = %d, want 403", h, resp.StatusCode)
-		}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET /v1/status localhost host status = %d, want 200", resp.StatusCode)
 	}
 
 	// Cross-site POST /v1/web -> 403.
 	postCases := []struct {
 		name   string
-		host   string
 		origin string
 		sfs    string
 		want   int
 	}{
-		{"cross-site Sec-Fetch-Site", "", "", "cross-site", http.StatusForbidden},
-		{"same-site Sec-Fetch-Site", "workstation-a.tunn:" + portStr, "", "same-site", http.StatusForbidden},
-		{"foreign Origin", "", "https://evil.example", "", http.StatusForbidden},
-		{"wrong-port Origin", "", "http://127.0.0.1:9999", "", http.StatusForbidden},
-		{"null Origin", "", "null", "", http.StatusForbidden},
-		{"tunn Origin against loopback Host", "", "http://workstation-a.tunn:" + portStr, "", http.StatusForbidden},
-		{"cross-node tunn Origin", "workstation-a.tunn:" + portStr, "http://workstation-b.tunn:" + portStr, "", http.StatusForbidden},
-		{"loopback Origin against tunn Host", "workstation-a.tunn:" + portStr, "http://127.0.0.1:" + portStr, "", http.StatusForbidden},
-		{"https scheme tunn Origin", "workstation-a.tunn:" + portStr, "https://workstation-a.tunn:" + portStr, "", http.StatusForbidden},
-		{"wrong-port tunn Origin", "workstation-a.tunn:" + portStr, "http://workstation-a.tunn:9999", "", http.StatusForbidden},
-		{"same-origin Sec-Fetch-Site", "", "", "same-origin", http.StatusOK},
-		{"matching 127.0.0.1 Origin", "", "http://127.0.0.1:" + portStr, "", http.StatusOK},
-		{"matching localhost Origin", "", "http://localhost:" + portStr, "", http.StatusOK},
-		{"matching tunn Origin", "workstation-a.tunn:" + portStr, "http://workstation-a.tunn:" + portStr, "same-origin", http.StatusOK},
-		{"matching tunn Origin without SFS", "workstation-a.tunn:" + portStr, "http://workstation-a.tunn:" + portStr, "", http.StatusOK},
-		{"non-browser no Origin no SFS", "", "", "", http.StatusOK},
+		{"cross-site Sec-Fetch-Site", "", "cross-site", http.StatusForbidden},
+		{"foreign Origin", "https://evil.example", "", http.StatusForbidden},
+		{"wrong-port Origin", "http://127.0.0.1:9999", "", http.StatusForbidden},
+		{"null Origin", "null", "", http.StatusForbidden},
+		{"same-origin Sec-Fetch-Site", "", "same-origin", http.StatusOK},
+		{"matching 127.0.0.1 Origin", "http://127.0.0.1:" + portStr, "", http.StatusOK},
+		{"matching localhost Origin", "http://localhost:" + portStr, "", http.StatusOK},
+		{"non-browser no Origin no SFS", "", "", http.StatusOK},
 	}
 	for _, tc := range postCases {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/web", strings.NewReader(`{"enabled":false}`))
-			if tc.host != "" {
-				r.Host = tc.host
-			}
 			r.Header.Set("Content-Type", "application/json")
 			if tc.origin != "" {
 				r.Header.Set("Origin", tc.origin)
@@ -1068,35 +1027,6 @@ func TestLocalAPISecurityHostAndCSRF(t *testing.T) {
 				t.Errorf("%s: status = %d, want %d", tc.name, res.StatusCode, tc.want)
 			}
 		})
-	}
-}
-
-func TestIsAllowedLocalHostPort80(t *testing.T) {
-	for _, tc := range []struct {
-		host string
-		want bool
-	}{
-		{"127.0.0.1", true},
-		{"127.0.0.1:80", true},
-		{"localhost", true},
-		{"localhost:80", true},
-		{"workstation-a.tunn", true},
-		{"workstation-a.tunn:80", true},
-		{"workstation-a.tunn.", true},
-		{"workstation-a.tunn:8080", false},
-		{"a.b.tunn", false},
-		{".tunn", false},
-		{"evil.example", false},
-	} {
-		if got := isAllowedLocalHost(tc.host, 80); got != tc.want {
-			t.Errorf("isAllowedLocalHost(%q, 80) = %v, want %v", tc.host, got, tc.want)
-		}
-	}
-	if !isAllowedLocalOrigin("http://workstation-a.tunn", "workstation-a.tunn", 80) {
-		t.Error("expected matching port-80 tunn Origin to be allowed")
-	}
-	if isAllowedLocalOrigin("http://workstation-b.tunn", "workstation-a.tunn", 80) {
-		t.Error("expected cross-node port-80 tunn Origin to be rejected")
 	}
 }
 

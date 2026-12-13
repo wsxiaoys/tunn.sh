@@ -27,7 +27,6 @@ import (
 
 	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
-	"tunn.sh/internal/naming"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
@@ -563,15 +562,20 @@ func (rt *upRuntime) buildMux() *http.ServeMux {
 }
 
 // localSecurityMiddleware enforces:
-//   - 403 for any request whose Host is not 127.0.0.1:<port>, localhost:<port>,
-//     or a valid single-label <node>.tunn:<port>
+//   - 403 for any request whose Host is not 127.0.0.1:<port> or localhost:<port>
 //   - 403 for a mutating POST /v1/* without same-origin evidence
 //     (Sec-Fetch-Site: same-origin, matching Origin, or a non-browser client
 //     sending neither Origin nor Sec-Fetch-Site).
 func localSecurityMiddleware(port int, next http.Handler) http.Handler {
+	portStr := strconv.Itoa(port)
+	allowedHost1 := "127.0.0.1:" + portStr
+	allowedHost2 := "localhost:" + portStr
+	allowedOrigin1 := "http://" + allowedHost1
+	allowedOrigin2 := "http://" + allowedHost2
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(strings.TrimSpace(r.Host))
-		if !isAllowedLocalHost(host, port) {
+		if host != allowedHost1 && host != allowedHost2 {
 			http.Error(w, "forbidden: invalid Host header", http.StatusForbidden)
 			return
 		}
@@ -582,53 +586,13 @@ func localSecurityMiddleware(port int, next http.Handler) http.Handler {
 				http.Error(w, "forbidden: cross-site request", http.StatusForbidden)
 				return
 			}
-			if origin != "" && !isAllowedLocalOrigin(origin, host, port) {
+			if origin != "" && origin != allowedOrigin1 && origin != allowedOrigin2 {
 				http.Error(w, "forbidden: cross-origin request", http.StatusForbidden)
 				return
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func isAllowedLocalHost(host string, port int) bool {
-	portStr := strconv.Itoa(port)
-	h, p, err := net.SplitHostPort(host)
-	if err != nil {
-		if port != 80 {
-			return false
-		}
-		h = host
-	} else if p != portStr {
-		return false
-	}
-	if h == "127.0.0.1" || h == "localhost" {
-		return true
-	}
-	h = strings.TrimSuffix(h, ".")
-	if !strings.HasSuffix(h, naming.TargetSuffix) {
-		return false
-	}
-	return naming.ValidName(strings.TrimSuffix(h, naming.TargetSuffix))
-}
-
-func isAllowedLocalOrigin(origin, host string, port int) bool {
-	if origin == "http://"+host {
-		return true
-	}
-	// Preserve interchangeability between 127.0.0.1 and localhost on the same port.
-	portStr := strconv.Itoa(port)
-	allowedLoopback1 := "127.0.0.1:" + portStr
-	allowedLoopback2 := "localhost:" + portStr
-	isLoopbackHost := host == allowedLoopback1 || host == allowedLoopback2 ||
-		(port == 80 && (host == "127.0.0.1" || host == "localhost"))
-	if !isLoopbackHost {
-		return false
-	}
-	if origin == "http://"+allowedLoopback1 || origin == "http://"+allowedLoopback2 {
-		return true
-	}
-	return port == 80 && (origin == "http://127.0.0.1" || origin == "http://localhost")
 }
 
 func (rt *upRuntime) handleStatus(w http.ResponseWriter, r *http.Request) {
