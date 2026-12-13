@@ -4,8 +4,10 @@ import 'dart:collection';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/netcheck_result.dart';
@@ -14,6 +16,7 @@ import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/debug_log_page.dart';
+import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
@@ -43,6 +46,9 @@ class RoomInfoPage extends StatefulWidget {
     required this.netcheckProbe,
     required this.pingProbe,
     this.debugLogStore,
+    this.tunnDial,
+    this.feedbackService,
+    this.screenshotSignal,
     this.relayHostKey = '',
     this.maxConcurrentPings = defaultMaxConcurrentPings,
     super.key,
@@ -61,6 +67,16 @@ class RoomInfoPage extends StatefulWidget {
   /// Shared debug-log store for the toggle and viewer; defaults to a local mock
   /// store when omitted so standalone callers and tests stay self-contained.
   final DebugLogStore? debugLogStore;
+
+  /// Optional embedded dial engine used by the Dial recorder mode.
+  final TunnDial? tunnDial;
+
+  /// Optional feedback upload service used by the Dial recorder mode.
+  final FeedbackService? feedbackService;
+
+  /// Optional platform signal used to attach redacted device metadata on
+  /// Dial recorder feedback uploads.
+  final ScreenshotSignal? screenshotSignal;
 
   /// The relay's pinned `authorized_keys` line, or `""` to accept any —
   /// matching the trust every other embedded-engine call makes.
@@ -133,6 +149,24 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
       MaterialPageRoute<void>(
         builder: (_) =>
             DebugLogPage(store: _debugLogStore, palette: widget.palette),
+      ),
+    );
+  }
+
+  Future<void> _openDialRecorder() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DialRecorderPage(
+          roomController: _controller,
+          palette: widget.palette,
+          netcheckProbe: widget.netcheckProbe,
+          pingProbe: widget.pingProbe,
+          tunnDial: widget.tunnDial,
+          debugLogStore: _debugLogStore,
+          feedbackService: widget.feedbackService,
+          screenshotSignal: widget.screenshotSignal,
+          relayHostKey: widget.relayHostKey,
+        ),
       ),
     );
   }
@@ -303,6 +337,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
                       store: _debugLogStore,
                       palette: widget.palette,
                       onViewLogs: () => unawaited(_openDebugLogs()),
+                      onOpenDialRecorder: () => unawaited(_openDialRecorder()),
                     ),
                   ],
                 ),
@@ -953,17 +988,20 @@ class _EmptyOnlineNodes extends StatelessWidget {
   }
 }
 
-/// Debug log controls card: opt-in switch and entry point into [DebugLogPage].
+/// Debug log controls card: opt-in switch and entry points into [DebugLogPage]
+/// and [DialRecorderPage].
 class _DebugLogCard extends StatelessWidget {
   const _DebugLogCard({
     required this.store,
     required this.palette,
     required this.onViewLogs,
+    required this.onOpenDialRecorder,
   });
 
   final DebugLogStore store;
   final AppPalette palette;
   final VoidCallback onViewLogs;
+  final VoidCallback onOpenDialRecorder;
 
   String _summaryLabel(List<DebugLogFile> files, int totalBytes) {
     if (files.isEmpty) {
@@ -1078,6 +1116,54 @@ class _DebugLogCard extends StatelessWidget {
                               key: const ValueKey(
                                 'room-info-debug-log-summary',
                               ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: muted,
+                            ),
+                          ],
+                        ),
+                      ),
+                      SizedBox.square(
+                        dimension: tunnRowActionExtent,
+                        child: Icon(
+                          Icons.chevron_right_rounded,
+                          size: 20,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+              InkWell(
+                key: const ValueKey('room-info-dial-recorder'),
+                onTap: onOpenDialRecorder,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    TunnSpace.md,
+                    TunnSpace.md,
+                    TunnSpace.xs,
+                    TunnSpace.md,
+                  ),
+                  child: Row(
+                    children: [
+                      TunnIconWell.icon(Icons.radar_outlined),
+                      const SizedBox(width: TunnSpace.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'Dial recorder',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TunnListRow.titleStyleOf(context),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Auto-probe online nodes & share logs',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: muted,
