@@ -224,8 +224,7 @@ extension _AppShellRoutes on _AppShellState {
           tunnDial: widget.dialLibrary != null
               ? NativeTunnDial(widget.dialLibrary!)
               : null,
-          feedbackService: widget.feedbackService ?? _defaultFeedbackService,
-          screenshotSignal: widget.screenshotSignal ?? _defaultScreenshotSignal,
+          onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
           relayHostKey: _effectiveRelayHostKey,
         ),
       ),
@@ -254,9 +253,7 @@ extension _AppShellRoutes on _AppShellState {
                 ? NativeTunnDial(widget.dialLibrary!)
                 : null,
             debugLogStore: _debugLogStore,
-            feedbackService: widget.feedbackService ?? _defaultFeedbackService,
-            screenshotSignal:
-                widget.screenshotSignal ?? _defaultScreenshotSignal,
+            onSubmitFeedback: _submitDialRecorderFeedback,
             relayHostKey: _effectiveRelayHostKey,
             autoStart: launch?.autoStart ?? false,
             initialHoldDuration: launch?.holdDuration,
@@ -272,6 +269,16 @@ extension _AppShellRoutes on _AppShellState {
         _inboxCoordinator.maybeAutoReadViewedTab();
       }
     }
+  }
+
+  Future<void> _submitDialRecorderFeedback(
+    DialRecorderFeedbackPayload payload,
+  ) {
+    return submitDialRecorderFeedback(
+      payload: payload,
+      feedbackService: widget.feedbackService ?? _defaultFeedbackService,
+      screenshotSignal: widget.screenshotSignal ?? _defaultScreenshotSignal,
+    );
   }
 
   /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to

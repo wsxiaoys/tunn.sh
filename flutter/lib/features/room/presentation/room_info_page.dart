@@ -7,8 +7,8 @@ import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
-import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/netcheck_result.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
@@ -47,8 +47,7 @@ class RoomInfoPage extends StatefulWidget {
     required this.pingProbe,
     this.debugLogStore,
     this.tunnDial,
-    this.feedbackService,
-    this.screenshotSignal,
+    this.onSubmitDialRecorderFeedback,
     this.relayHostKey = '',
     this.maxConcurrentPings = defaultMaxConcurrentPings,
     super.key,
@@ -71,12 +70,8 @@ class RoomInfoPage extends StatefulWidget {
   /// Optional embedded dial engine used by the Dial recorder mode.
   final TunnDial? tunnDial;
 
-  /// Optional feedback upload service used by the Dial recorder mode.
-  final FeedbackService? feedbackService;
-
-  /// Optional platform signal used to attach redacted device metadata on
-  /// Dial recorder feedback uploads.
-  final ScreenshotSignal? screenshotSignal;
+  /// Optional feedback submitter used by the Dial recorder mode.
+  final DialRecorderFeedbackSubmitter? onSubmitDialRecorderFeedback;
 
   /// The relay's pinned `authorized_keys` line, or `""` to accept any —
   /// matching the trust every other embedded-engine call makes.
@@ -163,8 +158,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
           pingProbe: widget.pingProbe,
           tunnDial: widget.tunnDial,
           debugLogStore: _debugLogStore,
-          feedbackService: widget.feedbackService,
-          screenshotSignal: widget.screenshotSignal,
+          onSubmitFeedback: widget.onSubmitDialRecorderFeedback,
           relayHostKey: widget.relayHostKey,
         ),
       ),

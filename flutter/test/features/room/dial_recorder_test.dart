@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/dial_recorder_feedback.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -18,6 +19,7 @@ import 'package:tunn_app/features/room/domain/netcheck_result.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/dial_recorder_controller.dart';
 import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
@@ -189,6 +191,17 @@ Future<RoomController> _readyRoomController({
   return controller;
 }
 
+DialRecorderFeedbackSubmitter _feedbackSubmitter(
+  FeedbackService feedbackService, {
+  ScreenshotSignal? screenshotSignal,
+}) {
+  return (payload) => submitDialRecorderFeedback(
+    payload: payload,
+    feedbackService: feedbackService,
+    screenshotSignal: screenshotSignal,
+  );
+}
+
 void main() {
   group('DialRecorderController', () {
     test(
@@ -233,8 +246,10 @@ void main() {
           pingProbe: pingProbe,
           tunnDial: tunnDial,
           debugLogStore: debugLogStore,
-          feedbackService: feedbackService,
-          screenshotSignal: screenshotSignal,
+          onSubmitFeedback: _feedbackSubmitter(
+            feedbackService,
+            screenshotSignal: screenshotSignal,
+          ),
           setWakelock: (enabled) async => wakelockCalls.add(enabled),
           holdDuration: const Duration(milliseconds: 60),
           clock: () => DateTime(2026, 12, 13, 10),
@@ -426,7 +441,7 @@ void main() {
           pingProbe: _FakePingProbe(),
           tunnDial: _FakeTunnDial(),
           debugLogStore: debugLogStore,
-          feedbackService: feedbackService,
+          onSubmitFeedback: _feedbackSubmitter(feedbackService),
           setWakelock: (enabled) async => wakelockCalls.add(enabled),
         );
         addTearDown(recorder.dispose);
@@ -461,7 +476,7 @@ void main() {
           pingProbe: _FakePingProbe(),
           tunnDial: _FakeTunnDial(),
           debugLogStore: debugLogStore,
-          feedbackService: feedbackService,
+          onSubmitFeedback: _feedbackSubmitter(feedbackService),
           setWakelock: (enabled) async => wakelockCalls.add(enabled),
         );
         addTearDown(recorder.dispose);
@@ -509,7 +524,7 @@ void main() {
           pingProbe: _FakePingProbe(),
           tunnDial: tunnDial,
           debugLogStore: debugLogStore,
-          feedbackService: _FakeFeedbackService(),
+          onSubmitFeedback: _feedbackSubmitter(_FakeFeedbackService()),
           setWakelock: (enabled) async => wakelockCalls.add(enabled),
           holdDuration: const Duration(seconds: 90),
         );
@@ -572,7 +587,7 @@ void main() {
           pingProbe: _FakePingProbe(),
           tunnDial: _FakeTunnDial(),
           debugLogStore: debugLogStore,
-          feedbackService: feedbackService,
+          onSubmitFeedback: _feedbackSubmitter(feedbackService),
           setWakelock: (_) async {},
           holdDuration: const Duration(milliseconds: 10),
         );
@@ -615,7 +630,9 @@ void main() {
               netcheckProbe: _FakeNetcheckProbe(),
               pingProbe: _FakePingProbe(),
               debugLogStore: debugLogStore,
-              feedbackService: _FakeFeedbackService(),
+              onSubmitDialRecorderFeedback: _feedbackSubmitter(
+                _FakeFeedbackService(),
+              ),
             ),
           ),
         );
@@ -679,7 +696,7 @@ void main() {
           pingProbe: _FakePingProbe(),
           tunnDial: tunnDial,
           debugLogStore: debugLogStore,
-          feedbackService: feedbackService,
+          onSubmitFeedback: _feedbackSubmitter(feedbackService),
           setWakelock: (_) async {},
         );
         addTearDown(recorder.dispose);
@@ -792,7 +809,7 @@ void main() {
               pingProbe: _FakePingProbe(),
               tunnDial: tunnDial,
               debugLogStore: debugLogStore,
-              feedbackService: feedbackService,
+              onSubmitFeedback: _feedbackSubmitter(feedbackService),
               setWakelock: (_) async {},
               autoStart: true,
               initialHoldDuration: const Duration(seconds: 10),
