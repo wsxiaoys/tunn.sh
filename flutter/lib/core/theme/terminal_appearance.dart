@@ -153,10 +153,10 @@ const defaultTerminalKeyboardActions = [
   TerminalKeyboardAction.escape,
   TerminalKeyboardAction.tab,
   TerminalKeyboardAction.enter,
-  TerminalKeyboardAction.controlC,
+  TerminalKeyboardAction.paste,
   TerminalKeyboardAction.control,
   TerminalKeyboardAction.alt,
-  TerminalKeyboardAction.paste,
+  TerminalKeyboardAction.controlC,
   TerminalKeyboardAction.home,
   TerminalKeyboardAction.end,
   TerminalKeyboardAction.pageUp,
@@ -259,15 +259,15 @@ const preTrackingTerminalKeyboardActionNames = <String>{
 
 const defaultTerminalKeyboardItems = [
   // Order matters: the collapsed strip shows these primary keys, in this
-  // order: Esc, Tab, Upload, Enter, ^C, Ctrl, Alt, Paste, then Up / Down.
+  // order: Esc, Tab, Upload, Enter, Paste, Ctrl, Alt, ^C, then Up / Down.
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.enter),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlC),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.paste),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.alt),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.paste),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlC),
   // Navigation and function keys live in the expanded drawer only…
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.home),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.end),

@@ -141,7 +141,7 @@ void main() {
       expect(tester.getRect(fade).right, lessThanOrEqualTo(toggleRect.left));
       expect(toggleRect.right, lessThanOrEqualTo(390));
 
-      // Esc, Tab, Upload, Enter, ^C, Ctrl, Alt, Paste, Up, Down — in that
+      // Esc, Tab, Upload, Enter, Paste, Ctrl, Alt, ^C, Up, Down — in that
       // order, each reachable by scrolling right, none narrowed below its
       // natural minimum (the text and icon keys are 44pt wide).
       final order = <Finder>[
@@ -149,10 +149,10 @@ void main() {
         find.text('Tab'),
         find.byIcon(Icons.upload_file_rounded),
         find.byIcon(Icons.keyboard_return_rounded),
-        find.text('^C'),
+        find.byIcon(Icons.content_paste_rounded),
         find.text('Ctrl'),
         find.text('Alt'),
-        find.byIcon(Icons.content_paste_rounded),
+        find.text('^C'),
         find.byIcon(Icons.keyboard_arrow_up_rounded),
         find.byIcon(Icons.keyboard_arrow_down_rounded),
       ];
@@ -213,9 +213,9 @@ void main() {
     await tester.pumpAndSettle();
 
     // The bar drops the Upload key entirely, and the strip still runs
-    // Paste → Up / Down.
+    // ^C → Up / Down.
     expect(find.byIcon(Icons.upload_file_rounded), findsNothing);
-    expect(find.byIcon(Icons.content_paste_rounded), findsOneWidget);
+    expect(find.text('^C'), findsOneWidget);
     expect(find.byIcon(Icons.keyboard_arrow_up_rounded), findsOneWidget);
     expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
   });
@@ -349,19 +349,23 @@ void main() {
 
       // The bottom row keeps the rest of the collapsed row plus the drawer-only
       // navigation and function keys.
-      for (final label in const ['^C', 'Ctrl', 'Alt']) {
+      expect(
+        find.descendant(
+          of: bottomRow,
+          matching: find.byIcon(Icons.content_paste_rounded),
+        ),
+        findsOneWidget,
+      );
+      for (final label in const ['Ctrl', 'Alt']) {
         expect(
           find.descendant(of: bottomRow, matching: find.text(label)),
           findsOneWidget,
           reason: label,
         );
       }
-      final paste = find.descendant(
-        of: bottomRow,
-        matching: find.byIcon(Icons.content_paste_rounded),
-      );
-      await tester.scrollUntilVisible(paste, 120, scrollable: bottomRow);
-      expect(paste, findsOneWidget);
+      final ctrlC = find.descendant(of: bottomRow, matching: find.text('^C'));
+      await tester.scrollUntilVisible(ctrlC, 120, scrollable: bottomRow);
+      expect(ctrlC, findsOneWidget);
       for (final label in const ['Home', 'End', 'PgUp', 'PgDn', 'Fn']) {
         final key = find.descendant(of: bottomRow, matching: find.text(label));
         await tester.scrollUntilVisible(key, 120, scrollable: bottomRow);
@@ -426,7 +430,15 @@ void main() {
       connect: true,
     );
 
-    await tester.tap(find.text('^C'));
+    final ctrlCKey = find.text('^C');
+    // The collapsed strip scrolls, so scroll it into view before tapping ^C.
+    await tester.scrollUntilVisible(
+      ctrlCKey,
+      60,
+      scrollable: find.byType(Scrollable),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(ctrlCKey);
     await tester.pump();
 
     expect(session.sent.map(String.fromCharCodes), ['\x03']);
@@ -454,9 +466,6 @@ void main() {
     );
 
     final pasteKey = find.byIcon(Icons.content_paste_rounded);
-    // The collapsed strip scrolls, so scroll it to the end before tapping Paste.
-    await tester.drag(find.byType(Scrollable), const Offset(-400, 0));
-    await tester.pumpAndSettle();
     await tester.tap(pasteKey);
     await tester.pumpAndSettle();
 
