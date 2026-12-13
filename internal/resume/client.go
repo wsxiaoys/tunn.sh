@@ -722,6 +722,15 @@ func (c *Client) activeHedgedDial() <-chan struct{} {
 	return c.hedgedDone
 }
 
+// hedgeDialTimeout bounds a speculative hedged dial: a dial that has not
+// resolved within it is abandoned (its ctx cancelled, aborting the dial) so a
+// stuck one cannot hold up Run's reconnect past this window. It is
+// deliberately below the relay transport's own setup timeout (internal/dial's
+// relaySetupTimeout, 5s) — the worst case an OpenChannel on a half-open pooled
+// connection would otherwise run to — and above the healthy relay reattach
+// (~1.5s), so a hedge that is going to win still completes and wins.
+const hedgeDialTimeout = 3 * time.Second
+
 // startHedgedDial launches at most one speculative dial per transport
 // generation after HedgeDelay has elapsed without a peer frame during ProbeNow.
 func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, timeout time.Duration) {
@@ -753,7 +762,7 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, ti
 			err    error
 		)
 		if c.cfg.HedgeDial != nil {
-			hctx, hcancel := context.WithCancel(context.Background())
+			hctx, hcancel := context.WithTimeout(context.Background(), hedgeDialTimeout)
 			dialDone := make(chan struct{})
 			go func() {
 				defer hcancel()
