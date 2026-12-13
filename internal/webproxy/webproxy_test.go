@@ -282,9 +282,9 @@ func waitFor(t *testing.T, d time.Duration, fn func() bool) {
 }
 
 func (s *Server) poolNodeCount() int {
-	s.pool.mu.Lock()
-	defer s.pool.mu.Unlock()
-	return len(s.pool.nodes)
+	s.handler.pool.mu.Lock()
+	defer s.handler.pool.mu.Unlock()
+	return len(s.handler.pool.nodes)
 }
 
 func rawStatusLine(t *testing.T, s *Server, request string) string {
@@ -896,9 +896,9 @@ func withWebWatch(t *testing.T) *fakeWatch {
 }
 
 func backendOf(s *Server, node string) *nodeBackend {
-	s.pool.mu.Lock()
-	defer s.pool.mu.Unlock()
-	return s.pool.nodes[node]
+	s.handler.pool.mu.Lock()
+	defer s.handler.pool.mu.Unlock()
+	return s.handler.pool.nodes[node]
 }
 
 func backendProc(s *Server, node string) *fakeProcess {
@@ -993,4 +993,294 @@ func TestDialEvictsDeadBackendAndRetriesOnce(t *testing.T) {
 		t.Errorf("spawns = %d, want 2 (dead backend evicted, retried once)", n)
 	}
 	waitFor(t, 5*time.Second, func() bool { return sp.first().Killed() })
+}
+
+// --- mountable Handler ------------------------------------------------------
+
+// mountHandler binds a caller-owned loopback listener, builds a Handler with
+// next, and serves it on that listener. The caller owns the listener lifecycle.
+func mountHandler(t *testing.T, opts fakeOpts, next http.Handler) (addr string, h *Handler, fs *fakeSpawner, srv *http.Server) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr = ln.Addr().String()
+	fs = &fakeSpawner{opts: opts}
+	h, err = NewHandler(Config{
+		Addr:        addr,
+		IdleTimeout: time.Minute,
+		spawn:       fs.spawn,
+	}, next)
+	if err != nil {
+		ln.Close()
+		t.Fatalf("NewHandler: %v", err)
+	}
+	srv = &http.Server{Handler: h}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = h.Close()
+	})
+	return addr, h, fs, srv
+}
+
+func proxyClientForAddr(addr string) *http.Client {
+	u, _ := url.Parse("http://" + addr)
+	return &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(u)},
+		Timeout:   5 * time.Second,
+	}
+}
+
+func rawStatusLineAddr(t *testing.T, addr, request string) string {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer c.Close()
+	if _, err := io.WriteString(c, request); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	return line
+}
+
+func TestMountedHandlerRouting(t *testing.T) {
+	t.Parallel()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "proxied:%s%s", r.Host, r.URL.Path)
+	}))
+	defer backend.Close()
+	backendPort := portOf(t, backend.URL)
+
+	var gotMethod, gotPath, gotQuery, gotHeader, gotBody string
+	fallback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotHeader = r.Header.Get("X-Test-Header")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("X-Fallback", "yes")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, "fallback:"+gotBody)
+	})
+
+	addr, _, fs, _ := mountHandler(t, fakeOpts{}, fallback)
+
+	// 1. PACPath is served directly with the mounted listener's address.
+	pacResp, err := http.Get("http://" + addr + PACPath)
+	if err != nil {
+		t.Fatalf("GET %s: %v", PACPath, err)
+	}
+	pacBody, _ := io.ReadAll(pacResp.Body)
+	pacResp.Body.Close()
+	if pacResp.StatusCode != http.StatusOK {
+		t.Fatalf("PAC status = %d, want 200", pacResp.StatusCode)
+	}
+	if !strings.Contains(string(pacBody), "PROXY "+addr) {
+		t.Errorf("PAC body missing PROXY %s: %s", addr, pacBody)
+	}
+
+	// 2. Non-proxy origin-form request reaches fallback with body & headers intact.
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/echo?k=v", strings.NewReader("payload-123"))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("X-Test-Header", "secret-val")
+	fbResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST fallback: %v", err)
+	}
+	fbBody, _ := io.ReadAll(fbResp.Body)
+	fbResp.Body.Close()
+	if fbResp.StatusCode != http.StatusCreated {
+		t.Fatalf("fallback status = %d, want 201", fbResp.StatusCode)
+	}
+	if fbResp.Header.Get("X-Fallback") != "yes" || string(fbBody) != "fallback:payload-123" {
+		t.Errorf("fallback resp header=%q body=%q", fbResp.Header.Get("X-Fallback"), fbBody)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v1/echo" || gotQuery != "k=v" || gotHeader != "secret-val" || gotBody != "payload-123" {
+		t.Errorf("fallback saw method=%q path=%q query=%q header=%q body=%q", gotMethod, gotPath, gotQuery, gotHeader, gotBody)
+	}
+	if n := fs.count(); n != 0 {
+		t.Errorf("fallback request spawned %d backends, want 0", n)
+	}
+
+	// 3. Non-*.tunn absolute-URI proxy request still answers 403 (not routed to fallback).
+	pclient := proxyClientForAddr(addr)
+	forbResp, err := pclient.Get("http://example.com:8080/v1/echo")
+	if err != nil {
+		t.Fatalf("GET example.com: %v", err)
+	}
+	forbResp.Body.Close()
+	if forbResp.StatusCode != http.StatusForbidden {
+		t.Errorf("non-.tunn proxy status = %d, want 403", forbResp.StatusCode)
+	}
+
+	// 4. *.tunn proxy request is forwarded through the spawn seam.
+	proxResp, err := pclient.Get(fmt.Sprintf("http://laptop.tunn:%d/hello", backendPort))
+	if err != nil {
+		t.Fatalf("GET *.tunn: %v", err)
+	}
+	proxBody, _ := io.ReadAll(proxResp.Body)
+	proxResp.Body.Close()
+	if proxResp.StatusCode != http.StatusOK {
+		t.Fatalf("*.tunn status = %d, want 200", proxResp.StatusCode)
+	}
+	want := fmt.Sprintf("proxied:laptop.tunn:%d/hello", backendPort)
+	if string(proxBody) != want {
+		t.Errorf("*.tunn body = %q, want %q", proxBody, want)
+	}
+	if n := fs.count(); n != 1 {
+		t.Errorf("spawns = %d, want 1", n)
+	}
+}
+
+func TestHandlerSetEnabledToggle(t *testing.T) {
+	t.Parallel()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "upstream-ok")
+	}))
+	defer backend.Close()
+	backendPort := portOf(t, backend.URL)
+
+	fallback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ui-ok")
+	})
+
+	addr, h, fs, _ := mountHandler(t, fakeOpts{}, fallback)
+	if !h.Enabled() {
+		t.Fatal("fresh Handler.Enabled() = false, want true")
+	}
+
+	pclient := proxyClientForAddr(addr)
+	targetURL := fmt.Sprintf("http://laptop.tunn:%d/", backendPort)
+
+	// Warm up one pooled child.
+	resp, err := pclient.Get(targetURL)
+	if err != nil {
+		t.Fatalf("initial GET: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial status = %d, want 200", resp.StatusCode)
+	}
+	first := fs.first()
+	if first == nil {
+		t.Fatal("expected a spawned backend")
+	}
+
+	// Disable forwarding: idle child is evicted/killed, proxy requests get 403,
+	// no new child is spawned, and PAC + fallback stay reachable.
+	h.SetEnabled(false)
+	if h.Enabled() {
+		t.Fatal("Enabled() = true after SetEnabled(false)")
+	}
+	waitFor(t, 5*time.Second, func() bool { return first.Killed() })
+
+	disResp, err := pclient.Get(targetURL)
+	if err != nil {
+		t.Fatalf("disabled HTTP GET: %v", err)
+	}
+	disResp.Body.Close()
+	if disResp.StatusCode != http.StatusForbidden {
+		t.Errorf("disabled HTTP status = %d, want 403", disResp.StatusCode)
+	}
+	connLine := rawStatusLineAddr(t, addr, fmt.Sprintf("CONNECT laptop.tunn:%d HTTP/1.1\r\nHost: laptop.tunn:%d\r\n\r\n", backendPort, backendPort))
+	if !strings.Contains(connLine, "403") {
+		t.Errorf("disabled CONNECT status = %q, want 403", strings.TrimSpace(connLine))
+	}
+	if n := fs.count(); n != 1 {
+		t.Errorf("disabled requests spawned %d total backends, want 1", n)
+	}
+
+	// PACPath still answers 200.
+	pacResp, err := http.Get("http://" + addr + PACPath)
+	if err != nil {
+		t.Fatalf("GET PAC while disabled: %v", err)
+	}
+	pacResp.Body.Close()
+	if pacResp.StatusCode != http.StatusOK {
+		t.Errorf("PAC status while disabled = %d, want 200", pacResp.StatusCode)
+	}
+
+	// Fallback still answers 200.
+	uiResp, err := http.Get("http://" + addr + "/v1/status")
+	if err != nil {
+		t.Fatalf("GET fallback while disabled: %v", err)
+	}
+	uiBody, _ := io.ReadAll(uiResp.Body)
+	uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK || string(uiBody) != "ui-ok" {
+		t.Errorf("fallback while disabled: status=%d body=%q, want 200 ui-ok", uiResp.StatusCode, uiBody)
+	}
+
+	// Re-enable forwarding on the same handler.
+	h.SetEnabled(true)
+	if !h.Enabled() {
+		t.Fatal("Enabled() = false after SetEnabled(true)")
+	}
+	reResp, err := pclient.Get(targetURL)
+	if err != nil {
+		t.Fatalf("re-enabled GET: %v", err)
+	}
+	reBody, _ := io.ReadAll(reResp.Body)
+	reResp.Body.Close()
+	if reResp.StatusCode != http.StatusOK || string(reBody) != "upstream-ok" {
+		t.Fatalf("re-enabled resp: status=%d body=%q, want 200 upstream-ok", reResp.StatusCode, reBody)
+	}
+	if n := fs.count(); n != 2 {
+		t.Errorf("spawns after re-enable = %d, want 2", n)
+	}
+}
+
+func TestMountedHandlerCloseLeavesListenerServingFallback(t *testing.T) {
+	t.Parallel()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer backend.Close()
+	backendPort := portOf(t, backend.URL)
+
+	fallback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "still-alive")
+	})
+
+	addr, h, fs, _ := mountHandler(t, fakeOpts{}, fallback)
+
+	resp, err := proxyClientForAddr(addr).Get(fmt.Sprintf("http://laptop.tunn:%d/", backendPort))
+	if err != nil {
+		t.Fatalf("GET *.tunn: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	first := fs.first()
+	if first == nil {
+		t.Fatal("expected a spawned backend")
+	}
+
+	if err := h.Close(); err != nil {
+		t.Fatalf("Handler.Close: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return first.Killed() })
+
+	// The caller's listener is still up and serving the fallback.
+	fbResp, err := http.Get("http://" + addr + "/ui")
+	if err != nil {
+		t.Fatalf("GET fallback after Handler.Close: %v", err)
+	}
+	fbBody, _ := io.ReadAll(fbResp.Body)
+	fbResp.Body.Close()
+	if fbResp.StatusCode != http.StatusOK || string(fbBody) != "still-alive" {
+		t.Fatalf("fallback after Close: status=%d body=%q, want 200 still-alive", fbResp.StatusCode, fbBody)
+	}
 }
