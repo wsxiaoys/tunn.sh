@@ -8,6 +8,7 @@ import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
@@ -779,7 +780,7 @@ class _InboxSnippetShelf extends StatelessWidget {
                     maxLines: isLive ? 5 : 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontFamily: 'AtkynsonMonoNerdFontMono',
+                      fontFamily: kMonospaceFontFamily,
                       fontSize: 11.0,
                       height: 1.38,
                       color: isLive

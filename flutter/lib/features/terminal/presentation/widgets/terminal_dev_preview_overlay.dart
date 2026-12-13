@@ -3,14 +3,13 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
-
-const String _monoFontFamily = 'AtkynsonMonoNerdFontMono';
 
 /// Draft state for an active inline comment anchored to a selected UI copy /
 /// element inside [TerminalDevPreviewOverlay].
@@ -1006,7 +1005,7 @@ class _DevPreviewTopBar extends StatelessWidget {
                                   maxLines: 1,
                                   onSubmitted: onSubmitUrl,
                                   style: TextStyle(
-                                    fontFamily: _monoFontFamily,
+                                    fontFamily: kMonospaceFontFamily,
                                     fontSize: 12,
                                     color: foreground,
                                   ),
@@ -1018,7 +1017,7 @@ class _DevPreviewTopBar extends StatelessWidget {
                                     contentPadding: EdgeInsets.zero,
                                     hintText: '${session.nodeName}:<port>',
                                     hintStyle: TextStyle(
-                                      fontFamily: _monoFontFamily,
+                                      fontFamily: kMonospaceFontFamily,
                                       fontSize: 12,
                                       color: muted,
                                     ),
@@ -1077,7 +1076,7 @@ class _DevPreviewTopBar extends StatelessWidget {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontFamily: _monoFontFamily,
+                                        fontFamily: kMonospaceFontFamily,
                                         fontSize: 12,
                                         fontWeight: FontWeight.w600,
                                         color: foreground,
@@ -1497,7 +1496,7 @@ class _DevPreviewOptionsSheetState extends State<_DevPreviewOptionsSheet> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontFamily: _monoFontFamily,
+                      fontFamily: kMonospaceFontFamily,
                       fontSize: 12,
                       color: muted,
                     ),

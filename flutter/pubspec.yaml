@@ -50,6 +50,6 @@ flutter_launcher_icons:
 flutter:
   uses-material-design: true
   fonts:
-    - family: AtkynsonMonoNerdFontMono
+    - family: IoskeleyMonoNLNerdFontMono
       fonts:
-        - asset: assets/fonts/AtkynsonMonoNerdFontMono-Regular.otf
+        - asset: assets/fonts/IoskeleyMonoNLNerdFontMono-Regular.ttf

@@ -3,9 +3,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
-
-const String _monoFontFamily = 'AtkynsonMonoNerdFontMono';
 
 /// Thumb-reachable floating pill that opens the inline comment composer without
 /// consuming bottom bar height.
@@ -374,7 +373,7 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
                                 child: Text(
                                   '#${index + 1}',
                                   style: TextStyle(
-                                    fontFamily: _monoFontFamily,
+                                    fontFamily: kMonospaceFontFamily,
                                     fontSize: 10,
                                     fontWeight: FontWeight.w800,
                                     color: onAccent,
@@ -399,7 +398,7 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
                                 child: Text(
                                   kindLabel,
                                   style: TextStyle(
-                                    fontFamily: _monoFontFamily,
+                                    fontFamily: kMonospaceFontFamily,
                                     fontSize: 9,
                                     fontWeight: FontWeight.w700,
                                     color: accent,
@@ -413,7 +412,7 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontFamily: _monoFontFamily,
+                                    fontFamily: kMonospaceFontFamily,
                                     fontSize: 11,
                                     fontWeight: FontWeight.w700,
                                     color: foreground,
@@ -483,7 +482,7 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
-                                            fontFamily: _monoFontFamily,
+                                            fontFamily: kMonospaceFontFamily,
                                             fontSize: 10,
                                             color: muted,
                                           ),
@@ -510,7 +509,7 @@ class TerminalInlineCommentsReviewTray extends StatelessWidget {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontFamily: _monoFontFamily,
+                                  fontFamily: kMonospaceFontFamily,
                                   fontSize: 10,
                                   color: muted,
                                 ),
@@ -867,7 +866,7 @@ class TerminalInlineCommentPopover extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontFamily: _monoFontFamily,
+                        fontFamily: kMonospaceFontFamily,
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
                         color: foreground,
@@ -884,7 +883,7 @@ class TerminalInlineCommentPopover extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontFamily: _monoFontFamily,
+                  fontFamily: kMonospaceFontFamily,
                   fontSize: 10,
                   color: muted,
                 ),

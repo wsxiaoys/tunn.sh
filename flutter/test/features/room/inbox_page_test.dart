@@ -5,6 +5,7 @@ import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
@@ -769,7 +770,7 @@ void main() {
       );
       expect(liveText.data, liveSnippet);
       expect(liveText.maxLines, 5);
-      expect(liveText.style?.fontFamily, 'AtkynsonMonoNerdFontMono');
+      expect(liveText.style?.fontFamily, kMonospaceFontFamily);
 
       // Resolved card shows dimmed 2-line monospace snippet shelf.
       final resolvedShelf = find.byKey(

@@ -33,7 +33,7 @@ void main() {
 
   group('Monospace font constants and fallbacks', () {
     test('TerminalFontOption exposes Menlo / Courier New / monospace fallback', () {
-      expect(kMonospaceFontFamily, 'AtkynsonMonoNerdFontMono');
+      expect(kMonospaceFontFamily, 'IoskeleyMonoNLNerdFontMono');
       expect(kMonospaceFontFallback, const <String>[
         'Menlo',
         'Courier New',
@@ -44,11 +44,11 @@ void main() {
         kMonospaceFontFallback,
       );
       expect(
-        TerminalFontOption.atkynsonNerdFont.fontFamilyFallback,
+        TerminalFontOption.ioskeleyNerdFont.fontFamilyFallback,
         kMonospaceFontFallback,
       );
       expect(
-        TerminalFontOption.atkynsonNerdFont.fontFamily,
+        TerminalFontOption.ioskeleyNerdFont.fontFamily,
         kMonospaceFontFamily,
       );
     });

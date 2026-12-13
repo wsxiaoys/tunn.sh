@@ -11,7 +11,7 @@ class ThemeController extends ChangeNotifier {
 
   ThemeMode _themeMode = ThemeMode.system;
   AppPalette _palette = AppPalette.tunn;
-  TerminalFontOption _terminalFont = TerminalFontOption.atkynsonNerdFont;
+  TerminalFontOption _terminalFont = TerminalFontOption.ioskeleyNerdFont;
   double _terminalFontSize = terminalFontSizeDefault;
   List<TerminalKeyboardRow> _terminalKeyboardRows = defaultTerminalKeyboardRows;
   bool _terminalMouseInput = true;

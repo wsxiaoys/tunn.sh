@@ -15,4 +15,4 @@ This file lists third-party components and assets included in or fetched for `./
 
 | Asset | Source | License |
 | --- | --- | --- |
-| `assets/fonts/AtkynsonMonoNerdFontMono-Regular.otf` | [Atkinson Hyperlegible Mono](https://www.brailleinstitute.org/freefont/) Nerd Font patched build | SIL Open Font License 1.1 — see [`assets/fonts/LICENSE-AtkynsonMono.txt`](assets/fonts/LICENSE-AtkynsonMono.txt) |
+| `assets/fonts/IoskeleyMonoNLNerdFontMono-Regular.ttf` | [Ioskeley Mono](https://github.com/ahatem/IoskeleyMono) v2.2.0 (NL Nerd Font Mono build) | SIL Open Font License 1.1 — see [`assets/fonts/LICENSE-IoskeleyMono.txt`](assets/fonts/LICENSE-IoskeleyMono.txt) |

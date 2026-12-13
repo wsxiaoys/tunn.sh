@@ -4,6 +4,7 @@ import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 
 /// Full-bleed opaque scrim shown over the terminal surface while switching to
@@ -153,7 +154,7 @@ class TerminalSwitchingOverlay extends StatelessWidget {
               maxLines: 5,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontFamily: 'AtkynsonMonoNerdFontMono',
+                fontFamily: kMonospaceFontFamily,
                 fontSize: 11.5,
                 height: 1.45,
                 color: foreground.withValues(alpha: 0.78),

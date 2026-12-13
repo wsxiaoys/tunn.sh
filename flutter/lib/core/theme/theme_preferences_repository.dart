@@ -16,7 +16,7 @@ class ThemePreferences {
   const ThemePreferences({
     required this.themeMode,
     required this.palette,
-    this.terminalFont = TerminalFontOption.atkynsonNerdFont,
+    this.terminalFont = TerminalFontOption.ioskeleyNerdFont,
     this.terminalFontSize = terminalFontSizeDefault,
     this.terminalKeyboardRows = defaultTerminalKeyboardRows,
     this.terminalMouseInput = true,
@@ -109,7 +109,7 @@ class ThemePreferencesRepository {
       ),
       terminalFont: TerminalFontOption.values.firstWhere(
         (font) => font.name == rawTerminalFont,
-        orElse: () => TerminalFontOption.atkynsonNerdFont,
+        orElse: () => TerminalFontOption.ioskeleyNerdFont,
       ),
       terminalFontSize: terminalFontSize == null
           ? terminalFontSizeDefault
