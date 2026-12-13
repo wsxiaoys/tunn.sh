@@ -8,6 +8,7 @@ import (
 
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/resume"
 )
 
 type roamPoolEvent struct {
@@ -17,6 +18,7 @@ type roamPoolEvent struct {
 
 type roamPoolRecordingTransport struct {
 	now    func() time.Time
+	probed chan struct{}
 	mu     sync.Mutex
 	events []roamPoolEvent
 }
@@ -35,6 +37,16 @@ func (t *roamPoolRecordingTransport) RetireStalePool(before time.Time) {
 	t.mu.Unlock()
 }
 
+func (t *roamPoolRecordingTransport) recordProbe() {
+	t.mu.Lock()
+	t.events = append(t.events, roamPoolEvent{kind: "probe", at: t.now()})
+	t.mu.Unlock()
+	select {
+	case t.probed <- struct{}{}:
+	default:
+	}
+}
+
 func (t *roamPoolRecordingTransport) DialRelay(context.Context) (duplex, error) {
 	t.mu.Lock()
 	t.events = append(t.events, roamPoolEvent{kind: "dial", at: t.now()})
@@ -51,17 +63,21 @@ func (t *roamPoolRecordingTransport) snapshot() []roamPoolEvent {
 }
 
 // TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial verifies that an
-// interface roam (netmon.ReasonIface) retires the cached relay pool before
-// ProbeNow's hedged dial dials, while a same-network Probe trigger does not
-// retire the pool.
+// interface roam (netmon.ReasonIface) retires the cached relay pool strictly
+// before calling ProbeNow (and therefore before ProbeNow's hedged dial dials),
+// while a same-network Probe trigger fires ProbeNow without retiring the pool.
 func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	t.Parallel()
-	cl, _ := loopbackResumeClient(t)
-
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	netChanges := make(chan netmon.Change)
 	netProbe := make(chan struct{})
-	tr := &roamPoolRecordingTransport{now: clock.Now}
+	tr := &roamPoolRecordingTransport{
+		now:    clock.Now,
+		probed: make(chan struct{}, 8),
+	}
+	cl, _ := loopbackResumeClientWithConfig(t, 0, func(cfg *resume.Config) {
+		cfg.OnProbe = tr.recordProbe
+	})
 	r := newPeerRelayRunner(t, Config{
 		Target: "x",
 		Probe:  netProbe,
@@ -73,9 +89,13 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	r.newTimer = clock.NewTimer
 	r.setPathTier(pathRelay)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go r.probeOnNetworkChange(ctx, cl)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		r.probeOnNetworkChange(ctx1, cl)
+	}()
 
 	roamAt := clock.Now()
 	select {
@@ -83,47 +103,76 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonIface")
 	}
-	// Synchronize on the unbuffered Probe channel so ReasonIface has finished
-	// handleChange before we inspect events.
 	select {
-	case netProbe <- struct{}{}:
+	case <-tr.probed:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out synchronizing after ReasonIface")
+		t.Fatal("timed out waiting for ProbeNow after ReasonIface")
+	}
+	select {
+	case <-r.upgradeKick:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ReasonIface handleChange to finish")
+	}
+	cancel1()
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out stopping probeOnNetworkChange after ReasonIface")
 	}
 
 	got := tr.snapshot()
-	if len(got) != 1 || got[0].kind != "retire" {
-		t.Fatalf("events after ReasonIface = %+v, want [retire]", got)
+	if len(got) != 2 || got[0].kind != "retire" || got[1].kind != "probe" {
+		t.Fatalf("events after ReasonIface = %+v, want [retire, probe]", got)
 	}
 	if got[0].at.IsZero() || got[0].at.Before(roamAt) {
 		t.Fatalf("RetireStalePool cutoff = %v, want non-zero and >= %v", got[0].at, roamAt)
 	}
 
 	// A following hedged dial must see the pool already retired.
-	conn, _, err := r.hedgeDial(ctx)
+	conn, _, err := r.hedgeDial(context.Background())
 	if err != nil {
 		t.Fatalf("hedgeDial: %v", err)
 	}
 	defer conn.Close()
 
 	got = tr.snapshot()
-	if len(got) != 2 || got[0].kind != "retire" || got[1].kind != "dial" {
-		t.Fatalf("events after hedgeDial = %+v, want [retire, dial]", got)
+	if len(got) != 3 || got[0].kind != "retire" || got[1].kind != "probe" || got[2].kind != "dial" {
+		t.Fatalf("events after hedgeDial = %+v, want [retire, probe, dial]", got)
 	}
 
-	// Advance past activeChangeCoalesceWindow so a same-network Probe trigger
-	// actually executes handleChange(""), and verify it does NOT retire the pool.
-	clock.Advance(time.Second)
-	for i := 0; i < 2; i++ {
-		select {
-		case netProbe <- struct{}{}:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out sending same-network probe %d", i+1)
-		}
+	// A same-network Probe trigger must fire ProbeNow without retiring the pool.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		r.probeOnNetworkChange(ctx2, cl)
+	}()
+
+	select {
+	case netProbe <- struct{}{}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out sending same-network probe")
+	}
+	select {
+	case <-tr.probed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ProbeNow after same-network probe")
+	}
+	select {
+	case <-r.upgradeKick:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for same-network probe handleChange to finish")
+	}
+	cancel2()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out stopping probeOnNetworkChange after same-network probe")
 	}
 
 	got = tr.snapshot()
-	if len(got) != 2 || got[0].kind != "retire" || got[1].kind != "dial" {
-		t.Fatalf("events after same-network probe = %+v, want [retire, dial] (no extra retire)", got)
+	if len(got) != 4 || got[0].kind != "retire" || got[1].kind != "probe" || got[2].kind != "dial" || got[3].kind != "probe" {
+		t.Fatalf("events after same-network probe = %+v, want [retire, probe, dial, probe] (no extra retire)", got)
 	}
 }

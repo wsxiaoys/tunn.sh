@@ -624,6 +624,9 @@ func (c *Client) SampleRTT(ctx context.Context) (time.Duration, bool) {
 // no-op when the session has no live transport, or while a probe for the same
 // transport generation is already in flight.
 func (c *Client) ProbeNow() {
+	if c.cfg.OnProbe != nil {
+		c.cfg.OnProbe()
+	}
 	gen, recvSeq, ok := c.s.armProbe()
 	if !ok {
 		if !c.s.isClosed() {
