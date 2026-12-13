@@ -1,6 +1,7 @@
 package sh.tunn.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class TunnBrowserWebViewTest {
@@ -44,5 +45,92 @@ class TunnBrowserWebViewTest {
                 TunnBrowserWebView.schemeDecision(scheme),
             )
         }
+    }
+
+    @Test
+    fun pooledReuseDecisionReloadsNeverLoadedEntryWhenTargetUrlExists() {
+        val decision = pooledReuseDecision(
+            hasLoadedOnce = false,
+            hasCommittedUrl = false,
+            targetUrl = "http://localhost:3000",
+        )
+        assertNotEquals(PooledReuse.REUSE_AS_IS, decision)
+        assertEquals(PooledReuse.REUSE_AND_LOAD, decision)
+    }
+
+    @Test
+    fun pooledReuseDecisionReusesGenuinelyLoadedEntryAsIs() {
+        assertEquals(
+            PooledReuse.REUSE_AS_IS,
+            pooledReuseDecision(
+                hasLoadedOnce = true,
+                hasCommittedUrl = true,
+                targetUrl = "http://localhost:3000",
+            ),
+        )
+        assertEquals(
+            PooledReuse.REUSE_AS_IS,
+            pooledReuseDecision(
+                hasLoadedOnce = true,
+                hasCommittedUrl = true,
+                targetUrl = null,
+            ),
+        )
+    }
+
+    @Test
+    fun pooledReuseDecisionRecreatesNeverLoadedEntryWithoutTargetUrl() {
+        assertEquals(
+            PooledReuse.RECREATE,
+            pooledReuseDecision(
+                hasLoadedOnce = false,
+                hasCommittedUrl = false,
+                targetUrl = null,
+            ),
+        )
+        assertEquals(
+            PooledReuse.RECREATE,
+            pooledReuseDecision(
+                hasLoadedOnce = false,
+                hasCommittedUrl = false,
+                targetUrl = "",
+            ),
+        )
+    }
+
+    @Test
+    fun pooledReuseDecisionNeverReusesAsIsWithoutBothLoadAndCommittedUrl() {
+        assertEquals(
+            PooledReuse.REUSE_AND_LOAD,
+            pooledReuseDecision(
+                hasLoadedOnce = true,
+                hasCommittedUrl = false,
+                targetUrl = "http://localhost:3000/app",
+            ),
+        )
+        assertEquals(
+            PooledReuse.RECREATE,
+            pooledReuseDecision(
+                hasLoadedOnce = true,
+                hasCommittedUrl = false,
+                targetUrl = null,
+            ),
+        )
+        assertEquals(
+            PooledReuse.REUSE_AND_LOAD,
+            pooledReuseDecision(
+                hasLoadedOnce = false,
+                hasCommittedUrl = true,
+                targetUrl = "http://localhost:3000/app",
+            ),
+        )
+        assertEquals(
+            PooledReuse.RECREATE,
+            pooledReuseDecision(
+                hasLoadedOnce = false,
+                hasCommittedUrl = true,
+                targetUrl = "",
+            ),
+        )
     }
 }
