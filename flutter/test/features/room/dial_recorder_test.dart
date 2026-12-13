@@ -356,6 +356,25 @@ void main() {
         );
       },
     );
+
+    test(
+      'excludes pre-existing debug.2.log when debug.log and debug.1.log are empty or missing',
+      () {
+        final before = [
+          _logFile('debug.2.log', ['ancient-1', 'ancient-2']),
+        ];
+        final afterUnchanged = [
+          _logFile('debug.2.log', ['ancient-1', 'ancient-2']),
+        ];
+        final afterWithNew = [
+          _logFile('debug.log', ['new-1']),
+          _logFile('debug.2.log', ['ancient-1', 'ancient-2']),
+        ];
+
+        expect(sliceRecordedDebugLog(before, afterUnchanged), isNull);
+        expect(sliceRecordedDebugLog(before, afterWithNew), 'new-1');
+      },
+    );
   });
 
   group('DialRecorderController', () {
@@ -876,6 +895,70 @@ void main() {
         expect(attachment.content, '10:01:00.000 INF during-recording');
         expect(attachment.content, isNot(contains('before-recording')));
         expect(attachment.content, isNot(contains('after-recording')));
+      },
+    );
+
+    test(
+      'shareFeedback() invoked immediately when listener sees isRecording == false '
+      'attaches the recorded log slice',
+      () async {
+        final roomController = await _readyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        addTearDown(roomController.dispose);
+
+        final logEnv = _createPersistentLogStore(enabled: true);
+        final debugLogFile = File('${logEnv.dir.path}/debug.log');
+        debugLogFile.writeAsStringSync('10:00:00.000 INF before-recording\n');
+
+        final feedbackService = _FakeFeedbackService();
+        final recorder = DialRecorderController(
+          roomController: roomController,
+          netcheckProbe: _FakeNetcheckProbe(),
+          pingProbe: _FakePingProbe(),
+          tunnDial: _FakeTunnDial(
+            onConnect: (_) {
+              debugLogFile.writeAsStringSync(
+                '10:01:00.000 INF during-recording\n',
+                mode: FileMode.append,
+              );
+            },
+          ),
+          debugLogStore: logEnv.store,
+          onSubmitFeedback: _feedbackSubmitter(feedbackService),
+          autoShareFeedback: false,
+          setWakelock: (_) async {},
+          holdDuration: const Duration(milliseconds: 10),
+        );
+        addTearDown(recorder.dispose);
+
+        var sawRecording = false;
+        Future<void>? shareFuture;
+        void onChanged() {
+          if (recorder.isRecording) {
+            sawRecording = true;
+          } else if (sawRecording && shareFuture == null) {
+            shareFuture = recorder.shareFeedback();
+          }
+        }
+
+        recorder.addListener(onChanged);
+        addTearDown(() => recorder.removeListener(onChanged));
+
+        await recorder.start();
+        expect(shareFuture, isNotNull);
+        await shareFuture;
+
+        expect(feedbackService.submissions, hasLength(1));
+        final attachment = feedbackService.submissions.single.debugLog;
+        expect(attachment, isNotNull);
+        expect(attachment!.content, '10:01:00.000 INF during-recording');
       },
     );
 
