@@ -5,7 +5,6 @@ import 'package:ghostty_dart/ghostty_dart.dart'
     show CellWidth, ImageLayer, RenderDirtyState, VtCursorStyle;
 import 'package:vt/src/contrast.dart';
 import 'package:vt/src/image_layer.dart';
-import 'package:vt/src/local_echo.dart';
 import 'package:vt/src/paragraph_cache.dart';
 import 'package:vt/src/terminal_text_style.dart';
 import 'package:vt/src/terminal_theme.dart';
@@ -132,11 +131,8 @@ class TerminalPainter {
   /// Paints [frame] onto [canvas] at [offset].
   ///
   /// Returns `false` without drawing when [paintAll] is `false` and
-  /// [VtFrame.dirty] is [RenderDirtyState.clean] and no [localEcho] overlay is
-  /// active. Callers using a retained canvas with `paintAll: false` should pass
-  /// `paintAll: true` when [localEcho] transitions from active to cleared on a
-  /// clean frame. When [paintAll] is `false` and [VtFrame.dirty] is
-  /// [RenderDirtyState.partial], only the rows listed in
+  /// [VtFrame.dirty] is [RenderDirtyState.clean]. When [paintAll] is `false`
+  /// and [VtFrame.dirty] is [RenderDirtyState.partial], only the rows listed in
   /// [VtFrame.dirtyRowIndices] are painted; otherwise all [VtFrame.viewportRows]
   /// are painted.
   ///
@@ -147,26 +143,15 @@ class TerminalPainter {
   /// 4. Cell glyphs
   /// 5. `ImageLayer.aboveText` (and `ImageLayer.unknown`) Kitty placements
   /// 6. Selection highlight
-  /// 7. Speculative local echo overlay (when active and viewport is at bottom)
-  /// 8. Cursor
+  /// 7. Cursor
   bool paint(
     Canvas canvas,
     VtFrame frame, {
     Offset offset = Offset.zero,
     bool hasFocus = true,
     bool paintAll = false,
-    LocalEchoOverlay? localEcho,
-    bool isAtBottom = true,
   }) {
-    final cursor = frame.cursor;
-    final hasLocalEcho =
-        localEcho != null &&
-        localEcho.isNotEmpty &&
-        isAtBottom &&
-        cursor != null &&
-        cursor.isVisible;
-
-    if (!paintAll && frame.dirty == RenderDirtyState.clean && !hasLocalEcho) {
+    if (!paintAll && frame.dirty == RenderDirtyState.clean) {
       return false;
     }
 
@@ -175,18 +160,9 @@ class TerminalPainter {
     };
 
     final List<VtFrameRow> rowsToPaint;
-    if (!paintAll && frame.dirty == RenderDirtyState.clean) {
-      rowsToPaint = [
-        if (hasLocalEcho && rowsByY.containsKey(localEcho.row))
-          rowsByY[localEcho.row]!,
-      ];
-    } else if (!paintAll && frame.dirty == RenderDirtyState.partial) {
+    if (!paintAll && frame.dirty == RenderDirtyState.partial) {
       rowsToPaint = [
         for (final viewportY in frame.dirtyRowIndices) ?rowsByY[viewportY],
-        if (hasLocalEcho &&
-            !frame.dirtyRowIndices.contains(localEcho.row) &&
-            rowsByY.containsKey(localEcho.row))
-          rowsByY[localEcho.row]!,
       ];
     } else {
       rowsToPaint = frame.viewportRows;
@@ -262,80 +238,27 @@ class TerminalPainter {
       );
     }
 
-    // (7) speculative local echo overlay
-    if (hasLocalEcho && localEcho.row >= 0 && localEcho.row < frame.rows) {
-      _paintLocalEcho(canvas, frame, localEcho, offset: offset);
-    }
-
-    // (8) cursor
-    if (cursor != null && cursor.isVisible) {
-      if (hasLocalEcho && frame.cols > 0 && frame.rows > 0) {
-        final col = localEcho.cursorCol.clamp(0, frame.cols - 1);
-        final row = localEcho.cursorRow.clamp(0, frame.rows - 1);
-        paintCursor(
-          canvas,
-          offset.translate(col * _cellSize.width, row * _cellSize.height),
-          cursorStyle: cursor.style,
-          hasFocus: hasFocus,
-        );
-      } else if (cursor.position != null) {
-        final pos = cursor.position!;
-        final col = cursor.isOnWideTail && pos.x > 0 ? pos.x - 1 : pos.x;
-        final cursorRow = rowsByY[pos.y];
-        final isWideHead =
-            cursorRow != null &&
-            col >= 0 &&
-            col < cursorRow.widths.length &&
-            cursorRow.widths[col] == CellWidth.wide;
-        paintCursor(
-          canvas,
-          offset.translate(col * _cellSize.width, pos.y * _cellSize.height),
-          cursorStyle: cursor.style,
-          hasFocus: hasFocus,
-          isWide: cursor.isOnWideTail || isWideHead,
-        );
-      }
+    // (7) cursor
+    final cursor = frame.cursor;
+    if (cursor != null && cursor.isVisible && cursor.position != null) {
+      final pos = cursor.position!;
+      final col = cursor.isOnWideTail && pos.x > 0 ? pos.x - 1 : pos.x;
+      final cursorRow = rowsByY[pos.y];
+      final isWideHead =
+          cursorRow != null &&
+          col >= 0 &&
+          col < cursorRow.widths.length &&
+          cursorRow.widths[col] == CellWidth.wide;
+      paintCursor(
+        canvas,
+        offset.translate(col * _cellSize.width, pos.y * _cellSize.height),
+        cursorStyle: cursor.style,
+        hasFocus: hasFocus,
+        isWide: cursor.isOnWideTail || isWideHead,
+      );
     }
 
     return true;
-  }
-
-  void _paintLocalEcho(
-    Canvas canvas,
-    VtFrame frame,
-    LocalEchoOverlay overlay, {
-    required Offset offset,
-  }) {
-    final bgColor = frame.defaultBackground;
-    final fgColor = frame.defaultForeground;
-    final predictedFg = fgColor.withValues(alpha: 0.58);
-    final bgPaint = Paint()..color = bgColor;
-    final underlinePaint = Paint()
-      ..color = fgColor.withValues(alpha: 0.45)
-      ..strokeWidth = 1.0;
-
-    final rowDy = offset.dy + overlay.row * _cellSize.height;
-    final underlineY = rowDy + _cellSize.height - 1.5;
-
-    for (final cell in overlay.cells) {
-      if (cell.col < 0 || cell.col >= frame.cols) continue;
-      final cellOffset = Offset(offset.dx + cell.col * _cellSize.width, rowDy);
-      canvas.drawRect(cellOffset & _cellSize, bgPaint);
-      if (!cell.isErase && cell.text.isNotEmpty) {
-        paintCellForeground(
-          canvas,
-          cellOffset,
-          text: cell.text,
-          width: CellWidth.narrow,
-          foreground: predictedFg,
-        );
-        canvas.drawLine(
-          Offset(cellOffset.dx, underlineY),
-          Offset(cellOffset.dx + _cellSize.width, underlineY),
-          underlinePaint,
-        );
-      }
-    }
   }
 
   /// Paints the cursor at [offset] according to [cursorStyle] and [hasFocus].

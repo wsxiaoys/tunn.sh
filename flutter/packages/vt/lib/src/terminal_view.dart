@@ -13,7 +13,6 @@ import 'package:ghostty_dart/ghostty_dart.dart';
 import 'package:vt/src/contrast.dart';
 import 'package:vt/src/image_layer.dart';
 import 'package:vt/src/input.dart';
-import 'package:vt/src/local_echo.dart';
 import 'package:vt/src/resize_hold_controller.dart';
 import 'package:vt/src/terminal_painter.dart';
 import 'package:vt/src/terminal_text_style.dart';
@@ -182,7 +181,6 @@ class VtTerminalView extends StatefulWidget {
     super.key,
     this.viewport,
     this.imageLayer,
-    this.localEcho,
     this.theme = _kDefaultTheme,
     this.textStyle = const TerminalStyle(),
     this.textScaler,
@@ -232,10 +230,6 @@ class VtTerminalView extends StatefulWidget {
 
   /// Optional Kitty graphics image layer passed through to [TerminalPainter].
   final TerminalImageLayer? imageLayer;
-
-  /// Optional speculative local echo engine whose [LocalEchoEngine.overlay]
-  /// is rendered over the active line until confirmed by server output.
-  final LocalEchoEngine? localEcho;
 
   /// Palette-driven theme for cursor, selection, and fallback colours.
   final TerminalTheme theme;

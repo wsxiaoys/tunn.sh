@@ -8,7 +8,6 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
     required this.terminal,
     required this.painter,
     required this.frame,
-    required this.localEchoOverlay,
     required this.offset,
     required this.hasFocus,
     required this.autoResize,
@@ -31,7 +30,6 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
   final VtTerminal terminal;
   final TerminalPainter painter;
   final VtFrame frame;
-  final LocalEchoOverlay? localEchoOverlay;
   final ViewportOffset offset;
   final bool hasFocus;
   final bool autoResize;
@@ -64,7 +62,6 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       terminal: terminal,
       painter: painter,
       frame: frame,
-      localEchoOverlay: localEchoOverlay,
       offset: offset,
       hasFocus: hasFocus,
       autoResize: autoResize,
@@ -94,7 +91,6 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
       ..terminal = terminal
       ..painter = painter
       ..frame = frame
-      ..localEchoOverlay = localEchoOverlay
       ..offset = offset
       ..hasFocus = hasFocus
       ..autoResize = autoResize
@@ -120,7 +116,6 @@ class _VtViewportRenderBox extends RenderBox {
     required this._terminal,
     required this._painter,
     required this._frame,
-    required this._localEchoOverlay,
     required this._offset,
     required this._hasFocus,
     required this._autoResize,
@@ -194,13 +189,6 @@ class _VtViewportRenderBox extends RenderBox {
     if (identical(_frame, value)) return;
     if (isHoldingSyncOutput) return;
     _frame = value;
-    markNeedsPaint();
-  }
-
-  LocalEchoOverlay? _localEchoOverlay;
-  set localEchoOverlay(LocalEchoOverlay? value) {
-    if (_localEchoOverlay == value) return;
-    _localEchoOverlay = value;
     markNeedsPaint();
   }
 
@@ -695,13 +683,11 @@ class _VtViewportRenderBox extends RenderBox {
     required bool stickToBottom,
     required bool markLayout,
     bool fromTerminalOutput = false,
-    LocalEchoOverlay? localEchoOverlay,
   }) {
     if (isHoldingSyncOutput) {
       return;
     }
     _frame = newFrame;
-    _localEchoOverlay = localEchoOverlay;
     _stickToBottom = stickToBottom;
     if (fromTerminalOutput) {
       _syncTerminalBufferState(scrollbarProvider());
@@ -988,7 +974,6 @@ class _VtViewportRenderBox extends RenderBox {
       canvas.restore();
       return;
     }
-    final isAtBottom = scrollbarProvider().isAtBottom;
     final lockedOverflow =
         _lockMainBufferHeight &&
         !_isUsingAltBuffer &&
@@ -999,14 +984,7 @@ class _VtViewportRenderBox extends RenderBox {
       canvas.save();
       canvas.clipRect(offset & size);
       canvas.translate(offset.dx, offset.dy - intraScrollY);
-      _painter.paint(
-        canvas,
-        _frame,
-        hasFocus: _hasFocus,
-        paintAll: true,
-        localEcho: _localEchoOverlay,
-        isAtBottom: isAtBottom,
-      );
+      _painter.paint(canvas, _frame, hasFocus: _hasFocus, paintAll: true);
       canvas.restore();
       return;
     }
@@ -1016,8 +994,6 @@ class _VtViewportRenderBox extends RenderBox {
       offset: offset,
       hasFocus: _hasFocus,
       paintAll: true,
-      localEcho: _localEchoOverlay,
-      isAtBottom: isAtBottom,
     );
   }
 }

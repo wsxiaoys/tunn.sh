@@ -62,7 +62,6 @@ class VtTerminalViewState extends State<VtTerminalView> {
         _frame,
         stickToBottom: _stickToBottom,
         markLayout: false,
-        localEchoOverlay: widget.localEcho?.overlay,
       );
     } else if (mounted) {
       setState(() {});
@@ -334,7 +333,6 @@ class VtTerminalViewState extends State<VtTerminalView> {
         stickToBottom: _stickToBottom,
         markLayout: true,
         fromTerminalOutput: true,
-        localEchoOverlay: widget.localEcho?.overlay,
       );
     } else {
       setState(() {});
@@ -360,12 +358,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
     _frame = _viewport.update();
 
     final box = _renderBox;
-    box?.updateFrame(
-      _frame,
-      stickToBottom: true,
-      markLayout: true,
-      localEchoOverlay: widget.localEcho?.overlay,
-    );
+    box?.updateFrame(_frame, stickToBottom: true, markLayout: true);
 
     final position = _scrollableKey.currentState?.position;
     if (position != null && position.hasContentDimensions) {
@@ -489,7 +482,6 @@ class VtTerminalViewState extends State<VtTerminalView> {
     if (widget.readOnly) {
       return PasteResult.rejected;
     }
-    widget.localEcho?.recordNonEchoInput(isEnter: false);
     scrollToBottom();
     return _keyboard.paste(text, allowUnsafe: allowUnsafe, source: source);
   }
@@ -564,7 +556,6 @@ class VtTerminalViewState extends State<VtTerminalView> {
             terminal: widget.terminal,
             painter: _painter,
             frame: _frame,
-            localEchoOverlay: widget.localEcho?.overlay,
             offset: offset,
             hasFocus: _effectiveHasFocus,
             autoResize: widget.autoResize,

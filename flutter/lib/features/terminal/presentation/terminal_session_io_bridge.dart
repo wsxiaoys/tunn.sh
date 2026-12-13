@@ -34,7 +34,6 @@ class TerminalSessionIoBridge {
     this._enterSequence = TerminalEnterSequence.cr,
     this._autoResize = true,
     this.resizeHold,
-    this.localEcho,
   }) : _lockedColumns = math.max(
          terminal.isDisposed ? defaultLockedTerminalColumns : terminal.cols,
          defaultLockedTerminalColumns,
@@ -44,7 +43,6 @@ class TerminalSessionIoBridge {
   final VtTerminal terminal;
   final TerminalKeyboardController keyboard;
   final TerminalResizeHoldController? resizeHold;
-  final LocalEchoEngine? localEcho;
   final SshTerminalSession? Function() _getSession;
   final bool Function() _isConnected;
   final bool Function() _hadMuxer;
@@ -184,7 +182,6 @@ class TerminalSessionIoBridge {
     }
     if (!terminal.isDisposed &&
         (terminal.cols != cols || terminal.rows != rows)) {
-      localEcho?.clear();
       terminal.resize(cols, rows);
       _onTerminalChanged?.call();
       changed = true;
@@ -267,7 +264,6 @@ class TerminalSessionIoBridge {
           (expectedWidthPx != null && terminal.widthPx != expectedWidthPx) ||
           (expectedHeightPx != null && terminal.heightPx != expectedHeightPx);
       if (needsEngineResize) {
-        localEcho?.clear();
         terminal.resize(
           columns,
           rows,
@@ -332,7 +328,6 @@ class TerminalSessionIoBridge {
 
   void paste(String text) {
     resizeHold?.releaseResizeHold();
-    localEcho?.recordNonEchoInput(isEnter: false);
     keyboard.paste(text);
   }
 
@@ -342,7 +337,6 @@ class TerminalSessionIoBridge {
 
   void resetForConnect() {
     resizeHold?.releaseResizeHold();
-    localEcho?.clear(resetMute: true);
     _outputFilter.reset();
     if (!terminal.isDisposed && !terminal.isVtGround) {
       // Abort any partial escape sequence left in the parser without clearing
@@ -358,7 +352,6 @@ class TerminalSessionIoBridge {
     required bool silentReconnect,
   }) {
     resizeHold?.releaseResizeHold();
-    localEcho?.clear(resetMute: true);
     _warnedNoLiveSession = false;
     if (!silentReconnect) {
       disarmSilentReconnectReset();
@@ -490,11 +483,9 @@ class TerminalSessionIoBridge {
       return;
     }
     _onFilteredStdout?.call();
-    var didSilentReconnectReset = false;
     if (_pendingSilentReconnectReset) {
       if (!_wrotePreambleChunk && (_resetOnFirstStdout || _hadMuxer())) {
         disarmSilentReconnectReset();
-        didSilentReconnectReset = true;
         if (!terminal.isDisposed) {
           terminal.reset();
         }
@@ -504,7 +495,6 @@ class TerminalSessionIoBridge {
           final wroteEarlierChunk = _wrotePreambleChunk;
           final markerEnd = _attachPreambleDetector.resetMarkerEnd;
           disarmSilentReconnectReset();
-          didSilentReconnectReset = true;
           if (wroteEarlierChunk) {
             // An earlier control-only chunk of this preamble was already fed
             // to `terminal.write` (e.g. `?1049h` or `?2004h` before a split
@@ -540,7 +530,6 @@ class TerminalSessionIoBridge {
             // `CSI 2 J`). Clear the active screen, scrollback, and home cursor
             // without clobbering chunk 1's modes/alt-screen; guard with
             // `isVtGround` so the injected ESC never aborts a pending sequence.
-            didSilentReconnectReset = true;
             if (!terminal.isDisposed && terminal.isVtGround) {
               terminal.write(
                 Uint8List.fromList(utf8.encode('\x1b[2J\x1b[3J\x1b[H')),
@@ -552,22 +541,7 @@ class TerminalSessionIoBridge {
         }
       }
     }
-    if (didSilentReconnectReset) {
-      localEcho?.clear(resetMute: true);
-      writeTerminalOutput(filtered);
-      return;
-    }
-    final before = localEcho != null ? _snapshotTerminalState() : null;
     writeTerminalOutput(filtered);
-    final after = localEcho != null ? _snapshotTerminalState() : null;
-    if (before != null && after != null) {
-      localEcho!.onServerOutput(
-        before: before,
-        after: after,
-        filteredOutput: filtered,
-        readCellText: _readActiveCellText,
-      );
-    }
   }
 
   /// Writes [data] directly to the terminal emulator and notifies listeners
@@ -582,7 +556,6 @@ class TerminalSessionIoBridge {
 
   /// Performs a full terminal reset (RIS) and notifies listeners.
   void resetTerminal() {
-    localEcho?.clear(resetMute: true);
     if (terminal.isDisposed) {
       return;
     }
@@ -628,9 +601,6 @@ class TerminalSessionIoBridge {
       _reportNoLiveSession();
       return;
     }
-    if (_isConnected()) {
-      _recordLocalEchoBytes(bytes);
-    }
     unawaited(session.send(bytes).catchError(_onStreamError));
   }
 
@@ -646,92 +616,7 @@ class TerminalSessionIoBridge {
       return;
     }
 
-    if (_isConnected()) {
-      _recordLocalEchoString(normalized);
-    }
     unawaited(session.send(utf8.encode(normalized)).catchError(_onStreamError));
-  }
-
-  LocalEchoTerminalState? _snapshotTerminalState() {
-    if (terminal.isDisposed) return null;
-    return LocalEchoTerminalState(
-      cursorX: terminal.cursorX,
-      cursorY: terminal.cursorY,
-      cols: terminal.cols,
-      rows: terminal.rows,
-      isAltScreen: terminal.activeScreen == TerminalScreen.alternate,
-      isCursorVisible: terminal.isModeEnabled(TerminalMode.cursorVisible),
-      isVtGround: terminal.isVtGround,
-    );
-  }
-
-  String? _readActiveCellText(int col, int row) {
-    if (terminal.isDisposed) return null;
-    if (col < 0 || col >= terminal.cols || row < 0 || row >= terminal.rows) {
-      return null;
-    }
-    return terminal.gridRef(GridPoint.active(col, row))?.text;
-  }
-
-  void _recordLocalEchoBytes(Uint8List bytes) {
-    final echo = localEcho;
-    if (echo == null || bytes.isEmpty) return;
-    if (bytes.length == 1 && (bytes[0] == 0x7F || bytes[0] == 0x08)) {
-      final state = _snapshotTerminalState();
-      if (state != null) {
-        echo.recordBackspace(state);
-      }
-      return;
-    }
-    if (_isPrintableAsciiBytes(bytes)) {
-      final state = _snapshotTerminalState();
-      if (state != null) {
-        echo.recordPrintable(String.fromCharCodes(bytes), state);
-      }
-      return;
-    }
-    echo.recordNonEchoInput(isEnter: false);
-  }
-
-  void _recordLocalEchoString(String data) {
-    final echo = localEcho;
-    if (echo == null || data.isEmpty) return;
-    if (_isEnterOutput(data)) {
-      echo.recordNonEchoInput(isEnter: true);
-      return;
-    }
-    if (data.length == 1 &&
-        (data.codeUnitAt(0) == 0x7F || data.codeUnitAt(0) == 0x08)) {
-      final state = _snapshotTerminalState();
-      if (state != null) {
-        echo.recordBackspace(state);
-      }
-      return;
-    }
-    if (_isPrintableAsciiString(data)) {
-      final state = _snapshotTerminalState();
-      if (state != null) {
-        echo.recordPrintable(data, state);
-      }
-      return;
-    }
-    echo.recordNonEchoInput(isEnter: data.contains('\r') || data.contains('\n'));
-  }
-
-  static bool _isPrintableAsciiBytes(Uint8List bytes) {
-    for (var i = 0; i < bytes.length; i++) {
-      final b = bytes[i];
-      if (b < 0x20 || b > 0x7E) return false;
-    }
-    return true;
-  }
-
-  static bool _isPrintableAsciiString(String data) {
-    for (var i = 0; i < data.length; i++) {
-      final cu = data.codeUnitAt(i);
-      if (cu < 0x20 || cu > 0x7E) return false;
-    }
-    return true;
   }
 
   void _reportNoLiveSession() {
@@ -782,7 +667,6 @@ class TerminalSessionIoBridge {
   }
 
   void dispose() {
-    localEcho?.clear();
     resizeHold?.releaseResizeHold();
     disarmSilentReconnectReset();
     cancelPendingResize();

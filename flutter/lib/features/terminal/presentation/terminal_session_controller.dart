@@ -69,10 +69,6 @@ class TerminalSessionController extends ChangeNotifier {
       pixelResolver: viewport.imagePixels,
       onImageReady: notifyTerminalChanged,
     );
-    localEcho = LocalEchoEngine(
-      clock: clock,
-      onChanged: notifyTerminalChanged,
-    );
     vtKeyboard = VtKeyboard(terminal);
     keyboard = TerminalKeyboardController(vtKeyboard);
     _branchResolver = RemoteGitBranchResolver(onBranchChanged: _notifyStatus);
@@ -116,7 +112,6 @@ class TerminalSessionController extends ChangeNotifier {
       onNotifyStatus: _notifyStatus,
       emitEvent: _emit,
       onLinkRestored: _ctrl.onLinkRestored,
-      onRouteRttChanged: localEcho.updateRouteRtt,
     );
     _io = TerminalSessionIoBridge(
       hostName: host.name,
@@ -134,7 +129,6 @@ class TerminalSessionController extends ChangeNotifier {
       enterSequence: enterSequence,
       autoResize: autoResize,
       resizeHold: resizeHold,
-      localEcho: localEcho,
     );
     _transport = TerminalSessionTransport(
       host: host,
@@ -246,7 +240,6 @@ class TerminalSessionController extends ChangeNotifier {
   final VtTerminal terminal;
   late final VtViewport viewport;
   late final TerminalImageLayer imageLayer;
-  late final LocalEchoEngine localEcho;
   final TerminalResizeHoldController resizeHold =
       TerminalResizeHoldController();
   final ChangeNotifier _terminalRepaint = ChangeNotifier();
@@ -455,7 +448,6 @@ class TerminalSessionController extends ChangeNotifier {
     String? previewTimestamp,
     AgentState? previewAlertState,
   }) {
-    localEcho.clear(resetMute: true);
     resizeHold.releaseResizeHold();
     _ctrl.beginTabSwitch(
       tabId,
@@ -563,10 +555,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   Future<void> connect() => _transport.connect();
 
-  Future<void> disconnect() {
-    localEcho.clear(resetMute: true);
-    return _transport.disconnect();
-  }
+  Future<void> disconnect() => _transport.disconnect();
 
   /// Triggers an immediate liveness probe (or wakes a detached reconnect
   /// backoff) on the underlying roaming transport, if any.
@@ -663,7 +652,6 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Focuses tab [id] on the attached muxer.
   Future<bool> selectTab(String id, {bool silentFailure = false}) {
-    localEcho.clear(resetMute: true);
     resizeHold.releaseResizeHold();
     return _ctrl.selectTab(id, silentFailure: silentFailure);
   }
@@ -672,14 +660,12 @@ class TerminalSessionController extends ChangeNotifier {
   /// coding agent in it (`claude` / `codex` / `opencode` / `pi` /
   /// `antigravity`), empty for a plain shell.
   Future<bool> newTab({String? cwd, String? harness, String? prompt}) {
-    localEcho.clear(resetMute: true);
     resizeHold.releaseResizeHold();
     return _ctrl.newTab(cwd: cwd, harness: harness, prompt: prompt);
   }
 
   /// Closes tab [id] on the attached muxer.
   Future<bool> closeTab(String id) {
-    localEcho.clear(resetMute: true);
     resizeHold.releaseResizeHold();
     return _ctrl.closeTab(id);
   }
@@ -687,7 +673,6 @@ class TerminalSessionController extends ChangeNotifier {
   /// Focuses the tab [offset] places from the active one (−1 previous, +1
   /// next), clamped to the ends: a header swipe past the last tab is a no-op.
   Future<bool> selectAdjacentTab(int offset) {
-    localEcho.clear(resetMute: true);
     resizeHold.releaseResizeHold();
     return _ctrl.selectAdjacentTab(offset);
   }
@@ -728,9 +713,6 @@ class TerminalSessionController extends ChangeNotifier {
     }
     final prev = _status;
     _status = next;
-    if (next != TerminalConnectionStatus.connected) {
-      localEcho.clear(resetMute: true);
-    }
     _routeTracker.syncNotice();
     _emit('status', {
       'from': prev.name,
@@ -743,7 +725,6 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
-    localEcho.clear(resetMute: true);
     resizeHold.releaseResizeHold();
     _ctrl.onConnectionFailed();
     _setStatus(TerminalConnectionStatus.failed, reason: 'failure');
@@ -756,7 +737,6 @@ class TerminalSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    localEcho.dispose();
     resizeHold.releaseResizeHold();
     _io.dispose();
     _reconnect.dispose();

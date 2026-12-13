@@ -154,7 +154,6 @@ extension _VtInputPlumbing on VtTerminalViewState {
         _frame,
         stickToBottom: _stickToBottom,
         markLayout: false,
-        localEchoOverlay: widget.localEcho?.overlay,
       );
     }
   }
