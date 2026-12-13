@@ -391,6 +391,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   Route<void>? _terminalRoute;
   Route<void>? _browserRoute;
   String? _pendingPairingDeepLink;
+  NetworkDiagnosticDeepLink? _pendingDiagnosticDeepLink;
   String? _transientPreviousActiveTabId;
   final GlobalKey<FeedbackScreenshotHostState> _feedbackHostKey =
       GlobalKey<FeedbackScreenshotHostState>();
@@ -428,7 +429,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           widget.lockController.isUnlocked &&
           _terminalPageOpen &&
           !_browserPageOpen &&
-          !_roomInfoPageOpen,
+          !_roomInfoPageOpen &&
+          !_dialRecorderPageOpen,
       repository: widget.inboxRepository,
       pushController: widget.pushController,
       clock: widget.clock,
@@ -670,6 +672,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     );
     widget.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
     _pendingPairingDeepLink = null;
+    _pendingDiagnosticDeepLink = null;
     _alertOverlayEntry?.remove();
     _alertOverlayEntry?.dispose();
     _alertOverlayEntry = null;
@@ -802,6 +805,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _pendingPairingDeepLink = null;
       unawaited(widget.roomController.pairWithLink(pendingPairingUrl));
     }
+    if (status == RoomStatus.needsSetup) {
+      _pendingDiagnosticDeepLink = null;
+    } else if (_pendingDiagnosticDeepLink != null &&
+        widget.roomController.identity != null &&
+        widget.roomController.room != null) {
+      final pending = _pendingDiagnosticDeepLink;
+      _pendingDiagnosticDeepLink = null;
+      unawaited(_openDialRecorder(launch: pending));
+    }
   }
 
   void _syncBlockedTargets() {
@@ -918,9 +930,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     final diagnostic = parseNetworkDiagnosticDeepLink(url);
     if (diagnostic != null) {
-      if (widget.roomController.status != RoomStatus.needsSetup) {
-        unawaited(_openDialRecorder(launch: diagnostic));
+      if (widget.roomController.status == RoomStatus.needsSetup) {
+        return;
       }
+      if (widget.roomController.identity == null ||
+          widget.roomController.room == null) {
+        _pendingDiagnosticDeepLink = diagnostic;
+        return;
+      }
+      unawaited(_openDialRecorder(launch: diagnostic));
       return;
     }
     if (isPairingDeepLink(url)) {

@@ -865,6 +865,10 @@ void main() {
         parseNetworkDiagnosticDeepLink('tunn://network-diagnostic/extra'),
         isNull,
       );
+      expect(
+        parseNetworkDiagnosticDeepLink('tunn://network-diagnostic?start=%FF'),
+        isNull,
+      );
       expect(parseNetworkDiagnosticDeepLink(''), isNull);
     });
   });
