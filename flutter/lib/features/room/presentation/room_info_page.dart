@@ -1156,14 +1156,14 @@ class _DebugLogCard extends StatelessWidget {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Text(
-                              'Dial recorder',
+                              'Network diagnostic',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TunnListRow.titleStyleOf(context),
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              'Auto-probe online nodes & share logs',
+                              'Run full network check & share logs',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: muted,

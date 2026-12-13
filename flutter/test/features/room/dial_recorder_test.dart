@@ -624,9 +624,9 @@ void main() {
         final rowFinder = find.byKey(const ValueKey('room-info-dial-recorder'));
         await tester.scrollUntilVisible(rowFinder, 200);
         expect(rowFinder, findsOneWidget);
-        expect(find.text('Dial recorder'), findsOneWidget);
+        expect(find.text('Network diagnostic'), findsOneWidget);
         expect(
-          find.text('Auto-probe online nodes & share logs'),
+          find.text('Run full network check & share logs'),
           findsOneWidget,
         );
 
@@ -700,7 +700,7 @@ void main() {
 
         // Idle state.
         expect(find.text('Idle'), findsOneWidget);
-        expect(find.text('Start recording'), findsOneWidget);
+        expect(find.text('Run diagnostic'), findsOneWidget);
         expect(
           find.text(
             'Start a recording to probe all online nodes and capture tunnel logs.',
@@ -731,7 +731,7 @@ void main() {
           find.text('Screen stays awake while recording'),
           findsOneWidget,
         );
-        expect(find.text('Stop recording'), findsOneWidget);
+        expect(find.text('Stop diagnostic'), findsOneWidget);
 
         // Stop recording -> auto-submits via Feedback -> Submitted state.
         await tester.tap(
