@@ -61,7 +61,12 @@ NetworkDiagnosticDeepLink? parseNetworkDiagnosticDeepLink(String rawUrl) {
     return null;
   }
 
-  final params = uri.queryParameters;
+  final Map<String, String> params;
+  try {
+    params = uri.queryParameters;
+  } on FormatException {
+    return null;
+  }
   final holdSeconds = int.tryParse(params['hold']?.trim() ?? '');
   final holdDuration = holdSeconds != null
       ? Duration(seconds: holdSeconds.clamp(5, 300))
