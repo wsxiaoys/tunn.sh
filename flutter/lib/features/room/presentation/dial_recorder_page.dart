@@ -127,7 +127,7 @@ class _DialRecorderPageState extends State<DialRecorderPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Dial recorder')),
+      appBar: AppBar(title: const Text('Network diagnostic')),
       body: TunnBackdrop(
         palette: widget.palette,
         child: SafeArea(
@@ -489,7 +489,7 @@ class _ControlsCard extends StatelessWidget {
                     : Icons.fiber_manual_record_rounded,
               ),
               label: Text(
-                controller.isRecording ? 'Stop recording' : 'Start recording',
+                controller.isRecording ? 'Stop diagnostic' : 'Run diagnostic',
               ),
             ),
             if (showShareButton) ...[
