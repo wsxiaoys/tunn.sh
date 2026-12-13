@@ -276,6 +276,17 @@ func (r *runner) hedgeHoldRemaining() time.Duration {
 	return 0
 }
 
+// resetHedgeHoldOnRoam clears the hedge-fallback streak and any active hold
+// when a genuine interface change (netmon.ReasonIface) occurs, so a fallback
+// caused by one roam is not counted against the next. It must only be called
+// for a real interface change, never from a same-network Probe trigger.
+func (r *runner) resetHedgeHoldOnRoam() {
+	r.health.mu.Lock()
+	r.health.hedgeStreak = 0
+	r.health.hedgeHoldUntil = time.Time{}
+	r.health.mu.Unlock()
+}
+
 func isRTTSuspect(rtt, baseRTT time.Duration) bool {
 	if rtt >= DirectDegradeHardRTT {
 		return true

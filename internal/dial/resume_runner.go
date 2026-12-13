@@ -10,6 +10,13 @@ import (
 	"tunn.sh/internal/resume"
 )
 
+// activeChangeCoalesceWindow drops a duplicate trigger from the other source
+// (netmon publishes an interface change; the Flutter caller's Probe follows
+// within 1–2 ms for the same roam) so one roam is handled once instead of
+// arming the migrate cooldown spuriously. netmon's own OS-event debounce is
+// 20 ms, so this covers the pair without swallowing a genuinely later roam.
+const activeChangeCoalesceWindow = 150 * time.Millisecond
+
 // probeOnNetworkChange watches for a userspace network change or a wake from
 // sleep (internal/netmon), as well as explicit caller-triggered Probe signals
 // (mobile foreground wake / OS connectivity callbacks), and asks the live
@@ -17,12 +24,19 @@ import (
 // socket to be rebound on the next redial. A probe on a healthy transport costs
 // one round trip and changes nothing.
 func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
-	changes, unsub := netmon.Subscribe(ctx)
+	subscribe := r.cfg.Subscribe
+	if subscribe == nil {
+		subscribe = netmon.Subscribe
+	}
+	changes, unsub := subscribe(ctx)
 	if unsub != nil {
 		defer unsub()
 	}
 	probe := r.cfg.Probe
-	handleChange := func() {
+	handleChange := func(reason netmon.Reason) {
+		if reason == netmon.ReasonIface {
+			r.resetHedgeHoldOnRoam()
+		}
 		if r.currentTier() != pathDirect {
 			r.rebindNeeded.Store(true)
 			cl.ProbeNow()
@@ -31,7 +45,7 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 			}
 			return
 		}
-		if r.inActiveMigrateCooldown() {
+		if reason != netmon.ReasonIface && r.inActiveMigrateCooldown() {
 			r.dbg("resume: active migrate skipped (cooldown)")
 			cl.ProbeNow()
 			return
@@ -43,22 +57,49 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 		r.rebindNeeded.Store(true)
 		cl.ProbeNow()
 	}
+	// Coalesce only a duplicate trigger from the OTHER source: netmon publishes
+	// an interface change and the Flutter caller's Probe follows within 1–2ms
+	// for the same roam, so without this one roam is handled twice. The window
+	// is measured from when the PREVIOUS handling FINISHED, not from when it
+	// started: handleChange blocks this single goroutine (tryActiveMigrate waits
+	// up to ActiveMigrateTimeout for its 1-RTT path probe), so the paired event
+	// sits queued for the whole handling duration and is only re-examined right
+	// after it returns. Anchoring on the completion makes the drop independent of
+	// how long that probe took. A same-source repeat (two Probes, or two netmon
+	// changes) is never coalesced, and a netmon.ReasonIface change is never
+	// dropped.
+	var (
+		lastHandled time.Time
+		lastSource  string
+	)
+	handle := func(source string, reason netmon.Reason) {
+		if reason != netmon.ReasonIface && lastSource != "" && source != lastSource {
+			if d := r.clockNow().Sub(lastHandled); d >= 0 && d < activeChangeCoalesceWindow {
+				r.dbg("resume: coalesced duplicate %s trigger (%.1fms after %s)",
+					source, float64(d)/float64(time.Millisecond), lastSource)
+				return
+			}
+		}
+		handleChange(reason)
+		lastHandled = r.clockNow()
+		lastSource = source
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-changes:
+		case c, ok := <-changes:
 			if !ok {
 				changes = nil
 				continue
 			}
-			handleChange()
+			handle("netmon", c.Reason)
 		case _, ok := <-probe:
 			if !ok {
 				probe = nil
 				continue
 			}
-			handleChange()
+			handle("probe", "")
 		}
 	}
 }
