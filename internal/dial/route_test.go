@@ -209,15 +209,17 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 	if err != nil {
 		t.Fatalf("race: %v", err)
 	}
-	// Initial race report for Geneve peer-relay measures the end-to-end QUIC
-	// handshake to target B, so RTT > 0.
+	// Initial race report for a peer-relay winner carries no RTT sample: the
+	// dial-time elapsed time is the handshake plus the relay-side pairing, not a
+	// 1-RTT path sample, so the value is omitted (0) exactly like the central
+	// relay and refreshed from the live end-to-end sample below.
 	select {
 	case rt := <-routes:
 		if rt.Kind != "peer-relay" {
 			t.Fatalf("initial OnRoute kind = %q, want peer-relay", rt.Kind)
 		}
-		if rt.RTT <= 0 {
-			t.Fatalf("initial peer-relay OnRoute RTT = %s, want > 0", rt.RTT)
+		if rt.RTT != 0 {
+			t.Fatalf("initial peer-relay OnRoute RTT = %s, want 0 (no 1-RTT sample at dial)", rt.RTT)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("OnRoute never reported initial peer-relay winner")

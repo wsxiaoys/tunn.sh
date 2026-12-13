@@ -195,7 +195,6 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni
 		}
 	}
 	gaddr := geneve.NewAddr(ap, vni)
-	dialStart := time.Now()
 	var qconn *quic.Conn
 	if r.dialFn != nil {
 		qconn, err = r.dialFn(ctx, gaddr, tlsx, relayQUICConfig())
@@ -208,7 +207,6 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni
 	if onConn != nil {
 		onConn(qconn)
 	}
-	rtt := clampRTT(time.Since(dialStart))
 	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
@@ -218,7 +216,14 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni
 		}
 		return nil, err
 	}
-	return &winner{kind: "peer-relay", rw: pipe, rtt: rtt}, nil
+	// The elapsed time around the QUIC dial is the TLS handshake plus the
+	// relay-side pairing — the Geneve bind/pair for this VNI — not one steady
+	// path round trip (~4x the path RTT), so it is not a 1-RTT sample. Report no
+	// sample at dial, exactly like the central-relay winner: the first value
+	// published for the path is the live session's own end-to-end sample
+	// (resume Config.OnRTT → reportLiveRTT), the same 1-RTT sample the
+	// peer-relay acceptance path uses at upgrade.go:500-505.
+	return &winner{kind: "peer-relay", rw: pipe}, nil
 }
 
 // peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports
