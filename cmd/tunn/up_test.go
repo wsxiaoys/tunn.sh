@@ -937,7 +937,7 @@ func TestUpRestoresPACOnSIGINTAndSIGTERM(t *testing.T) {
 
 			waitFor(t, func() bool { return probeUp(addr) })
 
-			if err := syscall.Kill(os.Getpid(), tc.sig); err != nil {
+			if err := signalSelf(tc.sig); err != nil {
 				t.Fatalf("kill %s: %v", tc.name, err)
 			}
 			select {
