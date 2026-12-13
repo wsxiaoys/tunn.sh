@@ -770,6 +770,17 @@ void main() {
                 ),
                 since: '2026-12-06T07:52:00Z',
               ),
+              RoomAgent(
+                tab: 't-done',
+                title: 'Fix keyboard inset',
+                app: 'claude',
+                cwdLabel: 'app',
+                status: AgentStatus(
+                  state: AgentState.done,
+                  since: '2026-12-06T07:50:00Z',
+                ),
+                since: '2026-12-06T07:50:00Z',
+              ),
             ],
           ),
         ]);
@@ -838,6 +849,21 @@ void main() {
         );
         expect(
           find.descendant(of: workRow, matching: find.byType(TunnStatusPill)),
+          findsNothing,
+        );
+
+        final doneRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-done'),
+        );
+        final doneDot = tester.widget<AgentStatusDot>(
+          find.descendant(of: doneRow, matching: find.byType(AgentStatusDot)),
+        );
+        expect(
+          doneDot.color,
+          AppPalette.catppuccin.success.withValues(alpha: 0.5),
+        );
+        expect(
+          find.descendant(of: doneRow, matching: find.byType(TunnStatusPill)),
           findsNothing,
         );
       },
