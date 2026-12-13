@@ -6,6 +6,7 @@ import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart
 /// The actions the page-actions (`⋮`) sheet can pop.
 enum BrowserPageAction {
   toggleStandalone,
+  toggleRewriteHost,
   copyUrl,
   findInPage,
   zoomIn,
@@ -28,6 +29,10 @@ class BrowserPageActionsSheet extends StatelessWidget {
     required this.standalone,
     required this.pageTitle,
     required this.pageUrl,
+    this.showRewriteHost = false,
+    this.canRewriteHost = false,
+    this.rewriteHostEnabled = false,
+    this.rewriteHostTarget,
     super.key,
   });
 
@@ -51,6 +56,19 @@ class BrowserPageActionsSheet extends StatelessWidget {
 
   /// Whether the active tab is already in fullscreen (standalone) mode.
   final bool standalone;
+
+  /// Whether to show the "Rewrite Host to localhost" toggle row (shown on
+  /// `*.tunn` hosts, whether `http://` or `https://`).
+  final bool showRewriteHost;
+
+  /// Whether Host rewriting can be toggled (`http://*.tunn` only).
+  final bool canRewriteHost;
+
+  /// Whether Host rewriting is currently active for the page's origin.
+  final bool rewriteHostEnabled;
+
+  /// Display target for the rewritten `Host` header (e.g. `localhost:5173`).
+  final String? rewriteHostTarget;
 
   /// The zoom rendered as a whole percent, e.g. `100%`.
   String get _zoomLabel => '${(pageZoom * 100).round()}%';
@@ -116,6 +134,32 @@ class BrowserPageActionsSheet extends StatelessWidget {
                   Navigator.of(context).pop(BrowserPageAction.toggleStandalone)
               : null,
         ),
+        if (showRewriteHost)
+          _SheetActionTile(
+            key: const ValueKey('page-action-rewrite-host'),
+            enabled: canRewriteHost,
+            icon: Icons.swap_horiz_rounded,
+            label: 'Rewrite Host to localhost',
+            subtitle: !canRewriteHost
+                ? 'Only available for http:// pages'
+                : rewriteHostEnabled
+                ? 'Sending Host: ${rewriteHostTarget ?? 'localhost'}'
+                : 'Bypass dev server host checks',
+            trailing: Switch.adaptive(
+              key: const ValueKey('page-action-rewrite-host-switch'),
+              value: canRewriteHost && rewriteHostEnabled,
+              onChanged: canRewriteHost
+                  ? (_) => Navigator.of(
+                      context,
+                    ).pop(BrowserPageAction.toggleRewriteHost)
+                  : null,
+            ),
+            onTap: canRewriteHost
+                ? () => Navigator.of(
+                    context,
+                  ).pop(BrowserPageAction.toggleRewriteHost)
+                : null,
+          ),
         const BrowserSheetDivider(key: ValueKey('page-actions-divider')),
         _SheetActionTile(
           icon: Icons.delete_outline_rounded,
@@ -235,6 +279,7 @@ class _SheetActionTile extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
+    this.subtitle,
     this.enabled = true,
     this.trailing,
     this.destructive = false,
@@ -244,6 +289,7 @@ class _SheetActionTile extends StatelessWidget {
 
   final IconData icon;
   final String label;
+  final String? subtitle;
   final VoidCallback? onTap;
   final bool enabled;
   final Widget? trailing;
@@ -274,6 +320,16 @@ class _SheetActionTile extends StatelessWidget {
           color: destructive ? danger : null,
         ),
       ),
+      subtitle: subtitle == null
+          ? null
+          : Text(
+              subtitle!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
       trailing: trailing,
       onTap: onTap,
     );

@@ -209,3 +209,54 @@ String? browserHostOf(String url) {
   final host = uri?.host ?? '';
   return host.isEmpty ? null : host;
 }
+
+/// Whether [url] targets a room tunnel host (`<node>.tunn`, case-insensitive,
+/// with a non-empty label before `.tunn`).
+bool isTunnHostUrl(String url) {
+  final host = browserHostOf(url)?.toLowerCase();
+  if (host == null) {
+    return false;
+  }
+  const suffix = '.tunn';
+  return host.endsWith(suffix) && host.length > suffix.length;
+}
+
+/// Whether [url] supports rewriting the HTTP `Host` header to `localhost`:
+/// true only for `http://*.tunn` pages (not `https://`, since TLS cannot
+/// rewrite `Host` without MITM).
+bool isRewriteHostSupportedUrl(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || uri.scheme.toLowerCase() != 'http') {
+    return false;
+  }
+  return isTunnHostUrl(url);
+}
+
+/// Canonical `<host>:<port>` origin key (lowercased, defaulting port to `80`
+/// for `http`) when [url] supports Host rewriting, or `null` otherwise.
+String? rewriteHostOriginKey(String url) {
+  if (!isRewriteHostSupportedUrl(url)) {
+    return null;
+  }
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null) {
+    return null;
+  }
+  final host = uri.host.toLowerCase();
+  final port = uri.hasPort ? uri.port : 80;
+  return '$host:$port';
+}
+
+/// Display target for the rewritten `Host` header (`localhost:<port>`, or
+/// `localhost` when the port is `80`), or `null` when [url] is not supported.
+String? rewriteHostLocalhostTarget(String url) {
+  if (!isRewriteHostSupportedUrl(url)) {
+    return null;
+  }
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null) {
+    return null;
+  }
+  final port = uri.hasPort ? uri.port : 80;
+  return port == 80 ? 'localhost' : 'localhost:$port';
+}

@@ -79,6 +79,7 @@ class TerminalDevPreviewSession {
     this.path = '/dashboard',
     this.scheme = 'http',
     this.hmrConnected = true,
+    this.rewriteHostToLocalhost = true,
     this.comments = const <TerminalDevPreviewComment>[],
   });
 
@@ -111,6 +112,7 @@ class TerminalDevPreviewSession {
       port: port,
       path: path,
       scheme: uri.scheme,
+      rewriteHostToLocalhost: uri.scheme == 'http',
     );
   }
 
@@ -119,11 +121,19 @@ class TerminalDevPreviewSession {
   final String path;
   final String scheme;
   final bool hmrConnected;
+  final bool rewriteHostToLocalhost;
   final List<TerminalDevPreviewComment> comments;
 
   String get hostLabel => '$nodeName.tunn:$port';
 
   String get url => '$scheme://$nodeName.tunn:$port$path';
+
+  bool get supportsRewriteHost => scheme == 'http';
+
+  String get localhostHostHeader => port == 80 ? 'localhost' : 'localhost:$port';
+
+  bool get effectiveRewriteHost =>
+      supportsRewriteHost && rewriteHostToLocalhost;
 
   int get commentCount => comments.length;
 
@@ -133,6 +143,7 @@ class TerminalDevPreviewSession {
     String? path,
     String? scheme,
     bool? hmrConnected,
+    bool? rewriteHostToLocalhost,
     List<TerminalDevPreviewComment>? comments,
   }) {
     return TerminalDevPreviewSession(
@@ -141,9 +152,47 @@ class TerminalDevPreviewSession {
       path: path ?? this.path,
       scheme: scheme ?? this.scheme,
       hmrConnected: hmrConnected ?? this.hmrConnected,
+      rewriteHostToLocalhost:
+          rewriteHostToLocalhost ?? this.rewriteHostToLocalhost,
       comments: comments ?? this.comments,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    if (other is! TerminalDevPreviewSession) {
+      return false;
+    }
+    if (nodeName != other.nodeName ||
+        port != other.port ||
+        path != other.path ||
+        scheme != other.scheme ||
+        hmrConnected != other.hmrConnected ||
+        rewriteHostToLocalhost != other.rewriteHostToLocalhost ||
+        comments.length != other.comments.length) {
+      return false;
+    }
+    for (var i = 0; i < comments.length; i++) {
+      if (comments[i] != other.comments[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    nodeName,
+    port,
+    path,
+    scheme,
+    hmrConnected,
+    rewriteHostToLocalhost,
+    Object.hashAll(comments),
+  );
 
   /// Formats the preview URL and each numbered inline comment for handoff to
   /// the active terminal agent.

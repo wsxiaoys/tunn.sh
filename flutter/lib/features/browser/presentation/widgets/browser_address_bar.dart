@@ -28,6 +28,7 @@ class BrowserAddressBar extends StatelessWidget {
     required this.onTap,
     required this.onSubmitted,
     required this.onChanged,
+    this.rewriteHostActive = false,
     super.key,
   });
 
@@ -39,6 +40,10 @@ class BrowserAddressBar extends StatelessWidget {
   /// Whether the bar is in its editable form (the page drives this, because the
   /// field's focus node is not attached while the read-only display shows).
   final bool editing;
+
+  /// Whether "Rewrite Host to localhost" is active for the current page, so
+  /// the read-only capsule displays a compact `localhost` badge.
+  final bool rewriteHostActive;
 
   /// Enters the editable form (tapping the read-only display).
   final VoidCallback onTap;
@@ -201,6 +206,29 @@ class BrowserAddressBar extends StatelessWidget {
                         style: style,
                       ),
               ),
+              if (rewriteHostActive) ...[
+                const SizedBox(width: TunnSpace.xs),
+                Container(
+                  key: const ValueKey('address-bar-rewrite-host-badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    'localhost',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: accent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      height: 1.2,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),

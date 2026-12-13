@@ -204,6 +204,15 @@ extension _TerminalPageDevPreview on _TerminalPageState {
           _handleDevPreviewUrlChanged(nodeId, fallbackName, nextUrl);
         }
       },
+      onRewriteHostChanged: (enabled) {
+        final current = _devPreviewSession;
+        if (current == null || _devPreviewSessionNotifier == null) {
+          return;
+        }
+        _devPreviewSessionNotifier!.value = current.copyWith(
+          rewriteHostToLocalhost: enabled,
+        );
+      },
       onRouteCreated: (route) => _devPreviewRoute = route,
       floatTargetAlignment: _floatingTargetAlignment,
       expandFromFloat: expandFromFloat,

@@ -356,4 +356,50 @@ void main() {
       expect(browserOfflineNodeName('http://ghost.tunn:3000', nodes), 'ghost');
     });
   });
+
+  group('rewrite Host to localhost helpers', () {
+    test('isTunnHostUrl matches *.tunn hosts case-insensitively', () {
+      expect(isTunnHostUrl('http://laptop.tunn:5173'), isTrue);
+      expect(isTunnHostUrl('https://laptop.tunn:5173'), isTrue);
+      expect(isTunnHostUrl('http://LAPTOP.TUNN/app'), isTrue);
+      expect(isTunnHostUrl('https://example.com'), isFalse);
+      expect(isTunnHostUrl('http://.tunn:5173'), isFalse);
+      expect(isTunnHostUrl(''), isFalse);
+    });
+
+    test('isRewriteHostSupportedUrl allows http://*.tunn only', () {
+      expect(isRewriteHostSupportedUrl('http://laptop.tunn:5173'), isTrue);
+      expect(isRewriteHostSupportedUrl('HTTP://LAPTOP.TUNN'), isTrue);
+      expect(isRewriteHostSupportedUrl('https://laptop.tunn:5173'), isFalse);
+      expect(isRewriteHostSupportedUrl('http://example.com:5173'), isFalse);
+      expect(isRewriteHostSupportedUrl('https://example.com'), isFalse);
+      expect(isRewriteHostSupportedUrl(''), isFalse);
+    });
+
+    test('rewriteHostOriginKey normalizes host case and defaults port to 80', () {
+      expect(
+        rewriteHostOriginKey('http://laptop.tunn:5173/dashboard?a=1'),
+        'laptop.tunn:5173',
+      );
+      expect(
+        rewriteHostOriginKey('http://LAPTOP.TUNN:5173/other'),
+        'laptop.tunn:5173',
+      );
+      expect(rewriteHostOriginKey('http://laptop.tunn/path'), 'laptop.tunn:80');
+      expect(rewriteHostOriginKey('http://laptop.tunn:80'), 'laptop.tunn:80');
+      expect(rewriteHostOriginKey('https://laptop.tunn:5173'), isNull);
+      expect(rewriteHostOriginKey('https://example.com'), isNull);
+    });
+
+    test('rewriteHostLocalhostTarget formats localhost[:port]', () {
+      expect(
+        rewriteHostLocalhostTarget('http://laptop.tunn:5173'),
+        'localhost:5173',
+      );
+      expect(rewriteHostLocalhostTarget('http://laptop.tunn'), 'localhost');
+      expect(rewriteHostLocalhostTarget('http://laptop.tunn:80'), 'localhost');
+      expect(rewriteHostLocalhostTarget('https://laptop.tunn:5173'), isNull);
+      expect(rewriteHostLocalhostTarget('https://example.com'), isNull);
+    });
+  });
 }
