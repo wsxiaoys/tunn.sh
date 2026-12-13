@@ -36,9 +36,13 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	handleChange := func(reason netmon.Reason) {
 		if reason == netmon.ReasonIface {
 			r.resetHedgeHoldOnRoam()
+			r.clearDirectDegraded()
 		}
 		if r.currentTier() != pathDirect {
 			r.rebindNeeded.Store(true)
+			if reason == netmon.ReasonIface {
+				r.peerRelayRoamProbe.Store(true)
+			}
 			cl.ProbeNow()
 			if r.hedgeHoldRemaining() <= 0 && r.directDegradeHoldRemaining(r.upgradeCooldown()) <= 0 {
 				r.kickUpgrade()
@@ -139,6 +143,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	defer r.raceMu.Unlock()
 	r.clearActiveDirect()
 	r.rebindNeeded.Store(false)
+	r.peerRelayRoamProbe.Store(false)
 	r.rebind(ctx)
 	if pr, ok := r.transport.(stalePoolRetirer); ok {
 		pr.RetireStalePool(r.ensureDetachTime())
