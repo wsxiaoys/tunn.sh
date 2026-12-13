@@ -577,7 +577,7 @@ func TestSignalRequestRespawns(t *testing.T) {
 }
 
 // TestServeSignalMuxNoIdleTimeout proves a negative idle disables the timer (the
-// `tunn _web` case): the mux survives well past what a short positive timeout
+// `tunn _up` case): the mux survives well past what a short positive timeout
 // would allow, and still stops on upstream close.
 func TestServeSignalMuxNoIdleTimeout(t *testing.T) {
 	t.Parallel()

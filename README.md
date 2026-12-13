@@ -56,9 +56,10 @@ see [the tunn.sh guide](docs/guide.md).
 - **Seamless session resume & path upgrades** — connections survive laptop
   sleep/wake and network changes, and upgrade in place to a faster path without
   dropping SSH.
-- **Browser access to remote loopback** — run `tunn web on` to open a node's
-  local web services at `http://<node>.tunn:<port>` (or `https://`) without a
-  VPN or root.
+- **Local device panel & browser access to remote loopback** — run `tunn up` to
+  start the local control panel (`http://127.0.0.1:22879/`) and toggle the
+  `*.tunn` browser proxy to open a node's local web services at
+  `http://<node>.tunn:<port>` (or `https://`) without a VPN or root.
 - **Native app (iOS / macOS / Android)** — end-to-end encrypted terminal, SFTP Files /
   Git Changes / Docs drawer, an in-app browser for a node's loopback services,
   and QR pairing from the TUI ([tunn.sh/app](https://tunn.sh/app)).

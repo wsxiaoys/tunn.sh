@@ -14,19 +14,30 @@ import (
 	"tunn.sh/internal/node"
 )
 
-// statusReport is the `tunn status --json` payload: the node daemon fields
-// (embedded, so they keep their top-level names and existing consumers keep
-// working) plus the caller-side web section.
+// statusReport is the shared payload for `tunn status --json` and the device
+// runtime's `GET /v1/status`: the node daemon fields (embedded, so they keep
+// their top-level names and existing consumers keep working) plus the
+// caller-side device section.
 type statusReport struct {
 	node.DaemonStatus
-	Web webStatus `json:"web"`
+	Device deviceStatus `json:"device"`
+}
+
+func buildStatusReport(dev deviceStatus) statusReport {
+	return statusReport{
+		DaemonStatus: node.Status(statusConfig()),
+		Device:       dev,
+	}
 }
 
 // statusCmd implements `tunn status`: whether the local node daemon is running,
 // its pid, how it was installed (systemd / launchd / detached / none), the
-// paths to inspect, and the caller-side `tunn web` state. It returns the exit
-// code (0 node running, 1 stopped or not installed), so a test can drive it
-// without os.Exit, still printing the status either way.
+// paths to inspect, and the caller-side `tunn up` device state. When `tunn _up`
+// answers on its loopback listener, `tunn status --json` returns its
+// `GET /v1/status` body verbatim; otherwise statusReport is built locally with
+// the device half marked not running. It returns the exit code (0 node running,
+// 1 stopped or not installed), so a test can drive it without os.Exit, still
+// printing the status either way.
 func statusCmd(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("status", usageStatus, stderr)
 	jsonOut := fs.Bool("json", false, "print the status as one JSON object")
@@ -37,19 +48,37 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: "+usageStatus)
 		return exitUsage
 	}
-	st := node.Status(statusConfig())
-	ws := webStatusReport()
+
+	if raw, ok := upFetchStatus(upListenAddr()); ok {
+		var rep statusReport
+		if err := json.Unmarshal(raw, &rep); err == nil {
+			if *jsonOut {
+				if _, err := stdout.Write(raw); err != nil {
+					fmt.Fprintln(stderr, "tunn.sh: status:", err)
+					return exitErr
+				}
+			} else {
+				writeStatus(stdout, rep.DaemonStatus)
+				writeDeviceStatus(stdout, rep.Device)
+			}
+			if !rep.Running {
+				return exitErr
+			}
+			return 0
+		}
+	}
+
+	rep := buildStatusReport(localDeviceStatus())
 	if *jsonOut {
-		rep := statusReport{DaemonStatus: st, Web: ws}
 		if err := json.NewEncoder(stdout).Encode(&rep); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: status:", err)
 			return exitErr
 		}
 	} else {
-		writeStatus(stdout, st)
-		writeWebStatus(stdout, ws)
+		writeStatus(stdout, rep.DaemonStatus)
+		writeDeviceStatus(stdout, rep.Device)
 	}
-	if !st.Running {
+	if !rep.Running {
 		return exitErr
 	}
 	return 0

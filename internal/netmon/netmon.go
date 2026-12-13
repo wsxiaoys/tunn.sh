@@ -192,7 +192,7 @@ var (
 // shares its one polling goroutine, and the watcher is stopped once the last
 // subscriber releases (calls the returned func) or its ctx is cancelled. The
 // returned release is idempotent, so calling it after a ctx cancellation is
-// safe. This is how `tunn daemon` and `tunn _web` each run one netmon poll
+// safe. This is how `tunn daemon` and `tunn _up` each run one netmon poll
 // instead of one per consumer.
 func Subscribe(ctx context.Context) (<-chan Change, func()) {
 	if ctx == nil {

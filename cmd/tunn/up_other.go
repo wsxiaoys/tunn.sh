@@ -2,4 +2,4 @@
 
 package main
 
-func detachWebConsole() {}
+func detachUpConsole() {}

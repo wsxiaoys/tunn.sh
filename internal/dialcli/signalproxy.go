@@ -449,7 +449,7 @@ func (cfg SignalProxyConfig) effectiveReconnectDelay() time.Duration {
 }
 
 // PersistentSignalIdle is the Idle value a long-lived supervisor (the `tunn
-// _web` daemon) passes: the proxy never idles out, so it stays bound until the
+// _up` device daemon) passes: the proxy never idles out, so it stays bound until the
 // process exits or its context is cancelled. A plain `tunn _signal` keeps
 // SignalIdleDefault.
 const PersistentSignalIdle = time.Duration(-1)
@@ -526,7 +526,7 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 
 // RunSignalProxyPersistent runs RunSignalProxy for the process lifetime,
 // reconnecting the upstream `ssh <relay> signal` stream after each failure
-// until ctx is done. It is what the long-lived `tunn _web` caller daemon hosts:
+// until ctx is done. It is what the long-lived `tunn _up` device daemon hosts:
 // the socket stays bound across upstream reconnects, so `tunn dial` keeps
 // finding a warm `_signal` without the on-demand respawn a plain `tunn _signal`
 // relies on. A netmon teardown (ErrSignalNetChanged) rebuilds the upstream
