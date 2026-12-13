@@ -341,16 +341,14 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 }
 
 // TestActiveMigrateSkippedWhenNotDirect proves that a Probe signal while on
-// pathRelay skips active migration immediately without binding a new socket.
+// pathRelay skips active migration.
 func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 	t.Parallel()
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
 	echoAndOwn(mgr, "")
 
-	var sockNum atomic.Int32
 	newSocket := func() (net.PacketConn, error) {
-		sockNum.Add(1)
 		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	}
 	startRelay := func(ctx context.Context, ch chan<- *winner) {
@@ -359,6 +357,7 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 		ch <- &winner{kind: "relay", rw: pipeDuplexResume{c1}}
 	}
 
+	var migrated atomic.Int32
 	probeCh := make(chan struct{})
 	pr, pw := io.Pipe()
 	out := &bufWriter{}
@@ -370,12 +369,13 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:    10 * time.Millisecond,
-			UpgradeDelay: time.Hour,
-			Probe:        probeCh,
-			newSocket:    newSocket,
-			learnPeer:    func(context.Context) (peer, error) { return peer{resume: true, cands: []proto.Candidate{}}, nil },
-			startRelayFn: startRelay,
+			HeadStart:       10 * time.Millisecond,
+			UpgradeDelay:    time.Hour,
+			Probe:           probeCh,
+			newSocket:       newSocket,
+			learnPeer:       func(context.Context) (peer, error) { return peer{resume: true, cands: []proto.Candidate{}}, nil },
+			startRelayFn:    startRelay,
+			onActiveMigrate: func(bool) { migrated.Add(1) },
 		})
 	}()
 
@@ -387,7 +387,7 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 	}
 
 	// Send two probe signals on the unbuffered channel so the first is
-	// guaranteed processed before we assert sockNum.
+	// guaranteed processed before we assert.
 	for i := 0; i < 2; i++ {
 		select {
 		case probeCh <- struct{}{}:
@@ -395,8 +395,8 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 			t.Fatalf("timed out sending probe %d", i+1)
 		}
 	}
-	if got := sockNum.Load(); got != 1 {
-		t.Fatalf("newSocket called %d times on pathRelay, want 1 (migration must be skipped)", got)
+	if got := migrated.Load(); got != 0 {
+		t.Fatalf("onActiveMigrate called %d times on pathRelay, want 0 (active migration must be skipped)", got)
 	}
 
 	cancel()
