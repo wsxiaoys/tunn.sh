@@ -474,6 +474,9 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		if err != nil || w == nil {
 			backoff++
 			delay = r.upgradeBackoff(backoff - 1)
+			if !errors.Is(err, context.Canceled) {
+				r.dbg("upgrade: no faster path (%s), backoff %s", upgradeNoWinnerReason(err), delay)
+			}
 			continue
 		}
 		// The live path's RTT is the current transport's end-to-end sample,
@@ -671,4 +674,16 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		acceptDirect:   acceptDirect,
 	})
 	return w, err
+}
+
+// upgradeNoWinnerReason formats the no-winner outcome for debug logging without
+// echoing noPathError's central-relay clause on a race that never dialed it.
+func upgradeNoWinnerReason(err error) string {
+	var npe *noPathError
+	switch {
+	case err == nil, errors.As(err, &npe):
+		return "no candidate answered"
+	default:
+		return err.Error()
+	}
 }

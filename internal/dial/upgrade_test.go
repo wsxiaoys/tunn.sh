@@ -163,6 +163,154 @@ func TestProbeUpgradeNoPath(t *testing.T) {
 	}
 }
 
+// TestUpgradeLoopNoWinnerDebugLog verifies that the upgrade loop's no-winner
+// branch logs a single neutral debug line naming the backoff delay (without
+// claiming the central relay failed), and stays silent on control-flow exits
+// (detached session or context cancellation).
+func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
+	t.Run("no_winner", func(t *testing.T) {
+		t.Setenv("TUNN_DEBUG", "")
+		SetDebug(true)
+		t.Cleanup(func() { SetDebug(false) })
+
+		cl, _ := loopbackResumeClient(t)
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+
+		var buf bytes.Buffer
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", Log: &buf,
+			HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
+			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 50 * time.Millisecond,
+			UpgradeCooldown: 20 * time.Millisecond,
+			UpgradeBackoff:  []time.Duration{25 * time.Millisecond},
+		}, tr)
+		r.now = clock.Now
+		r.newTimer = clock.NewTimer
+		r.cfg.learnPeer = func(context.Context) (peer, error) {
+			return peer{cands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}}, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { r.upgradeLoop(ctx, cl); close(done) }()
+
+		clock.WaitForDuration(t, 10*time.Millisecond)
+		clock.Advance(10 * time.Millisecond)
+		// Wait until the loop arms the post-failure backoff timer.
+		clock.WaitForDuration(t, 25*time.Millisecond)
+		cancel()
+		<-done
+
+		got := buf.String()
+		if !strings.Contains(got, "upgrade: no faster path") {
+			t.Fatalf("expected debug log to contain %q, got:\n%s", "upgrade: no faster path", got)
+		}
+		if !strings.Contains(got, "backoff 25ms") {
+			t.Fatalf("expected debug log to include backoff delay, got:\n%s", got)
+		}
+		if strings.Contains(got, "relay failed") {
+			t.Fatalf("debug log falsely claimed central relay failed on allowRelay=false race:\n%s", got)
+		}
+	})
+
+	t.Run("no_path_error_neutral", func(t *testing.T) {
+		got := upgradeNoWinnerReason(&noPathError{target: "gpu.tunn"})
+		if strings.Contains(got, "relay failed") {
+			t.Fatalf("upgradeNoWinnerReason echoed relay clause: %q", got)
+		}
+		if got != "no candidate answered" {
+			t.Fatalf("upgradeNoWinnerReason(&noPathError) = %q, want %q", got, "no candidate answered")
+		}
+		if got := upgradeNoWinnerReason(nil); got != "no candidate answered" {
+			t.Fatalf("upgradeNoWinnerReason(nil) = %q, want %q", got, "no candidate answered")
+		}
+		if got := upgradeNoWinnerReason(context.DeadlineExceeded); got != context.DeadlineExceeded.Error() {
+			t.Fatalf("upgradeNoWinnerReason(DeadlineExceeded) = %q, want %q", got, context.DeadlineExceeded.Error())
+		}
+	})
+
+	t.Run("detached_silent", func(t *testing.T) {
+		t.Setenv("TUNN_DEBUG", "")
+		SetDebug(true)
+		t.Cleanup(func() { SetDebug(false) })
+
+		cl, _ := loopbackResumeClient(t)
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+
+		var buf bytes.Buffer
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", Log: &buf,
+			HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
+			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 200 * time.Millisecond,
+			UpgradeCooldown: 20 * time.Millisecond,
+			UpgradeBackoff:  []time.Duration{25 * time.Millisecond},
+		}, tr)
+		r.now = clock.Now
+		r.newTimer = clock.NewTimer
+		r.detachAt.Store(1)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { r.upgradeLoop(ctx, cl); close(done) }()
+
+		clock.WaitForDuration(t, 10*time.Millisecond)
+		clock.Advance(10 * time.Millisecond)
+		clock.WaitForDuration(t, 25*time.Millisecond)
+		cancel()
+		<-done
+
+		if got := buf.String(); strings.Contains(got, "upgrade: no faster path") {
+			t.Fatalf("detached control-flow exit must not log no-winner line, got:\n%s", got)
+		}
+	})
+
+	t.Run("canceled_silent", func(t *testing.T) {
+		t.Setenv("TUNN_DEBUG", "")
+		SetDebug(true)
+		t.Cleanup(func() { SetDebug(false) })
+
+		cl, _ := loopbackResumeClient(t)
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+
+		var buf bytes.Buffer
+		inProbe := make(chan struct{}, 1)
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", Log: &buf,
+			HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
+			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 200 * time.Millisecond,
+			UpgradeCooldown: 20 * time.Millisecond,
+			UpgradeBackoff:  []time.Duration{25 * time.Millisecond},
+		}, tr)
+		r.now = clock.Now
+		r.newTimer = clock.NewTimer
+		r.cfg.learnPeer = func(ctx context.Context) (peer, error) {
+			select {
+			case inProbe <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return peer{}, ctx.Err()
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { r.upgradeLoop(ctx, cl); close(done) }()
+
+		clock.WaitForDuration(t, 10*time.Millisecond)
+		clock.Advance(10 * time.Millisecond)
+		<-inProbe
+		cancel()
+		<-done
+
+		if got := buf.String(); strings.Contains(got, "upgrade: no faster path") {
+			t.Fatalf("canceled control-flow exit must not log no-winner line, got:\n%s", got)
+		}
+	})
+}
+
 // TestUpgradeLoopStopsOnContext proves the upgrade goroutine shuts down cleanly
 // when the session ends, before it has found anything to swap to.
 func TestUpgradeLoopStopsOnContext(t *testing.T) {
