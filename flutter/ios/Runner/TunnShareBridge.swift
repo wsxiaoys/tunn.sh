@@ -4,8 +4,6 @@ import Foundation
 /// Bridges incoming iOS Share Extension handoffs (`tunn://share?batch=<id>`)
 /// to Flutter over Pigeon's `TunnShareHostApi` and `TunnShareEventApi`.
 final class TunnShareBridge: IncomingSharesStreamHandler, TunnShareHostApi {
-  private static let sharedIncomingDirName = "shared_incoming"
-  private static let manifestFileName = "manifest.json"
   private static let batchIdRegex = try! NSRegularExpression(
     pattern: "^[a-zA-Z0-9_-]{1,64}$"
   )
@@ -14,15 +12,10 @@ final class TunnShareBridge: IncomingSharesStreamHandler, TunnShareHostApi {
   private var eventSink: PigeonEventSink<BridgeSharePayload>?
   private var pendingPayload: BridgeSharePayload?
 
-  private var appGroupID: String {
-    let bundleID = Bundle.main.bundleIdentifier ?? "sh.tunn.app"
-    return "group.\(bundleID)"
-  }
-
   private var sharedIncomingRootURL: URL? {
     FileManager.default
-      .containerURL(forSecurityApplicationGroupIdentifier: appGroupID)?
-      .appendingPathComponent(Self.sharedIncomingDirName, isDirectory: true)
+      .containerURL(forSecurityApplicationGroupIdentifier: ShareStaging.appGroupID)?
+      .appendingPathComponent(ShareStaging.sharedIncomingDirName, isDirectory: true)
   }
 
   func register(with registry: FlutterPluginRegistry) {
@@ -73,7 +66,7 @@ final class TunnShareBridge: IncomingSharesStreamHandler, TunnShareHostApi {
       return
     }
     let batchDir = rootURL.appendingPathComponent(batchId, isDirectory: true)
-    let manifestURL = batchDir.appendingPathComponent(Self.manifestFileName)
+    let manifestURL = batchDir.appendingPathComponent(ShareStaging.manifestFileName)
     guard let data = try? Data(contentsOf: manifestURL),
       let manifest = try? JSONDecoder().decode(ShareManifest.self, from: data)
     else {
@@ -178,20 +171,4 @@ final class TunnShareBridge: IncomingSharesStreamHandler, TunnShareHostApi {
     let range = NSRange(location: 0, length: value.utf16.count)
     return batchIdRegex.firstMatch(in: value, options: [], range: range) != nil
   }
-}
-
-private struct ShareManifest: Decodable {
-  let batchId: String
-  let sharedText: String?
-  let sharedUrl: String?
-  let attachments: [ShareManifestAttachment]
-}
-
-private struct ShareManifestAttachment: Decodable {
-  let id: String
-  let fileName: String
-  let relativePath: String
-  let sizeBytes: Int64
-  let mimeType: String?
-  let isImage: Bool
 }
