@@ -93,7 +93,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			_ = remote.Close()
 			return
 		}
-		if s.shouldRewriteHost(normHost, port) {
+		if s.registerConnOrigin(c, normHost, port, remote) {
 			s.spliceOrRewriteHTTP(c, br, remote, normHost, port)
 			return
 		}
@@ -121,7 +121,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	}
 
 	upgrade := isUpgradeRequest(req.Header)
-	rewrite := s.shouldRewriteHost(normHost, port)
+	rewrite := s.registerConnOrigin(c, normHost, port, remote)
 
 	// Rewrite proxy-form request into origin-form and strip hop-by-hop proxy headers.
 	if req.Host == "" {

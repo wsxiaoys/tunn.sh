@@ -3,6 +3,7 @@ package socks
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -609,4 +610,156 @@ func TestRewriteHostNonHTTPAndTLSPassthrough(t *testing.T) {
 			t.Fatalf("got %x, want %x", got, tlsHello)
 		}
 	})
+}
+
+func TestSetRewriteHostsEvictsChangedKeepAliveConns(t *testing.T) {
+	_, port1Str, port1Num := startRewriteTestBackend(t)
+	_, port2Str, port2Num := startRewriteTestBackend(t)
+
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	_ = routeRelay(t, fn.addr)
+	srv := startSocks(t, signer, []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}})
+
+	readObs := func(br *bufio.Reader) observedHeaders {
+		t.Helper()
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		defer resp.Body.Close()
+		var obs observedHeaders
+		if err := json.NewDecoder(resp.Body).Decode(&obs); err != nil {
+			t.Fatalf("decode observed headers: %v", err)
+		}
+		return obs
+	}
+
+	assertClosed := func(c net.Conn, br *bufio.Reader, label string) {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err := br.ReadByte()
+		if err == nil {
+			t.Fatalf("%s: expected connection to be closed, got byte", label)
+		}
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("%s: timed out waiting for connection close", label)
+		}
+	}
+
+	// 1. Open idle keep-alive SOCKS5 connections to port1 (rewrite OFF) and
+	//    port2 (unrelated origin that stays OFF).
+	c1Off, rep := via(t, srv, "laptop.tunn", port1Num)
+	if rep != repSuccess {
+		t.Fatalf("c1Off CONNECT reply = %#x", rep)
+	}
+	defer c1Off.Close()
+	br1Off := bufio.NewReader(c1Off)
+	_, _ = fmt.Fprintf(c1Off, "GET /echo HTTP/1.1\r\nHost: laptop.tunn:%s\r\n\r\n", port1Str)
+	if obs := readObs(br1Off); obs.Host != "laptop.tunn:"+port1Str {
+		t.Fatalf("c1Off Host = %q, want laptop.tunn:%s", obs.Host, port1Str)
+	}
+
+	c2, rep := via(t, srv, "laptop.tunn", port2Num)
+	if rep != repSuccess {
+		t.Fatalf("c2 CONNECT reply = %#x", rep)
+	}
+	defer c2.Close()
+	br2 := bufio.NewReader(c2)
+	_, _ = fmt.Fprintf(c2, "GET /echo HTTP/1.1\r\nHost: laptop.tunn:%s\r\n\r\n", port2Str)
+	if obs := readObs(br2); obs.Host != "laptop.tunn:"+port2Str {
+		t.Fatalf("c2 req 1 Host = %q, want laptop.tunn:%s", obs.Host, port2Str)
+	}
+
+	// 2. Toggle port1 OFF -> ON: c1Off must be evicted; unrelated c2 must stay alive.
+	srv.SetRewriteHosts([]string{"laptop.tunn:" + port1Str})
+	assertClosed(c1Off, br1Off, "SOCKS5 OFF->ON")
+
+	_, _ = fmt.Fprintf(c2, "GET /echo HTTP/1.1\r\nHost: laptop.tunn:%s\r\n\r\n", port2Str)
+	if obs := readObs(br2); obs.Host != "laptop.tunn:"+port2Str {
+		t.Fatalf("c2 req 2 Host = %q, want laptop.tunn:%s", obs.Host, port2Str)
+	}
+
+	// 3. Open keep-alive SOCKS5 connection to port1 while rewrite is ON.
+	c1On, rep := via(t, srv, "laptop.tunn", port1Num)
+	if rep != repSuccess {
+		t.Fatalf("c1On CONNECT reply = %#x", rep)
+	}
+	defer c1On.Close()
+	br1On := bufio.NewReader(c1On)
+	_, _ = fmt.Fprintf(c1On, "GET /echo HTTP/1.1\r\nHost: laptop.tunn:%s\r\n\r\n", port1Str)
+	if obs := readObs(br1On); obs.Host != "localhost:"+port1Str {
+		t.Fatalf("c1On req 1 Host = %q, want localhost:%s", obs.Host, port1Str)
+	}
+
+	// 4. Re-applying the SAME rewrite set must NOT close c1On.
+	srv.SetRewriteHosts([]string{"laptop.tunn:" + port1Str})
+	_, _ = fmt.Fprintf(c1On, "GET /echo HTTP/1.1\r\nHost: laptop.tunn:%s\r\n\r\n", port1Str)
+	if obs := readObs(br1On); obs.Host != "localhost:"+port1Str {
+		t.Fatalf("c1On req 2 after no-op SetRewriteHosts Host = %q, want localhost:%s", obs.Host, port1Str)
+	}
+
+	// 5. Toggle port1 ON -> OFF: c1On must be evicted.
+	srv.SetRewriteHosts(nil)
+	assertClosed(c1On, br1On, "SOCKS5 ON->OFF")
+
+	// 6. HTTP CONNECT keep-alive tunnel is also evicted on OFF -> ON toggle.
+	cConn, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cConn.Close()
+	_ = cConn.SetDeadline(time.Now().Add(5 * time.Second))
+	auth := formatBasicProxyAuth(srv.Username(), srv.Password())
+	_, _ = fmt.Fprintf(cConn, "CONNECT laptop.tunn:%s HTTP/1.1\r\nHost: laptop.tunn:%s\r\nProxy-Authorization: %s\r\n\r\n", port1Str, port1Str, auth)
+	brConn := bufio.NewReader(cConn)
+	cResp, err := http.ReadResponse(brConn, &http.Request{Method: http.MethodConnect})
+	if err != nil || cResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", cResp, err)
+	}
+	_, _ = fmt.Fprintf(cConn, "GET /echo HTTP/1.1\r\nHost: laptop.tunn:%s\r\n\r\n", port1Str)
+	if obs := readObs(brConn); obs.Host != "laptop.tunn:"+port1Str {
+		t.Fatalf("CONNECT Host = %q, want laptop.tunn:%s", obs.Host, port1Str)
+	}
+	srv.SetRewriteHosts([]string{"laptop.tunn:" + port1Str})
+	assertClosed(cConn, brConn, "HTTP CONNECT OFF->ON")
+
+	// 7. Pooled keep-alive http.Client toggling ON/OFF/ON/OFF/ON repeatedly
+	//    must observe the new Host header on every single request.
+	tr := &http.Transport{
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			c, rep := via(t, srv, "laptop.tunn", port1Num)
+			if rep != repSuccess {
+				return nil, fmt.Errorf("SOCKS5 reply %#x", rep)
+			}
+			return c, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+
+	for i, enable := range []bool{true, false, true, false, true} {
+		if enable {
+			srv.SetRewriteHosts([]string{"laptop.tunn:" + port1Str})
+		} else {
+			srv.SetRewriteHosts(nil)
+		}
+		resp, err := client.Get("http://laptop.tunn:" + port1Str + "/echo")
+		if err != nil {
+			t.Fatalf("toggle step %d (enable=%v): GET failed: %v", i, enable, err)
+		}
+		var obs observedHeaders
+		err = json.NewDecoder(resp.Body).Decode(&obs)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("toggle step %d: decode: %v", i, err)
+		}
+		want := "laptop.tunn:" + port1Str
+		if enable {
+			want = "localhost:" + port1Str
+		}
+		if obs.Host != want {
+			t.Fatalf("toggle step %d (enable=%v): Host = %q, want %q", i, enable, obs.Host, want)
+		}
+	}
 }

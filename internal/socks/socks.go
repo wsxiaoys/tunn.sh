@@ -139,8 +139,16 @@ type Server struct {
 
 	mu           sync.Mutex
 	nodes        map[string]*nodeState
-	conns        map[net.Conn]struct{}
+	conns        map[net.Conn]*activeConn
 	rewriteHosts map[string]struct{}
+}
+
+// activeConn tracks an accepted loopback connection's target .tunn origin and
+// upstream stream once routed, so SetRewriteHosts can close pooled keep-alive
+// connections whose rewrite mode changed.
+type activeConn struct {
+	origin string
+	remote io.Closer
 }
 
 // Start listens on 127.0.0.1:0, generates this run's SOCKS5 credentials and
@@ -181,7 +189,7 @@ func Start(cfg Config) (*Server, error) {
 	s := &Server{
 		ln: ln, user: user, pass: pass, dialer: d,
 		ctx: ctx, cancel: cancel, log: logw,
-		nodes: map[string]*nodeState{}, conns: map[net.Conn]struct{}{},
+		nodes: map[string]*nodeState{}, conns: map[net.Conn]*activeConn{},
 		rewriteHosts: map[string]struct{}{},
 	}
 	s.UpdateNodes(cfg.Nodes)
@@ -234,7 +242,9 @@ func (s *Server) UpdateNodes(nodes []NodeEntry) {
 
 // SetRewriteHosts atomically replaces the set of <node>.tunn:<port> origins
 // whose HTTP Host/Origin/Referer headers are rewritten to localhost. Invalid or
-// empty entries are ignored. The set is preserved across Reset.
+// empty entries are ignored. Active connections for any origin whose rewrite
+// state changed are closed immediately so pooled HTTP/1.1 keep-alive sockets
+// re-dial under the new mode. The set is preserved across Reset.
 func (s *Server) SetRewriteHosts(origins []string) {
 	next := make(map[string]struct{}, len(origins))
 	for _, raw := range origins {
@@ -242,26 +252,72 @@ func (s *Server) SetRewriteHosts(origins []string) {
 			next[key] = struct{}{}
 		}
 	}
+	var toClose []io.Closer
 	s.mu.Lock()
+	prev := s.rewriteHosts
 	s.rewriteHosts = next
+	for c, ac := range s.conns {
+		if ac.origin == "" {
+			continue
+		}
+		_, was := prev[ac.origin]
+		_, now := next[ac.origin]
+		if was != now {
+			toClose = append(toClose, c)
+			if ac.remote != nil {
+				toClose = append(toClose, ac.remote)
+			}
+		}
+	}
 	s.mu.Unlock()
+	for _, cl := range toClose {
+		_ = cl.Close()
+	}
+}
+
+// rewriteOriginKey returns the canonical "<node>.tunn:<port>" key for a valid
+// single-label .tunn host, or "" if host is not a .tunn node.
+func rewriteOriginKey(host, port string) string {
+	norm := normalizeHost(host)
+	if _, ok := tunnNode(norm); !ok {
+		return ""
+	}
+	if port == "" {
+		port = "80"
+	}
+	return norm + ":" + port
 }
 
 // shouldRewriteHost reports whether HTTP traffic for host:port has localhost
 // Host-header rewriting enabled. Only valid single-label <node>.tunn hosts can
 // match.
 func (s *Server) shouldRewriteHost(host, port string) bool {
-	norm := normalizeHost(host)
-	if _, ok := tunnNode(norm); !ok {
+	key := rewriteOriginKey(host, port)
+	if key == "" {
 		return false
 	}
-	if port == "" {
-		port = "80"
-	}
-	key := norm + ":" + port
 	s.mu.Lock()
 	_, ok := s.rewriteHosts[key]
 	s.mu.Unlock()
+	return ok
+}
+
+// registerConnOrigin atomically records a routed connection's target .tunn
+// origin and upstream stream and returns whether Host-header rewriting is
+// currently enabled for that origin. Doing both under s.mu prevents a
+// concurrent SetRewriteHosts from toggling the origin without evicting c.
+func (s *Server) registerConnOrigin(c net.Conn, host, port string, remote io.Closer) bool {
+	key := rewriteOriginKey(host, port)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ac, ok := s.conns[c]; ok {
+		ac.origin = key
+		ac.remote = remote
+	}
+	if key == "" {
+		return false
+	}
+	_, ok := s.rewriteHosts[key]
 	return ok
 }
 
@@ -365,7 +421,7 @@ func (s *Server) serve(ln net.Listener) {
 			return
 		}
 		s.mu.Lock()
-		s.conns[c] = struct{}{}
+		s.conns[c] = &activeConn{}
 		s.mu.Unlock()
 		s.wg.Add(1)
 		go func() {
@@ -417,7 +473,7 @@ func (s *Server) handle(c net.Conn) {
 		_ = remote.Close()
 		return
 	}
-	if s.shouldRewriteHost(req.host, req.port) {
+	if s.registerConnOrigin(c, req.host, req.port, remote) {
 		s.spliceOrRewriteHTTP(c, br, remote, req.host, req.port)
 		return
 	}
