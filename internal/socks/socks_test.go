@@ -131,7 +131,7 @@ func (fn *fakeNode) serve(c net.Conn, cfg *ssh.ServerConfig) {
 			_ = ch.Close()
 			continue
 		}
-		spliceChannel(ch, backend)
+		go spliceChannel(ch, backend)
 	}
 }
 
