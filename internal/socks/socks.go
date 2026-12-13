@@ -77,6 +77,13 @@ const (
 	directDialTimeout = 15 * time.Second
 )
 
+// nodeDialTimeout bounds a single .tunn node dial (transport setup + inner SSH
+// handshake). The dial runs while nodeState.mu is held so a burst of requests
+// opens at most one pooled SSH client per node; bounding it prevents a
+// black-holed network path from wedging every subsequent request for that node
+// as well as UpdateNodes/Close. Package var so tests can shorten it.
+var nodeDialTimeout = 15 * time.Second
+
 // errClosed is returned by Reset after Close: the server is gone, so there is
 // nothing left to re-listen for.
 var errClosed = errors.New("socks: server is closed")
@@ -660,7 +667,9 @@ func (s *Server) openNode(name, port string) (io.ReadWriteCloser, error) {
 		}
 		ns.evictLocked()
 	}
-	cl, release, err := s.dialer.Dial(s.ctx, ns.entry.Name, ns.pub)
+	dctx, cancel := context.WithTimeout(s.ctx, nodeDialTimeout)
+	defer cancel()
+	cl, release, err := s.dialer.Dial(dctx, ns.entry.Name, ns.pub)
 	if err != nil {
 		return nil, &socksError{code: repHostUnreachable, msg: "node " + name + ": " + err.Error()}
 	}

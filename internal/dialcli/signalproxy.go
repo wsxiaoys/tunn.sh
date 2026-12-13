@@ -504,7 +504,7 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 		ln.Close()
 		return err
 	}
-	cmd, up, err := startSignalUpstream(cfg)
+	cmd, up, err := startSignalUpstream(ctx, cfg)
 	if err != nil {
 		ln.Close()
 		return err
@@ -580,7 +580,7 @@ type signalUpstream interface {
 
 // startSignalUpstream starts the persistent `ssh -T <relay> signal` child and
 // returns it with its stdio as the upstream.
-func startSignalUpstream(cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, error) {
+func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, error) {
 	sshCmd := cfg.SSH
 	if len(sshCmd) == 0 {
 		sshCmd = strings.Fields(os.Getenv("TUNN_SSH"))
@@ -590,9 +590,12 @@ func startSignalUpstream(cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, erro
 	}
 	proxyCmd := ""
 	if !cfg.disableSSH443 {
-		if pc, ok := ssh443Proxy(context.Background(), cfg.Relay, sshCmd); ok {
+		if pc, ok := ssh443Proxy(ctx, cfg.Relay, sshCmd); ok {
 			proxyCmd = pc
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	args := signalUpstreamArgs(cfg.Relay, proxyCmd)
 	cmd := exec.Command(sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)

@@ -745,7 +745,7 @@ func TestDetectNATDualBlackholedV6Grace(t *testing.T) {
 
 func TestResolveDual(t *testing.T) {
 	t.Parallel()
-	v4, v6, err := ResolveDual("192.0.2.10:3478", []string{"[2001:db8::10]:3478", "192.0.2.10:3478", "198.51.100.11:3478"}, true)
+	v4, v6, err := ResolveDual(t.Context(), "192.0.2.10:3478", []string{"[2001:db8::10]:3478", "192.0.2.10:3478", "198.51.100.11:3478"}, true)
 	if err != nil {
 		t.Fatalf("ResolveDual: %v", err)
 	}
@@ -766,7 +766,7 @@ func TestResolveDual(t *testing.T) {
 	}
 
 	// When wantV6 is false, IPv6 is never resolved.
-	v4_2, v6_2, err := ResolveDual("192.0.2.10:3478", []string{"[2001:db8::10]:3478"}, false)
+	v4_2, v6_2, err := ResolveDual(t.Context(), "192.0.2.10:3478", []string{"[2001:db8::10]:3478"}, false)
 	if err != nil {
 		t.Fatalf("ResolveDual(wantV6=false): %v", err)
 	}
@@ -784,7 +784,7 @@ func TestResolveDualUnresolvableSecondary(t *testing.T) {
 	primary := startResponder(t, fixedReply(a, false))
 	secondary := startResponder(t, fixedReply(a, false))
 
-	v4, _, err := ResolveDual(primary.String(), []string{"nonexistent.invalid:3478", secondary.String()}, false)
+	v4, _, err := ResolveDual(t.Context(), primary.String(), []string{"nonexistent.invalid:3478", secondary.String()}, false)
 	if err != nil {
 		t.Fatalf("ResolveDual: %v", err)
 	}
@@ -814,6 +814,49 @@ func TestResolveDualUnresolvableSecondary(t *testing.T) {
 	}
 	if res.Legs[1].Server != "nonexistent.invalid:3478" || !errors.Is(res.Legs[1].Err, ErrResolve) {
 		t.Errorf("res.Legs[1] = %+v, want Server=nonexistent.invalid:3478 with ErrResolve", res.Legs[1])
+	}
+}
+
+func TestResolveDualCancel(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	exited := make(chan struct{}, 2)
+
+	origResolve := resolveUDPAddr
+	resolveUDPAddr = func(_, _ string) (*net.UDPAddr, error) {
+		entered <- struct{}{}
+		<-release
+		exited <- struct{}{}
+		return nil, errors.New("unblocked after test")
+	}
+	t.Cleanup(func() {
+		close(release)
+		for range 2 {
+			<-exited
+		}
+		resolveUDPAddr = origResolve
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := ResolveDual(ctx, "primary.example:3478", []string{"secondary.example:3478"}, false)
+		errCh <- err
+	}()
+
+	for range 2 {
+		<-entered
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ResolveDual err = %v, want context.Canceled", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("ResolveDual did not return promptly on context cancel")
 	}
 }
 

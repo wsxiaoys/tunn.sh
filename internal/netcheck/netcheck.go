@@ -177,7 +177,7 @@ const stunV6Grace = 150 * time.Millisecond
 // has a local global IPv6 address) and fills NAT, the mapped endpoints, the
 // STUN round-trip, and per-leg diagnostic notes.
 func classify(ctx context.Context, pc net.PacketConn, primary string, secondaries []string, r *Result) {
-	v4Legs, v6s, err := stun.ResolveDual(primary, secondaries, hasPublicIPv6())
+	v4Legs, v6s, err := stun.ResolveDual(ctx, primary, secondaries, hasPublicIPv6())
 	if err != nil {
 		r.Notes = append(r.Notes, "stun primary: "+err.Error())
 		return
