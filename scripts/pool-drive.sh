@@ -86,6 +86,13 @@ ok() { ASSERTED=$((ASSERTED + 1)); printf 'ASSERT OK   %s\n' "$*" | tee -a "$EVI
 bad() { FAILURES=$((FAILURES + 1)); printf 'ASSERT FAIL %s\n' "$*" | tee -a "$EVID"; }
 na() { NOTEST=$((NOTEST + 1)); printf 'ASSERT N/A  %s — %s\n' "$1" "$2" | tee -a "$EVID"; }
 expect_eq() { # label expected actual
+  # An empty EXPECTED side means the probe that produces it failed (e.g. the
+  # stub died and `doc_gets` returned ""), and `[ "" = "" ]` would then print
+  # ASSERT OK for a comparison that pins nothing. Refuse it.
+  if [ -z "$2" ]; then
+    bad "$1: the expected side is empty — the probe behind it failed, so nothing is pinned"
+    return
+  fi
   if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1: expected '$2', got '$3'"; fi
 }
 expect_gt() { # label floor actual
@@ -449,10 +456,20 @@ a1_minimize_restore() {
   expect_eq "A1 live WebViews with the preview on screen" "1" "$wv_before"
   press KEYCODE_HOME
   sleep 6
+  UI_DUMP_AT=0
+  # Assert the background really happened. A no-op HOME leaves the overlay in
+  # the a11y tree and both counters at 1, which would print OK for a drive that
+  # did nothing.
+  if preview_open; then
+    bad "A1 the dev preview overlay is still on screen after HOME — the app never backgrounded, so the survive-check below proves nothing"
+  else
+    ok "A1 the app backgrounded (the preview overlay left the a11y tree after HOME)"
+  fi
   screenshot 05-backgrounded
   runq "adb shell am start -n $APP_ID/.MainActivity"
   sleep 10
   after="$(doc_gets)"
+  assert_preview_open "A1 the app came back to the dev preview after the restore"
   expect_eq "A1 document GETs after minimize → restore" "$before" "$after"
   expect_eq "A1 live WebViews after minimize → restore" "${wv_before:-1}" "$(webview_count)"
   note "A1 caveat" "this drives Android background/foreground. It asserts the preview survives it without a reload; it does NOT itself exercise the pool's park()/acquire() path — assertion 2 (leave/return via the dock) and assertion 6 (a dead parked renderer) do that."
@@ -535,7 +552,7 @@ a6_dead_parked_view() {
   # hide+reopen path: park → restore (assert no reload) → park again → kill the
   # sandboxed renderer while parked (assert no auto-reload) → restore from the
   # dock (assert a real load happened).
-  local before mid after wv dead_lines
+  local before mid after wv dead_lines root_id pids
   before="$(doc_gets)"
   if ! float_preview "A6 park"; then return 1; fi
   if ! restore_preview "A6 restore-before-kill"; then return 1; fi
@@ -544,10 +561,26 @@ a6_dead_parked_view() {
   if ! float_preview "A6 park-before-kill"; then return 1; fi
   sleep 3
   wv="$(webview_count)"
-  expect_eq "A6 live WebViews while parked before the kill" "${wv:-1}" "$wv"
+  expect_eq "A6 live WebViews while parked before the kill" "1" "$wv"
   run adb root
   wait_for 60 "adb root" adb wait-for-device
+  # `adb root` prints "restarting adbd as root" even when it does NOT take, and
+  # a non-root `kill -9` run through `adb shell` silently kills nothing. Prove
+  # both the privilege and that a renderer was actually there to kill, so a
+  # no-op kill can never be mistaken for the dead-flag branch being skipped.
+  root_id="$(adb shell id 2>/dev/null | tr -d '\r')"
+  if printf '%s' "$root_id" | grep -q 'uid=0'; then
+    ok "A6 the driver really has root on the emulator ($root_id) — SIGKILL can reach the renderer"
+  else
+    bad "A6 adb root did not take ('$root_id'): the SIGKILL below would silently kill nothing"
+  fi
   runq 'adb shell ps -A | grep sandboxed_process || true'
+  pids="$(adb shell ps -A 2>/dev/null | tr -d '\r' | grep sandboxed_process | awk '{print $2}')"
+  if [ -n "$pids" ]; then
+    ok "A6 sandboxed renderer PID(s) present to kill: $(printf '%s' "$pids" | tr '\n' ' ')"
+  else
+    bad "A6 no sandboxed_process renderer was running to kill — the dead-view branch cannot be reached"
+  fi
   # The SAME probe-B technique the spike validated: SIGKILL the sandboxed
   # WebView renderer while the view is parked, so the parked client must see
   # `onRenderProcessGone` rather than a blank page later.
@@ -555,12 +588,21 @@ a6_dead_parked_view() {
   sleep 8
   screenshot 09-renderer-killed
   after="$(doc_gets)"
-  expect_eq "A6 document GETs while the renderer is dead and the preview is parked (no auto-reload)" "$mid" "$after"
   dead_lines="$(plog | grep '^dead ' || true)"
-  if [ -n "$dead_lines" ]; then
-    ok "A6 the parked view reported its renderer dead (pool log: $(printf '%s' "$dead_lines" | tr '\n' ' '))"
+  if [ -z "$dead_lines" ]; then
+    # This is NOT an environment limit: run 49044078852 proved the kill reaches
+    # the parked view on this very emulator (root and a live renderer are
+    # asserted above). An empty pool log means either the kill no-opped or
+    # parkedLivenessClient.onRenderProcessGone regressed — i.e. the pool would
+    # re-attach a dead surface. Fail loudly instead of skipping the reload
+    # assertions (round 3's blocking defect: this used to be an `ASSERT N/A`
+    # that let a regression exit 0).
+    bad "A6 the parked view never reported its renderer dead — no 'dead' line on TunnPool after SIGKILLing the renderer; a regression in the dead-flag path or a no-op kill, never an environment limit"
   else
-    na "A6 a dead parked view" "SIGKILLing every sandboxed_process renderer did not reach the parked view: the pool log has no 'dead' line (adb logcat -s TunnPool), and the preview still shows the ORIGINAL document afterwards (same token, so never re-fetched) — the view was still alive, so the dead-flag branch was never entered. Nothing below can be asserted from it."
+    ok "A6 the parked view reported its renderer dead (pool log: $(printf '%s' "$dead_lines" | tr '\n' ' '))"
+    # Only now is "the renderer is dead" actually true, so this comparison
+    # means something: a parked view must not auto-reload when its renderer dies.
+    expect_eq "A6 document GETs while the renderer is dead and the preview is parked (no auto-reload)" "$mid" "$after"
   fi
   if ! restore_preview "A6 restore-after-kill"; then return 1; fi
   sleep 10
@@ -569,8 +611,7 @@ a6_dead_parked_view() {
   if [ -n "$dead_lines" ]; then
     expect_gt "A6 document GETs after the parked renderer died and the preview was restored" "$mid" "$after"
   else
-    note "A6 reopen after a renderer kill that the parked view never saw" \
-      "not asserted — with no death reported there is no dead-view branch to exercise (see the N/A above)"
+    bad "A6 the dead parked view was never recreated, so its reload could not be asserted — the dead flag was never observed (see the failure above)"
   fi
   expect_eq "A6 a live WebView is back" "1" "$(webview_count)"
 }
@@ -595,6 +636,9 @@ main() {
   if ! phase_boot; then capture_all; note "result" "BOOT FAILED — nothing was established"; exit 1; fi
   if ! phase_pair; then capture_all; note "result" "NOT ENROLLED — nothing was established"; exit 1; fi
 
+  # Snapshot the assertion counter BEFORE the mode block: phase_pair already
+  # calls `ok` once, so comparing the absolute count would be vacuous.
+  local asserted_before="$ASSERTED"
   if [ "$MODE" = "assert" ]; then
     if ! open_terminal_for_node; then
       bad "could not open the terminal for $NODE_NAME — no assertion downstream of it could be driven"
@@ -610,7 +654,7 @@ main() {
       fi
     fi
     screenshot 99-final
-    [ "$ASSERTED" -gt 0 ] || bad "mode=assert finished with zero assertions driven — this is the failure this file exists to prevent"
+    [ "$ASSERTED" -gt "$asserted_before" ] || bad "mode=assert finished with zero pool assertions driven (counter did not move from $asserted_before) — this is the failure this file exists to prevent"
   else
     note "probe mode" "no assertion was run in this mode (boot + install + hold only)"
   fi
