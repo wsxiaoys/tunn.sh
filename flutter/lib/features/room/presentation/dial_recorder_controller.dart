@@ -430,7 +430,7 @@ class DialRecorderController extends ChangeNotifier {
 
     _activeSocket = socket;
     String? lastKind;
-    TunnelLink? lastLink;
+    bool? lastLinkDown;
 
     if (socket is TunnDialSocket) {
       final dialSocket = socket;
@@ -442,10 +442,10 @@ class DialRecorderController extends ChangeNotifier {
         final isTransition =
             lastKind == null ||
             route.kind != lastKind ||
-            route.link != lastLink;
+            route.linkDown != lastLinkDown;
         if (isTransition) {
           lastKind = route.kind;
-          lastLink = route.link;
+          lastLinkDown = route.linkDown;
           final rttMs = route.rtt > Duration.zero
               ? route.rtt.inMilliseconds
               : null;
