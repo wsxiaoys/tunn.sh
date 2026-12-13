@@ -5,6 +5,7 @@
 package httprewrite
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -92,8 +93,62 @@ func RewriteResponseHeaders(resp *http.Response, origHost, port string) {
 	}
 }
 
+// NormalizeHost lowercases the host and trims a trailing root dot, so
+// "Laptop.TUNN." and "laptop.tunn" are the same target.
+func NormalizeHost(host string) string { return normalizeHost(host) }
+
 func normalizeHost(host string) string {
 	return strings.ToLower(strings.TrimRight(host, "."))
+}
+
+// IsUpgrade reports whether the header set requests a protocol upgrade
+// (RFC 7230 §6.7): a non-empty Upgrade header AND an "upgrade" token in
+// Connection.
+func IsUpgrade(h http.Header) bool {
+	if strings.TrimSpace(h.Get("Upgrade")) == "" {
+		return false
+	}
+	for _, v := range h.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Splice copies bytes both ways between client and remote, half-closing
+// each direction as its source ends so a request/response protocol sees a
+// clean EOF in both directions. clientReader is the reader for the
+// client->remote direction (nil means read from client), so a caller with
+// already-buffered bytes can pass its buffered reader.
+func Splice(client net.Conn, clientReader io.Reader, remote io.ReadWriteCloser) {
+	if clientReader == nil {
+		clientReader = client
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(remote, clientReader)
+		closeWrite(remote)
+	}()
+	_, _ = io.Copy(client, remote)
+	closeWrite(client)
+	<-done
+	_ = remote.Close()
+}
+
+// closeWrite half-closes w when it can (an ssh channel, a TCP conn), and
+// closes it otherwise.
+func closeWrite(w io.Writer) {
+	if hc, ok := w.(interface{ CloseWrite() error }); ok {
+		_ = hc.CloseWrite()
+		return
+	}
+	if c, ok := w.(io.Closer); ok {
+		_ = c.Close()
+	}
 }
 
 func isTunnHost(host string) bool {

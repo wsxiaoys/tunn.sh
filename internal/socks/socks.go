@@ -285,7 +285,7 @@ func (s *Server) SetRewriteHosts(origins []string) {
 // rewriteOriginKey returns the canonical "<node>.tunn:<port>" key for a valid
 // single-label .tunn host, or "" if host is not a .tunn node.
 func rewriteOriginKey(host, port string) string {
-	norm := normalizeHost(host)
+	norm := httprewrite.NormalizeHost(host)
 	if _, ok := tunnNode(norm); !ok {
 		return ""
 	}
@@ -484,7 +484,7 @@ func (s *Server) handle(c net.Conn) {
 		s.spliceOrRewriteHTTP(c, br, remote, req.host, req.port)
 		return
 	}
-	splice(bc, remote)
+	httprewrite.Splice(bc, nil, remote)
 }
 
 // handshake runs the SOCKS5 greeting, the RFC 1929 auth exchange and the
@@ -582,7 +582,7 @@ func (s *Server) readRequest(c net.Conn) (request, error) {
 		return request{}, err
 	}
 	return request{
-		host: normalizeHost(host),
+		host: httprewrite.NormalizeHost(host),
 		port: strconv.Itoa(int(binary.BigEndian.Uint16(port[:]))),
 	}, nil
 }
@@ -701,34 +701,6 @@ func dialChannel(cl *ssh.Client, port string) (io.ReadWriteCloser, error) {
 	return cl.Dial("tcp", net.JoinHostPort("127.0.0.1", port))
 }
 
-// splice copies bytes both ways between the browser connection and the node
-// stream (or the direct dial), half-closing each direction as its source ends
-// so a request/response protocol sees a clean EOF in both directions.
-func splice(client net.Conn, remote io.ReadWriteCloser) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = io.Copy(remote, client)
-		closeWrite(remote)
-	}()
-	_, _ = io.Copy(client, remote)
-	closeWrite(client)
-	<-done
-	_ = remote.Close()
-}
-
-// closeWrite half-closes w when it can (an ssh channel, a TCP conn), and closes
-// it otherwise.
-func closeWrite(w io.Writer) {
-	if hc, ok := w.(interface{ CloseWrite() error }); ok {
-		_ = hc.CloseWrite()
-		return
-	}
-	if c, ok := w.(io.Closer); ok {
-		_ = c.Close()
-	}
-}
-
 // writeReply writes a SOCKS5 reply with the conventional 0.0.0.0:0 bound
 // address (RFC 1928 §6).
 func writeReply(w io.Writer, rep byte) error {
@@ -825,12 +797,6 @@ func tunnNode(host string) (string, bool) {
 		return "", false
 	}
 	return name, true
-}
-
-// normalizeHost lowercases the host and trims a trailing root dot, so
-// "Laptop.TUNN." and "laptop.tunn" are the same target.
-func normalizeHost(host string) string {
-	return strings.ToLower(strings.TrimRight(host, "."))
 }
 
 // nodeKey is the map key one node name is stored under.

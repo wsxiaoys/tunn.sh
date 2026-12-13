@@ -81,7 +81,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			return
 		}
-		normHost := normalizeHost(host)
+		normHost := httprewrite.NormalizeHost(host)
 		remote, err := s.open(request{host: normHost, port: port})
 		if err != nil {
 			body := "502 Bad Gateway (CONNECT): " + err.Error() + "\n"
@@ -97,7 +97,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			s.spliceOrRewriteHTTP(c, br, remote, normHost, port)
 			return
 		}
-		splice(&bufConn{Conn: c, r: br}, remote)
+		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, remote)
 		return
 	}
 
@@ -111,7 +111,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
-	normHost := normalizeHost(host)
+	normHost := httprewrite.NormalizeHost(host)
 	remote, err := s.open(request{host: normHost, port: port})
 	if err != nil {
 		body := "502 Bad Gateway (HTTP): " + err.Error() + "\n"
@@ -120,7 +120,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	upgrade := isUpgradeRequest(req.Header)
+	upgrade := httprewrite.IsUpgrade(req.Header)
 	rewrite := s.registerConnOrigin(c, normHost, port, remote)
 
 	// Rewrite proxy-form request into origin-form and strip hop-by-hop proxy headers.
@@ -162,7 +162,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			_ = remote.Close()
 			return
 		}
-		splice(&bufConn{Conn: c, r: br}, &bufRWC{ReadWriteCloser: remote, r: rbr})
+		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, &bufRWC{ReadWriteCloser: remote, r: rbr})
 		return
 	}
 
@@ -172,20 +172,6 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	_ = resp.Write(c)
 	_ = remote.Close()
 	_ = c.Close()
-}
-
-func isUpgradeRequest(h http.Header) bool {
-	if strings.TrimSpace(h.Get("Upgrade")) == "" {
-		return false
-	}
-	for _, v := range h.Values("Connection") {
-		for _, tok := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (s *Server) checkHTTPProxyAuth(header string) bool {

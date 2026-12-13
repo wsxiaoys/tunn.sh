@@ -284,7 +284,7 @@ func (h *Handler) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeForbidden(w)
 		return
 	}
-	if isUpgrade(r) {
+	if httprewrite.IsUpgrade(r.Header) {
 		h.handleUpgrade(w, r, t)
 		return
 	}
@@ -392,7 +392,11 @@ func (h *Handler) handleUpgrade(w http.ResponseWriter, r *http.Request, t target
 		h.logf("webproxy: write upgrade request: %v", err)
 		return
 	}
-	pipe(client, brw, conn)
+	var clientReader io.Reader
+	if brw != nil {
+		clientReader = brw
+	}
+	httprewrite.Splice(client, clientReader, conn)
 }
 
 // handleConnect tunnels an HTTPS/WSS CONNECT request. No first-byte TLS
@@ -429,28 +433,7 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	pipe(client, nil, conn)
-}
-
-// pipe copies bytes in both directions until either side closes.
-func pipe(client net.Conn, brw *bufio.ReadWriter, backend net.Conn) {
-	var from io.Reader = client
-	if brw != nil {
-		from = brw
-	}
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(backend, from)
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(client, backend)
-		done <- struct{}{}
-	}()
-	<-done
-	_ = backend.SetDeadline(time.Now())
-	_ = client.SetDeadline(time.Now())
-	<-done
+	httprewrite.Splice(client, nil, conn)
 }
 
 // writeUpgradeRequest writes the request in origin-form, preserving the
@@ -493,17 +476,11 @@ func parseTarget(hostport string, defPort int) (target, bool) {
 			port = n
 		}
 	}
-	name, ok := tunnNode(normalizeHost(host))
+	name, ok := tunnNode(httprewrite.NormalizeHost(host))
 	if !ok {
 		return target{}, false
 	}
 	return target{node: name, port: port}, true
-}
-
-// normalizeHost lowercases the host and trims a trailing root dot, matching
-// internal/socks.
-func normalizeHost(host string) string {
-	return strings.ToLower(strings.TrimRight(host, "."))
 }
 
 // tunnNode reports whether host addresses a room node and returns its name.
@@ -586,21 +563,6 @@ func copyHeader(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
-}
-
-func isUpgrade(r *http.Request) bool {
-	return r.Header.Get("Upgrade") != "" && headerHasToken(r.Header, "Connection", "upgrade")
-}
-
-func headerHasToken(h http.Header, key, token string) bool {
-	for _, v := range h.Values(key) {
-		for _, part := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), token) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // --- 502 diagnostics --------------------------------------------------------

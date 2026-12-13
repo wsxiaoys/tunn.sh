@@ -1,8 +1,11 @@
 package httprewrite
 
 import (
+	"io"
+	"net"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func TestNormalizeOrigin(t *testing.T) {
@@ -141,4 +144,105 @@ func TestRewriteResponseHeaders(t *testing.T) {
 			t.Errorf("RewriteResponseHeaders(%q, %q, %q) -> %q, want %q", tc.loc, tc.origHost, tc.port, got, tc.want)
 		}
 	}
+}
+
+func TestSpliceHalfClose(t *testing.T) {
+	t.Parallel()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen backend: %v", err)
+	}
+	t.Cleanup(func() { _ = backendLn.Close() })
+
+	backendErr := make(chan error, 1)
+	go func() {
+		conn, err := backendLn.Accept()
+		if err != nil {
+			backendErr <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(deadline)
+
+		data, err := io.ReadAll(conn)
+		if err != nil {
+			backendErr <- err
+			return
+		}
+		_, err = conn.Write([]byte("echo:" + string(data)))
+		backendErr <- err
+	}()
+
+	clientLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen client: %v", err)
+	}
+	t.Cleanup(func() { _ = clientLn.Close() })
+
+	proxyClientCh := make(chan net.Conn, 1)
+	proxyAcceptErr := make(chan error, 1)
+	go func() {
+		conn, err := clientLn.Accept()
+		if err != nil {
+			proxyAcceptErr <- err
+			return
+		}
+		proxyClientCh <- conn
+	}()
+
+	clientConn, err := net.Dial("tcp", clientLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial client listener: %v", err)
+	}
+	t.Cleanup(func() { _ = clientConn.Close() })
+	_ = clientConn.SetDeadline(deadline)
+
+	var proxyClient net.Conn
+	select {
+	case proxyClient = <-proxyClientCh:
+		t.Cleanup(func() { _ = proxyClient.Close() })
+		_ = proxyClient.SetDeadline(deadline)
+	case err := <-proxyAcceptErr:
+		t.Fatalf("accept client: %v", err)
+	}
+
+	backendConn, err := net.Dial("tcp", backendLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial backend: %v", err)
+	}
+	t.Cleanup(func() { _ = backendConn.Close() })
+	_ = backendConn.SetDeadline(deadline)
+
+	spliceDone := make(chan struct{})
+	go func() {
+		defer close(spliceDone)
+		Splice(proxyClient, nil, backendConn)
+	}()
+
+	if _, err := io.WriteString(clientConn, "ping"); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+	tcpClient, ok := clientConn.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("client conn is %T, want *net.TCPConn", clientConn)
+	}
+	if err := tcpClient.CloseWrite(); err != nil {
+		t.Fatalf("client CloseWrite: %v", err)
+	}
+
+	got, err := io.ReadAll(clientConn)
+	if err != nil {
+		t.Fatalf("client ReadAll: %v", err)
+	}
+	if string(got) != "echo:ping" {
+		t.Fatalf("client received %q, want %q", string(got), "echo:ping")
+	}
+
+	if err := <-backendErr; err != nil {
+		t.Fatalf("backend error: %v", err)
+	}
+	<-spliceDone
 }
