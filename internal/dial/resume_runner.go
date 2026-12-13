@@ -23,6 +23,13 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	}
 	probe := r.cfg.Probe
 	handleChange := func() {
+		if r.currentTier() != pathDirect {
+			r.clearHedgeHold()
+			r.rebindNeeded.Store(true)
+			cl.ProbeNow()
+			r.kickUpgrade()
+			return
+		}
 		if r.inActiveMigrateCooldown() {
 			r.dbg("resume: active migrate skipped (cooldown)")
 			cl.ProbeNow()
@@ -80,6 +87,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 }
 
 func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn, error) {
+	r.cancelUpgradeProbe()
 	if dropErr != nil {
 		r.dbg("resume: transport dropped (%v); reconnecting", dropErr)
 	} else {
@@ -200,12 +208,7 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 			return nil, nil, ctx.Err()
 		}
 		commit := func() {
-			r.dbg("resume: hedged reattach over %s", w.kind)
-			r.setPathTier(pathRelay)
-			r.clearActiveDirect()
-			r.rebindNeeded.Store(true)
-			r.reportRoute(w)
-			r.kickUpgrade()
+			r.commitHedgeFallback(w)
 		}
 		return newTransportConn(w.rw), commit, nil
 	}
@@ -244,14 +247,29 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 	}
 	w := &winner{kind: "relay", rw: rw}
 	commit := func() {
-		r.dbg("resume: hedged reattach over relay")
-		r.setPathTier(pathRelay)
-		r.clearActiveDirect()
-		r.rebindNeeded.Store(true)
-		r.reportRoute(w)
-		r.kickUpgrade()
+		r.commitHedgeFallback(w)
 	}
 	return &cancelOnCloseConn{Conn: newTransportConn(rw), cancel: dcancel}, commit, nil
+}
+
+func (r *runner) commitHedgeFallback(w *winner) {
+	wasDirect := r.currentTier() == pathDirect
+	var directSince time.Time
+	if ns := r.lastDirectChange.Load(); ns != 0 {
+		directSince = time.Unix(0, ns)
+	}
+	r.setPathTier(pathRelay)
+	r.clearActiveDirect()
+	r.rebindNeeded.Store(true)
+	r.reportRoute(w)
+	if wasDirect {
+		if hold := r.recordHedgeFallback(directSince); hold > 0 {
+			r.dbg("resume: hedged reattach over %s (holding direct upgrade for %s)", w.kind, hold)
+			return
+		}
+	}
+	r.dbg("resume: hedged reattach over %s", w.kind)
+	r.kickUpgrade()
 }
 
 type cancelOnCloseConn struct {

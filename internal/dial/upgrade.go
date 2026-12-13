@@ -425,12 +425,24 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = rem
 			continue
 		}
+		if rem := r.hedgeHoldRemaining(); rem > 0 {
+			delay = rem
+			continue
+		}
 		// On the relay, race direct + peer-relay; on a peer relay, race direct
 		// + peer-relay too — a laterally faster peer relay (mostly, e.g., a
 		// nearer room relay than the one first-finisher racing picked) can now
 		// take over, gated by the hysteresis margin in acceptUpgradeForTier so
 		// two comparable relays never trade the session back and forth.
 		w, err := r.probeUpgrade(ctx, tier == pathRelay || tier == pathPeerRelay)
+		if !cl.Connected() {
+			if w != nil && w.rw != nil {
+				_ = w.rw.Close()
+			}
+			backoff = 0
+			delay = r.upgradeCooldown()
+			continue
+		}
 		if err != nil || w == nil {
 			backoff++
 			delay = r.upgradeBackoff(backoff - 1)
@@ -530,6 +542,33 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 	}
 }
 
+func (r *runner) beginUpgradeProbe(ctx context.Context) (context.Context, func()) {
+	pctx, pcancel := context.WithCancel(ctx)
+	r.upgradeProbeMu.Lock()
+	r.upgradeProbeSeq++
+	seq := r.upgradeProbeSeq
+	r.upgradeProbeCancel = pcancel
+	r.upgradeProbeMu.Unlock()
+	return pctx, func() {
+		r.upgradeProbeMu.Lock()
+		if r.upgradeProbeSeq == seq {
+			r.upgradeProbeCancel = nil
+		}
+		r.upgradeProbeMu.Unlock()
+		pcancel()
+	}
+}
+
+func (r *runner) cancelUpgradeProbe() {
+	r.upgradeProbeMu.Lock()
+	cancel := r.upgradeProbeCancel
+	r.upgradeProbeCancel = nil
+	r.upgradeProbeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // probeUpgrade runs one upgrade race: a fresh punch (so the candidate probes
 // carry a current token) and a direct + peer-relay race with no central-relay
 // fallback, bounded by the upgrade window. allowPeerRelay gates the peer-relay
@@ -538,9 +577,17 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 // lateral relay cannot starve a slower reachable direct upgrade). It holds
 // raceMu so it never shares the reconnect race's one-shot state.
 func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner, error) {
+	pctx, cleanup := r.beginUpgradeProbe(ctx)
+	defer cleanup()
+	if r.detachAt.Load() != 0 {
+		return nil, context.Canceled
+	}
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
 	tier := r.currentTier()
+	if pctx.Err() != nil || r.detachAt.Load() != 0 || tier == pathDirect {
+		return nil, context.Canceled
+	}
 	if tier == pathRelay && (r.rebindNeeded.Swap(false) || r.transportDead()) {
 		// Safe only while on the central relay (never on pathPeerRelay, which
 		// rides r.tr). Recovers direct upgrades after a transient UDP bind()
@@ -551,9 +598,12 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 	r.earlyW = nil
 	r.curRun.Store(nil)
 	defer r.clearPendingPunch()
-	lctx, lcancel := context.WithTimeout(ctx, r.upgradeWindow())
+	lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
 	p, err := r.learnNoEarly(lctx)
 	lcancel()
+	if pctx.Err() != nil {
+		return nil, pctx.Err()
+	}
 	if err != nil {
 		if len(r.lastPeer.cands) == 0 {
 			return nil, err
@@ -571,9 +621,12 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
 	}
 	if tier == pathRelay && r.transportDead() {
+		if pctx.Err() != nil {
+			return nil, pctx.Err()
+		}
 		r.rebind(ctx)
 	}
-	rctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
+	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
 	defer cancel()
 	return r.raceMode(rctx, p, false, allowPeerRelay, tier == pathRelay)
 }

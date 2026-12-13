@@ -100,6 +100,12 @@ type directHealth struct {
 	degradedAt     time.Time
 	degradedRTT    time.Duration
 	degradedLoss   bool
+
+	// Hedged-fallback backoff state: suppresses immediate re-upgrade to a
+	// flaky direct path after ProbeNow's hedged dial rescues the session onto
+	// the relay, escalating on repeated short-lived direct cycles.
+	hedgeStreak    int
+	hedgeHoldUntil time.Time
 }
 
 func (r *runner) degradeCheckInterval() time.Duration {
@@ -226,6 +232,55 @@ func (r *runner) directDegradeHoldRemaining(hold time.Duration) time.Duration {
 		return rem
 	}
 	return 0
+}
+
+func (r *runner) recordHedgeFallback(directSince time.Time) time.Duration {
+	now := r.clockNow()
+	cooldown := r.upgradeCooldown()
+	r.health.mu.Lock()
+	if !directSince.IsZero() && now.Sub(directSince) >= 2*cooldown {
+		r.health.hedgeStreak = 1
+	} else {
+		r.health.hedgeStreak++
+	}
+	streak := r.health.hedgeStreak
+	if streak <= 1 {
+		r.health.hedgeHoldUntil = time.Time{}
+		r.health.mu.Unlock()
+		return 0
+	}
+	var hold time.Duration
+	if streak == 2 {
+		hold = cooldown
+	} else if len(r.cfg.UpgradeBackoff) == 0 && r.cfg.UpgradeCooldown > 0 && r.cfg.UpgradeCooldown < DefaultUpgradeCooldown {
+		shift := min(streak-2, 2)
+		hold = cooldown * time.Duration(1<<shift)
+	} else {
+		hold = r.upgradeBackoff(streak - 2)
+	}
+	r.health.hedgeHoldUntil = now.Add(hold)
+	r.health.mu.Unlock()
+	return hold
+}
+
+func (r *runner) hedgeHoldRemaining() time.Duration {
+	r.health.mu.Lock()
+	until := r.health.hedgeHoldUntil
+	r.health.mu.Unlock()
+	if until.IsZero() {
+		return 0
+	}
+	if rem := until.Sub(r.clockNow()); rem > 0 {
+		return rem
+	}
+	return 0
+}
+
+func (r *runner) clearHedgeHold() {
+	r.health.mu.Lock()
+	r.health.hedgeStreak = 0
+	r.health.hedgeHoldUntil = time.Time{}
+	r.health.mu.Unlock()
 }
 
 func isRTTSuspect(rtt, baseRTT time.Duration) bool {

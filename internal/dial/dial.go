@@ -339,7 +339,8 @@ func Run(ctx context.Context, cfg Config) error {
 //   - Outer lock: raceMu (serializes transport races, upgrades, migrations, and
 //     downgrades).
 //   - Leaf locks (never nested with each other, never call back into runner or
-//     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu.
+//     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
+//     upgradeProbeMu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, routeKind, pathTier, portHops,
 //     rebindNeeded, detachAt, curRun, no0RTT, noHairpin.
@@ -414,6 +415,13 @@ type runner struct {
 	// health tracks direct link quality and persistent post-downgrade state
 	// (internally guarded by health.mu, strictly a leaf lock).
 	health directHealth
+
+	// upgradeProbeMu guards the active probeUpgrade's cancel func (leaf lock)
+	// so a transport detach or foreground redial can abort an in-flight
+	// background upgrade probe immediately instead of blocking on raceMu.
+	upgradeProbeMu     sync.Mutex
+	upgradeProbeSeq    uint64
+	upgradeProbeCancel context.CancelFunc
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and
