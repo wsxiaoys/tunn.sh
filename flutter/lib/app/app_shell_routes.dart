@@ -221,6 +221,11 @@ extension _AppShellRoutes on _AppShellState {
               widget.netcheckProbe ?? const _UnavailableNetcheckProbe(),
           pingProbe: widget.pingProbe ?? const _UnavailablePingProbe(),
           debugLogStore: _debugLogStore,
+          tunnDial: widget.dialLibrary != null
+              ? NativeTunnDial(widget.dialLibrary!)
+              : null,
+          feedbackService: widget.feedbackService ?? _defaultFeedbackService,
+          screenshotSignal: widget.screenshotSignal ?? _defaultScreenshotSignal,
           relayHostKey: _effectiveRelayHostKey,
         ),
       ),

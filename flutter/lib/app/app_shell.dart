@@ -17,6 +17,7 @@ import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/presentation/theme_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_banner.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
