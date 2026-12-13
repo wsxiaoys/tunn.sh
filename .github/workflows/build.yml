@@ -283,12 +283,20 @@ jobs:
         run: |
           set -euo pipefail
           make dial-lib-linux
+          make dial-lib-linux-selftest
+          # The seam must exist only in the test-only library. cgo emits one
+          # dynamic symbol per //export plus an internal `_cgoexp_<hash>_<name>`
+          # trampoline (true of the shipped tunn_dial_start too), so pin the
+          # exported C symbol itself rather than a raw substring count.
+          test "$(nm -D bin/libtunn.so | grep -c tunn_dart_selftest || true)" = 0
+          test "$(nm -D bin/libtunn_selftest.so | grep -c ' T tunn_dart_selftest_post_bytes' || true)" = 1
           out=$(TUNN_REQUIRE_DART_ABI_CHECK=1 go test -v ./cmd/libtunn -run '^TestDartDLABIAgainstSDKHeaders$' -count=1)
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q -- '--- PASS: TestDartDLABIAgainstSDKHeaders'
       - name: flutter test
         env:
           TUNN_DIAL_LIB: ${{ github.workspace }}/bin/libtunn.so
+          TUNN_DIAL_SELFTEST_LIB: ${{ github.workspace }}/bin/libtunn_selftest.so
           TUNN_REQUIRE_NATIVE_LIB: '1'
         run: flutter test
       - name: pigeon generated-code drift check

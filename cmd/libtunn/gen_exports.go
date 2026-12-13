@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -185,6 +186,13 @@ func extractExports(dir string) ([]exportedFunc, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", otherPath, err)
 		}
+		// A file the default build excludes (a build constraint other than
+		// `cgo`) cannot contribute a shipped export — its //export directives
+		// belong to a tagged build (e.g. the test-only tunn_dart_selftest
+		// seam) and are deliberately not part of export.go's SSOT surface.
+		if excludedFromDefaultBuild(other) {
+			continue
+		}
 		for _, cg := range other.Comments {
 			for _, c := range cg.List {
 				if _, isDir, _ := parseExportComment(c.Text); isDir {
@@ -201,6 +209,25 @@ func extractExports(dir string) ([]exportedFunc, error) {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	return exports, nil
+}
+
+// excludedFromDefaultBuild reports whether f carries a //go:build constraint the
+// default (untagged, cgo-enabled) build does not satisfy, so its //export
+// directives cannot be part of the shipped export surface.
+func excludedFromDefaultBuild(f *ast.File) bool {
+	for _, cg := range f.Comments {
+		for _, c := range cg.List {
+			if !strings.HasPrefix(c.Text, "//go:build ") {
+				continue
+			}
+			expr, err := constraint.Parse(c.Text)
+			if err != nil {
+				return false
+			}
+			return !expr.Eval(func(tag string) bool { return tag == "cgo" })
+		}
+	}
+	return false
 }
 
 func extractSignature(fset *token.FileSet, sym string, fn *ast.FuncDecl) (exportedFunc, error) {

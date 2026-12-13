@@ -114,6 +114,12 @@ dial-lib-linux:
 	@mkdir -p bin
 	CGO_ENABLED=1 $(GO) build -buildmode=c-shared -o bin/libtunn.so ./cmd/libtunn
 
+## dial-lib-linux-selftest: build the test-only dial library (bin/libtunn_selftest.so, never shipped) with the Dart DL selftest export
+.PHONY: dial-lib-linux-selftest
+dial-lib-linux-selftest:
+	@mkdir -p bin
+	CGO_ENABLED=1 $(GO) build -tags tunn_dart_selftest -buildmode=c-shared -o bin/libtunn_selftest.so ./cmd/libtunn
+
 QA_RACE        ?= 1
 QA_TUNN_BIN    ?= $(if $(filter 1 true yes,$(QA_RACE)),$(CURDIR)/bin/tunn-race,$(CURDIR)/bin/tunn)
 QA_MUXERS      ?= auto
