@@ -448,17 +448,14 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = r.upgradeCooldown()
 			continue
 		}
-		var acceptDirect func(*winner) bool
-		if haveCur {
-			acceptDirect = func(w *winner) bool {
-				if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, haveCur) {
-					return false
-				}
-				if _, isDeg := r.directDegradedState(); isDeg && w.rtt >= DirectDegradeHardRTT {
-					return false
-				}
-				return true
+		acceptDirect := func(w *winner) bool {
+			if haveCur && !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, haveCur) {
+				return false
 			}
+			if _, isDeg := r.directDegradedState(); isDeg && w.rtt >= DirectDegradeHardRTT {
+				return false
+			}
+			return true
 		}
 		// On the relay, race direct + peer-relay; on a peer relay, race direct
 		// + peer-relay too — a laterally faster peer relay (mostly, e.g., a
