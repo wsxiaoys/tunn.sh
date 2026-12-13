@@ -6,11 +6,11 @@ import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
-import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
+import 'package:tunn_app/features/room/presentation/dial_recorder_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 const List<Duration> _holdDurationOptions = <Duration>[
@@ -32,8 +32,7 @@ class DialRecorderPage extends StatefulWidget {
     this.pingProbe,
     this.tunnDial,
     this.debugLogStore,
-    this.feedbackService,
-    this.screenshotSignal,
+    this.onSubmitFeedback,
     this.relayHostKey = '',
     this.setWakelock,
     this.clock = DateTime.now,
@@ -59,8 +58,7 @@ class DialRecorderPage extends StatefulWidget {
   final PingProbe? pingProbe;
   final TunnDial? tunnDial;
   final DebugLogStore? debugLogStore;
-  final FeedbackService? feedbackService;
-  final ScreenshotSignal? screenshotSignal;
+  final DialRecorderFeedbackSubmitter? onSubmitFeedback;
   final String relayHostKey;
   final Future<void> Function(bool enabled)? setWakelock;
   final DateTime Function() clock;
@@ -89,8 +87,7 @@ class _DialRecorderPageState extends State<DialRecorderPage> {
         pingProbe: widget.pingProbe!,
         tunnDial: widget.tunnDial,
         debugLogStore: widget.debugLogStore!,
-        feedbackService: widget.feedbackService,
-        screenshotSignal: widget.screenshotSignal,
+        onSubmitFeedback: widget.onSubmitFeedback,
         relayHostKey: widget.relayHostKey,
         setWakelock: widget.setWakelock,
         clock: widget.clock,
