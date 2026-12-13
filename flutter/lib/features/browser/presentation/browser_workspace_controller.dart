@@ -36,6 +36,7 @@ export 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 class BrowserWorkspaceController extends ChangeNotifier {
   factory BrowserWorkspaceController({
     required Future<TunnSocksEndpoint> Function() startProxy,
+    BrowserSocksProxy? socksProxy,
     BrowserWebViewDriver Function()? createDriver,
     BrowserStorage? storage,
     DevPreviewViewPool? devPreviewViews,
@@ -50,6 +51,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
     );
     return BrowserWorkspaceController._(
       storage: storage,
+      socksProxy: socksProxy,
       proxyState: proxyState,
       tabState: tabState,
       libraryState: libraryState,
@@ -58,10 +60,12 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   BrowserWorkspaceController._({
     required BrowserStorage? storage,
+    required BrowserSocksProxy? socksProxy,
     required this.proxyState,
     required this.tabState,
     required this.libraryState,
-  }) : _storage = storage {
+  }) : _storage = storage,
+       _socksProxy = socksProxy {
     proxyState.addListener(_forwardSubState);
     tabState.addListener(_forwardSubState);
     libraryState.addListener(_forwardSubState);
@@ -79,6 +83,10 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Where the bookmarks, recents, and tab session are persisted, or null when
   /// this workspace does not persist (a test that only drives tabs).
   final BrowserStorage? _storage;
+
+  /// Optional live SOCKS5 proxy handle used to push Host-rewrite origin
+  /// updates directly to the embedded Go proxy.
+  final BrowserSocksProxy? _socksProxy;
 
   bool _storageLoaded = false;
   bool _disposed = false;
@@ -142,8 +150,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// The recent URLs, most recent first.
   List<String> get recentUrls => libraryState.recentUrls;
 
-  /// Reads the persisted bookmarks, recents and open tabs, once, so they
-  /// survive an app restart. A no-op without a storage, or on a second call.
+  /// Reads the persisted bookmarks, recents, open tabs, and Host-rewrite
+  /// overrides, once, so they survive an app restart. A no-op without a
+  /// storage, or on a second call.
   Future<void> loadPersisted() async {
     final storage = _storage;
     if (storage == null || _storageLoaded) {
@@ -153,11 +162,14 @@ class BrowserWorkspaceController extends ChangeNotifier {
     final bookmarks = await storage.loadBookmarks();
     final recents = await storage.loadRecents();
     final tabs = await storage.loadTabSession();
+    final rewriteHosts = await storage.loadRewriteHosts();
     if (_disposed) {
       return;
     }
     libraryState.applyLoaded(bookmarks: bookmarks, recents: recents);
     tabState.restoreTabs(tabs);
+    tabState.hydrateRewriteHostOverrides(rewriteHosts);
+    _syncRewriteHostsToProxy();
   }
 
   /// Pins [url] (with [title] as its name, falling back to the URL, and
@@ -294,20 +306,59 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Removes the active tab's find-in-page highlights.
   Future<void> clearFindInPage() => tabState.clearFindInPage();
 
+  /// Sorted list of `<host>:<port>` origins that currently rewrite `Host` to
+  /// `localhost` in the SOCKS5 proxy.
+  List<String> get effectiveRewriteHostOrigins =>
+      tabState.effectiveRewriteHostOrigins;
+
   /// Whether "Rewrite Host to localhost" is enabled for [url]'s origin.
-  /// Always `false` unless [url] is a supported `http://*.tunn` URL and the
-  /// origin has been toggled on.
+  /// Always `false` unless [url] is a supported `http://*.tunn` URL and either
+  /// an explicit override is `true` or the origin is an active Dev Preview
+  /// origin without an explicit override.
   bool rewriteHostEnabledForUrl(String url) =>
       tabState.rewriteHostEnabledForUrl(url);
+
+  /// Registers [url] as an active Dev Preview origin, syncs the running SOCKS5
+  /// proxy, and returns the effective Host-rewrite boolean.
+  bool resolveDevPreviewRewriteHost(String url) {
+    final enabled = tabState.registerDevPreviewOrigin(url);
+    _syncRewriteHostsToProxy();
+    return enabled;
+  }
+
+  /// Sets an explicit Host-rewrite override for [url]'s origin, syncs the
+  /// running SOCKS5 proxy, persists overrides, and returns [enabled] (or
+  /// `null` if [url] is not a supported `http://*.tunn` URL).
+  bool? setRewriteHostForUrl(String url, bool enabled) {
+    final next = tabState.setRewriteHostForUrl(url, enabled);
+    if (next != null) {
+      _syncRewriteHostsToProxy();
+      final storage = _storage;
+      if (storage != null) {
+        unawaited(storage.saveRewriteHosts(tabState.rewriteHostOverrides));
+      }
+    }
+    return next;
+  }
 
   /// Whether the active page currently has Host rewriting enabled.
   bool get activeRewriteHost => tabState.activeRewriteHost;
 
-  /// Flips the Host-rewrite flag for the active page's origin, notifies
-  /// listeners, and returns the new boolean state. Returns `null` (no-op) if
-  /// the active URL is not a supported `http://*.tunn` URL.
-  bool? toggleRewriteHostForActivePage() =>
-      tabState.toggleRewriteHostForActivePage();
+  /// Flips the Host-rewrite flag for the active page's origin, syncs the
+  /// running SOCKS5 proxy, persists overrides, and returns the new boolean
+  /// state. Returns `null` (no-op) if the active URL is not a supported
+  /// `http://*.tunn` URL.
+  bool? toggleRewriteHostForActivePage() {
+    final next = tabState.toggleRewriteHostForActivePage();
+    if (next != null) {
+      _syncRewriteHostsToProxy();
+      final storage = _storage;
+      if (storage != null) {
+        unawaited(storage.saveRewriteHosts(tabState.rewriteHostOverrides));
+      }
+    }
+    return next;
+  }
 
   /// Reloads the active tab. A no-op with no tab open.
   Future<void> reload() => tabState.reload();
@@ -315,8 +366,24 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData() => tabState.clearSiteData();
 
-  /// Starts the room's SOCKS5 proxy (once) and records its endpoint.
-  Future<void> ensureProxy() => proxyState.ensureProxy();
+  /// Starts the room's SOCKS5 proxy (once), records its endpoint, and pushes
+  /// the effective Host-rewrite origin set to the running proxy.
+  Future<void> ensureProxy() async {
+    await proxyState.ensureProxy();
+    _syncRewriteHostsToProxy();
+  }
+
+  void _syncRewriteHostsToProxy() {
+    final proxy = _socksProxy;
+    if (_disposed || proxy == null || !proxy.isRunning) {
+      return;
+    }
+    try {
+      proxy.setRewriteHosts(tabState.effectiveRewriteHostOrigins);
+    } catch (_) {
+      // Best-effort sync; the next proxy start or toggle retries.
+    }
+  }
 
   /// Resets cached proxy state back to [BrowserProxyStatus.idle].
   void resetProxy() => proxyState.resetProxy();
@@ -335,7 +402,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// workspace so its WebView survives leaving `TerminalPage`.
   BrowserTab openEphemeralTab({required String url}) {
     final tab = tabState.openEphemeralTab(url: url);
-    unawaited(proxyState.ensureProxy());
+    unawaited(ensureProxy());
     return tab;
   }
 

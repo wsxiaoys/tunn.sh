@@ -199,6 +199,7 @@ void main() {
   late final SocksSyncCoordinator socksSyncCoordinator;
   final browserWorkspace = BrowserWorkspaceController(
     startProxy: () => socksSyncCoordinator.ensureProxy(),
+    socksProxy: socksProxy,
     storage: browserStorage,
     devPreviewViews: devPreviewViewPool,
   );

@@ -16,11 +16,13 @@ class BrowserStorageRepository implements BrowserStorage {
     this._storage, {
     this.maxRecent = defaultBrowserMaxRecent,
     this.maxPersistedTabs = defaultBrowserMaxPersistedTabs,
+    this.maxRewriteHosts = defaultBrowserMaxRewriteHosts,
   });
 
   static const String bookmarksKey = 'tunn.browser_bookmarks.v1';
   static const String recentsKey = 'tunn.browser_recents.v1';
   static const String tabsKey = 'tunn.browser_tabs.v1';
+  static const String rewriteHostsKey = 'tunn.browser_rewrite_host.v1';
 
   final KvStore _storage;
 
@@ -29,6 +31,9 @@ class BrowserStorageRepository implements BrowserStorage {
 
   @override
   final int maxPersistedTabs;
+
+  @override
+  final int maxRewriteHosts;
 
   @override
   Future<List<BrowserBookmark>> loadBookmarks() async {
@@ -97,6 +102,74 @@ class BrowserStorageRepository implements BrowserStorage {
         'activeIndex': _clampIndex(session.activeIndex, urls.length),
       }),
     );
+  }
+
+  @override
+  Future<Map<String, bool>> loadRewriteHosts() async {
+    final decoded = _decodeObject(await _storage.read(rewriteHostsKey));
+    if (decoded == null) {
+      return <String, bool>{};
+    }
+    return _cleanRewriteHosts(decoded);
+  }
+
+  @override
+  Future<void> saveRewriteHosts(Map<String, bool> overrides) {
+    final cleaned = _cleanRewriteHosts(overrides);
+    return _storage.write(rewriteHostsKey, jsonEncode(cleaned));
+  }
+
+  /// Normalizes and caps per-origin Host-rewrite entries to the last
+  /// [maxRewriteHosts] entries (preserving recency / insertion order).
+  Map<String, bool> _cleanRewriteHosts(Map<Object?, Object?> raw) {
+    if (maxRewriteHosts <= 0) {
+      return <String, bool>{};
+    }
+    final cleaned = <String, bool>{};
+    for (final entry in raw.entries) {
+      final rawKey = entry.key;
+      final value = entry.value;
+      if (rawKey is! String || value is! bool) {
+        continue;
+      }
+      final normalized = _normalizeRewriteHostKey(rawKey);
+      if (normalized == null) {
+        continue;
+      }
+      cleaned.remove(normalized);
+      cleaned[normalized] = value;
+    }
+    if (cleaned.length <= maxRewriteHosts) {
+      return cleaned;
+    }
+    final dropCount = cleaned.length - maxRewriteHosts;
+    final entries = cleaned.entries.skip(dropCount);
+    return <String, bool>{
+      for (final entry in entries) entry.key: entry.value,
+    };
+  }
+
+  /// Validates and lowercases a `<host>:<port>` origin key, returning null
+  /// when malformed.
+  static String? _normalizeRewriteHostKey(String raw) {
+    final trimmed = raw.trim().toLowerCase();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    final colon = trimmed.lastIndexOf(':');
+    if (colon <= 0 || colon == trimmed.length - 1) {
+      return null;
+    }
+    final host = trimmed.substring(0, colon);
+    final port = int.tryParse(trimmed.substring(colon + 1));
+    if (host.isEmpty ||
+        host.contains(RegExp(r'\s')) ||
+        port == null ||
+        port < 1 ||
+        port > 65535) {
+      return null;
+    }
+    return '$host:$port';
   }
 
   /// The non-blank string URLs in [raw], capped at [maxPersistedTabs].

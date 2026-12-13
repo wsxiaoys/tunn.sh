@@ -1046,6 +1046,7 @@ class FakeSocksBackend implements TunnSocksBackend {
   final List<String> resets = <String>[];
   final List<String> stoppedAddrs = <String>[];
   final List<String> updatedNodes = <String>[];
+  final List<String> rewriteHostUpdates = <String>[];
 
   @override
   String start({
@@ -1068,6 +1069,12 @@ class FakeSocksBackend implements TunnSocksBackend {
   @override
   String updateNodes(String addr, String nodesJson) {
     updatedNodes.add(nodesJson);
+    return '{"ok":true}';
+  }
+
+  @override
+  String setRewriteHosts(String addr, String originsJson) {
+    rewriteHostUpdates.add(originsJson);
     return '{"ok":true}';
   }
 

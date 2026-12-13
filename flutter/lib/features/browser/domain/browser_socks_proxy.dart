@@ -80,6 +80,10 @@ abstract interface class BrowserSocksProxy {
   /// Replaces the running proxy's node list.
   void updateNodes(List<SocksNode> nodes);
 
+  /// Replaces the running proxy's set of `<host>:<port>` origins whose HTTP
+  /// `Host` header is rewritten to `localhost:<port>`.
+  void setRewriteHosts(List<String> origins);
+
   /// Drops pooled connections and rebinds the listener synchronously.
   TunnSocksEndpoint reset();
 

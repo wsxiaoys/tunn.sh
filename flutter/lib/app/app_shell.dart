@@ -307,6 +307,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _ownedDevPreviewPoolChannel = channel;
           return BrowserWorkspaceController(
             startProxy: () => _socksSyncCoordinator.ensureProxy(),
+            socksProxy: widget.socksProxy,
             storage: widget.browserStorage,
             devPreviewViews: pool,
           );

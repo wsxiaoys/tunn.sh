@@ -11,15 +11,18 @@ class FakeTunnSocksBackend implements TunnSocksBackend {
   FakeTunnSocksBackend(
     this.startReply, {
     this.updateReply = '{"ok":true}',
+    this.setRewriteHostsReply = '{"ok":true}',
     this.resetReply = '{"ok":true}',
   });
 
   final String startReply;
   String updateReply;
+  String setRewriteHostsReply;
   String resetReply;
 
   final starts = <Map<String, String>>[];
   final updates = <Map<String, String>>[];
+  final rewriteHostUpdates = <Map<String, String>>[];
   final resets = <String>[];
   final stops = <String>[];
 
@@ -45,6 +48,12 @@ class FakeTunnSocksBackend implements TunnSocksBackend {
   String updateNodes(String addr, String nodesJson) {
     updates.add({'addr': addr, 'nodesJson': nodesJson});
     return updateReply;
+  }
+
+  @override
+  String setRewriteHosts(String addr, String originsJson) {
+    rewriteHostUpdates.add({'addr': addr, 'originsJson': originsJson});
+    return setRewriteHostsReply;
   }
 
   @override
@@ -223,14 +232,44 @@ void main() {
       );
     });
 
-    test('refuses updateNodes and reset while stopped', () {
+    test('refuses updateNodes, setRewriteHosts, and reset while stopped', () {
       final backend = FakeTunnSocksBackend(_endpointReply);
       final proxy = TunnSocksProxy(backend);
 
       expect(() => proxy.updateNodes(const []), throwsA(isA<AppFailure>()));
+      expect(() => proxy.setRewriteHosts(const []), throwsA(isA<AppFailure>()));
       expect(proxy.reset, throwsA(isA<AppFailure>()));
       expect(backend.updates, isEmpty);
+      expect(backend.rewriteHostUpdates, isEmpty);
       expect(backend.resets, isEmpty);
+    });
+
+    test('setRewriteHosts encodes JSON array and passes running addr', () {
+      final backend = FakeTunnSocksBackend(_endpointReply);
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+
+      proxy.setRewriteHosts(const ['laptop.tunn:5173', 'dev.tunn:3000']);
+
+      expect(backend.rewriteHostUpdates.single['addr'], '127.0.0.1:54321');
+      expect(
+        backend.rewriteHostUpdates.single['originsJson'],
+        '["laptop.tunn:5173","dev.tunn:3000"]',
+      );
+    });
+
+    test('surfaces a setRewriteHosts bridge error', () {
+      final backend = FakeTunnSocksBackend(
+        _endpointReply,
+        setRewriteHostsReply: '{"error":"unknown socks proxy"}',
+      );
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+
+      expect(
+        () => proxy.setRewriteHosts(const ['laptop.tunn:5173']),
+        throwsA(isA<AppFailure>()),
+      );
     });
 
     test('resets the proxy keeping its listener', () {

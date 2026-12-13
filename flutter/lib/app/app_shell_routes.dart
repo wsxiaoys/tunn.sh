@@ -64,6 +64,8 @@ extension _AppShellRoutes on _AppShellState {
         onBookmarkPreview: _toggleBookmarkPreview,
         isPreviewBookmarked: _browserWorkspace.isBookmarked,
         previewBookmarkListenable: _browserWorkspace,
+        resolvePreviewRewriteHost: _browserWorkspace.resolveDevPreviewRewriteHost,
+        onPreviewRewriteHostChanged: _browserWorkspace.setRewriteHostForUrl,
         devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
           workspace: _browserWorkspace,
           socksProxy: widget.socksProxy,

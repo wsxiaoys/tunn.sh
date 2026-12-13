@@ -1,7 +1,12 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
@@ -300,5 +305,123 @@ void main() {
         );
       },
     );
+  });
+
+  group('BrowserWorkspaceController rewrite host persistence & proxy sync', () {
+    test('loadPersisted and ensureProxy sync persisted overrides to Go proxy', () async {
+      final kv = MemoryKvStore();
+      final storage = BrowserStorageRepository(kv);
+      await storage.saveRewriteHosts({
+        'laptop.tunn:5173': true,
+        'gpu.tunn:3000': false,
+      });
+
+      final backend = FakeSocksBackend();
+      final proxy = TunnSocksProxy(backend);
+      final workspace = BrowserWorkspaceController(
+        startProxy: () async =>
+            proxy.start(relay: 'tunn.sh', user: 'u', keyPem: 'k'),
+        socksProxy: proxy,
+        storage: storage,
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(workspace.dispose);
+
+      // Load before proxy starts -> hydrated in memory, no proxy call yet.
+      await workspace.loadPersisted();
+      expect(workspace.rewriteHostEnabledForUrl('http://laptop.tunn:5173/a'), isTrue);
+      expect(workspace.rewriteHostEnabledForUrl('http://gpu.tunn:3000/b'), isFalse);
+      expect(backend.rewriteHostUpdates, isEmpty);
+
+      // ensureProxy starts proxy and immediately pushes effective enabled origins.
+      await workspace.ensureProxy();
+      expect(backend.rewriteHostUpdates, hasLength(1));
+      expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
+    });
+
+    test('loadPersisted pushes hydrated overrides if proxy is already running', () async {
+      final kv = MemoryKvStore();
+      final storage = BrowserStorageRepository(kv);
+      await storage.saveRewriteHosts({'dev.tunn:8080': true});
+
+      final backend = FakeSocksBackend();
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'k');
+      final workspace = BrowserWorkspaceController(
+        startProxy: () async => proxy.endpoint!,
+        socksProxy: proxy,
+        storage: storage,
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(workspace.dispose);
+
+      await workspace.loadPersisted();
+      expect(backend.rewriteHostUpdates, hasLength(1));
+      expect(jsonDecode(backend.rewriteHostUpdates.last), ['dev.tunn:8080']);
+    });
+
+    test('Browser and Dev Preview share explicit overrides, sync proxy, and persist', () async {
+      final kv = MemoryKvStore();
+      final storage = BrowserStorageRepository(kv);
+      final backend = FakeSocksBackend();
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'k');
+
+      final workspace = BrowserWorkspaceController(
+        startProxy: () async => proxy.endpoint!,
+        socksProxy: proxy,
+        storage: storage,
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(workspace.dispose);
+
+      // Dev Preview defaults to ON for http://*.tunn and syncs to proxy.
+      expect(
+        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/app'),
+        isTrue,
+      );
+      expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
+      // HTTPS is unsupported -> false.
+      expect(
+        workspace.resolveDevPreviewRewriteHost('https://laptop.tunn:5173/app'),
+        isFalse,
+      );
+
+      // Explicit override from Dev Preview turns it OFF -> removes from proxy & persists.
+      expect(
+        workspace.setRewriteHostForUrl('http://laptop.tunn:5173/app', false),
+        isFalse,
+      );
+      expect(jsonDecode(backend.rewriteHostUpdates.last), isEmpty);
+      expect(
+        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/other'),
+        isFalse,
+      );
+
+      // Browser tab sees the same explicit override (OFF), toggling turns it ON & persists.
+      workspace.newTab(url: 'http://laptop.tunn:5173/home');
+      expect(workspace.activeRewriteHost, isFalse);
+      expect(workspace.toggleRewriteHostForActivePage(), isTrue);
+      expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
+      expect(
+        workspace.resolveDevPreviewRewriteHost('http://laptop.tunn:5173/app'),
+        isTrue,
+      );
+
+      // Wait a microtask for unawaited saveRewriteHosts, then verify persistence in a fresh workspace.
+      await Future<void>.delayed(Duration.zero);
+      final restored = BrowserWorkspaceController(
+        startProxy: () async => proxy.endpoint!,
+        socksProxy: proxy,
+        storage: storage,
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(restored.dispose);
+      await restored.loadPersisted();
+      expect(
+        restored.rewriteHostEnabledForUrl('http://laptop.tunn:5173/'),
+        isTrue,
+      );
+    });
   });
 }

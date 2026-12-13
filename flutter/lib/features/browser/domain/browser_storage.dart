@@ -4,6 +4,9 @@ const int defaultBrowserMaxRecent = 20;
 /// How many open Browser tabs the workspace restores on the next launch.
 const int defaultBrowserMaxPersistedTabs = 10;
 
+/// How many per-origin Host-rewrite overrides the Browser persists.
+const int defaultBrowserMaxRewriteHosts = 64;
+
 /// The open Browser tabs — the tab URLs in order plus the index of the tab
 /// that was active — kept across app restarts.
 ///
@@ -161,6 +164,10 @@ abstract interface class BrowserStorage {
   /// The most open tabs kept; later tabs are dropped.
   int get maxPersistedTabs;
 
+  /// The most per-origin Host-rewrite overrides kept; oldest entries are
+  /// dropped.
+  int get maxRewriteHosts;
+
   /// The stored bookmarks, newest first, de-duplicated by URL.
   Future<List<BrowserBookmark>> loadBookmarks();
 
@@ -177,4 +184,11 @@ abstract interface class BrowserStorage {
 
   /// Saves the open [session].
   Future<void> saveTabSession(BrowserTabSession session);
+
+  /// The stored per-origin Host-rewrite overrides (`"<host>:<port>" -> bool`),
+  /// ordered from oldest to most recently updated.
+  Future<Map<String, bool>> loadRewriteHosts();
+
+  /// Saves the per-origin Host-rewrite [overrides].
+  Future<void> saveRewriteHosts(Map<String, bool> overrides);
 }
