@@ -147,7 +147,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
   final TextEditingController _dirController = TextEditingController();
   final FocusNode _dirFocusNode = FocusNode();
   bool _editingDir = false;
-  bool _userEditedDir = false;
+  bool _annotating = false;
   bool _uploading = false;
 
   @override
@@ -164,6 +164,62 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
       _selectedNode,
       preferred: widget.initialHarness,
     );
+  }
+
+  @override
+  void didUpdateWidget(covariant ShareToAgentSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.nodes != widget.nodes) {
+      _reconcileNodes(widget.nodes);
+    }
+  }
+
+  void _reconcileNodes(List<ShareToAgentNodeOption> nodes) {
+    final previousNode = _selectedNode;
+    ShareToAgentNodeOption? matched;
+    if (previousNode != null) {
+      for (final candidate in nodes) {
+        if (candidate.name == previousNode.name && candidate.isOnline) {
+          matched = candidate;
+          break;
+        }
+      }
+    }
+    final nextNode = matched ?? selectDefaultShareNode(nodes);
+    final nextHarness = _resolveHarnessForNode(
+      nextNode,
+      preferred: _selectedHarness.isNotEmpty
+          ? _selectedHarness
+          : widget.initialHarness,
+    );
+
+    if (nextNode == null || !nextNode.supportsCwd) {
+      if (_editingDir) {
+        _dirFocusNode.unfocus();
+        _editingDir = false;
+      }
+      _dirController.text = '';
+    } else if (previousNode != null && nextNode.name != previousNode.name) {
+      if (_editingDir) {
+        _dirFocusNode.unfocus();
+        _editingDir = false;
+      }
+      final expandedPrevDir = expandTildePath(
+        _dirController.text,
+        previousNode.home,
+      );
+      final dirValidForNewNode =
+          expandedPrevDir.isNotEmpty &&
+          nextNode.recentDirs.contains(expandedPrevDir);
+      _dirController.text = dirValidForNewNode
+          ? (nextNode.home != null
+                ? tildePath(expandedPrevDir, nextNode.home!)
+                : expandedPrevDir)
+          : '';
+    }
+
+    _selectedNode = nextNode;
+    _selectedHarness = nextHarness;
   }
 
   @override
@@ -201,7 +257,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
     if (available.isEmpty) {
       return '';
     }
-    final candidate = preferred?.trim() ?? '';
+    final candidate = preferred?.trim().toLowerCase() ?? '';
     if (candidate.isNotEmpty && available.contains(candidate)) {
       return candidate;
     }
@@ -233,12 +289,12 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
     setState(() {
       _selectedNode = node;
       _selectedHarness = nextHarness;
-      if (!node.supportsCwd || (!_userEditedDir && !dirValidForNewNode)) {
+      if (!node.supportsCwd || !dirValidForNewNode) {
         _dirController.text = '';
-        _userEditedDir = false;
-      } else if (_userEditedDir && !dirValidForNewNode) {
-        _dirController.text = '';
-        _userEditedDir = false;
+      } else {
+        _dirController.text = node.home != null
+            ? tildePath(expandedPrevDir, node.home!)
+            : expandedPrevDir;
       }
     });
   }
@@ -265,7 +321,6 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
     }
     setState(() {
       _editingDir = false;
-      _userEditedDir = false;
       _dirController.text = node?.home != null
           ? tildePath(normalizeFolderPath(dir), node!.home!)
           : dir;
@@ -273,20 +328,27 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
   }
 
   Future<void> _annotateAttachment(ShareToAgentAttachment attachment) async {
-    if (_uploading || !attachment.isImage) {
+    if (_uploading || _annotating || !attachment.isImage) {
       return;
     }
     if (widget.onAnnotateAttachment != null) {
-      final updated = await widget.onAnnotateAttachment!(attachment);
-      if (!mounted || updated == null) {
-        return;
-      }
-      setState(() {
-        final index = _attachments.indexWhere((a) => a.id == attachment.id);
-        if (index != -1) {
-          _attachments[index] = updated;
+      setState(() => _annotating = true);
+      try {
+        final updated = await widget.onAnnotateAttachment!(attachment);
+        if (!mounted || _uploading || updated == null) {
+          return;
         }
-      });
+        setState(() {
+          final index = _attachments.indexWhere((a) => a.id == attachment.id);
+          if (index != -1) {
+            _attachments[index] = updated;
+          }
+        });
+      } finally {
+        if (mounted) {
+          setState(() => _annotating = false);
+        }
+      }
       return;
     }
     setState(() {
@@ -300,7 +362,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
   }
 
   void _removeAttachment(String id) {
-    if (_uploading) {
+    if (_uploading || _annotating) {
       return;
     }
     setState(() {
@@ -313,6 +375,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
 
   bool get _canSubmit =>
       !_uploading &&
+      !_annotating &&
       _selectedNode != null &&
       _selectedNode!.isOnline &&
       _selectedHarness.isNotEmpty &&
@@ -378,12 +441,13 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
     final node = _selectedNode;
     final harnesses = node?.codingAgentHarnesses ?? const <String>[];
     final selectedLabel = shareToAgentHarnessLabel(_selectedHarness);
+    final now = widget.clock();
     final uploadDirDisplay =
-        node?.uploadDestinationDisplay(widget.clock()) ??
+        node?.uploadDestinationDisplay(now) ??
         const ShareToAgentNodeOption(
           name: '',
           isOnline: false,
-        ).uploadDestinationDisplay(widget.clock());
+        ).uploadDestinationDisplay(now);
 
     final recentDirs = node?.recentDirs ?? const <String>[];
     final recentLabels = disambiguatedFolderLabels(
@@ -438,169 +502,189 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (widget.nodes.isNotEmpty) ...[
-                  _SectionLabel(label: 'Node', color: muted),
-                  const SizedBox(height: 6),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (var i = 0; i < widget.nodes.length; i += 1) ...[
-                          if (i > 0) const SizedBox(width: 8),
-                          _NodeChip(
-                            key: shareToAgentNodeKey(widget.nodes[i].name),
-                            node: widget.nodes[i],
-                            selected:
-                                node != null &&
-                                node.name == widget.nodes[i].name,
-                            palette: palette,
-                            brightness: brightness,
-                            onTap: widget.nodes[i].isOnline && !_uploading
-                                ? () => _selectNode(widget.nodes[i])
-                                : null,
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ],
-                if (node == null) ...[
-                  if (widget.nodes.isNotEmpty) const SizedBox(height: 10),
-                  _NoOnlineNodesBanner(
-                    foreground: foreground,
-                    muted: muted,
-                    hairline: hairline,
-                    panelElevated: panelElevated,
-                  ),
-                ],
-                if (_attachments.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (var i = 0; i < _attachments.length; i += 1) ...[
-                          if (i > 0) const SizedBox(width: 8),
-                          _AttachmentCard(
-                            key: shareToAgentAttachmentKey(_attachments[i].id),
-                            attachment: _attachments[i],
-                            foreground: foreground,
-                            muted: muted,
-                            hairline: hairline,
-                            panelElevated: panelElevated,
-                            accent: accent,
-                            disabled: _uploading,
-                            onAnnotate: _attachments[i].isImage
-                                ? () => _annotateAttachment(_attachments[i])
-                                : null,
-                            onRemove: () =>
-                                _removeAttachment(_attachments[i].id),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Row(
-                    key: shareToAgentUploadHintKey,
+                AnimatedOpacity(
+                  opacity: _uploading ? 0.55 : 1.0,
+                  duration: const Duration(milliseconds: 150),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Icon(Icons.upload_outlined, size: 13, color: muted),
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          'Uploads to $uploadDirDisplay',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: muted,
-                            fontSize: 11,
-                            fontFamily: kMonospaceFontFamily,
-                            fontFamilyFallback: kMonospaceFontFallback,
+                      if (widget.nodes.isNotEmpty) ...[
+                        _SectionLabel(label: 'Node', color: muted),
+                        const SizedBox(height: 6),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (var i = 0; i < widget.nodes.length; i += 1) ...[
+                                if (i > 0) const SizedBox(width: 8),
+                                _NodeChip(
+                                  key: shareToAgentNodeKey(widget.nodes[i].name),
+                                  node: widget.nodes[i],
+                                  selected:
+                                      node != null &&
+                                      node.name == widget.nodes[i].name,
+                                  palette: palette,
+                                  brightness: brightness,
+                                  onTap: widget.nodes[i].isOnline && !_uploading
+                                      ? () => _selectNode(widget.nodes[i])
+                                      : null,
+                                ),
+                              ],
+                            ],
                           ),
                         ),
+                      ],
+                      if (node == null) ...[
+                        if (widget.nodes.isNotEmpty) const SizedBox(height: 10),
+                        _NoOnlineNodesBanner(
+                          foreground: foreground,
+                          muted: muted,
+                          hairline: hairline,
+                          panelElevated: panelElevated,
+                        ),
+                      ],
+                      if (_attachments.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (var i = 0; i < _attachments.length; i += 1) ...[
+                                if (i > 0) const SizedBox(width: 8),
+                                _AttachmentCard(
+                                  key: shareToAgentAttachmentKey(
+                                    _attachments[i].id,
+                                  ),
+                                  attachment: _attachments[i],
+                                  foreground: foreground,
+                                  muted: muted,
+                                  hairline: hairline,
+                                  panelElevated: panelElevated,
+                                  accent: accent,
+                                  disabled: _uploading || _annotating,
+                                  onAnnotate: _attachments[i].isImage
+                                      ? () =>
+                                            _annotateAttachment(_attachments[i])
+                                      : null,
+                                  onRemove: () =>
+                                      _removeAttachment(_attachments[i].id),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          key: shareToAgentUploadHintKey,
+                          children: [
+                            Icon(Icons.upload_outlined, size: 13, color: muted),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                'Uploads to $uploadDirDisplay',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: muted,
+                                  fontSize: 11,
+                                  fontFamily: kMonospaceFontFamily,
+                                  fontFamilyFallback: kMonospaceFontFallback,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                      if (node != null && harnesses.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        _SectionLabel(label: 'Agent', color: muted),
+                        const SizedBox(height: 6),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (var i = 0; i < harnesses.length; i += 1) ...[
+                                if (i > 0) const SizedBox(width: 8),
+                                _ShareChoiceChip(
+                                  key: shareToAgentHarnessKey(harnesses[i]),
+                                  leading: AgentHarnessIcon(
+                                    harness: harnesses[i],
+                                    size: 15,
+                                    color: _selectedHarness == harnesses[i]
+                                        ? foreground
+                                        : muted,
+                                  ),
+                                  label: shareToAgentHarnessLabel(harnesses[i]),
+                                  selected: _selectedHarness == harnesses[i],
+                                  palette: palette,
+                                  brightness: brightness,
+                                  onTap: _uploading
+                                      ? null
+                                      : () => setState(
+                                          () => _selectedHarness = harnesses[i],
+                                        ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                      if (node != null && node.supportsCwd) ...[
+                        const SizedBox(height: 12),
+                        _buildCompactDirectoryPill(
+                          node: node,
+                          foreground: foreground,
+                          muted: muted,
+                          hairline: hairline,
+                          panelElevated: panelElevated,
+                          hasDirText: hasDirText,
+                          dirDisplayText: dirDisplayText,
+                        ),
+                        if (recentDirs.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                for (
+                                  var i = 0;
+                                  i < recentDirs.length;
+                                  i += 1
+                                ) ...[
+                                  if (i > 0) const SizedBox(width: 6),
+                                  _ShareChoiceChip(
+                                    key: shareToAgentRecentDirKey(
+                                      recentDirs[i],
+                                    ),
+                                    label:
+                                        recentLabels[recentDirs[i]] ??
+                                        baseName(recentDirs[i]),
+                                    selected:
+                                        currentExpandedDir == recentDirs[i],
+                                    compact: true,
+                                    palette: palette,
+                                    brightness: brightness,
+                                    onTap: _uploading
+                                        ? null
+                                        : () => _selectRecentDir(recentDirs[i]),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                      const SizedBox(height: 12),
+                      _buildPromptField(
+                        selectedLabel: selectedLabel,
+                        foreground: foreground,
+                        muted: muted,
+                        hairline: hairline,
+                        panelElevated: panelElevated,
                       ),
                     ],
                   ),
-                ],
-                if (node != null && harnesses.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  _SectionLabel(label: 'Agent', color: muted),
-                  const SizedBox(height: 6),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (var i = 0; i < harnesses.length; i += 1) ...[
-                          if (i > 0) const SizedBox(width: 8),
-                          _ShareChoiceChip(
-                            key: shareToAgentHarnessKey(harnesses[i]),
-                            leading: AgentHarnessIcon(
-                              harness: harnesses[i],
-                              size: 15,
-                              color: _selectedHarness == harnesses[i]
-                                  ? foreground
-                                  : muted,
-                            ),
-                            label: shareToAgentHarnessLabel(harnesses[i]),
-                            selected: _selectedHarness == harnesses[i],
-                            palette: palette,
-                            brightness: brightness,
-                            onTap: _uploading
-                                ? null
-                                : () => setState(
-                                    () => _selectedHarness = harnesses[i],
-                                  ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ],
-                if (node != null && node.supportsCwd) ...[
-                  const SizedBox(height: 12),
-                  _buildCompactDirectoryPill(
-                    node: node,
-                    foreground: foreground,
-                    muted: muted,
-                    hairline: hairline,
-                    panelElevated: panelElevated,
-                    hasDirText: hasDirText,
-                    dirDisplayText: dirDisplayText,
-                  ),
-                  if (recentDirs.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (var i = 0; i < recentDirs.length; i += 1) ...[
-                            if (i > 0) const SizedBox(width: 6),
-                            _ShareChoiceChip(
-                              key: shareToAgentRecentDirKey(recentDirs[i]),
-                              label:
-                                  recentLabels[recentDirs[i]] ??
-                                  baseName(recentDirs[i]),
-                              selected: currentExpandedDir == recentDirs[i],
-                              compact: true,
-                              palette: palette,
-                              brightness: brightness,
-                              onTap: _uploading
-                                  ? null
-                                  : () => _selectRecentDir(recentDirs[i]),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
-                const SizedBox(height: 12),
-                _buildPromptField(
-                  selectedLabel: selectedLabel,
-                  foreground: foreground,
-                  muted: muted,
-                  hairline: hairline,
-                  panelElevated: panelElevated,
                 ),
                 if (_uploading) ...[
                   const SizedBox(height: 12),
@@ -736,7 +820,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
                   focusNode: _dirFocusNode,
                   controller: _dirController,
                   enabled: !_uploading,
-                  onChanged: (_) => setState(() => _userEditedDir = true),
+                  onChanged: (_) => setState(() {}),
                   textInputAction: TextInputAction.done,
                   onSubmitted: (_) {
                     _dirFocusNode.unfocus();
@@ -1185,13 +1269,25 @@ class _UploadingBanner extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            'Uploading $count $fileWord to $uploadDirDisplay…',
+            'Uploading $count $fileWord…',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
               color: foreground,
               fontSize: 12,
               fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            uploadDirDisplay,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: muted,
+              fontSize: 11,
+              fontFamily: kMonospaceFontFamily,
+              fontFamilyFallback: kMonospaceFontFallback,
             ),
           ),
           const SizedBox(height: 8),

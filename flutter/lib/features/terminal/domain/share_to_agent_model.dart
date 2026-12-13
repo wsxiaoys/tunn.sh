@@ -128,13 +128,14 @@ class ShareToAgentNodeOption {
   /// `RoomTarget.uploadDirectory`).
   final String? uploadDirectory;
 
-  /// Coding-agent harnesses available on this node (strictly excluding Shell).
-  /// Falls back to [defaultShareToAgentHarnesses] when none are reported.
+  /// Coding-agent harnesses available on this node (strictly excluding Shell),
+  /// deduplicated case-insensitively. Falls back to
+  /// [defaultShareToAgentHarnesses] when none are reported.
   List<String> get codingAgentHarnesses {
     final filtered = <String>[];
     final seen = <String>{};
     for (final raw in harnesses) {
-      final id = raw.trim();
+      final id = raw.trim().toLowerCase();
       if (id.isEmpty || !seen.add(id)) {
         continue;
       }
