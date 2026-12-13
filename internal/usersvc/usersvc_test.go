@@ -95,7 +95,7 @@ const wantLaunchdWeb = `<?xml version="1.0" encoding="UTF-8"?>
 `
 
 // nodeSpec / webSpec are the two services the tree installs: the node daemon
-// (`tunn connect`) and the caller web proxy (`tunn web on`).
+// (`tunn connect`) and the device runtime (`tunn up`).
 func nodeSpec() Spec {
 	return Spec{
 		Description: "tunn (tunn.sh node)",
@@ -358,7 +358,7 @@ func TestInstallSystemdUnchangedKeptInPlace(t *testing.T) {
 }
 
 // Without KeepUnchanged an identical unit is still rewritten and re-enabled,
-// which is the `tunn web on` contract.
+// which is the `tunn up` contract.
 func TestInstallSystemdUnchangedRewritten(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()

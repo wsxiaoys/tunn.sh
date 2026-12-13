@@ -1,6 +1,6 @@
 // Package usersvc renders and (un)installs the user-level service a tunn.sh
 // binary runs under: a `systemd --user` unit on Linux and a launchd LaunchAgent
-// on macOS. Both `tunn connect` (internal/node) and `tunn web on` (cmd/tunn)
+// on macOS. Both `tunn connect` (internal/node) and `tunn up` (cmd/tunn)
 // install one, and they used to carry a private copy of every path, renderer
 // and service-manager verb below.
 //
@@ -56,7 +56,7 @@ type Spec struct {
 	// service process on stop/restart (systemd KillMode=process, launchd
 	// AbandonProcessGroup=true) so user muxers (rex, tmux, zellij, hc) and
 	// background processes spawned via SSH survive node restarts. False by
-	// default so services like tunn-web retain full process-group teardown.
+	// default so the device service retains full process-group teardown.
 	KeepChildren bool
 }
 
@@ -70,7 +70,7 @@ type Options struct {
 	// KeepUnchanged leaves an already installed, byte-identical unit in place:
 	// nothing is written and no service-manager verb runs. `tunn connect` sets
 	// it, so the advertised re-install (`ssh tunn.sh connect | sh`) cannot cycle
-	// a node that is serving the session running it. `tunn web on` clears it:
+	// a node that is serving the session running it. `tunn up` clears it:
 	// re-running it is meant to rewrite the unit and re-assert the service
 	// state.
 	KeepUnchanged bool
