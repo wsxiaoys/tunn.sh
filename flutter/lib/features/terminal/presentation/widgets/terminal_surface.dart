@@ -444,6 +444,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
                 return defaultItems;
               }
               return <ContextMenuButtonItem>[
+                ...defaultItems,
                 ContextMenuButtonItem(
                   label: 'Comment',
                   onPressed: () {
@@ -451,7 +452,6 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
                     widget.onCommentSelection!(quote);
                   },
                 ),
-                ...defaultItems,
               ];
             },
       theme: appTheme.toVtTheme(),
