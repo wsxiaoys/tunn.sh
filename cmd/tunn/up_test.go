@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -24,9 +25,12 @@ import (
 	"unicode/utf16"
 
 	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
+	"tunn.sh/internal/webproxy"
 )
 
 // saveUpSeams restores every up test seam on cleanup, so a test can swap the
@@ -346,7 +350,7 @@ func TestDownRestoresPACAndUninstallsLinux(t *testing.T) {
 	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveUpState(upStatePath(), upState{Port: 22879, WebEnabled: true}); err != nil {
+	if err := saveUpState(upStatePath(), upState{Port: 22879}); err != nil {
 		t.Fatal(err)
 	}
 	upRestorePAC = func(path string) ([]string, []string, error) {
@@ -387,7 +391,7 @@ func TestDownDarwin(t *testing.T) {
 	if err := os.WriteFile(plistPath, []byte("<plist/>\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveUpState(upStatePath(), upState{Port: 22879, WebEnabled: true}); err != nil {
+	if err := saveUpState(upStatePath(), upState{Port: 22879}); err != nil {
 		t.Fatal(err)
 	}
 	upRestorePAC = func(string) ([]string, []string, error) {
@@ -529,10 +533,16 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	addr, cancel, done, signalStarts := startTestUpServer(t, true)
 	baseURL := "http://" + addr
 
-	// 1. Starts with web_enabled=false and up.json persisted.
+	// 1. Starts with web.enabled=false in prefs.json and port-only up.json persisted.
 	st, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok || st.WebEnabled {
-		t.Fatalf("initial up.json = (%+v, %v, %v), want web_enabled=false", st, ok, err)
+	if err != nil || !ok || st.Port <= 0 {
+		t.Fatalf("initial up.json = (%+v, %v, %v), want valid port", st, ok, err)
+	}
+	if rawUp, err := os.ReadFile(upStatePath()); err == nil && strings.Contains(string(rawUp), "web_enabled") {
+		t.Fatalf("up.json must not contain web_enabled: %s", rawUp)
+	}
+	if p, err := prefs.Load(env.DataDir()); err != nil || p.Web.Enabled {
+		t.Fatalf("initial prefs.json = (%+v, %v), want web.enabled=false", p, err)
 	}
 	if applied.Load() != 0 {
 		t.Fatalf("ApplyPAC called %d times on first run, want 0", applied.Load())
@@ -593,9 +603,8 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	if !onResp.Enabled || onResp.PACState != "active" || applied.Load() != 1 {
 		t.Fatalf("toggle on resp = %+v, applied = %d", onResp, applied.Load())
 	}
-	st, ok, _ = loadUpState(upStatePath())
-	if !ok || !st.WebEnabled {
-		t.Fatalf("up.json after enable = %+v, want web_enabled=true", st)
+	if p, err := prefs.Load(env.DataDir()); err != nil || !p.Web.Enabled {
+		t.Fatalf("prefs.json after enable = (%+v, %v), want web.enabled=true", p, err)
 	}
 
 	// While ON, a *.tunn proxy request is no longer rejected with 403 (with a
@@ -741,10 +750,9 @@ func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 		t.Fatal("status web_enabled = true after failed enable, want false")
 	}
 
-	// up.json still has web_enabled=false.
-	st, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok || st.WebEnabled {
-		t.Fatalf("up.json after failed enable = (%+v, %v, %v), want WebEnabled=false", st, ok, err)
+	// prefs.json still has web.enabled=false.
+	if p, err := prefs.Load(env.DataDir()); err != nil || p.Web.Enabled {
+		t.Fatalf("prefs.json after failed enable = (%+v, %v), want web.enabled=false", p, err)
 	}
 
 	// Proxy still rejects *.tunn forwarding (403).
@@ -794,10 +802,9 @@ func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 			rep.Device.WebEnabled, rep.Device.PACState)
 	}
 
-	// up.json still has web_enabled=true.
-	st, ok, err = loadUpState(upStatePath())
-	if err != nil || !ok || !st.WebEnabled {
-		t.Fatalf("up.json after failed disable = (%+v, %v, %v), want WebEnabled=true", st, ok, err)
+	// prefs.json still has web.enabled=true.
+	if p, err := prefs.Load(env.DataDir()); err != nil || !p.Web.Enabled {
+		t.Fatalf("prefs.json after failed disable = (%+v, %v), want web.enabled=true", p, err)
 	}
 
 	// Proxy still accepts forwarding (not 403; fails dialing box.tunn with 502).
@@ -1336,3 +1343,229 @@ func TestUpDaemonLogFlag(t *testing.T) {
 		t.Errorf("log file missing error line: %q", string(data))
 	}
 }
+
+func TestUpRewriteAPIAndPersistence(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	upApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
+		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
+	}
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	upLoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
+
+	// Seed non-web prefs to ensure /v1/web and /v1/web/rewrite preserve them.
+	seed := prefs.Prefs{
+		SSHConfig:  false,
+		Skill:      true,
+		AutoUpdate: false,
+		SSH443:     true,
+		Web: prefs.WebPrefs{
+			Enabled: false,
+			Rewrite: map[string]bool{
+				"laptop.tunn:5173": true,
+			},
+		},
+	}
+	if err := prefs.Save(env.DataDir(), seed); err != nil {
+		t.Fatal(err)
+	}
+
+	addr, _, _, _ := startTestUpServer(t, false)
+	baseURL := "http://" + addr
+
+	// 1. Initial GET /v1/status reflects persisted rewrite rules.
+	getStatus := func() statusReport {
+		t.Helper()
+		resp, err := http.Get(baseURL + "/v1/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var rep statusReport
+		if err := json.NewDecoder(resp.Body).Decode(&rep); err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	rep := getStatus()
+	if !reflect.DeepEqual(rep.Device.Rewrite, map[string]bool{"laptop.tunn:5173": true}) {
+		t.Fatalf("initial status rewrite = %v, want {laptop.tunn:5173: true}", rep.Device.Rewrite)
+	}
+
+	// 2. CSRF / cross-site POST to /v1/web/rewrite is rejected with 403.
+	csrfReq, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/web/rewrite", strings.NewReader(`{"default":true}`))
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site POST /v1/web/rewrite status = %d, want 403", csrfResp.StatusCode)
+	}
+
+	// 3. Invalid origin returns 400.
+	postRewrite := func(body string) (*http.Response, webRewriteResp) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/web/rewrite", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out webRewriteResp
+		if r.StatusCode == http.StatusOK {
+			_ = json.NewDecoder(r.Body).Decode(&out)
+		}
+		return r, out
+	}
+	badResp, _ := postRewrite(`{"origin":"example.com:80","enabled":true}`)
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid origin status = %d, want 400", badResp.StatusCode)
+	}
+
+	// 4. Enable wildcard default + add explicit false override + remove previous origin.
+	r, out := postRewrite(`{"default":true,"origin":"Dev.TUNN:3000","enabled":false}`)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/web/rewrite status = %d, want 200", r.StatusCode)
+	}
+	wantRules := map[string]bool{
+		"*":                true,
+		"laptop.tunn:5173": true,
+		"dev.tunn:3000":    false,
+	}
+	if !reflect.DeepEqual(out.Rewrite, wantRules) {
+		t.Fatalf("rewrite resp = %v, want %v", out.Rewrite, wantRules)
+	}
+
+	r, out = postRewrite(`{"origin":"laptop.tunn:5173","remove":true}`)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("remove origin status = %d, want 200", r.StatusCode)
+	}
+	wantRules = map[string]bool{
+		"*":             true,
+		"dev.tunn:3000": false,
+	}
+	if !reflect.DeepEqual(out.Rewrite, wantRules) {
+		t.Fatalf("after remove = %v, want %v", out.Rewrite, wantRules)
+	}
+
+	// 5. Verify prefs.json persisted rewrite rules and preserved SSHConfig/Skill/AutoUpdate/SSH443.
+	loaded, err := prefs.Load(env.DataDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.SSHConfig != false || loaded.Skill != true || loaded.AutoUpdate != false || loaded.SSH443 != true {
+		t.Fatalf("non-web prefs clobbered: %+v", loaded)
+	}
+	if !reflect.DeepEqual(loaded.Web.Rewrite, wantRules) {
+		t.Fatalf("persisted Web.Rewrite = %v, want %v", loaded.Web.Rewrite, wantRules)
+	}
+
+	// 6. localDeviceStatus reads WebEnabled and Rewrite from prefs.json when daemon is not running.
+	ds := localDeviceStatus()
+	if !reflect.DeepEqual(ds.Rewrite, wantRules) {
+		t.Fatalf("localDeviceStatus.Rewrite = %v, want %v", ds.Rewrite, wantRules)
+	}
+}
+
+func TestUpRewritePromptAndOpenRedirectValidation(t *testing.T) {
+	statusEnv(t)
+
+	rt := &upRuntime{
+		addr:    "127.0.0.1:22879",
+		port:    22879,
+		prompts: make(map[string]rewritePrompt),
+	}
+
+	// Open-redirect / non-.tunn / https / userinfo URLs must be rejected.
+	for _, badURL := range []string{
+		"https://laptop.tunn:5173/",
+		"http://evil.com/",
+		"http://user:pass@laptop.tunn:5173/",
+		"javascript:alert(1)",
+		"http://a.b.tunn:5173/",
+		"",
+	} {
+		if got := rt.recordRewritePrompt(webproxy.HostRejection{
+			Origin: "laptop.tunn:5173",
+			URL:    badURL,
+			Status: 403,
+		}); got != "" {
+			t.Errorf("recordRewritePrompt(%q) = %q, want empty", badURL, got)
+		}
+	}
+
+	// Valid http://<node>.tunn:<port>/... URL creates a short-lived prompt.
+	promptURL := rt.recordRewritePrompt(webproxy.HostRejection{
+		Origin:  "laptop.tunn:5173",
+		URL:     "http://laptop.tunn:5173/dashboard?tab=1",
+		Status:  403,
+		Snippet: "Blocked request. This host is not allowed.",
+	})
+	if !strings.HasPrefix(promptURL, "http://127.0.0.1:22879/?rewrite_prompt=") {
+		t.Fatalf("promptURL = %q, want panel redirect with rewrite_prompt", promptURL)
+	}
+	u, err := url.Parse(promptURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := u.Query().Get("rewrite_prompt")
+
+	// Start mux via httptest to verify GET /v1/web/rewrite-prompt.
+	mux := rt.buildMux()
+	srv := localSecurityMiddleware(22879, mux)
+
+	rec := &responseCapture{header: make(http.Header)}
+	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/web/rewrite-prompt?id="+id, nil)
+	req.Host = "127.0.0.1:22879"
+	srv.ServeHTTP(rec, req)
+	if rec.code != http.StatusOK {
+		t.Fatalf("GET /v1/web/rewrite-prompt status = %d, want 200 (body=%s)", rec.code, rec.body.String())
+	}
+	var got rewritePrompt
+	if err := json.NewDecoder(&rec.body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Origin != "laptop.tunn:5173" || got.URL != "http://laptop.tunn:5173/dashboard?tab=1" || got.Status != 403 {
+		t.Fatalf("prompt = %+v", got)
+	}
+
+	// Unknown ID returns 404.
+	rec404 := &responseCapture{header: make(http.Header)}
+	req404, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:22879/v1/web/rewrite-prompt?id=nonexistent", nil)
+	req404.Host = "127.0.0.1:22879"
+	srv.ServeHTTP(rec404, req404)
+	if rec404.code != http.StatusNotFound {
+		t.Fatalf("unknown prompt status = %d, want 404", rec404.code)
+	}
+
+	// Expired prompt returns 404.
+	rt.promptMu.Lock()
+	p := rt.prompts[id]
+	p.createdAt = time.Now().Add(-rewritePromptTTL - time.Second)
+	rt.prompts[id] = p
+	rt.promptMu.Unlock()
+
+	recExp := &responseCapture{header: make(http.Header)}
+	srv.ServeHTTP(recExp, req)
+	if recExp.code != http.StatusNotFound {
+		t.Fatalf("expired prompt status = %d, want 404", recExp.code)
+	}
+}
+
+type responseCapture struct {
+	header http.Header
+	code   int
+	body   bytes.Buffer
+}
+
+func (r *responseCapture) Header() http.Header         { return r.header }
+func (r *responseCapture) WriteHeader(statusCode int)  { r.code = statusCode }
+func (r *responseCapture) Write(b []byte) (int, error) { return r.body.Write(b) }

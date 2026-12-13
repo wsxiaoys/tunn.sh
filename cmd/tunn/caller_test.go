@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -110,13 +111,13 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 		t.Fatalf("skill not installed: %v", err)
 	}
 	saved, err := prefs.Load(dataDir)
-	if err != nil || saved != prefs.Default() {
+	if err != nil || !reflect.DeepEqual(saved, prefs.Default()) {
 		t.Fatalf("saved prefs = %+v, err=%v", saved, err)
 	}
 
 	// Second run: uncheck everything -> removes ssh config & skill, saves all false.
 	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
-		if initial != prefs.Default() {
+		if !reflect.DeepEqual(initial, prefs.Default()) {
 			t.Errorf("re-run initial = %+v, want Default()", initial)
 		}
 		return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}, true, false, nil
@@ -141,7 +142,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 		t.Errorf("skill dir still exists: %v", err)
 	}
 	saved, _ = prefs.Load(dataDir)
-	if saved != (prefs.Prefs{}) {
+	if !reflect.DeepEqual(saved, prefs.Prefs{}) {
 		t.Fatalf("saved prefs after uncheck = %+v, want all false", saved)
 	}
 

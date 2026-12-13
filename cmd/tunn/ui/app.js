@@ -18,6 +18,23 @@
   const rulesPre = $("rules-pre");
   const copyRulesBtn = $("copy-rules");
 
+  const rewritePromptBanner = $("rewrite-prompt");
+  const promptStatusEl = $("prompt-status");
+  const promptOriginEl = $("prompt-origin");
+  const promptSnippetEl = $("prompt-snippet");
+  const promptEnableBtn = $("prompt-enable");
+  const promptKeepBtn = $("prompt-keep");
+  const promptDismissBtn = $("prompt-dismiss");
+  const promptErrorEl = $("prompt-error");
+
+  const rewriteDefaultToggle = $("rewrite-default-toggle");
+  const rewriteDefaultLabel = $("rewrite-default-label");
+  const rewriteListEl = $("rewrite-list");
+  const rewriteAddForm = $("rewrite-add-form");
+  const rewriteAddInput = $("rewrite-add-input");
+  const rewriteAddBtn = $("rewrite-add-btn");
+  const rewriteErrorEl = $("rewrite-error");
+
   const stDevBadge = $("st-dev-badge");
   const stDevWeb = $("st-dev-web");
   const stDevMode = $("st-dev-mode");
@@ -53,6 +70,10 @@
 
   let webEnabled = false;
   let busy = false;
+  let rewriteBusy = false;
+  let rewriteDefault = false;
+  let lastRewriteSignature = "";
+  let activePrompt = null;
   let autoScroll = true;
   let pacExpanded = false;
   let lastPACSignature = "";
@@ -165,6 +186,240 @@
     }
     webError.hidden = false;
     webError.textContent = msg;
+  }
+
+  function setRewriteError(msg) {
+    if (!msg) {
+      rewriteErrorEl.hidden = true;
+      rewriteErrorEl.textContent = "";
+      return;
+    }
+    rewriteErrorEl.hidden = false;
+    rewriteErrorEl.textContent = msg;
+  }
+
+  function setPromptError(msg) {
+    if (!msg) {
+      promptErrorEl.hidden = true;
+      promptErrorEl.textContent = "";
+      return;
+    }
+    promptErrorEl.hidden = false;
+    promptErrorEl.textContent = msg;
+  }
+
+  function isSafeTunnHTTPURL(raw) {
+    try {
+      const u = new URL(raw);
+      return u.protocol === "http:" && u.hostname.toLowerCase().endsWith(".tunn") && !u.username && !u.password;
+    } catch {
+      return false;
+    }
+  }
+
+  function clearPromptQueryParam() {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("rewrite_prompt")) {
+      url.searchParams.delete("rewrite_prompt");
+      window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+    }
+  }
+
+  async function postRewrite(payload) {
+    const res = await fetch("/v1/web/rewrite", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(body.error || `HTTP ${res.status}`);
+    }
+    return body;
+  }
+
+  function renderRewriteSection(dev) {
+    const rules = (dev && dev.rewrite && typeof dev.rewrite === "object") ? dev.rewrite : {};
+    const recents = Array.isArray(dev && dev.recent_origins) ? dev.recent_origins : [];
+    rewriteDefault = Boolean(rules["*"]);
+
+    rewriteDefaultToggle.disabled = rewriteBusy;
+    rewriteDefaultToggle.setAttribute("aria-checked", String(rewriteDefault));
+    rewriteDefaultLabel.textContent = rewriteDefault ? "ON" : "OFF";
+
+    const sig = JSON.stringify({ rules, recents, rewriteBusy });
+    if (sig === lastRewriteSignature) return;
+    lastRewriteSignature = sig;
+
+    const seen = new Set();
+    const rows = [];
+    for (const ro of recents) {
+      if (!ro || !ro.origin || seen.has(ro.origin)) continue;
+      seen.add(ro.origin);
+      const hasOverride = Object.prototype.hasOwnProperty.call(rules, ro.origin);
+      rows.push({
+        origin: ro.origin,
+        lastStatus: ro.last_status || 0,
+        explicit: hasOverride,
+        enabled: hasOverride ? Boolean(rules[ro.origin]) : rewriteDefault,
+      });
+    }
+    const extraOrigins = Object.keys(rules)
+      .filter((k) => k !== "*" && !seen.has(k))
+      .sort();
+    for (const origin of extraOrigins) {
+      rows.push({
+        origin,
+        lastStatus: 0,
+        explicit: true,
+        enabled: Boolean(rules[origin]),
+      });
+    }
+
+    rewriteListEl.textContent = "";
+    if (rows.length === 0) {
+      rewriteListEl.hidden = true;
+      return;
+    }
+    rewriteListEl.hidden = false;
+
+    for (const row of rows) {
+      const el = document.createElement("div");
+      el.className = "rewrite-row";
+
+      const info = document.createElement("div");
+      info.className = "rewrite-row-info";
+
+      const name = document.createElement("span");
+      name.className = "rewrite-origin";
+      name.textContent = row.origin;
+      name.title = row.origin;
+      info.appendChild(name);
+
+      if (row.lastStatus === 400 || row.lastStatus === 403 || row.lastStatus === 421) {
+        info.appendChild(makePill(`HTTP ${row.lastStatus}`, "warn"));
+      }
+      if (row.explicit) {
+        const tag = document.createElement("span");
+        tag.className = "mode-badge";
+        tag.textContent = "override";
+        info.appendChild(tag);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "rewrite-row-actions";
+
+      if (row.explicit) {
+        const resetBtn = document.createElement("button");
+        resetBtn.type = "button";
+        resetBtn.className = "btn btn-sm";
+        resetBtn.textContent = "Reset";
+        resetBtn.disabled = rewriteBusy;
+        resetBtn.addEventListener("click", () => updateRewrite({ origin: row.origin, remove: true }));
+        actions.appendChild(resetBtn);
+      }
+
+      const sw = document.createElement("button");
+      sw.type = "button";
+      sw.className = "switch switch-sm";
+      sw.setAttribute("role", "switch");
+      sw.setAttribute("aria-checked", String(row.enabled));
+      sw.setAttribute("aria-label", `Rewrite Host for ${row.origin}`);
+      sw.disabled = rewriteBusy;
+
+      const track = document.createElement("span");
+      track.className = "switch-track";
+      const thumb = document.createElement("span");
+      thumb.className = "switch-thumb";
+      track.appendChild(thumb);
+      sw.appendChild(track);
+
+      const lbl = document.createElement("span");
+      lbl.className = "switch-label";
+      lbl.textContent = row.enabled ? "ON" : "OFF";
+      sw.appendChild(lbl);
+
+      sw.addEventListener("click", () => updateRewrite({ origin: row.origin, enabled: !row.enabled }));
+      actions.appendChild(sw);
+
+      el.appendChild(info);
+      el.appendChild(actions);
+      rewriteListEl.appendChild(el);
+    }
+  }
+
+  async function updateRewrite(payload) {
+    if (rewriteBusy) return;
+    rewriteBusy = true;
+    rewriteDefaultToggle.disabled = true;
+    rewriteAddBtn.disabled = true;
+    setRewriteError("");
+    try {
+      await postRewrite(payload);
+      lastRewriteSignature = "";
+      await fetchStatus();
+    } catch (err) {
+      setRewriteError(`Failed to update rewrite rule: ${err.message}`);
+    } finally {
+      rewriteBusy = false;
+      rewriteDefaultToggle.disabled = false;
+      rewriteAddBtn.disabled = false;
+    }
+  }
+
+  async function loadRewritePrompt() {
+    const params = new URLSearchParams(window.location.search);
+    const id = (params.get("rewrite_prompt") || "").trim();
+    if (!id) return;
+    try {
+      const res = await fetch(`/v1/web/rewrite-prompt?id=${encodeURIComponent(id)}`, { cache: "no-store" });
+      if (!res.ok) {
+        clearPromptQueryParam();
+        return;
+      }
+      const prompt = await res.json();
+      if (!prompt || !prompt.origin || !isSafeTunnHTTPURL(prompt.url)) {
+        clearPromptQueryParam();
+        return;
+      }
+      activePrompt = prompt;
+      promptStatusEl.textContent = `HTTP ${prompt.status || 403}`;
+      promptOriginEl.textContent = prompt.origin;
+      if (prompt.snippet) {
+        promptSnippetEl.textContent = prompt.snippet;
+        promptSnippetEl.hidden = false;
+      } else {
+        promptSnippetEl.textContent = "";
+        promptSnippetEl.hidden = true;
+      }
+      setPromptError("");
+      rewritePromptBanner.hidden = false;
+    } catch {
+      // Ignore transient load error.
+    }
+  }
+
+  async function handlePromptChoice(enabled) {
+    if (!activePrompt) return;
+    promptEnableBtn.disabled = true;
+    promptKeepBtn.disabled = true;
+    setPromptError("");
+    try {
+      await postRewrite({ origin: activePrompt.origin, enabled });
+      const target = activePrompt.url;
+      clearPromptQueryParam();
+      if (isSafeTunnHTTPURL(target)) {
+        window.location.href = target;
+        return;
+      }
+      rewritePromptBanner.hidden = true;
+      activePrompt = null;
+      await fetchStatus();
+    } catch (err) {
+      setPromptError(`Failed to save preference: ${err.message}`);
+      promptEnableBtn.disabled = false;
+      promptKeepBtn.disabled = false;
+    }
   }
 
   function makePill(label, variant) {
@@ -304,6 +559,7 @@
     setCopyField(kvListen, copyListenBtn, proxyURL);
     setCopyField(kvPAC, copyPACBtn, dev.pac || "");
     renderPACState(dev);
+    renderRewriteSection(dev);
 
     if (dev.rules) {
       rulesBox.hidden = false;
@@ -424,6 +680,28 @@
   webToggle.addEventListener("click", toggleWeb);
   refreshBtn.addEventListener("click", fetchStatus);
 
+  rewriteDefaultToggle.addEventListener("click", () => {
+    updateRewrite({ default: !rewriteDefault });
+  });
+
+  rewriteAddForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const raw = rewriteAddInput.value.trim();
+    if (!raw) return;
+    await updateRewrite({ origin: raw, enabled: true });
+    if (rewriteErrorEl.hidden) {
+      rewriteAddInput.value = "";
+    }
+  });
+
+  promptEnableBtn.addEventListener("click", () => handlePromptChoice(true));
+  promptKeepBtn.addEventListener("click", () => handlePromptChoice(false));
+  promptDismissBtn.addEventListener("click", () => {
+    rewritePromptBanner.hidden = true;
+    activePrompt = null;
+    clearPromptQueryParam();
+  });
+
   wireCopyButton(copyListenBtn, () => copyListenBtn.dataset.copyValue);
   wireCopyButton(copyPACBtn, () => copyPACBtn.dataset.copyValue);
   wireCopyButton(copyDevUnitBtn, () => copyDevUnitBtn.dataset.copyValue);
@@ -445,6 +723,7 @@
     logOutput.textContent = "";
   });
 
+  loadRewritePrompt();
   fetchStatus();
   setInterval(fetchStatus, 3000);
   connectLogs();

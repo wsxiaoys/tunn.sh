@@ -32,6 +32,27 @@
   </header>
 
   <main class="container">
+    <!-- Rewrite Host Prompt Banner (shown when redirected via ?rewrite_prompt=<id>) -->
+    <section id="rewrite-prompt" class="card prompt-banner" role="region" aria-labelledby="prompt-title" hidden>
+      <div class="prompt-head">
+        <div class="prompt-title-group">
+          <div class="title-row">
+            <span class="pill pill-warn" id="prompt-status">HTTP 403</span>
+            <h2 id="prompt-title">
+              <code id="prompt-origin"></code> rejected the <code>Host</code> header
+            </h2>
+          </div>
+          <p class="prompt-snippet" id="prompt-snippet" hidden></p>
+        </div>
+        <button id="prompt-dismiss" class="btn btn-sm" type="button" aria-label="Dismiss">Dismiss</button>
+      </div>
+      <div class="prompt-actions">
+        <button id="prompt-enable" class="btn btn-primary" type="button">Enable Rewrite Host &amp; Return</button>
+        <button id="prompt-keep" class="btn" type="button">Keep Original Host</button>
+      </div>
+      <div id="prompt-error" class="alert alert-err" role="alert" hidden></div>
+    </section>
+
     <!-- Hero Card: Browser Proxy -->
     <section class="card card-hero" aria-labelledby="proxy-heading">
       <div class="hero-head">
@@ -87,6 +108,45 @@
           <button id="copy-rules" class="btn btn-sm" type="button">Copy rules</button>
         </div>
         <pre id="rules-pre"></pre>
+      </div>
+
+      <div class="divider"></div>
+
+      <!-- Rewrite Host to localhost -->
+      <div class="rewrite-section">
+        <div class="rewrite-head">
+          <div class="hero-title-group">
+            <div class="title-row">
+              <h3 id="rewrite-heading">Rewrite Host to localhost</h3>
+              <span class="pill pill-muted">HTTP</span>
+            </div>
+            <p class="hint">
+              HTTP only — helps Vite &amp; local dev servers accept <code>.tunn</code> URLs.
+            </p>
+          </div>
+          <div class="switch-wrap">
+            <button id="rewrite-default-toggle" class="switch switch-sm" type="button" role="switch" aria-checked="false" aria-labelledby="rewrite-heading" disabled>
+              <span class="switch-track">
+                <span class="switch-thumb"></span>
+              </span>
+              <span class="switch-label" id="rewrite-default-label">OFF</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="rewrite-list" class="rewrite-list" hidden></div>
+
+        <form id="rewrite-add-form" class="rewrite-add-form" autocomplete="off">
+          <input
+            id="rewrite-add-input"
+            class="text-input mono"
+            type="text"
+            placeholder="node.tunn:5173"
+            aria-label="Add origin override (node.tunn:port)"
+          >
+          <button id="rewrite-add-btn" class="btn" type="submit">Add</button>
+        </form>
+        <div id="rewrite-error" class="alert alert-err" role="alert" hidden></div>
       </div>
     </section>
 

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/httprewrite"
 )
 
 func TestNormalizeRewriteOriginAndShouldRewrite(t *testing.T) {
@@ -79,7 +81,7 @@ func TestRewriteHeadersDefaultPortAndCustomPort(t *testing.T) {
 		req.Header.Set("Origin", "http://Laptop.TUNN")
 		req.Header.Set("Referer", "http://laptop.tunn:80/login?next=/app")
 
-		rewriteRequestHeaders(req, "laptop.tunn", "80")
+		httprewrite.RewriteRequestHeaders(req, "laptop.tunn", "80")
 		if req.Host != "localhost" {
 			t.Fatalf("Host = %q, want %q", req.Host, "localhost")
 		}
@@ -92,7 +94,7 @@ func TestRewriteHeadersDefaultPortAndCustomPort(t *testing.T) {
 
 		for _, loc := range []string{"http://localhost/dash", "http://localhost:80/dash", "http://127.0.0.1/dash"} {
 			resp := &http.Response{Header: http.Header{"Location": {loc}}}
-			rewriteResponseHeaders(resp, "laptop.tunn", "80")
+			httprewrite.RewriteResponseHeaders(resp, "laptop.tunn", "80")
 			if got := resp.Header.Get("Location"); got != "http://laptop.tunn/dash" {
 				t.Fatalf("Location(%q) -> %q, want %q", loc, got, "http://laptop.tunn/dash")
 			}
@@ -107,7 +109,7 @@ func TestRewriteHeadersDefaultPortAndCustomPort(t *testing.T) {
 		req.Header.Set("Origin", "https://evil.com")
 		req.Header.Set("Referer", "https://evil.com/x")
 
-		rewriteRequestHeaders(req, "laptop.tunn", "5173")
+		httprewrite.RewriteRequestHeaders(req, "laptop.tunn", "5173")
 		if req.Host != "localhost:5173" {
 			t.Fatalf("Host = %q, want %q", req.Host, "localhost:5173")
 		}
@@ -123,7 +125,7 @@ func TestRewriteHeadersDefaultPortAndCustomPort(t *testing.T) {
 			r2, _ := http.NewRequest(http.MethodGet, "http://laptop.tunn:5173/", nil)
 			r2.Header.Set("Origin", hdr)
 			r2.Header.Set("Referer", hdr+"/p")
-			rewriteRequestHeaders(r2, "laptop.tunn", "5173")
+			httprewrite.RewriteRequestHeaders(r2, "laptop.tunn", "5173")
 			if got := r2.Header.Get("Origin"); got != hdr {
 				t.Fatalf("Origin %q mutated to %q", hdr, got)
 			}
@@ -135,7 +137,7 @@ func TestRewriteHeadersDefaultPortAndCustomPort(t *testing.T) {
 		// External or different-port Location must stay untouched.
 		for _, loc := range []string{"https://example.com/auth", "http://localhost:9999/other", "https://localhost:5173/tls", "/relative"} {
 			resp := &http.Response{Header: http.Header{"Location": {loc}}}
-			rewriteResponseHeaders(resp, "laptop.tunn", "5173")
+			httprewrite.RewriteResponseHeaders(resp, "laptop.tunn", "5173")
 			if got := resp.Header.Get("Location"); got != loc {
 				t.Fatalf("Location %q mutated to %q", loc, got)
 			}
