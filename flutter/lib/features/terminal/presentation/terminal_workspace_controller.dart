@@ -7,7 +7,6 @@ import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -15,14 +14,12 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 class TerminalWorkspaceController extends ChangeNotifier {
   TerminalWorkspaceController(
     this._repository, {
-    this._connectivity,
     this._inactiveResumeHeadStart = const Duration(milliseconds: 150),
     this._eventSink,
     this._latencyTracker,
   });
 
   final SshTerminalRepository _repository;
-  final NetworkConnectivity? _connectivity;
   final Duration _inactiveResumeHeadStart;
   final TerminalEventSink? _eventSink;
   final ResumeLatencyTracker? _latencyTracker;
@@ -206,7 +203,6 @@ class TerminalWorkspaceController extends ChangeNotifier {
     final session = TerminalSessionController(
       host: host,
       repository: _repository,
-      connectivity: _connectivity,
       enterSequence: _enterSequence,
       autoResize: _autoResize,
       snapshotAgents: resolvedAgents,

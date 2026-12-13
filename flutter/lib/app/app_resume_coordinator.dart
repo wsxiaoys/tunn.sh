@@ -18,8 +18,11 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
     state == AppLifecycleState.hidden ||
     state == AppLifecycleState.detached;
 
-/// Coordinates app background/foreground transitions across the app root and
-/// `AppShell` with a single observer and strict phase ordering:
+/// Coordinates app background/foreground transitions and foreground network
+/// changes across the app root and `AppShell` with a single observer and strict
+/// phase ordering (sole owner of `NetworkConnectivity.onNetworkChanged`, so one
+/// OS network-change event triggers exactly one `dial.probe(0)` across all
+/// active sessions):
 ///
 /// - Transient `inactive -> resumed` transitions resize terminals but do NOT
 ///   drop pooled relay/SOCKS5 sockets or stop/restart the room watch.

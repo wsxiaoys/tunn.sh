@@ -165,8 +165,6 @@ class TerminalSessionTransport {
         }
       }, onError: handleStreamError);
 
-      reconnect.attachConnectivity(session);
-
       _setStatus(
         TerminalConnectionStatus.connected,
         reason: silentReconnect ? 'reconnect' : 'connect',
@@ -286,7 +284,6 @@ class TerminalSessionTransport {
     await _cancelQuietly(() => _stdoutSubscription?.cancel());
     await _cancelQuietly(() => _stderrSubscription?.cancel());
     await _cancelQuietly(() => _doneSubscription?.cancel());
-    await reconnect.detachConnectivity();
     _stdoutSubscription = null;
     _stderrSubscription = null;
     _doneSubscription = null;

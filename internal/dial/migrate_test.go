@@ -649,3 +649,57 @@ func TestActiveMigrateCooldown(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// TestActiveMigrateTimeoutRTTAware verifies that activeMigrateTimeout scales
+// with the live path RTT (floored at DefaultActiveMigrateTimeout, capped at
+// maxActiveMigrateTimeout) while respecting explicit Config.ActiveMigrateTimeout.
+func TestActiveMigrateTimeoutRTTAware(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		cfgVal    time.Duration
+		healthRTT time.Duration
+		want      time.Duration
+	}{
+		{
+			name:      "explicit-override-wins",
+			cfgVal:    150 * time.Millisecond,
+			healthRTT: 500 * time.Millisecond,
+			want:      150 * time.Millisecond,
+		},
+		{
+			name:      "zero-rtt-floors-at-default",
+			healthRTT: 0,
+			want:      DefaultActiveMigrateTimeout,
+		},
+		{
+			name:      "low-rtt-floors-at-default",
+			healthRTT: 100 * time.Millisecond,
+			want:      DefaultActiveMigrateTimeout,
+		},
+		{
+			name:      "high-rtt-scales-3x",
+			healthRTT: 500 * time.Millisecond,
+			want:      1500 * time.Millisecond,
+		},
+		{
+			name:      "extreme-rtt-caps-at-max",
+			healthRTT: 2 * time.Second,
+			want:      maxActiveMigrateTimeout,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := &runner{
+				cfg: Config{ActiveMigrateTimeout: tc.cfgVal},
+			}
+			r.health.lastRTT = tc.healthRTT
+			if got := r.activeMigrateTimeout(nil); got != tc.want {
+				t.Fatalf("activeMigrateTimeout(nil) = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

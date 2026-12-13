@@ -24,10 +24,11 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	probe := r.cfg.Probe
 	handleChange := func() {
 		if r.currentTier() != pathDirect {
-			r.clearHedgeHold()
 			r.rebindNeeded.Store(true)
 			cl.ProbeNow()
-			r.kickUpgrade()
+			if r.hedgeHoldRemaining() <= 0 && r.directDegradeHoldRemaining(r.upgradeCooldown()) <= 0 {
+				r.kickUpgrade()
+			}
 			return
 		}
 		if r.inActiveMigrateCooldown() {

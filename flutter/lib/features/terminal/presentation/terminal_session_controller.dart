@@ -9,7 +9,6 @@ import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
@@ -40,7 +39,6 @@ class TerminalSessionController extends ChangeNotifier {
   TerminalSessionController({
     required this.host,
     required this.repository,
-    this.connectivity,
     this.statePollInterval = const Duration(seconds: 3),
     this.cpuWarmupDelay = const Duration(milliseconds: 1200),
     this.prefetchDebounce = const Duration(milliseconds: 1200),
@@ -159,7 +157,6 @@ class TerminalSessionController extends ChangeNotifier {
       getLatencyTab: () => effectiveActiveTabId ?? _ctrl.switchingTabId,
     );
     _reconnect = TerminalReconnectCoordinator(
-      connectivity: connectivity,
       initialDelay: reconnectInitialDelay,
       maxDelay: reconnectMaxDelay,
       maxAttempts: maxAutoReconnectAttempts,
@@ -170,7 +167,6 @@ class TerminalSessionController extends ChangeNotifier {
       connect: connect,
       writeTerminal: _io.writeTerminal,
       onNotifyListeners: _notifyStatus,
-      onRehome: _transport.rehome,
       onAppPaused: notifyBlur,
       onResumeAliveSession: _resumeAliveSession,
       onPrepareResumeReconnect: _focus.prepareForResumeReconnect,
@@ -189,7 +185,6 @@ class TerminalSessionController extends ChangeNotifier {
 
   final RoomTarget host;
   final SshTerminalRepository repository;
-  final NetworkConnectivity? connectivity;
   final TerminalEventSink? eventSink;
   final ResumeLatencyTracker? latencyTracker;
 

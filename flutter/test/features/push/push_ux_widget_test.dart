@@ -119,10 +119,7 @@ void main() {
       roomClient ?? FakeRoomClient(info: room),
     );
     final terminalRepo = _RecordingTerminalRepo();
-    final workspaceController = TerminalWorkspaceController(
-      terminalRepo,
-      connectivity: FakeNetworkConnectivity(),
-    );
+    final workspaceController = TerminalWorkspaceController(terminalRepo);
     final themeController = ThemeController(
       ThemePreferencesRepository(MemoryKvStore()),
     );

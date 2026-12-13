@@ -276,13 +276,6 @@ func (r *runner) hedgeHoldRemaining() time.Duration {
 	return 0
 }
 
-func (r *runner) clearHedgeHold() {
-	r.health.mu.Lock()
-	r.health.hedgeStreak = 0
-	r.health.hedgeHoldUntil = time.Time{}
-	r.health.mu.Unlock()
-}
-
 func isRTTSuspect(rtt, baseRTT time.Duration) bool {
 	if rtt >= DirectDegradeHardRTT {
 		return true
