@@ -1,12 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_tab.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
-import 'package:tunn_app/features/terminal/domain/dev_preview_view_pool.dart';
 
 /// Open-tab, active-tab, and session-persistence state for the room Browser.
 ///
