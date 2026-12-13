@@ -58,3 +58,42 @@ String? requireOrSkipBuiltLibtunnDylib() {
   markTestSkipped('libtunn is not built in this environment');
   return null;
 }
+
+List<String> _libtunnSelftestCandidates() => <String>[
+  if (Platform.environment['TUNN_DIAL_SELFTEST_LIB'] case final env?
+      when env.isNotEmpty)
+    env,
+  '${Directory.current.path}/../bin/libtunn_selftest.so',
+];
+
+/// Locates an existing built test-only `libtunn_selftest.so` shared library on
+/// disk (from `TUNN_DIAL_SELFTEST_LIB` or `../bin/libtunn_selftest.so`), or
+/// returns `null` when absent.
+String? findBuiltLibtunnSelftest() {
+  for (final path in _libtunnSelftestCandidates()) {
+    if (File(path).existsSync()) {
+      return path;
+    }
+  }
+  return null;
+}
+
+/// Returns the path to a built test-only `libtunn_selftest.so` shared library
+/// on disk, or handles its absence: when `TUNN_REQUIRE_NATIVE_LIB=1` is set,
+/// fails the test with a message listing the searched candidates; otherwise
+/// marks the test skipped and returns `null`.
+String? requireOrSkipBuiltLibtunnSelftest() {
+  final existing = findBuiltLibtunnSelftest();
+  if (existing != null) {
+    return existing;
+  }
+  if (Platform.environment['TUNN_REQUIRE_NATIVE_LIB'] == '1') {
+    final candidates = _libtunnSelftestCandidates().join(', ');
+    fail(
+      'TUNN_REQUIRE_NATIVE_LIB=1 is set, but no built libtunn_selftest shared '
+      'library was found (checked: $candidates).',
+    );
+  }
+  markTestSkipped('libtunn_selftest is not built in this environment');
+  return null;
+}

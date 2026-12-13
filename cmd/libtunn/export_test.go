@@ -1021,6 +1021,22 @@ func TestRelayExec(t *testing.T) {
 	}
 }
 
+// TestGenExportsBuildTagPredicate drives gen_exports.go's own table test for
+// the //go:build predicate that decides which files the SSOT guard skips. The
+// predicate lives in gen_exports.go, which is //go:build ignore and so cannot
+// be unit tested in-process; the table is run through the generator's
+// -selftest flag instead.
+func TestGenExportsBuildTagPredicate(t *testing.T) {
+	t.Parallel()
+	out, err := exec.Command("go", "run", "gen_exports.go", "-selftest").CombinedOutput()
+	if err != nil {
+		t.Fatalf("go run gen_exports.go -selftest failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "cases pass") {
+		t.Fatalf("selftest produced no pass summary:\n%s", out)
+	}
+}
+
 // TestFFIExportsSSOT verifies that cmd/libtunn/export.go is the single source
 // of truth for every exported tunn_* C symbol and that all derived iOS linker
 // files, Xcode configs, and Dart FFI bindings match it without drift.
