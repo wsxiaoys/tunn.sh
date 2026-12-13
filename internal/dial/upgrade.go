@@ -548,7 +548,16 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				delay = r.upgradeBackoff(backoff - 1)
 				continue
 			}
-			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), nil)
+			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
+				return acceptUpgradeForTier(tier, w.kind, rtt, curRTT, ok)
+			})
+			if errors.Is(swapErr, resume.ErrSwapRejected) {
+				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
+				_ = w.rw.Close()
+				backoff++
+				delay = r.upgradeBackoff(backoff - 1)
+				continue
+			}
 			if candRTT <= 0 {
 				candRTT = w.rtt
 			}
@@ -561,10 +570,10 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		}
 		w.rtt = candRTT
 		// The swap has landed, so the live path really is w.kind now: record
-		// its tier so the next iteration idles (direct) or keeps probing
-		// upward (peer-relay). The cooldown below also holds a lateral
-		// peer-relay → peer-relay swap still: no probe fires for
-		// upgradeCooldown (30s default), so two relays cannot oscillate.
+		// its tier so the next iteration monitors direct health or keeps
+		// probing upward (peer-relay). Non-direct swaps wait upgradeCooldown
+		// (30s default) so two relays cannot oscillate; direct swaps re-arm at
+		// degradeCheckInterval so the first health check is not delayed 30s.
 		if tierForKind(w.kind) == pathDirect {
 			r.clearDirectDegraded()
 		}
@@ -573,7 +582,12 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
 		r.reportRoute(w)
 		backoff = 0
-		delay = r.upgradeCooldown()
+		if tierForKind(w.kind) == pathDirect {
+			r.observeDirectRTT(candRTT)
+			delay = r.degradeCheckInterval()
+		} else {
+			delay = r.upgradeCooldown()
+		}
 	}
 }
 

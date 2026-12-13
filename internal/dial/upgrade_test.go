@@ -1712,3 +1712,148 @@ func TestProbeDowngradePeerRelayUsesUpgradeWindowAfterSignaling(t *testing.T) {
 		t.Fatalf("probeDowngradePeerRelay kind = %q, want peer-relay", w.kind)
 	}
 }
+
+type lockedLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestUpgradeLoopPlainDirectRTTGate verifies that the plain direct arm of
+// upgradeLoop passes a live 1-RTT accept gate to SwapTransportIf so a direct
+// candidate that is handshake-fast but REATTACH-slow is rejected on both the
+// ratio rule and the DirectDegradeHardRTT ceiling, while a genuinely fast
+// direct candidate still upgrades and re-arms at DegradeCheckInterval.
+func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
+	t.Setenv("TUNN_DEBUG", "1")
+
+	cases := []struct {
+		name       string
+		relayDelay time.Duration
+		candDelay  time.Duration
+		wantSwap   bool
+	}{
+		{
+			// Live relay RTT ~120ms -> ratio ceiling ~290ms (< 500ms hard ceiling).
+			// Candidate REATTACH RTT ~400ms (> 290ms, < 500ms) must be rejected by the ratio rule.
+			name:       "reject-ratio-slower-than-live",
+			relayDelay: 60 * time.Millisecond,
+			candDelay:  200 * time.Millisecond,
+			wantSwap:   false,
+		},
+		{
+			// Live relay RTT ~300ms (< 500ms healthy) -> ratio ceiling ~650ms.
+			// Candidate REATTACH RTT ~540ms (<= 650ms, >= 500ms) must be rejected by DirectDegradeHardRTT.
+			name:       "reject-hard-ceiling-while-live-healthy",
+			relayDelay: 150 * time.Millisecond,
+			candDelay:  270 * time.Millisecond,
+			wantSwap:   false,
+		},
+		{
+			// Live relay RTT ~120ms, candidate REATTACH RTT ~1-5ms -> must upgrade.
+			name:       "accept-faster-direct",
+			relayDelay: 60 * time.Millisecond,
+			candDelay:  0,
+			wantSwap:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cl, mgr := loopbackResumeClientDelayed(t, tc.relayDelay)
+
+			key := testHostKey(t)
+			node := startTestNode(t, key, "", func(c net.Conn) {
+				if tc.candDelay > 0 {
+					c = &slowConn{Conn: c, d: tc.candDelay}
+				}
+				_ = mgr.Serve(c)
+			})
+
+			var logBuf lockedLogBuf
+			routes := make(chan Route, 8)
+			clock := newFakeClock(time.Unix(1_700_000_000, 0))
+			tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+			const (
+				upgradeDelay         = 10 * time.Millisecond
+				upgradeCooldown      = 200 * time.Millisecond
+				upgradeBackoff       = 50 * time.Millisecond
+				degradeCheckInterval = 15 * time.Millisecond
+			)
+			r := newPeerRelayRunner(t, Config{
+				Target:               "x",
+				Log:                  &logBuf,
+				HeadStart:            20 * time.Millisecond,
+				PeerRelayWindow:      50 * time.Millisecond,
+				UpgradeDelay:         upgradeDelay,
+				UpgradeWindow:        2 * time.Second,
+				UpgradeCooldown:      upgradeCooldown,
+				UpgradeBackoff:       []time.Duration{upgradeBackoff},
+				DegradeCheckInterval: degradeCheckInterval,
+				OnRoute:              func(rt Route) { routes <- rt },
+			}, tr)
+			r.now = clock.Now
+			r.newTimer = clock.NewTimer
+			r.cfg.learnPeer = func(context.Context) (peer, error) {
+				return peer{
+					hostPub: key.Public().(ed25519.PublicKey),
+					cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+				}, nil
+			}
+			// Stay on plain relay tier without directDegraded so upgradeLoop takes
+			// the plain direct arm.
+			r.setPathTier(pathRelay)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go r.upgradeLoop(ctx, cl)
+
+			clock.WaitForDuration(t, upgradeDelay)
+			clock.Advance(upgradeDelay)
+
+			if !tc.wantSwap {
+				// Rejection schedules UpgradeBackoff rather than swapping.
+				clock.WaitForDuration(t, upgradeBackoff)
+				select {
+				case rt := <-routes:
+					t.Fatalf("unexpected route swap to %+v; logs:\n%s", rt, logBuf.String())
+				default:
+				}
+				if got := r.currentTier(); got != pathRelay {
+					t.Fatalf("tier = %v, want relay; logs:\n%s", got, logBuf.String())
+				}
+				logs := logBuf.String()
+				if !strings.Contains(logs, "upgrade: rejected direct (cand=") {
+					t.Fatalf("expected live-gate rejection log, got:\n%s", logs)
+				}
+				return
+			}
+
+			select {
+			case rt := <-routes:
+				if rt.Kind != "direct" {
+					t.Fatalf("upgraded route = %q, want direct", rt.Kind)
+				}
+				if got := r.currentTier(); got != pathDirect {
+					t.Fatalf("tier = %v, want direct", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("upgradeLoop did not upgrade to faster direct; logs:\n%s", logBuf.String())
+			}
+			// After landing on direct, the loop must re-arm at DegradeCheckInterval
+			// (15ms) rather than UpgradeCooldown (200ms).
+			clock.WaitForDuration(t, degradeCheckInterval)
+		})
+	}
+}
