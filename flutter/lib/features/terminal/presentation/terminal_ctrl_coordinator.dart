@@ -7,6 +7,7 @@ import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_optimistic_cwd_tracker.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_runner.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
@@ -55,33 +56,35 @@ class TerminalCtrlCoordinator {
       isSynchronizedOutputActive: isSynchronizedOutputActive,
     );
     _tabActions = TerminalTabActionRunner(
-      cwdTracker: _cwdTracker,
-      switchTracker: _switchTracker,
-      isConnected: _isConnected,
-      isDisposed: () => _disposed,
-      getAux: _getAux,
-      getStatusEpoch: () => _statusEpoch,
-      getMuxer: () => _muxer,
-      isCtrlDegraded: () => _ctrlDegraded,
-      isUsingSnapshotTabs: () => isUsingSnapshotTabs,
-      getLiveTabs: () => _tabs,
-      getMutableTabs: () =>
-          _optimisticSnapshotTabs ??
-          (isUsingSnapshotTabs ? _snapshotTabs : _tabs),
-      getEffectiveTabs: () => tabs,
-      getActiveTab: () => activeTab,
-      findTab: _findTab,
-      setLiveTabs: (next) => _tabs = next,
-      setOptimisticSnapshotTabs: (next) => _optimisticSnapshotTabs = next,
-      getExpectedBlockedTabId: () => _expectedBlockedTabId,
-      setExpectedBlockedTabId: (id) => _expectedBlockedTabId = id,
-      applyState: _applyState,
-      onCancelTabSwitch: cancelTabSwitch,
-      onReconcileTabs: _reconcileTabs,
-      onNotifyStatus: _onNotifyStatus,
-      emitEvent: _emitEvent,
-      onTabCloseStarted: _onTabCloseStarted,
-      onTabCloseRolledBack: _onTabCloseRolledBack,
+      deps: TerminalTabActionDeps(
+        cwdTracker: _cwdTracker,
+        switchTracker: _switchTracker,
+        isConnected: _isConnected,
+        isDisposed: () => _disposed,
+        getAux: _getAux,
+        getStatusEpoch: () => _statusEpoch,
+        getMuxer: () => _muxer,
+        isCtrlDegraded: () => _ctrlDegraded,
+        isUsingSnapshotTabs: () => isUsingSnapshotTabs,
+        getLiveTabs: () => _tabs,
+        getMutableTabs: () =>
+            _optimisticSnapshotTabs ??
+            (isUsingSnapshotTabs ? _snapshotTabs : _tabs),
+        getEffectiveTabs: () => tabs,
+        getActiveTab: () => activeTab,
+        findTab: _findTab,
+        setLiveTabs: (next) => _tabs = next,
+        setOptimisticSnapshotTabs: (next) => _optimisticSnapshotTabs = next,
+        getExpectedBlockedTabId: () => _expectedBlockedTabId,
+        setExpectedBlockedTabId: (id) => _expectedBlockedTabId = id,
+        applyState: _applyState,
+        onCancelTabSwitch: cancelTabSwitch,
+        onReconcileTabs: _reconcileTabs,
+        onNotifyStatus: _onNotifyStatus,
+        emitEvent: _emitEvent,
+        onTabCloseStarted: _onTabCloseStarted,
+        onTabCloseRolledBack: _onTabCloseRolledBack,
+      ),
     );
   }
 
