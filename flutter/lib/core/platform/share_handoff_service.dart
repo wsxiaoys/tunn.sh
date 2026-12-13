@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -42,7 +43,21 @@ class PlatformShareHandoffService implements ShareHandoffService {
   Stream<BridgeSharePayload>? _cachedIncomingShares;
 
   static bool _defaultIsSupportedPlatform() {
-    if (kIsWeb) return false;
+    if (kIsWeb) {
+      return false;
+    }
+    // `flutter test` sets FLUTTER_TEST and, in debug mode, forces
+    // `defaultTargetPlatform` to an Android value (flutter's
+    // `foundation/_platform_io.dart`). The pigeon EventChannel would then be
+    // activated against a host with no registered handler, and
+    // `EventChannel.receiveBroadcastStream` reports that activation failure
+    // through `FlutterError.reportError` instead of the stream's error
+    // channel — so neither the sync try/catch nor the onError guard in
+    // `_createSafeIncomingStream` can contain it. There is no native share
+    // handler on a test host, so take the documented no-op path.
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      return false;
+    }
     return defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.iOS;
   }
