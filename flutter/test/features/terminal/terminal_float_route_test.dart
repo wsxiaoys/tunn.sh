@@ -815,5 +815,162 @@ void main() {
         expect(find.text('Restore'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'expandFromFloat supports iOS edge swipe-back completion without freezing',
+      (tester) async {
+        late TerminalFloatablePageRoute<String> pushedRoute;
+        late NavigatorState navigator;
+        String? popResult = 'unset';
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () {
+                    navigator = Navigator.of(context);
+                    pushedRoute = TerminalFloatablePageRoute<String>(
+                      expandFromFloat: true,
+                      builder: (_) => const Scaffold(
+                        body: Center(child: Text('Restored floating page')),
+                      ),
+                    );
+                    unawaited(
+                      navigator.push<String>(pushedRoute).then((value) {
+                        popResult = value;
+                      }),
+                    );
+                  },
+                  child: const Text('Restore'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Restore'));
+        await tester.pumpAndSettle();
+        expect(find.text('Restored floating page'), findsOneWidget);
+
+        // Start an iOS left-edge swipe-back drag and drag past halfway.
+        final gesture = await tester.startGesture(const Offset(5, 300));
+        await gesture.moveBy(const Offset(24, 0));
+        await tester.pump();
+
+        // Must stay on the Cupertino swipe transition and never re-enter the
+        // expand-from-float IgnorePointer wrapper mid-drag.
+        expect(pushedRoute.popGestureInProgress, isTrue);
+        expect(
+          find.byKey(TerminalFloatablePageRoute.expandTransitionKey),
+          findsNothing,
+        );
+        expect(
+          find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey),
+          findsNothing,
+        );
+
+        await gesture.moveBy(const Offset(450, 0));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(popResult, isNull);
+        expect(find.text('Restored floating page'), findsNothing);
+        expect(find.text('Restore'), findsOneWidget);
+        expect(navigator.userGestureInProgress, isFalse);
+      },
+    );
+
+    testWidgets(
+      'expandFromFloat supports iOS edge swipe-back cancel and stays interactive',
+      (tester) async {
+        late TerminalFloatablePageRoute<String> pushedRoute;
+        var tapCount = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  onPressed: () {
+                    pushedRoute = TerminalFloatablePageRoute<String>(
+                      expandFromFloat: true,
+                      builder: (pageContext) => Scaffold(
+                        body: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              TextButton(
+                                onPressed: () => tapCount++,
+                                child: const Text('Tap me'),
+                              ),
+                              TextButton(
+                                onPressed: () {
+                                  TerminalFloatablePageRoute.popAsFloat<String>(
+                                    pageContext,
+                                    result: 'floated',
+                                  );
+                                },
+                                child: const Text('Float again'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                    unawaited(Navigator.of(context).push<String>(pushedRoute));
+                  },
+                  child: const Text('Restore'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Restore'));
+        await tester.pumpAndSettle();
+
+        // Drag right slightly (< 50%) and release so Cupertino cancels and
+        // animates forward back to 1.0.
+        final gesture = await tester.startGesture(const Offset(5, 300));
+        await gesture.moveBy(const Offset(40, 0));
+        await tester.pump();
+        expect(pushedRoute.popGestureInProgress, isTrue);
+        expect(
+          find.byKey(TerminalFloatablePageRoute.expandTransitionKey),
+          findsNothing,
+        );
+
+        await gesture.up();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        // Animating back to 1.0 (status == forward) must not re-trigger expand.
+        expect(
+          find.byKey(TerminalFloatablePageRoute.expandTransitionKey),
+          findsNothing,
+        );
+
+        await tester.pumpAndSettle();
+        expect(pushedRoute.popGestureInProgress, isFalse);
+
+        // Route remains fully interactive and can still float cleanly.
+        await tester.tap(find.text('Tap me'));
+        await tester.pump();
+        expect(tapCount, 1);
+
+        await tester.tap(find.text('Float again'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.byKey(TerminalFloatablePageRoute.shrinkTransitionKey),
+          findsOneWidget,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Restore'), findsOneWidget);
+      },
+    );
   });
 }
