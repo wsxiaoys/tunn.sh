@@ -179,7 +179,6 @@ void main() {
   );
   final workspaceController = TerminalWorkspaceController(
     terminalRepository,
-    connectivity: networkConnectivity,
     eventSink: diagEventSink,
     latencyTracker: latencyTracker,
   );

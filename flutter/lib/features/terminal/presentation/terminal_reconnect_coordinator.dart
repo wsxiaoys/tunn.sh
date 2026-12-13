@@ -1,17 +1,15 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
-import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// Owns the terminal's automatic reconnect state machine, exponential backoff,
-/// foreground/background lifecycle transitions, and roaming network-change
-/// subscription.
+/// and foreground/background lifecycle transitions.
+///
+/// Network-change probing is owned solely by `AppResumeCoordinator` (which
+/// resets the relay pool and calls `dial.probe(0)` once across all sessions).
 class TerminalReconnectCoordinator {
   TerminalReconnectCoordinator({
-    required this.connectivity,
     required this.initialDelay,
     required this.maxDelay,
     required this.maxAttempts,
@@ -22,13 +20,11 @@ class TerminalReconnectCoordinator {
     required this._connect,
     required this._writeTerminal,
     required this._onNotifyListeners,
-    required this._onRehome,
     required this._onAppPaused,
     required this._onResumeAliveSession,
     required this._onPrepareResumeReconnect,
   });
 
-  final NetworkConnectivity? connectivity;
   final Duration initialDelay;
   final Duration maxDelay;
   final int maxAttempts;
@@ -40,12 +36,10 @@ class TerminalReconnectCoordinator {
   final Future<void> Function() _connect;
   final void Function(String) _writeTerminal;
   final VoidCallback _onNotifyListeners;
-  final VoidCallback _onRehome;
   final VoidCallback _onAppPaused;
   final void Function({required bool isActive}) _onResumeAliveSession;
   final VoidCallback _onPrepareResumeReconnect;
 
-  StreamSubscription<void>? _connectivitySubscription;
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
   bool _userDisconnected = false;
@@ -88,29 +82,6 @@ class TerminalReconnectCoordinator {
   void onUserDisconnect() {
     _userDisconnected = true;
     cancelAutoReconnect();
-  }
-
-  /// Subscribes to network changes when [session] supports roaming.
-  void attachConnectivity(SshTerminalSession session) {
-    if (session is RoamingTerminalSession) {
-      _connectivitySubscription = connectivity?.onNetworkChanged.listen(
-        (_) => _onRehome(),
-      );
-    }
-  }
-
-  /// Cancels any active network-change subscription without throwing.
-  Future<void> detachConnectivity() async {
-    final subscription = _connectivitySubscription;
-    _connectivitySubscription = null;
-    if (subscription == null) {
-      return;
-    }
-    try {
-      await subscription.cancel();
-    } on Object {
-      // Best-effort: the session is being discarded either way.
-    }
   }
 
   /// Called when the app moves to the background or becomes inactive.
@@ -246,7 +217,5 @@ class TerminalReconnectCoordinator {
   void dispose() {
     _disposed = true;
     cancelAutoReconnect();
-    unawaited(_connectivitySubscription?.cancel());
-    _connectivitySubscription = null;
   }
 }

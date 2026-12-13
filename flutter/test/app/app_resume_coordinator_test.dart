@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:ffi';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -314,5 +317,72 @@ void main() {
         expect(watchCoordinator.isWatching, isTrue);
       },
     );
+
+    test(
+      'probes dial library exactly once per network change with a live roaming terminal session',
+      () async {
+        final dialBackend = FakeTunnDialBackend('{"id":301}');
+        final dial = NativeTunnDial(dialBackend, dartApi: nullptr);
+        final socket =
+            await dial.connect(
+                  const TunnDialTarget(
+                    relay: 'tunn.sh',
+                    relayPort: 22,
+                    target: 'node-2.tunn',
+                  ),
+                  keyPem: 'KEY',
+                  timeout: const Duration(seconds: 5),
+                )
+                as TunnDialSocket;
+        addTearDown(socket.close);
+
+        final roamingSession = _ProbingRoamingSession(socket.probe);
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(roamingSession),
+        );
+        addTearDown(workspace.dispose);
+        final sessionController = workspace.open(buildHost('node-2'));
+        await sessionController.connect();
+
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+          ),
+        );
+        addTearDown(roomController.dispose);
+
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+
+        final coordinator = AppResumeCoordinator(
+          roomController: roomController,
+          workspaceController: workspace,
+          dialLibrary: dialBackend,
+          resetRelay: () async {},
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(coordinator.dispose);
+
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(dialBackend.probes, [0]);
+        expect(roamingSession.rehomeCount, 0);
+      },
+    );
   });
+}
+
+class _ProbingRoamingSession extends FakeRoamingTerminalSession {
+  _ProbingRoamingSession(this._onRehome);
+
+  final VoidCallback _onRehome;
+
+  @override
+  Future<void> rehome() async {
+    await super.rehome();
+    _onRehome();
+  }
 }

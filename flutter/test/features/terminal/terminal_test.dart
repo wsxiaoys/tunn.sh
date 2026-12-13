@@ -66,41 +66,37 @@ void main() {
       expect(controller.keyboard.ctrl, isFalse);
     });
 
-    test('re-homes a roaming session when connectivity changes', () async {
+    test('probeLink re-homes a connected roaming session and is a no-op after disconnect', () async {
       final session = FakeRoamingTerminalSession();
-      final connectivity = FakeNetworkConnectivity();
       final controller = TerminalSessionController(
         host: buildHost('roam'),
         repository: ImmediateTerminalRepository(session),
-        connectivity: connectivity,
       );
 
       await controller.connect();
       expect(controller.status, TerminalConnectionStatus.connected);
 
-      connectivity.emit();
+      controller.probeLink();
       await Future<void>.delayed(Duration.zero);
       expect(session.rehomeCount, 1);
 
       await controller.disconnect();
-      connectivity.emit();
+      controller.probeLink();
       await Future<void>.delayed(Duration.zero);
       expect(session.rehomeCount, 1);
 
       controller.dispose();
     });
 
-    test('ignores connectivity changes for a non-roaming session', () async {
+    test('probeLink is a safe no-op for a non-roaming session', () async {
       final session = TrackableTerminalSession();
-      final connectivity = FakeNetworkConnectivity();
       final controller = TerminalSessionController(
         host: buildHost('ssh'),
         repository: ImmediateTerminalRepository(session),
-        connectivity: connectivity,
       );
 
       await controller.connect();
-      connectivity.emit();
+      controller.probeLink();
       await Future<void>.delayed(Duration.zero);
 
       expect(controller.status, TerminalConnectionStatus.connected);

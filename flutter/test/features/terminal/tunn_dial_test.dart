@@ -947,17 +947,14 @@ void main() {
           onRehome: socket.probe,
         );
 
-        final connectivity = FakeNetworkConnectivity();
-        addTearDown(connectivity.close);
         final controller = TerminalSessionController(
           host: buildHost('roam-node'),
           repository: ImmediateTerminalRepository(session),
-          connectivity: connectivity,
         );
         addTearDown(controller.dispose);
 
         await controller.connect();
-        connectivity.emit();
+        controller.probeLink();
         await Future<void>.delayed(Duration.zero);
         expect(backend.probes, [201]);
 

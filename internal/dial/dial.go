@@ -70,8 +70,9 @@ const DefaultWanWindow = 700 * time.Millisecond
 // stage skips the wait entirely and the central relay starts at once.
 const DefaultPeerRelayWindow = 600 * time.Millisecond
 
-// DefaultActiveMigrateTimeout bounds the 1-RTT QUIC path probe during
-// make-before-break active connection migration on a network change.
+// DefaultActiveMigrateTimeout is the minimum 1-RTT QUIC path probe deadline
+// during make-before-break active connection migration on a network change;
+// higher live path RTTs scale the deadline above this floor.
 const DefaultActiveMigrateTimeout = 700 * time.Millisecond
 
 // DefaultActiveMigrateCooldown suppresses redundant active migration attempts

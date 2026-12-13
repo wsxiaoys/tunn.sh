@@ -3,8 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_reconnect_coordinator.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
-import '../../support/test_doubles.dart';
-
 void main() {
   test('exponential backoff retries up to maxAttempts and then reports closed', () {
     fakeAsync((async) {
@@ -15,7 +13,6 @@ void main() {
       var notifications = 0;
 
       final coordinator = TerminalReconnectCoordinator(
-        connectivity: null,
         initialDelay: const Duration(milliseconds: 5),
         maxDelay: const Duration(milliseconds: 10),
         maxAttempts: 2,
@@ -30,7 +27,6 @@ void main() {
         },
         writeTerminal: writes.add,
         onNotifyListeners: () => notifications += 1,
-        onRehome: () {},
         onAppPaused: () {},
         onResumeAliveSession: ({required bool isActive}) {},
         onPrepareResumeReconnect: () {},
@@ -58,7 +54,6 @@ void main() {
     fakeAsync((async) {
       var connectCalls = 0;
       final coordinator = TerminalReconnectCoordinator(
-        connectivity: null,
         initialDelay: const Duration(milliseconds: 10),
         maxDelay: const Duration(milliseconds: 20),
         maxAttempts: 3,
@@ -69,7 +64,6 @@ void main() {
         connect: () async => connectCalls += 1,
         writeTerminal: (_) {},
         onNotifyListeners: () {},
-        onRehome: () {},
         onAppPaused: () {},
         onResumeAliveSession: ({required bool isActive}) {},
         onPrepareResumeReconnect: () {},
@@ -97,7 +91,6 @@ void main() {
     var lastIsActive = false;
     var connectCalls = 0;
     final coordinator = TerminalReconnectCoordinator(
-      connectivity: null,
       initialDelay: const Duration(milliseconds: 10),
       maxDelay: const Duration(milliseconds: 20),
       maxAttempts: 3,
@@ -108,7 +101,6 @@ void main() {
       connect: () async => connectCalls += 1,
       writeTerminal: (_) {},
       onNotifyListeners: () {},
-      onRehome: () {},
       onAppPaused: () {},
       onResumeAliveSession: ({required bool isActive}) {
         resumedAlive = true;
@@ -121,42 +113,6 @@ void main() {
     expect(resumedAlive, isTrue);
     expect(lastIsActive, isFalse);
     expect(connectCalls, 0);
-
-    coordinator.dispose();
-  });
-
-  test('attaches connectivity for roaming sessions and invokes onRehome', () async {
-    final connectivity = FakeNetworkConnectivity();
-    addTearDown(connectivity.close);
-    var rehomes = 0;
-
-    final coordinator = TerminalReconnectCoordinator(
-      connectivity: connectivity,
-      initialDelay: const Duration(milliseconds: 10),
-      maxDelay: const Duration(milliseconds: 20),
-      maxAttempts: 3,
-      getStatus: () => TerminalConnectionStatus.connected,
-      isSessionAlive: () => true,
-      closeSessionForReconnect: () async {},
-      markReconnectDisconnected: () {},
-      connect: () async {},
-      writeTerminal: (_) {},
-      onNotifyListeners: () {},
-      onRehome: () => rehomes += 1,
-      onAppPaused: () {},
-      onResumeAliveSession: ({required bool isActive}) {},
-      onPrepareResumeReconnect: () {},
-    );
-
-    coordinator.attachConnectivity(FakeRoamingTerminalSession());
-    connectivity.emit();
-    await Future<void>.delayed(Duration.zero);
-    expect(rehomes, 1);
-
-    await coordinator.detachConnectivity();
-    connectivity.emit();
-    await Future<void>.delayed(Duration.zero);
-    expect(rehomes, 1);
 
     coordinator.dispose();
   });

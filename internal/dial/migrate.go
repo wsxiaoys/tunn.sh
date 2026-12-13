@@ -12,6 +12,16 @@ import (
 // bounding open UDP FDs across pathological rapid-roam loops.
 const maxRetiredUDP = 16
 
+const (
+	// activeMigrateRTTMultiplier scales the active-migrate 1-RTT path probe
+	// deadline with the live direct path's RTT so high-latency mobile/WAN links
+	// have room for a round trip plus jitter or a single retransmit.
+	activeMigrateRTTMultiplier = 3
+	// maxActiveMigrateTimeout caps the RTT-scaled active-migrate probe deadline
+	// so a blackholed migration socket never stalls raceMu indefinitely.
+	maxActiveMigrateTimeout = 3 * time.Second
+)
+
 func (r *runner) setActiveDirect(w *winner) {
 	var qp *quicPipe
 	if w != nil && tierForKind(w.kind) == pathDirect {
@@ -38,11 +48,22 @@ func (r *runner) currentDirectPipe() *quicPipe {
 	return r.activeDirect.Load()
 }
 
-func (r *runner) activeMigrateTimeout() time.Duration {
+func (r *runner) activeMigrateTimeout(qconn *quic.Conn) time.Duration {
 	if r.cfg.ActiveMigrateTimeout > 0 {
 		return r.cfg.ActiveMigrateTimeout
 	}
-	return DefaultActiveMigrateTimeout
+	r.health.mu.Lock()
+	curRTT := r.health.lastRTT
+	r.health.mu.Unlock()
+	if qconn != nil {
+		stats := qconn.ConnectionStats()
+		curRTT = max(curRTT, stats.SmoothedRTT, stats.LatestRTT)
+	}
+	d := max(DefaultActiveMigrateTimeout, curRTT*activeMigrateRTTMultiplier)
+	if d > maxActiveMigrateTimeout {
+		return maxActiveMigrateTimeout
+	}
+	return d
 }
 
 func (r *runner) activeMigrateCooldown() time.Duration {
@@ -148,7 +169,7 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 		return 0, false
 	}
 
-	pctx, pcancel := r.withClockTimeout(ctx, r.activeMigrateTimeout())
+	pctx, pcancel := r.withClockTimeout(ctx, r.activeMigrateTimeout(qconn))
 	// Abort the probe immediately if qconn dies mid-probe so raceMu is not
 	// held for the remainder of ActiveMigrateTimeout while redial waits.
 	stopCancel := context.AfterFunc(qconn.Context(), pcancel)
