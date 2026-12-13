@@ -237,6 +237,43 @@ extension _AppShellRoutes on _AppShellState {
     }
   }
 
+  /// Opens the Dial recorder diagnostic page (typically via deep link).
+  Future<void> _openDialRecorder({NetworkDiagnosticDeepLink? launch}) async {
+    if (_dialRecorderPageOpen || !mounted) return;
+    _dialRecorderPageOpen = true;
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => DialRecorderPage(
+            roomController: widget.roomController,
+            palette: widget.themeController.palette,
+            netcheckProbe:
+                widget.netcheckProbe ?? const _UnavailableNetcheckProbe(),
+            pingProbe: widget.pingProbe ?? const _UnavailablePingProbe(),
+            tunnDial: widget.dialLibrary != null
+                ? NativeTunnDial(widget.dialLibrary!)
+                : null,
+            debugLogStore: _debugLogStore,
+            feedbackService: widget.feedbackService ?? _defaultFeedbackService,
+            screenshotSignal:
+                widget.screenshotSignal ?? _defaultScreenshotSignal,
+            relayHostKey: _effectiveRelayHostKey,
+            autoStart: launch?.autoStart ?? false,
+            initialHoldDuration: launch?.holdDuration,
+            initialLoop: launch?.loop,
+            initialAutoShareFeedback: launch?.autoShareFeedback,
+          ),
+        ),
+      );
+    } finally {
+      _dialRecorderPageOpen = false;
+      if (mounted) {
+        _dismissWatchedTargetAlert();
+        _inboxCoordinator.maybeAutoReadViewedTab();
+      }
+    }
+  }
+
   /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to
   /// onboarding at once (via [RoomController.disconnect], which persists the
   /// disconnected state), while every live terminal session and browser tab is

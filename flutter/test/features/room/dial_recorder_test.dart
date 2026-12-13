@@ -751,5 +751,121 @@ void main() {
         expect(feedbackService.submissions, hasLength(1));
       },
     );
+
+    testWidgets(
+      'DialRecorderPage(autoStart: true) starts recording on open and renders custom hold chip',
+      (tester) async {
+        final roomController = await _readyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        addTearDown(roomController.dispose);
+
+        final debugLogStore = DebugLogStore.mock(enabled: true);
+        addTearDown(debugLogStore.dispose);
+
+        final feedbackService = _FakeFeedbackService();
+        final connected = Completer<_DialSessionRecord>();
+        final tunnDial = _FakeTunnDial(
+          onConnect: (session) {
+            if (!connected.isCompleted) {
+              connected.complete(session);
+            }
+          },
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+            home: DialRecorderPage(
+              palette: AppPalette.tunn,
+              roomController: roomController,
+              netcheckProbe: _FakeNetcheckProbe(),
+              pingProbe: _FakePingProbe(),
+              tunnDial: tunnDial,
+              debugLogStore: debugLogStore,
+              feedbackService: feedbackService,
+              setWakelock: (_) async {},
+              autoStart: true,
+              initialHoldDuration: const Duration(seconds: 10),
+            ),
+          ),
+        );
+        await tester.pump();
+        await connected.future;
+        await tester.pump();
+
+        expect(find.text('Recording · Round 1'), findsOneWidget);
+        expect(find.text('10s'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey('dial-recorder-toggle-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Submitted'), findsOneWidget);
+      },
+    );
+  });
+
+  group('parseNetworkDiagnosticDeepLink', () {
+    test('parses bare custom scheme with defaults', () {
+      final parsed = parseNetworkDiagnosticDeepLink(
+        'tunn://network-diagnostic',
+      );
+      expect(parsed, isNotNull);
+      expect(parsed!.autoStart, isFalse);
+      expect(parsed.holdDuration, isNull);
+      expect(parsed.loop, isNull);
+      expect(parsed.autoShareFeedback, isNull);
+    });
+
+    test('parses query parameters and clamps hold duration', () {
+      final parsed = parseNetworkDiagnosticDeepLink(
+        'TUNN://Network-Diagnostic/?start=1&hold=15&loop=0&share=1',
+      );
+      expect(parsed, isNotNull);
+      expect(parsed!.autoStart, isTrue);
+      expect(parsed.holdDuration, const Duration(seconds: 15));
+      expect(parsed.loop, isFalse);
+      expect(parsed.autoShareFeedback, isTrue);
+
+      final low = parseNetworkDiagnosticDeepLink(
+        'tunn://network-diagnostic?start=true&hold=1&loop=true&share=false',
+      );
+      expect(low!.autoStart, isTrue);
+      expect(low.holdDuration, const Duration(seconds: 5));
+      expect(low.loop, isTrue);
+      expect(low.autoShareFeedback, isFalse);
+
+      final high = parseNetworkDiagnosticDeepLink(
+        'tunn://network-diagnostic?hold=999',
+      );
+      expect(high!.holdDuration, const Duration(seconds: 300));
+    });
+
+    test('rejects universal links and unrelated URLs', () {
+      expect(
+        parseNetworkDiagnosticDeepLink(
+          'https://tunn.sh/network-diagnostic?start=true',
+        ),
+        isNull,
+      );
+      expect(parseNetworkDiagnosticDeepLink('tunn://inbox'), isNull);
+      expect(parseNetworkDiagnosticDeepLink('https://tunn.sh/app'), isNull);
+      expect(
+        parseNetworkDiagnosticDeepLink('tunn://network-diagnostic/extra'),
+        isNull,
+      );
+      expect(parseNetworkDiagnosticDeepLink(''), isNull);
+    });
   });
 }

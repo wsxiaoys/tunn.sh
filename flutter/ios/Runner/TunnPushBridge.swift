@@ -44,6 +44,8 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
     let outgoing: String
     if scheme == "tunn" && host == "inbox" {
       outgoing = "tunn://inbox"
+    } else if scheme == "tunn" && host == "network-diagnostic" {
+      outgoing = url.absoluteString
     } else if scheme == "https" && host == "tunn.sh" && (url.path == "/app" || url.path == "/app/") {
       outgoing = url.absoluteString
     } else {
