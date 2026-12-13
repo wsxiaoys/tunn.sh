@@ -107,6 +107,9 @@ type Config struct {
 	// "reattach", "backoff"), and with a zero ReconnectState once reattached.
 	// It must not block.
 	OnReconnect func(ReconnectState)
+	// OnProbe, when set, is called synchronously at the start of ProbeNow.
+	// It must not block.
+	OnProbe func()
 	// now, when non-nil, overrides the engine's time source (a test seam for
 	// deterministic elapsed-time decisions). nil means time.Now.
 	now func() time.Time

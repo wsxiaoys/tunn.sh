@@ -745,6 +745,13 @@ func (c *slowConn) Write(b []byte) (int, error) {
 // so a SwapTransport REATTACH over a faster transport lands on the same session.
 func loopbackResumeClientDelayed(t *testing.T, delay time.Duration) (*resume.Client, *resume.Manager) {
 	t.Helper()
+	return loopbackResumeClientWithConfig(t, delay, nil)
+}
+
+// loopbackResumeClientWithConfig is loopbackResumeClientDelayed with an
+// optional mutator applied to resume.ClientDefaults() before creating the client.
+func loopbackResumeClientWithConfig(t *testing.T, delay time.Duration, mutate func(*resume.Config)) (*resume.Client, *resume.Manager) {
+	t.Helper()
 	mgr := resume.NewManager(resume.ServerDefaults())
 	t.Cleanup(func() { _ = mgr.Close() })
 	echoAndOwn(mgr, "")
@@ -769,9 +776,13 @@ func loopbackResumeClientDelayed(t *testing.T, delay time.Duration) (*resume.Cli
 		}
 	}()
 
+	cfg := resume.ClientDefaults()
+	if mutate != nil {
+		mutate(&cfg)
+	}
 	cl, err := resume.NewClient(
 		func() (net.Conn, error) { return net.Dial("tcp", ln.Addr().String()) },
-		resume.ClientDefaults(),
+		cfg,
 	)
 	if err != nil {
 		t.Fatal(err)
