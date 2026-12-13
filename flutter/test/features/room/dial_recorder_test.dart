@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:isolate';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -8,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/dial_recorder_feedback.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
@@ -202,7 +204,160 @@ DialRecorderFeedbackSubmitter _feedbackSubmitter(
   );
 }
 
+DebugLogFile _logFile(String name, List<String> lines) => DebugLogFile(
+  name: name,
+  updatedAt: DateTime(2026, 12, 13, 10),
+  sizeBytes: utf8.encode(lines.join('\n')).length,
+  lines: lines,
+);
+
+({Directory dir, DebugLogStore store}) _createPersistentLogStore({
+  bool enabled = false,
+}) {
+  final dir = Directory.systemTemp.createTempSync('dial_recorder_log_test_');
+  addTearDown(() {
+    if (dir.existsSync()) {
+      dir.deleteSync(recursive: true);
+    }
+  });
+  final kv = MemoryKvStore();
+  final store = DebugLogStore.persistent(kvStore: kv, logDir: dir.path);
+  if (enabled) {
+    store.setEnabled(true);
+  }
+  addTearDown(store.dispose);
+  return (dir: dir, store: store);
+}
+
 void main() {
+  group('sliceRecordedDebugLog', () {
+    test('returns only newly appended lines without rotation', () {
+      final before = [
+        _logFile('debug.log', ['old-1', 'old-2']),
+        _logFile('debug.1.log', ['older-1']),
+      ];
+      final after = [
+        _logFile('debug.log', ['old-1', 'old-2', 'new-1', 'new-2']),
+        _logFile('debug.1.log', ['older-1']),
+      ];
+
+      expect(sliceRecordedDebugLog(before, after), 'new-1\nnew-2');
+    });
+
+    test('returns null when no new lines were written', () {
+      final snapshot = [
+        _logFile('debug.log', ['old-1', 'old-2']),
+        _logFile('debug.1.log', ['older-1']),
+      ];
+
+      expect(sliceRecordedDebugLog(snapshot, snapshot), isNull);
+    });
+
+    test(
+      'captures post-start lines across a single rotation in chronological order',
+      () {
+        final before = [
+          _logFile('debug.log', ['old-1', 'old-2']),
+          _logFile('debug.1.log', ['ancient-1']),
+        ];
+        final after = [
+          _logFile('debug.log', ['new-2', 'new-3']),
+          _logFile('debug.1.log', ['old-1', 'old-2', 'new-1']),
+          _logFile('debug.2.log', ['ancient-1']),
+        ];
+
+        expect(sliceRecordedDebugLog(before, after), 'new-1\nnew-2\nnew-3');
+      },
+    );
+
+    test(
+      'captures post-start lines across a double rotation in chronological order',
+      () {
+        final before = [
+          _logFile('debug.log', ['old-1', 'old-2']),
+        ];
+        final after = [
+          _logFile('debug.log', ['new-4']),
+          _logFile('debug.1.log', ['new-2', 'new-3']),
+          _logFile('debug.2.log', ['old-1', 'old-2', 'new-1']),
+        ];
+
+        expect(
+          sliceRecordedDebugLog(before, after),
+          'new-1\nnew-2\nnew-3\nnew-4',
+        );
+      },
+    );
+
+    test(
+      'captures all retained lines chronologically on full rollover (>= 3 rotations)',
+      () {
+        final before = [
+          _logFile('debug.log', ['old-1', 'old-2']),
+        ];
+        final after = [
+          _logFile('debug.log', ['new-5']),
+          _logFile('debug.1.log', ['new-3', 'new-4']),
+          _logFile('debug.2.log', ['new-1', 'new-2']),
+        ];
+
+        expect(
+          sliceRecordedDebugLog(before, after),
+          'new-1\nnew-2\nnew-3\nnew-4\nnew-5',
+        );
+      },
+    );
+
+    test(
+      'captures post-clear lines when logs are cleared mid-recording and returns null if empty',
+      () {
+        final before = [
+          _logFile('debug.log', ['old-1', 'old-2']),
+        ];
+        final afterWithLines = [
+          _logFile('debug.log', ['post-clear-1']),
+        ];
+
+        expect(sliceRecordedDebugLog(before, afterWithLines), 'post-clear-1');
+        expect(sliceRecordedDebugLog(before, const []), isNull);
+      },
+    );
+
+    test('captures all new lines when before snapshot is empty', () {
+      final after = [
+        _logFile('debug.log', ['new-3']),
+        _logFile('debug.1.log', ['new-1', 'new-2']),
+      ];
+
+      expect(sliceRecordedDebugLog(const [], after), 'new-1\nnew-2\nnew-3');
+    });
+
+    test(
+      'excludes pre-existing debug.1.log when before debug.log is empty',
+      () {
+        final before = [
+          _logFile('debug.log', const []),
+          _logFile('debug.1.log', ['old-rotated-1', 'old-rotated-2']),
+        ];
+        final afterUnchanged = [
+          _logFile('debug.log', const []),
+          _logFile('debug.1.log', ['old-rotated-1', 'old-rotated-2']),
+        ];
+        final afterNewAndRotated = [
+          _logFile('debug.log', ['new-2']),
+          _logFile('debug.1.log', ['new-1']),
+          _logFile('debug.2.log', ['old-rotated-1', 'old-rotated-2']),
+        ];
+
+        expect(sliceRecordedDebugLog(before, afterUnchanged), isNull);
+        expect(
+          sliceRecordedDebugLog(before, afterNewAndRotated),
+          'new-1\nnew-2',
+        );
+      },
+    );
+  });
+
   group('DialRecorderController', () {
     test(
       'full one-shot recording enables logs & wakelock, probes online nodes, '
@@ -211,8 +366,12 @@ void main() {
         final roomController = await _readyRoomController();
         addTearDown(roomController.dispose);
 
-        final debugLogStore = DebugLogStore.mock();
-        addTearDown(debugLogStore.dispose);
+        final logEnv = _createPersistentLogStore();
+        final debugLogFile = File('${logEnv.dir.path}/debug.log');
+        debugLogFile.writeAsStringSync(
+          '10:00:00.000 INF historical-pre-recording-line\n',
+        );
+        final debugLogStore = logEnv.store;
 
         final netcheckProbe = _FakeNetcheckProbe();
         final pingProbe = _FakePingProbe();
@@ -223,6 +382,10 @@ void main() {
         final wakelockCalls = <bool>[];
         final tunnDial = _FakeTunnDial(
           onConnect: (session) {
+            debugLogFile.writeAsStringSync(
+              '10:01:00.000 INF dial session target=${session.target.target}\n',
+              mode: FileMode.append,
+            );
             session.routeNotifier.value = const TunnelRoute(
               kind: TunnelRouteKind.relay,
               rtt: Duration(milliseconds: 44),
@@ -262,10 +425,10 @@ void main() {
         expect(wakelockCalls, const [true, false]);
         expect(netcheckProbe.relays, const ['tunn.sh']);
         expect(pingProbe.targets, const ['workstation-a', 'build-01']);
-        expect(
-          tunnDial.sessions.map((s) => s.target.target).toList(),
-          const ['workstation-a.tunn', 'build-01.tunn'],
-        );
+        expect(tunnDial.sessions.map((s) => s.target.target).toList(), const [
+          'workstation-a.tunn',
+          'build-01.tunn',
+        ]);
         for (final session in tunnDial.sessions) {
           expect(session.closed, isTrue);
           expect(session.stopped, isTrue);
@@ -299,7 +462,11 @@ void main() {
         expect(submission.diagnostics, contains('route=peer-relay'));
         expect(submission.debugLog, isNotNull);
         expect(submission.debugLog!.fileName, 'debug.log');
-        expect(submission.debugLog!.content, isNotEmpty);
+        expect(
+          submission.debugLog!.content,
+          isNot(contains('historical-pre-recording-line')),
+        );
+        expect(submission.debugLog!.content, contains('dial session target='));
       },
     );
 
@@ -567,25 +734,24 @@ void main() {
           greaterThan(maxFeedbackDebugLogBytes),
         );
 
-        final debugLogStore = DebugLogStore(
-          enabled: true,
-          files: [
-            DebugLogFile(
-              name: 'debug.log',
-              updatedAt: DateTime(2026, 12, 13, 10),
-              sizeBytes: utf8.encode(oversizedContent).length,
-              lines: [oversizedContent],
-            ),
-          ],
-        );
-        addTearDown(debugLogStore.dispose);
+        final logEnv = _createPersistentLogStore(enabled: true);
+        final debugLogFile = File('${logEnv.dir.path}/debug.log');
+        debugLogFile.writeAsStringSync('pre-existing-line\n');
+        final debugLogStore = logEnv.store;
 
         final feedbackService = _FakeFeedbackService();
         final recorder = DialRecorderController(
           roomController: roomController,
           netcheckProbe: _FakeNetcheckProbe(),
           pingProbe: _FakePingProbe(),
-          tunnDial: _FakeTunnDial(),
+          tunnDial: _FakeTunnDial(
+            onConnect: (_) {
+              debugLogFile.writeAsStringSync(
+                '$oversizedContent\n',
+                mode: FileMode.append,
+              );
+            },
+          ),
           debugLogStore: debugLogStore,
           onSubmitFeedback: _feedbackSubmitter(feedbackService),
           setWakelock: (_) async {},
@@ -598,13 +764,118 @@ void main() {
         expect(feedbackService.submissions, hasLength(1));
         final attachment = feedbackService.submissions.single.debugLog;
         expect(attachment, isNotNull);
-        expect(attachment!.sizeBytes, lessThanOrEqualTo(maxFeedbackDebugLogBytes));
+        expect(
+          attachment!.sizeBytes,
+          lessThanOrEqualTo(maxFeedbackDebugLogBytes),
+        );
         expect(
           utf8.encode(attachment.content).length,
           lessThanOrEqualTo(maxFeedbackDebugLogBytes),
         );
         expect(attachment.content.startsWith('\uFFFD'), isFalse);
         expect(attachment.content.contains('\uFFFD'), isFalse);
+        expect(attachment.content, isNot(contains('pre-existing-line')));
+      },
+    );
+
+    test(
+      'omits debug log attachment when no new lines are written during recording',
+      () async {
+        final roomController = await _readyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        addTearDown(roomController.dispose);
+
+        final logEnv = _createPersistentLogStore(enabled: true);
+        File(
+          '${logEnv.dir.path}/debug.log',
+        ).writeAsStringSync('10:00:00.000 INF stale-historical-line\n');
+
+        final feedbackService = _FakeFeedbackService();
+        final recorder = DialRecorderController(
+          roomController: roomController,
+          netcheckProbe: _FakeNetcheckProbe(),
+          pingProbe: _FakePingProbe(),
+          tunnDial: _FakeTunnDial(),
+          debugLogStore: logEnv.store,
+          onSubmitFeedback: _feedbackSubmitter(feedbackService),
+          setWakelock: (_) async {},
+          holdDuration: const Duration(milliseconds: 10),
+        );
+        addTearDown(recorder.dispose);
+
+        await recorder.start();
+
+        expect(feedbackService.submissions, hasLength(1));
+        expect(feedbackService.submissions.single.debugLog, isNull);
+      },
+    );
+
+    test(
+      'manual shareFeedback() after recording uploads only the recorded slice '
+      'and excludes post-recording log lines',
+      () async {
+        final roomController = await _readyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        addTearDown(roomController.dispose);
+
+        final logEnv = _createPersistentLogStore(enabled: true);
+        final debugLogFile = File('${logEnv.dir.path}/debug.log');
+        debugLogFile.writeAsStringSync('10:00:00.000 INF before-recording\n');
+
+        final feedbackService = _FakeFeedbackService();
+        final recorder = DialRecorderController(
+          roomController: roomController,
+          netcheckProbe: _FakeNetcheckProbe(),
+          pingProbe: _FakePingProbe(),
+          tunnDial: _FakeTunnDial(
+            onConnect: (_) {
+              debugLogFile.writeAsStringSync(
+                '10:01:00.000 INF during-recording\n',
+                mode: FileMode.append,
+              );
+            },
+          ),
+          debugLogStore: logEnv.store,
+          onSubmitFeedback: _feedbackSubmitter(feedbackService),
+          autoShareFeedback: false,
+          setWakelock: (_) async {},
+          holdDuration: const Duration(milliseconds: 10),
+        );
+        addTearDown(recorder.dispose);
+
+        await recorder.start();
+        expect(feedbackService.submissions, isEmpty);
+
+        // Append lines after recording has finished and refresh the store.
+        debugLogFile.writeAsStringSync(
+          '10:05:00.000 INF after-recording\n',
+          mode: FileMode.append,
+        );
+        await logEnv.store.refresh();
+
+        await recorder.shareFeedback();
+
+        expect(feedbackService.submissions, hasLength(1));
+        final attachment = feedbackService.submissions.single.debugLog;
+        expect(attachment, isNotNull);
+        expect(attachment!.fileName, 'debug.log');
+        expect(attachment.content, '10:01:00.000 INF during-recording');
+        expect(attachment.content, isNot(contains('before-recording')));
+        expect(attachment.content, isNot(contains('after-recording')));
       },
     );
 
@@ -966,10 +1237,7 @@ void main() {
         );
         expect(find.text('peer-relay · 194ms'), findsOneWidget);
         expect(find.text('45s left'), findsOneWidget);
-        expect(
-          find.text('Screen stays awake while recording'),
-          findsOneWidget,
-        );
+        expect(find.text('Screen stays awake while recording'), findsOneWidget);
         expect(find.text('Stop diagnostic'), findsOneWidget);
 
         // Stop recording -> auto-submits via Feedback -> Submitted state.
