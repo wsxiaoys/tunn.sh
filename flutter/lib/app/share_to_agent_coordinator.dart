@@ -66,6 +66,7 @@ class ShareToAgentCoordinator {
   StreamSubscription<BridgeSharePayload>? _subscription;
   final Queue<BridgeSharePayload> _queue = Queue<BridgeSharePayload>();
   final Set<String> _seenBatchIds = <String>{};
+  final Set<VoidCallback> _activeWaitCancels = <VoidCallback>{};
   bool _started = false;
   bool _presenting = false;
   bool _disposed = false;
@@ -223,10 +224,19 @@ class ShareToAgentCoordinator {
         completer.complete();
       }
     });
+    void cancelWait() {
+      timer.cancel();
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+
+    _activeWaitCancels.add(cancelWait);
     try {
       listener();
       await completer.future;
     } finally {
+      _activeWaitCancels.remove(cancelWait);
       timer.cancel();
       _roomController.removeListener(listener);
     }
@@ -637,10 +647,19 @@ class ShareToAgentCoordinator {
         );
       }
     });
+    void cancelWait() {
+      timer.cancel();
+      if (!completer.isCompleted) {
+        completer.complete('Share cancelled.');
+      }
+    }
+
+    _activeWaitCancels.add(cancelWait);
     try {
       onChanged();
       return await completer.future;
     } finally {
+      _activeWaitCancels.remove(cancelWait);
       timer.cancel();
       session.removeListener(onChanged);
     }
@@ -673,6 +692,10 @@ class ShareToAgentCoordinator {
   void dispose() {
     _disposed = true;
     _queue.clear();
+    for (final cancel in List<VoidCallback>.of(_activeWaitCancels)) {
+      cancel();
+    }
+    _activeWaitCancels.clear();
     final sub = _subscription;
     _subscription = null;
     if (sub != null) {
