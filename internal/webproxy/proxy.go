@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tunn.sh/internal/naming"
@@ -31,7 +32,10 @@ import (
 // DefaultPort is the loopback port the proxy listens on by default.
 const DefaultPort = 22879
 
-// Config configures a Server.
+// PACPath is the origin-form path the handler serves the PAC file on.
+const PACPath = "/proxy.pac"
+
+// Config configures a Handler or Server.
 type Config struct {
 	// Addr is the loopback listen address. Default "127.0.0.1:22879"; it must
 	// be a loopback host.
@@ -49,31 +53,30 @@ type Config struct {
 	spawn spawnFunc
 }
 
-// Server is a running loopback proxy.
-type Server struct {
-	cfg  Config
-	ln   net.Listener
-	srv  *http.Server
-	pool *pool
-	addr string
-	logw io.Writer
+// Handler is a mountable *.tunn HTTP/CONNECT/PAC proxy handler that owns no
+// listener. It can be mounted on a caller-owned http.Server alongside a
+// fallback handler (next) and toggled on or off at runtime.
+type Handler struct {
+	cfg     Config
+	pool    *pool
+	addr    string
+	logw    io.Writer
+	next    http.Handler
+	enabled atomic.Bool
 
 	closeOnce sync.Once
-	closeErr  error
 }
 
-// Start binds the loopback listener and serves the proxy until Close.
-func Start(cfg Config) (*Server, error) {
-	if cfg.Addr == "" {
-		cfg.Addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(DefaultPort))
-	}
-	host, _, err := net.SplitHostPort(cfg.Addr)
+// NewHandler builds the *.tunn proxy handler. next receives every request that
+// is not the PAC file and not a proxy request (absolute-URI http:// or
+// CONNECT). A nil next falls back to the proxy's HTTP path, matching Start's
+// historical behaviour.
+func NewHandler(cfg Config, next http.Handler) (*Handler, error) {
+	addr, err := normalizeAddr(cfg.Addr)
 	if err != nil {
-		return nil, fmt.Errorf("webproxy: invalid Addr %q: %w", cfg.Addr, err)
+		return nil, err
 	}
-	if !isLoopbackHost(host) {
-		return nil, fmt.Errorf("webproxy: Addr %q must be loopback", cfg.Addr)
-	}
+	cfg.Addr = addr
 	if len(cfg.SSH) == 0 {
 		if env := strings.Fields(os.Getenv("TUNN_SSH")); len(env) > 0 {
 			cfg.SSH = env
@@ -89,65 +92,148 @@ func Start(cfg Config) (*Server, error) {
 		logw = io.Discard
 	}
 
-	ln, err := net.Listen("tcp", cfg.Addr)
+	h := &Handler{
+		cfg:  cfg,
+		addr: addr,
+		logw: logw,
+		next: next,
+	}
+	h.enabled.Store(true)
+	spawn := cfg.spawn
+	if spawn == nil {
+		spawn = h.spawnSSH
+	}
+	h.pool = newPool(cfg.IdleTimeout, spawn, h.logf)
+	return h, nil
+}
+
+// SetEnabled enables or disables *.tunn forwarding at runtime. Disabling
+// stops new forwarding immediately and evicts idle pooled backends; PACPath
+// and next keep being served.
+func (h *Handler) SetEnabled(enabled bool) {
+	h.enabled.Store(enabled)
+	if !enabled {
+		h.pool.flushIdleBackends()
+	}
+}
+
+// Enabled reports whether *.tunn forwarding is currently enabled.
+func (h *Handler) Enabled() bool { return h.enabled.Load() }
+
+// Close terminates every pooled ssh child. It owns no listener.
+func (h *Handler) Close() error {
+	h.closeOnce.Do(func() {
+		h.pool.close()
+	})
+	return nil
+}
+
+// Server is a running loopback proxy.
+type Server struct {
+	ln      net.Listener
+	srv     *http.Server
+	handler *Handler
+	addr    string
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Start binds the loopback listener and serves the proxy until Close.
+func Start(cfg Config) (*Server, error) {
+	addr, err := normalizeAddr(cfg.Addr)
 	if err != nil {
-		return nil, fmt.Errorf("webproxy: listen on %s: %w", cfg.Addr, err)
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("webproxy: listen on %s: %w", addr, err)
+	}
+
+	cfg.Addr = ln.Addr().String()
+	h, err := NewHandler(cfg, nil)
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
 	}
 
 	s := &Server{
-		cfg:  cfg,
-		ln:   ln,
-		addr: ln.Addr().String(),
-		logw: logw,
+		ln:      ln,
+		handler: h,
+		addr:    cfg.Addr,
 	}
-	spawn := cfg.spawn
-	if spawn == nil {
-		spawn = s.spawnSSH
-	}
-	s.pool = newPool(cfg.IdleTimeout, spawn, s.logf)
 	s.srv = &http.Server{
-		Handler:           s,
+		Handler:           h,
 		ReadHeaderTimeout: 30 * time.Second,
-		ErrorLog:          log.New(logw, "", 0),
+		ErrorLog:          log.New(h.logw, "", 0),
 	}
 	go func() {
 		if err := s.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.logf("webproxy: serve: %v", err)
+			h.logf("webproxy: serve: %v", err)
 		}
 	}()
 	return s, nil
+}
+
+func normalizeAddr(addr string) (string, error) {
+	if addr == "" {
+		addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(DefaultPort))
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("webproxy: invalid Addr %q: %w", addr, err)
+	}
+	if !isLoopbackHost(host) {
+		return "", fmt.Errorf("webproxy: Addr %q must be loopback", addr)
+	}
+	return addr, nil
 }
 
 // Addr returns the address the proxy is listening on.
 func (s *Server) Addr() string { return s.addr }
 
 // PACURL returns the URL of the proxy's PAC file.
-func (s *Server) PACURL() string { return "http://" + s.addr + "/proxy.pac" }
+func (s *Server) PACURL() string { return "http://" + s.addr + PACPath }
 
 // Close stops the HTTP listener and terminates every pooled ssh child.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		s.closeErr = s.srv.Close()
-		s.pool.close()
+		_ = s.handler.Close()
 	})
 	return s.closeErr
 }
 
 // ServeHTTP dispatches CONNECT, PAC, and proxied HTTP requests.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handler.ServeHTTP(w, r)
+}
+
+// ServeHTTP dispatches CONNECT and absolute-URI requests to the proxy path,
+// origin-form PACPath to the PAC file, and everything else to next (or the
+// proxy's HTTP path when next is nil).
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
-		s.handleConnect(w, r)
+		h.handleConnect(w, r)
 		return
 	}
-	if r.URL.Host == "" && r.URL.Path == "/proxy.pac" {
-		s.handlePAC(w, r)
+	if r.URL.IsAbs() || r.URL.Host != "" {
+		h.handleHTTP(w, r)
 		return
 	}
-	s.handleHTTP(w, r)
+	if r.URL.Path == PACPath {
+		h.handlePAC(w, r)
+		return
+	}
+	if h.next != nil {
+		h.next.ServeHTTP(w, r)
+		return
+	}
+	h.handleHTTP(w, r)
 }
 
 // handlePAC serves the autoconfig script for direct (non-proxy) requests.
-func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handlePAC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -157,7 +243,7 @@ func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
 	// for every URL the browser opens.
 	body := "function FindProxyForURL(url, host) {\n" +
 		"  if (shExpMatch(host, \"*" + naming.TargetSuffix + "\")) {\n" +
-		"    return \"PROXY " + s.addr + "\";\n" +
+		"    return \"PROXY " + h.addr + "\";\n" +
 		"  }\n" +
 		"  return \"DIRECT\";\n" +
 		"}\n"
@@ -171,20 +257,24 @@ func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleHTTP forwards a plain HTTP or WebSocket request to the target node.
-func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.Enabled() {
+		h.writeForbidden(w)
+		return
+	}
 	t, ok := parseTarget(requestHost(r), 80)
 	if !ok {
-		s.writeForbidden(w)
+		h.writeForbidden(w)
 		return
 	}
 	if isUpgrade(r) {
-		s.handleUpgrade(w, r, t)
+		h.handleUpgrade(w, r, t)
 		return
 	}
 
-	conn, err := s.pool.dial(r.Context(), t.node, t.port)
+	conn, err := h.pool.dial(r.Context(), t.node, t.port)
 	if err != nil {
-		s.writeBadGateway(w, r, t, err)
+		h.writeBadGateway(w, r, t, err)
 		return
 	}
 	defer conn.Close()
@@ -197,12 +287,12 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	stripHopByHop(outreq.Header)
 
 	if err := outreq.Write(conn); err != nil {
-		s.writeBadGateway(w, r, t, &DialError{Node: t.node, Err: err})
+		h.writeBadGateway(w, r, t, &DialError{Node: t.node, Err: err})
 		return
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), outreq)
 	if err != nil {
-		s.writeBadGateway(w, r, t, &DialError{Node: t.node, Err: err})
+		h.writeBadGateway(w, r, t, &DialError{Node: t.node, Err: err})
 		return
 	}
 	defer resp.Body.Close()
@@ -215,10 +305,10 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 // handleUpgrade tunnels a WebSocket / upgrade request bidirectionally so the
 // 101 handshake and the framed stream pass through untouched.
-func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request, t target) {
-	conn, err := s.pool.dial(r.Context(), t.node, t.port)
+func (h *Handler) handleUpgrade(w http.ResponseWriter, r *http.Request, t target) {
+	conn, err := h.pool.dial(r.Context(), t.node, t.port)
 	if err != nil {
-		s.writeBadGateway(w, r, t, err)
+		h.writeBadGateway(w, r, t, err)
 		return
 	}
 	defer conn.Close()
@@ -230,13 +320,13 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request, t target)
 	}
 	client, brw, err := hj.Hijack()
 	if err != nil {
-		s.logf("webproxy: hijack: %v", err)
+		h.logf("webproxy: hijack: %v", err)
 		return
 	}
 	defer client.Close()
 
 	if err := writeUpgradeRequest(conn, r); err != nil {
-		s.logf("webproxy: write upgrade request: %v", err)
+		h.logf("webproxy: write upgrade request: %v", err)
 		return
 	}
 	pipe(client, brw, conn)
@@ -244,15 +334,19 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request, t target)
 
 // handleConnect tunnels an HTTPS/WSS CONNECT request. No first-byte TLS
 // sniffing: the tunnel is opaque.
-func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
-	t, ok := parseTarget(requestHost(r), 443)
-	if !ok {
-		s.writeForbidden(w)
+func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
+	if !h.Enabled() {
+		h.writeForbidden(w)
 		return
 	}
-	conn, err := s.pool.dial(r.Context(), t.node, t.port)
+	t, ok := parseTarget(requestHost(r), 443)
+	if !ok {
+		h.writeForbidden(w)
+		return
+	}
+	conn, err := h.pool.dial(r.Context(), t.node, t.port)
 	if err != nil {
-		s.writeBadGateway(w, r, t, err)
+		h.writeBadGateway(w, r, t, err)
 		return
 	}
 	defer conn.Close()
@@ -264,7 +358,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	client, _, err := hj.Hijack()
 	if err != nil {
-		s.logf("webproxy: hijack: %v", err)
+		h.logf("webproxy: hijack: %v", err)
 		return
 	}
 	defer client.Close()
@@ -386,8 +480,8 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// writeForbidden rejects a non-node target.
-func (s *Server) writeForbidden(w http.ResponseWriter) {
+// writeForbidden rejects a non-node target or a request while forwarding is disabled.
+func (h *Handler) writeForbidden(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusForbidden)
@@ -499,9 +593,9 @@ func classifyFailure(t target, err error) failure {
 }
 
 // writeBadGateway renders the HTML 502 diagnostics page.
-func (s *Server) writeBadGateway(w http.ResponseWriter, r *http.Request, t target, err error) {
+func (h *Handler) writeBadGateway(w http.ResponseWriter, r *http.Request, t target, err error) {
 	f := classifyFailure(t, err)
-	s.logf("webproxy: %s %s -> 502: %v", r.Method, requestHost(r), err)
+	h.logf("webproxy: %s %s -> 502: %v", r.Method, requestHost(r), err)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusBadGateway)
@@ -554,9 +648,9 @@ func badGatewayPage(f failure) string {
 }
 
 // logf writes a timestamped diagnostic line.
-func (s *Server) logf(format string, args ...any) {
-	if s.logw == nil {
+func (h *Handler) logf(format string, args ...any) {
+	if h.logw == nil {
 		return
 	}
-	fmt.Fprintf(s.logw, time.Now().Format("2006-01-02T15:04:05Z07:00")+" "+format+"\n", args...)
+	fmt.Fprintf(h.logw, time.Now().Format("2006-01-02T15:04:05Z07:00")+" "+format+"\n", args...)
 }
