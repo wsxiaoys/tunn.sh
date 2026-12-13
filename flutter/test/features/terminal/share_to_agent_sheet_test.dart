@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -87,6 +88,15 @@ void main() {
         sharedUrl: 'https://example.com/docs',
       );
       expect(urlOnly.initialPromptText, 'https://example.com/docs');
+    });
+
+    test('deduplicates coding-agent harnesses case-insensitively', () {
+      const node = ShareToAgentNodeOption(
+        name: 'workstation-a',
+        isOnline: true,
+        harnesses: <String>['', 'Claude', 'claude', 'CODEX', '  codex  ', 'Pi'],
+      );
+      expect(node.codingAgentHarnesses, <String>['claude', 'codex', 'pi']);
     });
   });
 
@@ -384,8 +394,12 @@ void main() {
         await tester.pump();
 
         expect(find.byKey(shareToAgentUploadingBannerKey), findsOneWidget);
+        expect(find.text('Uploading 2 files…'), findsOneWidget);
         expect(
-          find.text('Uploading 2 files to ~/.cache/tunn.sh/uploads/2026-12-13…'),
+          find.descendant(
+            of: find.byKey(shareToAgentUploadingBannerKey),
+            matching: find.text('~/.cache/tunn.sh/uploads/2026-12-13'),
+          ),
           findsOneWidget,
         );
         expect(submitted, isNull);
@@ -482,6 +496,323 @@ void main() {
       expect(result!.nodeName, 'workstation-a');
       expect(result!.harness, 'claude');
       expect(result!.prompt, 'https://example.com/pr/12');
+    });
+
+    testWidgets(
+      'didUpdateWidget switches away when selected node goes offline and recovers when a node comes online',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        var currentNodes = _sampleNodes();
+        late StateSetter rebuildParent;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark(),
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  rebuildParent = setState;
+                  return Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Material(
+                      color: AppPalette.tunn.panelFor(Brightness.dark),
+                      child: ShareToAgentSheet(
+                        palette: AppPalette.tunn,
+                        brightness: Brightness.dark,
+                        payload: const ShareToAgentPayload(
+                          sharedText: 'Reconcile node state',
+                        ),
+                        nodes: currentNodes,
+                        onSubmit: (submission) => submitted = submission,
+                        clock: _fixedClock,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+
+        expect(find.text('Start Claude Code'), findsOneWidget);
+
+        // Selected node workstation-a goes offline -> falls back to build-box.
+        rebuildParent(() {
+          currentNodes = const <ShareToAgentNodeOption>[
+            ShareToAgentNodeOption(
+              name: 'workstation-a',
+              isOnline: false,
+              isRecent: true,
+              harnesses: <String>['claude'],
+              recentDirs: <String>['/home/dev/project'],
+              home: '/home/dev',
+            ),
+            ShareToAgentNodeOption(
+              name: 'build-box',
+              isOnline: true,
+              harnesses: <String>['opencode'],
+              recentDirs: <String>['/srv/builds/app'],
+              home: '/home/builder',
+            ),
+          ];
+        });
+        await tester.pumpAndSettle();
+
+        expect(find.text('Start OpenCode'), findsOneWidget);
+        expect(
+          find.byKey(shareToAgentRecentDirKey('/srv/builds/app')),
+          findsOneWidget,
+        );
+
+        // All nodes go offline -> banner appears and submit disables.
+        rebuildParent(() {
+          currentNodes = const <ShareToAgentNodeOption>[
+            ShareToAgentNodeOption(
+              name: 'workstation-a',
+              isOnline: false,
+              harnesses: <String>['claude'],
+            ),
+            ShareToAgentNodeOption(
+              name: 'build-box',
+              isOnline: false,
+              harnesses: <String>['opencode'],
+            ),
+          ];
+        });
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsOneWidget);
+        expect(
+          tester.widget<FilledButton>(find.byKey(shareToAgentSubmitKey)).onPressed,
+          isNull,
+        );
+
+        // A node comes back online -> auto-selects it and re-enables submit.
+        rebuildParent(() {
+          currentNodes = const <ShareToAgentNodeOption>[
+            ShareToAgentNodeOption(
+              name: 'workstation-a',
+              isOnline: true,
+              harnesses: <String>['codex'],
+            ),
+          ];
+        });
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        expect(find.text('Start Codex'), findsOneWidget);
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pumpAndSettle();
+        expect(submitted?.nodeName, 'workstation-a');
+        expect(submitted?.harness, 'codex');
+      },
+    );
+
+    testWidgets(
+      'async onAnnotateAttachment guards re-entrancy, handles updated/null results, and ignores completion after unmount',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        var callCount = 0;
+        var completer = Completer<ShareToAgentAttachment?>();
+
+        const screenshot = ShareToAgentAttachment(
+          id: 'img-async',
+          fileName: 'capture.png',
+          sizeBytes: 64000,
+          isImage: true,
+        );
+
+        Widget buildSheet() => _wrapSheet(
+          ShareToAgentSheet(
+            palette: AppPalette.tunn,
+            brightness: Brightness.dark,
+            payload: const ShareToAgentPayload(attachments: [screenshot]),
+            nodes: _sampleNodes(),
+            onAnnotateAttachment: (_) {
+              callCount += 1;
+              return completer.future;
+            },
+            onSubmit: (submission) => submitted = submission,
+            clock: _fixedClock,
+          ),
+        );
+
+        await tester.pumpWidget(buildSheet());
+
+        // Tap annotate -> in-flight blocks overlapping taps & submit.
+        await tester.tap(
+          find.byKey(shareToAgentAttachmentAnnotateKey('img-async')),
+        );
+        await tester.pump();
+        expect(callCount, 1);
+        expect(
+          tester.widget<FilledButton>(find.byKey(shareToAgentSubmitKey)).onPressed,
+          isNull,
+        );
+
+        // Overlapping tap is ignored while annotation is in flight.
+        await tester.tap(
+          find.byKey(shareToAgentAttachmentAnnotateKey('img-async')),
+        );
+        await tester.pump();
+        expect(callCount, 1);
+
+        // Completing with null leaves attachment unchanged and re-enables submit.
+        completer.complete(null);
+        await tester.pumpAndSettle();
+        expect(find.text('Marked up'), findsNothing);
+        expect(
+          tester.widget<FilledButton>(find.byKey(shareToAgentSubmitKey)).onPressed,
+          isNotNull,
+        );
+
+        // Second tap completes with an updated attachment.
+        completer = Completer<ShareToAgentAttachment?>();
+        await tester.tap(
+          find.byKey(shareToAgentAttachmentAnnotateKey('img-async')),
+        );
+        await tester.pump();
+        completer.complete(screenshot.copyWith(markupApplied: true));
+        await tester.pumpAndSettle();
+        expect(find.text('Marked up'), findsOneWidget);
+
+        // Third tap, then dismiss (unmount) before completion -> no error.
+        completer = Completer<ShareToAgentAttachment?>();
+        await tester.tap(
+          find.byKey(shareToAgentAttachmentAnnotateKey('img-async')),
+        );
+        await tester.pump();
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        completer.complete(screenshot.copyWith(markupApplied: false));
+        await tester.pumpAndSettle();
+        expect(submitted, isNull);
+      },
+    );
+
+    testWidgets(
+      're-formats preserved directory for new node home on switch and supports inline directory pill editing',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        const nodes = <ShareToAgentNodeOption>[
+          ShareToAgentNodeOption(
+            name: 'workstation-a',
+            isOnline: true,
+            isRecent: true,
+            harnesses: <String>['claude'],
+            recentDirs: <String>['/home/dev/shared'],
+            home: '/home/dev',
+          ),
+          ShareToAgentNodeOption(
+            name: 'build-box',
+            isOnline: true,
+            harnesses: <String>['claude'],
+            recentDirs: <String>['/home/dev/shared'],
+            home: '/home/builder',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrapSheet(
+            ShareToAgentSheet(
+              palette: AppPalette.tunn,
+              brightness: Brightness.dark,
+              payload: const ShareToAgentPayload(sharedText: 'Run linter'),
+              nodes: nodes,
+              onSubmit: (submission) => submitted = submission,
+              clock: _fixedClock,
+            ),
+          ),
+        );
+
+        // Select /home/dev/shared on workstation-a (displayed as ~/shared).
+        await tester.tap(
+          find.byKey(shareToAgentRecentDirKey('/home/dev/shared')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('~/shared'), findsOneWidget);
+
+        // Switch to build-box (different home) -> preserved dir re-formats as
+        // /home/dev/shared instead of ~/shared.
+        await tester.tap(find.byKey(shareToAgentNodeKey('build-box')));
+        await tester.pumpAndSettle();
+        expect(find.text('/home/dev/shared'), findsOneWidget);
+
+        // Inline directory pill editing overrides the cwd.
+        await tester.tap(find.byKey(shareToAgentDirectoryPillKey));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(shareToAgentDirectoryFieldKey),
+          '~/custom-repo',
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pumpAndSettle();
+        expect(submitted, isNotNull);
+        expect(submitted!.nodeName, 'build-box');
+        expect(submitted!.cwd, '/home/builder/custom-repo');
+      },
+    );
+
+    testWidgets('hides directory controls when supportsCwd is false', (
+      tester,
+    ) async {
+      ShareToAgentSubmission? submitted;
+      await tester.pumpWidget(
+        _wrapSheet(
+          ShareToAgentSheet(
+            palette: AppPalette.tunn,
+            brightness: Brightness.dark,
+            payload: const ShareToAgentPayload(sharedText: 'Inspect logs'),
+            nodes: const <ShareToAgentNodeOption>[
+              ShareToAgentNodeOption(
+                name: 'dev-mini',
+                isOnline: true,
+                harnesses: <String>['claude'],
+                recentDirs: <String>['/home/dev/project'],
+                home: '/home/dev',
+                supportsCwd: false,
+              ),
+            ],
+            onSubmit: (submission) => submitted = submission,
+            clock: _fixedClock,
+          ),
+        ),
+      );
+
+      expect(find.byKey(shareToAgentDirectoryPillKey), findsNothing);
+      expect(
+        find.byKey(shareToAgentRecentDirKey('/home/dev/project')),
+        findsNothing,
+      );
+
+      await tester.tap(find.byKey(shareToAgentSubmitKey));
+      await tester.pumpAndSettle();
+      expect(submitted, isNotNull);
+      expect(submitted!.cwd, isNull);
+    });
+
+    testWidgets('empty nodes list shows no-online-nodes banner and disables submit', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _wrapSheet(
+          ShareToAgentSheet(
+            palette: AppPalette.tunn,
+            brightness: Brightness.dark,
+            payload: const ShareToAgentPayload(sharedText: 'Hello'),
+            nodes: const <ShareToAgentNodeOption>[],
+            onSubmit: (_) {},
+            clock: _fixedClock,
+          ),
+        ),
+      );
+
+      expect(find.byKey(shareToAgentNoOnlineNodesKey), findsOneWidget);
+      expect(
+        tester.widget<FilledButton>(find.byKey(shareToAgentSubmitKey)).onPressed,
+        isNull,
+      );
     });
   });
 }
