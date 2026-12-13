@@ -290,6 +290,9 @@ jobs:
           # exported C symbol itself rather than a raw substring count.
           test "$(nm -D bin/libtunn.so | grep -c tunn_dart_selftest || true)" = 0
           test "$(nm -D bin/libtunn_selftest.so | grep -c ' T tunn_dart_selftest_post_bytes' || true)" = 1
+          echo "shipped    nm -D bin/libtunn.so | grep -c tunn_dart_selftest => $(nm -D bin/libtunn.so | grep -c tunn_dart_selftest || true) (want 0)"
+          echo "selftest   nm -D bin/libtunn_selftest.so | grep -c ' T tunn_dart_selftest_post_bytes' => $(nm -D bin/libtunn_selftest.so | grep -c ' T tunn_dart_selftest_post_bytes' || true) (want 1)"
+          nm -D bin/libtunn_selftest.so | grep tunn_dart_selftest
           out=$(TUNN_REQUIRE_DART_ABI_CHECK=1 go test -v ./cmd/libtunn -run '^TestDartDLABIAgainstSDKHeaders$' -count=1)
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q -- '--- PASS: TestDartDLABIAgainstSDKHeaders'
