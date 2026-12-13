@@ -262,18 +262,13 @@ jobs:
           # `script` runs on the host with the emulator up and ANDROID_SERIAL
           # set. The screen recording is a supporting artifact; the verdict is
           # the driver's.
-          script: |
-            adb shell screenrecord --time-limit 900 --bit-rate 2000000 /sdcard/pool-screenrecord.mp4 &
-            REC=$!
-            bash "$GITHUB_WORKSPACE/scripts/pool-drive.sh"
-            RC=$?
-            # Stop the recorder explicitly: on an early driver failure the
-            # `wait` below would otherwise block for the 900 s screenrecord
-            # limit before the run could finish.
-            adb shell pkill -INT screenrecord 2>/dev/null || true
-            wait "$REC" 2>/dev/null || true
-            adb pull /sdcard/pool-screenrecord.mp4 /tmp/pool-screenrecord.mp4 2>/dev/null || true
-            exit "$RC"
+          # NOTE: this action runs each *line* of `script:` in its own
+          # `/usr/bin/sh -c`, so shell state does not survive a line break —
+          # `RC=$?` on its own line and `exit "$RC"` on a later one meant the
+          # driver's exit code was lost and the step died with
+          # `exit: Illegal number:` + exit 2 even when every assertion passed
+          # (run 49039811799). Keep the whole thing on ONE line.
+          script: 'adb shell screenrecord --time-limit 900 --bit-rate 2000000 /sdcard/pool-screenrecord.mp4 & REC=$!; bash "$GITHUB_WORKSPACE/scripts/pool-drive.sh"; RC=$?; adb shell pkill -INT screenrecord 2>/dev/null || true; wait "$REC" 2>/dev/null || true; adb pull /sdcard/pool-screenrecord.mp4 /tmp/pool-screenrecord.mp4 2>/dev/null || true; echo "pool-drive.sh exited $RC"; exit "$RC"'
 
       - name: upload the run evidence
         if: always()
