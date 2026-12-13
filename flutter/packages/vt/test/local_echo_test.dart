@@ -586,5 +586,171 @@ void main() {
         expect(engine.isMuted, isFalse);
       });
     });
+
+    test(
+      'updateRouteRtt dropping from high RTT to low RTT while pending arms reveal timer',
+      () {
+        fakeAsync((async) {
+          var now = DateTime(2026, 12, 12, 10);
+          final engine = LocalEchoEngine(clock: () => now);
+          addTearDown(engine.dispose);
+
+          // High relay RTT activates immediately.
+          engine.updateRouteRtt(const Duration(milliseconds: 200));
+          expect(engine.isActive, isTrue);
+
+          engine.recordPrintable('a', _state(cursorX: 2));
+          expect(engine.overlay?.cells, const [LocalEchoCell(col: 2, text: 'a')]);
+
+          // Route upgrades to low-RTT direct before srtt is measured.
+          engine.updateRouteRtt(const Duration(milliseconds: 20));
+          expect(engine.isActive, isFalse);
+          expect(engine.overlay, isNull);
+          expect(engine.pendingCount, 1);
+
+          // Reveal timer must be armed so unconfirmed op reveals after pendingRevealDelay.
+          async.elapse(const Duration(milliseconds: 100));
+          now = now.add(const Duration(milliseconds: 100));
+          expect(engine.overlay?.cells, const [LocalEchoCell(col: 2, text: 'a')]);
+          expect(engine.isActive, isTrue);
+        });
+      },
+    );
+  });
+
+  group('LocalEchoEngine TUI redraw reconciliation', () {
+    test(
+      'confirms pending inserts across TUI redraw chunks with cursor positioning and ?25l/?25h',
+      () {
+        fakeAsync((async) {
+          var now = DateTime(2026, 12, 12, 10);
+          final engine = LocalEchoEngine(clock: () => now);
+          addTearDown(engine.dispose);
+          engine.updateRouteRtt(const Duration(milliseconds: 200));
+
+          engine.recordPrintable('hi', _state(cursorX: 4, cursorY: 10));
+          expect(engine.pendingCount, 2);
+
+          // Status-bar-only TUI redraw before echo arrives (deltaX == 0):
+          // keeps pending predictions alive without muting.
+          now = now.add(const Duration(milliseconds: 50));
+          engine.onServerOutput(
+            before: _state(cursorX: 4, cursorY: 10),
+            after: _state(cursorX: 4, cursorY: 10),
+            filteredOutput: '\x1b[?25l\x1b[1;1Hstatus: ok\x1b[11;5H\x1b[?25h',
+            readCellText: (col, row) => '',
+          );
+          expect(engine.pendingCount, 2);
+          expect(engine.isMuted, isFalse);
+          expect(engine.overlay?.cells, const [
+            LocalEchoCell(col: 4, text: 'h'),
+            LocalEchoCell(col: 5, text: 'i'),
+          ]);
+
+          // TUI redraw echoes 'h' alongside status bar repaint and cursor positioning.
+          now = now.add(const Duration(milliseconds: 100));
+          engine.onServerOutput(
+            before: _state(cursorX: 4, cursorY: 10),
+            after: _state(cursorX: 5, cursorY: 10),
+            filteredOutput:
+                '\x1b[?25l\x1b[1;1Hstatus: typing\x1b[11;5Hh\x1b[?25h',
+            readCellText: (col, row) =>
+                (row == 10 && col == 4) ? 'h' : '',
+          );
+          expect(engine.pendingCount, 1);
+          expect(engine.isMuted, isFalse);
+          expect(
+            engine.overlay,
+            LocalEchoOverlay(
+              row: 10,
+              cells: const [LocalEchoCell(col: 5, text: 'i')],
+              cursorCol: 6,
+              cursorRow: 10,
+            ),
+          );
+
+          // Simple ?25l/?25h wrapped echo confirms via token path even without readCellText.
+          now = now.add(const Duration(milliseconds: 50));
+          engine.onServerOutput(
+            before: _state(cursorX: 5, cursorY: 10),
+            after: _state(cursorX: 6, cursorY: 10),
+            filteredOutput: '\x1b[?25li\x1b[?25h',
+          );
+          expect(engine.pendingCount, 0);
+          expect(engine.overlay, isNull);
+          expect(engine.isMuted, isFalse);
+
+          // Subsequent typing continues predicting without being muted.
+          engine.recordPrintable('!', _state(cursorX: 6, cursorY: 10));
+          expect(engine.overlay?.cells, const [LocalEchoCell(col: 6, text: '!')]);
+        });
+      },
+    );
+
+    test(
+      'confirms pending backspaces across TUI redraw chunks via grid fallback',
+      () {
+        fakeAsync((async) {
+          var now = DateTime(2026, 12, 12, 10);
+          final engine = LocalEchoEngine(clock: () => now);
+          addTearDown(engine.dispose);
+          engine.updateRouteRtt(const Duration(milliseconds: 200));
+
+          engine.recordBackspace(_state(cursorX: 8, cursorY: 10));
+          engine.recordBackspace(_state(cursorX: 8, cursorY: 10));
+          expect(engine.pendingCount, 2);
+
+          // TUI repaints prompt line with cursor positioning and clears cols 6..7.
+          now = now.add(const Duration(milliseconds: 150));
+          engine.onServerOutput(
+            before: _state(cursorX: 8, cursorY: 10),
+            after: _state(cursorX: 6, cursorY: 10),
+            filteredOutput: '\x1b[?25l\x1b[11;7H  \x1b[11;7H\x1b[?25h',
+            readCellText: (col, row) => ' ',
+          );
+          expect(engine.pendingCount, 0);
+          expect(engine.overlay, isNull);
+          expect(engine.isMuted, isFalse);
+        });
+      },
+    );
+
+    test(
+      'TUI redraw that masks input with * or echoes wrong char still rolls back and mutes',
+      () {
+        fakeAsync((async) {
+          final engine = LocalEchoEngine();
+          addTearDown(engine.dispose);
+          engine.updateRouteRtt(const Duration(milliseconds: 200));
+
+          // TUI password field masks 's' with '*'.
+          engine.recordPrintable('s', _state(cursorX: 10, cursorY: 5));
+          engine.onServerOutput(
+            before: _state(cursorX: 10, cursorY: 5),
+            after: _state(cursorX: 11, cursorY: 5),
+            filteredOutput: '\x1b[?25l\x1b[6;11H*\x1b[?25h',
+            readCellText: (col, row) => (row == 5 && col == 10) ? '*' : '',
+          );
+          expect(engine.overlay, isNull);
+          expect(engine.pendingCount, 0);
+          expect(engine.isMuted, isTrue);
+
+          // Unmute via Enter.
+          engine.recordNonEchoInput(isEnter: true);
+
+          // TUI echoes wrong character 'x' instead of 'a'.
+          engine.recordPrintable('a', _state(cursorX: 10, cursorY: 5));
+          engine.onServerOutput(
+            before: _state(cursorX: 10, cursorY: 5),
+            after: _state(cursorX: 11, cursorY: 5),
+            filteredOutput: '\x1b[?25l\x1b[6;11Hx\x1b[?25h',
+            readCellText: (col, row) => (row == 5 && col == 10) ? 'x' : '',
+          );
+          expect(engine.overlay, isNull);
+          expect(engine.pendingCount, 0);
+          expect(engine.isMuted, isTrue);
+        });
+      },
+    );
   });
 }

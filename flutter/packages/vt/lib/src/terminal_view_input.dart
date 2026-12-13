@@ -69,6 +69,13 @@ extension _VtInputPlumbing on VtTerminalViewState {
     _emitSoftKey(VtKey.backspace);
   }
 
+  void _handleMoveCursorLeft() {
+    if (widget.readOnly) {
+      return;
+    }
+    _emitSoftKey(VtKey.arrowLeft);
+  }
+
   void _handleTextAction(TextInputAction action) {
     if (widget.readOnly) {
       return;

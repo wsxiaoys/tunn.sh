@@ -17,6 +17,7 @@ class VtTextInput extends StatefulWidget {
     this.deleteDetection = false,
     required this.onInsert,
     required this.onDelete,
+    this.onMoveCursorLeft,
     this.onComposing,
     required this.onAction,
     required this.onKeyEvent,
@@ -32,6 +33,7 @@ class VtTextInput extends StatefulWidget {
   final bool deleteDetection;
   final ValueChanged<String> onInsert;
   final VoidCallback onDelete;
+  final VoidCallback? onMoveCursorLeft;
   final ValueChanged<String?>? onComposing;
   final ValueChanged<TextInputAction> onAction;
   final FocusOnKeyEventCallback onKeyEvent;
@@ -42,9 +44,45 @@ class VtTextInput extends StatefulWidget {
 
 /// State for [VtTextInput], managing the active [TextInputConnection].
 class VtTextInputState extends State<VtTextInput> with TextInputClient {
+  static const _knownAutoPairs = <String>{
+    // ASCII auto-pairs.
+    '()',
+    '[]',
+    '{}',
+    '<>',
+    '""',
+    "''",
+    '``',
+    // CJK / fullwidth auto-pairs.
+    '（）',
+    '【】',
+    '「」',
+    '『』',
+    '《》',
+    '〈〉',
+    '“”',
+    '‘’',
+    '〔〕',
+  };
+
   TextInputConnection? _connection;
 
   late TextEditingValue _currentEditingState = _initEditingState;
+
+  TextEditingValue? _lastCommittedValue;
+  String? _lastCommittedDelta;
+  int _lastCommittedSentinelLen = 0;
+  bool _lastCommittedMovedCursorLeft = false;
+
+  static bool _isKnownAutoPair(String? text) =>
+      text != null && _knownAutoPairs.contains(text);
+
+  void _clearLastCommitted() {
+    _lastCommittedValue = null;
+    _lastCommittedDelta = null;
+    _lastCommittedSentinelLen = 0;
+    _lastCommittedMovedCursorLeft = false;
+  }
 
   bool get hasInputConnection => _connection != null && _connection!.attached;
 
@@ -108,6 +146,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
         _connection!.updateConfig(_inputConfiguration);
       }
       if (widget.deleteDetection != oldWidget.deleteDetection) {
+        _clearLastCommitted();
         _currentEditingState = _initEditingState;
         _connection!.setEditingState(_initEditingState);
       }
@@ -155,6 +194,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     if (hasInputConnection) {
       _connection!.show();
     } else {
+      _clearLastCommitted();
       _currentEditingState = _initEditingState;
       _connection = TextInput.attach(this, _inputConfiguration);
       _connection!.setEditingState(_initEditingState);
@@ -166,6 +206,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
     if (_isComposing(_currentEditingState)) {
       widget.onComposing?.call(null);
     }
+    _clearLastCommitted();
     _currentEditingState = _initEditingState;
   }
 
@@ -200,34 +241,7 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
   @override
   AutofillScope? get currentAutofillScope => null;
 
-  @override
-  void updateEditingValue(TextEditingValue value) {
-    _currentEditingState = value;
-
-    if (_isComposing(value)) {
-      widget.onComposing?.call(value.composing.textInside(value.text));
-      return;
-    }
-
-    widget.onComposing?.call(null);
-
-    final sentinel = _initEditingState.text;
-    if (sentinel.isNotEmpty && value.text.startsWith(sentinel)) {
-      final delta = value.text.substring(sentinel.length);
-      if (delta.isNotEmpty) {
-        widget.onInsert(delta);
-      }
-    } else if (sentinel.isNotEmpty && sentinel.startsWith(value.text)) {
-      widget.onDelete();
-    } else if (sentinel.isNotEmpty && value.text.endsWith(sentinel)) {
-      final delta = value.text.substring(0, value.text.length - sentinel.length);
-      if (delta.isNotEmpty) {
-        widget.onInsert(delta);
-      }
-    } else if (value.text.isNotEmpty) {
-      widget.onInsert(value.text);
-    }
-
+  void _resetEditingStateIfNeeded() {
     if (!_isComposing(_currentEditingState) &&
         _currentEditingState != _initEditingState) {
       _currentEditingState = _initEditingState;
@@ -235,6 +249,85 @@ class VtTextInputState extends State<VtTextInput> with TextInputClient {
         _connection!.setEditingState(_initEditingState);
       }
     }
+  }
+
+  @override
+  void updateEditingValue(TextEditingValue value) {
+    _currentEditingState = value;
+
+    if (_isComposing(value)) {
+      _clearLastCommitted();
+      widget.onComposing?.call(value.composing.textInside(value.text));
+      return;
+    }
+
+    widget.onComposing?.call(null);
+
+    // Suppress duplicate insertion when an IME sends a second selection-only
+    // callback on the stale pre-reset text before the platform processes our
+    // reset to _initEditingState (common with iOS/macOS CJK & ASCII auto-pair).
+    final lastCommitted = _lastCommittedValue;
+    if (lastCommitted != null &&
+        value.text == lastCommitted.text &&
+        value.selection != lastCommitted.selection) {
+      final shouldMoveLeft =
+          !_lastCommittedMovedCursorLeft &&
+          _isKnownAutoPair(_lastCommittedDelta) &&
+          value.selection.isCollapsed &&
+          value.selection.baseOffset == _lastCommittedSentinelLen + 1;
+      _clearLastCommitted();
+      if (shouldMoveLeft) {
+        widget.onMoveCursorLeft?.call();
+      }
+      _resetEditingStateIfNeeded();
+      return;
+    }
+
+    _clearLastCommitted();
+
+    final sentinel = _initEditingState.text;
+    if (value.text == sentinel) {
+      _resetEditingStateIfNeeded();
+      return;
+    }
+
+    String? insertedDelta;
+    var insertedPrefixLen = 0;
+    if (sentinel.isNotEmpty && value.text.startsWith(sentinel)) {
+      final delta = value.text.substring(sentinel.length);
+      if (delta.isNotEmpty) {
+        insertedDelta = delta;
+        insertedPrefixLen = sentinel.length;
+      }
+    } else if (sentinel.isNotEmpty && sentinel.startsWith(value.text)) {
+      widget.onDelete();
+    } else if (sentinel.isNotEmpty && value.text.endsWith(sentinel)) {
+      final delta = value.text.substring(0, value.text.length - sentinel.length);
+      if (delta.isNotEmpty) {
+        insertedDelta = delta;
+        insertedPrefixLen = 0;
+      }
+    } else if (value.text.isNotEmpty) {
+      insertedDelta = value.text;
+      insertedPrefixLen = 0;
+    }
+
+    if (insertedDelta != null) {
+      widget.onInsert(insertedDelta);
+      final movedCursorLeft =
+          _isKnownAutoPair(insertedDelta) &&
+          value.selection.isCollapsed &&
+          value.selection.baseOffset == insertedPrefixLen + 1;
+      if (movedCursorLeft) {
+        widget.onMoveCursorLeft?.call();
+      }
+      _lastCommittedValue = value;
+      _lastCommittedDelta = insertedDelta;
+      _lastCommittedSentinelLen = insertedPrefixLen;
+      _lastCommittedMovedCursorLeft = movedCursorLeft;
+    }
+
+    _resetEditingStateIfNeeded();
   }
 
   @override
