@@ -256,7 +256,8 @@ func TestCanRouteCandidateSkipsULAWithoutLocalULA(t *testing.T) {
 		t.Error("expected remote fc00::/7 ULA candidate to be skipped when local host has no ULA")
 	}
 
-	// Once the local host gains a ULA address, remote ULA candidates become routable.
+	// Once the local host gains a ULA address covering the candidate's subnet,
+	// that remote ULA candidate becomes routable.
 	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
 		{
 			Name:      "en0",
@@ -265,11 +266,86 @@ func TestCanRouteCandidateSkipsULAWithoutLocalULA(t *testing.T) {
 			Addrs: []netip.Prefix{
 				netip.MustParsePrefix("192.168.1.20/24"),
 				netip.MustParsePrefix("2001:db8::20/64"),
-				netip.MustParsePrefix("fd00::20/64"),
+				netip.MustParsePrefix("fd00:db8::20/64"),
 			},
 		},
 	})
 	if !u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:db8::1", Port: 4433}) {
 		t.Error("expected remote ULA candidate to be routable when local host has a ULA")
+	}
+}
+
+// TestCanRouteCandidateULAUsesSameSubnet verifies that a ULA candidate is only
+// admitted when it falls within a subnet the local host is actually on, and a
+// ULA candidate on a foreign subnet is filtered even when the host has another ULA.
+func TestCanRouteCandidateULAUsesSameSubnet(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "en0",
+			IsDefault: true,
+			IsUp:      true,
+			Addrs: []netip.Prefix{
+				netip.MustParsePrefix("192.168.1.20/24"),
+				netip.MustParsePrefix("fd00:1::20/64"),
+			},
+		},
+	})
+
+	var u udpTransport
+	if u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:2::1", Port: 4433}) {
+		t.Error("expected ULA candidate on foreign subnet fd00:2::1 to be filtered")
+	}
+	if !u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:1::99", Port: 4433}) {
+		t.Error("expected ULA candidate on local subnet fd00:1::99 to be admitted")
+	}
+}
+
+// TestCanRouteCandidatePublicIPv6RequiresDefaultRoute verifies that a public
+// unicast IPv6 candidate is filtered when the default interface carries only
+// IPv4 and only a non-default interface has public IPv6, and is admitted once
+// the default interface carries public IPv6.
+func TestCanRouteCandidatePublicIPv6RequiresDefaultRoute(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "en0",
+			IsDefault: true,
+			IsUp:      true,
+			Addrs: []netip.Prefix{
+				netip.MustParsePrefix("192.168.1.20/24"),
+			},
+		},
+		{
+			Name:      "en1",
+			IsDefault: false,
+			IsUp:      true,
+			Addrs: []netip.Prefix{
+				netip.MustParsePrefix("2001:db8::20/64"),
+			},
+		},
+	})
+
+	var u udpTransport
+	cand := proto.Candidate{Type: "host", Host: "2001:db8::99", Port: 4433}
+	if u.canRouteCandidate(cand) {
+		t.Error("expected public IPv6 candidate to be filtered when default interface is IPv4-only")
+	}
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "en0",
+			IsDefault: true,
+			IsUp:      true,
+			Addrs: []netip.Prefix{
+				netip.MustParsePrefix("192.168.1.20/24"),
+				netip.MustParsePrefix("2001:db8::20/64"),
+			},
+		},
+	})
+	if !u.canRouteCandidate(cand) {
+		t.Error("expected public IPv6 candidate to be admitted when default interface carries public IPv6")
 	}
 }

@@ -194,6 +194,29 @@ func HasPublicIPv6(addrs []Addr) bool {
 	return false
 }
 
+// HasRoutedPublicIPv6 reports whether a globally routable public unicast IPv6
+// address is one the host can actually route to: it must sit on the
+// default-route interface (Priority prioDefault), i.e. IPv6 has a default route.
+// When no address carries the default-route priority (the host could not report
+// a default route) it falls back to HasPublicIPv6, so a platform that cannot
+// name its default route is not blanket-filtered.
+func HasRoutedPublicIPv6(addrs []Addr) bool {
+	haveDefault := false
+	for _, a := range addrs {
+		if a.Priority != prioDefault {
+			continue
+		}
+		haveDefault = true
+		if ip := a.IP.Unmap(); ip.Is6() && IsPublic(ip) {
+			return true
+		}
+	}
+	if !haveDefault {
+		return HasPublicIPv6(addrs)
+	}
+	return false
+}
+
 // HasULAIPv6 reports whether addrs contains at least one IPv6 Unique Local
 // Address (fc00::/7, RFC 4193).
 func HasULAIPv6(addrs []Addr) bool {
