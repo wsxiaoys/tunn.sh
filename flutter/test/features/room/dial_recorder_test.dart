@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:isolate';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -399,6 +400,198 @@ void main() {
       expect(tunnDial.sessions.length, greaterThanOrEqualTo(2));
       expect(recorder.isRecording, isFalse);
     });
+
+    test(
+      'onlineNodes.isEmpty resets isRecording to false and does not auto-submit feedback',
+      () async {
+        final roomController = await _readyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'offline-box',
+              online: false,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        addTearDown(roomController.dispose);
+
+        final debugLogStore = DebugLogStore.mock(enabled: true);
+        addTearDown(debugLogStore.dispose);
+
+        final feedbackService = _FakeFeedbackService();
+        final wakelockCalls = <bool>[];
+        final recorder = DialRecorderController(
+          roomController: roomController,
+          netcheckProbe: _FakeNetcheckProbe(),
+          pingProbe: _FakePingProbe(),
+          tunnDial: _FakeTunnDial(),
+          debugLogStore: debugLogStore,
+          feedbackService: feedbackService,
+          setWakelock: (enabled) async => wakelockCalls.add(enabled),
+        );
+        addTearDown(recorder.dispose);
+
+        await recorder.start();
+
+        expect(recorder.isRecording, isFalse);
+        expect(recorder.phase, DialRecorderPhase.done);
+        expect(recorder.round, 0);
+        expect(wakelockCalls, const [true, false]);
+        expect(feedbackService.submissions, isEmpty);
+      },
+    );
+
+    test(
+      'missing room identity resets isRecording to false and does not auto-submit feedback',
+      () async {
+        final repo = InMemoryRoomRepository();
+        final client = FakeRoomClient();
+        final roomController = RoomController(repo, client);
+        addTearDown(roomController.dispose);
+        expect(roomController.identity, isNull);
+
+        final debugLogStore = DebugLogStore.mock(enabled: true);
+        addTearDown(debugLogStore.dispose);
+
+        final feedbackService = _FakeFeedbackService();
+        final wakelockCalls = <bool>[];
+        final recorder = DialRecorderController(
+          roomController: roomController,
+          netcheckProbe: _FakeNetcheckProbe(),
+          pingProbe: _FakePingProbe(),
+          tunnDial: _FakeTunnDial(),
+          debugLogStore: debugLogStore,
+          feedbackService: feedbackService,
+          setWakelock: (enabled) async => wakelockCalls.add(enabled),
+        );
+        addTearDown(recorder.dispose);
+
+        await recorder.start();
+
+        expect(recorder.isRecording, isFalse);
+        expect(recorder.phase, DialRecorderPhase.failed);
+        expect(recorder.statusError, isNotNull);
+        expect(wakelockCalls, const [true, false]);
+        expect(feedbackService.submissions, isEmpty);
+      },
+    );
+
+    test(
+      'dispose() mid-hold closes active socket and does not throw after dispose',
+      () async {
+        final roomController = await _readyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        addTearDown(roomController.dispose);
+
+        final debugLogStore = DebugLogStore.mock(enabled: true);
+        addTearDown(debugLogStore.dispose);
+
+        final wakelockCalls = <bool>[];
+        final connected = Completer<_DialSessionRecord>();
+        final tunnDial = _FakeTunnDial(
+          onConnect: (session) {
+            if (!connected.isCompleted) {
+              connected.complete(session);
+            }
+          },
+        );
+
+        final recorder = DialRecorderController(
+          roomController: roomController,
+          netcheckProbe: _FakeNetcheckProbe(),
+          pingProbe: _FakePingProbe(),
+          tunnDial: tunnDial,
+          debugLogStore: debugLogStore,
+          feedbackService: _FakeFeedbackService(),
+          setWakelock: (enabled) async => wakelockCalls.add(enabled),
+          holdDuration: const Duration(seconds: 90),
+        );
+
+        final runFuture = recorder.start();
+        final session = await connected.future;
+
+        recorder.dispose();
+        await expectLater(runFuture, completes);
+
+        expect(session.closed, isTrue);
+        expect(session.stopped, isTrue);
+        expect(wakelockCalls, const [true, false]);
+      },
+    );
+
+    test(
+      'multi-byte UTF-8 tail truncation stays within maxFeedbackDebugLogBytes '
+      'with no leading replacement character',
+      () async {
+        final roomController = await _readyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        addTearDown(roomController.dispose);
+
+        // 'é' is 2 bytes (0xC3 0xA9); with a 1-byte 'a' prefix, slicing at
+        // rawBytes.length - maxFeedbackDebugLogBytes lands squarely on a
+        // continuation byte (0xA9).
+        const emojiChar = 'é';
+        const repeatCount = (maxFeedbackDebugLogBytes ~/ 2) + 50;
+        final oversizedContent = 'a${emojiChar * repeatCount}';
+        expect(
+          utf8.encode(oversizedContent).length,
+          greaterThan(maxFeedbackDebugLogBytes),
+        );
+
+        final debugLogStore = DebugLogStore(
+          enabled: true,
+          files: [
+            DebugLogFile(
+              name: 'debug.log',
+              updatedAt: DateTime(2026, 12, 13, 10),
+              sizeBytes: utf8.encode(oversizedContent).length,
+              lines: [oversizedContent],
+            ),
+          ],
+        );
+        addTearDown(debugLogStore.dispose);
+
+        final feedbackService = _FakeFeedbackService();
+        final recorder = DialRecorderController(
+          roomController: roomController,
+          netcheckProbe: _FakeNetcheckProbe(),
+          pingProbe: _FakePingProbe(),
+          tunnDial: _FakeTunnDial(),
+          debugLogStore: debugLogStore,
+          feedbackService: feedbackService,
+          setWakelock: (_) async {},
+          holdDuration: const Duration(milliseconds: 10),
+        );
+        addTearDown(recorder.dispose);
+
+        await recorder.start();
+
+        expect(feedbackService.submissions, hasLength(1));
+        final attachment = feedbackService.submissions.single.debugLog;
+        expect(attachment, isNotNull);
+        expect(attachment!.sizeBytes, lessThanOrEqualTo(maxFeedbackDebugLogBytes));
+        expect(
+          utf8.encode(attachment.content).length,
+          lessThanOrEqualTo(maxFeedbackDebugLogBytes),
+        );
+        expect(attachment.content.startsWith('\uFFFD'), isFalse);
+        expect(attachment.content.contains('\uFFFD'), isFalse);
+      },
+    );
   });
 
   group('RoomInfoPage & DialRecorderPage widgets', () {
