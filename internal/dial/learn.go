@@ -744,7 +744,13 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 		return nil, nil, false
 	}
 	if cache != nil && res.V4.Class != "" {
-		cacheClass(cache, key, res.V4.Class, hit, cached)
+		// A cone with an invalid mapping is not a usable verdict: the mapping it was
+		// inferred from belongs to a secondary leg, not the primary, so caching
+		// "cone => probe the primary only" would lock every later dial onto a silent
+		// primary and it would never regain an srflx. Every other class caches as before.
+		if srflx != nil || res.V4.Class != stun.NATCone {
+			cacheClass(cache, key, res.V4.Class, hit, cached)
+		}
 		// On a fresh (non-hairpin) IPv4 srflx mapping, asynchronously test
 		// whether the NAT supports hairpinning. Best-effort and never blocks
 		// the dial; a non-reply caches natCacheHairpin for subsequent dials.

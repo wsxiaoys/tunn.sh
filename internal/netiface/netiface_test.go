@@ -139,6 +139,37 @@ func TestHasPublicIPv6(t *testing.T) {
 	}
 }
 
+func TestHasRoutedPublicIPv6(t *testing.T) {
+	t.Parallel()
+	if HasRoutedPublicIPv6(nil) {
+		t.Error("HasRoutedPublicIPv6(nil) = true, want false")
+	}
+	// Default interface has only IPv4; secondary interface carries public IPv6.
+	v4DefaultSecondaryV6 := []Addr{
+		{IP: addr(t, "192.168.1.20"), Iface: "en0", Priority: prioDefault},
+		{IP: addr(t, "2001:db8::20"), Iface: "en1", Priority: prioPhysical},
+	}
+	if HasRoutedPublicIPv6(v4DefaultSecondaryV6) {
+		t.Error("HasRoutedPublicIPv6(default IPv4-only, secondary public v6) = true, want false")
+	}
+	// Default interface carries public IPv6.
+	v6OnDefault := []Addr{
+		{IP: addr(t, "192.168.1.20"), Iface: "en0", Priority: prioDefault},
+		{IP: addr(t, "2001:db8::20"), Iface: "en0", Priority: prioDefault},
+	}
+	if !HasRoutedPublicIPv6(v6OnDefault) {
+		t.Error("HasRoutedPublicIPv6(public v6 on default) = false, want true")
+	}
+	// No default-route priority reported: falls back to HasPublicIPv6.
+	noDefaultWithV6 := []Addr{
+		{IP: addr(t, "192.168.1.20"), Iface: "en0", Priority: prioPhysical},
+		{IP: addr(t, "2001:db8::20"), Iface: "en1", Priority: prioPhysical},
+	}
+	if !HasRoutedPublicIPv6(noDefaultWithV6) {
+		t.Error("HasRoutedPublicIPv6(no default route, public v6 present) = false, want true")
+	}
+}
+
 func TestHasULAIPv6(t *testing.T) {
 	t.Parallel()
 	if HasULAIPv6(nil) {

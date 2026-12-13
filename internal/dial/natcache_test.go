@@ -715,3 +715,45 @@ func TestNATCacheHairpinHitAndFilter(t *testing.T) {
 		t.Fatalf("filterHairpinCandidates(noHairpin=false) = %d, want %d", len(all), len(cands))
 	}
 }
+
+// A silent primary paired with two agreeing secondaries yields NATCone with an
+// invalid Mapped address (no primary substitution) and srflx == nil. That
+// verdict must NOT be cached as natCacheCone, or subsequent dials would skip
+// the secondaries and probe only the silent primary forever.
+func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
+	path := filepath.Join(t.TempDir(), "nat.json")
+	primary := startSilentStun(t, 0)
+	sec1 := startCountingStun(t, 0)
+	sec2 := startCountingStun(t, 0)
+	secList := sec1.addr.String() + "," + sec2.addr.String()
+	r := newCacheRunner(t, path, primary.addr.String(), secList)
+
+	// Confirm the raw dual-STUN probe produces NATCone with an invalid Mapped
+	// address and nil srflx under this server topology.
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer probeCancel()
+	dual, rawSrflx, _, err := r.detectSTUNDual(probeCtx, primary.addr.String(), []string{sec1.addr.String(), sec2.addr.String()}, 150*time.Millisecond, 0)
+	if err != nil {
+		t.Fatalf("detectSTUNDual error = %v", err)
+	}
+	if dual.V4.Class != stun.NATCone {
+		t.Fatalf("detectSTUNDual V4.Class = %q; want %q", dual.V4.Class, stun.NATCone)
+	}
+	if dual.V4.Mapped.IsValid() {
+		t.Fatalf("detectSTUNDual V4.Mapped = %v; want invalid (silent primary)", dual.V4.Mapped)
+	}
+	if rawSrflx != nil {
+		t.Fatalf("detectSTUNDual srflx = %+v; want nil", rawSrflx)
+	}
+
+	// Run gatherStun through the cache path and verify natCacheCone is not cached.
+	srflx, symmetric := gatherNow(t, r)
+	if srflx != nil || symmetric {
+		t.Fatalf("gatherStun = (%+v, %v); want (nil, false)", srflx, symmetric)
+	}
+	key := natKey(t, primary.addr.String(), secList)
+	if e, ok := (&natCache{path: path}).get(key, time.Now()); ok && e.Class == natCacheCone {
+		t.Fatalf("NAT cache stored unusable %q entry for silent primary: %+v", natCacheCone, e)
+	}
+}
