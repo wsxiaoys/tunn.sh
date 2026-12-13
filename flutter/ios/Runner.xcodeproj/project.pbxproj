@@ -49,6 +49,10 @@
 		78F200182EC4000100C636F1 /* TunnLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 78F200062EC4000100C636F1 /* TunnLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		78F200192EC4000100C636F1 /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F200082EC4000100C636F1 /* WidgetKit.framework */; };
 		78F2001A2EC4000100C636F1 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F200092EC4000100C636F1 /* SwiftUI.framework */; };
+		78F500112EC4000100C636F1 /* ShareBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500012EC4000100C636F1 /* ShareBridge.g.swift */; };
+		78F500122EC4000100C636F1 /* TunnShareBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500022EC4000100C636F1 /* TunnShareBridge.swift */; };
+		78F500152EC4000100C636F1 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500032EC4000100C636F1 /* ShareViewController.swift */; };
+		78F500172EC4000100C636F1 /* TunnShareExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F500062EC4000100C636F1 /* TunnShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -76,6 +80,13 @@
 			remoteGlobalIDString = 78F200502EC4000100C636F1;
 			remoteInfo = TunnLiveActivity;
 		};
+		78F500412EC4000100C636F1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 78F500502EC4000100C636F1;
+			remoteInfo = TunnShareExtension;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -86,6 +97,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				78F100172EC4000100C636F1 /* NotificationService.appex in Embed App Extensions */,
+				78F500172EC4000100C636F1 /* TunnShareExtension.appex in Embed App Extensions */,
 			);
 			name = "Embed App Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -154,6 +166,12 @@
 		78F200072EC4000100C636F1 /* LiveActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityTests.swift; sourceTree = "<group>"; };
 		78F200082EC4000100C636F1 /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
 		78F200092EC4000100C636F1 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		78F500012EC4000100C636F1 /* ShareBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareBridge.g.swift; sourceTree = "<group>"; };
+		78F500022EC4000100C636F1 /* TunnShareBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnShareBridge.swift; sourceTree = "<group>"; };
+		78F500032EC4000100C636F1 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		78F500042EC4000100C636F1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		78F500052EC4000100C636F1 /* TunnShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TunnShareExtension.entitlements; sourceTree = "<group>"; };
+		78F500062EC4000100C636F1 /* TunnShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = TunnShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -178,6 +196,13 @@
 			files = (
 				78F200192EC4000100C636F1 /* WidgetKit.framework in Frameworks */,
 				78F2001A2EC4000100C636F1 /* SwiftUI.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		78F500322EC4000100C636F1 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -234,6 +259,16 @@
 			path = TunnLiveActivity;
 			sourceTree = "<group>";
 		};
+		78F500222EC4000100C636F1 /* TunnShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				78F500032EC4000100C636F1 /* ShareViewController.swift */,
+				78F500042EC4000100C636F1 /* Info.plist */,
+				78F500052EC4000100C636F1 /* TunnShareExtension.entitlements */,
+			);
+			path = TunnShareExtension;
+			sourceTree = "<group>";
+		};
 		78F200232EC4000100C636F1 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
@@ -263,6 +298,7 @@
 				78F100212EC4000100C636F1 /* Shared */,
 				78F100222EC4000100C636F1 /* NotificationService */,
 				78F200222EC4000100C636F1 /* TunnLiveActivity */,
+				78F500222EC4000100C636F1 /* TunnShareExtension */,
 				78F200232EC4000100C636F1 /* Frameworks */,
 				97C146EF1CF9000F007C117D /* Products */,
 				331C8082294A63A400263BE5 /* RunnerTests */,
@@ -276,6 +312,7 @@
 				331C8081294A63A400263BE5 /* RunnerTests.xctest */,
 				78F100062EC4000100C636F1 /* NotificationService.appex */,
 				78F200062EC4000100C636F1 /* TunnLiveActivity.appex */,
+				78F500062EC4000100C636F1 /* TunnShareExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -301,6 +338,8 @@
 				78F300032EC4000100C636F1 /* ExternalUrlBridge.g.swift */,
 				78F300042EC4000100C636F1 /* FeedbackBridge.g.swift */,
 				78F300052EC4000100C636F1 /* NetworkBridge.g.swift */,
+				78F500012EC4000100C636F1 /* ShareBridge.g.swift */,
+				78F500022EC4000100C636F1 /* TunnShareBridge.swift */,
 				78F200022EC4000100C636F1 /* TunnLiveActivityManager.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */,
@@ -364,6 +403,23 @@
 			productReference = 78F200062EC4000100C636F1 /* TunnLiveActivity.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		78F500502EC4000100C636F1 /* TunnShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 78F500512EC4000100C636F1 /* Build configuration list for PBXNativeTarget "TunnShareExtension" */;
+			buildPhases = (
+				78F500312EC4000100C636F1 /* Sources */,
+				78F500322EC4000100C636F1 /* Frameworks */,
+				78F500332EC4000100C636F1 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TunnShareExtension;
+			productName = TunnShareExtension;
+			productReference = 78F500062EC4000100C636F1 /* TunnShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		97C146ED1CF9000F007C117D /* Runner */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 97C147051CF9000F007C117D /* Build configuration list for PBXNativeTarget "Runner" */;
@@ -382,6 +438,7 @@
 			dependencies = (
 				78F100422EC4000100C636F1 /* PBXTargetDependency */,
 				78F200422EC4000100C636F1 /* PBXTargetDependency */,
+				78F500422EC4000100C636F1 /* PBXTargetDependency */,
 			);
 			name = Runner;
 			packageProductDependencies = (
@@ -411,6 +468,9 @@
 					78F200502EC4000100C636F1 = {
 						CreatedOnToolsVersion = 15.0;
 					};
+					78F500502EC4000100C636F1 = {
+						CreatedOnToolsVersion = 15.0;
+					};
 					97C146ED1CF9000F007C117D = {
 						CreatedOnToolsVersion = 7.3.1;
 						LastSwiftMigration = 1100;
@@ -437,6 +497,7 @@
 				331C8080294A63A400263BE5 /* RunnerTests */,
 				78F100502EC4000100C636F1 /* NotificationService */,
 				78F200502EC4000100C636F1 /* TunnLiveActivity */,
+				78F500502EC4000100C636F1 /* TunnShareExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -457,6 +518,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		78F200332EC4000100C636F1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		78F500332EC4000100C636F1 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -550,6 +618,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		78F500312EC4000100C636F1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				78F500152EC4000100C636F1 /* ShareViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		97C146EA1CF9000F007C117D /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -567,6 +643,8 @@
 				78F300132EC4000100C636F1 /* ExternalUrlBridge.g.swift in Sources */,
 				78F300142EC4000100C636F1 /* FeedbackBridge.g.swift in Sources */,
 				78F300152EC4000100C636F1 /* NetworkBridge.g.swift in Sources */,
+				78F500112EC4000100C636F1 /* ShareBridge.g.swift in Sources */,
+				78F500122EC4000100C636F1 /* TunnShareBridge.swift in Sources */,
 				78F200142EC4000100C636F1 /* TunnLiveActivityManager.swift in Sources */,
 				78F100442EC4000100C636F1 /* PushAlert.swift in Sources */,
 				78F100132EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
@@ -592,6 +670,11 @@
 			isa = PBXTargetDependency;
 			target = 78F200502EC4000100C636F1 /* TunnLiveActivity */;
 			targetProxy = 78F200412EC4000100C636F1 /* PBXContainerItemProxy */;
+		};
+		78F500422EC4000100C636F1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 78F500502EC4000100C636F1 /* TunnShareExtension */;
+			targetProxy = 78F500412EC4000100C636F1 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -908,6 +991,84 @@
 			};
 			name = Profile;
 		};
+		78F500612EC4000100C636F1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 9740EEB21CF90195004384FC /* Debug.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = TunnShareExtension/TunnShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TunnShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).ShareExtension";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		78F500622EC4000100C636F1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = TunnShareExtension/TunnShareExtension.entitlements;
+				CODE_SIGN_STYLE = "$(TUNN_SE_CODE_SIGN_STYLE)";
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TunnShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).ShareExtension";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_SE_PROFILE_SPECIFIER)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		78F500632EC4000100C636F1 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = TunnShareExtension/TunnShareExtension.entitlements;
+				CODE_SIGN_STYLE = "$(TUNN_SE_CODE_SIGN_STYLE)";
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TunnShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).ShareExtension";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_SE_PROFILE_SPECIFIER)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Profile;
+		};
 		97C147031CF9000F007C117D /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1130,6 +1291,16 @@
 				78F200612EC4000100C636F1 /* Debug */,
 				78F200622EC4000100C636F1 /* Release */,
 				78F200632EC4000100C636F1 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		78F500512EC4000100C636F1 /* Build configuration list for PBXNativeTarget "TunnShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				78F500612EC4000100C636F1 /* Debug */,
+				78F500622EC4000100C636F1 /* Release */,
+				78F500632EC4000100C636F1 /* Profile */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

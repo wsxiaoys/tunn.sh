@@ -19,6 +19,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val pushBridge: TunnPushBridge by lazy { TunnPushBridge(this) }
     private val networkPathMonitor: TunnNetworkPathMonitor by lazy { TunnNetworkPathMonitor(this) }
     private val feedbackBridge: TunnFeedbackBridge by lazy { TunnFeedbackBridge(this) }
+    private val shareBridge: TunnShareBridge by lazy { TunnShareBridge(this) }
     private var privacyOverlay: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -29,6 +30,7 @@ class MainActivity : FlutterFragmentActivity() {
             setRecentsScreenshotEnabled(false)
         }
         pushBridge.handleIntent(intent)
+        shareBridge.handleIntent(intent)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -37,6 +39,8 @@ class MainActivity : FlutterFragmentActivity() {
         registerExternalUrlChannel(flutterEngine)
         pushBridge.handleIntent(intent)
         pushBridge.register(flutterEngine)
+        shareBridge.handleIntent(intent)
+        shareBridge.register(flutterEngine)
         networkPathMonitor.register(flutterEngine)
         feedbackBridge.register(flutterEngine)
     }
@@ -45,6 +49,7 @@ class MainActivity : FlutterFragmentActivity() {
         TunnExternalUrlHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         feedbackBridge.detach()
         networkPathMonitor.detach()
+        shareBridge.detach()
         pushBridge.detach()
         super.cleanUpFlutterEngine(flutterEngine)
     }
@@ -53,6 +58,7 @@ class MainActivity : FlutterFragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         pushBridge.handleIntent(intent)
+        shareBridge.handleIntent(intent)
     }
 
     override fun onRequestPermissionsResult(
