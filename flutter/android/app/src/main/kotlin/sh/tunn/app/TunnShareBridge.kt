@@ -1,6 +1,7 @@
 package sh.tunn.app
 
 import android.app.Activity
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -26,7 +27,7 @@ import java.util.concurrent.Executors
  * `<cacheDir>/shared_incoming/<batchId>/` so Flutter can read them safely after
  * the transient URI read permission expires.
  */
-class TunnShareBridge(private val activity: Activity) :
+class TunnShareBridge(activity: Activity) :
     IncomingSharesStreamHandler(),
     TunnShareHostApi {
 
@@ -191,8 +192,11 @@ class TunnShareBridge(private val activity: Activity) :
             }
         }
 
-        return collected.take(MAX_ATTACHMENTS)
+        return collected.filter(::isAllowedShareUri).take(MAX_ATTACHMENTS)
     }
+
+    private fun isAllowedShareUri(uri: Uri): Boolean =
+        uri.scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)
 
     private fun classifyTextAndUrl(
         rawText: String?,
@@ -263,6 +267,7 @@ class TunnShareBridge(private val activity: Activity) :
     }
 
     private fun copyStreamBounded(uri: Uri, destFile: File): Long? {
+        if (!isAllowedShareUri(uri)) return null
         val input = appContext.contentResolver.openInputStream(uri) ?: return null
         return input.use { src ->
             FileOutputStream(destFile).use { dst ->

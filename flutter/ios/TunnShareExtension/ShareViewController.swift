@@ -289,11 +289,20 @@ final class ShareViewController: UIViewController {
     }
 
     if let image = loaded as? UIImage {
-      guard let data = image.pngData() ?? image.jpegData(compressionQuality: 0.9) else {
+      let data: Data
+      let ext: String
+      let mime: String
+      if let png = image.pngData() {
+        data = png
+        ext = "png"
+        mime = "image/png"
+      } else if let jpg = image.jpegData(compressionQuality: 0.9) {
+        data = jpg
+        ext = "jpg"
+        mime = "image/jpeg"
+      } else {
         return nil
       }
-      let ext = image.pngData() != nil ? "png" : "jpg"
-      let mime = ext == "png" ? "image/png" : "image/jpeg"
       let baseName = provider.suggestedName.map { "\($0).\(ext)" } ?? "image_\(index + 1).\(ext)"
       return stageData(
         data,
@@ -482,11 +491,26 @@ final class ShareViewController: UIViewController {
     components.queryItems = [URLQueryItem(name: "batch", value: batchId)]
     guard let url = components.url else { return }
 
+    // UIApplication.open(_:options:completionHandler:) is marked
+    // NS_EXTENSION_UNAVAILABLE_IOS, so dispatch dynamically via IMP to stay
+    // compatible with APPLICATION_EXTENSION_API_ONLY = YES and iOS 18+.
+    let selector = NSSelectorFromString("openURL:options:completionHandler:")
     var responder: UIResponder? = self
     while let current = responder {
-      if let application = current as? UIApplication {
+      if let application = current as? UIApplication,
+        application.responds(to: selector),
+        let imp = application.method(for: selector)
+      {
+        typealias OpenURLFunc = @convention(c) (
+          AnyObject,
+          Selector,
+          NSURL,
+          NSDictionary,
+          (@convention(block) (Bool) -> Void)?
+        ) -> Void
+        let openFunc = unsafeBitCast(imp, to: OpenURLFunc.self)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-          application.open(url, options: [:]) { _ in
+          openFunc(application, selector, url as NSURL, NSDictionary()) { _ in
             continuation.resume()
           }
         }
