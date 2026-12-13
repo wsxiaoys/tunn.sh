@@ -21,9 +21,6 @@ import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
-import 'package:tunn_app/features/app_lock/data/local_app_authenticator.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/lock_page.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -86,7 +83,6 @@ void main() {
     repository: KvComposeDraftRepository(kvStore),
   );
   final themeController = ThemeController(ThemePreferencesRepository(kvStore));
-  final lockController = AppLockController(LocalAppAuthenticator());
 
   const TerminalEventSink? diagEventSink = kDebugMode ? _logDiagEvent : null;
   final latencyTracker = ResumeLatencyTracker(eventSink: diagEventSink);
@@ -234,7 +230,6 @@ void main() {
   runApp(
     TunnApp(
       themeController: themeController,
-      lockController: lockController,
       roomController: roomController,
       terminalRepository: terminalRepository,
       workspaceController: workspaceController,
@@ -262,7 +257,6 @@ void main() {
 class TunnApp extends StatefulWidget {
   const TunnApp({
     required this.themeController,
-    required this.lockController,
     required this.roomController,
     required this.terminalRepository,
     required this.workspaceController,
@@ -290,7 +284,6 @@ class TunnApp extends StatefulWidget {
   });
 
   final ThemeController themeController;
-  final AppLockController lockController;
   final RoomController roomController;
   final SshTerminalRepository terminalRepository;
   final TerminalWorkspaceController workspaceController;
@@ -491,43 +484,29 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
             SystemChrome.setSystemUIOverlayStyle(overlayStyle);
             return AnnotatedRegion<SystemUiOverlayStyle>(
               value: overlayStyle,
-              child: ListenableBuilder(
-                listenable: widget.lockController,
-                builder: (context, _) => FeedbackScreenshotHost(
-                  key: _feedbackHostKey,
-                  enabled: widget.lockController.isUnlocked,
-                  palette: widget.themeController.palette,
-                  feedbackService:
-                      widget.feedbackService ?? _defaultFeedbackService,
-                  screenshotSignal:
-                      widget.screenshotSignal ?? _defaultScreenshotSignal,
-                  navigatorKey: _navigatorKey,
-                  diagnosticsBuilder: _buildRedactedDiagnostics,
-                  debugLogAttachmentBuilder: _buildDebugLogAttachment,
-                  child: child ?? const SizedBox.shrink(),
-                ),
+              child: FeedbackScreenshotHost(
+                key: _feedbackHostKey,
+                enabled: true,
+                palette: widget.themeController.palette,
+                feedbackService:
+                    widget.feedbackService ?? _defaultFeedbackService,
+                screenshotSignal:
+                    widget.screenshotSignal ?? _defaultScreenshotSignal,
+                navigatorKey: _navigatorKey,
+                diagnosticsBuilder: _buildRedactedDiagnostics,
+                debugLogAttachmentBuilder: _buildDebugLogAttachment,
+                child: child ?? const SizedBox.shrink(),
               ),
             );
           },
           home: ListenableBuilder(
-            listenable: Listenable.merge([
-              widget.lockController,
-              widget.roomController,
-            ]),
+            listenable: widget.roomController,
             builder: (context, _) {
-              if (!widget.lockController.isUnlocked) {
-                return LockPage(
-                  controller: widget.lockController,
-                  themeController: widget.themeController,
-                );
-              }
-
               return AppShell(
                 roomController: widget.roomController,
                 terminalRepository: widget.terminalRepository,
                 workspaceController: widget.workspaceController,
                 themeController: widget.themeController,
-                lockController: widget.lockController,
                 sftpRepository: widget.sftpRepository,
                 browserStorage: widget.browserStorage,
                 controllers: AppShellControllers(

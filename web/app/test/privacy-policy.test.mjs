@@ -92,7 +92,6 @@ describe("public/app/privacy-policy.html content", () => {
     assert.match(html, /sh\.tunn\.app/);
     assert.match(html, /Keychain/);
     assert.match(html, /Keystore/);
-    assert.match(html, /biometric/i);
     assert.match(html, /end-to-end encrypted/i);
     assert.match(html, /#fragment/);
     assert.match(html, /APNs/);

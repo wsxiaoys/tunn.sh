@@ -15,7 +15,6 @@ import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
@@ -470,9 +469,6 @@ void main() {
           client,
         );
 
-        final lockController = AppLockController(AlwaysAuthenticates());
-        await lockController.unlock();
-
         await tester.pumpWidget(
           MaterialApp(
             home: AppShell(
@@ -482,7 +478,6 @@ void main() {
                 NoNetworkTerminalRepository(),
               ),
               themeController: ThemeController(InMemoryThemePreferences()),
-              lockController: lockController,
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
               socksProxy: socksProxy,

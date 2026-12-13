@@ -1090,7 +1090,7 @@ void main() {
         workspace.dispose();
       });
 
-      // No attachShell() call (e.g. LockPage is rendered instead of AppShell).
+      // No attachShell() call (AppShell is not attached yet).
       coordinator.handleLifecycleState(AppLifecycleState.paused);
       await Future<void>.delayed(Duration.zero);
       expect(relayCmds, [

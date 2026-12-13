@@ -22,7 +22,6 @@ import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_banner.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
@@ -161,7 +160,6 @@ class AppShell extends StatefulWidget {
     required this.terminalRepository,
     required this.workspaceController,
     required this.themeController,
-    required this.lockController,
     required this.sftpRepository,
     required this.browserStorage,
     this.controllers = const AppShellControllers(),
@@ -188,7 +186,6 @@ class AppShell extends StatefulWidget {
   final SshTerminalRepository terminalRepository;
   final TerminalWorkspaceController workspaceController;
   final ThemeController themeController;
-  final AppLockController lockController;
   final SftpRepository sftpRepository;
 
   /// Where the Browser's bookmarks and recent URLs are persisted, so they
@@ -414,10 +411,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
     _watchCoordinator = RoomWatchCoordinator(
       roomController: widget.roomController,
-      canWatch: () =>
-          _resumeCoordinator.isForeground &&
-          widget.lockController.isUnlocked &&
-          !_demoPageOpen,
+      canWatch: () => _resumeCoordinator.isForeground && !_demoPageOpen,
       source: widget.roomWatch,
       relayHostKey: widget.relayHostKey,
     );
@@ -427,7 +421,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       workspaceController: widget.workspaceController,
       isTerminalActivelyViewed: () =>
           _resumeCoordinator.isForeground &&
-          widget.lockController.isUnlocked &&
           _terminalPageOpen &&
           !_browserPageOpen &&
           !_roomInfoPageOpen &&
@@ -444,7 +437,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       pushController: widget.pushController,
       latencyTracker: widget.latencyTracker,
       isActive: () => mounted,
-      isUnlocked: () => widget.lockController.isUnlocked,
       isTerminalOpen: () =>
           _terminalPageOpen &&
           _terminalRoute != null &&
@@ -493,7 +485,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.workspaceController.floatingWindows.addEvictionListener(
       _onFloatingItemEvicted,
     );
-    widget.lockController.addListener(_onLockControllerChanged);
     _inboxCoordinator.addListener(_syncBlockedTargets);
     _inboxCoordinator.sync();
     _syncBlockedTargets();
@@ -603,12 +594,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         }
       });
     }
-    if (oldWidget.lockController != widget.lockController) {
-      oldWidget.lockController.removeListener(_onLockControllerChanged);
-      widget.lockController.addListener(_onLockControllerChanged);
-      resyncWatch = true;
-      deferOverlayRebuild = true;
-    }
     if (oldWidget.themeController != widget.themeController) {
       deferOverlayRebuild = true;
     }
@@ -686,7 +671,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.workspaceController.floatingWindows.removeEvictionListener(
       _onFloatingItemEvicted,
     );
-    widget.lockController.removeListener(_onLockControllerChanged);
     final workspace = _browserWorkspace;
     final browserRoute = _browserRoute;
     if (_browserPageOpen) {
@@ -721,19 +705,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void _handleForegroundNetworkReset() {
     _watchCoordinator.restart();
     unawaited(_inboxCoordinator.drainDeliveredAlerts());
-  }
-
-  void _onLockControllerChanged() {
-    if (!widget.lockController.isUnlocked) {
-      _alertController.suspendForBackground(widget.roomController.room);
-      _inboxCoordinator.markRoomSnapshotStale();
-      widget.liveActivityController?.markRoomSnapshotStale();
-      _navigationCoordinator.resetInboxFilter();
-    } else {
-      unawaited(_inboxCoordinator.drainDeliveredAlerts());
-      _navigationCoordinator.flushPendingPushTap();
-    }
-    _watchCoordinator.sync();
   }
 
   void _syncLiveNodeAgents({bool force = false}) {
@@ -903,13 +874,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
 
     return ListenableBuilder(
-      listenable: Listenable.merge([
-        widget.lockController,
-        widget.themeController,
-      ]),
+      listenable: widget.themeController,
       builder: (context, _) => FeedbackScreenshotHost(
         key: _feedbackHostKey,
-        enabled: widget.lockController.isUnlocked,
+        enabled: true,
         palette: widget.themeController.palette,
         feedbackService: widget.feedbackService ?? _defaultFeedbackService,
         screenshotSignal: widget.screenshotSignal ?? _defaultScreenshotSignal,

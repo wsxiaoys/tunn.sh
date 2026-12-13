@@ -40,8 +40,8 @@ class SceneDelegate: FlutterSceneDelegate {
         if privacyOverlay != nil { return }
 
         // Match LaunchScreen.storyboard (#161616 canvas, #E4E4E4 34pt boldSystem
-        // centred wordmark) so the launch -> Face ID resign-active handoff and
-        // app-switcher snapshot show one surface with no size or colour jump.
+        // centred wordmark) so the app-switcher snapshot shows one surface with
+        // no size or colour jump.
         let overlay = UIView(frame: window.bounds)
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         overlay.backgroundColor = UIColor(

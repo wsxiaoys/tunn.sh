@@ -13,7 +13,6 @@ import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
-import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/room_agents_codec.dart'
@@ -72,55 +71,6 @@ class InMemoryThemePreferences implements ThemePreferencesRepository {
   @override
   Future<void> save(ThemePreferences preferences) async {
     _preferences = preferences;
-  }
-}
-
-class AlwaysAuthenticates implements AppAuthenticator {
-  @override
-  Future<AppAuthenticationResult> authenticate() async =>
-      AppAuthenticationResult.success;
-
-  @override
-  Future<bool> canAuthenticate() async => true;
-}
-
-class UnavailableAuthenticator implements AppAuthenticator {
-  @override
-  Future<AppAuthenticationResult> authenticate() async =>
-      AppAuthenticationResult.unavailable;
-
-  @override
-  Future<bool> canAuthenticate() async => false;
-}
-
-class ScriptedAuthenticator implements AppAuthenticator {
-  ScriptedAuthenticator(this.result);
-
-  final AppAuthenticationResult result;
-
-  @override
-  Future<AppAuthenticationResult> authenticate() async => result;
-
-  @override
-  Future<bool> canAuthenticate() async => true;
-}
-
-class ThrowingAuthenticator implements AppAuthenticator {
-  const ThrowingAuthenticator({this.throwFromCanAuthenticate = false});
-
-  final bool throwFromCanAuthenticate;
-
-  @override
-  Future<AppAuthenticationResult> authenticate() async {
-    throw StateError('auth failed');
-  }
-
-  @override
-  Future<bool> canAuthenticate() async {
-    if (throwFromCanAuthenticate) {
-      throw StateError('availability failed');
-    }
-    return true;
   }
 }
 

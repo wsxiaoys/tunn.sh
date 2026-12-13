@@ -9,7 +9,6 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
@@ -35,25 +34,18 @@ void main() {
     required RoomController controller,
     required InboxRepository inboxRepo,
     RoomWatchSource? roomWatch,
-    AppLockController? lockController,
     LiveActivityController? liveActivityController,
   }) async {
     final workspace = TerminalWorkspaceController(
       NoNetworkTerminalRepository(),
     );
     addTearDown(workspace.dispose);
-    final effectiveLock =
-        lockController ?? AppLockController(AlwaysAuthenticates());
-    if (lockController == null) {
-      await effectiveLock.unlock();
-    }
     return MaterialApp(
       home: AppShell(
         roomController: controller,
         terminalRepository: NoNetworkTerminalRepository(),
         workspaceController: workspace,
         themeController: ThemeController(InMemoryThemePreferences()),
-        lockController: effectiveLock,
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),
         inboxRepository: inboxRepo,
@@ -554,8 +546,6 @@ void main() {
         NoNetworkTerminalRepository(),
       );
       addTearDown(workspace.dispose);
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
 
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
@@ -580,7 +570,6 @@ void main() {
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             inboxRepository: KvInboxRepository(MemoryKvStore()),
@@ -876,15 +865,12 @@ void main() {
           kvStore: MemoryKvStore(),
         );
         addTearDown(liveActivityController.dispose);
-        final lockController = AppLockController(AlwaysAuthenticates());
-        await lockController.unlock();
 
         await tester.pumpWidget(
           await buildShell(
             controller: seeded.controller,
             inboxRepo: seeded.inboxRepo,
             liveActivityController: liveActivityController,
-            lockController: lockController,
           ),
         );
         await settle(tester);
@@ -954,20 +940,6 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         expect(find.byType(TerminalPage), findsNothing);
-        expectOnUnread(tester);
-
-        // Phase 4: locking and unlocking the app while on All resets to Unread.
-        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
-        await settle(tester);
-        expectOnAll(tester);
-
-        lockController.lock();
-        await tester.pump();
-        // Reset already happened on lock so unlocking lands directly on Unread.
-        expectOnUnread(tester);
-
-        await lockController.unlock();
-        await settle(tester);
         expectOnUnread(tester);
       },
     );

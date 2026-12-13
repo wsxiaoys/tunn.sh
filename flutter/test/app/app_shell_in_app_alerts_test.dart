@@ -6,7 +6,6 @@ import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
@@ -68,18 +67,11 @@ void main() {
     }
   }
 
-  Future<AppLockController> unlockedLock() async {
-    final lock = AppLockController(AlwaysAuthenticates());
-    await lock.unlock();
-    return lock;
-  }
-
   Future<void> mountShell(
     WidgetTester tester, {
     required RoomController roomController,
     required TerminalWorkspaceController workspaceController,
     required SshTerminalRepository terminalRepository,
-    required AppLockController lockController,
     InboxRepository? inboxRepository,
     RoomWatchSource? roomWatch,
     Duration autoDismissAfter = const Duration(seconds: 5),
@@ -91,7 +83,6 @@ void main() {
           terminalRepository: terminalRepository,
           workspaceController: workspaceController,
           themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
           inboxRepository: inboxRepository,
@@ -118,7 +109,6 @@ void main() {
       FakeRoomClient client,
       RoomController controller,
       TerminalWorkspaceController workspace,
-      AppLockController lock,
       KvInboxRepository inboxRepo,
     })
   >
@@ -150,13 +140,11 @@ void main() {
             : NoNetworkTerminalRepository());
     final workspace = TerminalWorkspaceController(repo);
     addTearDown(workspace.dispose);
-    final lock = await unlockedLock();
     await mountShell(
       tester,
       roomController: controller,
       workspaceController: workspace,
       terminalRepository: repo,
-      lockController: lock,
       inboxRepository: withInboxRepo ? inboxRepo : null,
       roomWatch: roomWatch,
       autoDismissAfter: autoDismissAfter,
@@ -165,7 +153,6 @@ void main() {
       client: client,
       controller: controller,
       workspace: workspace,
-      lock: lock,
       inboxRepo: inboxRepo,
     );
   }
@@ -379,7 +366,7 @@ void main() {
   );
 
   testWidgets(
-    'dismissing banner via swipe-up or locking hides banner without marking Inbox items read',
+    'dismissing banner via swipe-up hides banner without marking Inbox items read',
     (tester) async {
       final shell = await bootShell(tester, withInboxRepo: true);
 
@@ -408,27 +395,6 @@ void main() {
       final persisted = await shell.inboxRepo.load('room-a');
       expect(persisted, hasLength(1));
       expect(persisted.single.status, InboxItemStatus.unread);
-
-      // A new banner is also hidden immediately when the app locks.
-      shell.controller.applyWatchedRoom(
-        _buildRoom(
-          workstationAgents: [
-            _agent(
-              'p-lock-1',
-              'task-1',
-              kind: AgentBlockedKind.permission,
-              msg: 'Allow step?',
-              since: '2026-12-06T09:02:00Z',
-            ),
-          ],
-        ),
-      );
-      await settle(tester);
-      expect(alertCard(), findsOneWidget);
-
-      shell.lock.lock();
-      await settle(tester);
-      expect(alertCard(), findsNothing);
     },
   );
 
@@ -826,38 +792,6 @@ void main() {
         (await shell.inboxRepo.load('room-a'))
             .every((e) => e.status == InboxItemStatus.unread),
         isTrue,
-      );
-
-      // Resume to a working state (paused -> hidden -> inactive -> resumed),
-      // then lock and deliver done while locked.
-      backgrounded = false;
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await settle(tester);
-      shell.lock.lock();
-      await tester.pump();
-      shell.controller.applyWatchedRoom(
-        _buildRoom(
-          workstationAgents: [
-            _agent(
-              'pane-1',
-              'build-job',
-              state: AgentState.done,
-              since: '2026-12-06T09:06:00Z',
-            ),
-          ],
-        ),
-      );
-      await settle(tester);
-
-      // Must NOT have auto-read the new done entry while locked either!
-      final afterLock = await shell.inboxRepo.load('room-a');
-      expect(
-        afterLock
-            .firstWhere((e) => e.since == '2026-12-06T09:06:00Z')
-            .status,
-        InboxItemStatus.unread,
       );
     },
   );

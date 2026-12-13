@@ -12,7 +12,6 @@ import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
@@ -176,7 +175,6 @@ void main() {
           workspaceController: workspace,
           alertController: alerts,
           isActive: () => true,
-          isUnlocked: () => true,
           isTerminalOpen: () => true,
           popToRoot: () {},
           popToTerminalRoute: () {},
@@ -391,7 +389,6 @@ void main() {
           workspaceController: workspace,
           alertController: alerts,
           isActive: () => true,
-          isUnlocked: () => true,
           isTerminalOpen: () => false,
           popToRoot: () {},
           popToTerminalRoute: () {},
@@ -533,8 +530,6 @@ void main() {
         roomController: roomController,
         latencyTracker: tracker,
       );
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -543,7 +538,6 @@ void main() {
             terminalRepository: terminalRepo,
             workspaceController: workspaceController,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             inboxRepository: KvInboxRepository(MemoryKvStore()),

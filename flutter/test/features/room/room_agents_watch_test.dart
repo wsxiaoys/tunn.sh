@@ -7,7 +7,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/native_room_watch.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -68,12 +67,6 @@ class _FakeRoomWatchSource extends FakeRoomWatchSource {
 }
 
 void main() {
-  Future<AppLockController> unlockedLock() async {
-    final lock = AppLockController(AlwaysAuthenticates());
-    await lock.unlock();
-    return lock;
-  }
-
   Future<void> settle(WidgetTester tester) async {
     for (var i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 20));
@@ -89,7 +82,6 @@ void main() {
     ({
       RoomController controller,
       TerminalWorkspaceController workspace,
-      AppLockController lockController,
     })
   >
   pumpShell(
@@ -97,7 +89,6 @@ void main() {
     required RoomInfo info,
     SshTerminalRepository? terminalRepository,
     RoomWatchSource? roomWatch,
-    bool unlock = true,
     bool openRoom = true,
   }) async {
     final controller = RoomController(
@@ -108,9 +99,6 @@ void main() {
     final repo = terminalRepository ?? NoNetworkTerminalRepository();
     final workspace = TerminalWorkspaceController(repo);
     addTearDown(workspace.dispose);
-    final lockController = unlock
-        ? await unlockedLock()
-        : AppLockController(AlwaysAuthenticates());
 
     await tester.pumpWidget(
       MaterialApp(
@@ -119,7 +107,6 @@ void main() {
           terminalRepository: repo,
           workspaceController: workspace,
           themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
           roomWatch: roomWatch,
@@ -133,7 +120,6 @@ void main() {
     return (
       controller: controller,
       workspace: workspace,
-      lockController: lockController,
     );
   }
 
@@ -141,7 +127,7 @@ void main() {
     'watcher stream error and end leave the room list intact (never RoomStatus.error)',
     (tester) async {
       final watchSource = _FakeRoomWatchSource();
-      final (:controller, workspace: _, lockController: _) = await pumpShell(
+      final (:controller, workspace: _) = await pumpShell(
         tester,
         info: const RoomInfo(
           room: 'ab12',
@@ -191,7 +177,7 @@ void main() {
     'watch stays alive across pushed foreground pages, stops on background or disconnect, and restarts on resume',
     (tester) async {
       final watchSource = _FakeRoomWatchSource();
-      final (:controller, workspace: _, :lockController) = await pumpShell(
+      final (:controller, workspace: _) = await pumpShell(
         tester,
         info: const RoomInfo(
           room: 'ab12',
@@ -235,21 +221,10 @@ void main() {
       expect(watchSource.handles, hasLength(2));
       expect(second.stopCount, 0);
 
-      // Locking stops the watch; unlocking restarts it.
-      lockController.lock();
-      await tester.pump();
-      expect(second.stopCount, 1);
-
-      await lockController.unlock();
-      await tester.pump();
-      expect(watchSource.handles, hasLength(3));
-      final third = watchSource.handles[2];
-      expect(third.stopCount, 0);
-
       // Disconnecting stops the watch.
       await controller.disconnect();
       await tester.pump();
-      expect(third.stopCount, 1);
+      expect(second.stopCount, 1);
     },
   );
 
@@ -266,7 +241,7 @@ void main() {
           return port;
         },
       );
-      final (:controller, workspace: _, lockController: _) = await pumpShell(
+      final (:controller, workspace: _) = await pumpShell(
         tester,
         info: const RoomInfo(
           room: 'ab12',
@@ -342,7 +317,7 @@ void main() {
         ),
         fetchStateGate: fetchGate,
       );
-      final (controller: _, :workspace, lockController: _) = await pumpShell(
+      final (controller: _, :workspace) = await pumpShell(
         tester,
         info: const RoomInfo(
           room: 'ab12',
@@ -365,7 +340,6 @@ void main() {
           ],
         ),
         terminalRepository: ImmediateTerminalRepository(fakeSession),
-        unlock: false,
       );
 
       await tester.tap(
@@ -430,7 +404,6 @@ void main() {
           ],
         ),
         terminalRepository: ImmediateTerminalRepository(fakeSession),
-        unlock: false,
       );
 
       await tester.tap(
@@ -469,7 +442,7 @@ void main() {
           ],
         ),
       );
-      final (controller: _, :workspace, lockController: _) = await pumpShell(
+      final (controller: _, :workspace) = await pumpShell(
         tester,
         info: const RoomInfo(
           room: 'ab12',
@@ -493,7 +466,6 @@ void main() {
         ),
         terminalRepository: ImmediateTerminalRepository(fakeSession),
         roomWatch: _FakeRoomWatchSource(),
-        unlock: false,
       );
 
       // Open the node normally first.
@@ -529,7 +501,7 @@ void main() {
           tabs: [TerminalTab(id: 'pane-1', title: 'main', active: true)],
         ),
       );
-      final (controller: _, :workspace, lockController: _) = await pumpShell(
+      final (controller: _, :workspace) = await pumpShell(
         tester,
         info: const RoomInfo(
           room: 'ab12',
@@ -550,7 +522,6 @@ void main() {
         ),
         terminalRepository: ImmediateTerminalRepository(fakeSession),
         roomWatch: _FakeRoomWatchSource(),
-        unlock: false,
       );
 
       // Tap agent row while pane-2 is not yet reported by the session.
@@ -596,7 +567,7 @@ void main() {
           tabs: [TerminalTab(id: 'pane-1', title: 'main', active: true)],
         ),
       );
-      final (controller: _, :workspace, lockController: _) = await pumpShell(
+      final (controller: _, :workspace) = await pumpShell(
         tester,
         info: const RoomInfo(
           room: 'ab12',
@@ -617,7 +588,6 @@ void main() {
         ),
         terminalRepository: ImmediateTerminalRepository(fakeSession),
         roomWatch: _FakeRoomWatchSource(),
-        unlock: false,
       );
 
       await tester.tap(
@@ -664,7 +634,6 @@ void main() {
       );
       addTearDown(workspace.dispose);
       final themeController = ThemeController(InMemoryThemePreferences());
-      final lockController = await unlockedLock();
       final browserStorage = BrowserStorageRepository(MemoryKvStore());
       final watchA = _FakeRoomWatchSource();
       final watchB = _FakeRoomWatchSource();
@@ -678,7 +647,6 @@ void main() {
           terminalRepository: NoNetworkTerminalRepository(),
           workspaceController: workspace,
           themeController: themeController,
-          lockController: lockController,
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: browserStorage,
           roomWatch: roomWatch,

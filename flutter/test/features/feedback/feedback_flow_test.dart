@@ -9,7 +9,6 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
@@ -914,7 +913,6 @@ void main() {
       required RoomController roomController,
       required NoNetworkTerminalRepository terminalRepository,
       required TerminalWorkspaceController workspaceController,
-      required AppLockController lockController,
       required _FakeFeedbackService feedbackService,
       required _FakeScreenshotSignal screenshotSignal,
     })
@@ -934,9 +932,6 @@ void main() {
     final workspace = TerminalWorkspaceController(terminalRepo);
     addTearDown(workspace.dispose);
 
-    final lockController = AppLockController(AlwaysAuthenticates());
-    await lockController.unlock();
-
     final controller = RoomController(
       InMemoryRoomRepository(paired: true),
       FakeRoomClient(
@@ -954,7 +949,6 @@ void main() {
         roomController: controller,
         terminalRepository: terminalRepo,
         workspaceController: workspace,
-        lockController: lockController,
         feedbackService: service,
         screenshotSignal: signal,
       ),
@@ -1017,7 +1011,6 @@ void main() {
           required roomController,
           required terminalRepository,
           required workspaceController,
-          required lockController,
           required feedbackService,
           required screenshotSignal,
         }) => MaterialApp(
@@ -1030,7 +1023,6 @@ void main() {
             terminalRepository: terminalRepository,
             workspaceController: workspaceController,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             inboxRepository: KvInboxRepository(MemoryKvStore()),
@@ -1054,12 +1046,10 @@ void main() {
           required roomController,
           required terminalRepository,
           required workspaceController,
-          required lockController,
           required feedbackService,
           required screenshotSignal,
         }) => TunnApp(
           themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
           roomController: roomController,
           terminalRepository: terminalRepository,
           workspaceController: workspaceController,
