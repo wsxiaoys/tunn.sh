@@ -89,12 +89,10 @@ func (r *runner) inActiveMigrateCooldown() bool {
 	return elapsed >= 0 && elapsed < cd
 }
 
-// tryActiveMigrate keeps its current signature/behaviour (gate == nil),
-// skipping migration when within ActiveMigrateCooldown.
+// tryActiveMigrate runs an ungated (gate == nil) active connection migration.
+// Callers enforce ActiveMigrateCooldown when appropriate (see
+// probeOnNetworkChange).
 func (r *runner) tryActiveMigrate(ctx context.Context) bool {
-	if r.inActiveMigrateCooldown() {
-		return false
-	}
 	_, ok := r.tryActiveMigrateGate(ctx, nil)
 	return ok
 }

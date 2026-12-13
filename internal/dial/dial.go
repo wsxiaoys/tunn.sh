@@ -50,6 +50,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/mdns"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
 
@@ -269,6 +270,11 @@ type Config struct {
 	// wake or connectivity change) and marks the runner's UDP socket for
 	// rebinding on the next redial.
 	Probe <-chan struct{}
+
+	// Subscribe, when non-nil, overrides the netmon network-change source used by
+	// probeOnNetworkChange. Nil uses netmon.Subscribe; it exists so tests can
+	// inject a netmon.Change (e.g. ReasonIface) deterministically.
+	Subscribe func(context.Context) (<-chan netmon.Change, func())
 
 	// Test seams. Nil in production, where Run wires the real implementations.
 	newSocket       func() (net.PacketConn, error)
