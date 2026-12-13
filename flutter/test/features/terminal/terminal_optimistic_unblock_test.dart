@@ -7,7 +7,6 @@ import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -513,9 +512,6 @@ void main() {
         );
         addTearDown(roomController.dispose);
 
-        final lockController = AppLockController(AlwaysAuthenticates());
-        await lockController.unlock();
-
         await tester.pumpWidget(
           MaterialApp(
             home: AppShell(
@@ -523,7 +519,6 @@ void main() {
               terminalRepository: terminalRepo,
               workspaceController: workspace,
               themeController: ThemeController(InMemoryThemePreferences()),
-              lockController: lockController,
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
               inboxRepository: KvInboxRepository(MemoryKvStore()),

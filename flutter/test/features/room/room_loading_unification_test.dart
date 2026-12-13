@@ -9,7 +9,6 @@ import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
@@ -268,7 +267,6 @@ void main() {
               terminalRepository: NoNetworkTerminalRepository(),
               workspaceController: ws,
               themeController: ThemeController(InMemoryThemePreferences()),
-              lockController: AppLockController(AlwaysAuthenticates()),
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
             ),
@@ -400,7 +398,6 @@ void main() {
               terminalRepository: NoNetworkTerminalRepository(),
               workspaceController: ws,
               themeController: ThemeController(InMemoryThemePreferences()),
-              lockController: AppLockController(AlwaysAuthenticates()),
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
             ),

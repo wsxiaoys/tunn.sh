@@ -5,8 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -39,14 +37,11 @@ void main() {
       FakeRoomClient roomClient,
       FakeRoomWatchSource watchSource,
       CountingTerminalRepository? terminalRepo,
-      AppLockController lockController,
     })
   >
   pumpTunnApp(
     WidgetTester tester, {
     bool openDeadTerminal = false,
-    bool unlock = true,
-    AppAuthenticator? authenticator,
     Future<String> Function(List<String> events, String addr)?
     socksResetInvoker,
     Future<void> Function(List<String> events)? resetRelay,
@@ -95,17 +90,10 @@ void main() {
     final watchSource = FakeRoomWatchSource(
       onStart: () => events.add('room_watch_start'),
     );
-    final lockController = AppLockController(
-      authenticator ?? AlwaysAuthenticates(),
-    );
-    if (unlock) {
-      await lockController.unlock();
-    }
 
     await tester.pumpWidget(
       TunnApp(
         themeController: ThemeController(InMemoryThemePreferences()),
-        lockController: lockController,
         roomController: roomController,
         terminalRepository: terminalRepo,
         workspaceController: workspaceController,
@@ -124,7 +112,6 @@ void main() {
       roomClient: roomClient,
       watchSource: watchSource,
       terminalRepo: countingRepo,
-      lockController: lockController,
     );
   }
 
@@ -322,31 +309,6 @@ void main() {
 
       expect(h.events, containsAll(['room_refresh', 'room_watch_start']));
       expect(h.watchSource.handles, hasLength(2));
-    },
-  );
-
-  testWidgets(
-    'locked app preserves LockPage and ignores transient inactive -> resumed',
-    (tester) async {
-      final h = await pumpTunnApp(
-        tester,
-        unlock: false,
-        authenticator: ScriptedAuthenticator(AppAuthenticationResult.cancelled),
-        resetRelay: (events) async => events.add('relay_reset'),
-      );
-
-      expect(h.lockController.isUnlocked, isFalse);
-      expect(h.events, isEmpty);
-
-      // Face ID / biometric prompt causes inactive -> resumed.
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      await tester.pump();
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await settle(tester);
-
-      expect(h.lockController.isUnlocked, isFalse);
-      expect(h.events, isEmpty);
-      expect(h.watchSource.handles, isEmpty);
     },
   );
 

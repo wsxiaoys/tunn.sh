@@ -192,8 +192,7 @@ The native app embeds the same direct QUIC and session-resume engine as
 it adds:
 
 - an in-app browser for remote loopback services (`<node>.tunn:<port>`) with
-  pinned Web Apps,
-- optional Touch ID / Face ID lock, and
+  pinned Web Apps, and
 - a structured **AI Chat** view when a node runs **herdr** with Claude Code,
   Codex, OpenCode, or Pi.
 

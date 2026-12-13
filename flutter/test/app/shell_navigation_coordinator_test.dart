@@ -34,7 +34,6 @@ void main() {
   createCoordinator({
     List<RoomNode> nodes = const [RoomNode(name: 'mac', online: false)],
     SshTerminalRepository? terminalRepository,
-    bool Function()? isUnlocked,
     bool Function()? isTerminalOpen,
     Future<void> Function(
       RoomNode node, {
@@ -73,7 +72,6 @@ void main() {
       workspaceController: workspace,
       alertController: alerts,
       isActive: () => true,
-      isUnlocked: isUnlocked ?? () => true,
       isTerminalOpen: isTerminalOpen ?? () => false,
       popToRoot: () => popCalls += 1,
       popToTerminalRoute: () => popTerminalCalls += 1,
@@ -133,59 +131,6 @@ void main() {
     coordinator.navigateToInboxTab();
     expect(coordinator.selectedTab, 0);
     expect(harness.popToRootCalls(), 2);
-  });
-
-  test('queues push tap while locked and routes once unlocked and ready', () async {
-    const onlineNode = RoomNode(name: 'mac', online: true);
-    var unlocked = false;
-    final opened = <(String, String?, String?, String?, AgentState?)>[];
-
-    final harness = await createCoordinator(
-      nodes: const [onlineNode],
-      isUnlocked: () => unlocked,
-      openTerminal: (
-        node, {
-        String? initialTabId,
-        bool expectBlocked = false,
-        String? previewSnippet,
-        String? previewTimestamp,
-        AgentState? previewAlertState,
-      }) async {
-        opened.add((
-          node.name,
-          initialTabId,
-          previewSnippet,
-          previewTimestamp,
-          previewAlertState,
-        ));
-      },
-    );
-    final coordinator = harness.coordinator;
-
-    coordinator.handlePushTap(
-      const PushTapPayload(
-        node: 'mac',
-        tab: 't-1',
-        state: 'blocked',
-        since: '2026-12-05T10:00:00Z',
-        snippet: '❯ 1. Yes\n2. No',
-      ),
-    );
-    expect(coordinator.hasPendingPushTap, isTrue);
-    expect(opened, isEmpty);
-
-    unlocked = true;
-    coordinator.flushPendingPushTap();
-    expect(coordinator.hasPendingPushTap, isFalse);
-    expect(opened, [
-      (
-        'mac',
-        't-1',
-        '❯ 1. Yes\n2. No',
-        '2026-12-05T10:00:00Z',
-        AgentState.blocked,
-      ),
-    ]);
   });
 
   test('falls back to Inbox when alert or push targets an offline/missing node', () async {

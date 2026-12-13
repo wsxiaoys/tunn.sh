@@ -8,7 +8,6 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -542,7 +541,6 @@ void main() {
               terminalRepository: repo,
               workspaceController: workspace,
               themeController: ThemeController(InMemoryThemePreferences()),
-              lockController: AppLockController(AlwaysAuthenticates()),
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
             ),

@@ -7,7 +7,6 @@ import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
@@ -60,7 +59,6 @@ void main() {
     BrowserWorkspaceController? browserWorkspace,
     SocksSyncCoordinator? socksSyncCoordinator,
     TerminalWorkspaceController? workspaceController,
-    AppLockController? lockController,
   }) {
     return MaterialApp(
       home: AppShell(
@@ -70,8 +68,6 @@ void main() {
             workspaceController ??
             TerminalWorkspaceController(NoNetworkTerminalRepository()),
         themeController: ThemeController(InMemoryThemePreferences()),
-        lockController:
-            lockController ?? AppLockController(AlwaysAuthenticates()),
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage:
             browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
@@ -790,13 +786,13 @@ void main() {
         expect(browserWs.endpoint?.addr, '127.0.0.1:54321');
         expect(backend.starts, hasLength(1));
 
-        // Simulate Lock replacing AppShell with LockPage (unmounts AppShell).
+        // Unmount AppShell while hoisted instances stay alive.
         await tester.pumpWidget(const SizedBox());
         await tester.pump();
         expect(proxy.isRunning, isFalse);
         expect(browserWs.endpoint, isNull);
 
-        // Simulate Unlock remounting AppShell with the same hoisted instances,
+        // Remount AppShell with the same hoisted instances,
         // and the engine binding a new loopback port on restart.
         backend.startReply =
             '{"addr":"127.0.0.1:54322","user":"u2","pass":"p2"}';
@@ -818,7 +814,7 @@ void main() {
     );
 
     testWidgets(
-      'unmounting AppShell while BrowserPage is open on a transient terminal link closes the transient tab and restores the previous persistent tab (Lock -> Unlock)',
+      'unmounting AppShell while BrowserPage is open on a transient terminal link closes the transient tab and restores the previous persistent tab',
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
@@ -861,8 +857,7 @@ void main() {
         expect(browserWs.tabCount, 3);
         expect(browserWs.activeTab?.transient, isTrue);
 
-        // Simulate Lock replacing AppShell with LockPage (unmounts AppShell
-        // and BrowserPage while the hoisted browserWs stays alive).
+        // Unmount AppShell and BrowserPage while the hoisted browserWs stays alive.
         await tester.pumpWidget(const SizedBox());
         await tester.pump();
         await tester.pump();
@@ -875,7 +870,7 @@ void main() {
         );
         expect(browserWs.activeTab?.id, firstTab.id);
 
-        // Simulate Unlock remounting AppShell with the same hoisted workspace.
+        // Remount AppShell with the same hoisted workspace.
         await tester.pumpWidget(
           shell(
             controller,
@@ -891,7 +886,7 @@ void main() {
     );
 
     testWidgets(
-      'swapping MaterialApp.home from AppShell to LockPage while BrowserPage stays pushed keeps the transient tab intact until popped',
+      'swapping MaterialApp.home away from AppShell while BrowserPage stays pushed keeps the transient tab intact until popped',
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
@@ -903,19 +898,19 @@ void main() {
           ),
           storage: storage,
         );
-        final locked = ValueNotifier<bool>(false);
+        final swapped = ValueNotifier<bool>(false);
         addTearDown(() {
-          locked.dispose();
+          swapped.dispose();
           browserWs.dispose();
         });
 
         await tester.pumpWidget(
           MaterialApp(
             home: ValueListenableBuilder<bool>(
-              valueListenable: locked,
-              builder: (context, isLocked, _) {
-                if (isLocked) {
-                  return const Scaffold(body: Text('Locked'));
+              valueListenable: swapped,
+              builder: (context, isSwapped, _) {
+                if (isSwapped) {
+                  return const Scaffold(body: Text('Placeholder'));
                 }
                 return AppShell(
                   roomController: controller,
@@ -924,7 +919,6 @@ void main() {
                     NoNetworkTerminalRepository(),
                   ),
                   themeController: ThemeController(InMemoryThemePreferences()),
-                  lockController: AppLockController(AlwaysAuthenticates()),
                   sftpRepository: NoNetworkSftpRepository(),
                   browserStorage: storage,
                   controllers: AppShellControllers(
@@ -949,9 +943,9 @@ void main() {
         expect(browserWs.tabCount, 1);
         expect(browserWs.activeTab?.transient, isTrue);
 
-        // Swap MaterialApp.home from AppShell to Locked while BrowserPage
-        // remains pushed on MaterialApp's Navigator (matching TunnApp).
-        locked.value = true;
+        // Swap MaterialApp.home away from AppShell while BrowserPage
+        // remains pushed on MaterialApp's Navigator.
+        swapped.value = true;
         await tester.pump();
         await tester.pump();
 

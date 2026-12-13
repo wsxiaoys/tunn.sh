@@ -9,7 +9,6 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_banner.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
@@ -93,7 +92,6 @@ void main() {
       RoomController roomController,
       TerminalWorkspaceController workspaceController,
       ThemeController themeController,
-      AppLockController lockController,
       PushController pushController,
       FakePushService pushService,
       _RecordingTerminalRepo terminalRepo,
@@ -123,8 +121,6 @@ void main() {
     final themeController = ThemeController(
       ThemePreferencesRepository(MemoryKvStore()),
     );
-    final lockController = AppLockController(AlwaysAuthenticates());
-    await lockController.unlock();
 
     final execCmds = <String>[];
     final relayClient = NativePushRelayClient(
@@ -159,7 +155,6 @@ void main() {
           terminalRepository: terminalRepo,
           workspaceController: workspaceController,
           themeController: themeController,
-          lockController: lockController,
           sftpRepository: ThrowingSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
           inboxRepository: KvInboxRepository(MemoryKvStore()),
@@ -178,7 +173,6 @@ void main() {
       roomController: roomController,
       workspaceController: workspaceController,
       themeController: themeController,
-      lockController: lockController,
       pushController: pushController,
       pushService: pushService,
       terminalRepo: terminalRepo,
@@ -561,20 +555,9 @@ void main() {
     required String alertIdPrefix,
     RoomClient Function(RoomInfo initialRoom)? buildRoomClient,
     void Function()? onPumped,
-    required Future<void> Function(
-      RoomController roomController,
-      AppLockController lockController,
-    )
-    markStale,
-    required Future<void> Function(
-      RoomController roomController,
-      AppLockController lockController,
-    )
-    triggerDrain,
-    required Future<void> Function(
-      RoomController roomController,
-      AppLockController lockController,
-    )
+    required Future<void> Function(RoomController roomController) markStale,
+    required Future<void> Function(RoomController roomController) triggerDrain,
+    required Future<void> Function(RoomController roomController)
     deliverFreshRoom,
   }) async {
     final initialRoom = RoomInfo(
@@ -612,7 +595,7 @@ void main() {
     );
     onPumped?.call();
 
-    await markStale(harness.roomController, harness.lockController);
+    await markStale(harness.roomController);
 
     pushService.queuedDeliveredAlerts = [
       DeliveredPushAlert(
@@ -637,7 +620,7 @@ void main() {
       ),
     ];
 
-    await triggerDrain(harness.roomController, harness.lockController);
+    await triggerDrain(harness.roomController);
 
     expect(
       find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
@@ -655,7 +638,7 @@ void main() {
       findsOneWidget,
     );
 
-    await deliverFreshRoom(harness.roomController, harness.lockController);
+    await deliverFreshRoom(harness.roomController);
     await tester.pumpAndSettle();
 
     expect(
@@ -705,14 +688,14 @@ void main() {
           expect(roomClient.fetchCount, 1);
           expect(find.text('All caught up'), findsOneWidget);
         },
-        markStale: (_, _) async {
+        markStale: (_) async {
           // Background the app -> AppShell marks room snapshot stale.
           tester.binding.handleAppLifecycleStateChanged(
             AppLifecycleState.paused,
           );
           await tester.pump();
         },
-        triggerDrain: (_, _) async {
+        triggerDrain: (_) async {
           // Resume -> drainDeliveredAlerts finishes BEFORE gated refreshSilently().
           tester.binding.handleAppLifecycleStateChanged(
             AppLifecycleState.resumed,
@@ -720,7 +703,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(roomClient.fetchCount, 2);
         },
-        deliverFreshRoom: (_, _) async {
+        deliverFreshRoom: (_) async {
           // Fresh RoomInfo arrives: tab-live is still done, tab-moved moved back
           // to working -> tab-live stays in Unread, tab-moved auto-reads into All.
           resumeFetchCompleter.complete(
@@ -743,54 +726,6 @@ void main() {
                       title: 'Lint check',
                       status: AgentStatus(state: AgentState.working),
                       since: '2026-12-06T12:02:00Z',
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          );
-        },
-      );
-    },
-  );
-
-  testWidgets(
-    'AppShell lock -> unlock marks room snapshot stale so drained alerts stay unread until fresh watch RoomInfo arrives',
-    (tester) async {
-      await verifyStaleSnapshotDrain(
-        tester,
-        liveTitle: 'Deploy prod',
-        staleTab: 'tab-closed',
-        staleTitle: 'Old task',
-        alertIdPrefix: 'env-lock',
-        markStale: (_, lockController) async {
-          // Lock the app -> AppShell marks room snapshot stale.
-          lockController.lock();
-          await tester.pump();
-        },
-        triggerDrain: (_, lockController) async {
-          // Unlock triggers drainDeliveredAlerts while RoomController still holds
-          // the pre-lock snapshot -> both drained alerts remain unread.
-          await lockController.unlock();
-          await tester.pumpAndSettle();
-        },
-        deliverFreshRoom: (roomController, _) async {
-          // Fresh watched snapshot arrives: tab-live is live done, tab-closed is
-          // gone -> tab-live stays in Unread, tab-closed auto-reads into All.
-          roomController.applyWatchedRoom(
-            const RoomInfo(
-              room: 'room-1',
-              self: 'ios',
-              nodes: [
-                RoomNode(
-                  name: 'workstation-a',
-                  online: true,
-                  agents: [
-                    RoomAgent(
-                      tab: 'tab-live',
-                      title: 'Deploy prod',
-                      status: AgentStatus(state: AgentState.done),
-                      since: '2026-12-06T12:01:00Z',
                     ),
                   ],
                 ),

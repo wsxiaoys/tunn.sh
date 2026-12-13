@@ -24,7 +24,6 @@ extension _AppShellAlerts on _AppShellState {
 
   bool get _shouldSuppressAllAlerts =>
       !_resumeCoordinator.isForeground ||
-      !widget.lockController.isUnlocked ||
       _demoPageOpen ||
       (_isRoomPageVisible && _navigationCoordinator.selectedTab == 0);
 
@@ -48,8 +47,7 @@ extension _AppShellAlerts on _AppShellState {
     _alertController.ingestSnapshot(
       status: controller.status,
       room: controller.room,
-      suspended:
-          !_resumeCoordinator.isForeground || !widget.lockController.isUnlocked,
+      suspended: !_resumeCoordinator.isForeground,
       suppressAll: _shouldSuppressAllAlerts,
       isWatchingTarget: _isWatchingAlertTarget,
     );
@@ -69,17 +67,15 @@ extension _AppShellAlerts on _AppShellState {
       listenable: Listenable.merge([
         _alertController,
         widget.themeController,
-        widget.lockController,
       ]),
       builder: (context, _) {
-        final unlocked = widget.lockController.isUnlocked;
         return Positioned(
           top: 0,
           left: 0,
           right: 0,
           child: InAppAlertBanner(
-            alert: unlocked ? _alertController.currentAlert : null,
-            overflowCount: unlocked ? _alertController.overflowCount : 0,
+            alert: _alertController.currentAlert,
+            overflowCount: _alertController.overflowCount,
             palette: widget.themeController.palette,
             onTapAlert: _navigationCoordinator.handleAlertTap,
             onTapOverflow: _navigationCoordinator.handleAlertOverflow,

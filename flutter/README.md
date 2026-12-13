@@ -20,8 +20,6 @@ lives in the tunn.sh monorepo under `./flutter` so its protocol changes
 - Import or generate an `ed25519` key on device, with optional passphrase
   encryption and one-tap public-key copy/export.
 - Trusted host-key management with explicit fingerprint review.
-- Optional device-auth app lock (Touch ID / Face ID / biometrics) for saved
-  machines and credentials.
 - Built-in terminal themes, font sizing, palette choices, and on-screen key row.
 
 ## Build & run

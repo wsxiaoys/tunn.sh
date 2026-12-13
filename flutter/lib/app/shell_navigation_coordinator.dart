@@ -21,7 +21,6 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required this._workspaceController,
     required this._alertController,
     required this._isActive,
-    required this._isUnlocked,
     required this._isTerminalOpen,
     required this._popToRoot,
     required this._popToTerminalRoute,
@@ -37,7 +36,6 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   TerminalWorkspaceController _workspaceController;
   InAppAlertController _alertController;
   final bool Function() _isActive;
-  final bool Function() _isUnlocked;
   final bool Function() _isTerminalOpen;
   final VoidCallback _popToRoot;
   final VoidCallback _popToTerminalRoute;
@@ -92,7 +90,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   /// workspace listeners ignore intermediate state changes.
   bool get isPreparingTerminalSession => _preparingTerminalSession;
 
-  /// Whether a push tap is currently queued waiting for unlock or room load.
+  /// Whether a push tap is currently queued waiting for room load.
   bool get hasPendingPushTap => _pendingPushTap != null;
 
   void update({
@@ -206,8 +204,8 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     navigateToInboxTab();
   }
 
-  /// Queues a push notification tap and immediately flushes it if the app is
-  /// unlocked and the room is ready (or speculatively dialable from a pinned
+  /// Queues a push notification tap and immediately flushes it if the shell is
+  /// active and the room is ready (or speculatively dialable from a pinned
   /// cached room).
   void handlePushTap(PushTapPayload payload) {
     if (_disposed) return;
@@ -220,8 +218,8 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     flushPendingPushTap();
   }
 
-  /// Dispatches any queued push notification tap once the shell is active,
-  /// unlocked, and the room controller has settled (or speculatively dials
+  /// Dispatches any queued push notification tap once the shell is active
+  /// and the room controller has settled (or speculatively dials
   /// during cold-start `RoomStatus.connecting` when the cached room pins the
   /// target node's host key). Also reconciles any in-flight speculative cold-
   /// start dial once the live room settles.
@@ -234,7 +232,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       _reconcileSpeculativePushTarget();
     }
     final payload = _pendingPushTap;
-    if (payload == null || !_isActive() || !_isUnlocked()) {
+    if (payload == null || !_isActive()) {
       return;
     }
     if (status == RoomStatus.loading) {

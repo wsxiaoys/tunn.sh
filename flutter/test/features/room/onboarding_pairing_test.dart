@@ -6,7 +6,6 @@ import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
@@ -344,8 +343,6 @@ void main() {
         NoNetworkTerminalRepository(),
       );
       addTearDown(workspace.dispose);
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
 
       Future<void> settle() async {
         for (var i = 0; i < 15; i++) {
@@ -360,7 +357,6 @@ void main() {
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             liveActivityController: liveActivityController,
@@ -407,8 +403,6 @@ void main() {
           NoNetworkTerminalRepository(),
         );
         addTearDown(workspace.dispose);
-        final lockController = AppLockController(AlwaysAuthenticates());
-        await lockController.unlock();
 
         Future<void> settle() async {
           for (var i = 0; i < 15; i++) {
@@ -428,7 +422,6 @@ void main() {
               terminalRepository: NoNetworkTerminalRepository(),
               workspaceController: workspace,
               themeController: ThemeController(InMemoryThemePreferences()),
-              lockController: lockController,
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
               liveActivityController: liveActivityController,

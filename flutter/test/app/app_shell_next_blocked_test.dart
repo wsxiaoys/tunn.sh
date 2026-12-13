@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -144,10 +143,6 @@ void main() {
       final workspace = TerminalWorkspaceController(terminalRepo);
       addTearDown(workspace.dispose);
 
-      final lockController = AppLockController(AlwaysAuthenticates());
-      addTearDown(lockController.dispose);
-      await lockController.unlock();
-
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
       addTearDown(themeController.dispose);
@@ -161,7 +156,6 @@ void main() {
             terminalRepository: terminalRepo,
             workspaceController: workspace,
             themeController: themeController,
-            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             inboxRepository: inboxRepo,

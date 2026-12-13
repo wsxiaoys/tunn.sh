@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -1004,8 +1003,6 @@ void main() {
       addTearDown(roomController.dispose);
 
       final workspace = createWorkspace(NoNetworkTerminalRepository());
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -1014,7 +1011,6 @@ void main() {
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             controllers: AppShellControllers(composeDraftStore: drafts.store),

@@ -31,8 +31,7 @@ class FeedbackScreenshotHost extends StatefulWidget {
 
   final Widget child;
 
-  /// Must be `false` while the app lock screen is shown so screenshots on the
-  /// lock screen never trigger the feedback pill.
+  /// When `false`, OS screenshot notifications are ignored.
   final bool enabled;
 
   final AppPalette palette;
