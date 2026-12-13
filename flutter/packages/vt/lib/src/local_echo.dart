@@ -240,6 +240,7 @@ class LocalEchoEngine {
     _routeRtt = (rtt != null && rtt > Duration.zero) ? rtt : null;
     _updateActiveFromRtt();
     if (_pending.isNotEmpty && !_muted) {
+      _ensureTimers();
       _recomputeOverlayAndNotify();
     }
   }
@@ -354,18 +355,82 @@ class LocalEchoEngine {
       return;
     }
 
+    final now = _clock();
     final tokens = _tokenizeEchoOutput(filteredOutput);
-    if (tokens == null) {
-      _rollbackAndMute();
+    int? confirmedCount;
+    var nextExpectingTail = false;
+
+    if (tokens != null) {
+      final tokenResult = _tryReconcileTokens(
+        tokens: tokens,
+        before: before,
+        after: after,
+        readCellText: readCellText,
+      );
+      if (tokenResult != null) {
+        confirmedCount = tokenResult.confirmedCount;
+        nextExpectingTail = tokenResult.expectingTail;
+      }
+    }
+
+    if (confirmedCount == null) {
+      final gridCount = _tryReconcileFromGrid(
+        before: before,
+        after: after,
+        filteredOutput: filteredOutput,
+        readCellText: readCellText,
+        tokensFailed: tokens != null,
+      );
+      if (gridCount == null) {
+        _rollbackAndMute();
+        return;
+      }
+      if (gridCount == 0) {
+        // Benign TUI redraw (e.g. status bar/spinner) with unchanged cursor;
+        // keep pending predictions and existing no-echo timer intact.
+        return;
+      }
+      confirmedCount = gridCount;
+      nextExpectingTail = false;
+    }
+
+    for (var i = 0; i < confirmedCount; i++) {
+      _confirmFrontOp(now);
+    }
+    _expectingBackspaceEraseTail = nextExpectingTail;
+
+    if (_pending.isEmpty) {
+      _cancelTimers();
+      _revealTriggered = false;
+      _lineOverflowed = false;
+      _expectingBackspaceEraseTail = false;
+      _setOverlay(null);
       return;
     }
 
-    final now = _clock();
+    // Re-anchor remaining pending ops to the new authoritative cursor.
+    _anchorX = after.cursorX;
+    _anchorY = after.cursorY;
+    _cols = after.cols;
+    _rows = after.rows;
+    _rescheduleNoEchoTimer(now);
+    _recomputeOverlayAndNotify();
+  }
+
+  ({int confirmedCount, bool expectingTail})? _tryReconcileTokens({
+    required List<_EchoToken> tokens,
+    required LocalEchoTerminalState before,
+    required LocalEchoTerminalState after,
+    required String? Function(int col, int row)? readCellText,
+  }) {
+    final ops = _pending.toList(growable: false);
+    var pendingIdx = 0;
     var tokenIndex = 0;
     var simX = before.cursorX;
+    var expectingTail = _expectingBackspaceEraseTail;
     final verifiedInserts = <int, String>{};
 
-    if (_expectingBackspaceEraseTail) {
+    if (expectingTail) {
       if (tokenIndex + 1 < tokens.length &&
           tokens[tokenIndex].kind == _TokenKind.char &&
           tokens[tokenIndex].char == ' ' &&
@@ -377,11 +442,11 @@ class LocalEchoEngine {
                   tokens[tokenIndex].count == 1))) {
         tokenIndex += 1;
       }
-      _expectingBackspaceEraseTail = false;
+      expectingTail = false;
     }
 
-    while (tokenIndex < tokens.length && _pending.isNotEmpty) {
-      final op = _pending.first;
+    while (tokenIndex < tokens.length && pendingIdx < ops.length) {
+      final op = ops[pendingIdx];
       final token = tokens[tokenIndex];
 
       if (op.isInsert) {
@@ -389,22 +454,21 @@ class LocalEchoEngine {
           tokenIndex += 1;
           verifiedInserts[simX] = op.char;
           simX += 1;
-          _confirmFrontOp(now);
+          pendingIdx += 1;
         } else {
-          _rollbackAndMute();
-          return;
+          return null;
         }
       } else {
         // Backspace op.
         if (token.kind == _TokenKind.bs) {
           // Check for batched backspace erase: k BS + k spaces + k BS.
           final batchLen = _matchBatchedBackspaceErase(tokens, tokenIndex);
-          if (batchLen > 1 && _hasLeadingBackspaces(batchLen)) {
+          if (batchLen > 1 && _hasLeadingBackspacesIn(ops, pendingIdx, batchLen)) {
             tokenIndex += batchLen * 3;
             for (var b = 0; b < batchLen; b++) {
               simX -= 1;
               verifiedInserts.remove(simX);
-              _confirmFrontOp(now);
+              pendingIdx += 1;
             }
             continue;
           }
@@ -425,29 +489,26 @@ class LocalEchoEngine {
                       tokens[tokenIndex].count == 1))) {
             tokenIndex += 1;
           } else if (tokenIndex == tokens.length) {
-            _expectingBackspaceEraseTail = true;
+            expectingTail = true;
           }
 
-          _confirmFrontOp(now);
+          pendingIdx += 1;
         } else {
-          _rollbackAndMute();
-          return;
+          return null;
         }
       }
     }
 
     // If pending ops remain, cursor must land exactly where simulated.
-    if (_pending.isNotEmpty && simX != after.cursorX) {
-      _rollbackAndMute();
-      return;
+    if (pendingIdx < ops.length && simX != after.cursorX) {
+      return null;
     }
 
     // When all tokens were consumed by confirmed ops, verify cursor and cell
     // contents against the terminal buffer.
     if (tokenIndex == tokens.length) {
       if (simX != after.cursorX) {
-        _rollbackAndMute();
-        return;
+        return null;
       }
       if (readCellText != null && verifiedInserts.isNotEmpty) {
         for (final entry in verifiedInserts.entries) {
@@ -457,29 +518,75 @@ class LocalEchoEngine {
           final matches =
               actual == expected || (expected == ' ' && actual.isEmpty);
           if (!matches) {
-            _rollbackAndMute();
-            return;
+            return null;
           }
         }
       }
     }
 
-    if (_pending.isEmpty) {
-      _cancelTimers();
-      _revealTriggered = false;
-      _lineOverflowed = false;
-      _expectingBackspaceEraseTail = false;
-      _setOverlay(null);
-      return;
+    return (confirmedCount: pendingIdx, expectingTail: expectingTail);
+  }
+
+  /// Grid-based fallback reconciliation for TUIs that emit full-screen cursor
+  /// positioning, status-bar updates, or borders alongside echoed input.
+  ///
+  /// Requires [readCellText] so every confirmed cell is verified against the
+  /// authoritative terminal buffer.
+  int? _tryReconcileFromGrid({
+    required LocalEchoTerminalState before,
+    required LocalEchoTerminalState after,
+    required String filteredOutput,
+    required String? Function(int col, int row)? readCellText,
+    required bool tokensFailed,
+  }) {
+    if (readCellText == null) {
+      return null;
     }
 
-    // Re-anchor remaining pending ops to the new authoritative cursor.
-    _anchorX = after.cursorX;
-    _anchorY = after.cursorY;
-    _cols = after.cols;
-    _rows = after.rows;
-    _rescheduleNoEchoTimer(now);
-    _recomputeOverlayAndNotify();
+    final deltaX = after.cursorX - before.cursorX;
+    if (deltaX == 0) {
+      // Allow a complex TUI redraw chunk (where tokenization returned null)
+      // that did not move the cursor and did not emit BEL (rejection bell).
+      if (!tokensFailed && !filteredOutput.contains('\x07')) {
+        return 0;
+      }
+      return null;
+    }
+
+    if (deltaX > 0) {
+      if (_pending.length < deltaX) {
+        return null;
+      }
+      var i = 0;
+      for (final op in _pending) {
+        if (!op.isInsert) return null;
+        final actual = readCellText(before.cursorX + i, after.cursorY);
+        if (actual == null) return null;
+        final expected = op.char;
+        final matches =
+            actual == expected || (expected == ' ' && actual.isEmpty);
+        if (!matches) return null;
+        i += 1;
+        if (i == deltaX) break;
+      }
+      return deltaX;
+    }
+
+    // deltaX < 0: verify leading backspaces erased the cells.
+    final k = -deltaX;
+    if (_pending.length < k) {
+      return null;
+    }
+    var i = 0;
+    for (final op in _pending) {
+      if (!op.isBackspace) return null;
+      final actual = readCellText(after.cursorX + i, after.cursorY);
+      if (actual == null) return null;
+      if (actual.isNotEmpty && actual != ' ') return null;
+      i += 1;
+      if (i == k) break;
+    }
+    return k;
   }
 
   /// Clears all pending predictions and the rendered overlay.
@@ -674,15 +781,12 @@ class LocalEchoEngine {
     _onChanged?.call();
   }
 
-  bool _hasLeadingBackspaces(int count) {
-    if (_pending.length < count) return false;
-    var i = 0;
-    for (final op in _pending) {
-      if (!op.isBackspace) return false;
-      i += 1;
-      if (i == count) return true;
+  bool _hasLeadingBackspacesIn(List<_PendingOp> ops, int start, int count) {
+    if (ops.length - start < count) return false;
+    for (var i = 0; i < count; i++) {
+      if (!ops[start + i].isBackspace) return false;
     }
-    return false;
+    return true;
   }
 
   int _matchBatchedBackspaceErase(List<_EchoToken> tokens, int start) {
@@ -741,7 +845,8 @@ class LocalEchoEngine {
       }
 
       // Escape sequence: only allow benign CSI sequences (SGR `m`, EL `K`/`0K`,
-      // CUB `D`, DCH `P`, and synchronized output `?2026h`/`?2026l`).
+      // CUB `D`, DCH `P`, synchronized output `?2026h`/`?2026l`, and cursor
+      // visibility `?25h`/`?25l`).
       if (cu == 0x1B) {
         if (i + 1 >= len || output.codeUnitAt(i + 1) != 0x5B) {
           return null;
@@ -794,8 +899,10 @@ class LocalEchoEngine {
           tokens.add(_EchoToken.dch(n));
           continue;
         }
-        if ((finalByte == 0x68 || finalByte == 0x6C) && params == '?2026') {
-          // Synchronized output begin/end marker: benign.
+        if ((finalByte == 0x68 || finalByte == 0x6C) &&
+            (params == '?2026' || params == '?25')) {
+          // Synchronized output (?2026) and cursor visibility (?25) markers:
+          // benign when the final state still has a visible cursor.
           continue;
         }
         return null;

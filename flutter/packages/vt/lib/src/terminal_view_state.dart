@@ -598,6 +598,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
         deleteDetection: widget.deleteDetection,
         onInsert: _handleTextInsert,
         onDelete: _handleTextDelete,
+        onMoveCursorLeft: _handleMoveCursorLeft,
         onAction: _handleTextAction,
         onKeyEvent: _handleKeyEvent,
         child: child,
