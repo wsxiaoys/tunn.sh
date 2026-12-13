@@ -298,7 +298,7 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 
 	// 2. startSignalUpstream
 	sigDump := filepath.Join(dir, "signal_up.env")
-	cmd, up, err := startSignalUpstream(SignalProxyConfig{
+	cmd, up, err := startSignalUpstream(context.Background(), SignalProxyConfig{
 		Relay:         "relay",
 		SSH:           []string{testExe(t), dialCLITestHelperArg + "env-dump", sigDump, "", "--"},
 		disableSSH443: true,

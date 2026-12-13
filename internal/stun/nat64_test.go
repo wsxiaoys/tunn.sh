@@ -43,7 +43,7 @@ func TestResolveDualNAT64(t *testing.T) {
 		}
 	}
 
-	v4, _, err := ResolveDual("192.0.2.10:3478", []string{
+	v4, _, err := ResolveDual(t.Context(), "192.0.2.10:3478", []string{
 		"stun-a.example:3478",
 		"stun-dns64.example:3478",
 		"stun-native-v6.example:3478",
@@ -150,7 +150,7 @@ func TestBindAndDetectNATOverNAT64(t *testing.T) {
 	}
 
 	// DetectNATDual with two IPv4 legs resolves and sends over NAT64 IPv6.
-	legs, _, err := ResolveDual("192.0.2.10:3478", []string{"198.51.100.11:3478"}, false)
+	legs, _, err := ResolveDual(t.Context(), "192.0.2.10:3478", []string{"198.51.100.11:3478"}, false)
 	if err != nil {
 		t.Fatalf("ResolveDual: %v", err)
 	}

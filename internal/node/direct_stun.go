@@ -323,7 +323,7 @@ func (d *directLink) keepaliveStun(ctx context.Context) {
 func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	d.stunRefreshCount.Add(1)
 	wantV6 := netiface.HasPublicIPv6(netiface.List())
-	v4Legs, v6s, err := stun.ResolveDual(d.stun.Primary, d.stun.Secondaries, wantV6)
+	v4Legs, v6s, err := stun.ResolveDual(ctx, d.stun.Primary, d.stun.Secondaries, wantV6)
 	if err != nil {
 		if initial {
 			fmt.Fprintf(d.log, "tunn.sh: stun: %v (srflx disabled)\n", err)

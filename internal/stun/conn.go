@@ -832,14 +832,21 @@ func ResolveV6(primary string, secondaries []string) *net.UDPAddr {
 // IPv6 server concurrently. Secondaries that fail to resolve to IPv4 are
 // retained in order with a nil Addr and ResolveErr wrapping ErrResolve so
 // callers (e.g. netcheck) can report them; secondaries that duplicate an
-// earlier resolved leg's address are dropped. Returns an error only when
-// neither the primary nor the v6 server resolves.
-func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v6Server *net.UDPAddr, err error) {
-	nat64, _ := netiface.NAT64(context.Background())
+// earlier resolved leg's address are dropped. Returns an error when ctx is
+// cancelled or when neither the primary nor the v6 server resolves.
+func ResolveDual(ctx context.Context, primary string, secondaries []string, wantV6 bool) ([]Leg, *net.UDPAddr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	nat64, _ := netiface.NAT64(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var (
 		wg        sync.WaitGroup
 		v4Primary *net.UDPAddr
 		err4      error
+		v6Server  *net.UDPAddr
 		secAddrs  = make([]*net.UDPAddr, len(secondaries))
 		secErrs   = make([]error, len(secondaries))
 	)
@@ -865,13 +872,23 @@ func ResolveDual(primary string, secondaries []string, wantV6 bool) (v4 []Leg, v
 			v6Server = ResolveV6(primary, secondaries)
 		}()
 	}
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
 	if v4Primary == nil && v6Server == nil {
 		if err4 != nil {
 			return nil, nil, err4
 		}
 		return nil, nil, fmt.Errorf("stun: failed to resolve %q", primary)
 	}
+	var v4 []Leg
 	if v4Primary != nil {
 		seen := map[string]struct{}{v4Primary.String(): {}}
 		v4 = make([]Leg, 0, 1+len(secondaries))
