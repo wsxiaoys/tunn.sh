@@ -231,10 +231,12 @@ struct TunnLiveActivityWidget: Widget {
           TunnGlyphView(size: 28, tint: glyphTint)
             .padding(.leading, 4)
         }
-        DynamicIslandExpandedRegion(.trailing) {
+        DynamicIslandExpandedRegion(.trailing, priority: 1) {
           Text("tunn.sh")
             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
             .foregroundStyle(TunnLivePalette.subtitleDark)
+            .lineLimit(1)
+            .fixedSize()
             .padding(.trailing, 4)
         }
         DynamicIslandExpandedRegion(.center) {
