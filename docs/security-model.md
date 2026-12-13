@@ -240,9 +240,9 @@ We prefer to be explicit about where trust still exists today:
 
 `tunn.sh` separates **session confidentiality** (which is exposed to
 harvest-now-decrypt-later attacks today) from **identity signatures** (where
-forgery requires a live cryptographically relevant quantum computer, **but**
-long-lived trust anchors still require early migration planning because client
-rollouts and old-key retirement take time):
+256-bit classical elliptic curves such as Ed25519 are under accelerated
+migration pressure and rotating long-lived trust anchors across deployed clients
+has a long tail):
 
 - **Key exchange (already hybrid PQ on the wire):**
   - Outer **QUIC / `:443` TLS 1.3** links (Go `crypto/tls`) negotiate hybrid
@@ -254,22 +254,29 @@ rollouts and old-key retirement take time):
     X25519; because envelopes are explicitly versioned, they can migrate
     cleanly to a hybrid `X25519 + ML-KEM-768` envelope (`tunn-alert-v2`) once
     mobile crypto toolchains standardize it.
-- **Identity & signatures (tracking OpenSSH + TLS 1.3 / QUIC):**
+- **Identity & signatures (decoupled SSH + QUIC migration):**
   - CLI SSH authentication accepts standard OpenSSH `authorized_keys` rather
     than locking callers to a custom format.
   - Today, node host keys (`host_ed25519`), QUIC leaf-certificate pinning
     (`pinTLS`), app device pairing, and push alert signatures reuse Ed25519 so
-    a single host identity covers both inner SSH and outer QUIC.
-  - Upstream support for **ML-DSA** and hybrid/composite signatures (such as
-    **Ed25519 + ML-DSA**) is actively landing across Go `crypto/tls` and
-    OpenSSH; once `golang.org/x/crypto/ssh` and TLS 1.3 / QUIC converge on a
-    shared standard algorithm that preserves unified SSH + QUIC node identity,
-    `tunn.sh` will adopt it.
-  - Because rotating long-lived trust anchors across deployed clients has a
-    long tail, migration readiness prioritizes **multi-key room membership**,
-    **host-key rotation**, and explicit **legacy-key retirement/lockout**—and
-    any future long-lived configuration or binary signing roots should adopt
-    hybrid PQ signatures from the start.
+    a single host key covers both inner SSH and outer QUIC.
+  - Upstream support has now landed along two distinct tracks: **OpenSSH 10.6+**
+    and **`golang.org/x/crypto/ssh` (`v0.60+`)** both support composite
+    **`ssh-mldsa44-ed25519`**, whereas **Go 1.27 `crypto/tls`** natively
+    supports pure **`ML-DSA`** (`MLDSA44` / `MLDSA65` / `MLDSA87`) without
+    composite TLS certificate signatures.
+  - Rather than waiting for SSH and TLS 1.3 to converge on a single composite
+    key format, `tunn.sh`'s planned path decouples per-layer keys where needed:
+    1. Upgrade `golang.org/x/crypto/ssh` to accept `ssh-mldsa44-ed25519` user
+       keys and advertise dual SSH host keys (`host_ed25519` alongside
+       `host_mldsa44_ed25519`) for backward-compatible negotiation.
+    2. Allow outer QUIC (`pinTLS`) to adopt Go-native pure `ML-DSA`
+       independently of the inner SSH host key, binding a node's SSH and QUIC
+       keys together under a **Signed Room Manifest**.
+    3. Prioritize **multi-key room membership**, **host-key rotation**, and
+       explicit **legacy-key retirement/lockout**—and adopt hybrid PQ signatures
+       from v1 for any new long-lived trust roots (such as Signed Room Manifests
+       or binary/configuration signing).
 
 ---
 
