@@ -54,6 +54,9 @@ const shareToAgentPromptFieldKey = Key('shareToAgentPromptField');
 /// Inline progress banner shown while simulating/performing attachment upload.
 const shareToAgentUploadingBannerKey = Key('shareToAgentUploadingBanner');
 
+/// Inline error banner shown above the submit button when submission fails.
+const shareToAgentErrorBannerKey = Key('shareToAgentErrorBanner');
+
 /// Primary submit button in the Share-to-Agent sheet.
 const shareToAgentSubmitKey = Key('shareToAgentSubmit');
 
@@ -62,6 +65,20 @@ const shareToAgentSubmitKey = Key('shareToAgentSubmit');
 /// it unchanged.
 typedef ShareToAgentAnnotateCallback =
     Future<ShareToAgentAttachment?> Function(ShareToAgentAttachment attachment);
+
+/// Progress updater passed to [ShareToAgentExecuteSubmitCallback].
+typedef ShareToAgentProgressCallback =
+    void Function(double? fraction, String? statusText);
+
+/// Executes the real upload + new-tab submission inside the sheet.
+///
+/// Returns `null` on success, or a user-facing error message to keep the sheet
+/// open with an inline error banner for retry.
+typedef ShareToAgentExecuteSubmitCallback =
+    Future<String?> Function(
+      ShareToAgentSubmission submission,
+      ShareToAgentProgressCallback onProgress,
+    );
 
 /// Opens the Share-to-Agent configurator in a modal bottom sheet matching the
 /// app's terminal sheet chrome. Resolves with the confirmed
@@ -74,6 +91,7 @@ Future<ShareToAgentSubmission?> showShareToAgentSheet({
   required List<ShareToAgentNodeOption> nodes,
   String? initialHarness,
   ShareToAgentAnnotateCallback? onAnnotateAttachment,
+  ShareToAgentExecuteSubmitCallback? onExecuteSubmit,
   Duration simulateUploadDuration = Duration.zero,
   DateTime Function() clock = DateTime.now,
 }) {
@@ -97,6 +115,7 @@ Future<ShareToAgentSubmission?> showShareToAgentSheet({
           nodes: nodes,
           initialHarness: initialHarness,
           onAnnotateAttachment: onAnnotateAttachment,
+          onExecuteSubmit: onExecuteSubmit,
           simulateUploadDuration: simulateUploadDuration,
           clock: clock,
           onClose: () => Navigator.of(sheetContext).maybePop(),
@@ -119,6 +138,7 @@ class ShareToAgentSheet extends StatefulWidget {
     this.onClose,
     this.initialHarness,
     this.onAnnotateAttachment,
+    this.onExecuteSubmit,
     this.simulateUploadDuration = Duration.zero,
     this.clock = DateTime.now,
     super.key,
@@ -132,6 +152,7 @@ class ShareToAgentSheet extends StatefulWidget {
   final VoidCallback? onClose;
   final String? initialHarness;
   final ShareToAgentAnnotateCallback? onAnnotateAttachment;
+  final ShareToAgentExecuteSubmitCallback? onExecuteSubmit;
   final Duration simulateUploadDuration;
   final DateTime Function() clock;
 
@@ -149,6 +170,9 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
   bool _editingDir = false;
   bool _annotating = false;
   bool _uploading = false;
+  double? _uploadFraction;
+  String? _uploadStatusText;
+  String? _submitError;
 
   @override
   void initState() {
@@ -289,6 +313,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
     setState(() {
       _selectedNode = node;
       _selectedHarness = nextHarness;
+      _submitError = null;
       if (!node.supportsCwd || !dirValidForNewNode) {
         _dirController.text = '';
       } else {
@@ -387,6 +412,65 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
       return;
     }
 
+    String? cwd;
+    if (node.supportsCwd) {
+      final expanded = expandTildePath(_dirController.text, node.home);
+      if (expanded.isNotEmpty) {
+        cwd = expanded;
+      }
+    }
+
+    final submission = ShareToAgentSubmission(
+      nodeName: node.name,
+      harness: _selectedHarness,
+      cwd: cwd,
+      prompt: _promptController.text.trim(),
+      attachments: List<ShareToAgentAttachment>.unmodifiable(_attachments),
+    );
+
+    final executeSubmit = widget.onExecuteSubmit;
+    if (executeSubmit != null) {
+      setState(() {
+        _uploading = true;
+        _uploadFraction = null;
+        _uploadStatusText = null;
+        _submitError = null;
+      });
+      String? errorMessage;
+      try {
+        errorMessage = await executeSubmit(submission, (fraction, statusText) {
+          if (!mounted || !_uploading) {
+            return;
+          }
+          setState(() {
+            _uploadFraction = fraction?.clamp(0.0, 1.0);
+            _uploadStatusText = statusText;
+          });
+        });
+      } catch (error) {
+        errorMessage = error.toString();
+      }
+      if (!mounted) {
+        return;
+      }
+      if (errorMessage != null && errorMessage.trim().isNotEmpty) {
+        setState(() {
+          _uploading = false;
+          _uploadFraction = null;
+          _uploadStatusText = null;
+          _submitError = errorMessage!.trim();
+        });
+        return;
+      }
+      setState(() {
+        _uploading = false;
+        _uploadFraction = null;
+        _uploadStatusText = null;
+      });
+      widget.onSubmit(submission);
+      return;
+    }
+
     if (_attachments.isNotEmpty &&
         widget.simulateUploadDuration > Duration.zero) {
       setState(() => _uploading = true);
@@ -397,23 +481,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
       setState(() => _uploading = false);
     }
 
-    String? cwd;
-    if (node.supportsCwd) {
-      final expanded = expandTildePath(_dirController.text, node.home);
-      if (expanded.isNotEmpty) {
-        cwd = expanded;
-      }
-    }
-
-    widget.onSubmit(
-      ShareToAgentSubmission(
-        nodeName: node.name,
-        harness: _selectedHarness,
-        cwd: cwd,
-        prompt: _promptController.text.trim(),
-        attachments: List<ShareToAgentAttachment>.unmodifiable(_attachments),
-      ),
-    );
+    widget.onSubmit(submission);
   }
 
   void _handleClose() {
@@ -465,11 +533,15 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
               ? tildePath(normalizeFolderPath(rawDirText), node!.home!)
               : rawDirText);
 
-    return Column(
-      key: shareToAgentSheetKey,
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
+    final danger = palette.dangerFor(brightness);
+
+    return PopScope(
+      canPop: !_uploading,
+      child: Column(
+        key: shareToAgentSheetKey,
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 0, 8, 6),
           child: Row(
@@ -691,6 +763,9 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
                   _UploadingBanner(
                     count: _attachments.length,
                     uploadDirDisplay: uploadDirDisplay,
+                    selectedLabel: selectedLabel,
+                    fraction: _uploadFraction,
+                    statusText: _uploadStatusText,
                     foreground: foreground,
                     muted: muted,
                     hairline: hairline,
@@ -711,6 +786,14 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (!_uploading && _submitError != null) ...[
+                  _SubmitErrorBanner(
+                    message: _submitError!,
+                    danger: danger,
+                    foreground: foreground,
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 if (!_uploading && node != null && !_hasContent) ...[
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
@@ -744,6 +827,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
           ),
         ),
       ],
+      ),
     );
   }
 
@@ -762,7 +846,7 @@ class _ShareToAgentSheetState extends State<ShareToAgentSheet> {
           ),
           const SizedBox(width: 8),
           Text(
-            'Uploading…',
+            _attachments.isNotEmpty ? 'Uploading…' : 'Starting…',
             style: TextStyle(fontWeight: FontWeight.w700, color: muted),
           ),
         ],
@@ -1238,6 +1322,9 @@ class _UploadingBanner extends StatelessWidget {
   const _UploadingBanner({
     required this.count,
     required this.uploadDirDisplay,
+    required this.selectedLabel,
+    required this.fraction,
+    required this.statusText,
     required this.foreground,
     required this.muted,
     required this.hairline,
@@ -1247,6 +1334,9 @@ class _UploadingBanner extends StatelessWidget {
 
   final int count;
   final String uploadDirDisplay;
+  final String selectedLabel;
+  final double? fraction;
+  final String? statusText;
   final Color foreground;
   final Color muted;
   final Color hairline;
@@ -1256,6 +1346,11 @@ class _UploadingBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final fileWord = count == 1 ? 'file' : 'files';
+    final headline = (statusText != null && statusText!.trim().isNotEmpty)
+        ? statusText!.trim()
+        : (count > 0
+              ? 'Uploading $count $fileWord…'
+              : 'Starting $selectedLabel…');
     return Container(
       key: shareToAgentUploadingBannerKey,
       padding: const EdgeInsets.all(10),
@@ -1269,7 +1364,7 @@ class _UploadingBanner extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            'Uploading $count $fileWord…',
+            headline,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -1278,25 +1373,69 @@ class _UploadingBanner extends StatelessWidget {
               fontWeight: FontWeight.w600,
             ),
           ),
-          const SizedBox(height: 2),
-          Text(
-            uploadDirDisplay,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: muted,
-              fontSize: 11,
-              fontFamily: kMonospaceFontFamily,
-              fontFamilyFallback: kMonospaceFontFallback,
+          if (count > 0) ...[
+            const SizedBox(height: 2),
+            Text(
+              uploadDirDisplay,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: muted,
+                fontSize: 11,
+                fontFamily: kMonospaceFontFamily,
+                fontFamilyFallback: kMonospaceFontFallback,
+              ),
             ),
-          ),
+          ],
           const SizedBox(height: 8),
           ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: LinearProgressIndicator(
+              value: fraction,
               minHeight: 4,
               color: accent,
               backgroundColor: muted.withValues(alpha: 0.2),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SubmitErrorBanner extends StatelessWidget {
+  const _SubmitErrorBanner({
+    required this.message,
+    required this.danger,
+    required this.foreground,
+  });
+
+  final String message;
+  final Color danger;
+  final Color foreground;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: shareToAgentErrorBannerKey,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: danger.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: danger.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(Icons.error_outline_rounded, size: 16, color: danger),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(color: foreground, fontSize: 12, height: 1.35),
             ),
           ),
         ],

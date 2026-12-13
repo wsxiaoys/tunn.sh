@@ -20,7 +20,7 @@ SIGN_CLIENTS ?=
 # scripts/release-ios.sh the same way: the App Store Connect key is only ever a
 # *path* (TUNN_ASC_KEY_FILE), and the script no-ops, exiting 0, when it is
 # unset.
-export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID DRY_RUN
+export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID TUNN_IOS_SE_PROFILE_NAME TUNN_IOS_SE_PROFILE_UUID DRY_RUN
 
 .DEFAULT_GOAL := help
 
@@ -90,6 +90,7 @@ pigeon:
 	cd flutter && $(DART) run pigeon --input pigeons/external_url_bridge.dart
 	cd flutter && $(DART) run pigeon --input pigeons/feedback_bridge.dart
 	cd flutter && $(DART) run pigeon --input pigeons/network_bridge.dart
+	cd flutter && $(DART) run pigeon --input pigeons/share_bridge.dart
 
 ## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS; override GOARCH=...)
 .PHONY: dial-lib

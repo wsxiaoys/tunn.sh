@@ -7,6 +7,7 @@ import 'package:tunn_app/app/dev_preview_view_pool_channel.dart';
 import 'package:tunn_app/app/dial_recorder_feedback.dart';
 import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
+import 'package:tunn_app/app/share_to_agent_coordinator.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
@@ -16,6 +17,7 @@ import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/platform/share_handoff_service.dart';
 import 'package:tunn_app/core/presentation/theme_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
@@ -176,6 +178,7 @@ class AppShell extends StatefulWidget {
     this.feedbackService,
     this.screenshotSignal,
     this.onSendFeedback,
+    this.shareHandoffService,
     this.relayHostKey = '',
     this.clock = DateTime.now,
     this.alertAutoDismissAfter = const Duration(seconds: 5),
@@ -253,6 +256,10 @@ class AppShell extends StatefulWidget {
   /// Optional parent-provided callback for opening the feedback sheet (used
   /// when [TunnApp] mounts the top-level [FeedbackScreenshotHost]).
   final VoidCallback? onSendFeedback;
+
+  /// Optional OS share handoff service (Android Share Intent / iOS Share
+  /// Extension); defaults to [PlatformShareHandoffService].
+  final ShareHandoffService? shareHandoffService;
 
   /// The relay's pinned `authorized_keys` line passed to the embedded engine,
   /// or `""` to accept any — the same trust the room refresh
@@ -383,6 +390,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late final RoomWatchCoordinator _watchCoordinator;
   late final InboxCoordinator _inboxCoordinator;
   late final ShellNavigationCoordinator _navigationCoordinator;
+  late final ShareToAgentCoordinator _shareCoordinator;
+  late final ShareHandoffService _defaultShareHandoffService =
+      PlatformShareHandoffService();
   final ValueNotifier<List<BlockedAgentTarget>> _blockedTargets =
       ValueNotifier<List<BlockedAgentTarget>>(const <BlockedAgentTarget>[]);
 
@@ -465,6 +475,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       },
     );
 
+    _shareCoordinator = ShareToAgentCoordinator(
+      shareHandoffService:
+          widget.shareHandoffService ?? _defaultShareHandoffService,
+      roomController: widget.roomController,
+      workspaceController: widget.workspaceController,
+      sftpRepository: widget.sftpRepository,
+      themeController: widget.themeController,
+      contextProvider: () => mounted ? context : null,
+      openTerminalForNode: _openTerminalForShare,
+      clock: widget.clock,
+    );
+
     _syncBrowserNodes();
     _syncTerminalSnapshots();
     _attachWorkspaceTabCloseHooks(widget.workspaceController);
@@ -478,6 +500,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _syncLiveNodeAgents();
       _mountAlertOverlay();
       widget.pushController?.start();
+      _shareCoordinator.start();
       unawaited(widget.liveActivityController?.load());
       unawaited(widget.roomController.init());
     });
@@ -548,6 +571,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       roomController: widget.roomController,
       source: widget.roomWatch,
       relayHostKey: widget.relayHostKey,
+    );
+    _shareCoordinator.update(
+      shareHandoffService:
+          widget.shareHandoffService ?? _defaultShareHandoffService,
+      roomController: widget.roomController,
+      workspaceController: widget.workspaceController,
+      sftpRepository: widget.sftpRepository,
+      themeController: widget.themeController,
+      clock: widget.clock,
     );
 
     if (oldWidget.roomController != widget.roomController ||
@@ -648,6 +680,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _shareCoordinator.dispose();
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
     _inboxCoordinator.removeListener(_syncBlockedTargets);

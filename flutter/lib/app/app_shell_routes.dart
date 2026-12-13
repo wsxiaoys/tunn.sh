@@ -31,6 +31,28 @@ extension _AppShellRoutes on _AppShellState {
     unawaited(_openBrowser());
   }
 
+  Future<void> _openTerminalForShare(RoomNode node) async {
+    if (!mounted) {
+      return;
+    }
+    if (_terminalPageOpen && _terminalRoute != null) {
+      final route = _terminalRoute!;
+      Navigator.of(context).popUntil(
+        (candidate) => identical(candidate, route) || candidate.isFirst,
+      );
+      _navigationCoordinator.runPreparingTerminal(() {
+        _navigationCoordinator.prepareTerminalSession(node);
+      });
+      _syncLiveNodeAgents();
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
+      _syncBlockedTargets();
+      return;
+    }
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    unawaited(_openTerminal(node));
+  }
+
   Future<void> _openTerminal(
     RoomNode node, {
     String? initialTabId,

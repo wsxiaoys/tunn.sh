@@ -98,6 +98,34 @@ void main() {
       );
       expect(node.codingAgentHarnesses, <String>['claude', 'codex', 'pi']);
     });
+
+    test('composeShareToAgentPrompt joins prompt and uploaded paths cleanly', () {
+      expect(
+        composeShareToAgentPrompt(
+          userPrompt: '  Inspect this screenshot  ',
+          uploadedPathsText: '  ~/.cache/tunn.sh/uploads/2026-12-13/shot.png  ',
+        ),
+        'Inspect this screenshot\n~/.cache/tunn.sh/uploads/2026-12-13/shot.png',
+      );
+      expect(
+        composeShareToAgentPrompt(
+          userPrompt: '  Only prompt  ',
+          uploadedPathsText: '   ',
+        ),
+        'Only prompt',
+      );
+      expect(
+        composeShareToAgentPrompt(
+          userPrompt: '   ',
+          uploadedPathsText: '  ~/uploads/a.png ~/uploads/b.txt  ',
+        ),
+        '~/uploads/a.png ~/uploads/b.txt',
+      );
+      expect(
+        composeShareToAgentPrompt(userPrompt: ' ', uploadedPathsText: ''),
+        isEmpty,
+      );
+    });
   });
 
   group('ShareToAgentSheet', () {
@@ -814,5 +842,135 @@ void main() {
         isNull,
       );
     });
+
+    testWidgets(
+      'onExecuteSubmit reports live progress, locks PopScope during upload, shows inline error on failure, and preserves state for retry',
+      (tester) async {
+        ShareToAgentSubmission? completedSubmission;
+        late Completer<String?> attemptCompleter;
+        late ShareToAgentProgressCallback capturedProgress;
+        var attempts = 0;
+
+        final attachment = ShareToAgentAttachment(
+          id: 'att-err',
+          fileName: 'diagram.png',
+          sizeBytes: 4096,
+          isImage: true,
+          localPath: '/tmp/diagram.png',
+          thumbnailBytes: _kOneByOnePng,
+        );
+
+        await tester.pumpWidget(
+          _wrapSheet(
+            ShareToAgentSheet(
+              palette: AppPalette.tunn,
+              brightness: Brightness.dark,
+              payload: ShareToAgentPayload(
+                sharedText: 'Explain this diagram',
+                attachments: [attachment],
+              ),
+              nodes: _sampleNodes(),
+              onExecuteSubmit: (submission, onProgress) {
+                attempts += 1;
+                capturedProgress = onProgress;
+                attemptCompleter = Completer<String?>();
+                return attemptCompleter.future;
+              },
+              onSubmit: (submission) => completedSubmission = submission,
+              clock: _fixedClock,
+            ),
+          ),
+        );
+
+        // PopScope allows pop while idle.
+        expect(
+          tester.widget<PopScope>(find.byType(PopScope)).canPop,
+          isTrue,
+        );
+
+        // First attempt: enter uploading state and push progress updates.
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pump();
+
+        expect(attempts, 1);
+        expect(find.byKey(shareToAgentUploadingBannerKey), findsOneWidget);
+        expect(
+          tester.widget<PopScope>(find.byType(PopScope)).canPop,
+          isFalse,
+        );
+
+        capturedProgress(0.45, 'Uploading diagram.png…');
+        await tester.pump();
+
+        expect(find.text('Uploading diagram.png…'), findsOneWidget);
+        final indicator = tester.widget<LinearProgressIndicator>(
+          find.byType(LinearProgressIndicator),
+        );
+        expect(indicator.value, closeTo(0.45, 0.001));
+
+        // Fail first attempt with an error string -> sheet stays open with
+        // error banner, PopScope unlocks, and prompt + attachment remain intact.
+        attemptCompleter.complete('SFTP upload failed: permission denied');
+        await tester.pumpAndSettle();
+
+        expect(completedSubmission, isNull);
+        expect(find.byKey(shareToAgentUploadingBannerKey), findsNothing);
+        expect(find.byKey(shareToAgentErrorBannerKey), findsOneWidget);
+        expect(
+          find.text('SFTP upload failed: permission denied'),
+          findsOneWidget,
+        );
+        expect(
+          tester.widget<PopScope>(find.byType(PopScope)).canPop,
+          isTrue,
+        );
+        expect(find.byKey(shareToAgentAttachmentKey('att-err')), findsOneWidget);
+        expect(find.text('Explain this diagram'), findsOneWidget);
+
+        // Retry succeeds -> error clears and onSubmit receives preserved payload.
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pump();
+        expect(attempts, 2);
+        expect(find.byKey(shareToAgentErrorBannerKey), findsNothing);
+
+        attemptCompleter.complete(null);
+        await tester.pumpAndSettle();
+
+        expect(completedSubmission, isNotNull);
+        expect(completedSubmission!.prompt, 'Explain this diagram');
+        expect(completedSubmission!.attachments, hasLength(1));
+        expect(completedSubmission!.attachments.single.localPath, '/tmp/diagram.png');
+      },
+    );
+
+    testWidgets(
+      'onExecuteSubmit catches thrown exceptions and renders inline error banner',
+      (tester) async {
+        ShareToAgentSubmission? completedSubmission;
+
+        await tester.pumpWidget(
+          _wrapSheet(
+            ShareToAgentSheet(
+              palette: AppPalette.tunn,
+              brightness: Brightness.dark,
+              payload: const ShareToAgentPayload(sharedText: 'Check logs'),
+              nodes: _sampleNodes(),
+              onExecuteSubmit: (_, _) async {
+                throw StateError('Connection reset');
+              },
+              onSubmit: (submission) => completedSubmission = submission,
+              clock: _fixedClock,
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pumpAndSettle();
+
+        expect(completedSubmission, isNull);
+        expect(find.byKey(shareToAgentErrorBannerKey), findsOneWidget);
+        expect(find.textContaining('Connection reset'), findsOneWidget);
+      },
+    );
   });
 }

@@ -41,7 +41,9 @@ class ShareToAgentAttachment {
     required this.fileName,
     required this.sizeBytes,
     required this.isImage,
+    this.localPath,
     this.thumbnailBytes,
+    this.updatedBytes,
     this.markupApplied = false,
   });
 
@@ -49,7 +51,9 @@ class ShareToAgentAttachment {
   final String fileName;
   final int sizeBytes;
   final bool isImage;
+  final String? localPath;
   final Uint8List? thumbnailBytes;
+  final Uint8List? updatedBytes;
   final bool markupApplied;
 
   ShareToAgentAttachment copyWith({
@@ -57,7 +61,9 @@ class ShareToAgentAttachment {
     String? fileName,
     int? sizeBytes,
     bool? isImage,
+    String? localPath,
     Uint8List? thumbnailBytes,
+    Uint8List? updatedBytes,
     bool? markupApplied,
   }) {
     return ShareToAgentAttachment(
@@ -65,10 +71,29 @@ class ShareToAgentAttachment {
       fileName: fileName ?? this.fileName,
       sizeBytes: sizeBytes ?? this.sizeBytes,
       isImage: isImage ?? this.isImage,
+      localPath: localPath ?? this.localPath,
       thumbnailBytes: thumbnailBytes ?? this.thumbnailBytes,
+      updatedBytes: updatedBytes ?? this.updatedBytes,
       markupApplied: markupApplied ?? this.markupApplied,
     );
   }
+}
+
+/// Composes the final prompt passed to a new coding-agent tab from the user's
+/// typed/shared prompt and any space-separated quoted uploaded remote paths.
+String composeShareToAgentPrompt({
+  required String userPrompt,
+  required String uploadedPathsText,
+}) {
+  final prompt = userPrompt.trim();
+  final paths = uploadedPathsText.trim();
+  if (prompt.isEmpty) {
+    return paths;
+  }
+  if (paths.isEmpty) {
+    return prompt;
+  }
+  return '$prompt\n$paths';
 }
 
 /// Incoming OS share content to hand off to a new coding-agent tab.

@@ -17,6 +17,7 @@ import UserNotifications
   private let externalUrlBridge = TunnExternalUrlBridge()
   private let networkPathMonitor = TunnNetworkPathMonitor()
   private let feedbackBridge = TunnFeedbackBridge()
+  private let shareBridge = TunnShareBridge()
   private var backgroundGraceTask: UIBackgroundTaskIdentifier = .invalid
   private var backgroundGraceEndWorkItem: DispatchWorkItem?
 
@@ -104,6 +105,9 @@ import UserNotifications
     open url: URL,
     options: [UIApplication.OpenURLOptionsKey: Any] = [:]
   ) -> Bool {
+    if shareBridge.handleDeepLink(url) {
+      return true
+    }
     if pushBridge.handleDeepLink(url) {
       return true
     }
@@ -111,6 +115,9 @@ import UserNotifications
   }
 
   func handleDeepLink(_ url: URL) {
+    if shareBridge.handleDeepLink(url) {
+      return
+    }
     _ = pushBridge.handleDeepLink(url)
   }
 
@@ -154,6 +161,7 @@ import UserNotifications
     pushBridge.register(with: engineBridge.pluginRegistry)
     networkPathMonitor.register(with: engineBridge.pluginRegistry)
     feedbackBridge.register(with: engineBridge.pluginRegistry)
+    shareBridge.register(with: engineBridge.pluginRegistry)
   }
 
   /// Registers Pigeon's `TunnExternalUrlHostApi` (`lib/core/platform/external_url_opener.dart`):
