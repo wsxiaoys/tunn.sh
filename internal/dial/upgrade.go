@@ -553,7 +553,6 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			})
 			if errors.Is(swapErr, resume.ErrSwapRejected) {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
-				_ = w.rw.Close()
 				backoff++
 				delay = r.upgradeBackoff(backoff - 1)
 				continue

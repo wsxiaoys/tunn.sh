@@ -212,7 +212,9 @@ type Config struct {
 	DegradeBackoff []time.Duration
 
 	// ActiveMigrateTimeout bounds the 1-RTT QUIC path probe during active
-	// connection migration on a network change (0 = DefaultActiveMigrateTimeout).
+	// connection migration on a network change; a non-zero value overrides the
+	// RTT-aware default (0 = scales with live RTT, floored at
+	// DefaultActiveMigrateTimeout and capped at maxActiveMigrateTimeout).
 	ActiveMigrateTimeout time.Duration
 
 	// ActiveMigrateCooldown suppresses active migration on network-change /
