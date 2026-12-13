@@ -40,10 +40,14 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
   static const Duration floatTransitionDuration = Duration(milliseconds: 200);
 
   /// Key applied to the [Transform] performing the shrink-to-float transition.
-  static const Key shrinkTransitionKey = Key('terminal_float_shrink_transition');
+  static const Key shrinkTransitionKey = Key(
+    'terminal_float_shrink_transition',
+  );
 
   /// Key applied to the [Transform] performing the expand-from-float transition.
-  static const Key expandTransitionKey = Key('terminal_float_expand_transition');
+  static const Key expandTransitionKey = Key(
+    'terminal_float_expand_transition',
+  );
 
   /// Default dock anchor when [floatTargetAlignment] is omitted.
   static final Alignment _defaultFloatAlignment =
@@ -59,6 +63,7 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
   final Alignment _resolvedExpandAlignment;
 
   bool _popAsFloat = false;
+  bool _initialExpandFinished = false;
   Alignment _resolvedFloatAlignment = _defaultFloatAlignment;
 
   /// Whether this route has been marked to pop with the shrink-to-float
@@ -124,6 +129,15 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
     return true;
   }
 
+  @override
+  TickerFuture didPush() {
+    final future = super.didPush();
+    future.whenComplete(() {
+      _initialExpandFinished = true;
+    });
+    return future;
+  }
+
   // Keep the underlying route stationary (no iOS -1/3 parallax shift) so the
   // shrink-to-float transition never exposes an empty margin on the right edge
   // and the destination floating dock stays anchored at its real screen edge.
@@ -175,7 +189,10 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
     Widget child,
   ) {
     final isExpandingFromFloat =
-        expandFromFloat && animation.status == AnimationStatus.forward;
+        expandFromFloat &&
+        !_initialExpandFinished &&
+        !(navigator?.userGestureInProgress ?? false) &&
+        animation.status == AnimationStatus.forward;
     final isShrinkingToFloat =
         _popAsFloat &&
         animation.status != AnimationStatus.forward &&
