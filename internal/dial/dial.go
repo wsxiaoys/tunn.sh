@@ -430,6 +430,9 @@ type runner struct {
 	// updated end-to-end RTT samples from the resume engine alongside the
 	// current route kind.
 	routeKind atomic.Pointer[string]
+	// parkedRoute is the resume-redial winner whose Config.OnRoute publication
+	// is held back until the link is back up (parkRoute / flushParkedRoute).
+	parkedRoute atomic.Pointer[winner]
 	// upgradeKick wakes the background upgrade loop immediately (buffered 1)
 	// when the live path falls back to a slower tier, so the re-probe does not
 	// wait out the loop's current backoff or cooldown. Nil when no loop is

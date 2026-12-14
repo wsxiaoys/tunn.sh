@@ -134,7 +134,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	// PunchPing before the relay's PunchResp; use it and skip the race.
 	if w := r.takeEarlyWinner(); w != nil {
 		r.dbg("resume: reattached over %s (early punch)", w.kind)
-		r.reportRoute(w)
+		r.parkRoute(w)
 		r.setPathTier(tierForKind(w.kind))
 		r.setActiveDirect(w)
 		if tierForKind(w.kind) == pathDirect {
@@ -148,7 +148,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 		r.dbg("resume: UDP transport died during learn; rebinding before race")
 		r.rebind(ctx)
 	}
-	w, err := r.race(ctx, p)
+	w, err := r.raceRedial(ctx, p)
 	if err != nil {
 		r.rebindNeeded.Store(true)
 		return nil, err

@@ -18,6 +18,12 @@ type raceOpts struct {
 	// closes its connection and exits without canceling other in-flight stages
 	// (such as peer-relay).
 	acceptDirect func(*winner) bool
+	// deferRoute, set only by the resume redial (raceRedial), parks the settled
+	// winner's Config.OnRoute publication until the transport is actually
+	// attached: the redial's winner is only a candidate while the link is down,
+	// and publishing it then surfaces the route change as a phantom second
+	// "link down" (the route still prints, but only once the link is back up).
+	deferRoute bool
 }
 
 // launchedSet deduplicates candidate dial targets (by normalized AddrPort)

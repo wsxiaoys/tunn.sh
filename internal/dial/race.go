@@ -20,6 +20,14 @@ func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 	return w, err
 }
 
+// raceRedial is race() for a resume redial: same stages and relay policy as the
+// initial race, but the settled winner's route is parked (deferRoute) instead
+// of published while the link is still down. See runner.parkRoute.
+func (r *runner) raceRedial(ctx context.Context, p peer) (*winner, error) {
+	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: true, deferRoute: true})
+	return w, err
+}
+
 // maxDynamicPrflxProbes caps how many peer-reflexive (prflx) addresses observed
 // via incoming PunchPing probes a single race will dynamically dial.
 const maxDynamicPrflxProbes = 8
@@ -327,7 +335,11 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	settleWinner := func(w *winner) (*winner, <-chan *winner, error) {
 		run.chosen.Store(w)
 		if opts.allowRelay {
-			r.reportRoute(w)
+			if opts.deferRoute {
+				r.parkRoute(w)
+			} else {
+				r.reportRoute(w)
+			}
 		}
 		run.abortLosers(w)
 		if dt != nil && wantWan && (w.kind == "relay" || w.kind == "peer-relay") {
@@ -391,17 +403,42 @@ func (r *runner) headStart() time.Duration {
 }
 
 // reportRoute hands a chosen path to Config.OnRoute. It is called for the
-// initial race and a resume reattach (both race with allowRelay set), and by
-// the upgrade loop once a background swap lands. The background upgrade probe
-// races with allowRelay=false and is deliberately not reported here: its winner
-// is only a candidate until SwapTransport succeeds, so surfacing it would show
-// a route the session is not actually riding yet.
+// initial race and by the upgrade loop once a background swap lands. The resume
+// redial does NOT call it directly: its race runs with deferRoute set, so the
+// settled winner goes through parkRoute and the publication is flushed from the
+// link-up callback once the new transport is attached (see flushParkedRoute).
+// The background upgrade probe races with allowRelay=false and is deliberately
+// not reported here: its winner is only a candidate until SwapTransport
+// succeeds, so surfacing it would show a route the session is not actually
+// riding yet.
 func (r *runner) reportRoute(w *winner) {
 	r.setRouteKind(w.kind)
+	r.publishRoute(w)
+}
+
+// publishRoute delivers a winner to Config.OnRoute without touching the route kind.
+func (r *runner) publishRoute(w *winner) {
 	if r.cfg.OnRoute == nil || w.rttPending {
 		return
 	}
 	r.cfg.OnRoute(Route{Kind: w.kind, RTT: w.rtt})
+}
+
+// parkRoute records a resume-redial winner's route KIND immediately — engine
+// logic reads currentRouteKind back — but defers the Config.OnRoute publication
+// until the transport is attached, so a consumer never sees the route change
+// while the link is still down. flushParkedRoute publishes it on link-up.
+func (r *runner) parkRoute(w *winner) {
+	r.setRouteKind(w.kind)
+	r.parkedRoute.Store(w)
+}
+
+// flushParkedRoute publishes any route parked by a resume redial, once the link
+// is back up. A no-op when nothing is parked.
+func (r *runner) flushParkedRoute() {
+	if p := r.parkedRoute.Swap(nil); p != nil {
+		r.publishRoute(p)
+	}
 }
 
 func (r *runner) setRouteKind(kind string) {

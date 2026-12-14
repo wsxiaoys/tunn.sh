@@ -444,9 +444,9 @@ class DialRecorderController extends ChangeNotifier {
         if (route == null) return;
         _activeRoute = route;
         final isTransition =
-            lastKind == null ||
-            route.kind != lastKind ||
-            route.linkDown != lastLinkDown;
+            lastLinkDown == null ||
+            route.linkDown != lastLinkDown ||
+            (!route.linkDown && route.kind != lastKind);
         if (isTransition) {
           lastKind = route.kind;
           lastLinkDown = route.linkDown;
