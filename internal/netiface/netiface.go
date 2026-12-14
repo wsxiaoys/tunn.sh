@@ -262,6 +262,35 @@ func SameSubnet(addrs []Addr, ip netip.Addr) (netip.Prefix, bool) {
 	return netip.Prefix{}, false
 }
 
+// CanRoute reports whether a host with local addresses addrs can plausibly
+// route packets to ip. Invalid addresses, IPv4 (including 4-in-6 mapped IPv4),
+// and IPv6 loopback (::1) are always allowed. Globally routable public IPv6
+// requires HasRoutedPublicIPv6(addrs); ULA IPv6 (fc00::/7) requires a matching
+// local subnet via SameSubnet(addrs, ip); other IPv6 addresses (e.g.
+// link-local) require any non-loopback IPv6 address in addrs.
+func CanRoute(addrs []Addr, ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.Unmap()
+	if !ip.Is6() || ip.IsLoopback() {
+		return true
+	}
+	if IsPublic(ip) {
+		return HasRoutedPublicIPv6(addrs)
+	}
+	if ip.IsPrivate() {
+		_, ok := SameSubnet(addrs, ip)
+		return ok
+	}
+	for _, a := range addrs {
+		if aip := a.IP.Unmap(); aip.Is6() && !aip.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
 // rawIface is one interface as enumeration found it, before filtering and
 // ordering; the pure build step takes this so tests can drive it without a
 // real host.

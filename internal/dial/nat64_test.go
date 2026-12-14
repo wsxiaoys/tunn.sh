@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"tunn.sh/internal/cand"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
 )
@@ -31,7 +32,7 @@ func TestSynthesizeNAT64Candidates(t *testing.T) {
 		restore := netiface.SetNAT64ForTest(pfx)
 		defer restore()
 
-		got := synthesizeNAT64Candidates(context.Background(), input)
+		got := cand.SynthesizeNAT64(context.Background(), input)
 		if len(got) != len(input)+2 {
 			t.Fatalf("len(got) = %d, want %d: %+v", len(got), len(input)+2, got)
 		}
@@ -59,7 +60,7 @@ func TestSynthesizeNAT64Candidates(t *testing.T) {
 		restore := netiface.SetNAT64ForTest(netiface.NAT64Prefix{})
 		defer restore()
 
-		got := synthesizeNAT64Candidates(context.Background(), input)
+		got := cand.SynthesizeNAT64(context.Background(), input)
 		if len(got) != len(input) {
 			t.Fatalf("dual-stack len(got) = %d, want %d (no-op)", len(got), len(input))
 		}
