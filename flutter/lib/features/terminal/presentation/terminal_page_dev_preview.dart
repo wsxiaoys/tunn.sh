@@ -129,7 +129,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
             : (_devPreviewFloatingItemId == null &&
                   _devPreviewSession?.url == parsed.url));
     final rewriteHost =
-        widget.resolvePreviewRewriteHost?.call(parsed.url) ??
+        widget.devPreviewHost?.resolvePreviewRewriteHost?.call(parsed.url) ??
         parsed.rewriteHostToLocalhost;
     if (matchesCurrent) {
       _devPreviewSessionNotifier!.value = _devPreviewSession!.copyWith(
@@ -176,25 +176,30 @@ extension _TerminalPageDevPreview on _TerminalPageState {
     if (tabId != null && tabId.isNotEmpty) {
       widget.devPreviewViewPool?.markVisible(tabId);
     }
+    final host = widget.devPreviewHost;
+    final previewHost = DevPreviewHost.callbacks(
+      onBookmarkPreview: host?.onBookmarkPreview,
+      isPreviewBookmarked: host?.isPreviewBookmarked,
+      previewBookmarkListenable: host?.previewBookmarkListenable,
+      resolvePreviewRewriteHost: host?.resolvePreviewRewriteHost,
+      onPreviewRewriteHostChanged: (url, enabled) {
+        final current = _devPreviewSession;
+        if (current == null || _devPreviewSessionNotifier == null) {
+          return;
+        }
+        host?.onPreviewRewriteHostChanged?.call(current.url, enabled);
+        _devPreviewSessionNotifier!.value = current.copyWith(
+          rewriteHostToLocalhost: enabled,
+        );
+      },
+    );
     final minimized = await showTerminalDevPreview(
       context: context,
       sessionListenable: notifier,
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
       bridge: _devPreviewBridge,
-      onBookmark: widget.onBookmarkPreview == null
-          ? null
-          : () {
-              final session = _devPreviewSession;
-              if (session != null) {
-                widget.onBookmarkPreview!(
-                  session.url,
-                  title: '${session.nodeName}:${session.port}',
-                );
-              }
-            },
-      isBookmarked: widget.isPreviewBookmarked,
-      bookmarkStateListenable: widget.previewBookmarkListenable,
+      devPreviewHost: previewHost,
       onFloat: () => unawaited(_minimizeDevPreview()),
       onCaptureScreenshot: _captureDevPreviewScreenshot,
       onSendComments: _sendDevPreviewComments,
@@ -208,16 +213,6 @@ extension _TerminalPageDevPreview on _TerminalPageState {
         if (nodeId != null) {
           _handleDevPreviewUrlChanged(nodeId, fallbackName, nextUrl);
         }
-      },
-      onRewriteHostChanged: (enabled) {
-        final current = _devPreviewSession;
-        if (current == null || _devPreviewSessionNotifier == null) {
-          return;
-        }
-        widget.onPreviewRewriteHostChanged?.call(current.url, enabled);
-        _devPreviewSessionNotifier!.value = current.copyWith(
-          rewriteHostToLocalhost: enabled,
-        );
       },
       onRouteCreated: (route) => _devPreviewRoute = route,
       floatTargetAlignment: _floatingTargetAlignment,
@@ -315,7 +310,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
       return;
     }
     final rewriteHost =
-        widget.resolvePreviewRewriteHost?.call(updated.url) ??
+        widget.devPreviewHost?.resolvePreviewRewriteHost?.call(updated.url) ??
         updated.rewriteHostToLocalhost;
     notifier.value = notifier.value.copyWith(
       nodeName: updated.nodeName,

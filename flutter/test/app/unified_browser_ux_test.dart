@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
@@ -281,16 +282,17 @@ void main() {
             sessionListenable: sessionNotifier,
             palette: palette,
             brightness: Brightness.dark,
-            bookmarkStateListenable: bookmarkedUrls,
-            isBookmarked: (url) => bookmarkedUrls.value.contains(url),
-            onBookmark: () {
-              final url = sessionNotifier.value.url;
-              final next = Set<String>.of(bookmarkedUrls.value);
-              if (!next.add(url)) {
-                next.remove(url);
-              }
-              bookmarkedUrls.value = next;
-            },
+            devPreviewHost: DevPreviewHost.callbacks(
+              previewBookmarkListenable: bookmarkedUrls,
+              isPreviewBookmarked: (url) => bookmarkedUrls.value.contains(url),
+              onBookmarkPreview: (url, {title}) {
+                final next = Set<String>.of(bookmarkedUrls.value);
+                if (!next.add(url)) {
+                  next.remove(url);
+                }
+                bookmarkedUrls.value = next;
+              },
+            ),
           ),
         ),
       );

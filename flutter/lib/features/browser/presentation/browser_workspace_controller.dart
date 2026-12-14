@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
@@ -33,7 +34,8 @@ export 'package:tunn_app/features/browser/presentation/browser_tab_state.dart';
 /// The proxy starter, the per-tab driver factory, and the persistence layer are
 /// all injectable, so the workspace — and the tests that drive it — run with no
 /// platform view, no native engine, and no file store.
-class BrowserWorkspaceController extends ChangeNotifier {
+class BrowserWorkspaceController extends ChangeNotifier
+    implements DevPreviewHost {
   factory BrowserWorkspaceController({
     required Future<TunnSocksEndpoint> Function() startProxy,
     BrowserSocksProxy? socksProxy,
@@ -146,6 +148,24 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   /// Whether [url] is pinned, so the UI can fill or outline its star.
   bool isBookmarked(String url) => libraryState.isBookmarked(url);
+
+  @override
+  void Function(String url, {String? title})? get onBookmarkPreview =>
+      (url, {title}) => unawaited(toggleBookmark(url: url, title: title));
+
+  @override
+  bool Function(String url)? get isPreviewBookmarked => isBookmarked;
+
+  @override
+  Listenable? get previewBookmarkListenable => this;
+
+  @override
+  bool Function(String url)? get resolvePreviewRewriteHost =>
+      resolveDevPreviewRewriteHost;
+
+  @override
+  void Function(String url, bool enabled)? get onPreviewRewriteHostChanged =>
+      setRewriteHostForUrl;
 
   /// The recent URLs, most recent first.
   List<String> get recentUrls => libraryState.recentUrls;
