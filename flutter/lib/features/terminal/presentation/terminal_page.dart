@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
@@ -97,11 +98,7 @@ class TerminalPage extends StatefulWidget {
     this.draftStore,
     this.uploadFilePicker,
     this.onOpenBrowserUrl,
-    this.onBookmarkPreview,
-    this.isPreviewBookmarked,
-    this.previewBookmarkListenable,
-    this.resolvePreviewRewriteHost,
-    this.onPreviewRewriteHostChanged,
+    this.devPreviewHost,
     this.devPreviewBridgeFactory,
     this.devPreviewViewPool,
     this.blockedTargets,
@@ -123,23 +120,9 @@ class TerminalPage extends StatefulWidget {
   /// tap on a printed URL does nothing.
   final ValueChanged<String>? onOpenBrowserUrl;
 
-  /// Bookmarks or unbookmarks a Dev Preview URL in the unified Browser list.
-  final void Function(String url, {String? title})? onBookmarkPreview;
-
-  /// Returns whether a Dev Preview URL is currently bookmarked.
-  final bool Function(String url)? isPreviewBookmarked;
-
-  /// Notifies when bookmark state changes so an open Dev Preview updates its
-  /// star icon reactively.
-  final Listenable? previewBookmarkListenable;
-
-  /// Resolves whether a Dev Preview URL should rewrite its HTTP `Host` header
-  /// to `localhost`, registering the origin with the shared Browser workspace.
-  final bool Function(String url)? resolvePreviewRewriteHost;
-
-  /// Persists and syncs a user-initiated Host-rewrite toggle for a Dev Preview
-  /// URL.
-  final void Function(String url, bool enabled)? onPreviewRewriteHostChanged;
+  /// Optional host capabilities for in-terminal Dev Preview bookmarking and
+  /// per-origin `Host: localhost` rewriting.
+  final DevPreviewHost? devPreviewHost;
 
   /// Optional factory that creates a live WebView bridge for the in-terminal
   /// Dev Preview overlay. When null, loopback links open in [onOpenBrowserUrl].

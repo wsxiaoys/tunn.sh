@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
@@ -30,9 +31,7 @@ Future<bool> showTerminalDevPreview({
   TerminalDevPreviewWebViewBridge? bridge,
   Widget? previewBody,
   VoidCallback? onReload,
-  VoidCallback? onBookmark,
-  bool Function(String url)? isBookmarked,
-  Listenable? bookmarkStateListenable,
+  DevPreviewHost? devPreviewHost,
   VoidCallback? onFloat,
   FutureOr<bool> Function(
     List<TerminalDevPreviewComment> comments, {
@@ -42,7 +41,6 @@ Future<bool> showTerminalDevPreview({
   Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot,
   ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged,
   ValueChanged<String>? onNavigateUrl,
-  ValueChanged<bool>? onRewriteHostChanged,
   ValueChanged<MaterialPageRoute<bool>>? onRouteCreated,
   Alignment Function()? floatTargetAlignment,
   bool expandFromFloat = false,
@@ -57,15 +55,12 @@ Future<bool> showTerminalDevPreview({
       bridge: bridge,
       previewBody: previewBody,
       onReload: onReload,
-      onBookmark: onBookmark,
-      isBookmarked: isBookmarked,
-      bookmarkStateListenable: bookmarkStateListenable,
+      devPreviewHost: devPreviewHost,
       onFloat: onFloat,
       onSendComments: onSendComments,
       onCaptureScreenshot: onCaptureScreenshot,
       onCommentsChanged: onCommentsChanged,
       onNavigateUrl: onNavigateUrl,
-      onRewriteHostChanged: onRewriteHostChanged,
     ),
   );
   onRouteCreated?.call(route);
@@ -75,7 +70,7 @@ Future<bool> showTerminalDevPreview({
 
 /// Full-screen route hosting [TerminalDevPreviewOverlay] and reactively
 /// rebuilding its top-bar session state from [sessionListenable] and optional
-/// [bookmarkStateListenable].
+/// [DevPreviewHost.previewBookmarkListenable].
 class TerminalDevPreviewPage extends StatelessWidget {
   const TerminalDevPreviewPage({
     required this.sessionListenable,
@@ -84,15 +79,12 @@ class TerminalDevPreviewPage extends StatelessWidget {
     this.bridge,
     this.previewBody,
     this.onReload,
-    this.onBookmark,
-    this.isBookmarked,
-    this.bookmarkStateListenable,
+    this.devPreviewHost,
     this.onFloat,
     this.onSendComments,
     this.onCaptureScreenshot,
     this.onCommentsChanged,
     this.onNavigateUrl,
-    this.onRewriteHostChanged,
     super.key,
   });
 
@@ -102,9 +94,7 @@ class TerminalDevPreviewPage extends StatelessWidget {
   final TerminalDevPreviewWebViewBridge? bridge;
   final Widget? previewBody;
   final VoidCallback? onReload;
-  final VoidCallback? onBookmark;
-  final bool Function(String url)? isBookmarked;
-  final Listenable? bookmarkStateListenable;
+  final DevPreviewHost? devPreviewHost;
   final VoidCallback? onFloat;
   final FutureOr<bool> Function(
     List<TerminalDevPreviewComment> comments, {
@@ -114,13 +104,13 @@ class TerminalDevPreviewPage extends StatelessWidget {
   final Future<TerminalDevPreviewComment?> Function()? onCaptureScreenshot;
   final ValueChanged<List<TerminalDevPreviewComment>>? onCommentsChanged;
   final ValueChanged<String>? onNavigateUrl;
-  final ValueChanged<bool>? onRewriteHostChanged;
 
   @override
   Widget build(BuildContext context) {
+    final bookmarkStateListenable = devPreviewHost?.previewBookmarkListenable;
     final listenable = bookmarkStateListenable == null
         ? sessionListenable
-        : Listenable.merge([sessionListenable, bookmarkStateListenable!]);
+        : Listenable.merge([sessionListenable, bookmarkStateListenable]);
     return Scaffold(
       backgroundColor: palette.canvasFor(brightness),
       body: ListenableBuilder(
@@ -134,15 +124,13 @@ class TerminalDevPreviewPage extends StatelessWidget {
             bridge: bridge,
             previewBody: previewBody,
             onReload: onReload,
-            onBookmark: onBookmark,
-            isBookmarked: isBookmarked?.call(session.url) ?? false,
+            devPreviewHost: devPreviewHost,
             onFloat: onFloat,
             onClose: () => unawaited(Navigator.of(context).maybePop(false)),
             onSendComments: onSendComments,
             onCaptureScreenshot: onCaptureScreenshot,
             onCommentsChanged: onCommentsChanged,
             onNavigateUrl: onNavigateUrl,
-            onRewriteHostChanged: onRewriteHostChanged,
           );
         },
       ),
@@ -175,15 +163,13 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
     this.initialCommentsTrayOpen = false,
     this.initialUrlEditing = false,
     this.onReload,
-    this.onBookmark,
-    this.isBookmarked = false,
+    this.devPreviewHost,
     this.onFloat,
     this.onClose,
     this.onSendComments,
     this.onCaptureScreenshot,
     this.onCommentsChanged,
     this.onNavigateUrl,
-    this.onRewriteHostChanged,
     super.key,
   });
 
@@ -256,12 +242,9 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
 
   final VoidCallback? onReload;
 
-  /// Bookmarks (or unbookmarks) this dev preview URL in the unified Browser
-  /// bookmarks list.
-  final VoidCallback? onBookmark;
-
-  /// Whether this dev preview URL is currently bookmarked.
-  final bool isBookmarked;
+  /// Optional host capabilities for bookmarking and per-origin `Host: localhost`
+  /// rewriting.
+  final DevPreviewHost? devPreviewHost;
 
   /// Minimizes the preview into the edge-docked floating window (#756
   /// `TerminalFloatingDock`) while keeping the live WebView bridge alive.
@@ -290,10 +273,6 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
   /// Optional callback invoked after the user submits a normalized URL from
   /// the inline URL editor in the top bar.
   final ValueChanged<String>? onNavigateUrl;
-
-  /// Optional callback invoked when the user toggles "Rewrite Host to
-  /// localhost" in the Preview Options sheet.
-  final ValueChanged<bool>? onRewriteHostChanged;
 
   /// Normalizes user input from the inline Dev Preview URL editor into a full
   /// room URL (supporting `<node>.tunn:<port>`, `localhost:<port>`,
@@ -550,7 +529,10 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     setState(() {
       _rewriteHostToLocalhost = enabled;
     });
-    widget.onRewriteHostChanged?.call(enabled);
+    widget.devPreviewHost?.onPreviewRewriteHostChanged?.call(
+      widget.session.url,
+      enabled,
+    );
     _handleReload();
   }
 
@@ -742,8 +724,17 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
             onReload: widget.bridge != null || widget.onReload != null
                 ? _handleReload
                 : null,
-            onBookmark: widget.onBookmark,
-            isBookmarked: widget.isBookmarked,
+            onBookmark: widget.devPreviewHost?.onBookmarkPreview == null
+                ? null
+                : () => widget.devPreviewHost!.onBookmarkPreview!(
+                    widget.session.url,
+                    title: '${widget.session.nodeName}:${widget.session.port}',
+                  ),
+            isBookmarked:
+                widget.devPreviewHost?.isPreviewBookmarked?.call(
+                  widget.session.url,
+                ) ??
+                false,
             rewriteHostActive:
                 widget.session.supportsRewriteHost && _rewriteHostToLocalhost,
             onOptions: () => unawaited(_openOptionsSheet()),

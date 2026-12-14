@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/terminal_dev_preview_native_bridge.dart';
+import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -2274,7 +2275,10 @@ void main() {
                 palette: AppPalette.tunn,
                 brightness: Brightness.dark,
                 onReload: () => reloadCount += 1,
-                onRewriteHostChanged: toggledValues.add,
+                devPreviewHost: DevPreviewHost.callbacks(
+                  onPreviewRewriteHostChanged: (_, enabled) =>
+                      toggledValues.add(enabled),
+                ),
                 onFloat: () {},
               ),
             ),
@@ -2339,7 +2343,10 @@ void main() {
               ),
               palette: AppPalette.tunn,
               brightness: Brightness.dark,
-              onRewriteHostChanged: toggledValues.add,
+              devPreviewHost: DevPreviewHost.callbacks(
+                onPreviewRewriteHostChanged: (_, enabled) =>
+                    toggledValues.add(enabled),
+              ),
               onFloat: () {},
             ),
           ),
@@ -2476,7 +2483,11 @@ Future<void> pumpDevPreviewOverlay(
         initialCommentsTrayOpen: initialCommentsTrayOpen,
         initialInlineDraft: initialInlineDraft,
         onReload: onReload,
-        onBookmark: onBookmark,
+        devPreviewHost: onBookmark == null
+            ? null
+            : DevPreviewHost.callbacks(
+                onBookmarkPreview: (_, {title}) => onBookmark(),
+              ),
         onFloat: onFloat,
         onClose: onClose,
         onSendComments: onSendComments,
@@ -2532,8 +2543,14 @@ pumpTerminalPageAndOpenDevPreview(
               FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
             ),
         onOpenBrowserUrl: (_) {},
-        resolvePreviewRewriteHost: resolvePreviewRewriteHost,
-        onPreviewRewriteHostChanged: onPreviewRewriteHostChanged,
+        devPreviewHost:
+            resolvePreviewRewriteHost == null &&
+                onPreviewRewriteHostChanged == null
+            ? null
+            : DevPreviewHost.callbacks(
+                resolvePreviewRewriteHost: resolvePreviewRewriteHost,
+                onPreviewRewriteHostChanged: onPreviewRewriteHostChanged,
+              ),
         screenshotEvents: screenshotEvents,
         devPreviewBridgeFactory:
             ({

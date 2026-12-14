@@ -83,11 +83,10 @@ extension _AppShellRoutes on _AppShellState {
         sftpRepository: widget.sftpRepository,
         draftStore: _composeDraftStore,
         onOpenBrowserUrl: _openTerminalUrl,
-        onBookmarkPreview: _toggleBookmarkPreview,
-        isPreviewBookmarked: _browserWorkspace.isBookmarked,
-        previewBookmarkListenable: _browserWorkspace,
-        resolvePreviewRewriteHost: _browserWorkspace.resolveDevPreviewRewriteHost,
-        onPreviewRewriteHostChanged: _browserWorkspace.setRewriteHostForUrl,
+        devPreviewHost: DevPreviewHost.override(
+          _browserWorkspace,
+          onBookmarkPreview: _toggleBookmarkPreview,
+        ),
         devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
           workspace: _browserWorkspace,
           socksProxy: widget.socksProxy,
