@@ -41,9 +41,7 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 	// means no LAN path, so skip without burning a punch round and a dial
 	// timeout on it. Public unicast host candidates (global IPv6 / public IPv4)
 	// are probed under direct-wan instead.
-	selectLAN := func(cands []proto.Candidate) []proto.Candidate {
-		return p.filterRoutableCandidates(lanHostCandidates(cands))
-	}
+	selectLAN := p.prepareLANCandidates
 	knownHost := selectLAN(info.Candidates)
 	if info.Candidates != nil && len(knownHost) == 0 {
 		return skippedAttempt(r, "no host candidates")
@@ -106,13 +104,7 @@ func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerCla
 	ipv4PunchUsable := info.NAT != stun.NATSymmetric && (srflx != nil || callerClass == stun.NATSymmetric)
 	reversePunchUsable := info.NAT == stun.NATSymmetric && callerClass == stun.NATCone && srflx != nil
 	selectWAN := func(cands []proto.Candidate) []proto.Candidate {
-		var selected []proto.Candidate
-		if ipv4PunchUsable {
-			selected = wanCandidates(cands)
-		} else {
-			selected = wanDirectCandidates(cands)
-		}
-		return p.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, selected))
+		return p.prepareWANCandidates(ctx, cands, ipv4PunchUsable, srflx, false)
 	}
 	knownWAN := selectWAN(info.Candidates)
 	if len(knownWAN) == 0 && !reversePunchUsable {
@@ -200,29 +192,32 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 
 	ch := make(chan wanDial, 64)
 	inflight := 0
+	launched := newLaunchedSet()
+	spawn := func(c proto.Candidate, tlsx *tls.Config, allow0RTT bool) {
+		inflight++
+		go func() {
+			live, err := p.dialCandidate(ctx, c, tok, tlsx, dialTimeout, allow0RTT, false)
+			ch <- wanDial{live: live, detail: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), err: err}
+		}()
+	}
 	launch := func(cands []proto.Candidate, tlsx *tls.Config, allow0RTT bool) {
-		for _, c := range orderCandidates(cands) {
-			inflight++
-			go func(c proto.Candidate) {
-				live, err := p.dialCandidate(ctx, c, tok, tlsx, dialTimeout, allow0RTT, false)
-				ch <- wanDial{live: live, detail: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), err: err}
-			}(c)
+		for _, c := range launched.filter(orderCandidates(cands)) {
+			spawn(c, tlsx, allow0RTT)
 		}
 	}
-	prflxLaunched := newLaunchedSet()
 	prflxCount := 0
 	launchPrflx := func(from net.Addr) {
 		if !allowReversePrflx || prflxCount >= maxDynamicPrflxProbes {
 			return
 		}
 		ap, ok := validPrflxAddr(from)
-		if !ok || !prflxLaunched.mark(ap) {
+		if !ok || !launched.mark(ap) {
 			return
 		}
 		prflxCount++
 		cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
 		p.dbg("%s: prflx punch from %s -> dialing", r.Route, ap)
-		launch([]proto.Candidate{cand}, p.directTLS(knownPub, tok, proto.DirectFlagDiag), true)
+		spawn(cand, p.directTLS(knownPub, tok, proto.DirectFlagDiag), true)
 	}
 
 	// Gate the first dial on a direct signal: the node's PunchPing (best — the
@@ -289,7 +284,14 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 				return a
 			}
 			if inflight == 0 {
-				armReverseTimeout()
+				if allowReversePrflx {
+					armReverseTimeout()
+				} else {
+					if lastErr == nil {
+						lastErr = errors.New("no candidates")
+					}
+					return failedAttempt(r, failureText(lastErr), start)
+				}
 			}
 		case d := <-ch:
 			inflight--
@@ -391,7 +393,7 @@ func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAtt
 		}
 		cache := p.ticketCacheFor(pub)
 		tlsx := pinTLSDirectCached(pub, off.PunchToken, proto.DirectFlagDiag, cache)
-		offerCands := p.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, off.Candidates))
+		offerCands := p.preparePeerRelayCandidates(ctx, off.Candidates)
 		for _, c := range orderCandidates(offerCands) {
 			timeout, ok := peerRelayTargetTimeout(srflx, offerCands, c)
 			if !ok {

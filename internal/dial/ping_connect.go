@@ -363,6 +363,9 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 }
 
 func (p *pinger) dialCandidateTarget(ctx context.Context, tg dialTarget, detail string) (*liveDiag, error) {
+	if p.dialCandidateFn != nil {
+		return p.dialCandidateFn(ctx, tg, detail)
+	}
 	if p.quicTransport() == nil || tg.tlsx == nil {
 		return nil, errors.New("no direct transport")
 	}

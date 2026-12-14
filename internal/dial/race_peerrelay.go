@@ -133,7 +133,7 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 	// Keeping cache attached on tlsx still performs TLS 1.3 session resumption
 	// and refreshes B's tickets while verifying A→R→B→R→A end-to-end.
 	const allow0RTT = false
-	offerCands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, off.Candidates))
+	offerCands := r.preparePeerRelayCandidates(ctx, off.Candidates)
 	for _, c := range orderCandidates(offerCands) {
 		timeout, ok := peerRelayTargetTimeout(r.srflx, offerCands, c)
 		if !ok {

@@ -407,7 +407,7 @@ func (r *runner) startWarmLAN(ctx context.Context, cache *peerCache, key string)
 	if err != nil {
 		return warmStart{}
 	}
-	host := r.filterRoutableCandidates(lanHostCandidates(e.Candidates))
+	host := r.prepareLANCandidates(e.Candidates)
 	if len(host) == 0 {
 		return warmStart{}
 	}
@@ -569,15 +569,13 @@ func (r *runner) lookupColdEarlyPeer(ctx context.Context, cache *peerCache, key 
 	if err != nil {
 		return peer{}, false
 	}
-	eCands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, e.Candidates))
-	lan := lanHostCandidates(eCands)
-	wanDirect := wanDirectCandidates(eCands)
-	var wanPunch []proto.Candidate
+	dc := r.prepareDirectCandidates(ctx, e.Candidates, srflx, r.noHairpin.Load())
 	wanUsable := srflx != nil || symmetric
+	all := append(append([]proto.Candidate(nil), dc.LAN...), dc.WANDirect...)
 	if wanUsable {
-		wanPunch = filterHairpinCandidates(wanPunchCandidates(eCands), srflx, r.noHairpin.Load())
+		all = append(all, dc.WANPunch...)
 	}
-	all := dedupeCandidates(append(append(append([]proto.Candidate{}, lan...), wanDirect...), wanPunch...))
+	all = dedupeCandidates(all)
 	if len(all) == 0 {
 		return peer{}, false
 	}
@@ -591,7 +589,7 @@ func (r *runner) startColdEarlyRace(ctx context.Context, cached peer, punchCh <-
 	// Only WAN candidates (srflx and public-unicast host) need a spray to
 	// open the caller's NAT pinhole / IPv6 stateful firewall; non-public
 	// LAN host candidates are reachable without one.
-	r.spray(ctx, wanCandidates(cached.cands), r.token, r.wanWindow())
+	r.spray(ctx, r.prepareWANCandidates(ctx, cached.cands, cached.wan, r.srflx, r.noHairpin.Load()), r.token, r.wanWindow())
 	if !r.resumeMode {
 		r.resumeMode = cached.resume && env.Bool("TUNN_RESUME", true)
 	}

@@ -148,21 +148,21 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	token := r.token
 	tlsx := r.tlsx
 
-	cands := r.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, p.cands))
+	dc := r.prepareDirectCandidates(ctx, p.cands, r.srflx, r.noHairpin.Load())
 
 	// Keep watchPunch(token) active for the race (reusing any watcher already
 	// armed in learnPeerOpts so PunchPings arriving before the race starts are
 	// answered with PunchPong and buffered for prflx dialing).
 	punchCh, unwatchPunch := r.acquirePunchWatch(token)
 
-	lan := lanHostCandidates(cands)
+	lan := dc.LAN
 	// Whether any LAN candidate is one the caller can actually reach on its own
 	// link (same subnet, or loopback for a same-host node). A node on another
 	// network still advertises its private host interfaces, so `lan` is almost
 	// always non-empty; only a local match justifies the head start below.
 	lanLocal := hasLocalLan(netiface.List(), lan)
-	wanDirect := wanDirectCandidates(cands)
-	wanPunch := filterHairpinCandidates(wanPunchCandidates(cands), r.srflx, r.noHairpin.Load())
+	wanDirect := dc.WANDirect
+	wanPunch := dc.WANPunch
 	wanUsable := p.wan && len(wanPunch) > 0
 	wantWan := wanUsable || len(wanDirect) > 0
 	wantReversePunch := (r.srflx != nil || r.srflx6 != nil) && punchCh != nil && tlsx != nil
