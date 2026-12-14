@@ -68,7 +68,7 @@ type directTracker struct {
 	carrySent atomic.Bool
 }
 
-func newDirectTracker(parent context.Context, timeout time.Duration, wantWan bool) *directTracker {
+func newDirectTracker(parent context.Context, timeout time.Duration, wantCarry bool) *directTracker {
 	dctx, cancel := context.WithTimeout(parent, timeout)
 	dt := &directTracker{
 		ctx:    dctx,
@@ -76,9 +76,10 @@ func newDirectTracker(parent context.Context, timeout time.Duration, wantWan boo
 		done:   make(chan struct{}),
 		carry:  make(chan *winner, 1),
 	}
-	if !wantWan {
-		// No WAN path is possible: there is nothing to carry over, so a closed
-		// carry tells pipeResume to use the upgrade loop's own schedule.
+	if !wantCarry {
+		// Neither a static WAN path nor a reverse-punch prflx path is possible:
+		// there is nothing to carry over, so a closed carry tells pipeResume to
+		// use the upgrade loop's own schedule.
 		dt.closed = true
 		close(dt.carry)
 		close(dt.done)
@@ -169,6 +170,9 @@ func (r *runner) escalateRelayFirst(
 		go func() {
 			defer dt.finish()
 			r.directTrack(dt.ctx, fresh, token, tlsx, run, ch, dt.carry, &dt.carrySent)
+			if dt.carrySent.Load() {
+				dt.cancel()
+			}
 		}()
 	}
 	if !peerRelay {

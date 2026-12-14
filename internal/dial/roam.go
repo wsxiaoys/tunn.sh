@@ -110,6 +110,7 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 		}
 	}
 
+	r.dbg("resume: roam action source=%s kind=%s newEpoch=%t", ev.source, ev.kind, newEpoch)
 	r.runRoamAction(ctx, cl, newEpoch)
 	r.roam.lastActionAt = r.clockNow()
 	r.roam.lastActionSource = ev.source
