@@ -2,7 +2,7 @@ part of 'app_shell.dart';
 
 extension _AppShellInbox on _AppShellState {
   Widget _buildInboxPage(RoomController controller) {
-    final push = widget.pushController;
+    final push = widget.deps.pushController;
     Widget buildPage({required bool showDeniedHint}) => InboxPage(
       controller: controller,
       hasOpenWork: _hasOpenWork,
@@ -23,7 +23,7 @@ extension _AppShellInbox on _AppShellState {
           ? null
           : () => unawaited(push.openSystemSettings()),
       onDismissPushDeniedHint: push?.dismissDeniedHint,
-      clock: widget.clock,
+      clock: widget.deps.clock,
       filter: _navigationCoordinator.inboxFilter,
       onFilterChanged: _navigationCoordinator.setInboxFilter,
       projectRoom: _inboxCoordinator.project,

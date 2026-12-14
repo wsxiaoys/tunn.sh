@@ -52,7 +52,7 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
   }
 
   Future<List<SftpUploadFile>?> _pickUploadFiles() {
-    final custom = widget.uploadFilePicker;
+    final custom = widget.deps.uploadFilePicker;
     if (custom != null) {
       return custom();
     }
@@ -80,7 +80,7 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
   void _syncScreenshotSubscription() {
     unawaited(_screenshotSub?.cancel());
     _screenshotSub = null;
-    final events = widget.screenshotEvents;
+    final events = widget.deps.screenshotEvents;
     if (events == null) {
       return;
     }
@@ -96,7 +96,7 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
   }
 
   Future<Uint8List?> _captureScreenPng() async {
-    final override = widget.captureScreenshotOverride;
+    final override = widget.deps.captureScreenshotOverride;
     if (override != null) {
       return override();
     }

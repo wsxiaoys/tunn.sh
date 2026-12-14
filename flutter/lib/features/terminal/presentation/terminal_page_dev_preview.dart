@@ -88,7 +88,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
     bool expandFromFloat = false,
   }) {
     final activeSession = widget.workspace.activeSession;
-    final factory = widget.devPreviewBridgeFactory;
+    final factory = widget.deps.devPreviewBridgeFactory;
     if (activeSession == null || factory == null || _devPreviewRouteOpen) {
       return;
     }
@@ -97,7 +97,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
       fallbackNodeName: activeSession.host.name,
     );
     if (parsed == null) {
-      widget.onOpenBrowserUrl?.call(resolvedUrl);
+      widget.deps.onOpenBrowserUrl?.call(resolvedUrl);
       return;
     }
     final nodeId = activeSession.host.id;
@@ -113,7 +113,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
         forceReload ||
         (targetTabId != null &&
             targetTabId.isNotEmpty &&
-            (widget.devPreviewViewPool?.takeViewDead(targetTabId) ?? false));
+            (widget.deps.devPreviewViewPool?.takeViewDead(targetTabId) ?? false));
     final liveUrl =
         existingFloating?.previewUrl != null &&
             existingFloating!.previewUrl!.isNotEmpty
@@ -129,7 +129,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
             : (_devPreviewFloatingItemId == null &&
                   _devPreviewSession?.url == parsed.url));
     final rewriteHost =
-        widget.devPreviewHost?.resolvePreviewRewriteHost?.call(parsed.url) ??
+        widget.deps.devPreviewHost?.resolvePreviewRewriteHost?.call(parsed.url) ??
         parsed.rewriteHostToLocalhost;
     if (matchesCurrent) {
       _devPreviewSessionNotifier!.value = _devPreviewSession!.copyWith(
@@ -174,9 +174,9 @@ extension _TerminalPageDevPreview on _TerminalPageState {
     _devPreviewRouteOpen = true;
     final tabId = _devPreviewBridge?.tabId;
     if (tabId != null && tabId.isNotEmpty) {
-      widget.devPreviewViewPool?.markVisible(tabId);
+      widget.deps.devPreviewViewPool?.markVisible(tabId);
     }
-    final host = widget.devPreviewHost;
+    final host = widget.deps.devPreviewHost;
     final previewHost = DevPreviewHost.callbacks(
       onBookmarkPreview: host?.onBookmarkPreview,
       isPreviewBookmarked: host?.isPreviewBookmarked,
@@ -222,7 +222,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
     _devPreviewRouteOpen = false;
     if (!mounted) {
       if (tabId != null && tabId.isNotEmpty) {
-        unawaited(widget.devPreviewViewPool?.markHidden(tabId));
+        unawaited(widget.deps.devPreviewViewPool?.markHidden(tabId));
       }
       return;
     }
@@ -231,7 +231,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
         widget.workspace.activeSession?.host.id != _devPreviewNodeId;
     if (minimized || switchedAway) {
       if (tabId != null && tabId.isNotEmpty) {
-        unawaited(widget.devPreviewViewPool?.markHidden(tabId));
+        unawaited(widget.deps.devPreviewViewPool?.markHidden(tabId));
       }
       _focusTerminalIfDirect();
     } else {
@@ -283,7 +283,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
           }
         }
         if (tabId != null && tabId.isNotEmpty) {
-          unawaited(widget.devPreviewViewPool?.markHidden(tabId));
+          unawaited(widget.deps.devPreviewViewPool?.markHidden(tabId));
         }
         widget.workspace.floatingWindows.setTucked(true);
         _focusTerminalIfDirect();
@@ -310,7 +310,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
       return;
     }
     final rewriteHost =
-        widget.devPreviewHost?.resolvePreviewRewriteHost?.call(updated.url) ??
+        widget.deps.devPreviewHost?.resolvePreviewRewriteHost?.call(updated.url) ??
         updated.rewriteHostToLocalhost;
     notifier.value = notifier.value.copyWith(
       nodeName: updated.nodeName,
@@ -474,8 +474,8 @@ extension _TerminalPageDevPreview on _TerminalPageState {
     } catch (_) {
       rawBytes = null;
     }
-    rawBytes ??= await (widget.captureScreenshotOverride != null
-        ? widget.captureScreenshotOverride!()
+    rawBytes ??= await (widget.deps.captureScreenshotOverride != null
+        ? widget.deps.captureScreenshotOverride!()
         : _captureBoundaryPng());
     if (!mounted) {
       return null;

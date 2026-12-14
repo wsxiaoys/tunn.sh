@@ -69,7 +69,7 @@ extension _AppShellPages on _AppShellState {
   }
 
   void _openFeedback() {
-    final parentCallback = widget.onSendFeedback;
+    final parentCallback = widget.deps.onSendFeedback;
     if (parentCallback != null) {
       parentCallback();
       return;

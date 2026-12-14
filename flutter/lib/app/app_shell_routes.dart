@@ -81,23 +81,26 @@ extension _AppShellRoutes on _AppShellState {
         workspace: widget.workspaceController,
         themeController: widget.themeController,
         sftpRepository: widget.sftpRepository,
-        draftStore: _composeDraftStore,
-        onOpenBrowserUrl: _openTerminalUrl,
-        devPreviewHost: DevPreviewHost.override(
-          _browserWorkspace,
-          onBookmarkPreview: _toggleBookmarkPreview,
+        deps: TerminalPageDeps(
+          draftStore: _composeDraftStore,
+          onOpenBrowserUrl: _openTerminalUrl,
+          devPreviewHost: DevPreviewHost.override(
+            _browserWorkspace,
+            onBookmarkPreview: _toggleBookmarkPreview,
+          ),
+          devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
+            workspace: _browserWorkspace,
+            socksProxy: widget.deps.socksProxy,
+            ensureProxy: _socksSyncCoordinator.ensureProxy,
+            endpointListenable: _socksSyncCoordinator.endpointListenable,
+          ),
+          devPreviewViewPool: _browserWorkspace.devPreviewViews,
+          blockedTargets: _blockedTargets,
+          onSelectBlockedTarget: _onSelectBlockedTarget,
+          screenshotEvents:
+              (widget.deps.screenshotSignal ?? _defaultScreenshotSignal)
+                  .onScreenshot,
         ),
-        devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
-          workspace: _browserWorkspace,
-          socksProxy: widget.socksProxy,
-          ensureProxy: _socksSyncCoordinator.ensureProxy,
-          endpointListenable: _socksSyncCoordinator.endpointListenable,
-        ),
-        devPreviewViewPool: _browserWorkspace.devPreviewViews,
-        blockedTargets: _blockedTargets,
-        onSelectBlockedTarget: _onSelectBlockedTarget,
-        screenshotEvents:
-            (widget.screenshotSignal ?? _defaultScreenshotSignal).onScreenshot,
       ),
     );
     _terminalRoute = route;
@@ -216,7 +219,7 @@ extension _AppShellRoutes on _AppShellState {
   }
 
   Future<void> _openAppearance() async {
-    final liveActivity = widget.liveActivityController;
+    final liveActivity = widget.deps.liveActivityController;
     final showLiveActivity = liveActivity != null && liveActivity.isSupported;
     if (showLiveActivity) {
       unawaited(liveActivity.refreshStatus());
@@ -241,11 +244,11 @@ extension _AppShellRoutes on _AppShellState {
           roomController: widget.roomController,
           palette: widget.themeController.palette,
           netcheckProbe:
-              widget.netcheckProbe ?? const _UnavailableNetcheckProbe(),
-          pingProbe: widget.pingProbe ?? const _UnavailablePingProbe(),
+              widget.deps.netcheckProbe ?? const _UnavailableNetcheckProbe(),
+          pingProbe: widget.deps.pingProbe ?? const _UnavailablePingProbe(),
           debugLogStore: _debugLogStore,
-          tunnDial: widget.dialLibrary != null
-              ? NativeTunnDial(widget.dialLibrary!)
+          tunnDial: widget.deps.dialLibrary != null
+              ? NativeTunnDial(widget.deps.dialLibrary!)
               : null,
           onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
           relayHostKey: _effectiveRelayHostKey,
@@ -270,10 +273,10 @@ extension _AppShellRoutes on _AppShellState {
             roomController: widget.roomController,
             palette: widget.themeController.palette,
             netcheckProbe:
-                widget.netcheckProbe ?? const _UnavailableNetcheckProbe(),
-            pingProbe: widget.pingProbe ?? const _UnavailablePingProbe(),
-            tunnDial: widget.dialLibrary != null
-                ? NativeTunnDial(widget.dialLibrary!)
+                widget.deps.netcheckProbe ?? const _UnavailableNetcheckProbe(),
+            pingProbe: widget.deps.pingProbe ?? const _UnavailablePingProbe(),
+            tunnDial: widget.deps.dialLibrary != null
+                ? NativeTunnDial(widget.deps.dialLibrary!)
                 : null,
             debugLogStore: _debugLogStore,
             onSubmitFeedback: _submitDialRecorderFeedback,
@@ -299,8 +302,9 @@ extension _AppShellRoutes on _AppShellState {
   ) {
     return submitDialRecorderFeedback(
       payload: payload,
-      feedbackService: widget.feedbackService ?? _defaultFeedbackService,
-      screenshotSignal: widget.screenshotSignal ?? _defaultScreenshotSignal,
+      feedbackService: widget.deps.feedbackService ?? _defaultFeedbackService,
+      screenshotSignal:
+          widget.deps.screenshotSignal ?? _defaultScreenshotSignal,
     );
   }
 
