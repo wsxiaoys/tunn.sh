@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
@@ -1361,6 +1362,17 @@ void main() {
               ),
             ),
             TerminalTab(
+              id: 't-done',
+              title: 'Finish migration',
+              app: 'claude',
+              workspace: 'ws-main',
+              workspaceLabel: 'main',
+              status: AgentStatus(
+                state: AgentState.done,
+                msg: 'All checks green',
+              ),
+            ),
+            TerminalTab(
               id: 't-idle',
               title: 'idle-shell',
               workspace: 'ws-main',
@@ -1412,6 +1424,11 @@ void main() {
           findsOneWidget,
         );
         expect(find.byKey(terminalTabStatusDotKey('t2')), findsOneWidget);
+
+        final doneDot = tester.widget<AgentStatusDot>(
+          find.byKey(terminalTabStatusDotKey('t-done')),
+        );
+        expect(doneDot.color, palette.success.withValues(alpha: 0.5));
 
         // Idle row stays calm: no status dot, no subtitle.
         expect(find.byKey(terminalTabStatusDotKey('t-idle')), findsNothing);

@@ -92,8 +92,9 @@ class TerminalSwitchingOverlay extends StatelessWidget {
               previewTimestamp!.isNotEmpty)
           ? formatCompactRelativeTime(previewTimestamp!, now: clock())
           : '';
-      final statusColor = previewAlertState != null
-          ? agentStatusColor(previewAlertState!, palette, brightness)
+      final statusColor =
+          previewAlertState != null && previewAlertState != AgentState.working
+          ? agentStatusDotColor(previewAlertState!, palette, brightness)
           : null;
       final cardBg = brightness == Brightness.dark
           ? Color.alphaBlend(Colors.white.withValues(alpha: 0.045), bg)

@@ -666,9 +666,12 @@ void main() {
         find.descendant(of: r2, matching: find.text('Refactor router')),
         findsOneWidget,
       );
-      expect(
+      final doneDot = tester.widget<AgentStatusDot>(
         find.descendant(of: r2, matching: find.byType(AgentStatusDot)),
-        findsOneWidget,
+      );
+      expect(
+        doneDot.color,
+        AppPalette.catppuccin.success.withValues(alpha: 0.5),
       );
       expect(
         find.descendant(of: r2, matching: find.byType(TunnStatusPill)),

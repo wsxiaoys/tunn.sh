@@ -190,7 +190,11 @@ class AgentListRow extends StatelessWidget {
       trailingStatus = Tooltip(
         message: agentStatusPillLabel(agent.status),
         child: AgentStatusDot(
-          color: palette.success.withValues(alpha: 0.5),
+          color: agentStatusDotColor(
+            AgentState.done,
+            palette,
+            theme.brightness,
+          )!,
           size: 8,
         ),
       );

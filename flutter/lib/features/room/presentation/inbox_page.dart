@@ -482,7 +482,14 @@ class _InboxEntryRow extends StatelessWidget {
     } else if (isLiveDone) {
       trailingStatus = Tooltip(
         message: agentStatusPillLabel(agent.status),
-        child: AgentStatusDot(color: palette.success, size: 8),
+        child: AgentStatusDot(
+          color: agentStatusDotColor(
+            AgentState.done,
+            palette,
+            theme.brightness,
+          )!,
+          size: 8,
+        ),
       );
     } else {
       trailingStatus = null;
