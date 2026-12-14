@@ -16,6 +16,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
     required this.brightness,
     required this.safePadding,
     required this.onDismiss,
+    this.enabled = true,
     super.key,
   });
 
@@ -26,8 +27,17 @@ class TerminalBlockedKeypad extends StatelessWidget {
   final EdgeInsets safePadding;
   final VoidCallback onDismiss;
 
+  /// Whether the session and target tab are ready to accept quick-reply input.
+  /// When false, terminal-input keys are disabled and dimmed while preserving
+  /// layout and keeping chrome buttons interactive.
+  final bool enabled;
+
+  static const _disabledKeyOpacity = 0.42;
+  static const _opacityDuration = Duration(milliseconds: 140);
+
   @override
   Widget build(BuildContext context) {
+    final keyOpacity = enabled ? 1.0 : _disabledKeyOpacity;
     return Padding(
       key: keyboardBarBlockedKeypadKey,
       padding: EdgeInsets.only(left: safePadding.left + 6),
@@ -37,20 +47,42 @@ class TerminalBlockedKeypad extends StatelessWidget {
             height: terminalKeyboardKeyHeight,
             child: Row(
               children: [
-                for (final ch in const ['1', '2', '3', '4', '5', 'y', 'n'])
-                  Expanded(
-                    child: TerminalKeyboardKey(
-                      label: ch,
-                      palette: palette,
-                      brightness: brightness,
-                      minWidth: 0,
-                      horizontalPadding: 4,
-                      onPressed: () {
-                        controller.sendText(ch);
-                        controller.markActiveTabOptimisticallyUnblocked();
-                      },
+                Expanded(
+                  child: AnimatedOpacity(
+                    opacity: keyOpacity,
+                    duration: _opacityDuration,
+                    curve: Curves.easeOutCubic,
+                    child: Row(
+                      children: [
+                        for (final ch in const [
+                          '1',
+                          '2',
+                          '3',
+                          '4',
+                          '5',
+                          'y',
+                          'n',
+                        ])
+                          Expanded(
+                            child: TerminalKeyboardKey(
+                              label: ch,
+                              palette: palette,
+                              brightness: brightness,
+                              minWidth: 0,
+                              horizontalPadding: 4,
+                              onPressed: enabled
+                                  ? () {
+                                      controller.sendText(ch);
+                                      controller
+                                          .markActiveTabOptimisticallyUnblocked();
+                                    }
+                                  : null,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
+                ),
                 const SizedBox(width: terminalKeyboardDockGap),
                 TerminalKeyboardChromeButton(
                   key: keyboardBarShowKeyboardKey,
@@ -72,72 +104,99 @@ class TerminalBlockedKeypad extends StatelessWidget {
             child: Row(
               children: [
                 Expanded(
-                  child: TerminalKeyboardKey(
-                    label: 'Esc',
-                    palette: palette,
-                    brightness: brightness,
-                    minWidth: 0,
-                    horizontalPadding: 4,
-                    onPressed: () {
-                      controller.sendKey(VtKey.escape);
-                      controller.markActiveTabOptimisticallyUnblocked();
-                    },
-                  ),
-                ),
-                Expanded(
-                  child: TerminalKeyboardKey(
-                    label: 'Tab',
-                    palette: palette,
-                    brightness: brightness,
-                    minWidth: 0,
-                    horizontalPadding: 4,
-                    onPressed: () => controller.sendKey(VtKey.tab),
-                    onLongPress: () =>
-                        controller.sendKey(VtKey.tab, shift: true),
-                  ),
-                ),
-                Expanded(
-                  flex: 2,
-                  child: TerminalKeyboardKey(
-                    label: 'Space',
-                    palette: palette,
-                    brightness: brightness,
-                    minWidth: 0,
-                    horizontalPadding: 4,
-                    onPressed: () => controller.sendText(' '),
-                  ),
-                ),
-                Expanded(
-                  child: TerminalKeyboardKey(
-                    icon: Icons.keyboard_arrow_up_rounded,
-                    repeat: true,
-                    palette: palette,
-                    brightness: brightness,
-                    minWidth: 0,
-                    onPressed: () => controller.sendKey(VtKey.arrowUp),
-                  ),
-                ),
-                Expanded(
-                  child: TerminalKeyboardKey(
-                    icon: Icons.keyboard_arrow_down_rounded,
-                    repeat: true,
-                    palette: palette,
-                    brightness: brightness,
-                    minWidth: 0,
-                    onPressed: () => controller.sendKey(VtKey.arrowDown),
-                  ),
-                ),
-                Expanded(
-                  child: TerminalKeyboardKey(
-                    key: keyboardBarBlockedEnterKey,
-                    icon: Icons.keyboard_return_rounded,
-                    palette: palette,
-                    brightness: brightness,
-                    minWidth: 0,
-                    onPressed: () {
-                      controller.sendKey(VtKey.enter);
-                      controller.markActiveTabOptimisticallyUnblocked();
-                    },
+                  child: AnimatedOpacity(
+                    opacity: keyOpacity,
+                    duration: _opacityDuration,
+                    curve: Curves.easeOutCubic,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: TerminalKeyboardKey(
+                            label: 'Esc',
+                            palette: palette,
+                            brightness: brightness,
+                            minWidth: 0,
+                            horizontalPadding: 4,
+                            onPressed: enabled
+                                ? () {
+                                    controller.sendKey(VtKey.escape);
+                                    controller
+                                        .markActiveTabOptimisticallyUnblocked();
+                                  }
+                                : null,
+                          ),
+                        ),
+                        Expanded(
+                          child: TerminalKeyboardKey(
+                            label: 'Tab',
+                            palette: palette,
+                            brightness: brightness,
+                            minWidth: 0,
+                            horizontalPadding: 4,
+                            onPressed: enabled
+                                ? () => controller.sendKey(VtKey.tab)
+                                : null,
+                            onLongPress: enabled
+                                ? () =>
+                                      controller.sendKey(VtKey.tab, shift: true)
+                                : null,
+                          ),
+                        ),
+                        Expanded(
+                          flex: 2,
+                          child: TerminalKeyboardKey(
+                            label: 'Space',
+                            palette: palette,
+                            brightness: brightness,
+                            minWidth: 0,
+                            horizontalPadding: 4,
+                            onPressed: enabled
+                                ? () => controller.sendText(' ')
+                                : null,
+                          ),
+                        ),
+                        Expanded(
+                          child: TerminalKeyboardKey(
+                            icon: Icons.keyboard_arrow_up_rounded,
+                            repeat: true,
+                            palette: palette,
+                            brightness: brightness,
+                            minWidth: 0,
+                            onPressed: enabled
+                                ? () => controller.sendKey(VtKey.arrowUp)
+                                : null,
+                          ),
+                        ),
+                        Expanded(
+                          child: TerminalKeyboardKey(
+                            icon: Icons.keyboard_arrow_down_rounded,
+                            repeat: true,
+                            palette: palette,
+                            brightness: brightness,
+                            minWidth: 0,
+                            onPressed: enabled
+                                ? () => controller.sendKey(VtKey.arrowDown)
+                                : null,
+                          ),
+                        ),
+                        Expanded(
+                          child: TerminalKeyboardKey(
+                            key: keyboardBarBlockedEnterKey,
+                            icon: Icons.keyboard_return_rounded,
+                            palette: palette,
+                            brightness: brightness,
+                            minWidth: 0,
+                            onPressed: enabled
+                                ? () {
+                                    controller.sendKey(VtKey.enter);
+                                    controller
+                                        .markActiveTabOptimisticallyUnblocked();
+                                  }
+                                : null,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 const SizedBox(width: terminalKeyboardDockGap),

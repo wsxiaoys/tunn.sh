@@ -244,6 +244,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                                 palette: palette,
                                 brightness: brightness,
                                 safePadding: safePadding,
+                                enabled: controller.isBlockedKeypadReady,
                                 onDismiss: () => setState(
                                   () => _dismissedBlockedKeypad = true,
                                 ),

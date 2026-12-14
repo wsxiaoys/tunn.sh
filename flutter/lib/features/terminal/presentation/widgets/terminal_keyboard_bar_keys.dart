@@ -178,6 +178,16 @@ class _TerminalKeyboardKeySurfaceState
   Offset? _pointerStart;
 
   @override
+  void didUpdateWidget(covariant TerminalKeyboardKeySurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.onPressed == null ||
+        (oldWidget.repeat != widget.repeat && _holding) ||
+        (!widget.repeat && widget.onLongPress == null && _holding)) {
+      _cancelPress();
+    }
+  }
+
+  @override
   void dispose() {
     _stopRepeat();
     super.dispose();
@@ -192,20 +202,23 @@ class _TerminalKeyboardKeySurfaceState
   }
 
   void _startPress(Offset position) {
-    final onPressed = widget.onPressed;
-    if (onPressed == null) {
+    if (widget.onPressed == null) {
       return;
     }
     _pointerStart = position;
     _dragCanceled = false;
     _repeatStarted = false;
     _longPressed = false;
-    final onLongPress = widget.onLongPress;
-    if (!widget.repeat && onLongPress != null) {
+    if (!widget.repeat && widget.onLongPress != null) {
       _holding = true;
       _delayTimer?.cancel();
       _delayTimer = Timer(kLongPressTimeout, () {
-        if (!_holding || _dragCanceled) {
+        final onLongPress = widget.onLongPress;
+        if (!_holding ||
+            _dragCanceled ||
+            widget.onPressed == null ||
+            onLongPress == null) {
+          _stopRepeat();
           return;
         }
         _longPressed = true;
@@ -221,15 +234,20 @@ class _TerminalKeyboardKeySurfaceState
     _delayTimer?.cancel();
     _repeatTimer?.cancel();
     _delayTimer = Timer(terminalKeyboardRepeatInitialDelay, () {
-      if (!_holding || _dragCanceled) {
+      final onPressed = widget.onPressed;
+      if (!_holding || _dragCanceled || onPressed == null) {
+        _stopRepeat();
         return;
       }
       _repeatStarted = true;
       onPressed();
       _repeatTimer = Timer.periodic(terminalKeyboardRepeatInterval, (_) {
-        if (_holding && !_dragCanceled) {
-          onPressed();
+        final currentOnPressed = widget.onPressed;
+        if (!_holding || _dragCanceled || currentOnPressed == null) {
+          _stopRepeat();
+          return;
         }
+        currentOnPressed();
       });
     });
   }

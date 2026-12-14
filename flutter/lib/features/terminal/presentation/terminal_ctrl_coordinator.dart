@@ -237,6 +237,8 @@ class TerminalCtrlCoordinator {
 
   bool get isSwitchingTab => _switchTracker.isSwitchingTab;
 
+  bool get hasInFlightTabActions => _tabActions.inFlightCount > 0;
+
   bool get isCreatingTab => _switchTracker.isCreatingTab;
 
   bool get isAwaitingSwitchRedraw => _switchTracker.isAwaitingSwitchRedraw;
