@@ -20,7 +20,7 @@ func (r *runner) run(ctx context.Context) error {
 		_, rerr := r.race(ctx, peer{})
 		return rerr
 	}
-	r.udpBoundEpoch.Store(r.roamEpoch.Load())
+	r.pathCtrl.syncUDPBoundEpoch()
 	defer r.shutdownUDP()
 
 	var (
@@ -168,7 +168,7 @@ func (r *runner) rebind(ctx context.Context) {
 		}
 		return
 	}
-	r.udpBoundEpoch.Store(r.roamEpoch.Load())
+	r.pathCtrl.syncUDPBoundEpoch()
 }
 
 // ── peer discovery (punch) ──────────────────────────────────────────────────

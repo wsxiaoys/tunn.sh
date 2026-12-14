@@ -77,11 +77,12 @@ type Config struct {
 	// instead of the client's primary DialFunc. It must be non-destructive to
 	// the currently active transport (e.g. dialing a fallback relay without
 	// rebinding or closing the live UDP socket). commit, if non-nil, is invoked
-	// only after the hedged transport has been installed as the session's active
-	// transport (via live swap or Run's reattach); if the hedged transport is
-	// discarded (because the old transport recovered or the session closed),
-	// tr is closed and commit is never called. ctx is cancelled if the session
-	// closes or the probe resolves while the dial is in flight.
+	// only once the hedged transport has been authenticated, strictly before
+	// OnTransport(true) notifies callers of the new transport (via live swap or
+	// Run's reattach); if the hedged transport is discarded (because the old
+	// transport recovered, handshake failed, or the session closed), tr is
+	// closed and commit is never called. ctx is cancelled if the session closes
+	// or the probe resolves while the dial is in flight.
 	HedgeDial func(ctx context.Context) (tr net.Conn, commit func(), err error)
 	// WriteProbeDelay is how long after sending a DATA frame with no peer
 	// frame received in response the client triggers an active liveness probe
@@ -610,6 +611,14 @@ func (s *session) reattachWithEpoch(tr net.Conn, peerRecv, epoch uint64, mac []b
 // MaxBackup (revive), and returns the installed generation plus whether
 // replayStart is recoverable from the retained window.
 func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
+	return s.setReattachHook(tr, replayStart, nil)
+}
+
+// setReattachHook is setReattach with an optional beforeNotify callback invoked
+// after s.mu is released (only when reattach succeeded) and strictly before
+// notifyConn() fires OnTransport(true), allowing callers to commit/park the
+// new route atomically ahead of link-up notification.
+func (s *session) setReattachHook(tr net.Conn, replayStart uint64, beforeNotify func()) (uint64, bool) {
 	s.mu.Lock()
 	if s.closed || replayStart < s.out.start || replayStart > s.sendOffset {
 		s.mu.Unlock()
@@ -635,6 +644,9 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.mu.Unlock()
 	if old != nil {
 		go old.Close()
+	}
+	if beforeNotify != nil {
+		beforeNotify()
 	}
 	s.notifyConn()
 	return gen, true

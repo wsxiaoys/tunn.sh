@@ -23,9 +23,12 @@ import (
 	"tunn.sh/internal/resume"
 )
 
-// TestAcceptUpgradePolicy pins the speed-selection policy: a direct path wins
-// unless it is dramatically slower, a peer relay wins only when it is at least
-// as fast as the live relay, and with no relay sample any answer is accepted.
+// TestAcceptUpgradePolicy pins the unified speed-selection comparator when
+// upgrading from pathRelay: direct and peer-relay paths carry fixed additive
+// tier bonuses (-40ms and -15ms) and must clear HysteresisMinGain (25ms) +
+// 20% relative gain (never admitting paths >= DirectDegradeHardRTT over a
+// healthy relay). With no live sample, strict tier upgrades below the hard
+// RTT ceiling are accepted.
 func TestAcceptUpgradePolicy(t *testing.T) {
 	t.Parallel()
 	const rtt = 40 * time.Millisecond
@@ -39,24 +42,37 @@ func TestAcceptUpgradePolicy(t *testing.T) {
 	}{
 		{"direct faster", "direct", 5 * time.Millisecond, true, rtt, true},
 		{"direct similar", "direct", 30 * time.Millisecond, true, rtt, true},
-		{"direct-within-asymmetry", "direct-wan", 100 * time.Millisecond, true, rtt, true},
+		{"direct within net bonus gain", "direct-wan", 50 * time.Millisecond, true, rtt, true},
+		{"direct too slow for 40ms relay", "direct-wan", 100 * time.Millisecond, true, rtt, false},
 		{"direct-dramatically-slower", "direct", 200 * time.Millisecond, true, rtt, false},
-		{"direct-unknown-relay", "direct", time.Second, false, 0, true},
+		{"direct-unknown-relay", "direct", 100 * time.Millisecond, false, 0, true},
+		{"direct-unknown-relay-above-hard-rtt", "direct", time.Second, false, 0, false},
 		{"direct-wan-at-hard-rtt-from-healthy-relay", "direct-wan", DirectDegradeHardRTT, true, 283 * time.Millisecond, false},
 		{"direct-wan-above-hard-rtt-from-healthy-relay", "direct-wan", 550 * time.Millisecond, true, 283 * time.Millisecond, false},
-		{"direct-wan-just-below-hard-rtt-from-healthy-relay", "direct-wan", DirectDegradeHardRTT - time.Millisecond, true, 283 * time.Millisecond, true},
-		{"direct-wan-above-hard-rtt-from-degraded-relay", "direct-wan", 550 * time.Millisecond, true, 600 * time.Millisecond, true},
+		{"direct-wan-too-slow-against-283ms-relay", "direct-wan", 320 * time.Millisecond, true, 283 * time.Millisecond, false},
+		{"direct-wan-faster-than-283ms-relay", "direct-wan", 250 * time.Millisecond, true, 283 * time.Millisecond, true},
+		{"direct-wan-materially-faster-from-degraded-relay", "direct-wan", 500 * time.Millisecond, true, 600 * time.Millisecond, true},
+		{"direct-wan-insufficient-gain-from-degraded-relay", "direct-wan", 560 * time.Millisecond, true, 600 * time.Millisecond, false},
 		{"direct-wan-too-slow-from-degraded-relay", "direct-wan", 1300 * time.Millisecond, true, 600 * time.Millisecond, false},
 		{"peer-relay-faster", "peer-relay", 10 * time.Millisecond, true, rtt, true},
-		{"peer-relay-within-margin", "peer-relay", rtt + 20*time.Millisecond, true, rtt, true},
-		{"peer-relay-slower", "peer-relay", rtt + 26*time.Millisecond, true, rtt, false},
+		{"peer-relay-within-hysteresis", "peer-relay", 30 * time.Millisecond, true, rtt, true},
+		{"peer-relay-slower", "peer-relay", 45 * time.Millisecond, true, rtt, false},
 		{"peer-relay-far-slower", "peer-relay", 500 * time.Millisecond, true, rtt, false},
-		{"peer-relay-unknown-relay", "peer-relay", time.Second, false, 0, true},
+		{"peer-relay-unknown-relay", "peer-relay", 100 * time.Millisecond, false, 0, true},
 	}
 	for _, tc := range cases {
-		if got := acceptUpgrade(tc.kind, tc.cand, tc.relay, tc.haveRelay); got != tc.want {
-			t.Errorf("%s: acceptUpgrade(%q, %s, %s, %v) = %v, want %v",
-				tc.name, tc.kind, tc.cand, tc.relay, tc.haveRelay, got, tc.want)
+		var curRTT time.Duration
+		if tc.haveRelay {
+			curRTT = tc.relay
+		}
+		got := shouldSwitch(
+			pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: curRTT},
+			pathSnapshot{Tier: tierForKind(tc.kind), Kind: tc.kind, RTT: tc.cand},
+			switchOpts{IgnoreDwell: true},
+		)
+		if got != tc.want {
+			t.Errorf("%s: shouldSwitch(relay(%s, have=%v) -> %s(%s)) = %v, want %v",
+				tc.name, tc.relay, tc.haveRelay, tc.kind, tc.cand, got, tc.want)
 		}
 	}
 }
@@ -505,7 +521,7 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
-	cl, mgr := loopbackResumeClient(t)
+	cl, mgr := loopbackResumeClientDelayed(t, 15*time.Millisecond)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
@@ -595,15 +611,17 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 		_ = nodeEP.Close()
 		_ = prEP.Close()
 	})
-	// Direct-wan is reachable and well within DirectRTTMargin (~30ms RTT vs
-	// ~1ms live RTT, margin 50ms), but clearly slower to pair than the 0ms
-	// peer relay.
-	nodeEP.SetImpairment(natlab.Impairment{Latency: 15 * time.Millisecond})
+	// Direct-wan (20ms one-way => ~40ms RTT) is reachable and materially faster
+	// in effectiveCost than the ~50ms live peer-relay, while the offered
+	// ~34ms peer-relay (17ms one-way) fails PeerRelayLateralMinGain (20ms)
+	// against the ~50ms live peer-relay even though it finishes handshakes
+	// faster than direct-wan.
+	nodeEP.SetImpairment(natlab.Impairment{Latency: 20 * time.Millisecond})
+	prEP.SetImpairment(natlab.Impairment{Latency: 17 * time.Millisecond})
 
-	// Live peer-relay RTT is ~1ms (< PeerRelayLateralMinGain of 20ms), so the
-	// offered peer relay is winnable in the race but always rejected by
-	// acceptUpgradeForTier's lateral hysteresis.
-	cl, mgr := loopbackResumeClient(t)
+	// Live peer-relay RTT is ~50ms (slowConn 25ms), so the offered ~34ms peer
+	// relay is winnable in the race but rejected by lateral hysteresis.
+	cl, mgr := loopbackResumeClientDelayed(t, 25*time.Millisecond)
 	nodeKey := testHostKey(t)
 	prKey := testHostKey(t)
 	_ = startSim(t, nodeKey, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(c) })
@@ -678,11 +696,12 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 	}
 }
 
-// TestPeerRelayLateralHysteresis pins the lateral peer-relay gate: a session
-// already riding a peer relay swaps sideways only for a candidate that is BOTH
-// at least PeerRelayLateralMinGain (20ms) AND at least
-// PeerRelayLateralMinRatio (20%) faster than the live path, and never without a
-// live RTT sample. Direct upgrades from a peer relay keep the old policy.
+// TestPeerRelayLateralHysteresis pins the lateral peer-relay gate in
+// shouldSwitch: a session already riding a peer relay swaps sideways only for
+// a candidate that is BOTH at least PeerRelayLateralMinGain (20ms) AND at
+// least PeerRelayLateralMinRatio (20%) faster than the live path, and never
+// without a live RTT sample. Direct upgrades from a peer relay still pass
+// without a live sample.
 func TestPeerRelayLateralHysteresis(t *testing.T) {
 	t.Parallel()
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
@@ -701,21 +720,44 @@ func TestPeerRelayLateralHysteresis(t *testing.T) {
 		{"100to10 no live sample", ms(10), ms(100), false, false},
 	}
 	for _, tc := range cases {
-		if got := acceptUpgradeForTier(pathPeerRelay, "peer-relay", tc.cand, tc.cur, tc.haveCur); got != tc.want {
-			t.Errorf("%s: acceptUpgradeForTier(peerRelay, peer-relay, %s, %s, %v) = %v, want %v",
-				tc.name, tc.cand, tc.cur, tc.haveCur, got, tc.want)
+		var curRTT time.Duration
+		if tc.haveCur {
+			curRTT = tc.cur
+		}
+		got := shouldSwitch(
+			pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: curRTT},
+			pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: tc.cand},
+			switchOpts{IgnoreDwell: true},
+		)
+		if got != tc.want {
+			t.Errorf("%s: shouldSwitch(peerRelay(%s, have=%v) -> peerRelay(%s)) = %v, want %v",
+				tc.name, tc.cur, tc.haveCur, tc.cand, got, tc.want)
 		}
 	}
 	// A direct candidate is still accepted from a peer relay without a live
 	// sample: only the lateral peer-relay move needs the measurement.
-	if !acceptUpgradeForTier(pathPeerRelay, "direct", ms(5), 0, false) {
+	if !shouldSwitch(
+		pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay"},
+		pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: ms(5)},
+		switchOpts{IgnoreDwell: true},
+	) {
 		t.Error("direct upgrade from a peer relay without a sample should be accepted")
 	}
-	// A peer-relay candidate from the central relay keeps acceptUpgrade's
-	// policy (within PeerRelayRTTMargin of the current RTT wins), with no
-	// lateral margin applied.
-	if !acceptUpgradeForTier(pathRelay, "peer-relay", ms(100), ms(90), true) {
-		t.Error("peer-relay upgrade from the relay within margin should be accepted")
+	// A peer-relay upgrade from the central relay requires clearing the unified
+	// hysteresis band (25ms gain + 20% shifted cost).
+	if !shouldSwitch(
+		pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: ms(90)},
+		pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: ms(75)},
+		switchOpts{IgnoreDwell: true},
+	) {
+		t.Error("peer-relay upgrade from 90ms relay at 75ms should be accepted")
+	}
+	if shouldSwitch(
+		pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: ms(90)},
+		pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: ms(100)},
+		switchOpts{IgnoreDwell: true},
+	) {
+		t.Error("slower 100ms peer-relay over 90ms relay should be rejected")
 	}
 }
 
@@ -1027,7 +1069,7 @@ func TestProbeUpgradeBoundsLearn(t *testing.T) {
 }
 
 // TestAcceptDowngradePolicy pins the RTT and loss hysteresis gates governing
-// active downgrades from a soft-degraded direct path.
+// active downgrades from a soft-degraded direct path via shouldSwitch.
 func TestAcceptDowngradePolicy(t *testing.T) {
 	t.Parallel()
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
@@ -1039,35 +1081,40 @@ func TestAcceptDowngradePolicy(t *testing.T) {
 	}{
 		{"zero cand rejected", directDegradeInfo{rtt: ms(500), lossDegraded: true}, 0, false},
 		{"negative cand rejected", directDegradeInfo{rtt: ms(500)}, -ms(5), false},
-		{"cand at max ceiling rejected", directDegradeInfo{rtt: ms(800), lossDegraded: true}, DirectDowngradeMaxCandRTT, false},
-		{"cand above max ceiling rejected", directDegradeInfo{rtt: ms(2000), lossDegraded: true}, ms(600), false},
+		{"cand at max ceiling rejected while direct <500ms", directDegradeInfo{rtt: ms(400), lossDegraded: true}, DirectDegradeHardRTT, false},
+		{"cand above max ceiling rejected while direct <500ms", directDegradeInfo{rtt: ms(400), lossDegraded: true}, ms(600), false},
 		{"rtt-only 400 to 200 accepted", directDegradeInfo{rtt: ms(400)}, ms(200), true},
-		{"rtt-only 414 to 233 accepted by 1.5x ratio", directDegradeInfo{rtt: ms(414)}, ms(233), true},
+		{"rtt-only 414 to 233 accepted", directDegradeInfo{rtt: ms(414)}, ms(233), true},
 		{"rtt-only trans-oceanic 533 to 306 accepted", directDegradeInfo{rtt: ms(533)}, ms(306), true},
 		{"rtt-only trans-oceanic 545 to 340 accepted", directDegradeInfo{rtt: ms(545)}, ms(340), true},
 		{"rtt-only trans-oceanic 760 to 311 accepted", directDegradeInfo{rtt: ms(760)}, ms(311), true},
 		{"rtt-only trans-oceanic 1380 to 353 accepted", directDegradeInfo{rtt: ms(1380)}, ms(353), true},
-		{"rtt-only 360 to 260 rejected by 1.5x ratio", directDegradeInfo{rtt: ms(360)}, ms(260), false},
-		{"rtt-only 450 to 350 rejected by 1.5x ratio", directDegradeInfo{rtt: ms(450)}, ms(350), false},
-		{"rtt-only 280 to 200 rejected by min gain", directDegradeInfo{rtt: ms(280)}, ms(200), false},
-		{"rtt-only 250 to 160 rejected by min gain", directDegradeInfo{rtt: ms(250)}, ms(160), false},
+		{"rtt-only 360 to 260 rejected by hysteresis", directDegradeInfo{rtt: ms(360)}, ms(260), false},
+		{"rtt-only 450 to 350 rejected by hysteresis", directDegradeInfo{rtt: ms(450)}, ms(350), false},
+		{"rtt-only 280 to 200 rejected by hysteresis", directDegradeInfo{rtt: ms(280)}, ms(200), false},
+		{"rtt-only 250 to 170 rejected by hysteresis", directDegradeInfo{rtt: ms(250)}, ms(170), false},
 		{"rtt-only 320 to 150 accepted", directDegradeInfo{rtt: ms(320)}, ms(150), true},
 		{"loss-degraded 150 to 20 accepted", directDegradeInfo{rtt: ms(150), lossDegraded: true}, ms(20), true},
-		{"loss-degraded 120 to 140 within margin accepted", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(140), true},
-		{"loss-degraded 120 to 180 over 150ms rejected", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(180), false},
-		{"loss-degraded 100 to 155 over 150ms rejected", directDegradeInfo{rtt: ms(100), lossDegraded: true}, ms(155), false},
+		{"loss-degraded 120 to 140 accepted", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(140), true},
+		{"loss-degraded 120 to 180 accepted due to loss penalty", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(180), true},
+		{"loss-degraded 100 to 350 rejected", directDegradeInfo{rtt: ms(100), lossDegraded: true}, ms(350), false},
 		{"loss-degraded 350 to 260 accepted", directDegradeInfo{rtt: ms(350), lossDegraded: true}, ms(260), true},
 		{"loss-degraded trans-oceanic 2000 to 337 accepted", directDegradeInfo{rtt: ms(2000), lossDegraded: true}, ms(337), true},
 	}
 	for _, tc := range cases {
-		if got := acceptDowngrade(tc.info, tc.cand); got != tc.want {
-			t.Errorf("%s: acceptDowngrade(%+v, %s) = %v, want %v", tc.name, tc.info, tc.cand, got, tc.want)
+		got := shouldSwitch(
+			pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: tc.info.rtt, LossDeg: tc.info.lossDegraded},
+			pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: tc.cand},
+			switchOpts{IgnoreDwell: true},
+		)
+		if got != tc.want {
+			t.Errorf("%s: shouldSwitch(direct(%+v) -> relay(%s)) = %v, want %v", tc.name, tc.info, tc.cand, got, tc.want)
 		}
 	}
 }
 
 // TestAcceptDirectRecoveryPolicy pins the post-downgrade recovery hysteresis
-// gates preventing direct <-> relay oscillation.
+// gates preventing direct <-> relay oscillation via shouldSwitch.
 func TestAcceptDirectRecoveryPolicy(t *testing.T) {
 	t.Parallel()
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
@@ -1076,21 +1123,30 @@ func TestAcceptDirectRecoveryPolicy(t *testing.T) {
 		reattach time.Duration
 		curRTT   time.Duration
 		haveCur  bool
-		degraded directDegradeInfo
 		hasLoss  bool
 		want     bool
 	}{
-		{"clean recovery from rtt degrade", ms(25), ms(20), true, directDegradeInfo{rtt: ms(400)}, false, true},
-		{"still at recover ceiling rejected", DirectRecoverRTTCeiling, ms(200), true, directDegradeInfo{rtt: ms(450)}, false, false},
-		{"above recover ceiling rejected", ms(260), ms(200), true, directDegradeInfo{rtt: ms(550)}, false, false},
-		{"post-handshake packet loss rejected", ms(20), ms(20), true, directDegradeInfo{rtt: ms(150), lossDegraded: true}, true, false},
-		{"insufficient gain over rtt degrade rejected", ms(230), ms(120), true, directDegradeInfo{rtt: ms(320)}, false, false},
-		{"clean recovery from low-rtt loss degrade accepted", ms(110), ms(60), true, directDegradeInfo{rtt: ms(120), lossDegraded: true}, false, true},
-		{"slower than live relay rejected", ms(100), ms(10), true, directDegradeInfo{rtt: ms(400)}, false, false},
+		{"clean recovery from rtt degrade", ms(25), ms(20), true, false, true},
+		{"no hysteresis gain rejected", ms(240), ms(200), true, false, false},
+		{"slower effective cost rejected", ms(260), ms(200), true, false, false},
+		{"post-handshake packet loss rejected", ms(20), ms(20), true, true, false},
+		{"slower direct vs 120ms relay rejected", ms(230), ms(120), true, false, false},
+		{"faster direct recovery from loss degrade accepted", ms(50), ms(60), true, false, true},
+		{"slower than live 10ms relay rejected", ms(100), ms(10), true, false, false},
 	}
 	for _, tc := range cases {
-		if got := acceptDirectRecoveryPolicy(pathRelay, "direct-wan", tc.reattach, tc.curRTT, tc.haveCur, tc.degraded, tc.hasLoss); got != tc.want {
-			t.Errorf("%s: acceptDirectRecoveryPolicy = %v, want %v", tc.name, got, tc.want)
+		var curRTT time.Duration
+		if tc.haveCur {
+			curRTT = tc.curRTT
+		}
+		got := shouldSwitch(
+			pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: curRTT},
+			pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: tc.reattach, LossDeg: tc.hasLoss},
+			switchOpts{IgnoreDwell: true},
+		)
+		if got != tc.want {
+			t.Errorf("%s: shouldSwitch(relay(%s) -> direct-wan(%s, loss=%v)) = %v, want %v",
+				tc.name, tc.curRTT, tc.reattach, tc.hasLoss, got, tc.want)
 		}
 	}
 }
@@ -1586,9 +1642,9 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 // peer-relay attempt, so the session upgrades to peer-relay.
 func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 	t.Parallel()
-	// Live relay RTT on loopback is a few milliseconds, so a direct-wan probe
-	// whose handshake takes >= 150ms fails acceptUpgrade (candRTT > curRTT*2+50ms).
-	cl, mgr := loopbackResumeClient(t)
+	// Live relay RTT ~40ms (slowConn 20ms), so the ~1ms peer-relay clearly beats
+	// the live relay while the 150ms direct-wan probe fails shouldSwitch.
+	cl, mgr := loopbackResumeClientDelayed(t, 20*time.Millisecond)
 	sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
 	if _, ok := cl.SampleRTT(sctx); !ok {
 		scancel()

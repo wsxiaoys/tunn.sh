@@ -322,7 +322,7 @@ func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
 		}
 		curFP.Store(fmt.Sprintf("roam-%d", i+1))
 		r.setPathTier(pathDirect)
-		r.lastDirectChange.Store(clock.Now().UnixNano())
+		r.pathCtrl.setDirectSince(clock.Now())
 
 		select {
 		case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:

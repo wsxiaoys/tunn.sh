@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 )
@@ -277,9 +279,10 @@ func TestRunResumeReconnect(t *testing.T) {
 }
 
 // TestRunResumeRedialDefersRouteReport proves a resume redial parks its
-// Config.OnRoute publication until the replacement transport is attached and
-// the link is back up: no OnRoute event fires between link-down and link-up,
-// and OnRoute fires after link-up with the settled route kind.
+// Config.OnRoute publication until reattach succeeds, and emitLink(true)
+// publishes the new route strictly BEFORE calling OnLink(true): no OnRoute event
+// fires between link-down and the link-up flush, and the settled route appears
+// immediately prior to OnLink(true).
 func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 	t.Parallel()
 
@@ -295,10 +298,9 @@ func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 		sawInitialUp   bool
 		sawDown        bool
 		sawUpAfterDown bool
-		sawRoutePostUp bool
 	)
 	initialUpCh := make(chan struct{})
-	routePostUpCh := make(chan struct{})
+	upAfterDownCh := make(chan struct{})
 
 	reattached := make(chan struct{})
 	rec := &connRecorder{onAdd: func(n int) {
@@ -319,18 +321,15 @@ func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 				close(initialUpCh)
 			} else if !up && sawInitialUp {
 				sawDown = true
-			} else if up && sawDown {
+			} else if up && sawDown && !sawUpAfterDown {
 				sawUpAfterDown = true
+				close(upAfterDownCh)
 			}
 			mu.Unlock()
 		},
 		OnRoute: func(rt Route) {
 			mu.Lock()
 			events = append(events, ev{isLink: false, route: rt})
-			if sawUpAfterDown && !sawRoutePostUp {
-				sawRoutePostUp = true
-				close(routePostUpCh)
-			}
 			mu.Unlock()
 		},
 	})
@@ -366,9 +365,9 @@ func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 		t.Fatalf("no post-reconnect echo; got %q", h.out.String())
 	}
 	select {
-	case <-routePostUpCh:
+	case <-upAfterDownCh:
 	case <-time.After(8 * time.Second):
-		t.Fatal("timed out waiting for OnRoute after post-redial link-up")
+		t.Fatal("timed out waiting for OnLink(true) after post-redial reattach")
 	}
 
 	h.cancel()
@@ -398,24 +397,20 @@ func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 	if upIdx < 0 {
 		t.Fatalf("missing link-up event after downIdx=%d in %+v", downIdx, got)
 	}
-	for i := downIdx + 1; i < upIdx; i++ {
+	if upIdx <= downIdx+1 {
+		t.Fatalf("missing flushed OnRoute immediately before link-up (downIdx=%d, upIdx=%d, events=%+v)", downIdx, upIdx, got)
+	}
+	for i := downIdx + 1; i < upIdx-1; i++ {
 		if !got[i].isLink {
-			t.Fatalf("unexpected OnRoute(%+v) between link-down (idx %d) and link-up (idx %d); events=%+v", got[i].route, downIdx, upIdx, got)
+			t.Fatalf("unexpected premature OnRoute(%+v) at idx %d between link-down (idx %d) and link-up flush (idx %d); events=%+v", got[i].route, i, downIdx, upIdx-1, got)
 		}
 	}
-	var postUpRoute *Route
-	for i := upIdx + 1; i < len(got); i++ {
-		if !got[i].isLink {
-			r := got[i].route
-			postUpRoute = &r
-			break
-		}
+	flushEv := got[upIdx-1]
+	if flushEv.isLink {
+		t.Fatalf("expected OnRoute immediately before OnLink(true) at idx %d, got link event %+v; events=%+v", upIdx-1, flushEv, got)
 	}
-	if postUpRoute == nil {
-		t.Fatalf("missing OnRoute after link-up (idx %d); events=%+v", upIdx, got)
-	}
-	if postUpRoute.Kind != "direct" {
-		t.Fatalf("post-up route kind = %q, want %q; events=%+v", postUpRoute.Kind, "direct", got)
+	if flushEv.route.Kind != "direct" {
+		t.Fatalf("flushed pre-up route kind = %q, want %q; events=%+v", flushEv.route.Kind, "direct", got)
 	}
 }
 
@@ -1294,5 +1289,241 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 				t.Fatalf("race 2 err = %v, want %q", err, "target offline")
 			}
 		})
+	})
+}
+
+// TestHedgeFallbackPublishesRouteBeforeLinkUp proves that when a direct-wan
+// session detaches after a blackhole (OnLink(false)) and ProbeNow's hedged
+// relay dial wins recovery, commitHedgeFallback parks "relay" before
+// setReattach triggers OnTransport(true), and emitLink(true) flushes
+// OnRoute("relay") strictly BEFORE OnLink(true) — with zero stale "direct-wan"
+// route emitted after link-down.
+func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(97)
+		primary, secondary := natStunServers(w)
+		key := testHostKey(t)
+
+		nodeEP := w.Add("node", natlab.Public)
+		defer nodeEP.Close()
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		echoAndOwn(mgr, "")
+		sim := startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		})
+		defer sim.close()
+
+		var (
+			epMu sync.Mutex
+			eps  []*natlab.Endpoint
+		)
+		newEP := func() (net.PacketConn, error) {
+			epMu.Lock()
+			defer epMu.Unlock()
+			ep := w.Add(fmt.Sprintf("caller-%d", len(eps)), natlab.Cone)
+			eps = append(eps, ep)
+			return ep, nil
+		}
+		defer func() {
+			epMu.Lock()
+			for _, ep := range eps {
+				_ = ep.Close()
+			}
+			epMu.Unlock()
+		}()
+
+		type routeOrLink struct {
+			isLink bool
+			up     bool
+			route  Route
+		}
+		var (
+			evMu       sync.Mutex
+			events     []routeOrLink
+			sawInitUp  bool
+			sawDown    bool
+			sawRelayUp bool
+			initUpCh   = make(chan struct{})
+			linkDownCh = make(chan struct{})
+			relayUpCh  = make(chan struct{})
+			probeCh    = make(chan struct{})
+			allowRelay atomic.Bool
+			blackholed atomic.Bool
+		)
+
+		pr, pw := io.Pipe()
+		out := &bufWriter{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			err := Run(ctx, Config{
+				Relay: "relay", Target: "gpu.tunn", Port: "22",
+				CacheDir:              t.TempDir(),
+				StunPrimary:           primary,
+				StunSecondary:         secondary,
+				HeadStart:             150 * time.Millisecond,
+				UpgradeDelay:          30 * time.Second,
+				ActiveMigrateTimeout:  50 * time.Millisecond,
+				ActiveMigrateCooldown: -1,
+				RelayTransport:        failingRelayTransport{},
+				Probe:                 probeCh,
+				Stdin:                 pr,
+				Stdout:                out,
+				Log:                   io.Discard,
+				newSocket:             newEP,
+				OnLink: func(up bool) {
+					evMu.Lock()
+					events = append(events, routeOrLink{isLink: true, up: up})
+					if up && !sawInitUp {
+						sawInitUp = true
+						close(initUpCh)
+					} else if !up && sawInitUp && !sawDown {
+						sawDown = true
+						close(linkDownCh)
+					} else if up && sawDown && !sawRelayUp {
+						sawRelayUp = true
+						close(relayUpCh)
+					}
+					evMu.Unlock()
+				},
+				OnRoute: func(rt Route) {
+					evMu.Lock()
+					events = append(events, routeOrLink{isLink: false, route: rt})
+					evMu.Unlock()
+				},
+				learnPeer: func(lctx context.Context) (peer, error) {
+					if blackholed.Load() {
+						// Block redial so ProbeNow's hedged dial owns recovery cleanly.
+						<-lctx.Done()
+						return peer{}, lctx.Err()
+					}
+					return peer{
+						wan:     true,
+						resume:  true,
+						hostPub: key.Public().(ed25519.PublicKey),
+						cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+					}, nil
+				},
+				startRelayFn: func(rctx context.Context, ch chan<- *winner) {
+					if !allowRelay.Load() {
+						return
+					}
+					// Wait until ProbeTimeout detaches the blackholed direct session
+					// (OnLink(false)), then deliver the hedged relay connection before
+					// hedgeDialTimeout expires.
+					select {
+					case <-linkDownCh:
+					case <-rctx.Done():
+						return
+					}
+					c, srv := net.Pipe()
+					go func() { _ = mgr.Serve(softClose{srv}) }()
+					select {
+					case ch <- &winner{kind: "relay", rw: relayDuplex{c}}:
+					case <-rctx.Done():
+						_ = c.Close()
+					}
+				},
+			})
+			_ = pr.Close()
+			done <- err
+		}()
+
+		if _, err := pw.Write([]byte("before-hedge\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("before-hedge\n"), 10*time.Second) {
+			t.Fatalf("no initial direct-wan echo; got %q", out.String())
+		}
+		select {
+		case <-initUpCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial OnLink(true)")
+		}
+
+		// Blackhole UDP, trigger ProbeNow, and wait for ProbeTimeout -> OnLink(false)
+		// followed by hedged relay fallback -> OnRoute(relay) -> OnLink(true).
+		allowRelay.Store(true)
+		blackholed.Store(true)
+		nodeEP.Blackhole(true)
+		probeCh <- struct{}{}
+
+		select {
+		case <-relayUpCh:
+		case <-time.After(15 * time.Second):
+			evMu.Lock()
+			got := append([]routeOrLink(nil), events...)
+			evMu.Unlock()
+			t.Fatalf("timed out waiting for hedged relay link-up; events=%+v", got)
+		}
+
+		if _, err := pw.Write([]byte("after-hedge\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("before-hedge\nafter-hedge\n"), 10*time.Second) {
+			t.Fatalf("no post-hedge echo; got %q", out.String())
+		}
+
+		if n := mgr.SessionCount(); n != 1 {
+			t.Fatalf("node holds %d sessions, want 1", n)
+		}
+
+		_ = pw.Close()
+		cancel()
+		<-done
+
+		evMu.Lock()
+		got := append([]routeOrLink(nil), events...)
+		evMu.Unlock()
+
+		initRouteOK := false
+		downIdx := -1
+		for i, e := range got {
+			if !e.isLink && e.route.Kind == "direct-wan" {
+				initRouteOK = true
+			}
+			if e.isLink && !e.up {
+				downIdx = i
+				break
+			}
+		}
+		if !initRouteOK || downIdx < 0 {
+			t.Fatalf("expected initial direct-wan route before OnLink(false); events=%+v", got)
+		}
+
+		upIdx := -1
+		for i := downIdx + 1; i < len(got); i++ {
+			if got[i].isLink && got[i].up {
+				upIdx = i
+				break
+			}
+		}
+		if upIdx < 0 {
+			t.Fatalf("missing OnLink(true) after OnLink(false) at idx %d; events=%+v", downIdx, got)
+		}
+		if upIdx <= downIdx+1 {
+			t.Fatalf("expected flushed OnRoute(relay) strictly before OnLink(true) (downIdx=%d, upIdx=%d, events=%+v)", downIdx, upIdx, got)
+		}
+
+		// No premature or stale route between link-down and the link-up flush.
+		for i := downIdx + 1; i < upIdx-1; i++ {
+			if !got[i].isLink {
+				t.Fatalf("unexpected OnRoute(%+v) at idx %d before link-up flush; events=%+v", got[i].route, i, got)
+			}
+		}
+
+		preUp := got[upIdx-1]
+		if preUp.isLink || preUp.route.Kind != "relay" {
+			t.Fatalf("event immediately before OnLink(true) = %+v, want OnRoute(relay); events=%+v", preUp, got)
+		}
+
+		// Zero stale direct/direct-wan routes anywhere after OnLink(false).
+		for i := downIdx + 1; i < len(got); i++ {
+			if !got[i].isLink && got[i].route.Kind != "relay" {
+				t.Fatalf("stale non-relay route %+v emitted at idx %d after link-down; events=%+v", got[i].route, i, got)
+			}
+		}
 	})
 }

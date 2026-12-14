@@ -351,11 +351,10 @@ func Run(ctx context.Context, cfg Config) error {
 //     downgrades).
 //   - Leaf locks (never nested with each other, never call back into runner or
 //     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
-//     upgradeProbeMu.
+//     upgradeProbeMu, pathCtrl.mu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
-//   - Lock-free atomics: activeDirect, routeKind, pathTier, portHops,
-//     rebindNeeded, roamEpoch, udpBoundEpoch, peerRelayProbedEpoch, detachAt,
-//     curRun, no0RTT, noHairpin, linkDown.
+//   - Lock-free atomics: activeDirect, portHops, rebindNeeded, detachAt,
+//     curRun, no0RTT, noHairpin.
 type runner struct {
 	cfg       Config
 	transport RelayTransport
@@ -366,27 +365,15 @@ type runner struct {
 	// activeDirect holds the live pathDirect *quicPipe (nil when the session is
 	// on relay/peer-relay or detached).
 	activeDirect atomic.Pointer[quicPipe]
-	// lastDirectChange holds the UnixNano timestamp (from r.clockNow()) when
-	// the current direct path was established or last actively migrated (0 when
-	// not on a direct path).
-	lastDirectChange atomic.Int64
 	// portHops counts source-port hops attempted on the current direct-path
 	// lifetime, bounding the degrade-time hop before the relay downgrade.
 	portHops atomic.Int32
 	// rebindNeeded requests a fresh UDP socket before the next resume redial
 	// (set on wake/network-change probes and on redial race failures).
 	rebindNeeded atomic.Bool
-	// roamEpoch increments once per distinct interface fingerprint change.
-	// udpBoundEpoch is stamped on every successful UDP bind/rebind/promote, and
-	// peerRelayProbedEpoch is stamped when a temporary-socket peer-relay roam
-	// probe runs; upgradeLoop probes on a temp socket iff
-	// roamEpoch > udpBoundEpoch && roamEpoch > peerRelayProbedEpoch.
-	roamEpoch            atomic.Uint64
-	udpBoundEpoch        atomic.Uint64
-	peerRelayProbedEpoch atomic.Uint64
-	// roam owns the per-runner fingerprint and coalescing state for
-	// probeOnNetworkChange.
-	roam roamController
+	// pathCtrl owns path tier, routeKind, parkedRoute, linkDown, strategic cooldowns,
+	// roam epoch dedup, and single route publication exit (leaf lock pathCtrl.mu).
+	pathCtrl pathController
 	// detachAt holds the UnixNano timestamp when the current detached reconnect
 	// cycle began (0 while connected), so repeated backoff redials against an
 	// offline node do not retire a healthy relay connection dialed after the
@@ -418,25 +405,6 @@ type runner struct {
 	// dbg concurrently, and cfg.Log may be a non-thread-safe writer (a test's
 	// *bytes.Buffer).
 	logMu sync.Mutex
-	// pathTier is the live session's current path tier (relay < peer-relay <
-	// direct). The background upgrade loop reads it to decide what to probe —
-	// and to stay idle when the session already rides the best path — while
-	// redial and every successful swap update it. It replaces the old
-	// upgraded bool: a fall back to a slower tier is what re-arms the probe.
-	pathTier atomic.Int32
-	// routeKind is the kind of the live session's active route ("direct",
-	// "direct-wan", "peer-relay", "relay"), used by reportLiveRTT to publish
-	// updated end-to-end RTT samples from the resume engine alongside the
-	// current route kind.
-	routeKind atomic.Pointer[string]
-	// parkedRoute is the resume-redial winner whose Config.OnRoute publication
-	// is held back until the link is back up (parkRoute / flushParkedRoute).
-	parkedRoute atomic.Pointer[winner]
-	// linkDown is true while the resume link is down (OnTransport(false) seen
-	// and the link not yet back up). A candidate route won during a redial —
-	// the race's settled winner or a 0-RTT early winner's late RTT report — is
-	// parked instead of published while this is true. See runner.reportOrPark.
-	linkDown atomic.Bool
 	// upgradeKick wakes the background upgrade loop immediately (buffered 1)
 	// when the live path falls back to a slower tier, so the re-probe does not
 	// wait out the loop's current backoff or cooldown. Nil when no loop is
@@ -445,7 +413,7 @@ type runner struct {
 	// degradeWake wakes upgradeLoop immediately (buffered 1) when
 	// observeDirectRTT sees a degraded RTT sample on pathDirect. Nil-safe.
 	degradeWake chan struct{}
-	// health tracks direct link quality and persistent post-downgrade state
+	// health tracks transient direct link liveness and packet-loss sampling
 	// (internally guarded by health.mu, strictly a leaf lock).
 	health directHealth
 

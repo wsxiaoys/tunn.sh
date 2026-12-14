@@ -30,17 +30,17 @@ func (r *runner) setActiveDirect(w *winner) {
 	r.activeDirect.Store(qp)
 	r.portHops.Store(0)
 	if qp != nil {
-		r.lastDirectChange.Store(r.clockNow().UnixNano())
+		r.pathCtrl.setDirectSince(r.clockNow())
 		r.resetDirectHealth(qp.activeConn(), w.rtt, w.rttPending)
 	} else {
-		r.lastDirectChange.Store(0)
+		r.pathCtrl.setDirectSince(time.Time{})
 		r.resetDirectHealth(nil, 0, false)
 	}
 }
 
 func (r *runner) clearActiveDirect() {
 	r.activeDirect.Store(nil)
-	r.lastDirectChange.Store(0)
+	r.pathCtrl.setDirectSince(time.Time{})
 	r.resetDirectHealth(nil, 0, false)
 }
 
@@ -77,23 +77,18 @@ func (r *runner) activeMigrateCooldown() time.Duration {
 }
 
 func (r *runner) inActiveMigrateCooldown() bool {
-	cd := r.activeMigrateCooldown()
-	if cd <= 0 {
-		return false
-	}
-	last := r.lastDirectChange.Load()
-	if last == 0 {
-		return false
-	}
-	elapsed := r.clockNow().Sub(time.Unix(0, last))
-	return elapsed >= 0 && elapsed < cd
+	return r.pathCtrl.inActiveMigrateCooldown(r.clockNow(), r.activeMigrateCooldown())
 }
 
 // tryActiveMigrate runs an ungated (gate == nil) active connection migration.
 // Callers enforce ActiveMigrateCooldown when appropriate (see
 // probeOnNetworkChange).
 func (r *runner) tryActiveMigrate(ctx context.Context) bool {
-	_, ok := r.tryActiveMigrateGate(ctx, nil)
+	return r.tryActiveMigrateEpoch(ctx, 0)
+}
+
+func (r *runner) tryActiveMigrateEpoch(ctx context.Context, epoch uint64) bool {
+	_, ok := r.tryActiveMigrateGateEpoch(ctx, epoch, nil)
 	return ok
 }
 
@@ -103,6 +98,10 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 // probe RTT (0 when the probe did not complete) and whether the migration
 // landed.
 func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Duration) bool) (probeRTT time.Duration, ok bool) {
+	return r.tryActiveMigrateGateEpoch(ctx, 0, gate)
+}
+
+func (r *runner) tryActiveMigrateGateEpoch(ctx context.Context, epoch uint64, gate func(time.Duration) bool) (probeRTT time.Duration, ok bool) {
 	if r.cfg.onActiveMigrate != nil {
 		defer func() { r.cfg.onActiveMigrate(ok) }()
 	}
@@ -151,10 +150,12 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 	newPC, err := r.bind()
 	if err != nil {
 		r.dbg("resume: active migrate bind failed: %v", err)
+		r.pathCtrl.recordMigrateResult(epoch, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false
 	}
 	if newPC.LocalAddr() != nil && newPC.LocalAddr().String() == oldAddr {
 		r.dbg("resume: active migrate skipped (bind returned active socket %s)", oldAddr)
+		r.pathCtrl.recordMigrateResult(epoch, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false
 	}
 	newTR := &quic.Transport{Conn: newPC}
@@ -164,6 +165,7 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 		r.dbg("resume: active migrate AddPath failed: %v", err)
 		_ = newTR.Close()
 		_ = newPC.Close()
+		r.pathCtrl.recordMigrateResult(epoch, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false
 	}
 
@@ -182,6 +184,7 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 		// Probe registered qconn in newTR.handlers; closing newTR immediately
 		// would destroy qconn. Retire it tied to qconn's lifetime instead.
 		r.retireUDP(qconn, newTR, nil, nil, newPC)
+		r.pathCtrl.recordMigrateResult(epoch, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false
 	}
 
@@ -189,6 +192,7 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 		r.dbg("resume: active migrate rejected by rtt gate (probe=%s)", probeRTT)
 		_ = path.Close()
 		r.retireUDP(qconn, newTR, nil, nil, newPC)
+		r.pathCtrl.recordMigrateResult(epoch, outcomeRejected, r.clockNow(), r.activeMigrateCooldown())
 		return probeRTT, false
 	}
 
@@ -196,15 +200,16 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 		r.dbg("resume: active migrate switch failed: %v", err)
 		_ = path.Close()
 		r.retireUDP(qconn, newTR, nil, nil, newPC)
+		r.pathCtrl.recordMigrateResult(epoch, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false
 	}
 	r.resetDirectHealth(qconn, 0, false)
 
 	if !r.promoteUDP(ctx, qconn, newPC, newTR, &r.waiter) {
+		r.pathCtrl.recordMigrateResult(epoch, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false
 	}
-	r.udpBoundEpoch.Store(r.roamEpoch.Load())
-	r.lastDirectChange.Store(r.clockNow().UnixNano())
+	r.pathCtrl.recordMigrateResult(epoch, outcomeSuccess, r.clockNow(), r.activeMigrateCooldown())
 	r.dbg("resume: migrated direct QUIC path in 1-RTT (%s -> %s)", oldAddr, newPC.LocalAddr())
 	return probeRTT, true
 }

@@ -83,6 +83,7 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	cl, _ := loopbackResumeClientWithConfig(t, 0, func(cfg *resume.Config) {
 		cfg.OnProbe = tr.recordProbe
 	})
+	handled := make(chan struct{}, 8)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x",
 		Probe:  netProbe,
@@ -90,6 +91,7 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}
 		},
+		onRoamHandled: func() { handled <- struct{}{} },
 	}, tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
@@ -126,6 +128,11 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for ReasonIface handleChange to finish")
 	}
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ReasonIface onRoamHandled")
+	}
 	cancel1()
 	select {
 	case <-done1:
@@ -153,9 +160,9 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 		t.Fatalf("events after hedgeDial = %+v, want [retire, probe, dial]", got)
 	}
 
-	// A same-network Probe trigger (after the coalesce window) must fire
-	// ProbeNow without retiring the pool.
-	clock.Advance(activeChangeCoalesceWindow + 50*time.Millisecond)
+	// A same-network Probe trigger (after the debounce window) must fire
+	// ProbeNow without retiring the pool and without repeating kickUpgrade.
+	clock.Advance(probeDebounceWindow + 50*time.Millisecond)
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	done2 := make(chan struct{})
@@ -175,9 +182,14 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 		t.Fatal("timed out waiting for ProbeNow after same-network probe")
 	}
 	select {
-	case <-r.upgradeKick:
+	case <-handled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for same-network probe handleChange to finish")
+		t.Fatal("timed out waiting for same-network probe handleRoamEvent to finish")
+	}
+	select {
+	case <-r.upgradeKick:
+		t.Fatal("same-network probe unexpectedly re-fired upgradeKick in the same epoch")
+	default:
 	}
 	cancel2()
 	select {

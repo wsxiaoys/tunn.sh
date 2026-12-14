@@ -417,23 +417,20 @@ func (r *runner) headStart() time.Duration {
 	return DefaultHeadStart
 }
 
-// reportRoute hands a chosen path to Config.OnRoute. It is called for the
-// initial race and by the upgrade loop once a background swap lands. The resume
-// redial does NOT call it directly: its race runs with deferRoute set, so the
-// settled winner goes through parkRoute and the publication is flushed from the
-// link-up callback once the new transport is attached (see flushParkedRoute).
-// The background upgrade probe races with allowRelay=false and is deliberately
-// not reported here: its winner is only a candidate until SwapTransport
-// succeeds, so surfacing it would show a route the session is not actually
-// riding yet.
+// reportRoute hands a chosen path to Config.OnRoute through pathController.
+// It is called for the initial race and by the upgrade loop once a background
+// swap lands. The resume redial does NOT call it directly: its race runs with
+// deferRoute set, so the settled winner goes through parkRoute and publication
+// is flushed from emitLink(true) before onLink(true).
 func (r *runner) reportRoute(w *winner) {
-	r.setRouteKind(w.kind)
-	r.publishRoute(w)
+	if p := r.pathCtrl.publishRoute(w); p != nil {
+		r.emitRoute(p)
+	}
 }
 
-// publishRoute delivers a winner to Config.OnRoute without touching the route kind.
-func (r *runner) publishRoute(w *winner) {
-	if r.cfg.OnRoute == nil || w.rttPending {
+// emitRoute delivers a winner to Config.OnRoute without acquiring pathController.mu.
+func (r *runner) emitRoute(w *winner) {
+	if w == nil || r.cfg.OnRoute == nil || w.rttPending {
 		return
 	}
 	r.cfg.OnRoute(Route{Kind: w.kind, RTT: w.rtt})
@@ -442,50 +439,33 @@ func (r *runner) publishRoute(w *winner) {
 // parkRoute records a resume-redial winner's route KIND immediately — engine
 // logic reads currentRouteKind back — but defers the Config.OnRoute publication
 // until the transport is attached, so a consumer never sees the route change
-// while the link is still down. A 0-RTT early winner's RTT-refined report also
-// parks here (via reportOrPark) while the link is down. flushParkedRoute
-// publishes it on link-up.
+// while the link is still down.
 func (r *runner) parkRoute(w *winner) {
-	r.setRouteKind(w.kind)
-	r.parkedRoute.Store(w)
+	r.pathCtrl.parkRoute(w)
 }
 
 // reportOrPark publishes a settled route immediately when the link is up, or
-// parks it (deferring Config.OnRoute) while the link is down. It exists for the
-// 0-RTT early winner, whose real-RTT report fires from a goroutine on
-// HandshakeComplete — strictly before the REATTACH-driven link-up — so on a
-// redial it must not surface the route while the link is down. The link state is
-// re-checked after parking to close the race with a concurrent link-up: if the
-// link came up between the check and the park, the parked route is flushed now.
-// Cold start (link down not set) publishes immediately, unchanged.
+// parks it (deferring Config.OnRoute) while the link is down.
 func (r *runner) reportOrPark(w *winner) {
-	if !r.linkDown.Load() {
-		r.reportRoute(w)
-		return
-	}
-	r.parkRoute(w)
-	if !r.linkDown.Load() {
-		r.flushParkedRoute()
+	if p := r.pathCtrl.reportOrPark(w); p != nil {
+		r.emitRoute(p)
 	}
 }
 
-// flushParkedRoute publishes any route parked by a resume redial, once the link
-// is back up. A no-op when nothing is parked.
+// flushParkedRoute publishes any route parked by a resume redial or hedge
+// fallback. A no-op when nothing is parked.
 func (r *runner) flushParkedRoute() {
-	if p := r.parkedRoute.Swap(nil); p != nil {
-		r.publishRoute(p)
+	if p := r.pathCtrl.flushParkedRoute(); p != nil {
+		r.emitRoute(p)
 	}
 }
 
 func (r *runner) setRouteKind(kind string) {
-	r.routeKind.Store(&kind)
+	r.pathCtrl.setRouteKind(kind)
 }
 
 func (r *runner) currentRouteKind() string {
-	if p := r.routeKind.Load(); p != nil {
-		return *p
-	}
-	return ""
+	return r.pathCtrl.currentRouteKind()
 }
 
 // reportLiveRTT forwards a fresh end-to-end RTT sample from the resume engine
@@ -500,8 +480,8 @@ func (r *runner) reportLiveRTT(d time.Duration) {
 	if r.cfg.OnRoute == nil {
 		return
 	}
-	kind := r.currentRouteKind()
-	if kind == "" {
+	kind, down := r.pathCtrl.liveRouteState()
+	if kind == "" || down {
 		return
 	}
 	r.cfg.OnRoute(Route{Kind: kind, RTT: d})

@@ -115,10 +115,10 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	}
 
 	// Arm a 30s hedge hold (streak 2) so every cell can observe whether the
-	// scenario clears or preserves the hold.
+	// scenario decays/preserves or clears the hold.
 	for i := 0; i < 2; i++ {
 		r.setPathTier(pathDirect)
-		r.lastDirectChange.Store(clock.Now().UnixNano())
+		r.pathCtrl.setDirectSince(clock.Now())
 		clock.Advance(2 * time.Second)
 		conn, commit, err := r.hedgeDial(context.Background())
 		if err != nil {
@@ -137,7 +137,7 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 
 	r.setPathTier(tier)
 	if tier == pathDirect {
-		r.lastDirectChange.Store(clock.Now().UnixNano())
+		r.pathCtrl.setDirectSince(clock.Now())
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -215,24 +215,38 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		}
 	}
 
+	finishFirstRoamHold := func() {
+		wantRem := 15*time.Second - 20*time.Millisecond
+		if rem := r.hedgeHoldRemaining(); rem != wantRem {
+			t.Fatalf("tier %s order %s: hedgeHoldRemaining after 10s roam = %s, want %s", tier, order, rem, wantRem)
+		}
+		if tier != pathDirect {
+			clock.WaitForDurationRange(t, 14*time.Second, 15*time.Second)
+		}
+		clock.Advance(15 * time.Second)
+		waitUpgradeProbe()
+	}
+
 	switch scenario {
 	case scenarioSingleRoam:
-		// Advance past DefaultActiveMigrateCooldown (5s) while staying well
-		// inside the 30s hedge hold, matching a steady-state session.
+		// Advance past DefaultActiveMigrateCooldown (5s) while staying inside
+		// the 30s hedge hold. A newEpoch decays the remaining ~20s hold down
+		// to upgradeCooldown/2 (15s) instead of blindly wiping short-cycle
+		// protection; once those 15s elapse, upgradeLoop probes cleanly.
 		clock.Advance(10 * time.Second)
 		fp.Store("net-1")
 		deliverPair(netmon.ReasonIface, "net-1")
-		waitUpgradeProbe()
+		finishFirstRoamHold()
 
 	case scenarioSecondRoam1800:
 		clock.Advance(10 * time.Second)
 		fp.Store("net-1")
 		deliverPair(netmon.ReasonIface, "net-1")
-		waitUpgradeProbe()
+		finishFirstRoamHold()
 
 		// A second genuine roam 1.8s later (inside DefaultActiveMigrateCooldown
-		// if a migration just happened): must bump a second epoch and run a
-		// second action.
+		// if a migration just happened, and after the decayed hold elapsed):
+		// must bump a second epoch and run a second action immediately.
 		clock.Advance(1800 * time.Millisecond)
 		fp.Store("net-2")
 		deliverPair(netmon.ReasonIface, "net-2")
@@ -240,7 +254,8 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 
 	case scenarioSameNetworkWake:
 		// Within DefaultActiveMigrateCooldown (5s) and same fingerprint ("net-0"):
-		// no epoch bump, no invalidation, no migration, no temp-socket probe.
+		// no epoch bump, no invalidation, no migration, no temp-socket probe,
+		// and full ~29s hedge hold preserved.
 		clock.Advance(1 * time.Second)
 		deliverPair(netmon.ReasonWake, "net-0")
 

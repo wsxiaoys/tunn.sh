@@ -334,7 +334,7 @@ func TestDirect0RTTParksRouteWhileLinkDown(t *testing.T) {
 	waitTicket(t, cache)
 
 	// 2. Simulate a redial while the link is down.
-	r.linkDown.Store(true)
+	r.pathCtrl.onLinkDown()
 
 	// 3. Resume in 0-RTT: the winner must be marked pending.
 	w, _, err := echoTrip(t, r, cand, "tok-redial", pinTLSDirectCached(pub, "tok-redial", 0, cache))
@@ -364,8 +364,9 @@ func TestDirect0RTTParksRouteWhileLinkDown(t *testing.T) {
 	}
 
 	// 5. Simulate link-up and verify the parked route is now flushed.
-	r.linkDown.Store(false)
-	r.flushParkedRoute()
+	if p := r.pathCtrl.onLinkUp(); p != nil {
+		r.emitRoute(p)
+	}
 	select {
 	case rt := <-routes:
 		if rt.Kind != "direct" {

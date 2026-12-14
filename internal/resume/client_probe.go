@@ -236,7 +236,7 @@ func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, t
 			case <-stopCancel:
 			}
 		}()
-		br, rtt, err := c.reattachLocked(hr.tr, nil, 0, hr.commit == nil)
+		br, rtt, err := c.reattachLockedHook(hr.tr, nil, 0, hr.commit == nil, hr.commit)
 		close(stopCancel)
 		if err != nil {
 			c.s.unfreezeRestoreLastRecv(gen, recvSeq, prevLastRecv)
@@ -249,11 +249,8 @@ func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, t
 		c.s.unfreeze()
 		c.enqueueSwapLocked(&swapConn{tr: hr.tr, br: br})
 		c.swapMu.Unlock()
-		if hr.commit != nil {
-			hr.commit()
-			if c.cfg.OnRTT != nil {
-				c.cfg.OnRTT(rtt)
-			}
+		if hr.commit != nil && c.cfg.OnRTT != nil {
+			c.cfg.OnRTT(rtt)
 		}
 	}
 }
