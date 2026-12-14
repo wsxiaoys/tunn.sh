@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -7,6 +8,7 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 
@@ -364,6 +366,80 @@ void main() {
         aux.alive = false;
         expect(controller.isSessionAlive, isFalse);
         expect(controller.isBlockedKeypadReady, isFalse);
+      },
+    );
+
+    testWidgets(
+      'disabling keypad mid-hold cancels repeating arrow and Tab long-press timers',
+      (tester) async {
+        final aux = ControllableAuxSession(
+          state: _twoTabState(activeId: 'tab-2'),
+          holdTabActions: true,
+        );
+        final controller = TerminalSessionController(
+          host: buildHost('hold-node'),
+          repository: FakeTerminalRepository.immediate(aux),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+        final focusNode = FocusNode();
+        addTearDown(() {
+          focusNode.dispose();
+          controller.dispose();
+        });
+
+        await controller.connect();
+        await tester.pumpWidget(_buildKeyboardBarHarness(controller, focusNode));
+        await tester.pump();
+        expect(controller.isBlockedKeypadReady, isTrue);
+
+        // 1. Start holding the repeating arrow-up key until repeat fires once.
+        final upCenter = tester.getCenter(
+          find.byIcon(Icons.keyboard_arrow_up_rounded),
+        );
+        final upGesture = await tester.startGesture(upCenter);
+        await tester.pump(
+          terminalKeyboardRepeatInitialDelay + const Duration(milliseconds: 10),
+        );
+        final sentBeforeDisable = aux.sent.length;
+        expect(sentBeforeDisable, greaterThan(0));
+
+        // Transition enabled true -> false mid-hold via an in-flight selectTab.
+        final select1 = controller.selectTab('tab-2');
+        await tester.pump();
+        expect(controller.isBlockedKeypadReady, isFalse);
+
+        // Advancing time across multiple repeat intervals must not fire any
+        // further arrow keystrokes, nor leak active timers when lifting.
+        await tester.pump(terminalKeyboardRepeatInterval * 5);
+        await upGesture.up();
+        await tester.pump(terminalKeyboardRepeatInterval * 5);
+        expect(aux.sent.length, sentBeforeDisable);
+
+        // Finish the in-flight action so the keypad is ready again.
+        aux.pendingTabActions.single.complete(_twoTabState(activeId: 'tab-2'));
+        expect(await select1, isTrue);
+        await tester.pump();
+        expect(controller.isBlockedKeypadReady, isTrue);
+
+        // 2. Start long-pressing Tab, then disable before kLongPressTimeout.
+        final tabCenter = tester.getCenter(find.text('Tab'));
+        final tabGesture = await tester.startGesture(tabCenter);
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final select2 = controller.selectTab('tab-2');
+        await tester.pump();
+        expect(controller.isBlockedKeypadReady, isFalse);
+
+        // Advancing past kLongPressTimeout must not fire Shift+Tab.
+        await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+        await tabGesture.up();
+        await tester.pump();
+        expect(aux.sent.length, sentBeforeDisable);
+
+        aux.pendingTabActions.last.complete(_twoTabState(activeId: 'tab-2'));
+        expect(await select2, isTrue);
+        await tester.pump();
       },
     );
   });
