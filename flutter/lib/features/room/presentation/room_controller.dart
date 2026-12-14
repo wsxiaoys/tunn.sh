@@ -594,15 +594,28 @@ class RoomController extends ChangeNotifier {
     RoomAgent liveAgent,
     List<RoomAgent> rawAgents,
   ) {
-    if (liveAgent.effectiveSince.trim().isNotEmpty) {
+    final liveSince = liveAgent.effectiveSince.trim();
+    final needsSince = liveSince.isEmpty;
+    final needsSnippet = liveAgent.snippet.isEmpty;
+    if (!needsSince && !needsSnippet) {
       return liveAgent;
     }
     for (final rawAgent in rawAgents) {
       if (rawAgent.tab == liveAgent.tab &&
           rawAgent.state == liveAgent.state &&
           rawAgent.kind == liveAgent.kind) {
-        final preserved = rawAgent.effectiveSince.trim();
-        if (preserved.isNotEmpty) {
+        final rawSince = rawAgent.effectiveSince.trim();
+        final mergedSince = needsSince && rawSince.isNotEmpty
+            ? rawSince
+            : liveAgent.since;
+        final sinceMatches =
+            needsSince || rawSince.isEmpty || rawSince == liveSince;
+        final mergedSnippet =
+            needsSnippet && sinceMatches && rawAgent.snippet.isNotEmpty
+            ? rawAgent.snippet
+            : liveAgent.snippet;
+        if (mergedSince != liveAgent.since ||
+            mergedSnippet != liveAgent.snippet) {
           return RoomAgent(
             tab: liveAgent.tab,
             status: liveAgent.status,
@@ -612,9 +625,11 @@ class RoomController extends ChangeNotifier {
             workspaceLabel: liveAgent.workspaceLabel,
             cwd: liveAgent.cwd,
             cwdLabel: liveAgent.cwdLabel,
-            since: preserved,
+            since: mergedSince,
+            snippet: mergedSnippet,
           );
         }
+        break;
       }
     }
     return liveAgent;

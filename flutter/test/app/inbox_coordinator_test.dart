@@ -104,6 +104,7 @@ DeliveredPushAlert _push({
   String? kind,
   String title = '',
   String msg = '',
+  String snippet = '',
   String? since,
   DateTime? receivedAt,
 }) => DeliveredPushAlert(
@@ -115,6 +116,7 @@ DeliveredPushAlert _push({
   kind: kind,
   title: title,
   msg: msg,
+  snippet: snippet,
   since: since ?? '2026-12-06T11:50:00Z',
   receivedAt: receivedAt ?? _baseNow,
 );
@@ -1348,6 +1350,55 @@ void main() {
       expect(identical(afterMarkRead, forRoomB), isFalse);
       expect(forRoomB.workingCount, 1);
       expect(identical(forRoomB, coordinator.project(roomB)), isTrue);
+    });
+
+    test('foreground onDeliveredAlert triggers immediate drainDeliveredAlerts and backfills snippet', () async {
+      const since = '2026-12-06T11:52:00Z';
+      const snippet = 'Bash: git push\n❯ 1. Yes\n2. No';
+      final pushService = FakePushService();
+      final h = await createInboxHarness(
+        room: _room(
+          agents: [
+            _agent(
+              tab: 'tab-1',
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+              title: 'Deploy',
+              since: since,
+            ),
+          ],
+        ),
+        pushService: pushService,
+      );
+      final coordinator = h.coordinator;
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.entries, hasLength(1));
+      expect(coordinator.entries.single.snippet, isEmpty);
+
+      // Foreground push arrives: NotificationService queued the decrypted alert
+      // with its snippet and iOS willPresent fires onDeliveredAlert().
+      pushService.queuedDeliveredAlerts = [
+        _push(
+          id: 'env-fg-1',
+          tab: 'tab-1',
+          state: 'blocked',
+          kind: 'permission',
+          title: 'Deploy',
+          snippet: snippet,
+          since: since,
+          receivedAt: baseNow,
+        ),
+      ];
+      final drainsBefore = pushService.drainDeliveredAlertsCalls;
+      pushService.deliveredAlertController.add(null);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(pushService.drainDeliveredAlertsCalls, drainsBefore + 1);
+      expect(coordinator.entries, hasLength(1));
+      expect(coordinator.entries.single.snippet, snippet);
     });
   });
 }

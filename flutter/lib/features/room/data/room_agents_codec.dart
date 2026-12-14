@@ -175,6 +175,9 @@ RoomAgent? _decodeAgentEntry(Object? raw) {
   final msg = raw['msg'] is String ? raw['msg']! as String : '';
   final prevMsg = msg.isNotEmpty && raw['prev_msg'] == true;
   final since = raw['since'] is String ? raw['since']! as String : '';
+  final snippet = raw['snippet'] is String
+      ? _cleanAgentSnippet(raw['snippet']! as String)
+      : '';
 
   return RoomAgent(
     tab: tab,
@@ -193,5 +196,50 @@ RoomAgent? _decodeAgentEntry(Object? raw) {
     cwd: cwd,
     cwdLabel: cwdLabel,
     since: since,
+    snippet: snippet,
   );
+}
+
+const int _maxAgentSnippetLines = 5;
+const int _maxAgentSnippetBytes = 300;
+
+/// Sanitizes a multi-line terminal tail snippet matching Go's
+/// `proto.CleanAlertSnippet`: normalizes line endings, converts tabs to
+/// spaces, strips C0/DEL/C1 control characters while preserving `\n`, trims
+/// each line and drops blank lines, keeps at most the last 5 lines, and caps
+/// the result to 300 UTF-8 bytes without splitting multi-byte sequences.
+String _cleanAgentSnippet(String raw) {
+  if (raw.isEmpty) return '';
+  final normalized = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  final lines = <String>[];
+  for (final line in normalized.split('\n')) {
+    final buf = StringBuffer();
+    for (final rune in line.runes) {
+      if (rune == 0x09) {
+        buf.writeCharCode(0x20);
+      } else if (rune < 0x20 || rune == 0x7f || (rune >= 0x80 && rune <= 0x9f)) {
+        continue;
+      } else {
+        buf.writeCharCode(rune);
+      }
+    }
+    final cleaned = buf.toString().trim();
+    if (cleaned.isNotEmpty) {
+      lines.add(cleaned);
+    }
+  }
+  if (lines.isEmpty) return '';
+  final tail = lines.length > _maxAgentSnippetLines
+      ? lines.sublist(lines.length - _maxAgentSnippetLines)
+      : lines;
+  final joined = tail.join('\n');
+  final bytes = utf8.encode(joined);
+  if (bytes.length <= _maxAgentSnippetBytes) {
+    return joined;
+  }
+  var end = _maxAgentSnippetBytes;
+  while (end > 0 && (bytes[end] & 0xc0) == 0x80) {
+    end -= 1;
+  }
+  return utf8.decode(bytes.sublist(0, end)).replaceFirst(RegExp(r'[ \t\n]+$'), '');
 }

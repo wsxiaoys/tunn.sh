@@ -19,6 +19,11 @@ abstract interface class PushService {
   /// the app is alive.
   Stream<PushAlertDismissEvent> get onAlertDismiss;
 
+  /// Fires when a foreground push notification arrives while the app is alive
+  /// so Dart can immediately drain any decrypted alerts queued by the iOS
+  /// NotificationService extension.
+  Stream<void> get onDeliveredAlert;
+
   /// Prompts the user for notification permission (or immediately triggers
   /// token delivery when already authorized).
   Future<PushPermissionResult> requestPermission();

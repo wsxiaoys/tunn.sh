@@ -405,5 +405,47 @@ void main() {
       expect(legacy.hasVerifiedAgentsSnapshot, isFalse);
       expect(legacy.agents, isEmpty);
     });
+
+    test('parses multiline snippet preserving newlines, stripping controls, and enforcing bounds', () {
+      final longCjk = List.filled(120, '中').join(); // 360 UTF-8 bytes > 300
+      final backend = FakeTunnDialBackend(
+        '{}',
+        openRoomAgentsBlobReply: jsonEncode({
+          'ok': true,
+          'agents': [
+            {
+              'tab': 'p1',
+              'state': 'blocked',
+              'kind': 'permission',
+              'snippet':
+                  'drop0\r\n\r\n  line1\x00\x07  \n\tline2\x7f\nline3\u0085\nline4\nline5\n\n',
+            },
+            {
+              'tab': 'p2',
+              'state': 'error',
+              'snippet': longCjk,
+            },
+            {
+              'tab': 'p3',
+              'state': 'done',
+              'snippet': 12345,
+            },
+          ],
+        }),
+      );
+      final decoder = CryptoRoomAgentsDecoder(backend: backend);
+      final got = decoder.tryOpenRoomAgentsBlob(
+        blob: sampleBlob,
+        roomId: roomId,
+        hostKey: hostKeyLine,
+        recipientSeed: recipientSeed,
+      );
+      expect(got, isNotNull);
+      expect(got, hasLength(3));
+      expect(got![0].snippet, 'line1\nline2\nline3\nline4\nline5');
+      expect(utf8.encode(got[1].snippet).length, 300);
+      expect(got[1].snippet, List.filled(100, '中').join());
+      expect(got[2].snippet, isEmpty);
+    });
   });
 }

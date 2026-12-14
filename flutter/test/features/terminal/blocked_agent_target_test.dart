@@ -397,5 +397,36 @@ void main() {
         expect(targets.single.tab, 'p-2');
       },
     );
+
+    test('carries live RoomAgent.snippet into previewSnippet when seeded from room.nodes', () {
+      const snippet = 'Bash: git push origin main\n❯ 1. Yes\n2. No';
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'p-1',
+                title: 'approve-pr',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  since: '2026-12-10T10:00:00Z',
+                ),
+                since: '2026-12-10T10:00:00Z',
+                snippet: snippet,
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final targets = resolveBlockedAgentTargets(room: room);
+      expect(targets, hasLength(1));
+      expect(targets.single.previewSnippet, snippet);
+    });
   });
 }

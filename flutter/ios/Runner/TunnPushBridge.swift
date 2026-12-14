@@ -317,8 +317,15 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
     willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
-    // Suppress system banners whenever the app is foregrounded.
+    // Suppress system banners whenever the app is foregrounded, and notify
+    // Dart so any alert queued by the NotificationService extension is drained
+    // immediately.
     completionHandler([])
+    if let api = flutterApi {
+      Task { @MainActor in
+        try? await api.onDeliveredAlert()
+      }
+    }
   }
 
   func userNotificationCenter(

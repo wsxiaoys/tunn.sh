@@ -224,6 +224,10 @@ func validateAgentEntryJSON(rawEntry json.RawMessage) (Agent, bool) {
 	cwd := strings.TrimSpace(cleanOptionalString(m["cwd"]))
 	cwdLabel := strings.TrimSpace(cleanOptionalString(m["cwd_label"]))
 	prevMsg := msg != "" && rawPrevMsg
+	var snippet string
+	if rawSnippet, ok := m["snippet"].(string); ok {
+		snippet = CleanAlertSnippet(rawSnippet, MaxAlertSnippetLines, MaxAlertSnippetBytes)
+	}
 
 	return Agent{
 		Tab:            tab,
@@ -239,6 +243,7 @@ func validateAgentEntryJSON(rawEntry json.RawMessage) (Agent, bool) {
 		PrevMsg:        prevMsg,
 		Progress:       progress,
 		Since:          since,
+		Snippet:        snippet,
 	}, true
 }
 

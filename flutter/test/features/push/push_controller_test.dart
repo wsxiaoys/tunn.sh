@@ -63,6 +63,8 @@ class FakePushService implements PushService {
       StreamController<PushTapPayload>.broadcast();
   final StreamController<PushAlertDismissEvent> dismissController =
       StreamController<PushAlertDismissEvent>.broadcast();
+  final StreamController<void> deliveredAlertController =
+      StreamController<void>.broadcast();
   final StreamController<LiveActivityTokenEvent> liveActivityTokenController =
       StreamController<LiveActivityTokenEvent>.broadcast();
   final StreamController<String> deepLinkController =
@@ -92,6 +94,9 @@ class FakePushService implements PushService {
 
   @override
   Stream<PushAlertDismissEvent> get onAlertDismiss => dismissController.stream;
+
+  @override
+  Stream<void> get onDeliveredAlert => deliveredAlertController.stream;
 
   @override
   Stream<LiveActivityTokenEvent> get onLiveActivityToken =>
@@ -224,6 +229,7 @@ class FakePushService implements PushService {
     unawaited(tokenController.close());
     unawaited(tapController.close());
     unawaited(dismissController.close());
+    unawaited(deliveredAlertController.close());
     unawaited(liveActivityTokenController.close());
     unawaited(deepLinkController.close());
   }
@@ -1223,6 +1229,33 @@ void main() {
       );
 
       expect(invokeCount, 0);
+    });
+
+    test('forwards onDeliveredAlert stream from PushService', () async {
+      final pushService = FakePushService();
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(),
+      );
+      final relayClient = NativePushRelayClient();
+      final controller = PushController(
+        pushService: pushService,
+        relayClient: relayClient,
+        roomController: roomController,
+      );
+      addTearDown(() {
+        controller.dispose();
+        roomController.dispose();
+        pushService.dispose();
+      });
+
+      var events = 0;
+      final sub = controller.onDeliveredAlert.listen((_) => events += 1);
+      addTearDown(sub.cancel);
+
+      pushService.deliveredAlertController.add(null);
+      await Future<void>.delayed(Duration.zero);
+      expect(events, 1);
     });
   });
 

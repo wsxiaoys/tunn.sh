@@ -187,7 +187,9 @@ List<BlockedAgentTarget> resolveBlockedAgentTargets({
         since: live != null && live.effectiveSince.trim().isNotEmpty
             ? live.effectiveSince.trim()
             : entry.since.trim(),
-        previewSnippet: entry.snippet,
+        previewSnippet: entry.snippet.isNotEmpty
+            ? entry.snippet
+            : (live?.snippet ?? ''),
         previewTimestamp: item.effectiveTimestamp,
       );
     }
@@ -214,6 +216,7 @@ List<BlockedAgentTarget> resolveBlockedAgentTargets({
             blockedKind: agent.kind,
             msg: agent.status.msg,
             since: agent.effectiveSince.trim(),
+            previewSnippet: agent.snippet,
             previewTimestamp: agent.effectiveSince.trim(),
           ),
         );

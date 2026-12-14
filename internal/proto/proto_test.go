@@ -784,6 +784,7 @@ func TestAgentsEqual(t *testing.T) {
 		"prev_msg":  func(a *Agent) { a.PrevMsg = false },
 		"cwd":       func(a *Agent) { a.Cwd = "~/Projects/other" },
 		"cwd_label": func(a *Agent) { a.CwdLabel = "other" },
+		"snippet":   func(a *Agent) { a.Snippet = "line1\nline2" },
 	} {
 		cp := slices.Clone(same)
 		mutate(&cp[0])
@@ -943,6 +944,40 @@ func TestSanitizeAlertPayloadSnippet(t *testing.T) {
 	}
 	if len(sanCJK.Snippet) != MaxAlertSnippetBytes {
 		t.Fatalf("len(sanCJK.Snippet) = %d, want %d", len(sanCJK.Snippet), MaxAlertSnippetBytes)
+	}
+
+	// SanitizeAgents sanitizes Agent.Snippet with CleanAlertSnippet (preserving
+	// newlines, stripping control bytes, bounding lines and UTF-8 bytes).
+	sanSnip, ok := SanitizeAgents([]Agent{{
+		Tab:     "t1",
+		State:   "blocked",
+		Kind:    "permission",
+		Snippet: "drop0\r\n\r\n  l1\x00  \n\tl2\x7f\nl3\nl4\nl5\n",
+	}})
+	if !ok || len(sanSnip) != 1 || sanSnip[0].Snippet != "l1\nl2\nl3\nl4\nl5" {
+		t.Fatalf("SanitizeAgents(snippet) = (%+v, %v), want l1..l5", sanSnip, ok)
+	}
+
+	// SanitizeAlertPayload clears Agent.Snippet so push envelopes never
+	// duplicate the snippet inside agent.snippet.
+	sanDedup, ok := SanitizeAlertPayload(AlertPayload{
+		V: AlertPayloadVersion,
+		Agent: Agent{
+			Tab:     "t1",
+			State:   "blocked",
+			Kind:    "permission",
+			Snippet: "line1\nline2",
+		},
+		Snippet: "line1\nline2",
+	})
+	if !ok {
+		t.Fatal("SanitizeAlertPayload rejected payload with Agent.Snippet")
+	}
+	if sanDedup.Agent.Snippet != "" {
+		t.Fatalf("sanDedup.Agent.Snippet = %q, want empty", sanDedup.Agent.Snippet)
+	}
+	if sanDedup.Snippet != "line1\nline2" {
+		t.Fatalf("sanDedup.Snippet = %q, want line1\\nline2", sanDedup.Snippet)
 	}
 
 	// Empty / control-only snippet omits "snippet" from marshaled JSON.

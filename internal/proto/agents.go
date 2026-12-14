@@ -28,6 +28,7 @@ type Agent struct {
 	PrevMsg        bool   `json:"prev_msg,omitempty"`
 	Progress       *uint8 `json:"progress,omitempty"`
 	Since          string `json:"since,omitempty"`
+	Snippet        string `json:"snippet,omitempty"`
 }
 
 // Agent sanitization and envelope bounds.
@@ -298,6 +299,7 @@ func SanitizeAgents(in []Agent) ([]Agent, bool) {
 			PrevMsg:        prevMsg,
 			Progress:       progress,
 			Since:          a.Since,
+			Snippet:        CleanAlertSnippet(a.Snippet, MaxAlertSnippetLines, MaxAlertSnippetBytes),
 		})
 	}
 	return out, true
@@ -329,7 +331,8 @@ func agentEqual(a, b Agent) bool {
 		a.Kind != b.Kind ||
 		a.Msg != b.Msg ||
 		a.PrevMsg != b.PrevMsg ||
-		a.Since != b.Since {
+		a.Since != b.Since ||
+		a.Snippet != b.Snippet {
 		return false
 	}
 	if a.Progress == nil || b.Progress == nil {
@@ -424,6 +427,9 @@ func SanitizeAlertPayload(p AlertPayload) (AlertPayload, bool) {
 	if !ok || len(san) != 1 {
 		return AlertPayload{}, false
 	}
+	// Keep top-level AlertPayload.Snippet as the single source of truth so
+	// sealed push envelopes never duplicate the snippet inside agent.snippet.
+	san[0].Snippet = ""
 	return AlertPayload{
 		V:       AlertPayloadVersion,
 		Agent:   san[0],

@@ -20,12 +20,14 @@ RoomAgent _agent(
   String app = '',
   String msg = '',
   String since = '',
+  String snippet = '',
 }) => RoomAgent(
   tab: tab,
   title: title,
   app: app,
   status: AgentStatus(state: state, kind: kind, msg: msg),
   since: since,
+  snippet: snippet,
 );
 
 RoomInfo _room({
@@ -921,6 +923,66 @@ void main() {
       final withoutSnippet = withSnippet.copyWith(snippet: '');
       expect(withoutSnippet.toJson().containsKey('snippet'), isFalse);
       expect(InboxEntry.fromJson(withoutSnippet.toJson())?.snippet, isEmpty);
+    });
+
+    test('reconcileInboxWithRoom seeds live snippet on new entry, backfills existing, and preserves existing when live snippet is empty', () {
+      // 1. New entry created from live RoomAgent carries agent.snippet.
+      final initialRoom = _room(
+        agents: [
+          _agent(
+            'p1',
+            AgentState.blocked,
+            kind: AgentBlockedKind.permission,
+            title: 'fix auth',
+            app: 'claude',
+            msg: 'Allow push?',
+            since: '2026-12-05T11:50:00Z',
+            snippet: sampleSnippet,
+          ),
+          _agent(
+            'p2',
+            AgentState.done,
+            title: 'run tests',
+            since: '2026-12-05T11:51:00Z',
+          ),
+        ],
+      );
+      var entries = reconcileInboxWithRoom(const [], initialRoom, now: baseNow);
+      expect(entries, hasLength(2));
+      final p1Initial = entries.firstWhere((e) => e.tab == 'p1');
+      expect(p1Initial.snippet, sampleSnippet);
+      expect(p1Initial.toSnapshotAgent().snippet, sampleSnippet);
+      expect(entries.firstWhere((e) => e.tab == 'p2').snippet, isEmpty);
+
+      // 2. Subsequent live refresh with empty snippet on p1 (e.g. stripped
+      // under 8KB cap) preserves existing snippet; non-empty snippet on p2
+      // backfills it.
+      final secondRoom = _room(
+        agents: [
+          _agent(
+            'p1',
+            AgentState.blocked,
+            kind: AgentBlockedKind.permission,
+            title: 'updated-title',
+            app: 'claude',
+            msg: 'Allow push?',
+            since: '2026-12-05T11:50:00Z',
+          ),
+          _agent(
+            'p2',
+            AgentState.done,
+            title: 'run tests',
+            since: '2026-12-05T11:51:00Z',
+            snippet: 'All 42 tests passed',
+          ),
+        ],
+      );
+      entries = reconcileInboxWithRoom(entries, secondRoom, now: baseNow);
+      final p1After = entries.firstWhere((e) => e.tab == 'p1');
+      final p2After = entries.firstWhere((e) => e.tab == 'p2');
+      expect(p1After.title, 'updated-title');
+      expect(p1After.snippet, sampleSnippet);
+      expect(p2After.snippet, 'All 42 tests passed');
     });
 
     test('reconcileInboxWithRoom preserves existing snippet across live refreshes', () {

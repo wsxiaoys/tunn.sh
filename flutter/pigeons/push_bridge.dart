@@ -227,6 +227,8 @@ abstract class TunnPushFlutterApi {
 
   bool onAlertDismiss(BridgePushAlertDismissEvent event);
 
+  void onDeliveredAlert();
+
   void onLiveActivityToken(BridgeLiveActivityTokenEvent event);
 
   void onDeepLink(String url);
