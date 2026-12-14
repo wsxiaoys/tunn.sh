@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"tunn.sh/internal/cand"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
@@ -146,6 +147,21 @@ func (d *directLink) spray(token string, cands []proto.Candidate, seen chan stru
 		}
 		d.punchMu.Unlock()
 	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), punchSprayDuration)
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-d.closed:
+			cancel()
+		case <-stopWatch:
+		}
+	}()
+	cands = cand.FilterRoutableLocal(cand.SynthesizeNAT64(ctx, cands))
+	close(stopWatch)
+	cancel()
 
 	var addrs []*net.UDPAddr
 	for _, c := range cands {
@@ -391,14 +407,17 @@ const (
 )
 
 // usableCandidates keeps only the caller candidates a node may dial: a literal
-// IP, a real port, and not an address that can never be a peer (unspecified,
-// multicast). Loopback is kept: a caller and node on the same host is a real
-// case. When the filtered set contains a symmetric caller's ("srflx",
-// "srflx-alt") pair on the same host with different ports, it expands a
-// bounded port-stride prediction window around p2 + (p2 - p1). The list is
-// capped at maxPunchCandidates both before and after expansion so a hostile
-// PunchReq cannot make the node spray wide.
+// IP, a real port, routable from this host's local interfaces, and not an
+// address that can never be a peer (unspecified, multicast). Loopback is kept:
+// a caller and node on the same host is a real case. Unroutable IPv6
+// candidates are dropped before maxPunchCandidates is applied so they cannot
+// crowd out routable candidates. When the filtered set contains a symmetric
+// caller's ("srflx", "srflx-alt") pair on the same host with different ports,
+// it expands a bounded port-stride prediction window around p2 + (p2 - p1).
+// The list is capped at maxPunchCandidates both before and after expansion so
+// a hostile PunchReq cannot make the node spray wide.
 func usableCandidates(in []proto.Candidate) []proto.Candidate {
+	in = cand.FilterRoutableLocal(in)
 	out := make([]proto.Candidate, 0, min(len(in), maxPunchCandidates))
 	for _, c := range in {
 		if len(out) >= maxPunchCandidates {

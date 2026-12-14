@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tunn.sh/internal/cand"
 	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
@@ -440,6 +441,11 @@ func (d *directLink) bindRelay(ctrl proto.RelayControl) {
 		case <-stopClosed:
 		}
 	}()
+
+	cands = cand.FilterRoutableLocal(cand.SynthesizeNAT64(ctx, cands))
+	if len(cands) == 0 {
+		return
+	}
 
 	win := make(chan struct{}, 1)
 	var wg sync.WaitGroup

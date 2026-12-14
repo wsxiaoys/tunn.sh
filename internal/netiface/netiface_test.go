@@ -519,3 +519,59 @@ func TestDefaultIfaceNameIPv6Fallback(t *testing.T) {
 		t.Fatalf("defaultIfaceName(nil) = %q, want empty", got)
 	}
 }
+
+func TestCanRoute(t *testing.T) {
+	t.Parallel()
+
+	v4Only := []Addr{
+		{IP: addr(t, "192.168.1.20"), Prefix: pfx(t, "192.168.1.0/24"), Iface: "en0", Priority: prioDefault},
+	}
+	v4DefaultSecondaryV6 := []Addr{
+		{IP: addr(t, "192.168.1.20"), Prefix: pfx(t, "192.168.1.0/24"), Iface: "en0", Priority: prioDefault},
+		{IP: addr(t, "2001:db8::20"), Prefix: pfx(t, "2001:db8::/64"), Iface: "en1", Priority: prioPhysical},
+	}
+	routedPublicV6 := []Addr{
+		{IP: addr(t, "192.168.1.20"), Prefix: pfx(t, "192.168.1.0/24"), Iface: "en0", Priority: prioDefault},
+		{IP: addr(t, "2001:db8::20"), Prefix: pfx(t, "2001:db8::/64"), Iface: "en0", Priority: prioDefault},
+	}
+	ulaLocal := []Addr{
+		{IP: addr(t, "192.168.1.20"), Prefix: pfx(t, "192.168.1.0/24"), Iface: "en0", Priority: prioDefault},
+		{IP: addr(t, "fd00:1::20"), Prefix: pfx(t, "fd00:1::/64"), Iface: "en0", Priority: prioDefault},
+	}
+	loopbackV6Only := []Addr{
+		{IP: addr(t, "::1"), Prefix: pfx(t, "::1/128"), Iface: "lo0", Priority: prioVirtual},
+	}
+
+	cases := []struct {
+		name  string
+		addrs []Addr
+		ip    netip.Addr
+		want  bool
+	}{
+		{"invalid addr allowed", nil, netip.Addr{}, true},
+		{"ipv4 allowed on empty addrs", nil, addr(t, "203.0.113.5"), true},
+		{"ipv4 private allowed on v4-only", v4Only, addr(t, "10.0.0.1"), true},
+		{"4-in-6 mapped ipv4 allowed", nil, addr(t, "::ffff:203.0.113.5"), true},
+		{"loopback v6 allowed on v4-only", v4Only, addr(t, "::1"), true},
+		{"public v6 rejected on v4-only", v4Only, addr(t, "2001:db8::99"), false},
+		{"public v6 rejected when only on non-default iface", v4DefaultSecondaryV6, addr(t, "2001:db8::99"), false},
+		{"public v6 allowed when on default iface", routedPublicV6, addr(t, "2001:db8::99"), true},
+		{"nat64 v6 allowed when public v6 routed", routedPublicV6, addr(t, "64:ff9b::cb00:7105"), true},
+		{"ula rejected on v4-only", v4Only, addr(t, "fd00:1::99"), false},
+		{"ula rejected when host has only public v6", routedPublicV6, addr(t, "fd00:1::99"), false},
+		{"ula rejected on foreign subnet", ulaLocal, addr(t, "fd00:2::99"), false},
+		{"ula allowed on matching subnet", ulaLocal, addr(t, "fd00:1::99"), true},
+		{"link-local rejected on v4-only", v4Only, addr(t, "fe80::1"), false},
+		{"link-local rejected when only ::1 in addrs", loopbackV6Only, addr(t, "fe80::1"), false},
+		{"link-local allowed when host has ULA", ulaLocal, addr(t, "fe80::1"), true},
+		{"link-local allowed when host has non-default v6", v4DefaultSecondaryV6, addr(t, "fe80::1"), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := CanRoute(tc.addrs, tc.ip); got != tc.want {
+				t.Errorf("CanRoute(%v, %v) = %v, want %v", tc.addrs, tc.ip, got, tc.want)
+			}
+		})
+	}
+}

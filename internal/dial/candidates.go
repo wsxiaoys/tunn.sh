@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 
+	"tunn.sh/internal/cand"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -35,8 +36,8 @@ func (u *udpTransport) prepareLANCandidates(cands []proto.Candidate) []proto.Can
 func (u *udpTransport) prepareDirectCandidates(ctx context.Context, cands []proto.Candidate, srflx *proto.Candidate, noHairpin bool) directCandidates {
 	return directCandidates{
 		LAN:       u.prepareLANCandidates(cands),
-		WANDirect: u.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, wanDirectCandidates(cands))),
-		WANPunch:  u.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, filterHairpinCandidates(wanPunchCandidates(cands), srflx, noHairpin))),
+		WANDirect: u.filterRoutableCandidates(cand.SynthesizeNAT64(ctx, wanDirectCandidates(cands))),
+		WANPunch:  u.filterRoutableCandidates(cand.SynthesizeNAT64(ctx, filterHairpinCandidates(wanPunchCandidates(cands), srflx, noHairpin))),
 	}
 }
 
@@ -61,7 +62,7 @@ func (u *udpTransport) prepareWANCandidates(ctx context.Context, cands []proto.C
 // preparePeerRelayCandidates applies NAT64 synthesis and local routability
 // filtering to an in-room peer relay's offered candidates.
 func (u *udpTransport) preparePeerRelayCandidates(ctx context.Context, cands []proto.Candidate) []proto.Candidate {
-	return u.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, cands))
+	return u.filterRoutableCandidates(cand.SynthesizeNAT64(ctx, cands))
 }
 
 // canReversePunch reports whether a caller with callerClass and learned srflx

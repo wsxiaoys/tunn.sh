@@ -14,6 +14,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"tunn.sh/internal/cand"
 	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netwin"
@@ -520,6 +521,9 @@ func (u *udpTransport) canRouteCandidate(c proto.Candidate) bool {
 	if !ip.Is6() || ip.IsLoopback() {
 		return true
 	}
+	if u.hasPublicV6 == nil && u.hasLocalV6 == nil {
+		return netiface.CanRoute(netiface.List(), ip)
+	}
 	if netiface.IsPublic(ip) {
 		return u.hasRoutedPublicIPv6()
 	}
@@ -536,26 +540,10 @@ func (u *udpTransport) canRouteCandidate(c proto.Candidate) bool {
 // filterRoutableCandidates drops candidates the local host cannot route (e.g.
 // IPv6 candidates on an IPv4-only host) while preserving input order.
 func (u *udpTransport) filterRoutableCandidates(cands []proto.Candidate) []proto.Candidate {
-	if len(cands) == 0 {
-		return cands
+	if u.hasPublicV6 == nil && u.hasLocalV6 == nil {
+		return cand.FilterRoutableLocal(cands)
 	}
-	var out []proto.Candidate
-	for i, c := range cands {
-		if !u.canRouteCandidate(c) {
-			if out == nil {
-				out = make([]proto.Candidate, 0, len(cands)-1)
-				out = append(out, cands[:i]...)
-			}
-			continue
-		}
-		if out != nil {
-			out = append(out, c)
-		}
-	}
-	if out == nil {
-		return cands
-	}
-	return out
+	return cand.FilterRoutable(cands, u.canRouteCandidate)
 }
 
 func disabledStun(s string) bool { return s == "" || s == "off" }
