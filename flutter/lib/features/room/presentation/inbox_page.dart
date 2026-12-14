@@ -504,7 +504,9 @@ class _InboxEntryRow extends StatelessWidget {
       location: locationLabel,
     );
     final nodeOnline = item.liveNode?.online ?? false;
-    final trimmedSnippet = entry.snippet.trim();
+    final trimmedSnippet = isInboxSnippetState(entry.alertState)
+        ? entry.snippet.trim()
+        : '';
 
     final mainRow = Row(
       children: [

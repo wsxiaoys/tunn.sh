@@ -678,7 +678,7 @@ void main() {
   );
 
   testWidgets(
-    'renders monospace snippet shelf on live (5 lines) and resolved (2 lines) cards and omits it when empty',
+    'renders monospace snippet shelf on blocked/error cards (5 lines live, 2 lines resolved) and omits it when empty or done',
     (tester) async {
       final controller = await readyController(const [
         RoomNode(
@@ -710,6 +710,13 @@ void main() {
               status: AgentStatus(state: AgentState.error),
               since: '2026-12-05T11:50:00Z',
             ),
+            RoomAgent(
+              tab: 'p-done',
+              title: 'done-with-stale-snippet',
+              app: 'claude',
+              status: AgentStatus(state: AgentState.done),
+              since: '2026-12-05T11:52:00Z',
+            ),
           ],
         ),
       ]);
@@ -717,6 +724,7 @@ void main() {
       const liveId = 'workstation-a:p-live:blocked:2026-12-05T11:55:00Z';
       const resolvedId = 'workstation-a:p-resolved:error:2026-12-05T11:40:00Z';
       const plainId = 'workstation-a:p-plain:error:2026-12-05T11:50:00Z';
+      const doneId = 'workstation-a:p-done:done:2026-12-05T11:52:00Z';
       const liveSnippet =
           'Bash: git push origin feat/auth\nDo you want to proceed?\n❯ 1. Yes\n2. Allow session\n3. No';
       const resolvedSnippet = 'FAIL internal/node\nexit status 1\nline 3';
@@ -759,6 +767,17 @@ void main() {
           since: '2026-12-05T11:50:00Z',
           receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
         ),
+        InboxEntry(
+          id: doneId,
+          nodeName: 'workstation-a',
+          tab: 'p-done',
+          alertState: AgentState.done,
+          title: 'done-with-stale-snippet',
+          app: 'claude',
+          snippet: 'Persisted done terminal tail',
+          since: '2026-12-05T11:52:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 52),
+        ),
       ];
 
       await tester.pumpWidget(
@@ -766,7 +785,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Live card shows 5-line monospace snippet shelf.
+      // Live blocked card shows 5-line monospace snippet shelf.
       final liveShelf = find.byKey(const ValueKey('inbox-snippet:$liveId'));
       expect(liveShelf, findsOneWidget);
       final liveText = tester.widget<Text>(
@@ -776,7 +795,7 @@ void main() {
       expect(liveText.maxLines, 5);
       expect(liveText.style?.fontFamily, kMonospaceFontFamily);
 
-      // Resolved card shows dimmed 2-line monospace snippet shelf.
+      // Resolved error card shows dimmed 2-line monospace snippet shelf.
       final resolvedShelf = find.byKey(
         const ValueKey('inbox-snippet:$resolvedId'),
       );
@@ -790,6 +809,16 @@ void main() {
       // Card without snippet renders no snippet shelf.
       expect(
         find.byKey(const ValueKey('inbox-snippet:$plainId')),
+        findsNothing,
+      );
+
+      // Done card renders no snippet shelf even with a persisted snippet.
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-snippet:$doneId')),
         findsNothing,
       );
     },

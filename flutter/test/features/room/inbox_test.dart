@@ -925,8 +925,9 @@ void main() {
       expect(InboxEntry.fromJson(withoutSnippet.toJson())?.snippet, isEmpty);
     });
 
-    test('reconcileInboxWithRoom seeds live snippet on new entry, backfills existing, and preserves existing when live snippet is empty', () {
-      // 1. New entry created from live RoomAgent carries agent.snippet.
+    test('reconcileInboxWithRoom seeds live snippet on new entry, backfills existing, preserves existing when live snippet is empty, and drops snippets for done', () {
+      // 1. New blocked/error entry created from live RoomAgent carries
+      // agent.snippet; done entries never store snippets.
       final initialRoom = _room(
         agents: [
           _agent(
@@ -941,22 +942,30 @@ void main() {
           ),
           _agent(
             'p2',
-            AgentState.done,
+            AgentState.error,
             title: 'run tests',
             since: '2026-12-05T11:51:00Z',
+          ),
+          _agent(
+            'p3',
+            AgentState.done,
+            title: 'build release',
+            since: '2026-12-05T11:52:00Z',
+            snippet: 'All 42 tests passed',
           ),
         ],
       );
       var entries = reconcileInboxWithRoom(const [], initialRoom, now: baseNow);
-      expect(entries, hasLength(2));
+      expect(entries, hasLength(3));
       final p1Initial = entries.firstWhere((e) => e.tab == 'p1');
       expect(p1Initial.snippet, sampleSnippet);
       expect(p1Initial.toSnapshotAgent().snippet, sampleSnippet);
       expect(entries.firstWhere((e) => e.tab == 'p2').snippet, isEmpty);
+      expect(entries.firstWhere((e) => e.tab == 'p3').snippet, isEmpty);
 
       // 2. Subsequent live refresh with empty snippet on p1 (e.g. stripped
-      // under 8KB cap) preserves existing snippet; non-empty snippet on p2
-      // backfills it.
+      // under 8KB cap) preserves existing snippet; non-empty snippet on error
+      // p2 backfills it; done p3 still gets no snippet even if present.
       final secondRoom = _room(
         agents: [
           _agent(
@@ -970,19 +979,55 @@ void main() {
           ),
           _agent(
             'p2',
-            AgentState.done,
+            AgentState.error,
             title: 'run tests',
             since: '2026-12-05T11:51:00Z',
-            snippet: 'All 42 tests passed',
+            snippet: 'FAIL internal/node\nexit status 1',
+          ),
+          _agent(
+            'p3',
+            AgentState.done,
+            title: 'build release',
+            since: '2026-12-05T11:52:00Z',
+            snippet: 'Still ignored for done',
           ),
         ],
       );
       entries = reconcileInboxWithRoom(entries, secondRoom, now: baseNow);
       final p1After = entries.firstWhere((e) => e.tab == 'p1');
       final p2After = entries.firstWhere((e) => e.tab == 'p2');
+      final p3After = entries.firstWhere((e) => e.tab == 'p3');
       expect(p1After.title, 'updated-title');
       expect(p1After.snippet, sampleSnippet);
-      expect(p2After.snippet, 'All 42 tests passed');
+      expect(p2After.snippet, 'FAIL internal/node\nexit status 1');
+      expect(p3After.snippet, isEmpty);
+    });
+
+    test('reconcileInboxWithRoom clears stale snippet on existing done entry', () {
+      final existing = [
+        _entry(
+          'p-done',
+          state: AgentState.done,
+          title: 'old-done',
+          snippet: 'stale terminal tail',
+          since: '2026-12-05T11:50:00Z',
+        ),
+      ];
+      final room = _room(
+        agents: [
+          _agent(
+            'p-done',
+            AgentState.done,
+            title: 'old-done',
+            since: '2026-12-05T11:50:00Z',
+            snippet: 'even if node still sent one',
+          ),
+        ],
+      );
+
+      final reconciled = reconcileInboxWithRoom(existing, room, now: baseNow);
+      expect(reconciled, hasLength(1));
+      expect(reconciled.single.snippet, isEmpty);
     });
 
     test('reconcileInboxWithRoom preserves existing snippet across live refreshes', () {
@@ -1012,6 +1057,7 @@ void main() {
         _push('env-1', 'p1', 'blocked', kind: 'permission', snippet: sampleSnippet, since: '2026-12-05T11:50:00Z', receivedAt: baseNow),
         _push('env-2', 'p2', 'error', snippet: 'exit status 1\nFAIL internal/node', receivedAt: baseNow),
         _push('env-3', 'p3', 'blocked', node: 'build-box', kind: 'question', snippet: '1. Option A\n2. Option B', since: '2026-12-05T11:55:00Z', receivedAt: baseNow),
+        _push('env-4', 'p4', 'done', node: 'build-box', snippet: 'Done snippet ignored', since: '2026-12-05T11:56:00Z', receivedAt: baseNow),
       ];
 
       final next = ingestDeliveredPushAlerts(
@@ -1020,7 +1066,7 @@ void main() {
         roomId: 'room-1',
         now: baseNow,
       );
-      expect(next, hasLength(3));
+      expect(next, hasLength(4));
 
       final byId = {for (final e in next) e.id: e};
       // Live-first entry gets snippet backfilled while preserving read status.
@@ -1035,6 +1081,10 @@ void main() {
       // Brand new push-only alert carries its snippet.
       final p3 = byId['build-box:p3:blocked:2026-12-05T11:55:00Z']!;
       expect(p3.snippet, '1. Option A\n2. Option B');
+
+      // Done push alert drops snippet.
+      final p4 = byId['build-box:p4:done:2026-12-05T11:56:00Z']!;
+      expect(p4.snippet, isEmpty);
     });
   });
 

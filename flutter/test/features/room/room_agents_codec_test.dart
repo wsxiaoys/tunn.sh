@@ -428,6 +428,11 @@ void main() {
             {
               'tab': 'p3',
               'state': 'done',
+              'snippet': 'All tests passed',
+            },
+            {
+              'tab': 'p4',
+              'state': 'error',
               'snippet': 12345,
             },
           ],
@@ -441,11 +446,12 @@ void main() {
         recipientSeed: recipientSeed,
       );
       expect(got, isNotNull);
-      expect(got, hasLength(3));
+      expect(got, hasLength(4));
       expect(got![0].snippet, 'line1\nline2\nline3\nline4\nline5');
       expect(utf8.encode(got[1].snippet).length, 300);
       expect(got[1].snippet, List.filled(100, '中').join());
       expect(got[2].snippet, isEmpty);
+      expect(got[3].snippet, isEmpty);
     });
   });
 }

@@ -175,7 +175,9 @@ RoomAgent? _decodeAgentEntry(Object? raw) {
   final msg = raw['msg'] is String ? raw['msg']! as String : '';
   final prevMsg = msg.isNotEmpty && raw['prev_msg'] == true;
   final since = raw['since'] is String ? raw['since']! as String : '';
-  final snippet = raw['snippet'] is String
+  final snippet =
+      (state == AgentState.blocked || state == AgentState.error) &&
+          raw['snippet'] is String
       ? _cleanAgentSnippet(raw['snippet']! as String)
       : '';
 

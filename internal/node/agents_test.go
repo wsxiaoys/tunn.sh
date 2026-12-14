@@ -991,70 +991,79 @@ func TestAttachSnippetsStatesCachingPruningAndPerTickBound(t *testing.T) {
 	snippets := map[string]string{
 		"blk-1": "Allow rm -rf?\n> Yes",
 		"err-1": "exit status 1\nbuild failed",
+		"blk-2": "Choose option:\n> 1. Proceed",
+		"err-2": "panic: nil pointer dereference",
 		"don-1": "All 42 tests passed",
-		"don-2": "Summary line",
 	}
 	obs.captureSnippet = func(_ context.Context, tabID string) string {
 		captures[tabID]++
 		return snippets[tabID]
 	}
 
-	// 1. Captures blocked, error, done; skips working/idle; bounds to
+	// 1. Captures blocked and error; skips working, idle, and done; bounds to
 	// maxAlertsPerTick (3) per poll tick and leaves the 4th uncached.
 	snap1 := []proto.Agent{
 		{Tab: "wrk-1", State: "working", Since: "2026-12-10T10:00:00Z"},
 		{Tab: "idl-1", State: "idle", Since: "2026-12-10T10:00:00Z"},
+		{Tab: "don-1", State: "done", Since: "2026-12-10T10:00:30Z"},
 		{Tab: "blk-1", State: "blocked", Kind: "permission", Since: "2026-12-10T10:01:00Z"},
 		{Tab: "err-1", State: "error", Since: "2026-12-10T10:02:00Z"},
-		{Tab: "don-1", State: "done", Since: "2026-12-10T10:03:00Z"},
-		{Tab: "don-2", State: "done", Since: "2026-12-10T10:04:00Z"},
+		{Tab: "blk-2", State: "blocked", Kind: "question", Since: "2026-12-10T10:03:00Z"},
+		{Tab: "err-2", State: "error", Since: "2026-12-10T10:04:00Z"},
 	}
 	obs.attachSnippets(t.Context(), snap1)
 
-	if snap1[0].Snippet != "" || snap1[1].Snippet != "" {
-		t.Fatalf("working/idle got unexpected snippets: %+v", snap1[:2])
+	if snap1[0].Snippet != "" || snap1[1].Snippet != "" || snap1[2].Snippet != "" {
+		t.Fatalf("working/idle/done got unexpected snippets: %+v", snap1[:3])
 	}
-	if snap1[2].Snippet != "Allow rm -rf?\n> Yes" ||
-		snap1[3].Snippet != "exit status 1\nbuild failed" ||
-		snap1[4].Snippet != "All 42 tests passed" {
-		t.Fatalf("first 3 snippet states = %+v", snap1[2:5])
+	if snap1[3].Snippet != "Allow rm -rf?\n> Yes" ||
+		snap1[4].Snippet != "exit status 1\nbuild failed" ||
+		snap1[5].Snippet != "Choose option:\n> 1. Proceed" {
+		t.Fatalf("first 3 snippet states = %+v", snap1[3:6])
 	}
-	if snap1[5].Snippet != "" {
-		t.Fatalf("4th tab should be deferred on tick 1, got %q", snap1[5].Snippet)
+	if snap1[6].Snippet != "" {
+		t.Fatalf("4th tab should be deferred on tick 1, got %q", snap1[6].Snippet)
 	}
-	if captures["wrk-1"] != 0 || captures["idl-1"] != 0 || captures["don-2"] != 0 {
+	if captures["wrk-1"] != 0 || captures["idl-1"] != 0 || captures["don-1"] != 0 || captures["err-2"] != 0 {
 		t.Fatalf("unexpected capture counts on tick 1: %+v", captures)
 	}
 
 	// 2. Second poll reuses cached snippets for the first 3 and captures the
-	// deferred 4th tab.
+	// deferred 4th tab; done remains skipped.
 	snap2 := []proto.Agent{
+		{Tab: "don-1", State: "done", Since: "2026-12-10T10:00:30Z"},
 		{Tab: "blk-1", State: "blocked", Kind: "permission", Since: "2026-12-10T10:01:00Z"},
 		{Tab: "err-1", State: "error", Since: "2026-12-10T10:02:00Z"},
-		{Tab: "don-1", State: "done", Since: "2026-12-10T10:03:00Z"},
-		{Tab: "don-2", State: "done", Since: "2026-12-10T10:04:00Z"},
+		{Tab: "blk-2", State: "blocked", Kind: "question", Since: "2026-12-10T10:03:00Z"},
+		{Tab: "err-2", State: "error", Since: "2026-12-10T10:04:00Z"},
 	}
 	obs.attachSnippets(t.Context(), snap2)
-	if snap2[3].Snippet != "Summary line" {
-		t.Fatalf("deferred don-2 snippet on tick 2 = %q, want %q", snap2[3].Snippet, "Summary line")
+	if snap2[0].Snippet != "" || captures["don-1"] != 0 {
+		t.Fatalf("done tab unexpectedly captured on tick 2: snippet=%q captures=%d", snap2[0].Snippet, captures["don-1"])
 	}
-	for _, tab := range []string{"blk-1", "err-1", "don-1", "don-2"} {
+	if snap2[4].Snippet != "panic: nil pointer dereference" {
+		t.Fatalf("deferred err-2 snippet on tick 2 = %q, want %q", snap2[4].Snippet, "panic: nil pointer dereference")
+	}
+	for _, tab := range []string{"blk-1", "err-1", "blk-2", "err-2"} {
 		if captures[tab] != 1 {
 			t.Fatalf("captures[%s] = %d, want 1", tab, captures[tab])
 		}
 	}
 
-	// 3. Changing (state, since) re-captures; leaving snippet state or closing
-	// a tab prunes its cache entry.
+	// 3. Changing (state, since) re-captures; leaving snippet state (including
+	// transitioning to done) or closing a tab prunes its cache entry.
 	snippets["blk-1"] = "New question?"
 	snap3 := []proto.Agent{
 		{Tab: "blk-1", State: "blocked", Kind: "question", Since: "2026-12-10T10:05:00Z"},
-		{Tab: "err-1", State: "working", Since: "2026-12-10T10:06:00Z"},
-		// don-1 and don-2 closed
+		{Tab: "err-1", State: "done", Since: "2026-12-10T10:06:00Z"},
+		// blk-2 and err-2 closed
 	}
 	obs.attachSnippets(t.Context(), snap3)
 	if snap3[0].Snippet != "New question?" || captures["blk-1"] != 2 {
 		t.Fatalf("updated blk-1 = (%q, captures=%d), want (New question?, 2)", snap3[0].Snippet, captures["blk-1"])
+	}
+	if snap3[1].Snippet != "" || captures["err-1"] != 1 {
+		t.Fatalf("err-1 transitioned to done got snippet=%q captures=%d", snap3[1].Snippet, captures["err-1"])
 	}
 	if len(obs.snippetCache) != 1 {
 		t.Fatalf("snippetCache not pruned: %+v", obs.snippetCache)
@@ -1080,7 +1089,7 @@ func TestSealAgentsBlobStripsSnippetsBeforeDroppingAgents(t *testing.T) {
 			Tab:     fmt.Sprintf("tab-%02d", i),
 			Title:   fmt.Sprintf("Agent %02d", i),
 			App:     "claude",
-			State:   "done",
+			State:   "error",
 			Since:   fmt.Sprintf("2026-12-10T10:%02d:00Z", i),
 			Snippet: bigSnippet,
 		}
