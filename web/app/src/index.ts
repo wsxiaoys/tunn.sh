@@ -10,7 +10,9 @@ const APP_CSP =
 
 const MAX_MESSAGE_LENGTH = 4000;
 const MAX_CONTACT_LENGTH = 200;
-const MAX_META_LENGTH = 4000;
+// Sized for a full 1000-event dial-probe Timeline (maxDialRecorderEvents = 1000 in
+// flutter/lib/features/room/domain/dial_recorder.dart, up to ~120 chars/line ≈ 120 KB).
+const MAX_META_LENGTH = 128 * 1024;
 const MAX_SCREENSHOT_COUNT = 4;
 const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB per screenshot
 const MAX_TOTAL_SCREENSHOT_BYTES = 6 * 1024 * 1024; // 6 MiB combined
@@ -20,6 +22,7 @@ const MAX_SHORT_FIELD_LENGTH = 128;
 const MAX_DISCORD_EMBED_TOTAL = 6000;
 const MAX_DISCORD_THREAD_NAME_LENGTH = 100;
 const EMBED_TITLE = "tunn.sh mobile feedback";
+const DIAGNOSTICS_TRUNCATION_MARKER = "… (truncated — full text in diagnostics.txt)";
 
 const ALLOWED_IMAGE_EXT: Record<string, string> = {
   "image/png": "png",
@@ -81,6 +84,21 @@ function truncateField(value: string, maxLen: number): string {
     out += cp;
   }
   return `${out}…`;
+}
+
+function truncateDiagnosticsPreview(value: string, maxLen: number): string {
+  if (maxLen <= 0) return "";
+  if (value.length <= maxLen) return value;
+  if (maxLen < DIAGNOSTICS_TRUNCATION_MARKER.length) {
+    return truncateField(value, maxLen);
+  }
+  const codePoints = Array.from(value);
+  let out = "";
+  for (const cp of codePoints) {
+    if (out.length + cp.length + DIAGNOSTICS_TRUNCATION_MARKER.length > maxLen) break;
+    out += cp;
+  }
+  return `${out}${DIAGNOSTICS_TRUNCATION_MARKER}`;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -280,10 +298,16 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
 
   const fields: DiscordEmbedField[] = [];
   let remainingBudget = MAX_DISCORD_EMBED_TOTAL - EMBED_TITLE.length - message.length;
-  const pushField = (name: string, rawValue: string, maxLen: number, inline: boolean) => {
+  const pushField = (
+    name: string,
+    rawValue: string,
+    maxLen: number,
+    inline: boolean,
+    truncate: (value: string, limit: number) => string = truncateField,
+  ) => {
     const budgetForValue = Math.min(maxLen, remainingBudget - name.length);
     if (budgetForValue < 2) return;
-    const value = truncateField(rawValue, budgetForValue);
+    const value = truncate(rawValue, budgetForValue);
     if (!value) return;
     fields.push({ name, value, inline });
     remainingBudget -= name.length + value.length;
@@ -306,7 +330,13 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     pushField("Contact", contact, MAX_CONTACT_LENGTH, false);
   }
   if (meta.diagnostics) {
-    pushField("Diagnostics", meta.diagnostics, MAX_DISCORD_FIELD_LENGTH, false);
+    pushField(
+      "Diagnostics",
+      meta.diagnostics,
+      MAX_DISCORD_FIELD_LENGTH,
+      false,
+      truncateDiagnosticsPreview,
+    );
   }
 
   const screenshotFilename = (index: number, ext: string): string =>
@@ -343,6 +373,13 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
   }
   if (debugLog) {
     outbound.append(`files[${fileIndex++}]`, debugLog.blob, debugLog.filename);
+  }
+  if (meta.diagnostics) {
+    outbound.append(
+      `files[${fileIndex++}]`,
+      new Blob([meta.diagnostics], { type: "text/plain; charset=utf-8" }),
+      "diagnostics.txt",
+    );
   }
 
   try {

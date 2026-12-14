@@ -35,8 +35,9 @@ Drop compressed WebP screenshots into `public/app/assets/` (e.g. `screen-termina
 
 The Worker relays in-app mobile feedback submissions (message, optional contact,
 redacted diagnostics metadata, and optional screenshot) to a Discord channel via
-an incoming webhook. Configure the webhook URL as a Wrangler secret before
-deploying:
+an incoming webhook. When diagnostics are present, the full Timeline is attached
+as `diagnostics.txt` next to `debug.log` and the embed shows a truncated preview.
+Configure the webhook URL as a Wrangler secret before deploying:
 
 ```sh
 cd web/app

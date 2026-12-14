@@ -99,10 +99,13 @@ describe("POST /app/feedback", () => {
     assert.equal(longContact.status, 400);
 
     const longMeta = await worker.fetch(
-      makeFeedbackRequest({ message: "hi", meta: "m".repeat(4001) }),
+      makeFeedbackRequest({ message: "hi", meta: "m".repeat(128 * 1024 + 1) }),
       makeEnv(),
     );
     assert.equal(longMeta.status, 400);
+    assert.deepEqual(await longMeta.json(), {
+      error: `meta must be at most ${128 * 1024} characters`,
+    });
   });
 
   it("rejects screenshot > 2 MiB with 413 and invalid MIME with 400", async () => {
@@ -159,7 +162,7 @@ describe("POST /app/feedback", () => {
     assert.ok(capturedForm instanceof FormData);
 
     assert.equal(capturedForm.get("thread_name"), null);
-    assert.deepEqual([...capturedForm.keys()].sort(), ["files[0]", "payload_json"]);
+    assert.deepEqual([...capturedForm.keys()].sort(), ["files[0]", "files[1]", "payload_json"]);
 
     const payloadJson = JSON.parse(capturedForm.get("payload_json"));
     assert.equal(typeof payloadJson.thread_name, "string");
@@ -181,12 +184,20 @@ describe("POST /app/feedback", () => {
     assert.equal(fieldsByName.Device, "iPhone16,1");
     assert.equal(fieldsByName.Contact, "@alice");
     assert.equal(fieldsByName.Diagnostics.length, 1024);
-    assert.ok(fieldsByName.Diagnostics.endsWith("…"));
+    assert.ok(
+      fieldsByName.Diagnostics.endsWith("… (truncated — full text in diagnostics.txt)"),
+    );
+    assert.ok(!fieldsByName.Diagnostics.includes("……"));
 
     const uploadedFile = capturedForm.get("files[0]");
     assert.ok(uploadedFile instanceof Blob);
     assert.equal(uploadedFile.name, "screenshot.png");
     assert.equal(uploadedFile.size, pngBytes.length);
+
+    const diagnosticsFile = capturedForm.get("files[1]");
+    assert.ok(diagnosticsFile instanceof Blob);
+    assert.equal(diagnosticsFile.name, "diagnostics.txt");
+    assert.equal(await diagnosticsFile.text(), "d".repeat(1500));
   });
 
   it("returns 502 without leaking webhook URL when Discord fails", async () => {
@@ -224,7 +235,11 @@ describe("POST /app/feedback", () => {
     const resp = await worker.fetch(req, makeEnv());
     assert.equal(resp.status, 200);
     assert.equal(capturedForm.get("thread_name"), null);
-    assert.deepEqual([...capturedForm.keys()].sort(), ["payload_json"]);
+    assert.deepEqual([...capturedForm.keys()].sort(), ["files[0]", "payload_json"]);
+    const diagFile = capturedForm.get("files[0]");
+    assert.ok(diagFile instanceof Blob);
+    assert.equal(diagFile.name, "diagnostics.txt");
+    assert.equal(await diagFile.text(), "x".repeat(2000));
     const payloadJson = JSON.parse(capturedForm.get("payload_json"));
     assert.equal(typeof payloadJson.thread_name, "string");
     assert.ok(
@@ -444,5 +459,165 @@ describe("POST /app/feedback", () => {
       makeEnv(),
     );
     assert.equal(respMime.status, 400);
+  });
+
+  it("attaches full diagnostics.txt verbatim and marks truncated embed preview when > 1024 chars", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const lines = Array.from({ length: 40 }, (_, i) =>
+      `00:00:${String(i).padStart(2, "0")}.000 probe event #${i} detail=${"a".repeat(30)}`,
+    );
+    const lastLine = "00:01:59.999 FINAL_TIMELINE_LINE connected=true";
+    lines.push(lastLine);
+    const fullDiagnostics = lines.join("\n");
+    assert.ok(fullDiagnostics.length > 1024);
+
+    const resp = await worker.fetch(
+      makeFeedbackRequest({
+        message: "Long dial-probe timeline",
+        meta: JSON.stringify({ diagnostics: fullDiagnostics }),
+      }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, 200);
+    assert.deepEqual([...capturedForm.keys()].sort(), ["files[0]", "payload_json"]);
+
+    const payload = JSON.parse(capturedForm.get("payload_json"));
+    const diagField = payload.embeds[0].fields.find((f) => f.name === "Diagnostics");
+    assert.ok(diagField);
+    assert.ok(diagField.value.length <= 1024);
+    assert.ok(diagField.value.endsWith("… (truncated — full text in diagnostics.txt)"));
+    assert.ok(!diagField.value.includes("……"));
+
+    const diagFile = capturedForm.get("files[0]");
+    assert.ok(diagFile instanceof Blob);
+    assert.equal(diagFile.name, "diagnostics.txt");
+    const attachedText = await diagFile.text();
+    assert.equal(attachedText, fullDiagnostics);
+    assert.ok(attachedText.endsWith(lastLine));
+  });
+
+  it("attaches diagnostics.txt without truncation marker when <= 1024 chars", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const shortDiagnostics = "00:00:01.000 probe started\n00:00:02.000 probe done";
+    const resp = await worker.fetch(
+      makeFeedbackRequest({
+        message: "Short diagnostics",
+        meta: JSON.stringify({ diagnostics: shortDiagnostics }),
+      }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, 200);
+    assert.deepEqual([...capturedForm.keys()].sort(), ["files[0]", "payload_json"]);
+
+    const payload = JSON.parse(capturedForm.get("payload_json"));
+    const diagField = payload.embeds[0].fields.find((f) => f.name === "Diagnostics");
+    assert.ok(diagField);
+    assert.equal(diagField.value, shortDiagnostics);
+    assert.ok(!diagField.value.includes("truncated"));
+
+    const diagFile = capturedForm.get("files[0]");
+    assert.ok(diagFile instanceof Blob);
+    assert.equal(diagFile.name, "diagnostics.txt");
+    assert.equal(await diagFile.text(), shortDiagnostics);
+  });
+
+  it("accepts meta payload between 4001 chars and the 128 KiB cap", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const tail = "END_OF_LARGE_TIMELINE";
+    const bigDiagnostics = `${"t".repeat(50 * 1024)}\n${tail}`;
+    const rawMeta = JSON.stringify({ platform: "ios", diagnostics: bigDiagnostics });
+    assert.ok(rawMeta.length > 4000 && rawMeta.length <= 128 * 1024);
+
+    const resp = await worker.fetch(
+      makeFeedbackRequest({ message: "Large timeline", meta: rawMeta }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, 200);
+    const diagFile = capturedForm.get("files[0]");
+    assert.ok(diagFile instanceof Blob);
+    assert.equal(diagFile.name, "diagnostics.txt");
+    const text = await diagFile.text();
+    assert.equal(text, bigDiagnostics);
+    assert.ok(text.endsWith(tail));
+  });
+
+  it("orders screenshots, debug.log, and diagnostics.txt with stable indexes and embed image", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1])], "shot.png", {
+      type: "image/png",
+    });
+    const logFile = new File(["engine log line\n"], "debug.log", { type: "text/plain" });
+    const diagText = "timeline line 1\ntimeline line 2";
+
+    const resp = await worker.fetch(
+      makeFeedbackRequest({
+        message: "All attachments",
+        screenshot: png,
+        log: logFile,
+        meta: JSON.stringify({ diagnostics: diagText }),
+      }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, 200);
+    assert.deepEqual(
+      [...capturedForm.keys()].sort(),
+      ["files[0]", "files[1]", "files[2]", "payload_json"],
+    );
+
+    const payload = JSON.parse(capturedForm.get("payload_json"));
+    assert.deepEqual(payload.embeds[0].image, { url: "attachment://screenshot.png" });
+
+    assert.equal(capturedForm.get("files[0]").name, "screenshot.png");
+    assert.equal(capturedForm.get("files[1]").name, "debug.log");
+    assert.equal(capturedForm.get("files[2]").name, "diagnostics.txt");
+    assert.equal(await capturedForm.get("files[2]").text(), diagText);
+  });
+
+  it("does not attach diagnostics.txt when diagnostics is absent or empty", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    for (const meta of [
+      undefined,
+      JSON.stringify({ platform: "ios" }),
+      JSON.stringify({ platform: "ios", diagnostics: "" }),
+      JSON.stringify({ platform: "ios", diagnostics: "   \n\t  " }),
+    ]) {
+      const resp = await worker.fetch(
+        makeFeedbackRequest({ message: "no diag", meta }),
+        makeEnv(),
+      );
+      assert.equal(resp.status, 200);
+      assert.deepEqual([...capturedForm.keys()].sort(), ["payload_json"]);
+      const payload = JSON.parse(capturedForm.get("payload_json"));
+      const fields = payload.embeds[0].fields || [];
+      assert.equal(
+        fields.find((f) => f.name === "Diagnostics"),
+        undefined,
+      );
+    }
   });
 });
