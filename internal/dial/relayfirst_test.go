@@ -675,3 +675,126 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 		})
 	}
 }
+
+// TestRelayFirstCarryoverConeCallerSymmetricNode drives the Relay-First race
+// with p.wan == false (a symmetric node that advertises no WAN srflx), a caller
+// srflx present (cone caller), and a reverse PunchPing delivered AFTER the
+// relay winner has settled. The carryover watcher must stay alive and deliver
+// the direct-wan winner on carry; when no reverse PunchPing arrives, carry must
+// still close cleanly once CarryoverTimeout elapses.
+func TestRelayFirstCarryoverConeCallerSymmetricNode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reverse_punch_after_relay_win", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		key := testHostKey(t)
+		tok := "prflx-cone-caller-sym-node-tok"
+		node := startTestNode(t, key, tok, echoBackend)
+		defer node.sim.close()
+
+		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+		r := newPeerRelayRunner(t, Config{
+			Target:           "node.tunn",
+			HeadStart:        10 * time.Millisecond,
+			WanWindow:        300 * time.Millisecond,
+			CarryoverTimeout: 2 * time.Second,
+			startRelayFn: func(_ context.Context, ch chan<- *winner) {
+				ch <- &winner{kind: "relay", rw: nopDuplex{}}
+			},
+		}, tr)
+		r.token = tok
+		r.resumeMode = true
+
+		pub, err := parseHostKey(node.hostKeyLine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.tlsx = pinTLSDirect(pub, tok, 0)
+
+		callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
+		r.srflx = &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
+
+		// Symmetric node: p.wan == false and no WAN candidates advertised.
+		p := peer{
+			hostPub: pub,
+			wan:     false,
+			resume:  true,
+		}
+
+		w, carry, err := r.relayFirstRace(ctx, p)
+		if err != nil {
+			t.Fatalf("relayFirstRace: %v", err)
+		}
+		defer w.rw.Close()
+		if w.kind != "relay" {
+			t.Fatalf("initial winner = %q, want relay", w.kind)
+		}
+		if carry == nil {
+			t.Fatal("carry channel is nil; cone caller with srflx must keep carryover alive for reverse PunchPing")
+		}
+
+		// Deliver the node's reverse PunchPing AFTER the relay winner settled.
+		pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
+		sendPingAndWaitPong(t, node.sim, pingTarget, tok)
+
+		select {
+		case cw, ok := <-carry:
+			if !ok || cw == nil {
+				t.Fatalf("carry closed without reverse-punch winner (ok=%v)", ok)
+			}
+			defer cw.rw.Close()
+			if cw.kind != "direct-wan" {
+				t.Fatalf("carry winner kind = %q, want direct-wan", cw.kind)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for reverse-punch carryover winner")
+		}
+	})
+
+	t.Run("no_reverse_punch_closes_on_timeout", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		key := testHostKey(t)
+		pub := key.Public().(ed25519.PublicKey)
+		tok := "prflx-cone-caller-timeout-tok"
+
+		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+		r := newPeerRelayRunner(t, Config{
+			Target:           "node.tunn",
+			HeadStart:        10 * time.Millisecond,
+			CarryoverTimeout: 100 * time.Millisecond,
+			startRelayFn: func(_ context.Context, ch chan<- *winner) {
+				ch <- &winner{kind: "relay", rw: nopDuplex{}}
+			},
+		}, tr)
+		r.token = tok
+		r.resumeMode = true
+		r.tlsx = pinTLSDirect(pub, tok, 0)
+
+		callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
+		r.srflx = &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
+
+		w, carry, err := r.relayFirstRace(ctx, peer{hostPub: pub, wan: false, resume: true})
+		if err != nil {
+			t.Fatalf("relayFirstRace: %v", err)
+		}
+		defer w.rw.Close()
+		if carry == nil {
+			t.Fatal("carry channel is nil")
+		}
+
+		select {
+		case cw, ok := <-carry:
+			if ok || cw != nil {
+				t.Fatalf("carry yielded (%+v, ok=%v), want closed channel after timeout", cw, ok)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("carry did not close after CarryoverTimeout when no reverse PunchPing arrived")
+		}
+	})
+}

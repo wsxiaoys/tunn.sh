@@ -218,11 +218,98 @@ func TestRouteWANNodeSymmetric(t *testing.T) {
 	t.Parallel()
 	tr := &fakePingTransport{}
 	p := newTestPinger(t, tr)
-	got := p.routeWAN(context.Background(), &proto.Candidate{Type: "srflx"}, stun.NATCone, proto.ResolveInfo{NAT: stun.NATSymmetric})
+	// A non-cone caller (e.g. NATUnknown) against a symmetric node still skips
+	// with "node symmetric NAT" because reverse punching requires a cone caller.
+	got := p.routeWAN(context.Background(), &proto.Candidate{Type: "srflx"}, stun.NATUnknown, proto.ResolveInfo{NAT: stun.NATSymmetric})
 	if got.res.Status != StatusSkipped || got.res.Detail != "node symmetric NAT" {
 		t.Fatalf("routeWAN = %+v; want skipped node symmetric NAT", got.res)
 	}
 }
+
+// TestRouteWANConeCallerSymmetricNodeReversePunch proves the pinger observes a
+// reverse PunchPing's source address on its shared punchWaiter and dials that
+// prflx endpoint when a cone caller pings a symmetric node advertising no srflx,
+// whether the reverse PunchPing arrives before or after PunchResp.
+func TestRouteWANConeCallerSymmetricNodeReversePunch(t *testing.T) {
+	t.Parallel()
+	for _, afterResp := range []bool{false, true} {
+		name := "ping_before_resp"
+		if afterResp {
+			name = "ping_after_resp"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			key := testHostKey(t)
+			node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
+			var tr RelayTransport
+			if !afterResp {
+				tr = &wakeNodeTransport{
+					hostKey: node.hostKeyLine,
+					// Symmetric node advertises no WAN/srflx candidates at all.
+					cands:  nil,
+					nodeTr: node.sim.tr,
+				}
+			} else {
+				tr = &delayedReversePunchTransport{
+					hostKey: node.hostKeyLine,
+					nodeTr:  node.sim.tr,
+					delay:   30 * time.Millisecond,
+				}
+			}
+			p := newTestPinger(t, tr)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
+			srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
+			info := proto.ResolveInfo{NAT: stun.NATSymmetric, HostKey: node.hostKeyLine}
+
+			a := p.routeWAN(ctx, srflx, stun.NATCone, info)
+			if a.live == nil {
+				t.Fatalf("routeWAN = %+v; want connected session via reverse PunchPing prflx", a.res)
+			}
+			got := p.measure(a)
+			if got.Status != StatusOK || got.Count != 1 {
+				t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
+			}
+			if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
+				t.Fatalf("routeWAN detail = %q; want %q", a.detail, want)
+			}
+		})
+	}
+}
+
+// delayedReversePunchTransport answers PunchReq immediately with no WAN
+// candidates, then sends the node's reverse PunchPing after delay so
+// routeDirectReady observes the prflx source address after PunchResp.
+type delayedReversePunchTransport struct {
+	hostKey string
+	nodeTr  *quic.Transport
+	delay   time.Duration
+}
+
+func (t *delayedReversePunchTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return delayedReversePunch{t: t}, nil
+}
+func (t *delayedReversePunchTransport) DialRelay(context.Context) (duplex, error) {
+	return nil, errors.New("unused")
+}
+func (t *delayedReversePunchTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "unused"}, nil
+}
+
+type delayedReversePunch struct{ t *delayedReversePunchTransport }
+
+func (p delayedReversePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	cands := append([]proto.Candidate(nil), req.Candidates...)
+	tok := req.Token
+	go func() {
+		time.Sleep(p.t.delay)
+		sprayNodePunchPing(p.t.nodeTr, tok, cands)
+	}()
+	return proto.PunchResp{OK: true, HostKey: p.t.hostKey}, nil
+}
+func (p delayedReversePunch) Close() error { return nil }
 
 func TestRouteWANNoNodeSrflx(t *testing.T) {
 	t.Parallel()
@@ -724,12 +811,7 @@ func (t *wakeNodeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayR
 type wakePunch struct{ t *wakeNodeTransport }
 
 func (p *wakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, req.Token)
-	for _, c := range req.Candidates {
-		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
-			_, _ = p.t.nodeTr.WriteTo(pkt, a)
-		}
-	}
+	sprayNodePunchPing(p.t.nodeTr, req.Token, req.Candidates)
 	if p.t.respGate != nil {
 		<-p.t.respGate
 	}
@@ -737,6 +819,22 @@ func (p *wakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 	return proto.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
 }
 func (p *wakePunch) Close() error { return nil }
+
+// sprayNodePunchPing writes a node PunchPing to each caller candidate several
+// times, so a single dropped loopback datagram under -race/parallel load cannot
+// lose the reverse punch. A real node retransmits its probes; the caller's
+// launched set dedupes the repeated prflx source address.
+func sprayNodePunchPing(tr *quic.Transport, tok string, cands []proto.Candidate) {
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, tok)
+	for i := 0; i < 5; i++ {
+		for _, c := range cands {
+			if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
+				_, _ = tr.WriteTo(pkt, a)
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
 
 // TestRouteWANPunchPingBeatsDelayedPunchResp proves routeWAN dials the node's
 // known srflx candidates on the direct PunchPing, before the relay's PunchResp

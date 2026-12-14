@@ -165,13 +165,15 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	wanPunch := filterHairpinCandidates(wanPunchCandidates(cands), r.srflx, r.noHairpin.Load())
 	wanUsable := p.wan && len(wanPunch) > 0
 	wantWan := wanUsable || len(wanDirect) > 0
+	wantReversePunch := (r.srflx != nil || r.srflx6 != nil) && punchCh != nil && tlsx != nil
+	wantCarry := wantWan || wantReversePunch
 
 	var (
 		dt      *directTracker
 		handoff bool
 	)
 	if opts.relayFirst {
-		dt = newDirectTracker(ctx, r.carryoverTimeout(), wantWan)
+		dt = newDirectTracker(ctx, r.carryoverTimeout(), wantCarry)
 		defer func() {
 			if !handoff {
 				dt.cancel()
@@ -210,7 +212,9 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			if len(fresh) > 0 && dt.tryAdd() {
 				go func() {
 					defer dt.finish()
-					r.directTrack(dt.ctx, fresh, token, tlsx, run, ch, dt.carry, &dt.carrySent)
+					if r.directTrack(dt.ctx, fresh, token, tlsx, run, ch, dt.carry, &dt.carrySent) {
+						dt.cancel()
+					}
 				}()
 			}
 		} else {
@@ -223,30 +227,40 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 
 	// Dynamically dial peer-reflexive (prflx) addresses observed from incoming
 	// node PunchPings that were not already launched as static candidates. In
-	// Relay-First mode with wantWan, watchPunch stays active for directCtx
-	// (including carryover) until directCtx or dt.done closes.
-	if dt != nil && wantWan && punchCh != nil {
+	// Relay-First mode with wantCarry (either static WAN candidates or a caller
+	// srflx that can draw a reverse punch from a symmetric node), watchPunch
+	// stays active for directCtx (including carryover) until directCtx or
+	// dt.done closes.
+	if dt != nil && wantCarry && punchCh != nil {
 		reserve := func() (func(), bool) {
 			if !dt.tryAdd() {
 				return nil, false
 			}
 			return dt.finish, true
 		}
-		go r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, tlsx != nil, reserve, func(ap netip.AddrPort, cand proto.Candidate, kind string) bool {
-			r.dbg("prflx punch from %s -> dialing (%s, relay-first)", ap, kind)
-			go func() {
+		holdReverse := wantReversePunch && dt.tryAdd()
+		go func() {
+			if holdReverse {
 				defer dt.finish()
-				actx, acancel := context.WithTimeout(dt.ctx, candidateDialTimeout)
-				defer acancel()
-				w, err := r.dialWinner(actx, cand, kind, token, tlsx, nil, false)
-				if err != nil {
-					r.dbg("probe prflx %s: %v", cand.Host, err)
-					return
-				}
-				r.deliverDirectWinner(dt.ctx, w, run, ch, dt.carry, &dt.carrySent)
-			}()
-			return true
-		})
+			}
+			r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, tlsx != nil, reserve, func(ap netip.AddrPort, cand proto.Candidate, kind string) bool {
+				r.dbg("prflx punch from %s -> dialing (%s, relay-first)", ap, kind)
+				go func() {
+					defer dt.finish()
+					actx, acancel := context.WithTimeout(dt.ctx, candidateDialTimeout)
+					defer acancel()
+					w, err := r.dialWinner(actx, cand, kind, token, tlsx, nil, false)
+					if err != nil {
+						r.dbg("probe prflx %s: %v", cand.Host, err)
+						return
+					}
+					if r.deliverDirectWinner(dt.ctx, w, run, ch, dt.carry, &dt.carrySent) {
+						dt.cancel()
+					}
+				}()
+				return true
+			})
+		}()
 	} else {
 		defer unwatchPunch()
 		if punchCh != nil && tlsx != nil {
@@ -342,10 +356,11 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			}
 		}
 		run.abortLosers(w)
-		if dt != nil && wantWan && (w.kind == "relay" || w.kind == "peer-relay") {
-			// Keep the in-flight direct track alive for the carryover swap: a
-			// peer relay can be upgraded straight to a settled direct-wan path
-			// without waiting out the upgrade loop, exactly like the relay.
+		if dt != nil && wantCarry && (w.kind == "relay" || w.kind == "peer-relay") {
+			// Keep the in-flight direct track (and/or reverse-punch prflx
+			// watcher) alive for the carryover swap: a peer relay can be
+			// upgraded straight to a settled direct-wan path without waiting
+			// out the upgrade loop, exactly like the relay.
 			handoff = true
 			return w, dt.carry, nil
 		}
@@ -356,7 +371,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	case w := <-ch:
 		return settleWinner(w)
 	case <-cnt.done:
-		if dt != nil && wantWan {
+		if dt != nil && wantCarry {
 			// All LAN + relay attempts finished without winning. While Track B
 			// (direct-wan) is still running, wait for it to either win on ch or
 			// finish on dt.done before declaring no path.

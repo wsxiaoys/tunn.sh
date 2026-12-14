@@ -68,7 +68,7 @@ type directTracker struct {
 	carrySent atomic.Bool
 }
 
-func newDirectTracker(parent context.Context, timeout time.Duration, wantWan bool) *directTracker {
+func newDirectTracker(parent context.Context, timeout time.Duration, wantCarry bool) *directTracker {
 	dctx, cancel := context.WithTimeout(parent, timeout)
 	dt := &directTracker{
 		ctx:    dctx,
@@ -76,9 +76,10 @@ func newDirectTracker(parent context.Context, timeout time.Duration, wantWan boo
 		done:   make(chan struct{}),
 		carry:  make(chan *winner, 1),
 	}
-	if !wantWan {
-		// No WAN path is possible: there is nothing to carry over, so a closed
-		// carry tells pipeResume to use the upgrade loop's own schedule.
+	if !wantCarry {
+		// Neither a static WAN path nor a reverse-punch prflx path is possible:
+		// there is nothing to carry over, so a closed carry tells pipeResume to
+		// use the upgrade loop's own schedule.
 		dt.closed = true
 		close(dt.carry)
 		close(dt.done)
@@ -168,7 +169,9 @@ func (r *runner) escalateRelayFirst(
 		}
 		go func() {
 			defer dt.finish()
-			r.directTrack(dt.ctx, fresh, token, tlsx, run, ch, dt.carry, &dt.carrySent)
+			if r.directTrack(dt.ctx, fresh, token, tlsx, run, ch, dt.carry, &dt.carrySent) {
+				dt.cancel()
+			}
 		}()
 	}
 	if !peerRelay {
@@ -217,10 +220,10 @@ func (r *runner) escalateRelayFirst(
 // completed QUIC handshake and a real 1-RTT sample for acceptUpgrade, avoiding
 // 0-RTT false-win swaps and rejected-0-RTT stalls. It also never touches
 // the race counter because it may outlive relayFirstRace after a relay win.
-func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) {
+func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) bool {
 	cands = orderCandidates(cands)
 	if len(cands) == 0 {
-		return
+		return false
 	}
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -266,15 +269,19 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 		_ = w.rw.Close()
 	}
 	if first == nil {
-		return
+		return false
 	}
-	r.deliverDirectWinner(ctx, first, run, ch, carry, carrySent)
+	return r.deliverDirectWinner(ctx, first, run, ch, carry, carrySent)
 }
 
 // deliverDirectWinner claims the session race on ch for a settled direct
 // winner or, when a relay or peer-relay already won, publishes it on carry for
-// the carryover swap. Any losing, late, or superseded winner is closed.
-func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) {
+// the carryover swap. Any losing, late, or superseded winner is closed. It
+// returns true only when THIS call actually placed the winner on carry, so the
+// caller can cancel the carryover tracker at the exact moment the winner is
+// buffered — never from a losing or empty sibling track, whose premature cancel
+// could make a winner lose its send to a ready ctx.Done and close carry empty.
+func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) bool {
 	// If this race was already aborted without a winner, or superseded by a
 	// later race (e.g. after a session reconnect), refuse to claim run.chosen
 	// or publish a carryover winner onto the session-long carry channel.
@@ -283,7 +290,7 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 	if r.curRun.Load() != run || (run.aborted && cur == nil) {
 		run.mu.Unlock()
 		_ = first.rw.Close()
-		return
+		return false
 	}
 	won := run.chosen.CompareAndSwap(nil, first)
 	if !won {
@@ -293,7 +300,7 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 	if won {
 		if ctx.Err() != nil {
 			_ = first.rw.Close()
-			return
+			return false
 		}
 		// The direct path won the session race before the relay settled.
 		select {
@@ -301,23 +308,27 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 		case <-ctx.Done():
 			_ = first.rw.Close()
 		}
-		return
+		return false
 	}
 	// Only relay / peer-relay wins consume carry; a direct LAN win or ended
 	// ctx means nobody reads carry, so close first.rw instead of leaking it.
 	if cur != nil && cur.kind != "relay" && cur.kind != "peer-relay" || ctx.Err() != nil {
 		_ = first.rw.Close()
-		return
+		return false
 	}
 	// The relay (or a peer-relay) already won: publish the settled winner so the
 	// live session can be handed over to it (at most one winner across tracks).
+	// The CAS-winner is the sole sender, so it alone may signal the tracker
+	// (via the returned true) once the winner is buffered.
 	if carrySent != nil && !carrySent.CompareAndSwap(false, true) {
 		_ = first.rw.Close()
-		return
+		return false
 	}
 	select {
 	case carry <- first:
+		return true
 	case <-ctx.Done():
 		_ = first.rw.Close()
+		return false
 	}
 }
