@@ -108,6 +108,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	r.token = newToken()
 	r.earlyW = nil
 	r.curRun.Store(nil)
+	r.parkedRoute.Store(nil)
 	defer r.clearPendingPunch()
 	p, err := r.learn(ctx)
 	if err != nil {

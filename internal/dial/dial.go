@@ -356,7 +356,7 @@ func Run(ctx context.Context, cfg Config) error {
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, routeKind, pathTier, portHops,
 //     rebindNeeded, roamEpoch, udpBoundEpoch, peerRelayProbedEpoch, detachAt,
-//     curRun, no0RTT, noHairpin.
+//     curRun, no0RTT, noHairpin, linkDown.
 type runner struct {
 	cfg       Config
 	transport RelayTransport
@@ -433,6 +433,11 @@ type runner struct {
 	// parkedRoute is the resume-redial winner whose Config.OnRoute publication
 	// is held back until the link is back up (parkRoute / flushParkedRoute).
 	parkedRoute atomic.Pointer[winner]
+	// linkDown is true while the resume link is down (OnTransport(false) seen
+	// and the link not yet back up). A candidate route won during a redial —
+	// the race's settled winner or a 0-RTT early winner's late RTT report — is
+	// parked instead of published while this is true. See runner.reportOrPark.
+	linkDown atomic.Bool
 	// upgradeKick wakes the background upgrade loop immediately (buffered 1)
 	// when the live path falls back to a slower tier, so the re-probe does not
 	// wait out the loop's current backoff or cooldown. Nil when no loop is

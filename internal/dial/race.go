@@ -427,10 +427,31 @@ func (r *runner) publishRoute(w *winner) {
 // parkRoute records a resume-redial winner's route KIND immediately — engine
 // logic reads currentRouteKind back — but defers the Config.OnRoute publication
 // until the transport is attached, so a consumer never sees the route change
-// while the link is still down. flushParkedRoute publishes it on link-up.
+// while the link is still down. A 0-RTT early winner's RTT-refined report also
+// parks here (via reportOrPark) while the link is down. flushParkedRoute
+// publishes it on link-up.
 func (r *runner) parkRoute(w *winner) {
 	r.setRouteKind(w.kind)
 	r.parkedRoute.Store(w)
+}
+
+// reportOrPark publishes a settled route immediately when the link is up, or
+// parks it (deferring Config.OnRoute) while the link is down. It exists for the
+// 0-RTT early winner, whose real-RTT report fires from a goroutine on
+// HandshakeComplete — strictly before the REATTACH-driven link-up — so on a
+// redial it must not surface the route while the link is down. The link state is
+// re-checked after parking to close the race with a concurrent link-up: if the
+// link came up between the check and the park, the parked route is flushed now.
+// Cold start (link down not set) publishes immediately, unchanged.
+func (r *runner) reportOrPark(w *winner) {
+	if !r.linkDown.Load() {
+		r.reportRoute(w)
+		return
+	}
+	r.parkRoute(w)
+	if !r.linkDown.Load() {
+		r.flushParkedRoute()
+	}
 }
 
 // flushParkedRoute publishes any route parked by a resume redial, once the link

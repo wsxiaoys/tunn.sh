@@ -162,6 +162,8 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			} else {
 				r.detachAt.CompareAndSwap(0, time.Now().UnixNano())
 				r.cancelUpgradeProbe()
+				r.linkDown.Store(true)
+				r.parkedRoute.Store(nil)
 			}
 			if onLink != nil {
 				linkMu.Lock()
@@ -185,6 +187,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 				linkMu.Unlock()
 			}
 			if up && rctx.Err() == nil {
+				r.linkDown.Store(false)
 				r.flushParkedRoute()
 			}
 		}
