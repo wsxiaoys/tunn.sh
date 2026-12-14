@@ -154,6 +154,12 @@ another independent review pass. Repeat until the review comes back clean with
 no blocking findings — never report the PR ready or merge with unresolved review
 issues. Skip only for trivial doc or one-line edits.
 
+**Paired Paths checklist** — whenever a change touches one side of a paired path, check whether the other side should share the logic or stay in sync:
+- `dial` ↔ `ping` (`internal/dial` live dial vs `tunn ping` probes)
+- `dialcli` ↔ `RelayClient` (`internal/dialcli` desktop SSH vs embedded relay client)
+- `dial` ↔ `node` (caller vs node candidate/STUN/punch/transport assumptions)
+- `iOS Swift` ↔ `Android Kotlin` (mobile platform integrations & lifecycle)
+
 ### Cross-stack QA (`qaharness`) decision
 
 Explicitly judge whether `e2e/qaharness` applies, and record the decision (pass

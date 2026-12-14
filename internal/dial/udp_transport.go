@@ -479,13 +479,6 @@ func (u *udpTransport) readNonQUIC(ctx context.Context, tr *quic.Transport, stun
 	}
 }
 
-func (u *udpTransport) hasPublicIPv6() bool {
-	if u.hasPublicV6 != nil {
-		return u.hasPublicV6()
-	}
-	return netiface.HasPublicIPv6(netiface.List())
-}
-
 // hasRoutedPublicIPv6 reports whether the host has a public IPv6 address on its
 // default-route interface, i.e. a global destination over IPv6 has a route.
 func (u *udpTransport) hasRoutedPublicIPv6() bool {
@@ -574,16 +567,16 @@ func disabledStun(s string) bool { return s == "" || s == "off" }
 // mapping on u so callerCandidates can advertise the stride pair.
 func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secondaries []string, timeout, v6Grace time.Duration) (stun.DualNATResult, *proto.Candidate, *proto.Candidate, error) {
 	u.setSrflxAlt(nil)
-	v4Legs, v6s, err := stun.ResolveDual(ctx, primary, secondaries, u.hasPublicIPv6())
-	if err != nil {
-		return stun.DualNATResult{}, nil, nil, fmt.Errorf("%w: %w", errStunResolve, err)
-	}
 	stunPC := u.stunChanConn()
 	if stunPC == nil {
 		return stun.DualNATResult{}, nil, nil, errors.New("no STUN transport")
 	}
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	v4Legs, v6s, err := stun.ResolveDual(sctx, primary, secondaries, u.hasRoutedPublicIPv6())
+	if err != nil {
+		return stun.DualNATResult{}, nil, nil, fmt.Errorf("%w: %w", errStunResolve, err)
+	}
 	dual, err := stun.DetectNATDual(sctx, stunPC, v4Legs, v6s, v6Grace)
 	if err != nil {
 		return stun.DualNATResult{}, nil, nil, err
@@ -597,15 +590,15 @@ func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secon
 // fails, or the probe times out.
 func (u *udpTransport) detectSTUNV6(ctx context.Context, primary string, secondaries []string, timeout time.Duration) *proto.Candidate {
 	stunPC := u.stunChanConn()
-	if !u.hasPublicIPv6() || stunPC == nil {
-		return nil
-	}
-	v6addr := stun.ResolveV6(primary, secondaries)
-	if v6addr == nil {
+	if !u.hasRoutedPublicIPv6() || stunPC == nil {
 		return nil
 	}
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	v6addr := stun.ResolveV6(sctx, primary, secondaries)
+	if v6addr == nil {
+		return nil
+	}
 	res, err := stun.DetectNATDual(sctx, stunPC, nil, v6addr, 0)
 	if err != nil {
 		return nil

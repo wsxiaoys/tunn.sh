@@ -81,9 +81,9 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 // routeWAN connects the node's WAN side through a UDP hole punch. A node behind
 // a symmetric NAT advertises no srflx candidates, so there is nothing to punch
 // toward directly and the route reports why rather than burning a window on it —
-// EXCEPT when the caller is cone and presented its own srflx: the node can reach
-// that srflx and open the path from its side, so the reverse punch is attempted
-// (see reversePunchUsable). A symmetric caller can still
+// EXCEPT when the caller is non-symmetric and presented its own srflx (IPv4 or
+// IPv6): the node can reach that srflx and open the path from its side, so the
+// reverse punch is attempted (see reversePunchUsable). A symmetric caller can still
 // reach a cone node: it omits its per-destination srflx, sprays probes at the
 // node's srflx, and relies on the node's handleProbe pong to the observed source
 // to open the path and trigger the dial. That works only when the node's NAT does
@@ -102,7 +102,7 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerClass string, info proto.ResolveInfo) routeAttempt {
 	r := RouteResult{Route: RouteWAN}
 	ipv4PunchUsable := info.NAT != stun.NATSymmetric && (srflx != nil || callerClass == stun.NATSymmetric)
-	reversePunchUsable := info.NAT == stun.NATSymmetric && callerClass == stun.NATCone && srflx != nil
+	reversePunchUsable := info.NAT == stun.NATSymmetric && canReversePunch(callerClass, srflx, p.srflx6)
 	selectWAN := func(cands []proto.Candidate) []proto.Candidate {
 		return p.prepareWANCandidates(ctx, cands, ipv4PunchUsable, srflx, false)
 	}

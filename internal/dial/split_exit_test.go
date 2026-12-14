@@ -38,8 +38,8 @@ func TestRouteWANAllowsSplitExit(t *testing.T) {
 	p := newTestPinger(t, &fakePingTransport{})
 	srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 42000}
 
-	// Node with NATSymmetric skips immediately with "node symmetric NAT".
-	sym := p.routeWAN(context.Background(), srflx, stun.NATSplitExit, proto.ResolveInfo{
+	// Node with NATSymmetric and no caller srflx skips immediately with "node symmetric NAT".
+	sym := p.routeWAN(context.Background(), nil, stun.NATSplitExit, proto.ResolveInfo{
 		NAT:        stun.NATSymmetric,
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.20", Port: 43000}},
 	})

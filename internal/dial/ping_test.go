@@ -218,13 +218,126 @@ func TestRouteWANNodeSymmetric(t *testing.T) {
 	t.Parallel()
 	tr := &fakePingTransport{}
 	p := newTestPinger(t, tr)
-	// A non-cone caller (e.g. NATUnknown) against a symmetric node still skips
-	// with "node symmetric NAT" because reverse punching requires a cone caller.
-	got := p.routeWAN(context.Background(), &proto.Candidate{Type: "srflx"}, stun.NATUnknown, proto.ResolveInfo{NAT: stun.NATSymmetric})
+	// Without any caller srflx (IPv4 or IPv6), a symmetric node cannot be
+	// reverse-punched and skips with "node symmetric NAT".
+	got := p.routeWAN(context.Background(), nil, stun.NATUnknown, proto.ResolveInfo{NAT: stun.NATSymmetric})
 	if got.res.Status != StatusSkipped || got.res.Detail != "node symmetric NAT" {
-		t.Fatalf("routeWAN = %+v; want skipped node symmetric NAT", got.res)
+		t.Fatalf("routeWAN (no srflx) = %+v; want skipped node symmetric NAT", got.res)
+	}
+	// A symmetric caller against a symmetric node skips with "node symmetric
+	// NAT" even if srflx or srflx6 is set.
+	p.srflx6 = &proto.Candidate{Type: "srflx", Host: "2001:db8::99", Port: 50000}
+	got = p.routeWAN(context.Background(), &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 42000}, stun.NATSymmetric, proto.ResolveInfo{NAT: stun.NATSymmetric})
+	if got.res.Status != StatusSkipped || got.res.Detail != "node symmetric NAT" {
+		t.Fatalf("routeWAN (symmetric caller) = %+v; want skipped node symmetric NAT", got.res)
 	}
 }
+
+// TestRouteWANReversePunchNonConeAndIPv6Only proves routeWAN attempts reverse
+// punching against a symmetric node for non-symmetric callers with NATUnknown
+// (IPv4 srflx) or IPv6-only srflx6 (srflx == nil), matching live dial.
+func TestRouteWANReversePunchNonConeAndIPv6Only(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		callerClass string
+		useV4       bool
+		useV6       bool
+	}{
+		{name: "unknown_with_srflx", callerClass: stun.NATUnknown, useV4: true},
+		{name: "ipv6_only_srflx6", callerClass: stun.NATUnknown, useV6: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key := testHostKey(t)
+			node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
+			candsCh := make(chan []proto.Candidate, 1)
+			tr := &wakeNodeTransport{
+				hostKey: node.hostKeyLine,
+				cands:   nil,
+				nodeTr:  node.sim.tr,
+			}
+			p := newTestPinger(t, tr)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
+			var srflx *proto.Candidate
+			if tc.useV4 {
+				srflx = &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
+			}
+			if tc.useV6 {
+				p.srflx6 = &proto.Candidate{Type: "srflx", Host: "2001:db8::99", Port: callerAddr.Port}
+				// Wrap transport to verify srflx6 is advertised while spraying
+				// the loopback caller address so the test does not depend on
+				// host IPv6 loopback availability.
+				p.transport = &reversePunchCallbackTransport{
+					hostKey: node.hostKeyLine,
+					onPunch: func(req proto.PunchReq) {
+						candsCh <- append([]proto.Candidate(nil), req.Candidates...)
+						sprayNodePunchPing(node.sim.tr, req.Token, []proto.Candidate{
+							{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port},
+						})
+					},
+				}
+			}
+			info := proto.ResolveInfo{NAT: stun.NATSymmetric, HostKey: node.hostKeyLine}
+
+			a := p.routeWAN(ctx, srflx, tc.callerClass, info)
+			if a.live == nil {
+				t.Fatalf("routeWAN = %+v; want connected session via reverse PunchPing prflx", a.res)
+			}
+			got := p.measure(a)
+			if got.Status != StatusOK || got.Count != 1 {
+				t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
+			}
+			if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
+				t.Fatalf("routeWAN detail = %q; want %q", a.detail, want)
+			}
+			if tc.useV6 {
+				gotCands := <-candsCh
+				foundV6 := false
+				for _, c := range gotCands {
+					if c == *p.srflx6 {
+						foundV6 = true
+						break
+					}
+				}
+				if !foundV6 {
+					t.Fatalf("PunchReq candidates %+v did not include srflx6 %+v", gotCands, *p.srflx6)
+				}
+			}
+		})
+	}
+}
+
+type reversePunchCallbackTransport struct {
+	hostKey string
+	onPunch func(proto.PunchReq)
+}
+
+func (t *reversePunchCallbackTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return reversePunchCallback{t: t}, nil
+}
+func (t *reversePunchCallbackTransport) DialRelay(context.Context) (duplex, error) {
+	return nil, errors.New("unused")
+}
+func (t *reversePunchCallbackTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "unused"}, nil
+}
+
+type reversePunchCallback struct {
+	t *reversePunchCallbackTransport
+}
+
+func (p reversePunchCallback) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	if p.t.onPunch != nil {
+		go p.t.onPunch(req)
+	}
+	return proto.PunchResp{OK: true, HostKey: p.t.hostKey}, nil
+}
+func (p reversePunchCallback) Close() error { return nil }
 
 // TestRouteWANConeCallerSymmetricNodeReversePunch proves the pinger observes a
 // reverse PunchPing's source address on its shared punchWaiter and dials that

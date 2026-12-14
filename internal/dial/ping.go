@@ -92,7 +92,7 @@ type PingConfig struct {
 	Transport RelayTransport
 	// newSocket overrides the caller's UDP socket (a test seam).
 	newSocket func() (net.PacketConn, error)
-	// hasPublicV6 overrides netiface.HasPublicIPv6(netiface.List()) (a test seam).
+	// hasPublicV6 overrides netiface.HasRoutedPublicIPv6(netiface.List()) (a test seam).
 	hasPublicV6 func() bool
 	// hasLocalV6 overrides local IPv6 availability for ULA/link-local candidate filtering (a test seam).
 	hasLocalV6 func() bool

@@ -181,10 +181,10 @@ func IsPublic(ip netip.Addr) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !cgNat(ip) && !benchmarkRange(ip)
 }
 
-// HasPublicIPv6 reports whether addrs contains at least one globally routable
+// hasPublicIPv6 reports whether addrs contains at least one globally routable
 // public unicast IPv6 address (excluding ULA, link-local, loopback, and
 // 4-in-6 mapped IPv4 addresses).
-func HasPublicIPv6(addrs []Addr) bool {
+func hasPublicIPv6(addrs []Addr) bool {
 	for _, a := range addrs {
 		ip := a.IP.Unmap()
 		if ip.Is6() && IsPublic(ip) {
@@ -198,7 +198,7 @@ func HasPublicIPv6(addrs []Addr) bool {
 // address is one the host can actually route to: it must sit on the
 // default-route interface (Priority prioDefault), i.e. IPv6 has a default route.
 // When no address carries the default-route priority (the host could not report
-// a default route) it falls back to HasPublicIPv6, so a platform that cannot
+// a default route) it falls back to hasPublicIPv6, so a platform that cannot
 // name its default route is not blanket-filtered.
 func HasRoutedPublicIPv6(addrs []Addr) bool {
 	haveDefault := false
@@ -212,7 +212,7 @@ func HasRoutedPublicIPv6(addrs []Addr) bool {
 		}
 	}
 	if !haveDefault {
-		return HasPublicIPv6(addrs)
+		return hasPublicIPv6(addrs)
 	}
 	return false
 }

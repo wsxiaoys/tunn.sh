@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
 // directCandidates partitions a node's routable direct candidates into the
@@ -61,4 +62,13 @@ func (u *udpTransport) prepareWANCandidates(ctx context.Context, cands []proto.C
 // filtering to an in-room peer relay's offered candidates.
 func (u *udpTransport) preparePeerRelayCandidates(ctx context.Context, cands []proto.Candidate) []proto.Candidate {
 	return u.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, cands))
+}
+
+// canReversePunch reports whether a caller with callerClass and learned srflx
+// mappings (IPv4 and/or IPv6) can draw a reverse PunchPing from a symmetric
+// node. Any non-symmetric caller with at least one srflx candidate qualifies
+// (including NATUnknown and NATSplitExit), matching live dial's reverse-punch
+// eligibility.
+func canReversePunch(callerClass string, srflx, srflx6 *proto.Candidate) bool {
+	return callerClass != stun.NATSymmetric && (srflx != nil || srflx6 != nil)
 }
