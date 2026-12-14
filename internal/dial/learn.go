@@ -20,6 +20,7 @@ func (r *runner) run(ctx context.Context) error {
 		_, rerr := r.race(ctx, peer{})
 		return rerr
 	}
+	r.udpBoundEpoch.Store(r.roamEpoch.Load())
 	defer r.shutdownUDP()
 
 	var (
@@ -165,7 +166,9 @@ func (r *runner) rebind(ctx context.Context) {
 			r.dbg("resume: UDP rebind failed (%v); falling back to relay", err)
 			r.rebindNeeded.Store(true)
 		}
+		return
 	}
+	r.udpBoundEpoch.Store(r.roamEpoch.Load())
 }
 
 // ── peer discovery (punch) ──────────────────────────────────────────────────

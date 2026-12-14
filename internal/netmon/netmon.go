@@ -57,10 +57,11 @@ type Config struct {
 	WakeThreshold time.Duration
 }
 
-// Change is one detected network event. It carries no payload: the receiver
-// re-reads the live state (candidates, transports) itself.
+// Change is one detected network event. Fingerprint is the canonical local
+// interface/address fingerprint observed when the event was published.
 type Change struct {
-	Reason Reason
+	Reason      Reason
+	Fingerprint string
 }
 
 // Watcher polls for network changes and sleep/wake and reports them on a
@@ -119,7 +120,7 @@ func New(cfg Config) *Watcher {
 	return &Watcher{
 		interval:      cfg.Interval,
 		wakeThreshold: cfg.WakeThreshold,
-		snapFn:        func() string { return fingerprint(netiface.ListMonitor()) },
+		snapFn:        Fingerprint,
 		osMonFn:       defaultOSMonitor,
 		debounce:      defaultOSDebounce,
 		changes:       make(chan Change, 1),
@@ -333,7 +334,7 @@ func (w *Watcher) loop(ctx context.Context) {
 		}
 		prev, prevWall, prevMono = cur, wall, mono
 		if reason != "" {
-			w.emit(Change{Reason: reason})
+			w.emit(Change{Reason: reason, Fingerprint: cur})
 		}
 	}
 }
@@ -354,6 +355,12 @@ func (w *Watcher) emit(c Change) {
 		}
 	}
 	w.subsMu.Unlock()
+}
+
+// Fingerprint returns the canonical, order-stable fingerprint of the host's
+// current local network interfaces and addresses.
+func Fingerprint() string {
+	return fingerprint(netiface.ListMonitor())
 }
 
 // fingerprint is a canonical, order-stable string for a set of local addresses:

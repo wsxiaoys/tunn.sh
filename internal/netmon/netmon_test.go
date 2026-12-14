@@ -75,6 +75,9 @@ func TestWatcherIfaceChange(t *testing.T) {
 	if c.Reason != ReasonIface {
 		t.Fatalf("reason = %q, want %q", c.Reason, ReasonIface)
 	}
+	if c.Fingerprint != "b" {
+		t.Fatalf("fingerprint = %q, want %q", c.Fingerprint, "b")
+	}
 
 	// The new fingerprint is now the baseline: silence resumes.
 	expectNone(t, w, 80*time.Millisecond)
@@ -103,6 +106,9 @@ func TestWatcherWakeJump(t *testing.T) {
 	c := expectChange(t, w, 2*time.Second)
 	if c.Reason != ReasonWake {
 		t.Fatalf("reason = %q, want %q", c.Reason, ReasonWake)
+	}
+	if c.Fingerprint != "same" {
+		t.Fatalf("fingerprint = %q, want %q", c.Fingerprint, "same")
 	}
 
 	// The jump is consumed: the next polls are quiet again.

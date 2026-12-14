@@ -10,20 +10,25 @@ import (
 	"tunn.sh/internal/resume"
 )
 
-// activeChangeCoalesceWindow drops a duplicate trigger from the other source
-// (netmon publishes an interface change; the Flutter caller's Probe follows
-// within 1–2 ms for the same roam) so one roam is handled once instead of
-// arming the migrate cooldown spuriously. netmon's own OS-event debounce is
-// 20 ms, so this covers the pair without swallowing a genuinely later roam.
+// activeChangeCoalesceWindow bounds how long an unchanged-fingerprint trigger
+// from the OTHER source is dropped after an action completes.
+//
+// Invariant: one fingerprint change is one roam epoch, and an epoch is
+// invalidation-plus-one-action, whatever the arrival order of netmon and the
+// caller's Probe channel. When the second signal for the same roam arrives with
+// the same fingerprint, Phase 1 is a no-op and Phase 2 drops it symmetrically
+// within this window (measured from when the previous handling finished, so a
+// slow tryActiveMigrate does not let the queued paired signal slip past).
+// netmon's own OS-event debounce is 20 ms, so 150 ms covers the pair without
+// swallowing a genuinely later same-network trigger.
 const activeChangeCoalesceWindow = 150 * time.Millisecond
 
 // probeOnNetworkChange watches for a userspace network change or a wake from
 // sleep (internal/netmon), as well as explicit caller-triggered Probe signals
-// (mobile foreground wake / OS connectivity callbacks), and asks the live
-// resume transport to prove liveness at once while marking the runner's UDP
-// socket to be rebound on the next redial. A probe on a healthy transport costs
-// one round trip and changes nothing.
+// (mobile foreground wake / OS connectivity callbacks), normalising both
+// sources into roamEvents for r.handleRoamEvent.
 func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
+	r.roam.init(r.snapshotFP())
 	subscribe := r.cfg.Subscribe
 	if subscribe == nil {
 		subscribe = netmon.Subscribe
@@ -33,70 +38,6 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 		defer unsub()
 	}
 	probe := r.cfg.Probe
-	handleChange := func(reason netmon.Reason) {
-		if reason == netmon.ReasonIface {
-			r.resetHedgeHoldOnRoam()
-			r.clearDirectDegraded()
-			// A roam can leave the cached relay pool connection half-open: an
-			// OpenChannel on it does not fail fast, it blocks to the relay setup
-			// timeout. Retire it now, at the roam, so ProbeNow's hedged dial (which
-			// borrows the pool) opens a fresh connection instead of stalling on the
-			// pre-roam one — the same defence redialWithReason already applies to its
-			// own dial. activeRefs-aware: in-flight streams keep running.
-			if pr, ok := r.transport.(stalePoolRetirer); ok {
-				pr.RetireStalePool(r.clockNow())
-			}
-		}
-		if r.currentTier() != pathDirect {
-			r.rebindNeeded.Store(true)
-			if reason == netmon.ReasonIface {
-				r.peerRelayRoamProbe.Store(true)
-			}
-			cl.ProbeNow()
-			if r.hedgeHoldRemaining() <= 0 && r.directDegradeHoldRemaining(r.upgradeCooldown()) <= 0 {
-				r.kickUpgrade()
-			}
-			return
-		}
-		if reason != netmon.ReasonIface && r.inActiveMigrateCooldown() {
-			r.dbg("resume: active migrate skipped (cooldown)")
-			cl.ProbeNow()
-			return
-		}
-		if r.tryActiveMigrate(ctx) {
-			cl.ProbeNow()
-			return
-		}
-		r.rebindNeeded.Store(true)
-		cl.ProbeNow()
-	}
-	// Coalesce only a duplicate trigger from the OTHER source: netmon publishes
-	// an interface change and the Flutter caller's Probe follows within 1–2ms
-	// for the same roam, so without this one roam is handled twice. The window
-	// is measured from when the PREVIOUS handling FINISHED, not from when it
-	// started: handleChange blocks this single goroutine (tryActiveMigrate waits
-	// up to ActiveMigrateTimeout for its 1-RTT path probe), so the paired event
-	// sits queued for the whole handling duration and is only re-examined right
-	// after it returns. Anchoring on the completion makes the drop independent of
-	// how long that probe took. A same-source repeat (two Probes, or two netmon
-	// changes) is never coalesced, and a netmon.ReasonIface change is never
-	// dropped.
-	var (
-		lastHandled time.Time
-		lastSource  string
-	)
-	handle := func(source string, reason netmon.Reason) {
-		if reason != netmon.ReasonIface && lastSource != "" && source != lastSource {
-			if d := r.clockNow().Sub(lastHandled); d >= 0 && d < activeChangeCoalesceWindow {
-				r.dbg("resume: coalesced duplicate %s trigger (%.1fms after %s)",
-					source, float64(d)/float64(time.Millisecond), lastSource)
-				return
-			}
-		}
-		handleChange(reason)
-		lastHandled = r.clockNow()
-		lastSource = source
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -106,13 +47,21 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 				changes = nil
 				continue
 			}
-			handle("netmon", c.Reason)
+			r.handleRoamEvent(ctx, cl, roamEvent{
+				source: roamSourceNetmon,
+				kind:   c.Reason,
+				fp:     c.Fingerprint,
+				at:     r.clockNow(),
+			})
 		case _, ok := <-probe:
 			if !ok {
 				probe = nil
 				continue
 			}
-			handle("probe", "")
+			r.handleRoamEvent(ctx, cl, roamEvent{
+				source: roamSourceProbe,
+				at:     r.clockNow(),
+			})
 		}
 	}
 }
@@ -152,7 +101,6 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	defer r.raceMu.Unlock()
 	r.clearActiveDirect()
 	r.rebindNeeded.Store(false)
-	r.peerRelayRoamProbe.Store(false)
 	r.rebind(ctx)
 	if pr, ok := r.transport.(stalePoolRetirer); ok {
 		pr.RetireStalePool(r.ensureDetachTime())
