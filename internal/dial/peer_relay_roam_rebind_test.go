@@ -168,6 +168,10 @@ func TestPeerRelayRoamProbesOnFreshSocket(t *testing.T) {
 	}
 
 	var logBuf lockedLogBuf
+	var fp atomic.Value
+	fp.Store("pre-roam")
+	subscribed := make(chan struct{})
+	var subOnce sync.Once
 	routes := make(chan Route, 16)
 	netChanges := make(chan netmon.Change)
 	pr, pw := io.Pipe()
@@ -193,10 +197,12 @@ func TestPeerRelayRoamProbesOnFreshSocket(t *testing.T) {
 			UpgradeCooldown: 30 * time.Second,
 			RelayTransport:  tr,
 			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+				subOnce.Do(func() { close(subscribed) })
 				return netChanges, func() {}
 			},
-			OnRoute:   func(rt Route) { routes <- rt },
-			newSocket: newSocket,
+			OnRoute:    func(rt Route) { routes <- rt },
+			snapshotFn: func() string { return fp.Load().(string) },
+			newSocket:  newSocket,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,
@@ -245,7 +251,13 @@ func TestPeerRelayRoamProbesOnFreshSocket(t *testing.T) {
 	//    (EADDRNOTAVAIL on the old socket), while a freshly bound socket on the
 	//    new network reaches fastRelayEP in ~1-5ms.
 	preRoamSock.blockDest(fastDst, errors.New("sendmsg: can't assign requested address"))
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
 	roamed.Store(true)
+	fp.Store("post-roam")
 
 	select {
 	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
@@ -371,6 +383,10 @@ func TestPeerRelayRoamPreservesLiveSocketWhenProbeFails(t *testing.T) {
 		},
 	}
 
+	var fp atomic.Value
+	fp.Store("pre-roam")
+	subscribed := make(chan struct{})
+	var subOnce sync.Once
 	netChanges := make(chan netmon.Change)
 	pr, pw := io.Pipe()
 	out := &bufWriter{}
@@ -395,9 +411,11 @@ func TestPeerRelayRoamPreservesLiveSocketWhenProbeFails(t *testing.T) {
 			UpgradeCooldown: 30 * time.Second,
 			RelayTransport:  tr,
 			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+				subOnce.Do(func() { close(subscribed) })
 				return netChanges, func() {}
 			},
-			newSocket: newSocket,
+			snapshotFn: func() string { return fp.Load().(string) },
+			newSocket:  newSocket,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,
@@ -415,7 +433,13 @@ func TestPeerRelayRoamPreservesLiveSocketWhenProbeFails(t *testing.T) {
 		t.Fatalf("no initial echo; got %q", out.String())
 	}
 
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
 	roamed.Store(true)
+	fp.Store("post-roam")
 	select {
 	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
 	case <-time.After(2 * time.Second):
@@ -567,6 +591,10 @@ func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	}
 
+	var fp atomic.Value
+	fp.Store("pre-roam")
+	subscribed := make(chan struct{})
+	var subOnce sync.Once
 	netChanges := make(chan netmon.Change)
 	probeRan := make(chan struct{}, 4)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
@@ -579,6 +607,7 @@ func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 		UpgradeWindow:   150 * time.Millisecond,
 		UpgradeCooldown: 30 * time.Second,
 		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}
 		},
 		newSocket: newSocket,
@@ -589,6 +618,7 @@ func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 	r.udpTransport.newSocket = newSocket
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
+	r.snapshotFn = func() string { return fp.Load().(string) }
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		select {
 		case probeRan <- struct{}{}:
@@ -627,6 +657,12 @@ func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 	clock.WaitForDuration(t, 30*time.Second-10*time.Millisecond)
 
 	// Now deliver a genuine ReasonIface roam.
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
+	fp.Store("post-roam")
 	select {
 	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
 	case <-time.After(2 * time.Second):

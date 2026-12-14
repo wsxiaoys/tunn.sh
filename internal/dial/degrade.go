@@ -276,6 +276,13 @@ func (r *runner) hedgeHoldRemaining() time.Duration {
 	return 0
 }
 
+// directHoldRemaining returns the longest active hold suppressing an upgrade
+// back to direct: the maximum of hedgeHoldRemaining and
+// directDegradeHoldRemaining(cooldown).
+func (r *runner) directHoldRemaining(cooldown time.Duration) time.Duration {
+	return max(r.hedgeHoldRemaining(), r.directDegradeHoldRemaining(cooldown))
+}
+
 // resetHedgeHoldOnRoam clears the hedge-fallback streak and any active hold
 // when a genuine interface change (netmon.ReasonIface) occurs, so a fallback
 // caused by one roam is not counted against the next. It must only be called

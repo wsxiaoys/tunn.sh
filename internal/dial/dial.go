@@ -277,15 +277,18 @@ type Config struct {
 	Subscribe func(context.Context) (<-chan netmon.Change, func())
 
 	// Test seams. Nil in production, where Run wires the real implementations.
-	newSocket       func() (net.PacketConn, error)
-	learnPeer       func(ctx context.Context) (peer, error)
-	startRelayFn    func(ctx context.Context, ch chan<- *winner)
-	hasPublicV6     func() bool
-	hasLocalV6      func() bool
-	mdnsTransports  []mdns.Transport
-	now             func() time.Time
-	newTimer        func(time.Duration) (<-chan time.Time, func() bool)
-	onActiveMigrate func(ok bool)
+	newSocket         func() (net.PacketConn, error)
+	learnPeer         func(ctx context.Context) (peer, error)
+	startRelayFn      func(ctx context.Context, ch chan<- *winner)
+	hasPublicV6       func() bool
+	hasLocalV6        func() bool
+	mdnsTransports    []mdns.Transport
+	now               func() time.Time
+	newTimer          func(time.Duration) (<-chan time.Time, func() bool)
+	snapshotFn        func() string
+	onActiveMigrate   func(ok bool)
+	onTempSocketProbe func()
+	onRoamHandled     func()
 }
 
 // peer is what the caller learned about the node over the relay (or mDNS on the
@@ -352,7 +355,8 @@ func Run(ctx context.Context, cfg Config) error {
 //     upgradeProbeMu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, routeKind, pathTier, portHops,
-//     rebindNeeded, peerRelayRoamProbe, detachAt, curRun, no0RTT, noHairpin.
+//     rebindNeeded, roamEpoch, udpBoundEpoch, peerRelayProbedEpoch, detachAt,
+//     curRun, no0RTT, noHairpin.
 type runner struct {
 	cfg       Config
 	transport RelayTransport
@@ -373,11 +377,17 @@ type runner struct {
 	// rebindNeeded requests a fresh UDP socket before the next resume redial
 	// (set on wake/network-change probes and on redial race failures).
 	rebindNeeded atomic.Bool
-	// peerRelayRoamProbe requests that the next background upgrade probe while
-	// on pathPeerRelay run over a freshly bound temporary UDP socket (without
-	// closing the live socket in r.udpTransport). Set ONLY on a genuine
-	// interface change (netmon.ReasonIface), never on same-network Probe/Wake.
-	peerRelayRoamProbe atomic.Bool
+	// roamEpoch increments once per distinct interface fingerprint change.
+	// udpBoundEpoch is stamped on every successful UDP bind/rebind/promote, and
+	// peerRelayProbedEpoch is stamped when a temporary-socket peer-relay roam
+	// probe runs; upgradeLoop probes on a temp socket iff
+	// roamEpoch > udpBoundEpoch && roamEpoch > peerRelayProbedEpoch.
+	roamEpoch            atomic.Uint64
+	udpBoundEpoch        atomic.Uint64
+	peerRelayProbedEpoch atomic.Uint64
+	// roam owns the per-runner fingerprint and coalescing state for
+	// probeOnNetworkChange.
+	roam roamController
 	// detachAt holds the UnixNano timestamp when the current detached reconnect
 	// cycle began (0 while connected), so repeated backoff redials against an
 	// offline node do not retire a healthy relay connection dialed after the
@@ -391,9 +401,11 @@ type runner struct {
 	// so a test can inject a slow handshake and pin the RTT measurement window
 	// to the preface exchange that follows it.
 	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
-	// now and newTimer are optional clock test seams (default time.Now / time.NewTimer).
-	now      func() time.Time
-	newTimer func(time.Duration) (<-chan time.Time, func() bool)
+	// now, newTimer, and snapshotFn are optional test seams (default time.Now,
+	// time.NewTimer, netmon.Fingerprint).
+	now        func() time.Time
+	newTimer   func(time.Duration) (<-chan time.Time, func() bool)
+	snapshotFn func() string
 
 	// curRun is the active raceRun, replaced whenever a race (or early-winner
 	// adoption) starts. Late goroutines from an earlier race keep their own

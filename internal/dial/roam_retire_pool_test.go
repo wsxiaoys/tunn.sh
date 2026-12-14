@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,6 +70,10 @@ func (t *roamPoolRecordingTransport) snapshot() []roamPoolEvent {
 func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	var fp atomic.Value
+	fp.Store("pre-roam")
+	subscribed := make(chan struct{})
+	var subOnce sync.Once
 	netChanges := make(chan netmon.Change)
 	netProbe := make(chan struct{})
 	tr := &roamPoolRecordingTransport{
@@ -82,11 +87,13 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 		Target: "x",
 		Probe:  netProbe,
 		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}
 		},
 	}, tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
+	r.snapshotFn = func() string { return fp.Load().(string) }
 	r.setPathTier(pathRelay)
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
@@ -96,8 +103,14 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 		defer close(done1)
 		r.probeOnNetworkChange(ctx1, cl)
 	}()
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
 
 	roamAt := clock.Now()
+	fp.Store("post-roam")
 	select {
 	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
 	case <-time.After(2 * time.Second):
@@ -140,7 +153,9 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 		t.Fatalf("events after hedgeDial = %+v, want [retire, probe, dial]", got)
 	}
 
-	// A same-network Probe trigger must fire ProbeNow without retiring the pool.
+	// A same-network Probe trigger (after the coalesce window) must fire
+	// ProbeNow without retiring the pool.
+	clock.Advance(activeChangeCoalesceWindow + 50*time.Millisecond)
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	done2 := make(chan struct{})

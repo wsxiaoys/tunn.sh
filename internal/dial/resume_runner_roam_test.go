@@ -2,9 +2,11 @@ package dial
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,6 +52,10 @@ func TestReasonIfaceRoamBeatsMigrateCooldown(t *testing.T) {
 	}
 
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	var fp atomic.Value
+	fp.Store("pre-roam")
+	subscribed := make(chan struct{})
+	var subOnce sync.Once
 	migrateDone := make(chan bool, 4)
 	probeCh := make(chan struct{})
 	netChanges := make(chan netmon.Change)
@@ -67,10 +73,12 @@ func TestReasonIfaceRoamBeatsMigrateCooldown(t *testing.T) {
 			ActiveMigrateTimeout: 2 * time.Second,
 			Probe:                probeCh,
 			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+				subOnce.Do(func() { close(subscribed) })
 				return netChanges, func() {}
 			},
 			now:             clock.Now,
 			newTimer:        clock.NewTimer,
+			snapshotFn:      func() string { return fp.Load().(string) },
 			newSocket:       newSocket,
 			learnPeer:       resumePeerSeam(key, node.port, true),
 			startRelayFn:    func(context.Context, chan<- *winner) {},
@@ -84,10 +92,16 @@ func TestReasonIfaceRoamBeatsMigrateCooldown(t *testing.T) {
 	if !out.waitFor(len("init\n"), 6*time.Second) {
 		t.Fatalf("no initial echo; got %q", out.String())
 	}
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
 
 	// Well within DefaultActiveMigrateCooldown (5s): a genuine ReasonIface roam
 	// must still reach tryActiveMigrate and migrate onto a fresh UDP socket.
 	clock.Advance(1 * time.Second)
+	fp.Store("post-roam")
 	select {
 	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
 	case <-time.After(2 * time.Second):
@@ -155,6 +169,10 @@ func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 	}
 
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	var fp atomic.Value
+	fp.Store("pre-roam")
+	subscribed := make(chan struct{})
+	var subOnce sync.Once
 	migrateDone := make(chan bool, 4)
 	probeCh := make(chan struct{})
 	netChanges := make(chan netmon.Change)
@@ -173,10 +191,12 @@ func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 			ActiveMigrateCooldown: -1,
 			Probe:                 probeCh,
 			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+				subOnce.Do(func() { close(subscribed) })
 				return netChanges, func() {}
 			},
 			now:          clock.Now,
 			newTimer:     clock.NewTimer,
+			snapshotFn:   func() string { return fp.Load().(string) },
 			newSocket:    newSocket,
 			learnPeer:    resumePeerSeam(key, node.port, true),
 			startRelayFn: func(context.Context, chan<- *winner) {},
@@ -200,8 +220,14 @@ func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 	if !out.waitFor(len("init\n"), 6*time.Second) {
 		t.Fatalf("no initial echo; got %q", out.String())
 	}
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
 
 	clock.Advance(1 * time.Second)
+	fp.Store("post-roam")
 	select {
 	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
 	case <-time.After(2 * time.Second):
@@ -261,11 +287,14 @@ func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	netChanges := make(chan netmon.Change)
 	netProbe := make(chan struct{})
+	subscribed := make(chan struct{})
+	var subOnce sync.Once
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x",
 		Probe:  netProbe,
 		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}
 		},
 		startRelayFn: func(_ context.Context, ch chan<- *winner) {
@@ -274,15 +303,24 @@ func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
 	}, tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
+	var curFP atomic.Value
+	curFP.Store("pre-roam")
+	r.snapshotFn = func() string { return curFP.Load().(string) }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go r.probeOnNetworkChange(ctx, cl)
+	select {
+	case <-subscribed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
 
 	for i := 0; i < 2; i++ {
 		if i > 0 {
 			clock.Advance(30 * time.Second)
 		}
+		curFP.Store(fmt.Sprintf("roam-%d", i+1))
 		r.setPathTier(pathDirect)
 		r.lastDirectChange.Store(clock.Now().UnixNano())
 

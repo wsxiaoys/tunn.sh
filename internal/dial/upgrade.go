@@ -426,11 +426,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = r.upgradeCooldown()
 			continue
 		}
-		if rem := r.directDegradeHoldRemaining(r.upgradeCooldown()); rem > 0 {
-			delay = rem
-			continue
-		}
-		if rem := r.hedgeHoldRemaining(); rem > 0 {
+		if rem := r.directHoldRemaining(r.upgradeCooldown()); rem > 0 {
 			delay = rem
 			continue
 		}
@@ -644,16 +640,19 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		// Safe only while on the central relay (never on pathPeerRelay, which
 		// rides r.tr). Recovers direct upgrades after a transient UDP bind()
 		// failure during an earlier redial or an asynchronously closed socket.
-		r.peerRelayRoamProbe.Store(false)
 		r.rebind(ctx)
 	}
-	if tier == pathPeerRelay && r.peerRelayRoamProbe.Swap(false) {
-		// On pathPeerRelay the live session rides r.tr, so we must NOT rebind
-		// r.udpTransport in place. Instead, after a genuine interface change
-		// (netmon.ReasonIface), run the probe over a freshly bound temporary
-		// UDP socket: if it produces a winner, retire the temporary bundle tied
-		// to that winner's QUIC conn lifetime; otherwise tear it down at once.
-		return r.probeUpgradeOnTempSocket(ctx, pctx, allowPeerRelay, acceptDirect)
+	if tier == pathPeerRelay {
+		curEpoch := r.roamEpoch.Load()
+		if curEpoch > r.udpBoundEpoch.Load() && curEpoch > r.peerRelayProbedEpoch.Load() {
+			// On pathPeerRelay the live session rides r.tr, so we must NOT rebind
+			// r.udpTransport in place. Instead, after a new roam epoch, run the
+			// probe over a freshly bound temporary UDP socket: if it produces a
+			// winner, retire the temporary bundle tied to that winner's QUIC conn
+			// lifetime; otherwise tear it down at once.
+			r.peerRelayProbedEpoch.Store(curEpoch)
+			return r.probeUpgradeOnTempSocket(ctx, pctx, allowPeerRelay, acceptDirect)
+		}
 	}
 	r.token = newToken()
 	r.earlyW = nil
@@ -725,6 +724,9 @@ func (w runnerLogWriter) Write(p []byte) (int, error) {
 // context (so a rejected swap or later close tears it down cleanly); when no
 // winner is produced, the temporary bundle is shut down immediately.
 func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
+	if r.cfg.onTempSocketProbe != nil {
+		r.cfg.onTempSocketProbe()
+	}
 	prCfg := r.cfg
 	prCfg.Log = runnerLogWriter{r: r}
 	pr := &runner{

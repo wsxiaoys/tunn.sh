@@ -203,6 +203,7 @@ func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Durati
 	if !r.promoteUDP(ctx, qconn, newPC, newTR, &r.waiter) {
 		return 0, false
 	}
+	r.udpBoundEpoch.Store(r.roamEpoch.Load())
 	r.lastDirectChange.Store(r.clockNow().UnixNano())
 	r.dbg("resume: migrated direct QUIC path in 1-RTT (%s -> %s)", oldAddr, newPC.LocalAddr())
 	return probeRTT, true
