@@ -62,10 +62,23 @@ func TestQuicConfigHasSharedTokenStore(t *testing.T) {
 // startPrflxTestNode binds a nodeSim whose raw UDP socket also captures
 // incoming PunchPong packets so tests can verify the dialer both answered
 // PunchPing with PunchPong AND dialed the observed prflx address.
+// sendPingAndWaitPong fires a node PunchPing at the caller. The datagram is
+// retransmitted a few times: a single loopback datagram can be dropped under
+// -race/parallel load (the test binaries get a small UDP receive buffer), and a
+// real node retransmits its probes too — the caller dedupes repeated prflx
+// source addresses, so extra sends are harmless.
 func sendPingAndWaitPong(t *testing.T, sim *nodeSim, target *net.UDPAddr, token string) {
 	t.Helper()
-	if _, err := sim.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, token), target); err != nil {
-		t.Fatalf("WriteTo PunchPing: %v", err)
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
+	for i := 0; i < 5; i++ {
+		if _, err := sim.tr.WriteTo(pkt, target); err != nil {
+			// Best-effort stimulus: this helper is also called from a test
+			// goroutine that may outlive the test body, so a send onto a
+			// closing socket must stop, not FailNow (which panics when it
+			// fires after the test has completed).
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 

@@ -212,8 +212,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			if len(fresh) > 0 && dt.tryAdd() {
 				go func() {
 					defer dt.finish()
-					r.directTrack(dt.ctx, fresh, token, tlsx, run, ch, dt.carry, &dt.carrySent)
-					if dt.carrySent.Load() {
+					if r.directTrack(dt.ctx, fresh, token, tlsx, run, ch, dt.carry, &dt.carrySent) {
 						dt.cancel()
 					}
 				}()
@@ -255,8 +254,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 						r.dbg("probe prflx %s: %v", cand.Host, err)
 						return
 					}
-					r.deliverDirectWinner(dt.ctx, w, run, ch, dt.carry, &dt.carrySent)
-					if dt.carrySent.Load() {
+					if r.deliverDirectWinner(dt.ctx, w, run, ch, dt.carry, &dt.carrySent) {
 						dt.cancel()
 					}
 				}()

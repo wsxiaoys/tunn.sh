@@ -305,12 +305,7 @@ func (p delayedReversePunch) Exchange(req proto.PunchReq) (proto.PunchResp, erro
 	tok := req.Token
 	go func() {
 		time.Sleep(p.t.delay)
-		pkt := proto.EncodePunchProbe(proto.PunchKindPing, tok)
-		for _, c := range cands {
-			if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
-				_, _ = p.t.nodeTr.WriteTo(pkt, a)
-			}
-		}
+		sprayNodePunchPing(p.t.nodeTr, tok, cands)
 	}()
 	return proto.PunchResp{OK: true, HostKey: p.t.hostKey}, nil
 }
@@ -816,12 +811,7 @@ func (t *wakeNodeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayR
 type wakePunch struct{ t *wakeNodeTransport }
 
 func (p *wakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, req.Token)
-	for _, c := range req.Candidates {
-		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
-			_, _ = p.t.nodeTr.WriteTo(pkt, a)
-		}
-	}
+	sprayNodePunchPing(p.t.nodeTr, req.Token, req.Candidates)
 	if p.t.respGate != nil {
 		<-p.t.respGate
 	}
@@ -829,6 +819,22 @@ func (p *wakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 	return proto.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
 }
 func (p *wakePunch) Close() error { return nil }
+
+// sprayNodePunchPing writes a node PunchPing to each caller candidate several
+// times, so a single dropped loopback datagram under -race/parallel load cannot
+// lose the reverse punch. A real node retransmits its probes; the caller's
+// launched set dedupes the repeated prflx source address.
+func sprayNodePunchPing(tr *quic.Transport, tok string, cands []proto.Candidate) {
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, tok)
+	for i := 0; i < 5; i++ {
+		for _, c := range cands {
+			if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
+				_, _ = tr.WriteTo(pkt, a)
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
 
 // TestRouteWANPunchPingBeatsDelayedPunchResp proves routeWAN dials the node's
 // known srflx candidates on the direct PunchPing, before the relay's PunchResp
