@@ -78,6 +78,28 @@ func (m *Mesh) SetNodeNote(roomID, name, note string) (store.Node, error) {
 	return nd, nil
 }
 
+// SetNodeRestricted sets whether node name is restricted from reaching other
+// nodes in the room. When the value changes, it pushes refreshed caller keys
+// to every online node so outbound revocation takes effect on live tunnels
+// without a reconnect, and bumps the UI.
+func (m *Mesh) SetNodeRestricted(roomID, name string, restricted bool) (store.Node, error) {
+	var wasRestricted, hadNode bool
+	if room, ok, err := m.Store.Room(roomID); err == nil && ok {
+		if cur, found := room.Node(name); found {
+			wasRestricted, hadNode = cur.Restricted, true
+		}
+	}
+	nd, err := m.Store.SetNodeRestricted(roomID, name, restricted)
+	if err != nil {
+		return nd, err
+	}
+	if !hadNode || wasRestricted != nd.Restricted {
+		m.SyncKeys(roomID)
+		m.changed(roomID)
+	}
+	return nd, nil
+}
+
 // RemoveNode revokes a node key, disconnects its live tunnel, and pushes the
 // new caller-key sets to the room's nodes.
 func (m *Mesh) RemoveNode(roomID, name string) error {

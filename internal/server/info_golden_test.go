@@ -167,6 +167,29 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 					},
 				},
 			},
+			{
+				Name:        "restricted_node",
+				Description: "Room with a restricted node (restricted: true) and an unrestricted node (restricted omitted)",
+				Wire: infoOutput{
+					Room: "calm-otter-42",
+					Self: "dev",
+					Nodes: []infoNode{
+						{
+							Name:       "sandbox",
+							Online:     true,
+							Platform:   "linux/amd64",
+							Note:       "isolated runner",
+							Restricted: true,
+							Client:     &infoClient{Status: "unknown"},
+						},
+						{
+							Name:   "worker",
+							Online: false,
+							Note:   "",
+						},
+					},
+				},
+			},
 		},
 		EdgeCases: []roomInfoEdgeCase{
 			{
@@ -386,6 +409,24 @@ func TestRoomInfoGolden(t *testing.T) {
 		t.Fatalf("marshalInfoJSONWithAgents(empty): %v", err)
 	}
 	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/empty_nodes_list", emptyWire, parsed.Cases[1].Wire)
+
+	restrictedRoom := store.Room{
+		ID:      "calm-otter-42",
+		Devices: []store.Device{dev},
+		Nodes: []store.Node{
+			{Name: "sandbox", Key: "k-sandbox", Note: "isolated runner", Restricted: true},
+			{Name: "worker", Key: "k-worker"},
+		},
+	}
+	restrictedMe := store.LookupResult{Room: restrictedRoom, Device: &dev}
+	restrictedOnline := []mesh.NodeInfo{
+		{Name: "sandbox", Key: "k-sandbox", Platform: "linux/amd64"},
+	}
+	restrictedWire, err := marshalInfoJSONWithAgents(restrictedRoom, restrictedMe, restrictedOnline, nil, served)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(restricted): %v", err)
+	}
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/restricted_node", restrictedWire, parsed.Cases[4].Wire)
 }
 
 func assertJSONSemanticallyEqual(t *testing.T, label string, got, want []byte) {

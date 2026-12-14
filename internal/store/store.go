@@ -66,12 +66,14 @@ type Device struct {
 	Added time.Time `json:"added"`
 }
 
-// Node is one machine running `connect` that reaches the room's other nodes.
+// Node is one machine running `connect` that reaches the room's other nodes
+// (unless Restricted is set, in which case it only accepts inbound connections).
 type Node struct {
-	Name  string    `json:"name"` // the node's address: ssh -J tunn.sh <name>
-	Key   string    `json:"key"`
-	Note  string    `json:"note,omitempty"`
-	Added time.Time `json:"added"`
+	Name       string    `json:"name"` // the node's address: ssh -J tunn.sh <name>
+	Key        string    `json:"key"`
+	Note       string    `json:"note,omitempty"`
+	Restricted bool      `json:"restricted,omitempty"`
+	Added      time.Time `json:"added"`
 }
 
 // Label describes the entry for display: "ssh", "app" (device) or "node".
@@ -265,6 +267,7 @@ type Store interface {
 	AddNode(roomID, keyLine, name string) (Node, error)
 	UpdateNode(roomID, name, newName string) (Node, error)
 	SetNodeNote(roomID, name, note string) (Node, error)
+	SetNodeRestricted(roomID, name string, restricted bool) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
 	EnrollNode(roomID, key string) (Node, error)
 
@@ -573,6 +576,14 @@ func (s *Local) UpdateNode(roomID, name, newName string) (Node, error) {
 func (s *Local) SetNodeNote(roomID, name, note string) (Node, error) {
 	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
 		return r.setNodeNote(name, note)
+	})
+}
+
+// SetNodeRestricted sets whether the node called name is restricted from
+// reaching other nodes in the room.
+func (s *Local) SetNodeRestricted(roomID, name string, restricted bool) (Node, error) {
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.setNodeRestricted(name, restricted)
 	})
 }
 

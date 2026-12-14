@@ -16,6 +16,7 @@ import (
 type entry struct {
 	Name, Key, Note, Kind string
 	Node                  bool
+	Restricted            bool
 	Added                 time.Time
 }
 
@@ -50,7 +51,7 @@ func lookup(r store.Room, key string) (entry, bool) {
 		if !hasDev {
 			e.Name, e.Key, e.Added = n.Name, n.Key, n.Added
 		}
-		e.Note, e.Node = n.Note, true
+		e.Note, e.Node, e.Restricted = n.Note, true, n.Restricted
 	}
 	return e, true
 }
@@ -60,7 +61,7 @@ func lookup(r store.Room, key string) (entry, bool) {
 func (m Model) nodes() []entry {
 	out := make([]entry, 0, len(m.room.Nodes))
 	for _, n := range m.room.Nodes {
-		e := entry{Name: n.Name, Key: n.Key, Note: n.Note, Node: true, Added: n.Added}
+		e := entry{Name: n.Name, Key: n.Key, Note: n.Note, Node: true, Restricted: n.Restricted, Added: n.Added}
 		if d, ok := m.room.DeviceByKey(n.Key); ok {
 			e.Kind = d.Kind
 		}
@@ -77,7 +78,7 @@ func (m Model) devices() []entry {
 	for _, d := range m.room.Devices {
 		e := entry{Name: d.Name, Key: d.Key, Kind: d.Kind, Added: d.Added}
 		if n, ok := m.room.NodeByKey(d.Key); ok {
-			e.Node, e.Note = true, n.Note
+			e.Node, e.Note, e.Restricted = true, n.Note, n.Restricted
 		}
 		out = append(out, e)
 	}

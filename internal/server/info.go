@@ -165,11 +165,12 @@ type infoClient struct {
 // infoNode is one reachable node: its name and note always; its platform and
 // host key while it is online. HostKey is omitted when the node reported none.
 type infoNode struct {
-	Name     string `json:"name"`
-	Online   bool   `json:"online"`
-	Platform string `json:"platform,omitempty"`
-	Note     string `json:"note"`
-	HostKey  string `json:"host_key,omitempty"`
+	Name       string `json:"name"`
+	Online     bool   `json:"online"`
+	Platform   string `json:"platform,omitempty"`
+	Note       string `json:"note"`
+	Restricted bool   `json:"restricted,omitempty"`
+	HostKey    string `json:"host_key,omitempty"`
 	// NAT is the node's NAT classification (internal/stun taxonomy), so a
 	// caller can tell why WAN punching is unavailable. Omitted when the node
 	// reported none (an old node).
@@ -231,6 +232,17 @@ func trimBlobForCaller(b *proto.AgentsBlob, fp string) *proto.AgentsBlob {
 	}
 }
 
+// infoNodes returns the nodes to show in `info` (text, --json and --watch) for
+// caller me: a restricted node-only caller sees only itself; every other caller
+// sees the nodes it can reach (every node for devices, including dual-key
+// callers whose node entry is restricted).
+func infoNodes(room store.Room, me store.LookupResult) []store.Node {
+	if me.Device == nil && me.Node != nil && me.Node.Restricted {
+		return []store.Node{*me.Node}
+	}
+	return mesh.Reachable(room, me)
+}
+
 func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, served func(platform string) string) ([]byte, error) {
 	if served == nil {
 		served = func(string) string { return "" }
@@ -240,10 +252,10 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 		on[n.Key] = n
 	}
 	callerFP := me.Fingerprint()
-	nodes := mesh.Reachable(room, me)
+	nodes := infoNodes(room, me)
 	out := infoOutput{Room: room.ID, Self: me.Name(), Nodes: make([]infoNode, 0, len(nodes))}
 	for _, m := range nodes {
-		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note)}
+		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note), Restricted: m.Restricted}
 		if node, ok := on[m.Key]; ok {
 			n.Online = true
 			n.Platform = node.Platform
@@ -288,7 +300,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 		on[n.Key] = n
 	}
 	jump := s.Public.Jump()
-	nodes := mesh.Reachable(room, me)
+	nodes := infoNodes(room, me)
 	onCount := 0
 	hasClient := false
 	for _, m := range nodes {

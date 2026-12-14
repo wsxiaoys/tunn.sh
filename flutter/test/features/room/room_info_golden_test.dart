@@ -44,6 +44,7 @@ void main() {
         'empty_nodes_list',
         'online_node_with_empty_blob_keys',
         'minimal_room_empty_self',
+        'restricted_node',
       ]);
       expect(edgeCases.keys.toList(), const [
         'null_nodes_and_cached_relay_host_key',
@@ -176,6 +177,31 @@ void main() {
       expect(edge.shell, isEmpty);
       expect(edge.agents, isEmpty);
       expect(edge.agentsBlob, isNull);
+    });
+
+    test('restricted_node', () {
+      final wire = cases['restricted_node']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, 'dev');
+      expect(info.nodes, hasLength(2));
+
+      final sandbox = info.nodes[0];
+      expect(sandbox.name, 'sandbox');
+      expect(sandbox.online, isTrue);
+      expect(sandbox.platform, 'linux/amd64');
+      expect(sandbox.note, 'isolated runner');
+      expect(sandbox.restricted, isTrue);
+
+      final worker = info.nodes[1];
+      expect(worker.name, 'worker');
+      expect(worker.online, isFalse);
+      expect(worker.restricted, isFalse);
+
+      final encoded = info.toJson();
+      final roundTripped = RoomInfo.fromJson(encoded);
+      expect(roundTripped.nodes[0].restricted, isTrue);
+      expect(roundTripped.nodes[1].restricted, isFalse);
     });
 
     test('edge: null_nodes_and_cached_relay_host_key', () {

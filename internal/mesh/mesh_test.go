@@ -907,3 +907,82 @@ func TestCleanClientBuild(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeRestricted(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	if _, err := f.m.SetNodeRestricted(f.room, "cpu", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bring gpu and cpu online.
+	gpuNode := connectNode(t, f.m, f.gpu)
+	cpuNode := connectNode(t, f.m, f.cpu)
+	waitOnline(t, f.m, f.room, 2)
+
+	// CallerKeys for gpu excludes restricted cpu, keeps admin device and unrestricted mac.
+	if !sameKeys(gpuNode.w.AuthorizedKeys, f.admin, f.mac) {
+		t.Fatalf("gpu welcome AuthorizedKeys = %v, want [admin mac]", gpuNode.w.AuthorizedKeys)
+	}
+	// CallerKeys for restricted cpu still accepts admin, mac, and gpu (inbound allowed).
+	if !sameKeys(cpuNode.w.AuthorizedKeys, f.admin, f.mac, f.gpu) {
+		t.Fatalf("cpu welcome AuthorizedKeys = %v, want [admin mac gpu]", cpuNode.w.AuthorizedKeys)
+	}
+
+	// Restricted cpu cannot dial peer gpu: error wraps ErrDenied and names node is restricted.
+	if _, err := f.m.Resolve(f.cpu, "gpu"); !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "node is restricted") {
+		t.Fatalf("restricted Resolve(cpu -> gpu) = %v, want ErrDenied containing 'node is restricted'", err)
+	}
+	// Devices and unrestricted nodes can still dial restricted cpu.
+	if _, err := f.m.Resolve(f.admin, "cpu"); err != nil {
+		t.Fatalf("admin -> restricted cpu: %v", err)
+	}
+	if _, err := f.m.Resolve(f.gpu, "cpu"); err != nil {
+		t.Fatalf("unrestricted gpu -> restricted cpu: %v", err)
+	}
+
+	// Dual-key (Device + Restricted Node) keeps full device access.
+	if _, err := f.m.AddDevice(f.room, f.cpu, "cpu", store.KindSSH); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Resolve(f.cpu, "gpu"); err != nil {
+		t.Fatalf("dual-key restricted node -> gpu: %v", err)
+	}
+}
+
+func TestNodeRestrictedLivePush(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	gpuNode := connectNode(t, f.m, f.gpu)
+	waitOnline(t, f.m, f.room, 1)
+
+	// Initially gpu accepts admin, mac, and cpu.
+	if !sameKeys(gpuNode.w.AuthorizedKeys, f.admin, f.mac, f.cpu) {
+		t.Fatalf("initial gpu AuthorizedKeys = %v, want [admin mac cpu]", gpuNode.w.AuthorizedKeys)
+	}
+
+	// Restricting cpu pushes refreshed TypeKeys to online gpu excluding cpu.
+	if _, err := f.m.SetNodeRestricted(f.room, "cpu", true); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := recvCtrl(t, gpuNode.ctrl, "keys after restricting cpu")
+	if err != nil || msg.Type != proto.TypeKeys {
+		t.Fatalf("after restrict: msg=(%+v, %v), want TypeKeys", msg, err)
+	}
+	if !sameKeys(msg.AuthorizedKeys, f.admin, f.mac) {
+		t.Fatalf("after restrict AuthorizedKeys = %v, want [admin mac]", msg.AuthorizedKeys)
+	}
+
+	// Unrestricting cpu pushes refreshed TypeKeys to online gpu restoring cpu.
+	if _, err := f.m.SetNodeRestricted(f.room, "cpu", false); err != nil {
+		t.Fatal(err)
+	}
+	msg, err = recvCtrl(t, gpuNode.ctrl, "keys after unrestricting cpu")
+	if err != nil || msg.Type != proto.TypeKeys {
+		t.Fatalf("after unrestrict: msg=(%+v, %v), want TypeKeys", msg, err)
+	}
+	if !sameKeys(msg.AuthorizedKeys, f.admin, f.mac, f.cpu) {
+		t.Fatalf("after unrestrict AuthorizedKeys = %v, want [admin mac cpu]", msg.AuthorizedKeys)
+	}
+}

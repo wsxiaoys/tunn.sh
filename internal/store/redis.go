@@ -530,6 +530,16 @@ func (s *Redis) SetNodeNote(roomID, name, note string) (Node, error) {
 	}, redisRoomKey(roomID))
 }
 
+// SetNodeRestricted sets whether the node called name is restricted from
+// reaching other nodes in the room.
+func (s *Redis) SetNodeRestricted(roomID, name string, restricted bool) (Node, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.setNodeRestricted(name, restricted)
+	}, redisRoomKey(roomID))
+}
+
 // RemoveNode revokes the node called name.
 func (s *Redis) RemoveNode(roomID, name string) (Node, error) {
 	ctx, cancel := redisCtx()

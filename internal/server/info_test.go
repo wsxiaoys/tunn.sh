@@ -838,3 +838,134 @@ box-d   offline
 		t.Errorf("offline box-d client = %+v, want nil", byName["box-d"].Client)
 	}
 }
+
+func TestInfoRestrictedNode(t *testing.T) {
+	origCoalesce := infoWatchCoalesce
+	infoWatchCoalesce = 10 * time.Millisecond
+	t.Cleanup(func() { infoWatchCoalesce = origCoalesce })
+
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, adminKey := sessionKeyPair(t)
+	room, err := st.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}
+	sandboxPK, sandboxKey := sessionKeyPair(t)
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room.ID, sandboxKey, "sandbox"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Mesh.AddNode(room.ID, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Mesh.SetNodeRestricted(room.ID, "sandbox", true); err != nil {
+		t.Fatal(err)
+	}
+
+	r, _, _ := st.Room(room.ID)
+	sandboxRes, _, _ := st.Lookup(sandboxKey)
+	adminRes, _, _ := st.Lookup(adminKey)
+	online := []mesh.NodeInfo{
+		{Name: "sandbox", Key: sandboxKey, Platform: "linux/amd64"},
+		{Name: "gpu", Key: gpuKey, Platform: "linux/amd64"},
+	}
+
+	// 1) Restricted node-only caller sees ONLY itself in plain-text info.
+	var textBuf bytes.Buffer
+	s.writeInfo(&textBuf, r, sandboxRes, online)
+	if !strings.Contains(textBuf.String(), "sandbox") || strings.Contains(textBuf.String(), "gpu") {
+		t.Errorf("restricted node text info should show only sandbox, got:\n%s", textBuf.String())
+	}
+
+	// 2) Restricted node-only caller sees ONLY itself in info --json, with "restricted": true.
+	raw, err := marshalInfoJSONWithAgents(r, sandboxRes, online, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restrictedOut infoOutput
+	if err := json.Unmarshal(raw, &restrictedOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(restrictedOut.Nodes) != 1 || restrictedOut.Nodes[0].Name != "sandbox" || !restrictedOut.Nodes[0].Restricted {
+		t.Fatalf("restricted node JSON = %+v, want only sandbox with restricted=true", restrictedOut.Nodes)
+	}
+
+	// 3) Admin sees all nodes; restricted is present only on sandbox and omitted on gpu.
+	adminRaw, err := marshalInfoJSONWithAgents(r, adminRes, online, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adminMap struct {
+		Nodes []map[string]any `json:"nodes"`
+	}
+	if err := json.Unmarshal(adminRaw, &adminMap); err != nil {
+		t.Fatal(err)
+	}
+	if len(adminMap.Nodes) != 2 {
+		t.Fatalf("admin JSON nodes = %d, want 2", len(adminMap.Nodes))
+	}
+	for _, n := range adminMap.Nodes {
+		switch n["name"] {
+		case "sandbox":
+			if n["restricted"] != true {
+				t.Errorf("sandbox restricted = %v, want true", n["restricted"])
+			}
+		case "gpu":
+			if _, present := n["restricted"]; present {
+				t.Errorf("unrestricted gpu should omit restricted key, got %v", n["restricted"])
+			}
+		}
+	}
+
+	// 4) info --watch for restricted node-only caller streams only itself.
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sess := &watchSession{ctx: watchCtx{ctx: ctx}, pk: sandboxPK, w: pw}
+	done := make(chan int, 1)
+	go func() {
+		code := s.cmdInfo(sess, []string{"--json", "--watch"})
+		_ = pw.Close()
+		done <- code
+	}()
+	sc := bufio.NewScanner(pr)
+	if !sc.Scan() {
+		t.Fatal("watchInfo closed before initial line")
+	}
+	var watchOut infoOutput
+	if err := json.Unmarshal(sc.Bytes(), &watchOut); err != nil {
+		t.Fatalf("watchInfo line invalid JSON: %v", err)
+	}
+	if len(watchOut.Nodes) != 1 || watchOut.Nodes[0].Name != "sandbox" || !watchOut.Nodes[0].Restricted {
+		t.Fatalf("watchInfo for restricted node = %+v, want only sandbox with restricted=true", watchOut.Nodes)
+	}
+	cancel()
+	<-done
+
+	// 5) Dual-key caller (Device + Restricted Node) keeps full device access in info & info --json.
+	if _, err := s.Mesh.AddDevice(room.ID, sandboxKey, "sandbox", store.KindSSH); err != nil {
+		t.Fatal(err)
+	}
+	rDual, _, _ := st.Room(room.ID)
+	dualRes, _, _ := st.Lookup(sandboxKey)
+	textBuf.Reset()
+	s.writeInfo(&textBuf, rDual, dualRes, online)
+	if !strings.Contains(textBuf.String(), "sandbox") || !strings.Contains(textBuf.String(), "gpu") {
+		t.Errorf("dual-key restricted node text info should show all nodes, got:\n%s", textBuf.String())
+	}
+	dualRaw, err := marshalInfoJSONWithAgents(rDual, dualRes, online, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dualOut infoOutput
+	if err := json.Unmarshal(dualRaw, &dualOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(dualOut.Nodes) != 2 {
+		t.Fatalf("dual-key JSON nodes = %+v, want 2 nodes", dualOut.Nodes)
+	}
+}

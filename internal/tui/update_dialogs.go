@@ -17,7 +17,7 @@ func (m Model) fields() []int {
 	}
 	f = append(f, fieldName)
 	if m.formTab == tabNodes {
-		f = append(f, fieldNote)
+		f = append(f, fieldNote, fieldRestricted)
 	}
 	return f
 }
@@ -30,6 +30,7 @@ func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	}
 	m.syncInputWidths()
 	m.noteIn.Reset()
+	m.restricted = false
 	return m.setFocus(fieldKey)
 }
 
@@ -46,6 +47,7 @@ func (m Model) openEdit(e entry) (tea.Model, tea.Cmd) {
 	m.inputs[fieldName].CursorEnd()
 	m.noteIn.SetValue(e.Note)
 	m.noteIn.CursorEnd()
+	m.restricted = e.Restricted
 	return m.setFocus(fieldName)
 }
 
@@ -101,9 +103,18 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// advance, and the note row acts on space (below).
 		return m.submit()
 	case " ", "space":
-		// Space is the field's own action: edit the note.
+		// Space is the field's own action: edit the note, or toggle restricted.
 		if m.focus == fieldNote {
 			return m.openNoteDialog()
+		}
+		if m.focus == fieldRestricted {
+			m.restricted = !m.restricted
+			if m.editing != "" {
+				if !m.saveRestricted() {
+					m.restricted = !m.restricted
+				}
+			}
+			return m, nil
 		}
 	}
 	return m.updateInput(msg)
@@ -166,6 +177,28 @@ func (m *Model) saveEdit() bool {
 		what = "node"
 	}
 	m.setFlash("updated " + newName + " (" + what + ")")
+	return true
+}
+
+// saveRestricted persists the restricted toggle immediately while editing an
+// existing node.
+func (m *Model) saveRestricted() bool {
+	if m.editing == "" || m.formTab != tabNodes {
+		return true
+	}
+	upd, err := m.mesh.SetNodeRestricted(m.roomID, m.editing, m.restricted)
+	if err != nil {
+		m.formErr = err.Error()
+		return false
+	}
+	m.restricted = upd.Restricted
+	m.formErr = ""
+	m.refresh()
+	if upd.Restricted {
+		m.setFlash("updated " + m.editing + " (restricted)")
+	} else {
+		m.setFlash("updated " + m.editing + " (full access)")
+	}
 	return true
 }
 
@@ -366,6 +399,11 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		// this tab just authorized or edited.
 		if _, nerr := m.mesh.SetNodeNote(m.roomID, savedName, m.noteIn.Value()); nerr != nil {
 			err = nerr
+		}
+		if err == nil {
+			if _, rerr := m.mesh.SetNodeRestricted(m.roomID, savedName, m.restricted); rerr != nil {
+				err = rerr
+			}
 		}
 	}
 	if err != nil {
