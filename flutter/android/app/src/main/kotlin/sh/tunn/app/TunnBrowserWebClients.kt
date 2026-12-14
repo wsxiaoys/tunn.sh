@@ -1,0 +1,182 @@
+package sh.tunn.app
+
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Message
+import android.util.Base64
+import android.webkit.HttpAuthHandler
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.io.ByteArrayOutputStream
+
+internal interface TunnBrowserNavigationHost {
+    val currentWebView: WebView
+    val isDisposed: Boolean
+    val proxyHost: String
+    val proxyPort: Int
+    val proxyUser: String
+    val proxyPass: String
+    var consecutiveProxyAuthFailures: Int
+
+    fun openExternalUri(uri: Uri)
+    fun onMainFramePageStarted(url: String?)
+    fun onMainFramePageFinished(url: String?)
+    fun onMainFrameLoadError(url: String, code: Long, message: String)
+    fun onRenderProcessGone(): Boolean
+}
+
+internal interface TunnBrowserChromeHost {
+    val isDisposed: Boolean
+
+    fun onProgressChanged(newProgress: Int)
+    fun onTitleReceived()
+    fun onFaviconReceived(iconDataUrl: String?)
+    fun onOpenNewTab(url: String)
+}
+
+internal class TunnBrowserWebViewClient(
+    private val host: TunnBrowserNavigationHost,
+) : WebViewClient() {
+
+    override fun shouldOverrideUrlLoading(
+        view: WebView?,
+        request: WebResourceRequest?,
+    ): Boolean {
+        val uri = request?.url ?: return false
+        return when (TunnBrowserPolicies.schemeDecision(uri.scheme)) {
+            BrowserSchemeDecision.ALLOW_IN_WEBVIEW -> false
+            BrowserSchemeDecision.OPEN_EXTERNALLY -> {
+                host.openExternalUri(uri)
+                true
+            }
+            BrowserSchemeDecision.BLOCK -> true
+        }
+    }
+
+    override fun onReceivedHttpAuthRequest(
+        view: WebView?,
+        handler: HttpAuthHandler?,
+        hostName: String?,
+        realm: String?,
+    ) {
+        if (handler == null) return
+        val shouldProceed = TunnBrowserPolicies.shouldProceedProxyAuth(
+            host = hostName,
+            realm = realm,
+            proxyHost = host.proxyHost,
+            proxyPort = host.proxyPort,
+            proxyUser = host.proxyUser,
+            consecutiveFailures = host.consecutiveProxyAuthFailures,
+        )
+        if (shouldProceed) {
+            host.consecutiveProxyAuthFailures += 1
+            handler.proceed(host.proxyUser, host.proxyPass)
+        } else {
+            handler.cancel()
+        }
+    }
+
+    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        host.onMainFramePageStarted(url)
+    }
+
+    override fun onPageFinished(view: WebView?, url: String?) {
+        host.onMainFramePageFinished(url)
+    }
+
+    override fun onReceivedError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        error: WebResourceError?,
+    ) {
+        if (request?.isForMainFrame != true || error == null) return
+        host.onMainFrameLoadError(
+            url = request.url?.toString() ?: "",
+            code = error.errorCode.toLong(),
+            message = error.description?.toString() ?: "Load failed",
+        )
+    }
+
+    override fun onRenderProcessGone(
+        view: WebView?,
+        detail: RenderProcessGoneDetail?,
+    ): Boolean {
+        if (view !== host.currentWebView) return false
+        return host.onRenderProcessGone()
+    }
+}
+
+internal class TunnBrowserWebChromeClient(
+    private val host: TunnBrowserChromeHost,
+    private val dialogs: TunnBrowserDialogs,
+) : WebChromeClient() {
+
+    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+        host.onProgressChanged(newProgress)
+    }
+
+    override fun onReceivedTitle(view: WebView?, title: String?) {
+        host.onTitleReceived()
+    }
+
+    override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+        if (host.isDisposed) return
+        if (icon == null) {
+            host.onFaviconReceived(null)
+            return
+        }
+        val out = ByteArrayOutputStream()
+        if (icon.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+            val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            host.onFaviconReceived("data:image/png;base64,$b64")
+        }
+    }
+
+    override fun onCreateWindow(
+        view: WebView?,
+        isDialog: Boolean,
+        isUserGesture: Boolean,
+        resultMsg: Message?,
+    ): Boolean {
+        val hit = view?.hitTestResult
+        val url = hit?.extra
+        if (!url.isNullOrEmpty() && !host.isDisposed) {
+            host.onOpenNewTab(url)
+            return true
+        }
+        return false
+    }
+
+    override fun onJsAlert(
+        view: WebView?,
+        url: String?,
+        message: String?,
+        result: JsResult?,
+    ): Boolean = dialogs.showJsAlert(url = url, message = message, result = result)
+
+    override fun onJsConfirm(
+        view: WebView?,
+        url: String?,
+        message: String?,
+        result: JsResult?,
+    ): Boolean = dialogs.showJsConfirm(url = url, message = message, result = result)
+
+    override fun onJsPrompt(
+        view: WebView?,
+        url: String?,
+        message: String?,
+        defaultValue: String?,
+        result: JsPromptResult?,
+    ): Boolean = dialogs.showJsPrompt(
+        url = url,
+        message = message,
+        defaultValue = defaultValue,
+        result = result,
+    )
+}
