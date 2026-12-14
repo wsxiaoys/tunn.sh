@@ -483,10 +483,12 @@ void main() {
               themeController: ThemeController(InMemoryThemePreferences()),
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
-              socksProxy: socksProxy,
-              roomWatch: watchSource,
-              netcheckProbe: _StubNetcheckProbe(),
-              pingProbe: pingProbe,
+              deps: AppShellDeps(
+                socksProxy: socksProxy,
+                roomWatch: watchSource,
+                netcheckProbe: _StubNetcheckProbe(),
+                pingProbe: pingProbe,
+              ),
             ),
           ),
         );

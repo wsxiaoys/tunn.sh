@@ -814,7 +814,9 @@ Specific detail sentence here.
               workspace: workspace,
               themeController: themeController,
               sftpRepository: NoNetworkSftpRepository(),
-              devPreviewBridgeFactory: devPreviewBridgeFactory,
+              deps: TerminalPageDeps(
+                devPreviewBridgeFactory: devPreviewBridgeFactory,
+              ),
             ),
           ),
         ),

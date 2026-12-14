@@ -52,10 +52,12 @@ void main() {
         themeController: ThemeController(InMemoryThemePreferences()),
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),
-        inboxRepository: inboxRepo,
-        roomWatch: roomWatch,
-        liveActivityController: liveActivityController,
-        clock: () => DateTime.utc(2026, 12, 5, 12),
+        deps: AppShellDeps(
+          inboxRepository: inboxRepo,
+          roomWatch: roomWatch,
+          liveActivityController: liveActivityController,
+          clock: () => DateTime.utc(2026, 12, 5, 12),
+        ),
       ),
     );
   }
@@ -576,7 +578,9 @@ void main() {
             themeController: ThemeController(InMemoryThemePreferences()),
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
+            deps: AppShellDeps(
+              inboxRepository: KvInboxRepository(MemoryKvStore()),
+            ),
           ),
         ),
       );
@@ -948,4 +952,64 @@ void main() {
       },
     );
   });
+
+  testWidgets(
+    'omitting clock uses DateTime.now for Inbox relative timestamps',
+    (tester) async {
+      final threeHoursAgo = DateTime.now()
+          .toUtc()
+          .subtract(const Duration(hours: 3, minutes: 30))
+          .toIso8601String();
+      final room = RoomInfo(
+        room: 'ab12',
+        self: 'iphone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'pane-clock',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  msg: 'Allow write?',
+                  since: threeHoursAgo,
+                ),
+                title: 'clock-check',
+                app: 'claude',
+                since: threeHoursAgo,
+              ),
+            ],
+          ),
+        ],
+      );
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      addTearDown(controller.dispose);
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.noNetwork(),
+      );
+      addTearDown(workspace.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppShell(
+            roomController: controller,
+            terminalRepository: FakeTerminalRepository.noNetwork(),
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          ),
+        ),
+      );
+      await settle(tester);
+
+      expect(find.text('clock-check'), findsOneWidget);
+      expect(find.text('3h'), findsOneWidget);
+    },
+  );
 }

@@ -494,7 +494,7 @@ void main() {
             workspace: workspace,
             themeController: themeController,
             sftpRepository: NoNetworkSftpRepository(),
-            onOpenBrowserUrl: opened.add,
+            deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
           ),
         ),
       );
@@ -655,6 +655,42 @@ void main() {
       expect(find.text('Open'), findsNothing);
       expect(opened, isEmpty);
     });
+
+    testWidgets(
+      'omitting onOpenBrowserUrl disables tapping a printed URL',
+      (tester) async {
+        final themeController = ThemeController(InMemoryThemePreferences());
+        await themeController.load();
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(FakeTerminalSession()),
+        );
+        addTearDown(workspace.dispose);
+        final controller = workspace.open(
+          buildHost('box').copyWith(name: 'box'),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        controller.writeTerminal('VITE ready at http://localhost:5173\r\n');
+        await tester.pump();
+
+        // Tap directly on the printed URL; with onOpenBrowserUrl omitted (null)
+        // and no devPreviewBridgeFactory, no action sheet opens.
+        await tapCell(tester, const VtCellOffset(20, 0));
+
+        expect(find.text('Open'), findsNothing);
+        expect(find.text('Copy'), findsNothing);
+      },
+    );
   });
 
   testWidgets(

@@ -24,8 +24,8 @@ extension _AppShellLifecycle on _AppShellState {
     );
   }
 
-  String get _effectiveRelayHostKey => widget.relayHostKey.isNotEmpty
-      ? widget.relayHostKey
+  String get _effectiveRelayHostKey => widget.deps.relayHostKey.isNotEmpty
+      ? widget.deps.relayHostKey
       : widget.roomController.relay.hostKey;
 
   bool _hasOpenWork() =>

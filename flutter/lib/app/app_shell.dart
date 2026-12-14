@@ -153,18 +153,9 @@ class AppShellControllers {
   final DebugLogStore? debugLogStore;
 }
 
-/// The top-level app shell. It composes onboarding vs. the room tabs (Inbox,
-/// Room), pushes the Terminal, Browser, Room Info, and Demo routes, mounts the
-/// floating in-app alert overlay, and wires the single-responsibility app
-/// coordinators.
-class AppShell extends StatefulWidget {
-  const AppShell({
-    required this.roomController,
-    required this.terminalRepository,
-    required this.workspaceController,
-    required this.themeController,
-    required this.sftpRepository,
-    required this.browserStorage,
+/// Optional dependencies and configuration for [AppShell].
+class AppShellDeps {
+  const AppShellDeps({
     this.controllers = const AppShellControllers(),
     this.inboxRepository,
     this.socksProxy,
@@ -183,18 +174,7 @@ class AppShell extends StatefulWidget {
     this.relayHostKey = '',
     this.clock = DateTime.now,
     this.alertAutoDismissAfter = const Duration(seconds: 5),
-    super.key,
   });
-
-  final RoomController roomController;
-  final SshTerminalRepository terminalRepository;
-  final TerminalWorkspaceController workspaceController;
-  final ThemeController themeController;
-  final SftpRepository sftpRepository;
-
-  /// Where the Browser's bookmarks and recent URLs are persisted, so they
-  /// survive an app restart.
-  final BrowserStorage browserStorage;
 
   /// Optional pre-constructed controllers borrowed from the parent; any omitted
   /// controller is created, owned, and disposed by [AppShell].
@@ -203,13 +183,6 @@ class AppShell extends StatefulWidget {
   /// Where per-room Inbox reminders are persisted across app restarts.
   /// Keeps entries in memory when omitted (e.g. in widget tests).
   final InboxRepository? inboxRepository;
-
-  /// Injectable clock for Inbox relative timestamps (for tests).
-  final DateTime Function() clock;
-
-  /// Auto-dismiss duration for floating in-app agent alert banners when
-  /// [AppShellControllers.alertController] is owned by [AppShell].
-  final Duration alertAutoDismissAfter;
 
   /// The room's in-process SOCKS5 proxy, or null when the embedded native
   /// engine is missing from this build (browsing then reports it unavailable).
@@ -267,6 +240,43 @@ class AppShell extends StatefulWidget {
   /// (`NativeRoomClient`) and terminal dials use.
   final String relayHostKey;
 
+  /// Injectable clock for Inbox relative timestamps (for tests).
+  final DateTime Function() clock;
+
+  /// Auto-dismiss duration for floating in-app agent alert banners when
+  /// [AppShellControllers.alertController] is owned by [AppShell].
+  final Duration alertAutoDismissAfter;
+}
+
+/// The top-level app shell. It composes onboarding vs. the room tabs (Inbox,
+/// Room), pushes the Terminal, Browser, Room Info, and Demo routes, mounts the
+/// floating in-app alert overlay, and wires the single-responsibility app
+/// coordinators.
+class AppShell extends StatefulWidget {
+  const AppShell({
+    required this.roomController,
+    required this.terminalRepository,
+    required this.workspaceController,
+    required this.themeController,
+    required this.sftpRepository,
+    required this.browserStorage,
+    this.deps = const AppShellDeps(),
+    super.key,
+  });
+
+  final RoomController roomController;
+  final SshTerminalRepository terminalRepository;
+  final TerminalWorkspaceController workspaceController;
+  final ThemeController themeController;
+  final SftpRepository sftpRepository;
+
+  /// Where the Browser's bookmarks and recent URLs are persisted, so they
+  /// survive an app restart.
+  final BrowserStorage browserStorage;
+
+  /// Optional dependencies and configuration for [AppShell].
+  final AppShellDeps deps;
+
   @override
   State<AppShell> createState() => _AppShellState();
 }
@@ -282,7 +292,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late final _OwnedSlot<InAppAlertController> _alertSlot =
       _OwnedSlot<InAppAlertController>(
         create: () => InAppAlertController(
-          autoDismissAfter: widget.alertAutoDismissAfter,
+          autoDismissAfter: widget.deps.alertAutoDismissAfter,
         ),
         disposeOwned: (controller) => controller.dispose(),
       );
@@ -315,7 +325,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _ownedDevPreviewPoolChannel = channel;
           return BrowserWorkspaceController(
             startProxy: () => _socksSyncCoordinator.ensureProxy(),
-            socksProxy: widget.socksProxy,
+            socksProxy: widget.deps.socksProxy,
             storage: widget.browserStorage,
             devPreviewViews: pool,
           );
@@ -332,14 +342,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         create: () => SocksSyncCoordinator(
           roomController: widget.roomController,
           browserWorkspace: _browserWorkspace,
-          socksProxy: widget.socksProxy,
-          relayHostKey: widget.relayHostKey,
+          socksProxy: widget.deps.socksProxy,
+          relayHostKey: widget.deps.relayHostKey,
         ),
         onAttachBorrowed: (coordinator) => coordinator.update(
           roomController: widget.roomController,
           browserWorkspace: _browserWorkspace,
-          socksProxy: widget.socksProxy,
-          relayHostKey: widget.relayHostKey,
+          socksProxy: widget.deps.socksProxy,
+          relayHostKey: widget.deps.relayHostKey,
         ),
         disposeOwned: (coordinator) => coordinator.dispose(),
         onReleaseBorrowed: (coordinator) => coordinator.stopProxy(),
@@ -350,12 +360,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         create: () => AppResumeCoordinator(
           roomController: widget.roomController,
           workspaceController: widget.workspaceController,
-          socksProxy: widget.socksProxy,
-          dialLibrary: widget.dialLibrary,
-          resetRelay: widget.resetRelay,
-          pushController: widget.pushController,
-          liveActivityController: widget.liveActivityController,
-          latencyTracker: widget.latencyTracker,
+          socksProxy: widget.deps.socksProxy,
+          dialLibrary: widget.deps.dialLibrary,
+          resetRelay: widget.deps.resetRelay,
+          pushController: widget.deps.pushController,
+          liveActivityController: widget.deps.liveActivityController,
+          latencyTracker: widget.deps.latencyTracker,
         ),
         onAcquireOwned: (_) => WidgetsBinding.instance.addObserver(this),
         onAttach: (coordinator) => coordinator.attachShell(
@@ -412,20 +422,20 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    _alertSlot.init(widget.controllers.alertController);
-    _composeDraftSlot.init(widget.controllers.composeDraftStore);
-    _debugLogSlot.init(widget.controllers.debugLogStore);
+    _alertSlot.init(widget.deps.controllers.alertController);
+    _composeDraftSlot.init(widget.deps.controllers.composeDraftStore);
+    _debugLogSlot.init(widget.deps.controllers.debugLogStore);
     _lastRoomStatus = widget.roomController.status;
     _lastLiveSnapshotVersion = widget.roomController.liveSnapshotVersion;
-    _browserWorkspaceSlot.init(widget.controllers.browserWorkspace);
-    _socksSyncSlot.init(widget.controllers.socksSyncCoordinator);
-    _resumeSlot.init(widget.controllers.resumeCoordinator);
+    _browserWorkspaceSlot.init(widget.deps.controllers.browserWorkspace);
+    _socksSyncSlot.init(widget.deps.controllers.socksSyncCoordinator);
+    _resumeSlot.init(widget.deps.controllers.resumeCoordinator);
 
     _watchCoordinator = RoomWatchCoordinator(
       roomController: widget.roomController,
       canWatch: () => _resumeCoordinator.isForeground && !_demoPageOpen,
-      source: widget.roomWatch,
-      relayHostKey: widget.relayHostKey,
+      source: widget.deps.roomWatch,
+      relayHostKey: widget.deps.relayHostKey,
     );
 
     _inboxCoordinator = InboxCoordinator(
@@ -437,17 +447,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           !_browserPageOpen &&
           !_roomInfoPageOpen &&
           !_dialRecorderPageOpen,
-      repository: widget.inboxRepository,
-      pushController: widget.pushController,
-      clock: widget.clock,
+      repository: widget.deps.inboxRepository,
+      pushController: widget.deps.pushController,
+      clock: widget.deps.clock,
     );
 
     _navigationCoordinator = ShellNavigationCoordinator(
       roomController: widget.roomController,
       workspaceController: widget.workspaceController,
       alertController: _alertController,
-      pushController: widget.pushController,
-      latencyTracker: widget.latencyTracker,
+      pushController: widget.deps.pushController,
+      latencyTracker: widget.deps.latencyTracker,
       isActive: () => mounted,
       isTerminalOpen: () =>
           _terminalPageOpen &&
@@ -478,31 +488,31 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
     _shareCoordinator = ShareToAgentCoordinator(
       shareHandoffService:
-          widget.shareHandoffService ?? _defaultShareHandoffService,
+          widget.deps.shareHandoffService ?? _defaultShareHandoffService,
       roomController: widget.roomController,
       workspaceController: widget.workspaceController,
       sftpRepository: widget.sftpRepository,
       themeController: widget.themeController,
       contextProvider: () => mounted ? context : null,
       openTerminalForNode: _openTerminalForShare,
-      clock: widget.clock,
+      clock: widget.deps.clock,
     );
 
     _syncBrowserNodes();
     _syncTerminalSnapshots();
     _attachWorkspaceTabCloseHooks(widget.workspaceController);
     unawaited(_browserWorkspace.loadPersisted());
-    widget.pushController?.attachTapHandler(
+    widget.deps.pushController?.attachTapHandler(
       _navigationCoordinator.handlePushTap,
     );
-    widget.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
+    widget.deps.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _syncLiveNodeAgents();
       _mountAlertOverlay();
-      widget.pushController?.start();
+      widget.deps.pushController?.start();
       _shareCoordinator.start();
-      unawaited(widget.liveActivityController?.load());
+      unawaited(widget.deps.liveActivityController?.load());
       unawaited(widget.roomController.init());
     });
     widget.roomController.addListener(_onRoomControllerChanged);
@@ -523,22 +533,22 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     var deferAlertSync = false;
     var deferOverlayRebuild = false;
 
-    if (_alertSlot.sync(widget.controllers.alertController)) {
+    if (_alertSlot.sync(widget.deps.controllers.alertController)) {
       deferAlertSync = true;
       deferOverlayRebuild = true;
     }
 
-    _composeDraftSlot.sync(widget.controllers.composeDraftStore);
-    _debugLogSlot.sync(widget.controllers.debugLogStore);
+    _composeDraftSlot.sync(widget.deps.controllers.composeDraftStore);
+    _debugLogSlot.sync(widget.deps.controllers.debugLogStore);
 
-    if (oldWidget.controllers.browserWorkspace !=
-            widget.controllers.browserWorkspace ||
-        oldWidget.controllers.socksSyncCoordinator !=
-            widget.controllers.socksSyncCoordinator) {
+    if (oldWidget.deps.controllers.browserWorkspace !=
+            widget.deps.controllers.browserWorkspace ||
+        oldWidget.deps.controllers.socksSyncCoordinator !=
+            widget.deps.controllers.socksSyncCoordinator) {
       _socksSyncSlot.releaseForRebind();
       _browserWorkspaceSlot.releaseForRebind();
-      _browserWorkspaceSlot.init(widget.controllers.browserWorkspace);
-      _socksSyncSlot.init(widget.controllers.socksSyncCoordinator);
+      _browserWorkspaceSlot.init(widget.deps.controllers.browserWorkspace);
+      _socksSyncSlot.init(widget.deps.controllers.socksSyncCoordinator);
       unawaited(_browserWorkspace.loadPersisted());
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
@@ -551,40 +561,40 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _socksSyncCoordinator.update(
       roomController: widget.roomController,
       browserWorkspace: _browserWorkspace,
-      socksProxy: widget.socksProxy,
-      relayHostKey: widget.relayHostKey,
+      socksProxy: widget.deps.socksProxy,
+      relayHostKey: widget.deps.relayHostKey,
     );
     _inboxCoordinator.update(
       roomController: widget.roomController,
       workspaceController: widget.workspaceController,
-      repository: widget.inboxRepository,
-      pushController: widget.pushController,
-      clock: widget.clock,
+      repository: widget.deps.inboxRepository,
+      pushController: widget.deps.pushController,
+      clock: widget.deps.clock,
     );
     _navigationCoordinator.update(
       roomController: widget.roomController,
       workspaceController: widget.workspaceController,
       alertController: _alertController,
-      pushController: widget.pushController,
-      latencyTracker: widget.latencyTracker,
+      pushController: widget.deps.pushController,
+      latencyTracker: widget.deps.latencyTracker,
     );
     _watchCoordinator.update(
       roomController: widget.roomController,
-      source: widget.roomWatch,
-      relayHostKey: widget.relayHostKey,
+      source: widget.deps.roomWatch,
+      relayHostKey: widget.deps.relayHostKey,
     );
     _shareCoordinator.update(
       shareHandoffService:
-          widget.shareHandoffService ?? _defaultShareHandoffService,
+          widget.deps.shareHandoffService ?? _defaultShareHandoffService,
       roomController: widget.roomController,
       workspaceController: widget.workspaceController,
       sftpRepository: widget.sftpRepository,
       themeController: widget.themeController,
-      clock: widget.clock,
+      clock: widget.deps.clock,
     );
 
     if (oldWidget.roomController != widget.roomController ||
-        oldWidget.inboxRepository != widget.inboxRepository) {
+        oldWidget.deps.inboxRepository != widget.deps.inboxRepository) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _inboxCoordinator.sync();
@@ -642,36 +652,36 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         }
       });
     }
-    if (_resumeSlot.sync(widget.controllers.resumeCoordinator)) {
+    if (_resumeSlot.sync(widget.deps.controllers.resumeCoordinator)) {
       resyncWatch = true;
     } else {
       _resumeSlot.ownedValue?.update(
         roomController: widget.roomController,
         workspaceController: widget.workspaceController,
-        socksProxy: widget.socksProxy,
-        dialLibrary: widget.dialLibrary,
-        resetRelay: widget.resetRelay,
-        pushController: widget.pushController,
-        liveActivityController: widget.liveActivityController,
-        latencyTracker: widget.latencyTracker,
+        socksProxy: widget.deps.socksProxy,
+        dialLibrary: widget.deps.dialLibrary,
+        resetRelay: widget.deps.resetRelay,
+        pushController: widget.deps.pushController,
+        liveActivityController: widget.deps.liveActivityController,
+        latencyTracker: widget.deps.latencyTracker,
       );
     }
-    if (oldWidget.pushController != widget.pushController) {
-      oldWidget.pushController?.detachTapHandler(
+    if (oldWidget.deps.pushController != widget.deps.pushController) {
+      oldWidget.deps.pushController?.detachTapHandler(
         _navigationCoordinator.handlePushTap,
       );
-      widget.pushController?.attachTapHandler(
+      widget.deps.pushController?.attachTapHandler(
         _navigationCoordinator.handlePushTap,
       );
-      widget.pushController?.start();
+      widget.deps.pushController?.start();
     }
-    if (oldWidget.liveActivityController != widget.liveActivityController) {
-      oldWidget.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
-      widget.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
-      unawaited(widget.liveActivityController?.load());
+    if (oldWidget.deps.liveActivityController != widget.deps.liveActivityController) {
+      oldWidget.deps.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
+      widget.deps.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
+      unawaited(widget.deps.liveActivityController?.load());
     }
-    if (oldWidget.roomWatch != widget.roomWatch ||
-        oldWidget.relayHostKey != widget.relayHostKey) {
+    if (oldWidget.deps.roomWatch != widget.deps.roomWatch ||
+        oldWidget.deps.relayHostKey != widget.deps.relayHostKey) {
       resyncWatch = true;
     }
     if (resyncWatch) {
@@ -688,10 +698,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _inboxCoordinator.dispose();
     _blockedTargets.dispose();
     _resumeSlot.dispose();
-    widget.pushController?.detachTapHandler(
+    widget.deps.pushController?.detachTapHandler(
       _navigationCoordinator.handlePushTap,
     );
-    widget.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
+    widget.deps.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
     _pendingPairingDeepLink = null;
     _pendingDiagnosticDeepLink = null;
     _alertOverlayEntry?.remove();
@@ -728,7 +738,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _composeDraftStore.flush().ignore();
     _alertController.suspendForBackground(widget.roomController.room);
     _inboxCoordinator.markRoomSnapshotStale();
-    widget.liveActivityController?.markRoomSnapshotStale();
+    widget.deps.liveActivityController?.markRoomSnapshotStale();
     _watchCoordinator.sync();
   }
 
@@ -914,8 +924,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         key: _feedbackHostKey,
         enabled: true,
         palette: widget.themeController.palette,
-        feedbackService: widget.feedbackService ?? _defaultFeedbackService,
-        screenshotSignal: widget.screenshotSignal ?? _defaultScreenshotSignal,
+        feedbackService: widget.deps.feedbackService ?? _defaultFeedbackService,
+        screenshotSignal: widget.deps.screenshotSignal ?? _defaultScreenshotSignal,
         diagnosticsBuilder: _buildRedactedDiagnostics,
         debugLogAttachmentBuilder: _buildDebugLogAttachment,
         child: content,

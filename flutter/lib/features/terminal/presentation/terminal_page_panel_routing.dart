@@ -23,8 +23,8 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       context: context,
       rawUrl: rawUrl,
       nodeName: widget.workspace.activeSession?.host.name ?? '',
-      onOpenBrowserUrl: widget.onOpenBrowserUrl,
-      onOpenDevPreview: widget.devPreviewBridgeFactory == null
+      onOpenBrowserUrl: widget.deps.onOpenBrowserUrl,
+      onOpenDevPreview: widget.deps.devPreviewBridgeFactory == null
           ? null
           : _openDevPreview,
     );
@@ -199,8 +199,8 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       brightness: Theme.of(context).brightness,
       initialDirectory: initialDirectory,
       onOpenLink:
-          widget.onOpenBrowserUrl == null &&
-              widget.devPreviewBridgeFactory == null
+          widget.deps.onOpenBrowserUrl == null &&
+              widget.deps.devPreviewBridgeFactory == null
           ? null
           : _handleTerminalUrlTap,
       onOpenNewTabInDirectory: (dir) => openTabDir = dir,
@@ -234,8 +234,8 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       path: path,
       initialFloatingItem: initialFloatingItem,
       onOpenLink:
-          widget.onOpenBrowserUrl == null &&
-              widget.devPreviewBridgeFactory == null
+          widget.deps.onOpenBrowserUrl == null &&
+              widget.deps.devPreviewBridgeFactory == null
           ? null
           : _handleTerminalUrlTap,
       onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
@@ -301,7 +301,7 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       final wasDead =
           tabId != null &&
           tabId.isNotEmpty &&
-          (widget.devPreviewViewPool?.takeViewDead(tabId) ?? false);
+          (widget.deps.devPreviewViewPool?.takeViewDead(tabId) ?? false);
       final matchesCurrent =
           !wasDead &&
           _devPreviewSessionNotifier != null &&

@@ -88,10 +88,12 @@ void main() {
           themeController: ThemeController(InMemoryThemePreferences()),
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          inboxRepository: inboxRepository,
-          roomWatch: roomWatch,
-          alertAutoDismissAfter: autoDismissAfter,
-          clock: () => DateTime.utc(2026, 12, 6, 9, 10),
+          deps: AppShellDeps(
+            inboxRepository: inboxRepository,
+            roomWatch: roomWatch,
+            alertAutoDismissAfter: autoDismissAfter,
+            clock: () => DateTime.utc(2026, 12, 6, 9, 10),
+          ),
         ),
       ),
     );
@@ -1244,6 +1246,69 @@ void main() {
       expect(shell.workspace.activeSession?.activeTab?.id, 'pane-2');
       expect(terminalFocusNode.hasFocus, isFalse);
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'omitting alertAutoDismissAfter auto-dismisses the alert banner after 5 seconds',
+    (tester) async {
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: _buildRoom()),
+      );
+      addTearDown(controller.dispose);
+      final terminalRepo = FakeTerminalRepository.noNetwork();
+      final workspace = TerminalWorkspaceController(terminalRepo);
+      addTearDown(workspace.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppShell(
+            roomController: controller,
+            terminalRepository: terminalRepo,
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            deps: AppShellDeps(
+              inboxRepository: KvInboxRepository(MemoryKvStore()),
+            ),
+          ),
+        ),
+      );
+      await settle(tester);
+
+      // Move off Inbox so the floating in-app alert banner is eligible to show.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: [
+            _agent(
+              'pane-default-dismiss',
+              'approve-default',
+              app: 'claude',
+              kind: AgentBlockedKind.permission,
+              msg: 'Allow default timeout?',
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(alertCard(), findsOneWidget);
+
+      // Still visible before the 5-second default elapses (at 4.5s).
+      await tester.pump(const Duration(seconds: 4));
+      await settle(tester);
+      expect(alertCard(), findsOneWidget);
+
+      // Auto-dismisses once the 5-second default elapses.
+      await tester.pump(const Duration(seconds: 1));
+      await settle(tester);
+      expect(alertCard(), findsNothing);
     },
   );
 }

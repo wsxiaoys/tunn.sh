@@ -363,7 +363,9 @@ void main() {
             themeController: ThemeController(InMemoryThemePreferences()),
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            liveActivityController: liveActivityController,
+            deps: AppShellDeps(
+              liveActivityController: liveActivityController,
+            ),
           ),
         ),
       );
@@ -428,7 +430,9 @@ void main() {
               themeController: ThemeController(InMemoryThemePreferences()),
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
-              liveActivityController: liveActivityController,
+              deps: AppShellDeps(
+                liveActivityController: liveActivityController,
+              ),
             ),
           ),
         );

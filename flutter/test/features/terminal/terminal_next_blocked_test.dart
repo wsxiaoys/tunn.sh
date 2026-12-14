@@ -132,9 +132,11 @@ void main() {
         workspace: workspace,
         themeController: themeController,
         sftpRepository: NoNetworkSftpRepository(),
-        blockedTargets: blockedTargets,
-        onSelectBlockedTarget: selected.add,
-        nextBlockedPillDuration: pillDuration,
+        deps: TerminalPageDeps(
+          blockedTargets: blockedTargets,
+          onSelectBlockedTarget: selected.add,
+          nextBlockedPillDuration: pillDuration,
+        ),
       ),
     );
 

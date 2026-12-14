@@ -8,7 +8,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:tunn_app/core/domain/dev_preview_host.dart';
-import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
@@ -18,7 +17,6 @@ import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
-import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
@@ -28,6 +26,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bri
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
@@ -48,13 +47,11 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_viewer_
 import 'package:vt/vt.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+export 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
+
 part 'terminal_page_dev_preview.dart';
 part 'terminal_page_files_upload.dart';
 part 'terminal_page_panel_routing.dart';
-
-/// Picks local files for upload; injectable so tests can avoid the native
-/// file picker. Returns null when the user cancels.
-typedef TerminalUploadFilePicker = Future<List<SftpUploadFile>?> Function();
 
 /// Inserts [token] into [current] at the active selection (or at the end when
 /// the selection is invalid), adding a single leading space when adjacent to
@@ -95,63 +92,14 @@ class TerminalPage extends StatefulWidget {
     required this.workspace,
     required this.themeController,
     required this.sftpRepository,
-    this.draftStore,
-    this.uploadFilePicker,
-    this.onOpenBrowserUrl,
-    this.devPreviewHost,
-    this.devPreviewBridgeFactory,
-    this.devPreviewViewPool,
-    this.blockedTargets,
-    this.onSelectBlockedTarget,
-    this.nextBlockedPillDuration = const Duration(seconds: 7),
-    this.screenshotEvents,
-    this.captureScreenshotOverride,
-    this.recentScreenshotTtl = const Duration(seconds: 30),
+    this.deps = const TerminalPageDeps(),
     super.key,
   });
 
   final TerminalWorkspaceController workspace;
   final ThemeController themeController;
   final SftpRepository sftpRepository;
-  final ComposeDraftStore? draftStore;
-  final TerminalUploadFilePicker? uploadFilePicker;
-
-  /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
-  /// tap on a printed URL does nothing.
-  final ValueChanged<String>? onOpenBrowserUrl;
-
-  /// Optional host capabilities for in-terminal Dev Preview bookmarking and
-  /// per-origin `Host: localhost` rewriting.
-  final DevPreviewHost? devPreviewHost;
-
-  /// Optional factory that creates a live WebView bridge for the in-terminal
-  /// Dev Preview overlay. When null, loopback links open in [onOpenBrowserUrl].
-  final TerminalDevPreviewBridgeFactory? devPreviewBridgeFactory;
-
-  /// Optional global keep-alive pool for in-terminal Dev Preview views.
-  final DevPreviewViewPool? devPreviewViewPool;
-
-  /// Ordered list of other `blocked` agents in the room (excluding the
-  /// currently viewed `(node, tab)`), surfaced as a floating "Next blocked"
-  /// pill above the keyboard/keypad while blocked and right after unblocking.
-  final ValueListenable<List<BlockedAgentTarget>>? blockedTargets;
-
-  /// Jumps directly to a blocked agent target (same-node tab or cross-node).
-  final ValueChanged<BlockedAgentTarget>? onSelectBlockedTarget;
-
-  /// Auto-dismiss timeout for the post-unblock "Next blocked" pill.
-  final Duration nextBlockedPillDuration;
-
-  /// Optional OS screenshot event stream; when an event arrives while this page
-  /// is mounted, a PNG snapshot is cached for [recentScreenshotTtl] so the
-  /// keyboard bar's upload keycap becomes screenshot-aware.
-  final Stream<void>? screenshotEvents;
-
-  /// Optional PNG capture override for deterministic widget tests.
-  final Future<Uint8List?> Function()? captureScreenshotOverride;
-
-  /// How long a captured screenshot remains armed on the upload keycap.
-  final Duration recentScreenshotTtl;
+  final TerminalPageDeps deps;
 
   static const Key tuiCommentPopoverKey = Key(
     'terminal_tui_inline_comment_popover',
@@ -241,10 +189,10 @@ class _TerminalPageState extends State<TerminalPage>
       _devPreviewSessionNotifier?.value;
 
   List<BlockedAgentTarget> get _currentBlockedTargets =>
-      widget.blockedTargets?.value ?? const <BlockedAgentTarget>[];
+      widget.deps.blockedTargets?.value ?? const <BlockedAgentTarget>[];
 
   Listenable _buildPaneListenable() {
-    final targets = widget.blockedTargets;
+    final targets = widget.deps.blockedTargets;
     if (targets == null) {
       return Listenable.merge([widget.workspace, _tuiCommentsController]);
     }
@@ -263,13 +211,13 @@ class _TerminalPageState extends State<TerminalPage>
     _draftBinder = TerminalComposeDraftBinder(
       composeController: _composeController,
       isMounted: () => mounted,
-      initialStore: widget.draftStore,
+      initialStore: widget.deps.draftStore,
     );
     unawaited(WakelockPlus.enable());
     _focusNode.addListener(_handleFocusNodeChanged);
     _composeController.addListener(_handleComposeControllerChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
-    widget.blockedTargets?.addListener(_handleBlockedTargetsChanged);
+    widget.deps.blockedTargets?.addListener(_handleBlockedTargetsChanged);
     final initialActive = widget.workspace.activeSession;
     _wasActiveTabBlocked = initialActive?.isActiveTabBlocked ?? false;
     _lastScopeKey = initialActive == null
@@ -320,18 +268,20 @@ class _TerminalPageState extends State<TerminalPage>
       _paneListenable = _buildPaneListenable();
       _syncWorkspace(notifyComments: false);
     }
-    if (oldWidget.blockedTargets != widget.blockedTargets) {
-      oldWidget.blockedTargets?.removeListener(_handleBlockedTargetsChanged);
-      widget.blockedTargets?.addListener(_handleBlockedTargetsChanged);
+    if (oldWidget.deps.blockedTargets != widget.deps.blockedTargets) {
+      oldWidget.deps.blockedTargets?.removeListener(
+        _handleBlockedTargetsChanged,
+      );
+      widget.deps.blockedTargets?.addListener(_handleBlockedTargetsChanged);
       _paneListenable = _buildPaneListenable();
       if (_showNextBlockedPill && _currentBlockedTargets.isEmpty) {
         _dismissNextBlockedPill();
       }
     }
-    if (oldWidget.draftStore != widget.draftStore) {
-      _draftBinder.replaceStore(widget.draftStore);
+    if (oldWidget.deps.draftStore != widget.deps.draftStore) {
+      _draftBinder.replaceStore(widget.deps.draftStore);
     }
-    if (oldWidget.screenshotEvents != widget.screenshotEvents) {
+    if (oldWidget.deps.screenshotEvents != widget.deps.screenshotEvents) {
       _syncScreenshotSubscription();
     }
   }
@@ -354,7 +304,7 @@ class _TerminalPageState extends State<TerminalPage>
     if (_devPreviewRouteOpen) {
       final tabId = _devPreviewBridge?.tabId;
       if (tabId != null && tabId.isNotEmpty) {
-        unawaited(widget.devPreviewViewPool?.markHidden(tabId));
+        unawaited(widget.deps.devPreviewViewPool?.markHidden(tabId));
       }
     }
     _releaseDevPreviewBridge();
@@ -371,7 +321,7 @@ class _TerminalPageState extends State<TerminalPage>
     _focusNode.removeListener(_handleFocusNodeChanged);
     _composeController.removeListener(_handleComposeControllerChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
-    widget.blockedTargets?.removeListener(_handleBlockedTargetsChanged);
+    widget.deps.blockedTargets?.removeListener(_handleBlockedTargetsChanged);
     _draftBinder.dispose();
     _focusedSession?.notifyBlur();
     _scrollToBottomSignal.dispose();
@@ -412,7 +362,7 @@ class _TerminalPageState extends State<TerminalPage>
   void _showPostUnblockPill() {
     _nextBlockedPillTimer?.cancel();
     _nextBlockedPillTimer = Timer(
-      widget.nextBlockedPillDuration,
+      widget.deps.nextBlockedPillDuration,
       _dismissNextBlockedPill,
     );
     if (!_showNextBlockedPill && mounted) {
@@ -455,7 +405,7 @@ class _TerminalPageState extends State<TerminalPage>
   void _handleSelectBlockedTarget(BlockedAgentTarget target) {
     _dismissedWhileBlockedScopeKey = null;
     _dismissNextBlockedPill();
-    widget.onSelectBlockedTarget?.call(target);
+    widget.deps.onSelectBlockedTarget?.call(target);
   }
 
   bool _takePendingSnapToBottom(TerminalSessionController session) {
@@ -551,7 +501,7 @@ class _TerminalPageState extends State<TerminalPage>
         active.isConnected &&
         !_lastKeyboardUp &&
         _currentBlockedTargets.isNotEmpty &&
-        widget.onSelectBlockedTarget != null) {
+        widget.deps.onSelectBlockedTarget != null) {
       _showPostUnblockPill();
     }
     final snapRequested = _takePendingSnapToBottom(active);
@@ -645,7 +595,7 @@ class _TerminalPageState extends State<TerminalPage>
         _recentScreenshotBytes = pngBytes;
       });
       _recentScreenshotTimer = Timer(
-        widget.recentScreenshotTtl,
+        widget.deps.recentScreenshotTtl,
         _clearRecentScreenshot,
       );
     } finally {
@@ -763,7 +713,7 @@ class _TerminalPageState extends State<TerminalPage>
                     activeSession.isConnected &&
                     !activeSession.isSwitchingTab &&
                     blockedTargets.isNotEmpty &&
-                    widget.onSelectBlockedTarget != null;
+                    widget.deps.onSelectBlockedTarget != null;
                 final activeTuiComments = _tuiCommentsController
                     .commentsForScope(activeScopeKey);
                 final activeTuiDraft = _tuiCommentsController.activeDraft;
@@ -846,8 +796,9 @@ class _TerminalPageState extends State<TerminalPage>
                                 }
                               },
                               onTapUrl:
-                                  widget.onOpenBrowserUrl == null &&
-                                      widget.devPreviewBridgeFactory == null
+                                  widget.deps.onOpenBrowserUrl == null &&
+                                      widget.deps.devPreviewBridgeFactory ==
+                                          null
                                   ? null
                                   : _handleTerminalUrlTap,
                               onTapFilePath: (target) => unawaited(
@@ -882,7 +833,7 @@ class _TerminalPageState extends State<TerminalPage>
                               blockedTargets: blockedTargets,
                               showNextBlockedPill: showNextBlockedPill,
                               onSelectBlockedTarget:
-                                  widget.onSelectBlockedTarget == null
+                                  widget.deps.onSelectBlockedTarget == null
                                   ? null
                                   : _handleSelectBlockedTarget,
                               onDismissNextBlockedPill:
