@@ -276,6 +276,149 @@ func TestRunResumeReconnect(t *testing.T) {
 	<-h.done
 }
 
+// TestRunResumeRedialDefersRouteReport proves a resume redial parks its
+// Config.OnRoute publication until the replacement transport is attached and
+// the link is back up: no OnRoute event fires between link-down and link-up,
+// and OnRoute fires after link-up with the settled route kind.
+func TestRunResumeRedialDefersRouteReport(t *testing.T) {
+	t.Parallel()
+
+	type ev struct {
+		isLink bool
+		up     bool
+		route  Route
+	}
+
+	var (
+		mu             sync.Mutex
+		events         []ev
+		sawInitialUp   bool
+		sawDown        bool
+		sawUpAfterDown bool
+		sawRoutePostUp bool
+	)
+	initialUpCh := make(chan struct{})
+	routePostUpCh := make(chan struct{})
+
+	reattached := make(chan struct{})
+	rec := &connRecorder{onAdd: func(n int) {
+		if n == 2 {
+			close(reattached)
+		}
+	}}
+
+	pr, pw := io.Pipe()
+	h := startResumeRun(t, "", rec.serve, Config{
+		Stdin:     pr,
+		HeadStart: 3 * time.Second,
+		OnLink: func(up bool) {
+			mu.Lock()
+			events = append(events, ev{isLink: true, up: up})
+			if up && !sawInitialUp {
+				sawInitialUp = true
+				close(initialUpCh)
+			} else if !up && sawInitialUp {
+				sawDown = true
+			} else if up && sawDown {
+				sawUpAfterDown = true
+			}
+			mu.Unlock()
+		},
+		OnRoute: func(rt Route) {
+			mu.Lock()
+			events = append(events, ev{isLink: false, route: rt})
+			if sawUpAfterDown && !sawRoutePostUp {
+				sawRoutePostUp = true
+				close(routePostUpCh)
+			}
+			mu.Unlock()
+		},
+	})
+
+	if _, err := pw.Write([]byte("first\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !h.out.waitFor(len("first\n"), 8*time.Second) {
+		t.Fatalf("no first echo; got %q", h.out.String())
+	}
+	select {
+	case <-initialUpCh:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for initial OnLink(true)")
+	}
+
+	// Sever the live transport; the resume engine must redial and reattach.
+	first := rec.first()
+	if first == nil {
+		t.Fatal("no transport was recorded")
+	}
+	_ = first.Close()
+
+	select {
+	case <-reattached:
+	case <-time.After(8 * time.Second):
+		t.Fatal("client did not open a replacement transport after disconnect")
+	}
+	if _, err := pw.Write([]byte("second\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !h.out.waitFor(len("first\nsecond\n"), 8*time.Second) {
+		t.Fatalf("no post-reconnect echo; got %q", h.out.String())
+	}
+	select {
+	case <-routePostUpCh:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for OnRoute after post-redial link-up")
+	}
+
+	h.cancel()
+	<-h.done
+
+	mu.Lock()
+	got := append([]ev(nil), events...)
+	mu.Unlock()
+
+	downIdx := -1
+	for i, e := range got {
+		if e.isLink && !e.up {
+			downIdx = i
+			break
+		}
+	}
+	if downIdx < 0 {
+		t.Fatalf("missing link-down event in %+v", got)
+	}
+	upIdx := -1
+	for i := downIdx + 1; i < len(got); i++ {
+		if got[i].isLink && got[i].up {
+			upIdx = i
+			break
+		}
+	}
+	if upIdx < 0 {
+		t.Fatalf("missing link-up event after downIdx=%d in %+v", downIdx, got)
+	}
+	for i := downIdx + 1; i < upIdx; i++ {
+		if !got[i].isLink {
+			t.Fatalf("unexpected OnRoute(%+v) between link-down (idx %d) and link-up (idx %d); events=%+v", got[i].route, downIdx, upIdx, got)
+		}
+	}
+	var postUpRoute *Route
+	for i := upIdx + 1; i < len(got); i++ {
+		if !got[i].isLink {
+			r := got[i].route
+			postUpRoute = &r
+			break
+		}
+	}
+	if postUpRoute == nil {
+		t.Fatalf("missing OnRoute after link-up (idx %d); events=%+v", upIdx, got)
+	}
+	if postUpRoute.Kind != "direct" {
+		t.Fatalf("post-up route kind = %q, want %q; events=%+v", postUpRoute.Kind, "direct", got)
+	}
+}
+
 // TestRunResumeDisabled proves TUNN_RESUME forces the exact legacy raw pipe
 // even when the node advertises resume: the raw echo backend (which does not
 // speak the resume protocol) round-trips the bytes verbatim, whereas a resume
@@ -725,10 +868,13 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 	<-h.done
 }
 
-// TestRedialEarlyWinnerReportsRoute proves that when redial takes an early
-// winner established during learnPeer (before a full race), it still reports
-// the route via Config.OnRoute so callers/UI observe the new path.
-func TestRedialEarlyWinnerReportsRoute(t *testing.T) {
+// TestRedialEarlyWinnerDefersRouteReport proves that when redial takes an early
+// winner established during learnPeer (before a full race), it does NOT report
+// the route via Config.OnRoute while the link is still down: the route KIND is
+// set immediately (engine logic reads currentRouteKind back), but the OnRoute
+// publication is parked until the link-up callback flushes it, so callers/UI
+// observe the new path only once the transport is actually attached.
+func TestRedialEarlyWinnerDefersRouteReport(t *testing.T) {
 	t.Parallel()
 	var (
 		mu     sync.Mutex
@@ -766,11 +912,26 @@ func TestRedialEarlyWinnerReportsRoute(t *testing.T) {
 	}
 	defer conn.Close()
 
+	// The route must NOT be published while the link is still down.
 	mu.Lock()
 	got := append([]Route(nil), routes...)
 	mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("OnRoute fired before link-up: %+v", got)
+	}
+	// The route KIND is still set immediately for engine logic that reads it back.
+	if kind := r.currentRouteKind(); kind != "direct-wan" {
+		t.Fatalf("currentRouteKind = %q, want %q (set immediately while parked)", kind, "direct-wan")
+	}
+
+	// The link-up callback publishes the parked route.
+	r.flushParkedRoute()
+
+	mu.Lock()
+	got = append([]Route(nil), routes...)
+	mu.Unlock()
 	if len(got) != 1 || got[0].Kind != "direct-wan" || got[0].RTT != 14*time.Millisecond {
-		t.Fatalf("OnRoute reports = %+v, want [{Kind:direct-wan RTT:14ms}]", got)
+		t.Fatalf("OnRoute after link-up = %+v, want [{Kind:direct-wan RTT:14ms}]", got)
 	}
 }
 

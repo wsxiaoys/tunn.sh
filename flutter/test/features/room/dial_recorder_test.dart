@@ -1183,6 +1183,106 @@ void main() {
         expect(messages, contains('dial workstation-a: link down (relay)'));
       },
     );
+
+    test(
+      'does not record a second link down line when kind changes while linkDown is already true',
+      () async {
+        final roomController = await _readyRoomController(
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              platform: 'linux/amd64',
+            ),
+          ],
+        );
+        addTearDown(roomController.dispose);
+
+        final debugLogStore = DebugLogStore.mock(enabled: true);
+        addTearDown(debugLogStore.dispose);
+
+        _DialSessionRecord? activeSession;
+        final tunnDial = _FakeTunnDial(
+          onConnect: (session) {
+            activeSession = session;
+            session.routeNotifier.value = const TunnelRoute(
+              kind: TunnelRouteKind.relay,
+              rtt: Duration(milliseconds: 44),
+              link: TunnelLink.up,
+            );
+          },
+        );
+
+        final recorder = DialRecorderController(
+          roomController: roomController,
+          netcheckProbe: _FakeNetcheckProbe(),
+          pingProbe: _FakePingProbe(),
+          tunnDial: tunnDial,
+          debugLogStore: debugLogStore,
+          autoShareFeedback: false,
+          setWakelock: (_) async {},
+          holdDuration: const Duration(seconds: 30),
+        );
+        addTearDown(recorder.dispose);
+
+        final initialRouteRecorded = Completer<void>();
+        void onRecorderChanged() {
+          if (recorder.activeRoute != null &&
+              !initialRouteRecorded.isCompleted) {
+            initialRouteRecorded.complete();
+          }
+        }
+
+        recorder.addListener(onRecorderChanged);
+        addTearDown(() => recorder.removeListener(onRecorderChanged));
+
+        final runFuture = recorder.start();
+        await initialRouteRecorded.future;
+
+        activeSession!.routeNotifier.value = const TunnelRoute(
+          kind: TunnelRouteKind.relay,
+          rtt: Duration(milliseconds: 44),
+          link: TunnelLink.down,
+        );
+
+        activeSession!.routeNotifier.value = const TunnelRoute(
+          kind: TunnelRouteKind.directWan,
+          rtt: Duration(milliseconds: 69),
+          link: TunnelLink.down,
+        );
+
+        activeSession!.routeNotifier.value = const TunnelRoute(
+          kind: TunnelRouteKind.directWan,
+          rtt: Duration(milliseconds: 69),
+          link: TunnelLink.up,
+        );
+
+        recorder.stop();
+        await runFuture;
+
+        final messages = recorder.events.map((e) => e.message).toList();
+        expect(messages, contains('dial workstation-a: route=relay rtt=44ms'));
+        expect(messages, contains('dial workstation-a: link down (relay)'));
+        expect(
+          messages,
+          contains('dial workstation-a: route=direct-wan rtt=69ms'),
+        );
+        expect(
+          messages.where(
+            (m) => m.contains('link down') && m.contains('direct-wan'),
+          ),
+          isEmpty,
+        );
+        expect(
+          messages
+              .where(
+                (m) => m.startsWith('dial workstation-a: route=direct-wan'),
+              )
+              .length,
+          1,
+        );
+      },
+    );
   });
 
   group('RoomInfoPage & DialRecorderPage widgets', () {

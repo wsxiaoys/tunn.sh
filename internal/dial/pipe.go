@@ -162,33 +162,34 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			} else {
 				r.detachAt.CompareAndSwap(0, time.Now().UnixNano())
 				r.cancelUpgradeProbe()
+				r.linkDown.Store(true)
+				r.parkedRoute.Store(nil)
 			}
-			if onLink == nil {
-				return
-			}
-			linkMu.Lock()
-			defer linkMu.Unlock()
-			if rctx.Err() != nil {
-				return
-			}
-			if !hasReported {
-				hasReported = true
-				if !up {
-					// Detached in the brief instant between <-cl.Ready() and
-					// cl.OnTransport(...): report the initial "up" before "down"
-					// so callers observe the full transition without missing an
-					// early drop.
-					onLink(true)
+			if onLink != nil {
+				linkMu.Lock()
+				if rctx.Err() == nil {
+					if !hasReported {
+						hasReported = true
+						if !up {
+							// Detached in the brief instant between <-cl.Ready() and
+							// cl.OnTransport(...): report the initial "up" before "down"
+							// so callers observe the full transition without missing an
+							// early drop.
+							onLink(true)
+						}
+						lastUp = up
+						onLink(up)
+					} else if lastUp != up {
+						lastUp = up
+						onLink(up)
+					}
 				}
-				lastUp = up
-				onLink(up)
-				return
+				linkMu.Unlock()
 			}
-			if lastUp == up {
-				return
+			if up && rctx.Err() == nil {
+				r.linkDown.Store(false)
+				r.flushParkedRoute()
 			}
-			lastUp = up
-			onLink(up)
 		}
 		cl.OnTransport(emitLink)
 		defer cl.OnTransport(nil)

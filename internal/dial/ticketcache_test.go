@@ -304,6 +304,82 @@ func TestDirect0RTTDefersRouteRTT(t *testing.T) {
 	}
 }
 
+// TestDirect0RTTParksRouteWhileLinkDown: on a resume redial the link is down
+// when the 0-RTT handshake settles (strictly before REATTACH → OK drives
+// link-up). The late RTT report must be parked instead of calling OnRoute while
+// the link is down, and flushed only once the link comes back up.
+func TestDirect0RTTParksRouteWhileLinkDown(t *testing.T) {
+	t.Parallel()
+	const d = 60 * time.Millisecond
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 4
+	sim := startEarlySim(t, key, tk, true, d, echoBackend)
+
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	r := earlyRunner(t, d, cachePath)
+	cache := r.ticketCacheFor(pub)
+	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	routes := make(chan Route, 8)
+	r.cfg.OnRoute = func(rt Route) { routes <- rt }
+
+	// 1. Warm the ticket with a plain 1-RTT dial (no cached session yet).
+	if _, _, err := echoTrip(t, r, cand, "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache)); err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	if u := sim.awaitUsed(t); u {
+		t.Fatal("the warm dial reported 0-RTT")
+	}
+	waitTicket(t, cache)
+
+	// 2. Simulate a redial while the link is down.
+	r.linkDown.Store(true)
+
+	// 3. Resume in 0-RTT: the winner must be marked pending.
+	w, _, err := echoTrip(t, r, cand, "tok-redial", pinTLSDirectCached(pub, "tok-redial", 0, cache))
+	if err != nil {
+		t.Fatalf("0-RTT dial: %v", err)
+	}
+	defer w.rw.Close()
+	if u := sim.awaitUsed(t); !u {
+		t.Fatal("the second dial did not use 0-RTT")
+	}
+	if !w.rttPending {
+		t.Fatal("a 0-RTT winner was not marked pending")
+	}
+
+	// 4. Wait for the handshake to settle, then verify OnRoute does not fire
+	// while the link is still down.
+	select {
+	case <-w.handshakeDone:
+	case <-w.earlySettled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("0-RTT handshake did not settle")
+	}
+	select {
+	case rt := <-routes:
+		t.Fatalf("OnRoute(%+v) fired while linkDown is true; want parked until link-up", rt)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// 5. Simulate link-up and verify the parked route is now flushed.
+	r.linkDown.Store(false)
+	r.flushParkedRoute()
+	select {
+	case rt := <-routes:
+		if rt.Kind != "direct" {
+			t.Fatalf("flushed route Kind = %q; want %q", rt.Kind, "direct")
+		}
+		if rt.RTT <= d {
+			t.Fatalf("flushed route RTT = %v; want > %v", rt.RTT, d)
+		}
+		t.Logf("flushed 0-RTT route rtt=%v (%s)", rt.RTT, rt.Kind)
+	case <-time.After(5 * time.Second):
+		t.Fatal("parked 0-RTT route was not flushed on link-up")
+	}
+}
+
 // TestDirectQUIC0RTTRejectedFallsBack proves a node that rotated its
 // session-ticket key (a restart) is recovered transparently: the client offers
 // its stale ticket with DialEarly, the node rejects the 0-RTT data, and the

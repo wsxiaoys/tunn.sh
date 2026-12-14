@@ -210,7 +210,7 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 			defer cancel()
 			select {
 			case <-qconn.HandshakeComplete():
-				r.reportRoute(&winner{kind: kind, rtt: clampRTT(time.Since(dialStart))})
+				r.reportOrPark(&winner{kind: kind, rtt: clampRTT(time.Since(dialStart))})
 			case <-tctx.Done():
 			}
 		}()
