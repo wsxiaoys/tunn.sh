@@ -1067,6 +1067,7 @@ protocol TunnPushFlutterApiProtocol {
   @MainActor func onToken(event eventArg: BridgePushTokenEvent) async throws
   @MainActor func onNotificationTap(payload payloadArg: BridgePushTapPayload) async throws
   @MainActor func onAlertDismiss(event eventArg: BridgePushAlertDismissEvent) async throws -> Bool
+  @MainActor func onDeliveredAlert() async throws
   @MainActor func onLiveActivityToken(event eventArg: BridgeLiveActivityTokenEvent) async throws
   @MainActor func onDeepLink(url urlArg: String) async throws
 }
@@ -1139,6 +1140,26 @@ class TunnPushFlutterApi: TunnPushFlutterApiProtocol {
         } else {
           let result = listResponse[0] as! Bool
           continuation.resume(returning: result)
+        }
+      }
+    }
+  }
+  @MainActor func onDeliveredAlert() async throws {
+    return try await withCheckedThrowingContinuation { continuation in
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onDeliveredAlert\(messageChannelSuffix)"
+      let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
+      channel.sendMessage(nil) { response in
+        guard let listResponse = response as? [Any?] else {
+          continuation.resume(throwing: createConnectionError(withChannelName: channelName))
+          return
+        }
+        if listResponse.count > 1 {
+          let code: String = listResponse[0] as! String
+          let message: String? = nilOrValue(listResponse[1])
+          let details: String? = nilOrValue(listResponse[2])
+          continuation.resume(throwing: PushBridgeError(code: code, message: message, details: details))
+        } else {
+          continuation.resume()
         }
       }
     }

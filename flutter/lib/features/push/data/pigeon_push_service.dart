@@ -41,6 +41,8 @@ class PigeonPushService implements PushService {
       StreamController<PushTapPayload>.broadcast();
   final StreamController<PushAlertDismissEvent> _dismissController =
       StreamController<PushAlertDismissEvent>.broadcast();
+  final StreamController<void> _deliveredAlertController =
+      StreamController<void>.broadcast();
   final StreamController<LiveActivityTokenEvent> _liveActivityTokenController =
       StreamController<LiveActivityTokenEvent>.broadcast();
   final StreamController<String> _deepLinkController =
@@ -55,6 +57,9 @@ class PigeonPushService implements PushService {
 
   @override
   Stream<PushAlertDismissEvent> get onAlertDismiss => _dismissController.stream;
+
+  @override
+  Stream<void> get onDeliveredAlert => _deliveredAlertController.stream;
 
   @override
   Stream<LiveActivityTokenEvent> get onLiveActivityToken =>
@@ -89,6 +94,13 @@ class PigeonPushService implements PushService {
       return true;
     }
     return false;
+  }
+
+  void _handleDeliveredAlert() {
+    if (_disposed) return;
+    if (!_deliveredAlertController.isClosed) {
+      _deliveredAlertController.add(null);
+    }
   }
 
   void _handleLiveActivityToken(BridgeLiveActivityTokenEvent raw) {
@@ -357,6 +369,7 @@ class PigeonPushService implements PushService {
     unawaited(_tokenController.close());
     unawaited(_tapController.close());
     unawaited(_dismissController.close());
+    unawaited(_deliveredAlertController.close());
     unawaited(_liveActivityTokenController.close());
     unawaited(_deepLinkController.close());
   }
@@ -506,6 +519,9 @@ class _PigeonPushFlutterApiHandler implements TunnPushFlutterApi {
   @override
   bool onAlertDismiss(BridgePushAlertDismissEvent event) =>
       _service._handleAlertDismiss(event);
+
+  @override
+  void onDeliveredAlert() => _service._handleDeliveredAlert();
 
   @override
   void onLiveActivityToken(BridgeLiveActivityTokenEvent event) =>

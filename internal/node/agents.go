@@ -36,6 +36,14 @@ type agentSince struct {
 	at    time.Time
 }
 
+// cachedSnippet caches the bounded screen-tail snippet captured for a tab in a
+// given (state, since) alertTuple so live TypeAgents snapshots and delayed
+// TypeAlert pushes share a single capture per transition.
+type cachedSnippet struct {
+	tuple   string
+	snippet string
+}
+
 // agentObserver periodically samples the node's muxer tabs, builds the
 // filtered proto.Agent snapshot, tracks per-tab since timestamps, and pushes
 // TypeAgents messages over the active control stream on initial connect and
@@ -63,6 +71,7 @@ type agentObserver struct {
 
 	// Owned exclusively by serve() once running.
 	since            map[string]agentSince
+	snippetCache     map[string]cachedSnippet
 	lastSent         []proto.Agent
 	haveSent         bool
 	seq              uint64
@@ -85,6 +94,7 @@ func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) 
 		recipients:     map[string]ed25519.PublicKey{},
 		connectCh:      make(chan struct{}, 1),
 		since:          map[string]agentSince{},
+		snippetCache:   map[string]cachedSnippet{},
 		seenAlerts:     map[string]string{},
 		emittedAlerts:  map[string]emittedAlert{},
 	}
@@ -218,11 +228,11 @@ func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
 //
 // The returned blob is guaranteed to marshal within proto.MaxAgentsBlobBytes:
 // proto.SanitizeAgents sorts agents by attention urgency before capping to
-// MaxAgentsPerNode, so if the full sanitized list still exceeds the byte cap,
-// trimming from the end drops the least urgent agents first while preserving
-// blocked/error/done entries at the front. If even an empty agent list cannot
-// fit (e.g. too many recipients), a non-nil error is returned so the caller
-// logs and retries later instead of marking sent.
+// MaxAgentsPerNode. If the full sanitized list still exceeds the byte cap,
+// optional Snippet fields are stripped tail-first before any agent is dropped
+// from the tail, so snippets never push out live tabs. If even an empty agent
+// list cannot fit (e.g. too many recipients), a non-nil error is returned so
+// the caller logs and retries later instead of marking sent.
 // Returns ok=false, err=nil if SanitizeAgents rejects snap (caller drops the frame).
 func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]ed25519.PublicKey) (*proto.AgentsBlob, bool, error) {
 	return sealAgentsBlobWithRand(snap, hostPriv, roomID, recipients, rand.Reader)
@@ -251,16 +261,16 @@ func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roo
 		keys[fp] = base64.StdEncoding.EncodeToString(sealed)
 	}
 
-	for n := len(sanitized); n >= 0; n-- {
+	trySeal := func(agents []proto.Agent) (*proto.AgentsBlob, int, error) {
 		payload, err := json.Marshal(struct {
 			Agents []proto.Agent `json:"agents"`
-		}{Agents: sanitized[:n]})
+		}{Agents: agents})
 		if err != nil {
-			return nil, false, err
+			return nil, 0, err
 		}
 		var nonce [24]byte
 		if _, err := io.ReadFull(rng, nonce[:]); err != nil {
-			return nil, false, err
+			return nil, 0, err
 		}
 		ctRaw := make([]byte, len(nonce), len(nonce)+len(payload)+secretbox.Overhead)
 		copy(ctRaw, nonce[:])
@@ -276,13 +286,48 @@ func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roo
 		}
 		raw, err := json.Marshal(blob)
 		if err != nil {
+			return nil, 0, err
+		}
+		return blob, len(raw), nil
+	}
+
+	blob, size, err := trySeal(sanitized)
+	if err != nil {
+		return nil, false, err
+	}
+	if size <= proto.MaxAgentsBlobBytes {
+		return blob, true, nil
+	}
+	if len(sanitized) == 0 {
+		return nil, false, fmt.Errorf("agents blob %d bytes exceeds %d cap (%d recipients)", size, proto.MaxAgentsBlobBytes, len(keys))
+	}
+
+	// Strip optional Snippet fields tail-first before dropping any agent so
+	// snippets never push out live tabs.
+	for i := len(sanitized) - 1; i >= 0; i-- {
+		if sanitized[i].Snippet == "" {
+			continue
+		}
+		sanitized[i].Snippet = ""
+		blob, size, err = trySeal(sanitized)
+		if err != nil {
 			return nil, false, err
 		}
-		if len(raw) <= proto.MaxAgentsBlobBytes {
+		if size <= proto.MaxAgentsBlobBytes {
+			return blob, true, nil
+		}
+	}
+
+	for n := len(sanitized) - 1; n >= 0; n-- {
+		blob, size, err = trySeal(sanitized[:n])
+		if err != nil {
+			return nil, false, err
+		}
+		if size <= proto.MaxAgentsBlobBytes {
 			return blob, true, nil
 		}
 		if n == 0 {
-			return nil, false, fmt.Errorf("agents blob %d bytes exceeds %d cap (%d recipients)", len(raw), proto.MaxAgentsBlobBytes, len(keys))
+			return nil, false, fmt.Errorf("agents blob %d bytes exceeds %d cap (%d recipients)", size, proto.MaxAgentsBlobBytes, len(keys))
 		}
 	}
 	return nil, false, fmt.Errorf("agents blob exceeds %d cap", proto.MaxAgentsBlobBytes)
@@ -399,7 +444,9 @@ func (o *agentObserver) serve(ctx context.Context) {
 		if err != nil {
 			return nil, false
 		}
-		return o.buildSnapshot(tabs), true
+		snap := o.buildSnapshot(tabs)
+		o.attachSnippets(ctx, snap)
+		return snap, true
 	}
 
 	send := func(snap []proto.Agent) {

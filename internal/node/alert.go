@@ -66,8 +66,71 @@ func isAlertableState(state string) bool {
 	return state == "blocked" || state == "error"
 }
 
+// isSnippetState reports whether an agent state carries a live screen-tail
+// snippet in TypeAgents snapshots (all Inbox alert states: blocked, error,
+// done).
+func isSnippetState(state string) bool {
+	return state == "blocked" || state == "error" || state == "done"
+}
+
 func alertTuple(state, since string) string {
 	return state + "\x00" + since
+}
+
+// attachSnippets populates Agent.Snippet on every agent in snap whose state is
+// in isSnippetState, using a per-tab cache keyed by (state, since) so each
+// transition captures at most once and TypeAlert pushes can reuse the same
+// snippet. At most maxAlertsPerTick new captures are performed per poll tick;
+// deferred tabs remain uncached so the next tick captures them. Cache entries
+// for tabs no longer present or no longer in isSnippetState are pruned.
+func (o *agentObserver) attachSnippets(ctx context.Context, snap []proto.Agent) {
+	if o.snippetCache == nil {
+		o.snippetCache = map[string]cachedSnippet{}
+	}
+	timeout := o.captureTimeout
+	if timeout <= 0 {
+		timeout = alertCaptureTimeout
+	}
+	live := make(map[string]bool, len(snap))
+	captures := 0
+	for i := range snap {
+		a := &snap[i]
+		if !isSnippetState(a.State) || a.Tab == "" {
+			continue
+		}
+		live[a.Tab] = true
+		tuple := alertTuple(a.State, a.Since)
+		if cached, ok := o.snippetCache[a.Tab]; ok && cached.tuple == tuple {
+			a.Snippet = cached.snippet
+			continue
+		}
+		if o.captureSnippet == nil {
+			delete(o.snippetCache, a.Tab)
+			continue
+		}
+		if captures >= maxAlertsPerTick {
+			delete(o.snippetCache, a.Tab)
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		snippet := proto.CleanAlertSnippet(
+			o.captureSnippet(cctx, a.Tab),
+			proto.MaxAlertSnippetLines,
+			proto.MaxAlertSnippetBytes,
+		)
+		cancel()
+		o.snippetCache[a.Tab] = cachedSnippet{
+			tuple:   tuple,
+			snippet: snippet,
+		}
+		a.Snippet = snippet
+		captures++
+	}
+	for tab := range o.snippetCache {
+		if !live[tab] {
+			delete(o.snippetCache, tab)
+		}
+	}
 }
 
 // captureMuxerSnippet performs a single read-only screen capture for tabID on
@@ -454,11 +517,27 @@ func (o *agentObserver) sendAlerts(ctx context.Context, alerts []proto.Agent) {
 		timeout = alertCaptureTimeout
 	}
 	for i, agent := range alerts {
+		tuple := alertTuple(agent.State, agent.Since)
 		snippet := ""
-		if o.captureSnippet != nil {
+		if cached, ok := o.snippetCache[agent.Tab]; ok && cached.tuple == tuple {
+			snippet = cached.snippet
+		} else if agent.Snippet != "" {
+			snippet = agent.Snippet
+		} else if o.captureSnippet != nil {
 			cctx, cancel := context.WithTimeout(ctx, timeout)
-			snippet = o.captureSnippet(cctx, agent.Tab)
+			snippet = proto.CleanAlertSnippet(
+				o.captureSnippet(cctx, agent.Tab),
+				proto.MaxAlertSnippetLines,
+				proto.MaxAlertSnippetBytes,
+			)
 			cancel()
+			if o.snippetCache == nil {
+				o.snippetCache = map[string]cachedSnippet{}
+			}
+			o.snippetCache[agent.Tab] = cachedSnippet{
+				tuple:   tuple,
+				snippet: snippet,
+			}
 		}
 		env, ok, err := sealAlertEnvelope(agent, snippet, o.hostPriv, roomID, nodeName, recipients)
 		if err != nil && snippet != "" {

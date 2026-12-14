@@ -117,6 +117,7 @@ class InboxEntry {
     cwd: cwd,
     cwdLabel: cwdLabel,
     since: since,
+    snippet: snippet,
   );
 
   InboxEntry copyWith({
@@ -523,6 +524,7 @@ List<InboxEntry> reconcileInboxWithRoom(
           cwd: agent.cwd,
           cwdLabel: agent.cwdLabel,
           msg: agent.status.msg,
+          snippet: agent.snippet.isNotEmpty ? agent.snippet : existing.snippet,
           since: since,
           clearResolvedAt: true,
         );
@@ -541,6 +543,7 @@ List<InboxEntry> reconcileInboxWithRoom(
           cwd: agent.cwd,
           cwdLabel: agent.cwdLabel,
           msg: agent.status.msg,
+          snippet: agent.snippet,
           since: since,
           receivedAt: nowUtc,
         );

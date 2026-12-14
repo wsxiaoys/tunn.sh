@@ -116,6 +116,11 @@ class PushController extends ChangeNotifier {
   Stream<PushAlertDismissEvent> get onAlertDismiss =>
       _pushService.onAlertDismiss;
 
+  /// Fires when a foreground push arrives while the app is alive so listeners
+  /// can immediately drain any delivered alerts queued by the iOS
+  /// NotificationService extension.
+  Stream<void> get onDeliveredAlert => _pushService.onDeliveredAlert;
+
   /// Drains decrypted push alerts queued by the iOS NotificationService
   /// extension in the shared Keychain.
   Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {

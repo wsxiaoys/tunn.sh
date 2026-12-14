@@ -664,7 +664,8 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	}
 	startObserver(t, ctx, cancel, obs)
 
-	// Initial connect seeds p-seed silently: capture must NOT run.
+	// Initial connect captures p-seed once for its live TypeAgents snapshot;
+	// steady polls must NOT re-capture p-seed.
 	received, _ := attachControlPipe(t, obs)
 	readNextAlert := func() *proto.AlertEnvelope {
 		t.Helper()
@@ -675,8 +676,14 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 			}
 		}
 	}
-	if m := readCtrlMsg(t, received); m.Type != proto.TypeAgents {
-		t.Fatalf("initial msg = %+v, want TypeAgents", m)
+	wantSnippet := "Bash: git push origin main\n❯ 1. Yes\n2. No"
+	initMsg := readCtrlMsg(t, received)
+	if initMsg.Type != proto.TypeAgents {
+		t.Fatalf("initial msg = %+v, want TypeAgents", initMsg)
+	}
+	initAgents := openTestBlob(t, initMsg.Blob, hostPub, roomID, recipPriv, recipFP)
+	if len(initAgents) != 1 || initAgents[0].Tab != "p-seed" || initAgents[0].Snippet != wantSnippet {
+		t.Fatalf("initial agents = %+v, want p-seed with snippet %q", initAgents, wantSnippet)
 	}
 	mu.Lock()
 	baseSamples := samples
@@ -687,10 +694,11 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 		return samples >= baseSamples+2
 	})
 	mu.Lock()
-	if len(captured) != 0 {
-		t.Fatalf("capture ran on cold-start/steady-state: %v", captured)
+	if len(captured) != 1 || captured[0] != "p-seed" {
+		t.Fatalf("captured on cold-start/steady-state = %v, want [p-seed]", captured)
 	}
-	// Transition new tab p1 to blocked: capture runs once and seals snippet.
+	// Transition new tab p1 to blocked: capture runs once and is shared by
+	// both TypeAgents and TypeAlert (without duplicating inside agent.snippet).
 	current = []Tab{
 		{ID: "p-seed", App: "claude", Status: &AgentStatus{State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z"}},
 		{ID: "p1", App: "claude", Status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow push?", Since: "2026-12-04T12:01:00Z"}},
@@ -701,12 +709,14 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	if payload.Agent.Tab != "p1" {
 		t.Fatalf("alert tab = %q, want p1", payload.Agent.Tab)
 	}
-	wantSnippet := "Bash: git push origin main\n❯ 1. Yes\n2. No"
 	if payload.Snippet != wantSnippet {
 		t.Fatalf("snippet = %q, want %q", payload.Snippet, wantSnippet)
 	}
+	if payload.Agent.Snippet != "" {
+		t.Fatalf("AlertPayload duplicated snippet in agent.snippet = %q, want empty", payload.Agent.Snippet)
+	}
 
-	// Steady polls must not re-capture p1.
+	// Steady polls must not re-capture p-seed or p1.
 	mu.Lock()
 	baseSamples = samples
 	mu.Unlock()
@@ -716,8 +726,8 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 		return samples >= baseSamples+2
 	})
 	mu.Lock()
-	if len(captured) != 1 || captured[0] != "p1" {
-		t.Fatalf("captured after steady polls = %v, want [p1]", captured)
+	if len(captured) != 2 || captured[0] != "p-seed" || captured[1] != "p1" {
+		t.Fatalf("captured after steady polls = %v, want [p-seed p1]", captured)
 	}
 	// Transition p2 to error with slow capture: must time out at captureTimeout and still send alert with empty snippet.
 	slowTab = "p2"
@@ -734,6 +744,17 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	}
 	if payload.Snippet != "" {
 		t.Fatalf("timed-out capture produced snippet %q, want empty", payload.Snippet)
+	}
+	mu.Lock()
+	p2Captures := 0
+	for _, tab := range captured {
+		if tab == "p2" {
+			p2Captures++
+		}
+	}
+	mu.Unlock()
+	if p2Captures != 1 {
+		t.Fatalf("p2 capture count = %d, want 1 (cached empty result reused by TypeAlert)", p2Captures)
 	}
 }
 

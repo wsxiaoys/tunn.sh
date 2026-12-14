@@ -1100,6 +1100,8 @@ abstract class TunnPushFlutterApi {
 
   bool onAlertDismiss(BridgePushAlertDismissEvent event);
 
+  void onDeliveredAlert();
+
   void onLiveActivityToken(BridgeLiveActivityTokenEvent event);
 
   void onDeepLink(String url);
@@ -1165,6 +1167,25 @@ abstract class TunnPushFlutterApi {
           try {
             final bool output = api.onAlertDismiss(arg_event);
             return wrapResponse(result: output);
+          } on PlatformException catch (e) {
+            return wrapResponse(error: e);
+          }          catch (e) {
+            return wrapResponse(error: PlatformException(code: 'error', message: e.toString()));
+          }
+        });
+      }
+    }
+    {
+      final pigeonVar_channel = BasicMessageChannel<Object?>(
+          'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onDeliveredAlert$messageChannelSuffix', pigeonChannelCodec,
+          binaryMessenger: binaryMessenger);
+      if (api == null) {
+        pigeonVar_channel.setMessageHandler(null);
+      } else {
+        pigeonVar_channel.setMessageHandler((Object? message) async {
+          try {
+            api.onDeliveredAlert();
+            return wrapResponse(empty: true);
           } on PlatformException catch (e) {
             return wrapResponse(error: e);
           }          catch (e) {

@@ -177,6 +177,7 @@ class RoomAgent {
     this.cwd = '',
     this.cwdLabel = '',
     this.since = '',
+    this.snippet = '',
   });
 
   /// The muxer-native, opaque tab id that `selectTab` addresses.
@@ -208,6 +209,10 @@ class RoomAgent {
   /// RFC3339 timestamp of the last state transition, or empty.
   final String since;
 
+  /// Optional bounded plain-text terminal tail snippet (multi-line, up to
+  /// 5 lines / 300 UTF-8 bytes), or empty.
+  final String snippet;
+
   /// The effective transition timestamp, falling back to [status.since].
   String get effectiveSince => since.isNotEmpty ? since : status.since;
 
@@ -225,7 +230,8 @@ class RoomAgent {
       other.workspaceLabel == workspaceLabel &&
       other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
-      other.since == since;
+      other.since == since &&
+      other.snippet == snippet;
 
   @override
   int get hashCode => Object.hash(
@@ -238,13 +244,14 @@ class RoomAgent {
     cwd,
     cwdLabel,
     since,
+    snippet,
   );
 
   @override
   String toString() =>
       'RoomAgent(tab: $tab, status: $status, title: $title, app: $app, '
       'workspace: $workspace, workspaceLabel: $workspaceLabel, '
-      'cwd: $cwd, cwdLabel: $cwdLabel, since: $since)';
+      'cwd: $cwd, cwdLabel: $cwdLabel, since: $since, snippet: $snippet)';
 }
 
 /// The sealed agent snapshot envelope attached to a node (`nodes[].blob`).

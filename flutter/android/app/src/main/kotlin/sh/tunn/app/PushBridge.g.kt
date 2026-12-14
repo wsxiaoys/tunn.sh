@@ -1197,6 +1197,25 @@ class TunnPushFlutterApi(private val binaryMessenger: BinaryMessenger, private v
       }
     }
   }
+  suspend fun onDeliveredAlert()
+{
+    val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+    return suspendCancellableCoroutine { continuation ->
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onDeliveredAlert$separatedMessageChannelSuffix"
+      val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
+      channel.send(null) {
+        if (it is List<*>) {
+          if (it.size > 1) {
+            continuation.resumeWithException(PushBridgeError(it[0] as String, it[1] as String, it[2] as String?))
+          } else {
+            continuation.resume(Unit)
+          }
+        } else {
+          continuation.resumeWithException(PushBridgePigeonUtils.createConnectionError(channelName))
+        } 
+      }
+    }
+  }
   suspend fun onLiveActivityToken(eventArg: BridgeLiveActivityTokenEvent)
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""

@@ -982,6 +982,136 @@ func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
 	})
 }
 
+func TestAttachSnippetsStatesCachingPruningAndPerTickBound(t *testing.T) {
+	t.Parallel()
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+
+	captures := map[string]int{}
+	snippets := map[string]string{
+		"blk-1": "Allow rm -rf?\n> Yes",
+		"err-1": "exit status 1\nbuild failed",
+		"don-1": "All 42 tests passed",
+		"don-2": "Summary line",
+	}
+	obs.captureSnippet = func(_ context.Context, tabID string) string {
+		captures[tabID]++
+		return snippets[tabID]
+	}
+
+	// 1. Captures blocked, error, done; skips working/idle; bounds to
+	// maxAlertsPerTick (3) per poll tick and leaves the 4th uncached.
+	snap1 := []proto.Agent{
+		{Tab: "wrk-1", State: "working", Since: "2026-12-10T10:00:00Z"},
+		{Tab: "idl-1", State: "idle", Since: "2026-12-10T10:00:00Z"},
+		{Tab: "blk-1", State: "blocked", Kind: "permission", Since: "2026-12-10T10:01:00Z"},
+		{Tab: "err-1", State: "error", Since: "2026-12-10T10:02:00Z"},
+		{Tab: "don-1", State: "done", Since: "2026-12-10T10:03:00Z"},
+		{Tab: "don-2", State: "done", Since: "2026-12-10T10:04:00Z"},
+	}
+	obs.attachSnippets(t.Context(), snap1)
+
+	if snap1[0].Snippet != "" || snap1[1].Snippet != "" {
+		t.Fatalf("working/idle got unexpected snippets: %+v", snap1[:2])
+	}
+	if snap1[2].Snippet != "Allow rm -rf?\n> Yes" ||
+		snap1[3].Snippet != "exit status 1\nbuild failed" ||
+		snap1[4].Snippet != "All 42 tests passed" {
+		t.Fatalf("first 3 snippet states = %+v", snap1[2:5])
+	}
+	if snap1[5].Snippet != "" {
+		t.Fatalf("4th tab should be deferred on tick 1, got %q", snap1[5].Snippet)
+	}
+	if captures["wrk-1"] != 0 || captures["idl-1"] != 0 || captures["don-2"] != 0 {
+		t.Fatalf("unexpected capture counts on tick 1: %+v", captures)
+	}
+
+	// 2. Second poll reuses cached snippets for the first 3 and captures the
+	// deferred 4th tab.
+	snap2 := []proto.Agent{
+		{Tab: "blk-1", State: "blocked", Kind: "permission", Since: "2026-12-10T10:01:00Z"},
+		{Tab: "err-1", State: "error", Since: "2026-12-10T10:02:00Z"},
+		{Tab: "don-1", State: "done", Since: "2026-12-10T10:03:00Z"},
+		{Tab: "don-2", State: "done", Since: "2026-12-10T10:04:00Z"},
+	}
+	obs.attachSnippets(t.Context(), snap2)
+	if snap2[3].Snippet != "Summary line" {
+		t.Fatalf("deferred don-2 snippet on tick 2 = %q, want %q", snap2[3].Snippet, "Summary line")
+	}
+	for _, tab := range []string{"blk-1", "err-1", "don-1", "don-2"} {
+		if captures[tab] != 1 {
+			t.Fatalf("captures[%s] = %d, want 1", tab, captures[tab])
+		}
+	}
+
+	// 3. Changing (state, since) re-captures; leaving snippet state or closing
+	// a tab prunes its cache entry.
+	snippets["blk-1"] = "New question?"
+	snap3 := []proto.Agent{
+		{Tab: "blk-1", State: "blocked", Kind: "question", Since: "2026-12-10T10:05:00Z"},
+		{Tab: "err-1", State: "working", Since: "2026-12-10T10:06:00Z"},
+		// don-1 and don-2 closed
+	}
+	obs.attachSnippets(t.Context(), snap3)
+	if snap3[0].Snippet != "New question?" || captures["blk-1"] != 2 {
+		t.Fatalf("updated blk-1 = (%q, captures=%d), want (New question?, 2)", snap3[0].Snippet, captures["blk-1"])
+	}
+	if len(obs.snippetCache) != 1 {
+		t.Fatalf("snippetCache not pruned: %+v", obs.snippetCache)
+	}
+	if _, ok := obs.snippetCache["blk-1"]; !ok {
+		t.Fatalf("blk-1 missing from snippetCache: %+v", obs.snippetCache)
+	}
+}
+
+func TestSealAgentsBlobStripsSnippetsBeforeDroppingAgents(t *testing.T) {
+	t.Parallel()
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const roomID = "snippet-cap-room"
+
+	// Build 28 agents, each with a full 300B snippet: with snippets the
+	// marshaled blob exceeds MaxAgentsBlobBytes (8 KiB), whereas stripping
+	// optional snippets lets all 28 agents fit without dropping a single tab.
+	bigSnippet := strings.Repeat("a", proto.MaxAlertSnippetBytes)
+	agents := make([]proto.Agent, 28)
+	for i := range agents {
+		agents[i] = proto.Agent{
+			Tab:     fmt.Sprintf("tab-%02d", i),
+			Title:   fmt.Sprintf("Agent %02d", i),
+			App:     "claude",
+			State:   "done",
+			Since:   fmt.Sprintf("2026-12-10T10:%02d:00Z", i),
+			Snippet: bigSnippet,
+		}
+	}
+
+	blob, ok, err := sealAgentsBlob(agents, hostPriv, roomID, map[string]ed25519.PublicKey{recipFP: recipPub})
+	if err != nil || !ok || blob == nil {
+		t.Fatalf("sealAgentsBlob = (%+v, %v, %v), want ok", blob, ok, err)
+	}
+	raw, err := json.Marshal(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > proto.MaxAgentsBlobBytes {
+		t.Fatalf("marshaled blob = %d bytes, exceeds %d cap", len(raw), proto.MaxAgentsBlobBytes)
+	}
+
+	got := openTestBlob(t, blob, hostPub, roomID, recipPriv, recipFP)
+	if len(got) != len(agents) {
+		t.Fatalf("len(got) = %d, want all %d agents preserved (snippets should be stripped before dropping agents)", len(got), len(agents))
+	}
+	// Front (highest-urgency) agents should still keep their snippets while
+	// tail agents had their snippets stripped to fit the cap.
+	if got[0].Snippet == "" {
+		t.Fatalf("front agent snippet was unexpectedly stripped")
+	}
+	if got[len(got)-1].Snippet != "" {
+		t.Fatalf("tail agent snippet was not stripped under 8KiB cap")
+	}
+}
+
 // startObserver runs obs.serve(ctx) in a goroutine and waits for it to exit on
 // cleanup before earlier t.Cleanup hooks (such as muxer seam restorations) run.
 func startObserver(t *testing.T, ctx context.Context, cancel context.CancelFunc, obs *agentObserver) {

@@ -381,6 +381,31 @@ func TestOpenAgentsBlobPayloadValidation(t *testing.T) {
 			t.Fatalf("got (%+v, %v), want 1 valid entry", got, ok)
 		}
 	})
+
+	t.Run("multiline_snippet_preserved_and_bounded", func(t *testing.T) {
+		got, ok := openEntries([]map[string]any{
+			{
+				"tab":     "t1",
+				"state":   "blocked",
+				"kind":    "permission",
+				"snippet": "drop0\r\n  line1\x00  \n\tline2\x7f\nline3\nline4\nline5\n",
+			},
+			{
+				"tab":     "t2",
+				"state":   "done",
+				"snippet": 12345,
+			},
+		})
+		if !ok || len(got) != 2 {
+			t.Fatalf("got (%+v, %v), want 2 entries", got, ok)
+		}
+		if want := "line1\nline2\nline3\nline4\nline5"; got[0].Snippet != want {
+			t.Fatalf("got[0].Snippet = %q, want %q", got[0].Snippet, want)
+		}
+		if got[1].Snippet != "" {
+			t.Fatalf("non-string snippet = %q, want empty", got[1].Snippet)
+		}
+	})
 }
 
 func TestBehaviorVectorsFixtureProtoConsistency(t *testing.T) {

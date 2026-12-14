@@ -35,6 +35,7 @@ class InboxCoordinator extends ChangeNotifier {
   DateTime Function() _clock;
 
   StreamSubscription<PushAlertDismissEvent>? _dismissSub;
+  StreamSubscription<void>? _deliveredAlertSub;
   List<InboxEntry> _entries = const <InboxEntry>[];
   RoomInfo? _cachedProjectionRoom;
   List<InboxEntry>? _cachedProjectionEntries;
@@ -638,7 +639,11 @@ class InboxCoordinator extends ChangeNotifier {
 
   void _subscribeToPushDismiss() {
     unawaited(_dismissSub?.cancel());
+    unawaited(_deliveredAlertSub?.cancel());
     _dismissSub = _pushController?.onAlertDismiss.listen(_onAlertDismiss);
+    _deliveredAlertSub = _pushController?.onDeliveredAlert.listen(
+      (_) => unawaited(drainDeliveredAlerts()),
+    );
   }
 
   void _onAlertDismiss(PushAlertDismissEvent event) {
@@ -743,7 +748,9 @@ class InboxCoordinator extends ChangeNotifier {
     _drainAgain = false;
     _invalidateProjectionCache();
     unawaited(_dismissSub?.cancel());
+    unawaited(_deliveredAlertSub?.cancel());
     _dismissSub = null;
+    _deliveredAlertSub = null;
     super.dispose();
   }
 }
