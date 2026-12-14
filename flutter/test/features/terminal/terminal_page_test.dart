@@ -662,7 +662,7 @@ void main() {
         final themeController = ThemeController(InMemoryThemePreferences());
         await themeController.load();
         final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.noNetwork(),
+          FakeTerminalRepository.immediate(FakeTerminalSession()),
         );
         addTearDown(workspace.dispose);
         final controller = workspace.open(
