@@ -110,12 +110,10 @@ final class ShareViewController: UIViewController {
           attachments.append(staged)
         }
       } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-        if let staged = await stageFileItem(
+        if let staged = await stageFileURLItem(
           provider: provider,
-          typeIdentifier: UTType.fileURL.identifier,
           batchDir: batchDir,
           index: index,
-          forceImage: false,
           usedNames: &usedNames
         ) {
           attachments.append(staged)
@@ -127,7 +125,7 @@ final class ShareViewController: UIViewController {
               url,
               batchDir: batchDir,
               index: index,
-              preferredType: nil,
+              preferredType: ShareStaging.preferredUTType(for: provider.registeredTypeIdentifiers),
               forceImage: false,
               usedNames: &usedNames
             ) {
@@ -198,21 +196,13 @@ final class ShareViewController: UIViewController {
 
   // MARK: - Item Loaders
 
-  private func loadURL(from provider: NSItemProvider) async -> URL? {
+  private func loadURL(
+    from provider: NSItemProvider,
+    typeIdentifier: String = UTType.url.identifier
+  ) async -> URL? {
     await withCheckedContinuation { continuation in
-      provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
-        if let url = item as? URL {
-          continuation.resume(returning: url)
-        } else if let str = item as? String, let url = URL(string: str) {
-          continuation.resume(returning: url)
-        } else if let data = item as? Data,
-          let str = String(data: data, encoding: .utf8),
-          let url = URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines))
-        {
-          continuation.resume(returning: url)
-        } else {
-          continuation.resume(returning: nil)
-        }
+      provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
+        continuation.resume(returning: ShareStaging.extractURL(from: item))
       }
     }
   }
@@ -231,6 +221,44 @@ final class ShareViewController: UIViewController {
     }
   }
 
+  private func stageFileURLItem(
+    provider: NSItemProvider,
+    batchDir: URL,
+    index: Int,
+    usedNames: inout Set<String>
+  ) async -> ShareManifestAttachment? {
+    let preferredUTType = ShareStaging.preferredUTType(for: provider.registeredTypeIdentifiers)
+
+    if let fileURL = await loadURL(from: provider, typeIdentifier: UTType.fileURL.identifier),
+      fileURL.isFileURL,
+      let staged = stageLocalFileURL(
+        fileURL,
+        batchDir: batchDir,
+        index: index,
+        preferredType: preferredUTType,
+        forceImage: false,
+        usedNames: &usedNames
+      )
+    {
+      return staged
+    }
+
+    if let contentTypeID = ShareStaging.preferredContentTypeIdentifier(
+      for: provider.registeredTypeIdentifiers
+    ) {
+      return await stageFileItem(
+        provider: provider,
+        typeIdentifier: contentTypeID,
+        batchDir: batchDir,
+        index: index,
+        forceImage: false,
+        usedNames: &usedNames
+      )
+    }
+
+    return nil
+  }
+
   private func stageFileItem(
     provider: NSItemProvider,
     typeIdentifier: String,
@@ -239,21 +267,27 @@ final class ShareViewController: UIViewController {
     forceImage: Bool,
     usedNames: inout Set<String>
   ) async -> ShareManifestAttachment? {
-    let preferredUTType = provider.registeredTypeIdentifiers
-      .compactMap { UTType($0) }
-      .first { !$0.isDynamic && $0.preferredFilenameExtension != nil }
-      ?? UTType(typeIdentifier)
+    let preferredUTType = ShareStaging.preferredUTType(
+      for: provider.registeredTypeIdentifiers,
+      fallbackTypeIdentifier: typeIdentifier
+    )
+
+    let isURLReferenceType = ShareStaging.isURLReferenceTypeIdentifier(typeIdentifier)
 
     // First try file representation (zero-copy / streaming friendly for large files).
-    if let tempFileCopy = await loadFileRepresentationCopy(
-      provider: provider,
-      typeIdentifier: typeIdentifier,
-      batchDir: batchDir,
-      index: index,
-      preferredType: preferredUTType,
-      forceImage: forceImage,
-      usedNames: &usedNames
-    ) {
+    // Never request file representation for URL-reference types (`public.file-url`, `public.url`):
+    // iOS serializes the NSURL reference itself as a binary plist named "file URL".
+    if !isURLReferenceType,
+      let tempFileCopy = await loadFileRepresentationCopy(
+        provider: provider,
+        typeIdentifier: typeIdentifier,
+        batchDir: batchDir,
+        index: index,
+        preferredType: preferredUTType,
+        forceImage: forceImage,
+        usedNames: &usedNames
+      )
+    {
       return tempFileCopy
     }
 
@@ -264,7 +298,9 @@ final class ShareViewController: UIViewController {
       }
     }
 
-    if let fileURL = loaded as? URL, fileURL.isFileURL {
+    if let fileURL = (isURLReferenceType ? ShareStaging.extractURL(from: loaded) : loaded as? URL),
+      fileURL.isFileURL
+    {
       return stageLocalFileURL(
         fileURL,
         batchDir: batchDir,
@@ -405,6 +441,10 @@ final class ShareViewController: UIViewController {
       }
     }
     let fm = FileManager.default
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
+      return nil
+    }
     let size = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? 0
     guard !ShareStaging.exceedsSizeCap(size) else { return nil }
 

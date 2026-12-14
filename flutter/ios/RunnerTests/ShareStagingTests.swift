@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 import XCTest
 
 final class ShareStagingTests: XCTestCase {
@@ -127,5 +128,209 @@ final class ShareStagingTests: XCTestCase {
 
     let decoded = try JSONDecoder().decode(ShareManifest.self, from: data)
     XCTAssertEqual(decoded, manifest)
+  }
+
+  func testExtractURLHandlesDirectURLStringAndUTF8Data() throws {
+    let expected = try XCTUnwrap(URL(string: "file:///tmp/tunn-share-test/notes.md"))
+    XCTAssertEqual(ShareStaging.extractURL(from: expected), expected)
+    XCTAssertEqual(
+      ShareStaging.extractURL(from: "  file:///tmp/tunn-share-test/notes.md\n "),
+      expected
+    )
+    let utf8Data = Data(" \tfile:///tmp/tunn-share-test/notes.md\n".utf8)
+    XCTAssertEqual(ShareStaging.extractURL(from: utf8Data), expected)
+
+    // Regression: UTF-8 URLs containing `=` and `;` must not be misparsed as OpenStep ASCII plists.
+    let semicolonURLString = "https://example.com/foo;bar=baz;"
+    XCTAssertEqual(
+      ShareStaging.extractURL(from: Data(semicolonURLString.utf8)),
+      URL(string: semicolonURLString)
+    )
+  }
+
+  func testExtractURLHandlesXMLPlistFileURLArray() throws {
+    let fileURLString = "file:///tmp/tunn-share-test/xml-notes.md"
+    let plistPayload: [Any] = [fileURLString, ""]
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: plistPayload,
+      format: .xml,
+      options: 0
+    )
+    XCTAssertEqual(
+      ShareStaging.extractURL(from: data),
+      URL(string: fileURLString)
+    )
+  }
+
+  func testExtractURLHandlesBinaryPlistFileURLArray() throws {
+    let fileURLString = "file:///tmp/tunn-share-test/notes.md"
+    let plistPayload: [Any] = [fileURLString, "", [String: Any]()]
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: plistPayload,
+      format: .binary,
+      options: 0
+    )
+    XCTAssertEqual(
+      ShareStaging.extractURL(from: data),
+      URL(string: fileURLString)
+    )
+  }
+
+  func testExtractURLHandlesBinaryPlistRelativeURLWithBase() throws {
+    let plistPayload: [Any] = ["notes.md", "file:///tmp/tunn-share-test/"]
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: plistPayload,
+      format: .binary,
+      options: 0
+    )
+    XCTAssertEqual(
+      ShareStaging.extractURL(from: data),
+      URL(string: "file:///tmp/tunn-share-test/notes.md")
+    )
+  }
+
+  func testExtractURLHandlesBinaryPlistRootString() throws {
+    let urlString = "https://example.com/docs/readme.md"
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: urlString,
+      format: .binary,
+      options: 0
+    )
+    XCTAssertEqual(
+      ShareStaging.extractURL(from: data),
+      URL(string: urlString)
+    )
+  }
+
+  func testExtractURLHandlesKeyedArchivedNSURL() throws {
+    let original = try XCTUnwrap(NSURL(string: "file:///tmp/tunn-share-test/archive.md"))
+    let archived = try NSKeyedArchiver.archivedData(
+      withRootObject: original,
+      requiringSecureCoding: true
+    )
+    XCTAssertEqual(
+      ShareStaging.extractURL(from: archived),
+      original as URL
+    )
+  }
+
+  func testExtractURLReturnsNilForInvalidOrEmptyInputs() throws {
+    XCTAssertNil(ShareStaging.extractURL(from: nil))
+    XCTAssertNil(ShareStaging.extractURL(from: ""))
+    XCTAssertNil(ShareStaging.extractURL(from: "   \n\t  "))
+    XCTAssertNil(ShareStaging.extractURL(from: 42))
+    XCTAssertNil(ShareStaging.extractURL(from: Data()))
+    XCTAssertNil(ShareStaging.extractURL(from: Data([0xFF, 0xFE, 0xFD])))
+
+    let nonURLPlist = try PropertyListSerialization.data(
+      fromPropertyList: ["key": "value"],
+      format: .binary,
+      options: 0
+    )
+    XCTAssertNil(ShareStaging.extractURL(from: nonURLPlist))
+
+    let emptyArrayPlist = try PropertyListSerialization.data(
+      fromPropertyList: ["", ""],
+      format: .binary,
+      options: 0
+    )
+    XCTAssertNil(ShareStaging.extractURL(from: emptyArrayPlist))
+  }
+
+  func testPreferredContentTypeIdentifierExcludesURLReferences() {
+    XCTAssertNil(
+      ShareStaging.preferredContentTypeIdentifier(for: [UTType.fileURL.identifier])
+    )
+    XCTAssertNil(
+      ShareStaging.preferredContentTypeIdentifier(for: [UTType.url.identifier])
+    )
+    XCTAssertEqual(
+      ShareStaging.preferredContentTypeIdentifier(
+        for: [UTType.fileURL.identifier, UTType.plainText.identifier]
+      ),
+      UTType.plainText.identifier
+    )
+    XCTAssertEqual(
+      ShareStaging.preferredContentTypeIdentifier(
+        for: [UTType.url.identifier, UTType.data.identifier]
+      ),
+      UTType.data.identifier
+    )
+    XCTAssertEqual(
+      ShareStaging.preferredContentTypeIdentifier(
+        for: [UTType.fileURL.identifier, UTType.pdf.identifier, UTType.data.identifier]
+      ),
+      UTType.pdf.identifier
+    )
+    XCTAssertEqual(
+      ShareStaging.preferredContentTypeIdentifier(
+        for: [UTType.fileURL.identifier, UTType.data.identifier, UTType.pdf.identifier]
+      ),
+      UTType.pdf.identifier
+    )
+    if let dynamicType = UTType(filenameExtension: "tunnunknown") {
+      XCTAssertEqual(
+        ShareStaging.preferredContentTypeIdentifier(
+          for: [UTType.fileURL.identifier, dynamicType.identifier, UTType.pdf.identifier]
+        ),
+        UTType.pdf.identifier
+      )
+      XCTAssertEqual(
+        ShareStaging.preferredContentTypeIdentifier(
+          for: [UTType.fileURL.identifier, dynamicType.identifier]
+        ),
+        dynamicType.identifier
+      )
+    }
+  }
+
+  func testPreferredUTTypeExcludesURLReferencesAndFallbacks() {
+    XCTAssertNil(
+      ShareStaging.preferredUTType(for: [UTType.fileURL.identifier])
+    )
+    XCTAssertNil(
+      ShareStaging.preferredUTType(
+        for: [UTType.fileURL.identifier],
+        fallbackTypeIdentifier: UTType.fileURL.identifier
+      )
+    )
+    XCTAssertNil(
+      ShareStaging.preferredUTType(
+        for: [UTType.url.identifier],
+        fallbackTypeIdentifier: UTType.url.identifier
+      )
+    )
+    XCTAssertEqual(
+      ShareStaging.preferredUTType(
+        for: [UTType.fileURL.identifier, UTType.plainText.identifier]
+      ),
+      .plainText
+    )
+    XCTAssertEqual(
+      ShareStaging.preferredUTType(
+        for: [UTType.url.identifier, UTType.data.identifier],
+        fallbackTypeIdentifier: UTType.data.identifier
+      ),
+      .data
+    )
+    XCTAssertEqual(
+      ShareStaging.preferredUTType(
+        for: [UTType.fileURL.identifier, UTType.pdf.identifier, UTType.data.identifier]
+      ),
+      .pdf
+    )
+    if let dynamicType = UTType(filenameExtension: "tunnunknown") {
+      XCTAssertEqual(
+        ShareStaging.preferredUTType(
+          for: [UTType.fileURL.identifier, dynamicType.identifier, UTType.pdf.identifier]
+        ),
+        .pdf
+      )
+      XCTAssertNil(
+        ShareStaging.preferredUTType(
+          for: [UTType.fileURL.identifier, dynamicType.identifier]
+        )
+      )
+    }
   }
 }

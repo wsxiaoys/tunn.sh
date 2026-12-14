@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 /// Shared manifest and pure staging helpers compiled into both the host
 /// `Runner` app and `TunnShareExtension` (plus `RunnerTests`).
@@ -95,5 +96,117 @@ enum ShareStaging {
       }
       counter += 1
     }
+  }
+
+  /// Extracts a `URL` from an `NSItemProvider.loadItem` payload, supporting
+  /// `URL`, `String`, UTF-8 `Data`, Apple binary/XML property list `NSURL`
+  /// representations (`[urlString, baseURLString, ...]`), and `NSKeyedArchiver`
+  /// archived `NSURL` data.
+  static func extractURL(from item: Any?) -> URL? {
+    if let url = item as? URL {
+      return url
+    }
+    if let str = item as? String {
+      let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : URL(string: trimmed)
+    }
+    guard let data = item as? Data, !data.isEmpty else {
+      return nil
+    }
+
+    var format = PropertyListSerialization.PropertyListFormat.binary
+    if let plist = try? PropertyListSerialization.propertyList(
+      from: data,
+      options: [],
+      format: &format
+    ),
+      format == .binary || format == .xml
+    {
+      if let array = plist as? [Any],
+        let firstRaw = array.first as? String
+      {
+        let first = firstRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !first.isEmpty {
+          if array.count > 1,
+            let baseRaw = array[1] as? String
+          {
+            let baseStr = baseRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !baseStr.isEmpty, let base = URL(string: baseStr) {
+              return URL(string: first, relativeTo: base)?.absoluteURL ?? URL(string: first)
+            }
+          }
+          return URL(string: first)
+        }
+        return nil
+      }
+      if let str = plist as? String {
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : URL(string: trimmed)
+      }
+      if let archived = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSURL.self, from: data) as URL? {
+        return archived
+      }
+      return nil
+    }
+
+    if let str = String(data: data, encoding: .utf8) {
+      let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : URL(string: trimmed)
+    }
+
+    return nil
+  }
+
+  static func isURLReferenceType(_ type: UTType) -> Bool {
+    type.conforms(to: .url)
+  }
+
+  static func isURLReferenceTypeIdentifier(_ typeIdentifier: String) -> Bool {
+    UTType(typeIdentifier).map(isURLReferenceType) ?? false
+  }
+
+  /// Picks the best concrete content type identifier from an item provider's
+  /// registered UTIs, excluding URL-reference types (`public.file-url`,
+  /// `public.url`).
+  static func preferredContentTypeIdentifier(for registeredTypeIdentifiers: [String]) -> String? {
+    let candidates: [(id: String, type: UTType)] = registeredTypeIdentifiers.compactMap { id in
+      guard let type = UTType(id),
+        !isURLReferenceType(type),
+        type.conforms(to: .data) || type.conforms(to: .content)
+      else {
+        return nil
+      }
+      return (id, type)
+    }
+
+    if let concrete = candidates.first(where: {
+      !$0.type.isDynamic && $0.type.preferredFilenameExtension != nil
+    }) {
+      return concrete.id
+    }
+    return candidates.first?.id
+  }
+
+  /// Picks a non-dynamic `UTType` with a preferred filename extension while
+  /// excluding URL-reference types (`public.file-url`, `public.url`), falling
+  /// back to `fallbackTypeIdentifier` only if it is not a URL-reference type.
+  static func preferredUTType(
+    for registeredTypeIdentifiers: [String],
+    fallbackTypeIdentifier: String? = nil
+  ) -> UTType? {
+    if let match = registeredTypeIdentifiers
+      .compactMap(UTType.init)
+      .first(where: {
+        !isURLReferenceType($0) && !$0.isDynamic && $0.preferredFilenameExtension != nil
+      })
+    {
+      return match
+    }
+    if let fallback = fallbackTypeIdentifier.flatMap(UTType.init),
+      !isURLReferenceType(fallback)
+    {
+      return fallback
+    }
+    return nil
   }
 }
