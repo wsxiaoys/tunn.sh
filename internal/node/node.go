@@ -1058,7 +1058,14 @@ func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) e
 	// survives the exec (it closes their descriptors), and a child the new image
 	// has no *exec.Cmd for would stay an unreaped zombie of this pid forever.
 	cfg.hooks.reap()(5 * time.Second)
-	return cfg.hooks.exec()(filepath.Join(cfg.CacheDir, "tunn"), os.Args, os.Environ())
+	// Refresh the persisted launch contract from the same spec the installer
+	// writes, so the image that comes back is running the verb its own on-disk
+	// unit names. Best effort: the node must upgrade even when the unit cannot be
+	// rewritten.
+	bin := filepath.Join(cfg.CacheDir, "tunn")
+	spec := daemonSpec(cfg, bin)
+	refreshInstall(cfg, spec)
+	return cfg.hooks.exec()(bin, spec.Argv, os.Environ())
 }
 
 // replaceClientFile atomically renames src over dst, delegating to

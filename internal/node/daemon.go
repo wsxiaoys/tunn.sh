@@ -187,6 +187,51 @@ func daemonInstallOptions(log io.Writer) usersvc.Options {
 	}
 }
 
+// refreshInstall rewrites this node's persisted user service from spec when the
+// unit on disk has drifted from it, so the launch contract that names the
+// binary's argv keeps up with the binary it names. Called from upgrade() before
+// the re-exec.
+//
+// Best effort by design: a node whose unit cannot be rewritten must still
+// upgrade, so every failure is logged and swallowed here. A node installed as a
+// detached fallback has no unit — its persisted contract is the command
+// persistCommand prints for a container entrypoint — so there is nothing to
+// refresh and nothing is written.
+func refreshInstall(cfg Config, spec usersvc.Spec) {
+	log := cfg.Log
+	if log == nil {
+		log = io.Discard
+	}
+	home, err := userHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	opt := usersvc.Options{
+		Run:          runService,
+		Log:          log,
+		RefreshOnly:  true,
+		Detach:       startDetached,
+		RestartDelay: restartDelaySeconds,
+	}
+	opt.Refreshed = func(path string) {
+		// The process's own argv is the argv the previous install wrote — that is
+		// what the supervisor exec'd — so it is the honest "before" side of the
+		// change, with no parsing of the unit text.
+		fmt.Fprintf(log, "tunn.sh: refreshed %s: argv %s -> %s\n",
+			path, strings.Join(os.Args, " "), strings.Join(spec.Argv, " "))
+	}
+	switch goos {
+	case "linux":
+		if _, err := usersvc.InstallSystemd(home, spec, opt); err != nil {
+			fmt.Fprintf(log, "tunn.sh: refreshing the systemd unit: %v\n", err)
+		}
+	case "darwin":
+		if _, err := usersvc.InstallLaunchd(home, spec, opt); err != nil {
+			fmt.Fprintf(log, "tunn.sh: refreshing the launchd plist: %v\n", err)
+		}
+	}
+}
+
 // installDetached is the fallback when no user service manager is available:
 // run `tunn _daemon` as a self-managed detached background process instead of a
 // systemd / launchd unit. The node's stdio is bound to /dev/null and the log

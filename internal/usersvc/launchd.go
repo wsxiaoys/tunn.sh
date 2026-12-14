@@ -59,6 +59,9 @@ func RenderLaunchd(spec Spec) string {
 // same as InstallSystemd's; see Options.
 func InstallLaunchd(home string, spec Spec, opt Options) (string, error) {
 	path := PlistPath(home, spec.LaunchLabel)
+	if opt.RefreshOnly {
+		return refreshLaunchd(path, spec, opt)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -80,6 +83,39 @@ func InstallLaunchd(home string, spec Spec, opt Options) (string, error) {
 		return path, opt.Detach(restartLaunchdScript(spec.LaunchLabel, path, opt.RestartDelay))
 	}
 	return path, loadLaunchd(opt.Run, spec.LaunchLabel, path)
+}
+
+// refreshLaunchd rewrites a changed plist and re-registers the job through a
+// detached child. launchd keeps a loaded job's ProgramArguments from bootstrap
+// time and does not re-read the plist when it restarts a crashed job, so a
+// file-only refresh would leave the loaded job naming the old argv and the next
+// crash would restart the node into it: the job has to be re-registered
+// (bootout + bootstrap + kickstart, the shell twin of loadLaunchd) for the
+// rewritten argv to take effect. Never does that synchronously — booting the
+// job out from inside it would kill this process before it can exec. With no
+// plist on disk nothing is written.
+func refreshLaunchd(path string, spec Spec, opt Options) (string, error) {
+	prev, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return path, nil
+		}
+		return "", err
+	}
+	want := RenderLaunchd(spec)
+	if string(prev) == want {
+		return path, nil
+	}
+	if err := os.WriteFile(path, []byte(want), 0o644); err != nil {
+		return "", err
+	}
+	if opt.Refreshed != nil {
+		opt.Refreshed(path)
+	}
+	if opt.Detach == nil {
+		return path, nil
+	}
+	return path, opt.Detach(restartLaunchdScript(spec.LaunchLabel, path, opt.RestartDelay))
 }
 
 // loadLaunchd replaces the agent's loaded job with path's plist: bootout the

@@ -60,6 +60,9 @@ func systemdQuote(s string) string {
 // entirely alone — no write, no verb — when KeepUnchanged is set.
 func InstallSystemd(home string, spec Spec, opt Options) (string, error) {
 	path := UnitPath(home, spec.UnitName)
+	if opt.RefreshOnly {
+		return refreshSystemd(path, spec, opt)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -84,6 +87,34 @@ func InstallSystemd(home string, spec Spec, opt Options) (string, error) {
 		return path, opt.Detach(restartSystemdScript(spec.UnitName, opt.RestartDelay))
 	}
 	return path, verb(opt.Run, "systemctl", "--user", "enable", "--now", spec.UnitName)
+}
+
+// refreshSystemd rewrites an existing unit whose bytes differ, then reloads the
+// systemd user manager so the rewritten ExecStart is what a later (re)start
+// uses. It never enables, starts or restarts the service, and with no unit on
+// disk it writes nothing.
+func refreshSystemd(path string, spec Spec, opt Options) (string, error) {
+	prev, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return path, nil
+		}
+		return "", err
+	}
+	want := RenderSystemd(spec)
+	if string(prev) == want {
+		return path, nil
+	}
+	if err := os.WriteFile(path, []byte(want), 0o644); err != nil {
+		return "", err
+	}
+	if opt.Refreshed != nil {
+		opt.Refreshed(path)
+	}
+	if err := verb(opt.Run, "systemctl", "--user", "daemon-reload"); err != nil {
+		return path, err
+	}
+	return path, nil
 }
 
 // restartSystemdScript is the detached shell line that restarts a changed unit

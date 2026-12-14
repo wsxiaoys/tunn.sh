@@ -89,6 +89,18 @@ type Options struct {
 	// scheduled, so a caller can tell a `| sh` user their session is about to
 	// drop.
 	Warn func()
+	// RefreshOnly turns an install into a refresh of an EXISTING unit: a changed
+	// unit/plist is rewritten and the service manager is told to re-read it, but
+	// the running service is never restarted, enabled or unloaded. The caller
+	// (self-upgrade) is about to exec the new image itself, so a restart here would
+	// tear the node down mid-upgrade. With no unit on disk there is nothing to
+	// refresh and nothing is written — a node installed as a detached fallback must
+	// not be handed a unit it never had. An unchanged unit is left alone.
+	RefreshOnly bool
+	// Refreshed, when non-nil, is called by a RefreshOnly install immediately after
+	// it has rewritten a changed unit, with the path it wrote. It is not called for
+	// an unchanged unit, or when there is no unit to refresh.
+	Refreshed func(path string)
 }
 
 // log is the writer for operator-facing notes; never nil.

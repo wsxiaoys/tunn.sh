@@ -23,6 +23,7 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
+	"tunn.sh/internal/usersvc"
 )
 
 func TestSelfBuildIsSha256(t *testing.T) {
@@ -128,8 +129,8 @@ func TestSelfUpgradeReExec(t *testing.T) {
 	if want := filepath.Join(dir, "tunn"); gotBin != want {
 		t.Errorf("exec bin = %q, want %q", gotBin, want)
 	}
-	if !slices.Equal(gotArgv, os.Args) {
-		t.Errorf("exec argv = %v, want os.Args %v", gotArgv, os.Args)
+	if want := daemonSpec(cfg, filepath.Join(dir, "tunn")).Argv; !slices.Equal(gotArgv, want) {
+		t.Errorf("exec argv = %v, want %v", gotArgv, want)
 	}
 }
 
@@ -1003,5 +1004,252 @@ func TestStartQuietWatchStopsOnContextCancel(t *testing.T) {
 	}
 	if n := p.execCount(); n != 0 {
 		t.Fatalf("unexpected execs after ctx cancel: %d", n)
+	}
+}
+
+// upgradeRefreshConfig builds a Config wired to h with no-op download/reap and
+// a recording execSelf that returns nil so selfUpgrade returns to the test.
+func upgradeRefreshConfig(h *daemonHarness, execCalled *bool) Config {
+	return Config{
+		CacheDir: h.cache,
+		StateDir: h.state,
+		Server:   "tunn.sh",
+		Log:      &h.log,
+		hooks: &nodeHooks{
+			downloadClient: func(context.Context, Config, string) error { return nil },
+			execSelf: func(string, []string, []string) error {
+				if execCalled != nil {
+					*execCalled = true
+				}
+				return nil
+			},
+			reapChildren: func(time.Duration) {},
+		},
+	}
+}
+
+// (a) A byte-identical unit on disk is left alone: no write, zero
+// service-manager verbs, and no "refreshed" log line.
+func TestSelfUpgradeRefreshUnchangedSystemd(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	var execCalled bool
+	cfg := upgradeRefreshConfig(h, &execCalled)
+	bin := filepath.Join(h.cache, "tunn")
+	want := usersvc.RenderSystemd(daemonSpec(cfg, bin))
+	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.systemdPath(), []byte(want), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := selfUpgrade(cfg, "bbbb"); err != nil {
+		t.Fatalf("selfUpgrade: %v", err)
+	}
+	if !execCalled {
+		t.Fatal("execSelf was not called")
+	}
+	if len(h.calls) != 0 {
+		t.Errorf("unchanged unit must run no service verbs, got %v", h.calls)
+	}
+	if len(h.detached) != 0 {
+		t.Errorf("unchanged unit must run no detached scripts, got %v", h.detached)
+	}
+	got, err := os.ReadFile(h.systemdPath())
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if string(got) != want {
+		t.Errorf("unit bytes changed:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.Contains(h.logString(), "refreshed") {
+		t.Errorf("unchanged unit must not log a refresh, got %q", h.logString())
+	}
+}
+
+// (b1) + (f) A systemd unit naming the old token is rewritten to match the
+// current spec, reloaded with daemon-reload only (never enable or restart),
+// and logged with the old and new tokens.
+func TestSelfUpgradeRefreshStaleSystemd(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	var execCalled bool
+	cfg := upgradeRefreshConfig(h, &execCalled)
+	bin := filepath.Join(h.cache, "tunn")
+	spec := daemonSpec(cfg, bin)
+	staleSpec := spec
+	staleSpec.Argv = []string{bin, "daemon", "--relay", "tunn.sh"}
+	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.systemdPath(), []byte(usersvc.RenderSystemd(staleSpec)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prevArgs := os.Args
+	os.Args = staleSpec.Argv
+	t.Cleanup(func() { os.Args = prevArgs })
+
+	if err := selfUpgrade(cfg, "bbbb"); err != nil {
+		t.Fatalf("selfUpgrade: %v", err)
+	}
+	if !execCalled {
+		t.Fatal("execSelf was not called")
+	}
+	got, err := os.ReadFile(h.systemdPath())
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if want := usersvc.RenderSystemd(spec); string(got) != want {
+		t.Errorf("unit not rewritten to current spec:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if want := []string{"systemctl --user daemon-reload"}; !slices.Equal(h.calls, want) {
+		t.Errorf("service calls = %v, want %v", h.calls, want)
+	}
+	if len(h.detached) != 0 {
+		t.Errorf("systemd refresh must not schedule a detached script, got %v", h.detached)
+	}
+	log := h.logString()
+	for _, want := range []string{"refreshed", "daemon --relay", "_daemon"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("refresh log missing %q:\n%s", want, log)
+		}
+	}
+}
+
+// (b2) + (f) A launchd plist naming the old token is rewritten and
+// re-registered via a detached child (bootout + bootstrap + kickstart -k) with
+// no synchronous launchctl verbs.
+func TestSelfUpgradeRefreshStaleLaunchd(t *testing.T) {
+	h := newDaemonHarness(t, "darwin")
+	var execCalled bool
+	cfg := upgradeRefreshConfig(h, &execCalled)
+	bin := filepath.Join(h.cache, "tunn")
+	spec := daemonSpec(cfg, bin)
+	staleSpec := spec
+	staleSpec.Argv = []string{bin, "daemon", "--relay", "tunn.sh"}
+	if err := os.MkdirAll(filepath.Dir(h.launchdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.launchdPath(), []byte(usersvc.RenderLaunchd(staleSpec)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prevArgs := os.Args
+	os.Args = staleSpec.Argv
+	t.Cleanup(func() { os.Args = prevArgs })
+
+	if err := selfUpgrade(cfg, "bbbb"); err != nil {
+		t.Fatalf("selfUpgrade: %v", err)
+	}
+	if !execCalled {
+		t.Fatal("execSelf was not called")
+	}
+	got, err := os.ReadFile(h.launchdPath())
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	if want := usersvc.RenderLaunchd(spec); string(got) != want {
+		t.Errorf("plist not rewritten to current spec:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if len(h.calls) != 0 {
+		t.Errorf("launchd refresh must run no synchronous launchctl verbs, got %v", h.calls)
+	}
+	if len(h.detached) != 1 {
+		t.Fatalf("want 1 detached script, got %v", h.detached)
+	}
+	for _, want := range []string{"launchctl bootstrap", "kickstart -k"} {
+		if !strings.Contains(h.detached[0], want) {
+			t.Errorf("detached script missing %q:\n%s", want, h.detached[0])
+		}
+	}
+	log := h.logString()
+	for _, want := range []string{"refreshed", "daemon --relay", "_daemon"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("refresh log missing %q:\n%s", want, log)
+		}
+	}
+}
+
+// (d) With no unit on disk (detached fallback), selfUpgrade creates no unit
+// and runs no service-manager verbs or detached scripts.
+func TestSelfUpgradeRefreshNoUnit(t *testing.T) {
+	t.Run("linux", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		var execCalled bool
+		cfg := upgradeRefreshConfig(h, &execCalled)
+		if err := selfUpgrade(cfg, "bbbb"); err != nil {
+			t.Fatalf("selfUpgrade: %v", err)
+		}
+		if !execCalled {
+			t.Fatal("execSelf was not called")
+		}
+		if _, err := os.Stat(h.systemdPath()); !os.IsNotExist(err) {
+			t.Errorf("systemd unit must not be created when absent (stat err = %v)", err)
+		}
+		if len(h.calls) != 0 {
+			t.Errorf("expected no service verbs, got %v", h.calls)
+		}
+		if len(h.detached) != 0 {
+			t.Errorf("expected no detached scripts, got %v", h.detached)
+		}
+	})
+	t.Run("darwin", func(t *testing.T) {
+		h := newDaemonHarness(t, "darwin")
+		var execCalled bool
+		cfg := upgradeRefreshConfig(h, &execCalled)
+		if err := selfUpgrade(cfg, "bbbb"); err != nil {
+			t.Fatalf("selfUpgrade: %v", err)
+		}
+		if !execCalled {
+			t.Fatal("execSelf was not called")
+		}
+		if _, err := os.Stat(h.launchdPath()); !os.IsNotExist(err) {
+			t.Errorf("launchd plist must not be created when absent (stat err = %v)", err)
+		}
+		if len(h.calls) != 0 {
+			t.Errorf("expected no service verbs, got %v", h.calls)
+		}
+		if len(h.detached) != 0 {
+			t.Errorf("expected no detached scripts, got %v", h.detached)
+		}
+	})
+}
+
+// (e) A failed unit refresh (e.g. daemon-reload fails) must not abort the
+// upgrade: the unit is still rewritten, the failure is logged, and execSelf
+// still runs.
+func TestSelfUpgradeRefreshFailureDoesNotAbort(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	var execCalled bool
+	cfg := upgradeRefreshConfig(h, &execCalled)
+	bin := filepath.Join(h.cache, "tunn")
+	spec := daemonSpec(cfg, bin)
+	staleSpec := spec
+	staleSpec.Argv = []string{bin, "daemon", "--relay", "tunn.sh"}
+	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.systemdPath(), []byte(usersvc.RenderSystemd(staleSpec)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origRun := runService
+	runService = func(name string, args ...string) ([]byte, error) {
+		_, _ = origRun(name, args...)
+		return []byte("Failed to connect to bus"), errors.New("exit status 1")
+	}
+
+	if err := selfUpgrade(cfg, "bbbb"); err != nil {
+		t.Fatalf("selfUpgrade must not fail on refresh error, got: %v", err)
+	}
+	if !execCalled {
+		t.Fatal("execSelf was not called after refresh failure")
+	}
+	got, err := os.ReadFile(h.systemdPath())
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if want := usersvc.RenderSystemd(spec); string(got) != want {
+		t.Errorf("unit was not rewritten before daemon-reload failed:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if !strings.Contains(h.logString(), "refreshing the systemd unit") {
+		t.Errorf("expected refresh error to be logged, got %q", h.logString())
 	}
 }
