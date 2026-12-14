@@ -67,10 +67,9 @@ func isAlertableState(state string) bool {
 }
 
 // isSnippetState reports whether an agent state carries a live screen-tail
-// snippet in TypeAgents snapshots (all Inbox alert states: blocked, error,
-// done).
+// snippet in TypeAgents snapshots (blocked and error only).
 func isSnippetState(state string) bool {
-	return state == "blocked" || state == "error" || state == "done"
+	return state == "blocked" || state == "error"
 }
 
 func alertTuple(state, since string) string {

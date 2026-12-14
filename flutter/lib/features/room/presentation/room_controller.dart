@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/features/room/domain/pairing_client.dart';
@@ -596,7 +597,10 @@ class RoomController extends ChangeNotifier {
   ) {
     final liveSince = liveAgent.effectiveSince.trim();
     final needsSince = liveSince.isEmpty;
-    final needsSnippet = liveAgent.snippet.isEmpty;
+    final needsSnippet =
+        liveAgent.snippet.isEmpty &&
+        (liveAgent.state == AgentState.blocked ||
+            liveAgent.state == AgentState.error);
     if (!needsSince && !needsSnippet) {
       return liveAgent;
     }

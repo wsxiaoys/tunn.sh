@@ -35,6 +35,11 @@ bool isInboxAlertState(AgentState state) =>
     state == AgentState.error ||
     state == AgentState.done;
 
+/// Returns true when [state] carries a terminal tail snippet (`blocked` and
+/// `error` only).
+bool isInboxSnippetState(AgentState state) =>
+    state == AgentState.blocked || state == AgentState.error;
+
 /// Canonical identifier shared between live `RoomInfo` snapshots and iOS
 /// `NotificationService` decrypted push alerts so both sources deduplicate to
 /// the same Inbox entry.
@@ -512,6 +517,7 @@ List<InboxEntry> reconcileInboxWithRoom(
       final tabKey = '${node.name}:${agent.tab}';
       activeLiveTabs.add(tabKey);
       final existing = byId[id];
+      final allowSnippet = isInboxSnippetState(agent.state);
       if (existing != null) {
         byId[id] = existing.copyWith(
           blockedKind: agent.state == AgentState.blocked ? agent.kind : null,
@@ -524,7 +530,9 @@ List<InboxEntry> reconcileInboxWithRoom(
           cwd: agent.cwd,
           cwdLabel: agent.cwdLabel,
           msg: agent.status.msg,
-          snippet: agent.snippet.isNotEmpty ? agent.snippet : existing.snippet,
+          snippet: allowSnippet
+              ? (agent.snippet.isNotEmpty ? agent.snippet : existing.snippet)
+              : '',
           since: since,
           clearResolvedAt: true,
         );
@@ -543,7 +551,7 @@ List<InboxEntry> reconcileInboxWithRoom(
           cwd: agent.cwd,
           cwdLabel: agent.cwdLabel,
           msg: agent.status.msg,
-          snippet: agent.snippet,
+          snippet: allowSnippet ? agent.snippet : '',
           since: since,
           receivedAt: nowUtc,
         );
@@ -613,13 +621,18 @@ List<InboxEntry> ingestDeliveredPushAlerts(
       since: since,
       pushEnvelopeId: alert.id,
     );
+    final allowSnippet = isInboxSnippetState(state);
     final existing = byId[id];
     if (existing != null) {
       // If live RoomInfo created this entry before the delivered push queue
       // drained, backfill the alert's screen-tail snippet without resetting
       // read/archive status.
-      if (existing.snippet.isEmpty && alert.snippet.isNotEmpty) {
-        byId[id] = existing.copyWith(snippet: alert.snippet);
+      if (allowSnippet) {
+        if (existing.snippet.isEmpty && alert.snippet.isNotEmpty) {
+          byId[id] = existing.copyWith(snippet: alert.snippet);
+        }
+      } else if (existing.snippet.isNotEmpty) {
+        byId[id] = existing.copyWith(snippet: '');
       }
       continue;
     }
@@ -638,8 +651,12 @@ List<InboxEntry> ingestDeliveredPushAlerts(
       }
       if (matchId != null) {
         final matched = byId[matchId]!;
-        if (matched.snippet.isEmpty && alert.snippet.isNotEmpty) {
-          byId[matchId] = matched.copyWith(snippet: alert.snippet);
+        if (allowSnippet) {
+          if (matched.snippet.isEmpty && alert.snippet.isNotEmpty) {
+            byId[matchId] = matched.copyWith(snippet: alert.snippet);
+          }
+        } else if (matched.snippet.isNotEmpty) {
+          byId[matchId] = matched.copyWith(snippet: '');
         }
         continue;
       }
@@ -660,7 +677,7 @@ List<InboxEntry> ingestDeliveredPushAlerts(
       cwd: alert.cwd,
       cwdLabel: alert.cwdLabel,
       msg: alert.msg,
-      snippet: alert.snippet,
+      snippet: allowSnippet ? alert.snippet : '',
       since: since,
       receivedAt: alert.receivedAt?.toUtc() ?? nowUtc,
     );
