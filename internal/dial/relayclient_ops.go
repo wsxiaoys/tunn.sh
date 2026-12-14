@@ -19,7 +19,7 @@ import (
 // over the multiplexed `signal` stream.
 func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (proto.RelayResp, error) {
-		resp, err := c.signalOp(rc, ctx, relaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req)
+		resp, err := c.signalOp(rc, ctx, RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req)
 		if err != nil {
 			return proto.RelayResp{}, err
 		}
@@ -67,7 +67,7 @@ func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
 // `signal` stream.
 func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (proto.ResolveInfo, error) {
-		resp, err := c.signalOp(rc, ctx, resolveTimeout, proto.SignalOpResolve, c.cfg.Target, nil)
+		resp, err := c.signalOp(rc, ctx, ResolveTimeout, proto.SignalOpResolve, c.cfg.Target, nil)
 		if err != nil {
 			return proto.ResolveInfo{}, err
 		}

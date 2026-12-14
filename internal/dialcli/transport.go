@@ -126,15 +126,17 @@ func (t *Transport) readinessTimeout() time.Duration {
 // waiting for the node's SSH banner.
 func (t *Transport) SetResumeFallback(v bool) { t.resumeFallback.Store(v) }
 
-// RetireStalePool invalidates the cached :22 vs :443 ProxyCommand decision on
-// a transport drop / network roam so the next actual relay dial re-probes
-// reachability and tears down any stale ControlMaster if the transport mode
-// changed. Does no network I/O here so a roam onto a LAN path is never stalled
-// by a :22 blackhole.
+// RetireStalePool invalidates the cached :22 vs :443 ProxyCommand decision and
+// marks the shared ControlMaster for reset on a transport drop / network roam
+// so the next actual relay dial re-probes reachability and tears down any
+// pre-roam ControlMaster (even when :22 remains reachable on the new network).
+// Does no network I/O here so a roam onto a LAN path is never stalled by a :22
+// blackhole.
 func (t *Transport) RetireStalePool(time.Time) {
 	t.proxyMu.Lock()
 	t.proxyResolved = false
 	t.proxyGen++
+	t.resetControlMaster = true
 	t.proxyMu.Unlock()
 }
 
@@ -190,7 +192,9 @@ type signalRelayPunch struct {
 }
 
 func (p *signalRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	resp, err := p.t.signal.request(p.ctx, p.t.relay, proto.SignalOpPunch, p.t.target, req)
+	ctx, cancel := context.WithTimeout(p.ctx, dial.PunchTimeout)
+	defer cancel()
+	resp, err := p.t.signal.request(ctx, p.t.relay, proto.SignalOpPunch, p.t.target, req)
 	if err != nil {
 		return proto.PunchResp{}, err
 	}
@@ -208,6 +212,8 @@ func (p *signalRelayPunch) Close() error { return nil }
 
 // Relay runs the in-room peer-relay signaling over the warm `_signal` proxy.
 func (t *Transport) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+	ctx, cancel := context.WithTimeout(ctx, dial.RelaySignalTimeout)
+	defer cancel()
 	resp, err := t.signal.request(ctx, t.relay, proto.SignalOpRelay, t.target, req)
 	if err != nil {
 		return proto.RelayResp{}, err
@@ -431,6 +437,8 @@ func (t *Transport) diagArgs(proxyCmd string) []string {
 
 // Resolve asks the relay for the target's metadata over the warm `_signal` proxy.
 func (t *Transport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, dial.ResolveTimeout)
+	defer cancel()
 	resp, err := t.signal.request(ctx, t.relay, proto.SignalOpResolve, t.target, nil)
 	if err != nil {
 		return proto.ResolveInfo{}, err

@@ -16,7 +16,7 @@ import (
 // window produces: no RST, just silence) would otherwise stall these on the
 // long-lived runner context for the OS timeout, past the resume client's 10 s
 // handshake deadline, so its retry loop could never make progress. The
-// request/response exchanges keep their own, longer bounds (punchTimeout &c).
+// request/response exchanges keep their own, longer bounds (PunchTimeout &c).
 const relaySetupTimeout = 5 * time.Second
 
 // RelayClientConfig configures the in-process RelayTransport. Relay is an ssh
@@ -40,7 +40,7 @@ type RelayClientConfig struct {
 	Pool *RelayPool
 
 	// punchTimeout overrides the per-attempt punch signaling timeout in tests
-	// (0 defaults to punchTimeout).
+	// (0 defaults to PunchTimeout).
 	punchTimeout time.Duration
 
 	// dialTCP overrides the direct TCP :22 dialer in tests (nil uses net.Dialer).

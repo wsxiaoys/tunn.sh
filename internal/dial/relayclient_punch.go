@@ -120,7 +120,7 @@ func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 	// connection its own budget while keeping caller p.ctx expiry distinct from
 	// an op timeout.
 	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
-		timeout := punchTimeout
+		timeout := PunchTimeout
 		if p.c.cfg.punchTimeout > 0 {
 			timeout = p.c.cfg.punchTimeout
 		}

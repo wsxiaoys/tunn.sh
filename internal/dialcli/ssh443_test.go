@@ -19,6 +19,7 @@ import (
 
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/store"
@@ -499,5 +500,78 @@ func TestSSH443CLIAvoidsStaleCacheOnRoamRace(t *testing.T) {
 	}
 	if gotCalls := callNum.Load(); gotCalls != 2 {
 		t.Fatalf("probeRelay22 called %d times, want 2", gotCalls)
+	}
+}
+
+// TestDialRelayHostAutoBlackholed22FallsBackAtHeadStart verifies that in auto
+// mode on a silently blackholed :22, DialRelayHost starts :443 after
+// dial.SSH443AutoHeadStart (~250ms) rather than stalling for 2s, cancels the
+// stalled :22 dial, and still prefers :22 when :22 answers promptly.
+func TestDialRelayHostAutoBlackholed22FallsBackAtHeadStart(t *testing.T) {
+	wsBackAddr := startEchoTCP(t, "ws443:")
+	wsURL, keyPath := startTestSSH443Server(t, wsBackAddr)
+
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, wsURL)
+
+	// 1. Blackholed :22 (blocks until ctx.Done): must fall back to :443 in
+	// ~dial.SSH443AutoHeadStart (250ms), well below 1.2s (nowhere near 2s).
+	tcpCanceled := make(chan struct{}, 1)
+	pr, pw := io.Pipe()
+	go func() { _, _ = io.WriteString(pw, "hello-blackhole\n") }()
+	var out bytes.Buffer
+	start := time.Now()
+	err := DialRelayHost(context.Background(), RelayHostConfig{
+		Relay:  "tunn.sh:22",
+		Target: "tunn.sh",
+		Port:   "22",
+		SSH:    []string{"ssh", "-i", keyPath},
+		Stdin:  pr,
+		Stdout: &out,
+		dialTCP: func(ctx context.Context, _ string) (net.Conn, error) {
+			<-ctx.Done()
+			tcpCanceled <- struct{}{}
+			return nil, ctx.Err()
+		},
+	})
+	elapsed := time.Since(start)
+	_ = pw.Close()
+	_ = pr.Close()
+	if err != nil {
+		t.Fatalf("DialRelayHost(blackholed :22): %v", err)
+	}
+	if out.String() != "ws443:hello-blackhole\n" {
+		t.Fatalf("output = %q, want %q", out.String(), "ws443:hello-blackhole\n")
+	}
+	if elapsed < dial.SSH443AutoHeadStart*3/4 || elapsed > 1200*time.Millisecond {
+		t.Fatalf("fallback elapsed = %v, want ~%v (well under 2s)", elapsed, dial.SSH443AutoHeadStart)
+	}
+	select {
+	case <-tcpCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("blackholed :22 dial was not canceled after :443 won")
+	}
+
+	// 2. Prompt :22: direct TCP wins without waiting for :443.
+	directAddr := startEchoTCP(t, "direct:")
+	directHost, directPort, _ := net.SplitHostPort(directAddr)
+	pr2, pw2 := io.Pipe()
+	go func() { _, _ = io.WriteString(pw2, "hello-fast22\n") }()
+	var out2 bytes.Buffer
+	err = DialRelayHost(context.Background(), RelayHostConfig{
+		Relay:  directAddr,
+		Target: directHost,
+		Port:   directPort,
+		SSH:    []string{"ssh", "-i", keyPath},
+		Stdin:  pr2,
+		Stdout: &out2,
+	})
+	_ = pw2.Close()
+	_ = pr2.Close()
+	if err != nil {
+		t.Fatalf("DialRelayHost(prompt :22): %v", err)
+	}
+	if out2.String() != "direct:hello-fast22\n" {
+		t.Fatalf("output = %q, want %q", out2.String(), "direct:hello-fast22\n")
 	}
 }

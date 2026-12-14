@@ -20,7 +20,13 @@ import (
 )
 
 const (
-	ssh443ProbeTimeout = 2 * time.Second
+	// ssh443ProbeTimeout bounds probeRelay22's sequential :22 reachability check
+	// when choosing a static ProxyCommand for OpenSSH (`ssh -W`, `ssh diag`,
+	// `ssh signal`). Unlike DialRelayHost's concurrent Happy Eyeballs race
+	// (dial.SSH443AutoHeadStart), an expired probe aborts :22 outright, so it
+	// keeps enough headroom for high-RTT links without stalling 2s on a
+	// blackholed :22.
+	ssh443ProbeTimeout = 750 * time.Millisecond
 	relayDirectTimeout = 10 * time.Second
 )
 
@@ -32,6 +38,9 @@ type RelayHostConfig struct {
 	SSH    []string
 	Stdin  io.Reader
 	Stdout io.Writer
+
+	// dialTCP overrides the direct TCP :22 dialer in tests (nil uses net.Dialer).
+	dialTCP func(ctx context.Context, addr string) (net.Conn, error)
 }
 
 // ssh443Proxy returns the ProxyCommand that tunnels this caller's relay ssh
@@ -137,10 +146,12 @@ func resolveSSHHostname(sshCmd []string, host string) string {
 }
 
 // DialRelayHost proxies OpenSSH's stdio directly to the relay's SSH service
-// (`Host <relay>` ProxyCommand): try direct TCP first (bounded by
-// ssh443ProbeTimeout in auto mode), falling back to the relay's :443 WebSocket
-// endpoint when :22 is unreachable or TUNN_SSH_443=always. It does not start
-// the resume engine or punch/signal machinery.
+// (`Host <relay>` ProxyCommand): in auto mode it runs the shared Happy Eyeballs
+// race (dial.DialSSH443Auto, dial.SSH443AutoHeadStart) between direct TCP :22
+// and the relay's :443 WebSocket endpoint, returning the first live connection
+// and closing any late loser. In off mode it dials TCP directly; in always mode
+// it goes straight to :443. It does not start the resume engine or punch/signal
+// machinery.
 func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 	relayHost, relayPort := dial.SplitRelay(cfg.Relay)
 	targetPort := cfg.Port
@@ -157,26 +168,38 @@ func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 	mode := dial.SSH443Mode()
 	wsURL, hasWS := dial.SSH443URL(net.JoinHostPort(relayHost, targetPort))
 
-	if mode != "always" || !hasWS {
-		timeout := relayDirectTimeout
-		if mode == "auto" && hasWS {
-			timeout = ssh443ProbeTimeout
+	addr := net.JoinHostPort(dialHost, targetPort)
+	dialTCP := func(dctx context.Context) (net.Conn, error) {
+		if cfg.dialTCP != nil {
+			return cfg.dialTCP(dctx, addr)
 		}
-		d := net.Dialer{Timeout: timeout}
-		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(dialHost, targetPort))
-		if err == nil {
-			return spliceRelayConn(ctx, conn, cfg.Stdin, cfg.Stdout)
+		d := net.Dialer{Timeout: relayDirectTimeout}
+		return d.DialContext(dctx, "tcp", addr)
+	}
+	dialWS := func(dctx context.Context) (net.Conn, error) {
+		ids := ssh443.IdentityFlags(cfg.SSH)
+		if id := sshresolve.ResolveIdentity(cfg.SSH, relayHost, targetPort); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
 		}
-		if mode == "off" || !hasWS {
-			return err
-		}
+		return ssh443.DialWithIdentities(dctx, wsURL, ids)
 	}
 
-	ids := ssh443.IdentityFlags(cfg.SSH)
-	if id := sshresolve.ResolveIdentity(cfg.SSH, relayHost, targetPort); id != "" && !slices.Contains(ids, id) {
-		ids = append(ids, id)
+	var (
+		conn net.Conn
+		err  error
+	)
+	switch {
+	case mode == "off" || !hasWS:
+		conn, err = dialTCP(ctx)
+	case mode == "always":
+		conn, err = dialWS(ctx)
+	default:
+		conn, err = dial.DialSSH443Auto(ctx, dialTCP, dialWS)
 	}
-	return ssh443.Proxy(ctx, wsURL, ids, cfg.Stdin, cfg.Stdout)
+	if err != nil {
+		return err
+	}
+	return spliceRelayConn(ctx, conn, cfg.Stdin, cfg.Stdout)
 }
 
 func spliceRelayConn(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer) error {
