@@ -1,0 +1,292 @@
+import UIKit
+import WebKit
+import XCTest
+
+private final class FakePooledBrowserViewOwner: PooledBrowserViewOwner {
+  var markReleasedCallCount = 0
+  var detachForHandoffCallCount = 0
+  var handoffPayload: (webView: WKWebView, dataStore: WKWebsiteDataStore, lastURL: String)?
+
+  init(
+    handoffPayload: (webView: WKWebView, dataStore: WKWebsiteDataStore, lastURL: String)? = nil
+  ) {
+    self.handoffPayload = handoffPayload
+  }
+
+  func markReleased() {
+    markReleasedCallCount += 1
+  }
+
+  func detachForHandoff() -> (
+    webView: WKWebView,
+    dataStore: WKWebsiteDataStore,
+    lastURL: String
+  )? {
+    detachForHandoffCallCount += 1
+    return handoffPayload
+  }
+}
+
+private final class DummyNavigationDelegate: NSObject, WKNavigationDelegate {}
+private final class DummyUIDelegate: NSObject, WKUIDelegate {}
+
+@MainActor
+final class TunnBrowserViewPoolTests: XCTestCase {
+  private func makeWebView() -> (WKWebView, WKWebsiteDataStore) {
+    let store = WKWebsiteDataStore.nonPersistent()
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = store
+    let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), configuration: config)
+    return (webView, store)
+  }
+
+  func testAcquireMissWhenEmpty() {
+    let pool = TunnBrowserViewPool()
+    switch pool.acquire(tabId: "missing-tab") {
+    case .miss:
+      break
+    default:
+      XCTFail("Expected .miss when pool is empty")
+    }
+  }
+
+  func testParkAndAcquireReusesSameWebViewWithoutReload() {
+    let pool = TunnBrowserViewPool()
+    let (webView, store) = makeWebView()
+    let container = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+    container.addSubview(webView)
+    webView.scrollView.refreshControl = UIRefreshControl()
+
+    pool.park(
+      tabId: "tab-1",
+      webView: webView,
+      dataStore: store,
+      lastURL: "https://example.test/dashboard"
+    )
+
+    XCTAssertNil(webView.superview, "Parking should detach WebView from superview")
+    XCTAssertNil(webView.scrollView.refreshControl, "Parking should clear refreshControl")
+    XCTAssertNil(webView.uiDelegate, "Parking should clear uiDelegate")
+    XCTAssertNotNil(webView.navigationDelegate, "Parking should install liveness delegate")
+
+    let result = pool.acquire(tabId: "tab-1")
+    switch result {
+    case .reused(let acquiredWebView, let acquiredStore, let lastURL):
+      XCTAssertTrue(acquiredWebView === webView, "Should reuse identical WKWebView instance")
+      XCTAssertTrue(acquiredStore === store, "Should preserve WKWebsiteDataStore instance")
+      XCTAssertEqual(lastURL, "https://example.test/dashboard")
+      XCTAssertNil(acquiredWebView.navigationDelegate, "Acquire should clear liveness delegate")
+      XCTAssertNil(acquiredWebView.superview)
+    default:
+      XCTFail("Expected .reused after parking")
+    }
+
+    // Subsequent acquire should miss once taken from the pool.
+    switch pool.acquire(tabId: "tab-1") {
+    case .miss:
+      break
+    default:
+      XCTFail("Expected .miss after parked entry was acquired")
+    }
+  }
+
+  func testAcquireWithActiveOwnerHandsOffDirectly() {
+    let pool = TunnBrowserViewPool()
+    let (webView, store) = makeWebView()
+    let owner = FakePooledBrowserViewOwner(
+      handoffPayload: (webView, store, "https://example.test/live")
+    )
+    pool.registerActive(owner, for: "tab-live")
+
+    let result = pool.acquire(tabId: "tab-live")
+    XCTAssertEqual(owner.detachForHandoffCallCount, 1)
+
+    switch result {
+    case .reused(let acquiredWebView, let acquiredStore, let lastURL):
+      XCTAssertTrue(acquiredWebView === webView)
+      XCTAssertTrue(acquiredStore === store)
+      XCTAssertEqual(lastURL, "https://example.test/live")
+    default:
+      XCTFail("Expected .reused from active owner handoff")
+    }
+  }
+
+  func testParkedWebViewTerminationMarksDeadAndFiresOnViewDeadOnce() {
+    var deadTabs: [String] = []
+    let pool = TunnBrowserViewPool(onViewDead: { tabId in
+      deadTabs.append(tabId)
+    })
+    let (webView, store) = makeWebView()
+    pool.park(
+      tabId: "tab-dead",
+      webView: webView,
+      dataStore: store,
+      lastURL: "https://example.test/page"
+    )
+
+    // Simulate WebKit reporting WebContent process termination twice.
+    webView.navigationDelegate?.webViewWebContentProcessDidTerminate?(webView)
+    webView.navigationDelegate?.webViewWebContentProcessDidTerminate?(webView)
+
+    XCTAssertEqual(deadTabs, ["tab-dead"], "onViewDead should fire exactly once")
+
+    let result = pool.acquire(tabId: "tab-dead")
+    switch result {
+    case .recreateFromDead(_, let lastURL):
+      XCTAssertEqual(lastURL, "https://example.test/page")
+      XCTAssertNil(webView.navigationDelegate, "Dead view should be torn down on acquire")
+      XCTAssertNil(webView.uiDelegate)
+      XCTAssertNil(webView.superview)
+    default:
+      XCTFail("Expected .recreateFromDead after parked process termination")
+    }
+
+    switch pool.acquire(tabId: "tab-dead") {
+    case .miss:
+      break
+    default:
+      XCTFail("Expected .miss after dead entry was consumed")
+    }
+  }
+
+  func testParkWhenAnotherActiveOwnerExistsTearsDownInsteadOfParking() {
+    let pool = TunnBrowserViewPool()
+    let (webView, store) = makeWebView()
+    let container = UIView()
+    container.addSubview(webView)
+    let navDelegate = DummyNavigationDelegate()
+    let uiDelegate = DummyUIDelegate()
+    webView.navigationDelegate = navDelegate
+    webView.uiDelegate = uiDelegate
+    webView.scrollView.refreshControl = UIRefreshControl()
+
+    let activeOwner = FakePooledBrowserViewOwner()
+    pool.registerActive(activeOwner, for: "tab-conflict")
+
+    pool.park(
+      tabId: "tab-conflict",
+      webView: webView,
+      dataStore: store,
+      lastURL: "https://example.test/old"
+    )
+
+    XCTAssertNil(webView.navigationDelegate, "Torn-down view should have nil navigationDelegate")
+    XCTAssertNil(webView.uiDelegate, "Torn-down view should have nil uiDelegate")
+    XCTAssertNil(webView.scrollView.refreshControl)
+    XCTAssertNil(webView.superview)
+
+    // Acquire should consult the active owner (which returns nil handoffPayload -> .miss),
+    // confirming the old webView was NOT parked.
+    switch pool.acquire(tabId: "tab-conflict") {
+    case .miss:
+      break
+    default:
+      XCTFail("Expected .miss because old webView should have been torn down instead of parked")
+    }
+    XCTAssertEqual(activeOwner.detachForHandoffCallCount, 1)
+  }
+
+  func testParkReplacingExistingParkedWebViewTearsDownOldOne() {
+    let pool = TunnBrowserViewPool()
+    let (oldWebView, oldStore) = makeWebView()
+    let (newWebView, newStore) = makeWebView()
+
+    pool.park(
+      tabId: "tab-replace",
+      webView: oldWebView,
+      dataStore: oldStore,
+      lastURL: "https://example.test/v1"
+    )
+    XCTAssertNotNil(oldWebView.navigationDelegate)
+
+    pool.park(
+      tabId: "tab-replace",
+      webView: newWebView,
+      dataStore: newStore,
+      lastURL: "https://example.test/v2"
+    )
+
+    XCTAssertNil(oldWebView.navigationDelegate, "Replaced parked WebView must be torn down")
+
+    switch pool.acquire(tabId: "tab-replace") {
+    case .reused(let acquiredWebView, _, let lastURL):
+      XCTAssertTrue(acquiredWebView === newWebView)
+      XCTAssertEqual(lastURL, "https://example.test/v2")
+    default:
+      XCTFail("Expected .reused with the replacement WebView")
+    }
+  }
+
+  func testReleaseViewTearsDownParkedAndMarksActiveReleased() async throws {
+    let pool = TunnBrowserViewPool()
+    let (parkedWebView, store) = makeWebView()
+    pool.park(
+      tabId: "tab-parked",
+      webView: parkedWebView,
+      dataStore: store,
+      lastURL: "https://example.test/parked"
+    )
+
+    let activeOwner = FakePooledBrowserViewOwner()
+    pool.registerActive(activeOwner, for: "tab-active")
+
+    try await pool.releaseView(tabId: "tab-parked")
+    XCTAssertNil(parkedWebView.navigationDelegate)
+    switch pool.acquire(tabId: "tab-parked") {
+    case .miss:
+      break
+    default:
+      XCTFail("Expected .miss after releaseView on parked tab")
+    }
+
+    try await pool.releaseView(tabId: "tab-active")
+    XCTAssertEqual(activeOwner.markReleasedCallCount, 1)
+  }
+
+  func testReleaseAllViewsTearsDownAllParkedAndMarksAllActiveReleased() async throws {
+    let pool = TunnBrowserViewPool()
+    let (webViewA, storeA) = makeWebView()
+    let (webViewB, storeB) = makeWebView()
+    pool.park(tabId: "p1", webView: webViewA, dataStore: storeA, lastURL: "https://a.test")
+    pool.park(tabId: "p2", webView: webViewB, dataStore: storeB, lastURL: "https://b.test")
+
+    let activeA = FakePooledBrowserViewOwner()
+    let activeB = FakePooledBrowserViewOwner()
+    pool.registerActive(activeA, for: "a1")
+    pool.registerActive(activeB, for: "a2")
+
+    try await pool.releaseAllViews()
+
+    XCTAssertNil(webViewA.navigationDelegate)
+    XCTAssertNil(webViewB.navigationDelegate)
+    XCTAssertEqual(activeA.markReleasedCallCount, 1)
+    XCTAssertEqual(activeB.markReleasedCallCount, 1)
+
+    for tabId in ["p1", "p2", "a1", "a2"] {
+      switch pool.acquire(tabId: tabId) {
+      case .miss:
+        break
+      default:
+        XCTFail("Expected .miss for \(tabId) after releaseAllViews")
+      }
+    }
+  }
+
+  func testTeardownClearsDelegatesRefreshControlAndSuperview() {
+    let (webView, _) = makeWebView()
+    let container = UIView()
+    container.addSubview(webView)
+    let navDelegate = DummyNavigationDelegate()
+    let uiDelegate = DummyUIDelegate()
+    webView.navigationDelegate = navDelegate
+    webView.uiDelegate = uiDelegate
+    webView.scrollView.refreshControl = UIRefreshControl()
+
+    TunnBrowserViewPool.teardown(webView: webView)
+
+    XCTAssertNil(webView.navigationDelegate)
+    XCTAssertNil(webView.uiDelegate)
+    XCTAssertNil(webView.scrollView.refreshControl)
+    XCTAssertNil(webView.superview)
+  }
+}

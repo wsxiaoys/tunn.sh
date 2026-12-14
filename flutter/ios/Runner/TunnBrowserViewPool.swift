@@ -2,6 +2,18 @@ import Flutter
 import UIKit
 import WebKit
 
+/// Minimal interface `TunnBrowserViewPool` needs from an active platform view
+/// owner so the pool can signal explicit release or request a live handoff
+/// without coupling to `TunnBrowserPlatformView`'s Flutter/UIKit host setup.
+protocol PooledBrowserViewOwner: AnyObject {
+  func markReleased()
+  func detachForHandoff() -> (
+    webView: WKWebView,
+    dataStore: WKWebsiteDataStore,
+    lastURL: String
+  )?
+}
+
 /// Minimal `WKNavigationDelegate` installed on a parked `WKWebView` solely so
 /// iOS WebContent process termination is still observed while no
 /// `TunnBrowserPlatformView` is attached.
@@ -74,14 +86,17 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
   }
 
   private struct WeakPlatformView {
-    weak var view: TunnBrowserPlatformView?
+    weak var view: PooledBrowserViewOwner?
   }
 
   private var parked: [String: ParkedEntry] = [:]
   private var activeViews: [String: WeakPlatformView] = [:]
   private var flutterApi: TunnBrowserViewPoolFlutterApi?
+  private let onViewDeadOverride: ((String) -> Void)?
 
-  private init() {}
+  init(onViewDead: ((String) -> Void)? = nil) {
+    onViewDeadOverride = onViewDead
+  }
 
   /// Binds the default (unsuffixed) `TunnBrowserViewPoolFlutterApi` channel
   /// used to report parked WebContent process terminations to Dart.
@@ -127,7 +142,7 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
   /// Tracks the currently visible `TunnBrowserPlatformView` for `tabId` so an
   /// explicit `releaseView` / `releaseAllViews` that arrives before `deinit`
   /// prevents the closing view from re-parking itself.
-  func registerActive(_ view: TunnBrowserPlatformView, for tabId: String) {
+  func registerActive(_ view: PooledBrowserViewOwner, for tabId: String) {
     activeViews[tabId] = WeakPlatformView(view: view)
   }
 
@@ -181,6 +196,10 @@ final class TunnBrowserViewPool: TunnBrowserViewPoolHostApi {
       return
     }
     entry.isDead = true
+    if let onViewDeadOverride = onViewDeadOverride {
+      onViewDeadOverride(tabId)
+      return
+    }
     guard let api = flutterApi else {
       return
     }
