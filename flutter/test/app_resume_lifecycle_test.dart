@@ -27,10 +27,42 @@ void main() {
     ],
   );
 
-  Future<void> settle(WidgetTester tester) async {
-    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-    for (var i = 0; i < 10; i++) {
-      await tester.pump(const Duration(milliseconds: 20));
+  /// Advances both the FakeAsync zone and the root microtask queue once.
+  ///
+  /// `TerminalSessionTransport.closeSession()` awaits
+  /// `StreamSubscription.cancel()` on stdout/stderr/done, which in Dart's
+  /// `dart:async` returns `Future._nullFuture` whose continuation drains on
+  /// the root zone's microtask queue rather than inside `FakeAsync`.
+  Future<void> pumpOnce(WidgetTester tester) async {
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.microtask(() {}));
+    await tester.pump();
+  }
+
+  /// Pumps until [condition] holds, failing if it is not reached within
+  /// [maxSteps] microtask/frame turns.
+  Future<void> pumpUntil(
+    WidgetTester tester,
+    bool Function() condition, {
+    required String reason,
+    int maxSteps = 50,
+  }) async {
+    for (var i = 0; i < maxSteps; i++) {
+      if (condition()) {
+        return;
+      }
+      await pumpOnce(tester);
+    }
+    if (!condition()) {
+      fail('Timed out after $maxSteps pump steps waiting for: $reason');
+    }
+  }
+
+  /// Drains pending FakeAsync and root-zone microtasks for negative assertions
+  /// (verifying that no unwanted background work triggers).
+  Future<void> drainAsync(WidgetTester tester) async {
+    for (var i = 0; i < 5; i++) {
+      await pumpOnce(tester);
     }
   }
 
@@ -108,7 +140,11 @@ void main() {
         roomWatch: watchSource,
       ),
     );
-    await settle(tester);
+    await pumpUntil(
+      tester,
+      () => roomClient.fetchCount >= 1 && watchSource.handles.isNotEmpty,
+      reason: 'initial room load and RoomWatch startup',
+    );
 
     return (
       events: events,
@@ -143,7 +179,7 @@ void main() {
       expect(h.watchSource.handles.single.stopCount, 0);
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await settle(tester);
+      await drainAsync(tester);
 
       expect(h.events, isEmpty);
       expect(h.roomClient.fetchCount, 1);
@@ -194,7 +230,15 @@ void main() {
 
       // Completing relay reset unblocks Phase 2 even while SOCKS reset is pending.
       relayResetGate.complete();
-      await settle(tester);
+      await pumpUntil(
+        tester,
+        () =>
+            h.events.contains('relay_reset_done') &&
+            h.events.contains('room_refresh') &&
+            h.events.contains('terminal_reconnect') &&
+            h.events.contains('room_watch_start'),
+        reason: 'Phase 2 refresh, reconnect, and RoomWatch after relay reset',
+      );
 
       expect(
         h.events,
@@ -212,7 +256,11 @@ void main() {
       expect(h.watchSource.handles[1].stopCount, 0);
 
       socksResetGate.complete('{"ok":true}');
-      await settle(tester);
+      await pumpUntil(
+        tester,
+        () => h.events.contains('socks_reset_done'),
+        reason: 'background SOCKS reset completion',
+      );
 
       final relayDoneIdx = h.events.indexOf('relay_reset_done');
       final socksDoneIdx = h.events.indexOf('socks_reset_done');
@@ -236,7 +284,15 @@ void main() {
       expect(h.watchSource.handles[1].stopCount, 1);
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await settle(tester);
+      await pumpUntil(
+        tester,
+        () =>
+            h.events.contains('relay_reset_done') &&
+            h.events.contains('room_refresh') &&
+            h.events.contains('room_watch_start') &&
+            h.watchSource.handles.length >= 3,
+        reason: 'hidden -> resumed Phase 1 and Phase 2 completion',
+      );
 
       expect(
         h.events.indexOf('room_refresh'),
@@ -277,7 +333,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
       firstResetGate.complete();
-      await settle(tester);
+      await drainAsync(tester);
 
       // Stale Phase 2 MUST NOT run while backgrounded.
       expect(h.events, isEmpty);
@@ -288,7 +344,13 @@ void main() {
       await tester.pump();
       expect(resetCount, 2);
       secondResetGate.complete();
-      await settle(tester);
+      await pumpUntil(
+        tester,
+        () =>
+            h.events.contains('room_refresh') &&
+            h.events.contains('room_watch_start'),
+        reason: 'second resume Phase 2 completion',
+      );
 
       expect(h.events, containsAll(['room_refresh', 'room_watch_start']));
       expect(h.watchSource.handles, hasLength(2));
@@ -308,7 +370,13 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await settle(tester);
+      await pumpUntil(
+        tester,
+        () =>
+            h.events.contains('room_refresh') &&
+            h.events.contains('room_watch_start'),
+        reason: 'Phase 2 completion after non-fatal reset errors',
+      );
 
       expect(h.events, containsAll(['room_refresh', 'room_watch_start']));
       expect(h.watchSource.handles, hasLength(2));
@@ -333,7 +401,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await settle(tester);
+      await drainAsync(tester);
 
       expect(dialBackend.probes, isEmpty);
       expect(h.events, isEmpty);
@@ -346,7 +414,14 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await settle(tester);
+      await pumpUntil(
+        tester,
+        () =>
+            dialBackend.probes.isNotEmpty &&
+            dialEvents.contains('relay_reset') &&
+            dialEvents.contains('dial_probe:0'),
+        reason: 'resetRelay followed by dialLibrary.probe(0)',
+      );
 
       expect(dialBackend.probes, [0]);
       final resetIdx = dialEvents.indexOf('relay_reset');
