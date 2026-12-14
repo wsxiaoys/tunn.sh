@@ -543,9 +543,11 @@ void main() {
             themeController: ThemeController(InMemoryThemePreferences()),
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
-            pushController: pushController,
-            latencyTracker: tracker,
+            deps: AppShellDeps(
+              inboxRepository: KvInboxRepository(MemoryKvStore()),
+              pushController: pushController,
+              latencyTracker: tracker,
+            ),
           ),
         ),
       );

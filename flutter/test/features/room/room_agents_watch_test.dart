@@ -112,7 +112,7 @@ void main() {
           themeController: ThemeController(InMemoryThemePreferences()),
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          roomWatch: roomWatch,
+          deps: AppShellDeps(roomWatch: roomWatch),
         ),
       ),
     );
@@ -652,8 +652,10 @@ void main() {
           themeController: themeController,
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: browserStorage,
-          roomWatch: roomWatch,
-          relayHostKey: relayHostKey,
+          deps: AppShellDeps(
+            roomWatch: roomWatch,
+            relayHostKey: relayHostKey,
+          ),
         ),
       );
 

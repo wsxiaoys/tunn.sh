@@ -179,10 +179,12 @@ _pumpUploadPage(
         workspace: workspace,
         themeController: themeController,
         sftpRepository: sftpRepository ?? FakeSftpRepository(sftpSession),
-        uploadFilePicker: uploadFilePicker,
-        screenshotEvents: screenshotEvents,
-        captureScreenshotOverride: captureScreenshotOverride,
-        recentScreenshotTtl: recentScreenshotTtl,
+        deps: TerminalPageDeps(
+          uploadFilePicker: uploadFilePicker,
+          screenshotEvents: screenshotEvents,
+          captureScreenshotOverride: captureScreenshotOverride,
+          recentScreenshotTtl: recentScreenshotTtl,
+        ),
       ),
     ),
   );

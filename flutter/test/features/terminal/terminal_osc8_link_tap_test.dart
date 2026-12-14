@@ -61,7 +61,7 @@ void main() {
           workspace: workspace,
           themeController: themeController,
           sftpRepository: NoNetworkSftpRepository(),
-          onOpenBrowserUrl: opened.add,
+          deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
         ),
       ),
     );

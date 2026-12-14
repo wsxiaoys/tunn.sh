@@ -1028,10 +1028,12 @@ void main() {
             themeController: ThemeController(InMemoryThemePreferences()),
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
-            feedbackService: feedbackService,
-            screenshotSignal: screenshotSignal,
-            clock: () => DateTime.utc(2026, 12, 5, 12),
+            deps: AppShellDeps(
+              inboxRepository: KvInboxRepository(MemoryKvStore()),
+              feedbackService: feedbackService,
+              screenshotSignal: screenshotSignal,
+              clock: () => DateTime.utc(2026, 12, 5, 12),
+            ),
           ),
         ),
       );

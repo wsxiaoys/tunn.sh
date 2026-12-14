@@ -174,8 +174,10 @@ void main() {
           themeController: ThemeController(InMemoryThemePreferences()),
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          inboxRepository: KvInboxRepository(MemoryKvStore()),
-          clock: () => DateTime.utc(2026, 12, 11, 12),
+          deps: AppShellDeps(
+            inboxRepository: KvInboxRepository(MemoryKvStore()),
+            clock: () => DateTime.utc(2026, 12, 11, 12),
+          ),
         ),
       ),
     );

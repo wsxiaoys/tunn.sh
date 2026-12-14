@@ -223,8 +223,10 @@ void main() {
           workspace: workspace,
           themeController: theme,
           sftpRepository: sftpRepository ?? NoNetworkSftpRepository(),
-          draftStore: draftStore,
-          uploadFilePicker: uploadFilePicker,
+          deps: TerminalPageDeps(
+            draftStore: draftStore,
+            uploadFilePicker: uploadFilePicker,
+          ),
         ),
       ),
     );
@@ -1016,7 +1018,9 @@ void main() {
             themeController: ThemeController(InMemoryThemePreferences()),
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            controllers: AppShellControllers(composeDraftStore: drafts.store),
+            deps: AppShellDeps(
+              controllers: AppShellControllers(composeDraftStore: drafts.store),
+            ),
           ),
         ),
       );

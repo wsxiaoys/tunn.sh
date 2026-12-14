@@ -159,8 +159,10 @@ void main() {
           themeController: themeController,
           sftpRepository: ThrowingSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          inboxRepository: KvInboxRepository(MemoryKvStore()),
-          pushController: pushController,
+          deps: AppShellDeps(
+            inboxRepository: KvInboxRepository(MemoryKvStore()),
+            pushController: pushController,
+          ),
         ),
       ),
     );

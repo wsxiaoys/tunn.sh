@@ -74,11 +74,13 @@ void main() {
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage:
             browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
-        controllers: AppShellControllers(
-          browserWorkspace: browserWorkspace,
-          socksSyncCoordinator: socksSyncCoordinator,
+        deps: AppShellDeps(
+          controllers: AppShellControllers(
+            browserWorkspace: browserWorkspace,
+            socksSyncCoordinator: socksSyncCoordinator,
+          ),
+          socksProxy: proxy,
         ),
-        socksProxy: proxy,
       ),
     );
   }
@@ -352,7 +354,7 @@ void main() {
 
     // A link tap in the terminal hands the URL to the shell.
     final page = tester.widget<TerminalPage>(find.byType(TerminalPage));
-    page.onOpenBrowserUrl!('http://box.tunn:5173');
+    page.deps.onOpenBrowserUrl!('http://box.tunn:5173');
     await settle(tester);
 
     expect(find.byType(BrowserPage), findsOneWidget);
@@ -418,7 +420,7 @@ void main() {
     await settle(tester);
 
     final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
-    terminal.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
+    terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
     await settle(tester);
 
     expect(find.byType(BrowserPage), findsOneWidget);
@@ -473,7 +475,7 @@ void main() {
     await settle(tester);
 
     final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
-    terminal.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
+    terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
     await settle(tester);
     expect(find.byType(BrowserPage), findsOneWidget);
     expect(browserWs.activeTab?.transient, isTrue);
@@ -648,7 +650,7 @@ void main() {
 
         // Open Browser from terminal link; system back returns to TerminalPage.
         final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
-        terminal.onOpenBrowserUrl!('http://workstation-a.tunn:5173');
+        terminal.deps.onOpenBrowserUrl!('http://workstation-a.tunn:5173');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
 
@@ -659,7 +661,7 @@ void main() {
 
         // Open again and tap Home: returns to AppShell on the Room tab and
         // closes the transient tab so it does not linger in OPEN TABS.
-        terminal.onOpenBrowserUrl!('http://build-node.tunn:8080');
+        terminal.deps.onOpenBrowserUrl!('http://build-node.tunn:8080');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
 
@@ -854,7 +856,7 @@ void main() {
         await settle(tester);
 
         final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
-        terminal.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
+        terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
         expect(browserWs.tabCount, 3);
@@ -924,10 +926,12 @@ void main() {
                   themeController: ThemeController(InMemoryThemePreferences()),
                   sftpRepository: NoNetworkSftpRepository(),
                   browserStorage: storage,
-                  controllers: AppShellControllers(
-                    browserWorkspace: browserWs,
+                  deps: AppShellDeps(
+                    controllers: AppShellControllers(
+                      browserWorkspace: browserWs,
+                    ),
+                    socksProxy: proxy,
                   ),
-                  socksProxy: proxy,
                 );
               },
             ),
@@ -940,7 +944,7 @@ void main() {
 
         // Open a transient terminal link with 0 persistent tabs.
         final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
-        terminal.onOpenBrowserUrl!('https://github.com/org/repo/pull/99');
+        terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/99');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);
         expect(browserWs.tabCount, 1);

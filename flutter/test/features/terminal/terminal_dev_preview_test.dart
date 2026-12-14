@@ -1872,10 +1872,13 @@ void main() {
             workspace: workspace,
             themeController: themeController,
             sftpRepository: NoNetworkSftpRepository(),
-            onOpenBrowserUrl: (_) {},
-            devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
-              workspace: browserWorkspace,
-              ensureProxy: () async => endpoint,
+            deps: TerminalPageDeps(
+              onOpenBrowserUrl: (_) {},
+              devPreviewBridgeFactory:
+                  createTerminalDevPreviewNativeBridgeFactory(
+                    workspace: browserWorkspace,
+                    ensureProxy: () async => endpoint,
+                  ),
             ),
           ),
         );
@@ -2112,11 +2115,14 @@ void main() {
               workspace: workspace,
               themeController: themeController,
               sftpRepository: NoNetworkSftpRepository(),
-              onOpenBrowserUrl: (_) {},
-              devPreviewViewPool: pool,
-              devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
-                workspace: browserWorkspace,
-                ensureProxy: () async => endpoint,
+              deps: TerminalPageDeps(
+                onOpenBrowserUrl: (_) {},
+                devPreviewViewPool: pool,
+                devPreviewBridgeFactory:
+                    createTerminalDevPreviewNativeBridgeFactory(
+                      workspace: browserWorkspace,
+                      ensureProxy: () async => endpoint,
+                    ),
               ),
             ),
           ),
@@ -2542,31 +2548,33 @@ pumpTerminalPageAndOpenDevPreview(
             FakeSftpRepository(
               FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
             ),
-        onOpenBrowserUrl: (_) {},
-        devPreviewHost:
-            resolvePreviewRewriteHost == null &&
-                onPreviewRewriteHostChanged == null
-            ? null
-            : DevPreviewHost.callbacks(
-                resolvePreviewRewriteHost: resolvePreviewRewriteHost,
-                onPreviewRewriteHostChanged: onPreviewRewriteHostChanged,
-              ),
-        screenshotEvents: screenshotEvents,
-        devPreviewBridgeFactory:
-            ({
-              required String initialUrl,
-              required ValueChanged<String>? onUrlChanged,
-              String? tabId,
-            }) {
-              final bridge = _FakeDevPreviewBridge(
-                initialUrl: initialUrl,
-                onUrlChanged: onUrlChanged,
-                snapshotBytes: snapshotBytes,
-                tabId: tabId,
-              );
-              createdBridges.add(bridge);
-              return bridge;
-            },
+        deps: TerminalPageDeps(
+          onOpenBrowserUrl: (_) {},
+          devPreviewHost:
+              resolvePreviewRewriteHost == null &&
+                  onPreviewRewriteHostChanged == null
+              ? null
+              : DevPreviewHost.callbacks(
+                  resolvePreviewRewriteHost: resolvePreviewRewriteHost,
+                  onPreviewRewriteHostChanged: onPreviewRewriteHostChanged,
+                ),
+          screenshotEvents: screenshotEvents,
+          devPreviewBridgeFactory:
+              ({
+                required String initialUrl,
+                required ValueChanged<String>? onUrlChanged,
+                String? tabId,
+              }) {
+                final bridge = _FakeDevPreviewBridge(
+                  initialUrl: initialUrl,
+                  onUrlChanged: onUrlChanged,
+                  snapshotBytes: snapshotBytes,
+                  tabId: tabId,
+                );
+                createdBridges.add(bridge);
+                return bridge;
+              },
+        ),
       ),
     ),
   );
