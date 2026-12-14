@@ -35,16 +35,16 @@ func (m Model) openAdd() (tea.Model, tea.Cmd) {
 
 // openEdit renames a key; in the Nodes tab it also edits the note.
 
-func (m Model) openEdit(mem store.Member) (tea.Model, tea.Cmd) {
-	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, mem.Name, ""
+func (m Model) openEdit(e entry) (tea.Model, tea.Cmd) {
+	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, e.Name, ""
 	m.suggested = ""
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}
 	m.syncInputWidths()
-	m.inputs[fieldName].SetValue(mem.Name)
+	m.inputs[fieldName].SetValue(e.Name)
 	m.inputs[fieldName].CursorEnd()
-	m.noteIn.SetValue(mem.Note)
+	m.noteIn.SetValue(e.Note)
 	m.noteIn.CursorEnd()
 	return m.setFocus(fieldName)
 }
@@ -116,32 +116,48 @@ func (m *Model) saveEdit() bool {
 	if m.editing == "" {
 		return true
 	}
-	cur, ok := m.room.Member(m.editing)
-	if !ok {
+	curName := ""
+	if d, ok := m.room.Device(m.editing); ok {
+		curName = d.Name
+	} else if n, ok := m.room.Node(m.editing); ok {
+		curName = n.Name
+	} else {
 		m.mode, m.editing = modeNormal, ""
 		return true
 	}
 	name := strings.TrimSpace(m.inputs[fieldName].Value())
 	if name == "" {
-		name = cur.Name
+		name = curName
 	}
 	nodeTab := m.formTab == tabNodes
-	if name == cur.Name {
+	if name == curName {
 		m.formErr = ""
 		return true
 	}
-	mem, err := m.mesh.UpdateMember(m.roomID, cur.Name, name, cur.Access)
+	var (
+		newName string
+		err     error
+	)
+	if nodeTab {
+		var nd store.Node
+		nd, err = m.mesh.UpdateNode(m.roomID, curName, name)
+		newName = nd.Name
+	} else {
+		var dev store.Device
+		dev, err = m.mesh.RenameDevice(m.roomID, curName, name)
+		newName = dev.Name
+	}
 	if err != nil {
 		m.formErr = err.Error()
 		return false
 	}
 	m.formErr = ""
-	m.editing = mem.Name
-	m.inputs[fieldName].SetValue(mem.Name)
+	m.editing = newName
+	m.inputs[fieldName].SetValue(newName)
 	m.inputs[fieldName].CursorEnd()
 	m.refresh()
 	for i, r := range m.rows() {
-		if r.Name == mem.Name {
+		if r.Name == newName {
 			m.cursor = i
 		}
 	}
@@ -149,7 +165,7 @@ func (m *Model) saveEdit() bool {
 	if nodeTab {
 		what = "node"
 	}
-	m.setFlash("updated " + mem.Name + " (" + what + ")")
+	m.setFlash("updated " + newName + " (" + what + ")")
 	return true
 }
 
@@ -177,7 +193,7 @@ func (m Model) noteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		if m.editing != "" {
-			if upd, err := m.mesh.SetNote(m.roomID, m.editing, m.noteIn.Value()); err != nil {
+			if upd, err := m.mesh.SetNodeNote(m.roomID, m.editing, m.noteIn.Value()); err != nil {
 				m.formErr = err.Error()
 			} else {
 				m.noteIn.SetValue(upd.Note)
@@ -262,8 +278,8 @@ func (m *Model) suggestName() {
 	line := strings.TrimSpace(m.inputs[fieldKey].Value())
 	sug := ""
 	if key, err := store.NormalizeKey(line); err == nil {
-		if _, existing, ok, _ := m.mesh.Store.Lookup(key); ok {
-			sug = existing.Name
+		if res, ok, _ := m.mesh.Store.Lookup(key); ok {
+			sug = res.Name()
 		} else {
 			base := store.DeriveName(store.KeyComment(line), key, m.formTab == tabNodes)
 			sug = store.UniqueName(m.room, base, "")
@@ -279,9 +295,9 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	nodeTab := m.formTab == tabNodes
 
 	var (
-		mem  store.Member
-		err  error
-		verb = "updated"
+		savedName string
+		err       error
+		verb      = "updated"
 	)
 	keyLine := strings.TrimSpace(m.inputs[fieldKey].Value())
 	if keyLine == "" {
@@ -293,7 +309,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		m.formErr = kerr.Error()
 		return m, nil
 	}
-	room, existing, ok, lerr := m.mesh.Store.Lookup(norm)
+	res, ok, lerr := m.mesh.Store.Lookup(norm)
 	if lerr != nil {
 		m.formErr = store.ErrUnavailable.Error()
 		return m, nil
@@ -302,43 +318,53 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		// The same key may be both a node and an ssh device: grant
 		// this tab's side to the existing key.
 		switch {
-		case room.ID != m.roomID:
-			m.formErr = "this key belongs to room " + room.ID + "; close that room (x) to release it"
+		case res.Room.ID != m.roomID:
+			m.formErr = "this key belongs to room " + res.Room.ID + "; close that room (x) to release it"
 			return m, nil
-		case nodeTab && existing.Node:
-			m.formErr = "this key is already node " + existing.Name + " (e to edit)"
+		case nodeTab && res.IsNode():
+			m.formErr = "this key is already node " + res.Name() + " (e to edit)"
 			return m, nil
-		case !nodeTab && existing.Kind != "":
-			m.formErr = "this key already has ssh access: " + existing.Name
+		case !nodeTab && res.IsDevice():
+			m.formErr = "this key already has ssh access: " + res.Name()
 			return m, nil
 		}
 		if name == "" {
-			name = existing.Name
+			name = res.Name()
 		}
-		a := existing.Access
 		if nodeTab {
-			a.Node = true
+			var nd store.Node
+			nd, err = m.mesh.AddNode(m.roomID, keyLine, name)
+			if err == nil && name != res.Name() {
+				nd, err = m.mesh.UpdateNode(m.roomID, nd.Name, name)
+			}
+			savedName = nd.Name
 		} else {
-			a.Kind = store.KindSSH
+			var dev store.Device
+			dev, err = m.mesh.AddDevice(m.roomID, keyLine, name, store.KindSSH)
+			if err == nil && name != res.Name() {
+				dev, err = m.mesh.RenameDevice(m.roomID, dev.Name, name)
+			}
+			savedName = dev.Name
 		}
-		mem, err = m.mesh.UpdateMember(m.roomID, existing.Name, name, a)
 	} else {
 		if name == m.suggested {
 			name = "" // keep it automatic: the first connect may refine it
 		}
-		a := store.Access{Kind: store.KindSSH}
 		if nodeTab {
-			a = store.Access{Node: true}
+			var nd store.Node
+			nd, err = m.mesh.AddNode(m.roomID, keyLine, name)
+			savedName = nd.Name
+		} else {
+			var dev store.Device
+			dev, err = m.mesh.AddDevice(m.roomID, keyLine, name, store.KindSSH)
+			savedName = dev.Name
 		}
-		mem, err = m.mesh.AddMember(m.roomID, keyLine, name, a)
 		verb = "authorized"
 	}
 	if err == nil && nodeTab {
-		// The note is room metadata; set it on the member that
+		// The note is room metadata; set it on the node that
 		// this tab just authorized or edited.
-		if upd, nerr := m.mesh.SetNote(m.roomID, mem.Name, m.noteIn.Value()); nerr == nil {
-			mem = upd
-		} else {
+		if _, nerr := m.mesh.SetNodeNote(m.roomID, savedName, m.noteIn.Value()); nerr != nil {
 			err = nerr
 		}
 	}
@@ -350,7 +376,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	m.tab = m.formTab
 	m.refresh()
 	for i, r := range m.rows() {
-		if r.Name == mem.Name {
+		if r.Name == savedName {
 			m.cursor = i
 		}
 	}
@@ -358,7 +384,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	if !nodeTab {
 		what = "ssh key"
 	}
-	m.setFlash(verb + " " + mem.Name + " (" + what + ")")
+	m.setFlash(verb + " " + savedName + " (" + what + ")")
 	return m, nil
 }
 
@@ -367,16 +393,17 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 // revoke removes this tab's side of the selected key: a key that is also on
 // the other side keeps that access.
 
-func (m Model) revoke(mem store.Member) (string, error) {
+func (m Model) revoke(e entry) (string, error) {
 	switch {
-	case m.tab == tabNodes && mem.Kind != "":
-		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Kind: mem.Kind})
-		return "removed node " + mem.Name + " (keeps ssh access)", err
-	case m.tab == tabDevices && mem.Node:
-		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Node: true})
-		return "removed ssh access from " + mem.Name + " (still a node)", err
+	case m.tab == tabNodes && e.Kind != "":
+		return "removed node " + e.Name + " (keeps ssh access)", m.mesh.RemoveNode(m.roomID, e.Name)
+	case m.tab == tabDevices && e.Node:
+		return "removed ssh access from " + e.Name + " (still a node)", m.mesh.RemoveDevice(m.roomID, e.Name)
+	case m.tab == tabNodes:
+		return "revoked " + e.Name, m.mesh.RemoveNode(m.roomID, e.Name)
+	default:
+		return "revoked " + e.Name, m.mesh.RemoveDevice(m.roomID, e.Name)
 	}
-	return "revoked " + mem.Name, m.mesh.RemoveMember(m.roomID, mem.Name)
 }
 
 func (m Model) confirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {

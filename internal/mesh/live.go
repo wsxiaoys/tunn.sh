@@ -70,7 +70,7 @@ func (m *Mesh) RoomAgentCounts(roomID string) (counts push.LiveSummary, reported
 	seenNodes := map[string]bool{}
 	var nodeKeys []string
 	for _, n := range m.nodes.inRoom(roomID) {
-		if _, isMember := room.MemberByKey(n.Key); !isMember {
+		if _, isNode := room.NodeByKey(n.Key); !isNode {
 			continue
 		}
 		if !seenNodes[n.Key] {
@@ -79,7 +79,7 @@ func (m *Mesh) RoomAgentCounts(roomID string) (counts push.LiveSummary, reported
 		}
 	}
 	for _, n := range m.nodes.elsewhere(roomID) {
-		if _, isMember := room.MemberByKey(n.Key); !isMember {
+		if _, isNode := room.NodeByKey(n.Key); !isNode {
 			continue
 		}
 		if !seenNodes[n.Key] {

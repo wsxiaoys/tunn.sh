@@ -82,15 +82,15 @@ func TestSSHUpgradeAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	node := signer(t)
-	if _, err := st.AddMember(room.ID, store.KeyString(node.PublicKey()), "tinybox", store.Access{Node: true}); err != nil {
+	if _, err := st.AddNode(room.ID, store.KeyString(node.PublicKey()), "tinybox"); err != nil {
 		t.Fatal(err)
 	}
 	rsaMember := rsaSigner(t)
-	if _, err := st.AddMember(room.ID, store.KeyString(rsaMember.PublicKey()), "rsa-laptop", store.Access{Node: true}); err != nil {
+	if _, err := st.AddNode(room.ID, store.KeyString(rsaMember.PublicKey()), "rsa-laptop"); err != nil {
 		t.Fatal(err)
 	}
 	device := signer(t)
-	if _, err := st.AddDevice(room.ID, store.KeyString(device.PublicKey()), "chrome"); err != nil {
+	if _, err := st.AddDevice(room.ID, store.KeyString(device.PublicKey()), "chrome", store.KindApp); err != nil {
 		t.Fatal(err)
 	}
 	stranger := signer(t)

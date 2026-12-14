@@ -311,8 +311,8 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
-		room, mem, _, _ := s.Mesh.Store.Lookup(sessionKey(sess)) // shell() read it just now
-		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.SSH())
+		res, _, _ := s.Mesh.Store.Lookup(sessionKey(sess)) // shell() read it just now
+		m := tui.New(s.Mesh, res.Room.ID, res.Name(), s.Public.SSH())
 		m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
 		m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
 		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
@@ -441,15 +441,15 @@ func (s *Server) PairLink(secret string) string {
 // cannot be read (an outage is no answer about the key, so it is not told it
 // has no room). Otherwise it returns the key's membership, ok=false for a key
 // in no room.
-func (s *Server) refusedAtDoor(sess ssh.Session) (mem store.Member, ok, refused bool) {
-	_, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+func (s *Server) refusedAtDoor(sess ssh.Session) (res store.LookupResult, ok, refused bool) {
+	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
 		slog.Warn("ssh door lookup failed", "fp", fingerprint(sess.PublicKey()), "err", err)
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		_ = sess.Exit(1)
-		return store.Member{}, false, true
+		return store.LookupResult{}, false, true
 	}
-	return mem, ok, false
+	return res, ok, false
 }
 
 // appCommands are the commands a paired app (the pairing link's client) may
@@ -466,7 +466,7 @@ var appCommands = map[string]bool{
 
 // refusedApp refuses a paired app's session that is not one of appCommands
 // (including empty args, i.e. opening the room TUI), with exit code 1.
-func refusedApp(sess ssh.Session, mem store.Member, args []string) bool {
+func refusedApp(sess ssh.Session, res store.LookupResult, args []string) bool {
 	if len(args) > 0 && appCommands[args[0]] {
 		return false
 	}
@@ -475,21 +475,21 @@ func refusedApp(sess ssh.Session, mem store.Member, args []string) bool {
 		nl = "\r\n"
 	}
 	if len(args) == 0 {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot open the room TUI or administer the room (use an ssh device key instead)%s", mem.Name, nl)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot open the room TUI or administer the room (use an ssh device key instead)%s", res.Name(), nl)
 	} else {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app is access-only: it may run info, resolve, punch, relay, signal, diag, push, and ssh -J to a node)%s", mem.Name, args[0], nl)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app is access-only: it may run info, resolve, punch, relay, signal, diag, push, and ssh -J to a node)%s", res.Name(), args[0], nl)
 	}
 	_ = sess.Exit(1)
 	return true
 }
 
 func (s *Server) handleSession(sess ssh.Session) {
-	mem, ok, refused := s.refusedAtDoor(sess)
+	res, ok, refused := s.refusedAtDoor(sess)
 	if refused {
 		return
 	}
 	args := sess.Command()
-	if ok && mem.Kind == store.KindApp && refusedApp(sess, mem, args) {
+	if ok && res.IsApp() && refusedApp(sess, res, args) {
 		return
 	}
 	if len(args) == 0 {
@@ -536,7 +536,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 func (s *Server) shell(sess ssh.Session) {
 	key := sessionKey(sess)
 	_, _, isPty := sess.Pty()
-	_, mem, ok, err := s.Mesh.Store.Lookup(key)
+	res, ok, err := s.Mesh.Store.Lookup(key)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\r\n", store.ErrUnavailable)
 		_ = sess.Exit(1)
@@ -555,19 +555,20 @@ func (s *Server) shell(sess ssh.Session) {
 			return
 		}
 		slog.Info("room created", "room", room.ID, "fp", fingerprint(sess.PublicKey()))
-		mem = room.Members[0]
+		d := room.Devices[0]
+		res = store.LookupResult{Room: room, Device: &d}
 	}
-	if mem.Kind != store.KindSSH {
+	if !res.IsDevice() || res.Device.Kind != store.KindSSH {
 		nl := "\n"
 		if isPty {
 			nl = "\r\n"
 		}
-		if mem.Kind == store.KindApp {
+		if res.IsApp() {
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot open the room TUI or administer the room (use an ssh device key instead)%s",
-				mem.Name, nl)
+				res.Name(), nl)
 		} else {
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only a device key manages the room. Try: %s connect | sh  or  %s info%s",
-				mem.Name, s.Public.SSH(), s.Public.SSH(), nl)
+				res.Name(), s.Public.SSH(), s.Public.SSH(), nl)
 		}
 		_ = sess.Exit(1)
 		return
@@ -695,34 +696,27 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 		return 2
 	}
 	key := sessionKey(sess)
-	room, mem, ok, err := s.Mesh.Store.Lookup(key)
+	res, ok, err := s.Mesh.Store.Lookup(key)
 	switch {
 	case err != nil:
 		fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+store.ErrUnavailable.Error()))
 		return 1
-	case ok && mem.Node && opts.code == "":
+	case ok && res.IsNode() && opts.code == "":
 		// Already a node: a retried connect prints the bootstrapper.
 		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
 		return 0
-	case ok && mem.Node && opts.code != "":
+	case ok && res.IsNode() && opts.code != "":
 		// Already a node in a room: refuse --code without calling cmdInvite
 		// so the invite code is not claimed or burned.
-		fmt.Fprint(sess, alreadyNodeScript(s.Public, room.ID, mem.Name))
+		fmt.Fprint(sess, alreadyNodeScript(s.Public, res.Room.ID, res.Name()))
 		return 0
-	case ok && mem.Kind == store.KindSSH && opts.code == "":
+	case ok && res.IsDevice() && res.Device.Kind == store.KindSSH && opts.code == "":
 		// An ssh device is the room owner's key: it already manages the room
 		// and reaches every node, so it may enroll as a node without an
 		// invite. Only an unknown key needs a code. (A paired app never
 		// reaches here: refusedApp refuses `connect` at the door.)
-		mem, err := s.Mesh.Enroll(room.ID, key)
-		if err != nil {
+		if _, err := s.Mesh.Enroll(res.Room.ID, key); err != nil {
 			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+err.Error()))
-			return 1
-		}
-		if !mem.Node {
-			// Mirror cmdInvite's post-check: never print the bootstrapper for
-			// a key that did not come back a node.
-			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: the enroll did not authorize this key as a node"))
 			return 1
 		}
 		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
@@ -748,9 +742,9 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 	claim := pair.Claim{Kind: pair.KindNode, Key: key, Fingerprint: fingerprint(sess.PublicKey())}
 	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, nil)
 	if err == nil {
-		if _, mem, ok, lerr := s.Mesh.Store.Lookup(key); lerr != nil {
+		if res, ok, lerr := s.Mesh.Store.Lookup(key); lerr != nil {
 			err = store.ErrUnavailable
-		} else if !ok || !mem.Node {
+		} else if !ok || !res.IsNode() {
 			err = errors.New("the invite did not authorize this key as a node")
 		}
 	}
@@ -770,11 +764,11 @@ func (s *Server) inviteRoomID(err error, key string) string {
 	if !errors.Is(err, store.ErrKeyTaken) {
 		return ""
 	}
-	room, _, ok, lerr := s.Mesh.Store.Lookup(key)
+	res, ok, lerr := s.Mesh.Store.Lookup(key)
 	if lerr != nil || !ok {
 		return ""
 	}
-	return room.ID
+	return res.Room.ID
 }
 
 // inviteReason turns a claim error into the line an invite-error script
@@ -799,7 +793,7 @@ func inviteReason(err error, roomID string) string {
 }
 
 func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
-	if _, _, ok, err := s.Mesh.Store.Lookup(sessionKey(sess)); err != nil {
+	if _, ok, err := s.Mesh.Store.Lookup(sessionKey(sess)); err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
 	} else if !ok {
@@ -858,7 +852,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 		return
 	}
 	key := contextKey(ctx)
-	if _, _, _, err := s.Mesh.Store.Lookup(key); err != nil {
+	if _, _, err := s.Mesh.Store.Lookup(key); err != nil {
 		slog.Warn("ssh -J lookup failed", "err", err)
 		_ = nc.Reject(gossh.ConnectionFailed, store.ErrUnavailable.Error())
 		return

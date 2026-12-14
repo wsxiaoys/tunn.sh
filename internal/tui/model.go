@@ -244,15 +244,17 @@ func (m *Model) refresh() {
 		return
 	}
 	if m.selfKey == "" {
-		if mem, found := room.Member(m.self); found {
-			m.selfKey = mem.Key
+		if d, found := room.Device(m.self); found {
+			m.selfKey = d.Key
+		} else if n, found := room.Node(m.self); found {
+			m.selfKey = n.Key
 		}
 	}
 	if !ok {
 		m.mode, m.closed = modeClosed, "This room was closed."
 		return
 	}
-	me, ok := memberByKey(room, m.selfKey)
+	me, ok := lookup(room, m.selfKey)
 	if !ok {
 		m.mode, m.closed = modeClosed, "Your key was revoked from this room."
 		return

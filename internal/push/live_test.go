@@ -286,7 +286,7 @@ func (h *liveHarness) getCounts(string) (LiveSummary, bool) {
 
 func (h *liveHarness) addEndpoint(name string, ep store.PushEndpoint) (string, store.PushEndpoint) {
 	h.t.Helper()
-	dev, err := h.redis.AddDevice(h.roomID, newTestPubKey(h.t), name)
+	dev, err := h.redis.AddDevice(h.roomID, newTestPubKey(h.t), name, store.KindApp)
 	if err != nil {
 		h.t.Fatal(err)
 	}

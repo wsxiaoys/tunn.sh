@@ -11,6 +11,7 @@ import (
 	"rsc.io/qr"
 
 	"tunn.sh/internal/pair"
+	"tunn.sh/internal/store"
 )
 
 // WithPairing enables node invites and device pairing:
@@ -137,13 +138,13 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		var name string
 		err := l.Approve(func(c pair.Claim) (string, error) {
 			if node {
-				mem, err := m.mesh.Enroll(m.roomID, c.Key)
-				name = mem.Name
-				return mem.Name, err
+				nd, err := m.mesh.Enroll(m.roomID, c.Key)
+				name = nd.Name
+				return nd.Name, err
 			}
-			mem, err := m.mesh.AddDevice(m.roomID, c.Key, c.Label)
-			name = mem.Name
-			return mem.Name, err
+			dev, err := m.mesh.AddDevice(m.roomID, c.Key, c.Label, store.KindApp)
+			name = dev.Name
+			return dev.Name, err
 		})
 		m.link, m.mode = nil, modeNormal
 		if err != nil {

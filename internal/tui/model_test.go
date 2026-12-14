@@ -30,11 +30,6 @@ func newKey(t *testing.T, comment string) string {
 	return store.KeyString(pk) + " " + comment
 }
 
-var (
-	nodeOnly  = store.Access{Node: true}
-	sshDevice = store.Access{Kind: store.KindSSH}
-)
-
 // newTestModel starts a room whose admin is called "admin".
 func newTestModel(t *testing.T, w, h int) (Model, *mesh.Mesh) {
 	t.Helper()
@@ -44,7 +39,7 @@ func newTestModel(t *testing.T, w, h int) (Model, *mesh.Mesh) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	md := New(m, room.ID, room.Members[0].Name, "ssh tunn.sh")
+	md := New(m, room.ID, room.Devices[0].Name, "ssh tunn.sh")
 	md.phase = phaseMain
 	mm, _ := md.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return mm.(Model), m
@@ -106,14 +101,19 @@ func typeText(m Model, s string) Model {
 	return m
 }
 
-func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
+func member(t *testing.T, ms *mesh.Mesh, room, name string) entry {
 	t.Helper()
 	r, _, _ := ms.Store.Room(room)
-	mem, ok := r.Member(name)
-	if !ok {
-		t.Fatalf("no member %q in %+v", name, r.Members)
+	if d, ok := r.Device(name); ok {
+		e, _ := lookup(r, d.Key)
+		return e
 	}
-	return mem
+	if n, ok := r.Node(name); ok {
+		e, _ := lookup(r, n.Key)
+		return e
+	}
+	t.Fatalf("no entry %q in devices=%+v nodes=%+v", name, r.Devices, r.Nodes)
+	return entry{}
 }
 
 // The empty Nodes view names the keys that open the dialogs; the dialogs
@@ -194,8 +194,8 @@ func TestHelpShowsSSHConfigFirst(t *testing.T) {
 func TestTabsSeparateNodesAndDevices(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu")
+	ms.AddDevice(m.roomID, newKey(t, ""), "phone", store.KindSSH)
 	m.refresh()
 	nodes := plain(send(m, keyPress("1")))
 	if !strings.Contains(nodes, "gpu") || strings.Contains(nodes, "phone") || strings.Contains(nodes, "admin (you)") {
@@ -331,7 +331,7 @@ func TestFormErrors(t *testing.T) {
 func TestEditNode(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu")
 	m.refresh()
 	m = send(m, keyPress("e"))
 	if m.mode != modeForm || m.editing != "gpu" || m.focus != fieldName {
@@ -361,7 +361,7 @@ func TestEditNode(t *testing.T) {
 func TestEditNodeAutoSaves(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu")
 	m.refresh()
 
 	// Rename saves when tabbing off Name.
@@ -415,7 +415,7 @@ func TestEditNodeAutoSaves(t *testing.T) {
 func TestEditNodeLongNoteDialog(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 44, 30) // narrow, so the dialog must wrap
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu")
 	m.refresh()
 	m = send(m, keyPress("e"), keyPress("tab"), keyPress(" "))
 	if m.mode != modeNote {
@@ -467,8 +467,10 @@ func TestRenameSelf(t *testing.T) {
 func TestRevokeIsPerTab(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "both", store.Access{Kind: store.KindSSH, Node: true})
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	bothKey := newKey(t, "")
+	ms.AddDevice(m.roomID, bothKey, "both", store.KindSSH)
+	ms.AddNode(m.roomID, bothKey, "both")
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu")
 	m.refresh()
 
 	m = send(m, keyPress("d")) // nodes: both, gpu
@@ -481,22 +483,22 @@ func TestRevokeIsPerTab(t *testing.T) {
 	}
 	m = send(m, keyPress("d"), keyPress("n")) // cancel on gpu
 	room, _, _ := ms.Store.Room(m.roomID)
-	if len(room.Members) != 3 {
+	if len(room.Devices) != 2 || len(room.Nodes) != 1 {
 		t.Fatal("n should cancel")
 	}
 	m = send(m, keyPress("d"), keyPress("y")) // gpu is node-only: fully revoked
 	room, _, _ = ms.Store.Room(m.roomID)
-	if _, ok := room.Member("gpu"); ok {
+	if _, ok := room.Node("gpu"); ok {
 		t.Fatal("gpu should be gone")
 	}
 
 	m = send(m, keyPress("2"), keyPress("j"), keyPress("d"), keyPress("y")) // access: you, both
 	room, _, _ = ms.Store.Room(m.roomID)
-	if _, ok := room.Member("both"); ok {
-		t.Fatalf("both should be gone: %+v", room.Members)
+	if _, ok := room.Device("both"); ok {
+		t.Fatalf("both should be gone: %+v", room.Devices)
 	}
 	// The last ssh device can't be revoked, even when a paired app exists.
-	ms.AddDevice(m.roomID, newKey(t, ""), "iphone")
+	ms.AddDevice(m.roomID, newKey(t, ""), "iphone", store.KindApp)
 	m.refresh()
 	m = send(m, keyPress("d"), keyPress("y")) // cursor is on self (first row)
 	if !strings.Contains(m.flash, "last device") || !strings.Contains(m.flash, "close the room (x)") {
@@ -505,19 +507,22 @@ func TestRevokeIsPerTab(t *testing.T) {
 	// The paired app can still be revoked while the ssh device remains.
 	m = send(m, keyPress("j"), keyPress("d"), keyPress("y"))
 	room, _, _ = ms.Store.Room(m.roomID)
-	if _, ok := room.Member("iphone"); ok {
-		t.Fatalf("iphone should be gone: %+v", room.Members)
+	if _, ok := room.Device("iphone"); ok {
+		t.Fatalf("iphone should be gone: %+v", room.Devices)
 	}
 }
 
 func TestRefreshClosesWhenDemotedToApp(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
-	// Add a second ssh key so the first can be demoted to KindApp.
-	if _, err := ms.AddMember(m.roomID, newKey(t, ""), "backup", sshDevice); err != nil {
+	// Add a second ssh key so the first can be replaced by a KindApp entry.
+	if _, err := ms.AddDevice(m.roomID, newKey(t, ""), "backup", store.KindSSH); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ms.UpdateMember(m.roomID, m.self, m.self, store.Access{Kind: store.KindApp}); err != nil {
+	if err := ms.RemoveDevice(m.roomID, m.self); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.AddDevice(m.roomID, m.selfKey, m.self, store.KindApp); err != nil {
 		t.Fatal(err)
 	}
 	m.refresh()
@@ -557,7 +562,7 @@ func TestViewFitsTerminal(t *testing.T) {
 	t.Parallel()
 	for _, sz := range [][2]int{{40, 30}, {60, 24}, {80, 24}, {120, 40}} {
 		m, ms := newTestModel(t, sz[0], sz[1])
-		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", nodeOnly)
+		ms.AddNode(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed")
 		m.refresh()
 		for name, v := range map[string]string{
 			"nodes":   m.render(),
@@ -598,8 +603,8 @@ func TestListColumnsAlignAcrossTabs(t *testing.T) {
 	}
 	for _, sz := range [][2]int{{40, 30}, {60, 24}, {80, 24}, {120, 40}} {
 		m, ms := newTestModel(t, sz[0], sz[1])
-		ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-		ms.AddDevice(m.roomID, newKey(t, ""), "chrome-macos")
+		ms.AddNode(m.roomID, newKey(t, ""), "gpu")
+		ms.AddDevice(m.roomID, newKey(t, ""), "chrome-macos", store.KindApp)
 		m.refresh()
 		nodes := statusCol(plain(send(m, keyPress("1"))))
 		devices := statusCol(plain(send(m, keyPress("2"))))
@@ -633,7 +638,7 @@ func TestDetailBlockStaysPut(t *testing.T) {
 	nodes := func(m Model, ms *mesh.Mesh, n int) Model {
 		for i := 0; i < n; i++ {
 			name := fmt.Sprintf("node-%02d", i)
-			if _, err := ms.AddMember(m.roomID, newKey(t, ""), name, nodeOnly); err != nil {
+			if _, err := ms.AddNode(m.roomID, newKey(t, ""), name); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -648,7 +653,7 @@ func TestDetailBlockStaysPut(t *testing.T) {
 
 	short, ms := newTestModel(t, 100, 30)
 	short = nodes(short, ms, 3)
-	ms.AddDevice(short.roomID, newKey(t, ""), "chrome-macos")
+	ms.AddDevice(short.roomID, newKey(t, ""), "chrome-macos", store.KindApp)
 	short.refresh()
 	long, ms2 := newTestModel(t, 100, 30)
 	long = nodes(long, ms2, 9)
@@ -674,7 +679,7 @@ func TestDetailBlockStaysPut(t *testing.T) {
 // body and re-centering the whole frame when it is selected.
 func TestLongKeyKeepsLayoutStable(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "short", sshDevice)
+	ms.AddDevice(m.roomID, newKey(t, ""), "short", store.KindSSH)
 	modulus := make([]byte, 512)
 	modulus[0] = 0x80
 	modulus[len(modulus)-1] = 0x01
@@ -682,7 +687,7 @@ func TestLongKeyKeepsLayoutStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ms.AddMember(m.roomID, store.KeyString(pk)+" me@rsa", "long-key", sshDevice)
+	ms.AddDevice(m.roomID, store.KeyString(pk)+" me@rsa", "long-key", store.KindSSH)
 	m.refresh()
 	m = send(m, keyPress("2"))
 
@@ -748,11 +753,11 @@ func TestPreview(t *testing.T) {
 	empty.setTheme(previewDark())
 	empty = empty.WithPairing(pair.New(), nil)
 	fmt.Println(empty.render())
-	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", nodeOnly)
-	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
+	ms.AddNode(m.roomID, newKey(t, ""), "macbook")
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu-1")
+	ms.AddDevice(m.roomID, newKey(t, ""), "phone", store.KindSSH)
 	m.refresh()
-	ms.AddDevice(m.roomID, newKey(t, ""), "chrome-macos")
+	ms.AddDevice(m.roomID, newKey(t, ""), "chrome-macos", store.KindApp)
 	m.refresh()
 	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("a")),
 		send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {
@@ -976,7 +981,7 @@ func TestInviteWithoutWeb(t *testing.T) {
 func TestLastSeenSSHKey(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
+	ms.AddDevice(m.roomID, newKey(t, ""), "phone", store.KindSSH)
 	m.refresh()
 	phone := member(t, ms, m.roomID, "phone")
 
@@ -1011,7 +1016,7 @@ func TestResponsiveListHeight(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	for i := 0; i < 10; i++ {
-		if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), nodeOnly); err != nil {
+		if _, err := ms.AddNode(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1049,9 +1054,9 @@ func TestResponsiveListHeight(t *testing.T) {
 func TestFilterNodes(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", nodeOnly)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu-2", nodeOnly)
-	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu-1")
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu-2")
+	ms.AddNode(m.roomID, newKey(t, ""), "macbook")
 	m.refresh()
 	all := m.rowCount()
 
@@ -1125,7 +1130,7 @@ func TestFilterNodes(t *testing.T) {
 func TestNodeDetailEdgeRow(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 120, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	ms.AddNode(m.roomID, newKey(t, ""), "gpu")
 	m.refresh()
 	mem := member(t, ms, m.roomID, "gpu")
 	m.now = time.Now()
@@ -1205,7 +1210,7 @@ func TestFilterKeepsLayoutStable(t *testing.T) {
 		for _, nodes := range []int{0, 6} {
 			m, ms := newTestModel(t, sz[0], sz[1])
 			for i := 0; i < nodes; i++ {
-				if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), nodeOnly); err != nil {
+				if _, err := ms.AddNode(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1260,7 +1265,7 @@ func TestFilterArrowNavigation(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 120, 40)
 	for _, name := range []string{"gpu-1", "gpu-2", "gpu-3"} {
-		ms.AddMember(m.roomID, newKey(t, ""), name, nodeOnly)
+		ms.AddNode(m.roomID, newKey(t, ""), name)
 	}
 	m.refresh()
 	m = typeText(send(m, keyPress("/")), "gpu")

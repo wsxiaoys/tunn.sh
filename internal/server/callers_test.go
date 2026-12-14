@@ -46,21 +46,20 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mem := range []struct {
-		name, key string
-		a         store.Access
-	}{
-		{"gpu", gpu, store.Access{Node: true}},
-		{"peer", peer, store.Access{Node: true}},
-		{"watcher", watcher, store.Access{Node: true}},
-		{"ops", ops, store.Access{Kind: store.KindSSH}},
+	for _, nd := range []struct{ name, key string }{
+		{"gpu", gpu},
+		{"peer", peer},
+		{"watcher", watcher},
 	} {
-		if _, err := st.AddMember(room.ID, mem.key, mem.name, mem.a); err != nil {
+		if _, err := st.AddNode(room.ID, nd.key, nd.name); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if _, err := st.AddDevice(room.ID, ops, "ops", store.KindSSH); err != nil {
+		t.Fatal(err)
+	}
 	for name, key := range map[string]string{"phone": phone, "tablet": tablet} {
-		if _, err := m.AddDevice(room.ID, key, name); err != nil {
+		if _, err := m.AddDevice(room.ID, key, name, store.KindApp); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -86,15 +85,15 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		}
 	}
 
-	if _, err := m.SetNote(room.ID, "gpu", "a note"); err != nil {
+	if _, err := m.SetNodeNote(room.ID, "gpu", "a note"); err != nil {
 		t.Fatal(err)
 	}
 	want("note set")
-	if err := m.RemoveMember(room.ID, "peer"); err != nil {
+	if err := m.RemoveNode(room.ID, "peer"); err != nil {
 		t.Fatal(err)
 	}
 	want("caller revoked", "peer")
-	if err := m.RemoveMember(room.ID, "phone"); err != nil {
+	if err := m.RemoveDevice(room.ID, "phone"); err != nil {
 		t.Fatal(err)
 	}
 	want("device revoked", "peer", "phone")
@@ -107,8 +106,8 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 // unavailableStore is a store whose reads all fail, as Redis down.
 type unavailableStore struct{ store.Store }
 
-func (unavailableStore) Lookup(string) (store.Room, store.Member, bool, error) {
-	return store.Room{}, store.Member{}, false, fmt.Errorf("%w: redis down", store.ErrUnavailable)
+func (unavailableStore) Lookup(string) (store.LookupResult, bool, error) {
+	return store.LookupResult{}, false, fmt.Errorf("%w: redis down", store.ErrUnavailable)
 }
 
 // A re-check that cannot read the store closes nothing: an outage is no
@@ -122,7 +121,7 @@ func TestCallerSessionsRecheckKeepsSessionsOnOutage(t *testing.T) {
 	if s.Load() {
 		t.Fatal("a store outage closed a live session")
 	}
-	if _, _, _, err := c.st.Lookup("k"); !errors.Is(err, store.ErrUnavailable) {
+	if _, _, err := c.st.Lookup("k"); !errors.Is(err, store.ErrUnavailable) {
 		t.Fatalf("the fake store's Lookup: %v", err)
 	}
 }
@@ -160,13 +159,13 @@ func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
 			t.Fatal(err)
 		}
 		for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-			if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+			if _, err := st.AddNode(room.ID, key, name); err != nil {
 				t.Fatal(err)
 			}
 		}
 		revoked := testCallerSession(c, room.ID, peer, gpu)
 		kept := testCallerSession(c, room.ID, admin, gpu)
-		if _, err := st.RemoveMember(room.ID, "peer"); err != nil {
+		if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
 			t.Fatal(err)
 		}
 		if revoked.Load() {
@@ -225,7 +224,7 @@ func TestCallerSessionsEndOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-			if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+			if _, err := st.AddNode(room.ID, key, name); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -242,7 +241,7 @@ func TestCallerSessionsEndOnce(t *testing.T) {
 			stop()
 			synctest.Wait()
 		}()
-		if err := m.RemoveMember(room.ID, "peer"); err != nil {
+		if err := m.RemoveNode(room.ID, "peer"); err != nil {
 			t.Fatal(err)
 		}
 		var wg sync.WaitGroup
@@ -281,7 +280,7 @@ func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+		if _, err := st.AddNode(room.ID, key, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -298,7 +297,7 @@ func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
 
 	// The caller is revoked, but the re-check never runs on the session: the
 	// node closed it first. The close path records the revocation.
-	if _, err := st.RemoveMember(room.ID, "peer"); err != nil {
+	if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
 		t.Fatal(err)
 	}
 	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() {}}
@@ -329,7 +328,7 @@ func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+		if _, err := st.AddNode(room.ID, key, name); err != nil {
 			t.Fatal(err)
 		}
 	}

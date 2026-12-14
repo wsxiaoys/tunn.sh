@@ -37,41 +37,41 @@ func testRevIncrements(t *testing.T, s Store) {
 	}
 	check("CreateRoom")
 
-	if _, err := s.AddMember(room.ID, box+" me@box-rack", "", nodeOnly); err != nil {
+	if _, err := s.AddNode(room.ID, box+" me@box-rack", ""); err != nil {
 		t.Fatal(err)
 	}
 	want++
-	check("AddMember")
-	if _, err := s.AddMember(room.ID, box, "", nodeOnly); !errors.Is(err, ErrKeyTaken) {
-		t.Fatalf("AddMember twice: %v", err)
+	check("AddNode")
+	if _, err := s.AddNode(room.ID, box, ""); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("AddNode twice: %v", err)
 	}
-	check("refused AddMember")
+	check("refused AddNode")
 
-	if _, err := s.AddDevice(room.ID, browser, "chrome"); err != nil {
+	if _, err := s.AddDevice(room.ID, browser, "chrome", KindApp); err != nil {
 		t.Fatal(err)
 	}
 	want++
 	check("AddDevice")
-	if _, err := s.AddDevice(room.ID, browser, "chrome"); err != nil {
+	if _, err := s.AddDevice(room.ID, browser, "chrome", KindApp); err != nil {
 		t.Fatal(err)
 	}
 	check("AddDevice of a device already in the room")
 
-	if _, err := s.UpdateMember(room.ID, "box-rack", "gpu", nodeOnly); err != nil {
+	if _, err := s.UpdateNode(room.ID, "box-rack", "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	want++
-	check("UpdateMember")
-	if _, err := s.SetNote(room.ID, "gpu", "trains models"); err != nil {
+	check("UpdateNode")
+	if _, err := s.SetNodeNote(room.ID, "gpu", "trains models"); err != nil {
 		t.Fatal(err)
 	}
 	want++
-	check("SetNote")
-	if _, err := s.RemoveMember(room.ID, "gpu"); err != nil {
+	check("SetNodeNote")
+	if _, err := s.RemoveNode(room.ID, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	want++
-	check("RemoveMember")
+	check("RemoveNode")
 
 	closed, err := s.CloseRoom(room.ID)
 	if err != nil {
@@ -96,7 +96,7 @@ func TestRevPersistedAndMissingReadsZero(t *testing.T) {
 		t.Fatal(err)
 	}
 	room, _ := s.CreateRoom(newKey(t))
-	s.SetNote(room.ID, room.Members[0].Name, "hi")
+	s.RenameDevice(room.ID, room.Devices[0].Name, "laptop")
 	s, err = Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestRevPersistedAndMissingReadsZero(t *testing.T) {
 	}
 
 	admin := newKey(t)
-	os.WriteFile(filepath.Join(dir, RoomFile("old-room-02")), []byte(`{"id":"old-room-02","members":[
+	os.WriteFile(filepath.Join(dir, RoomFile("old-room-02")), []byte(`{"id":"old-room-02","devices":[
 		{"name":"admin","key":"`+admin+`","kind":"ssh"}]}`), 0o600)
 	s, err = Open(dir)
 	if err != nil {
@@ -115,7 +115,7 @@ func TestRevPersistedAndMissingReadsZero(t *testing.T) {
 	if r, ok, _ := s.Room("old-room-02"); !ok || r.Rev != 0 {
 		t.Fatalf("room without rev: %v rev %d", ok, r.Rev)
 	}
-	if _, err := s.SetNote("old-room-02", "admin", "hi"); err != nil {
+	if _, err := s.RenameDevice("old-room-02", "admin", "admin-1"); err != nil {
 		t.Fatal(err)
 	}
 	if r, _, _ := s.Room("old-room-02"); r.Rev != 1 {
@@ -127,13 +127,13 @@ func TestRedisRoomWithoutRevReadsZero(t *testing.T) {
 	t.Parallel()
 	mr, s := newRedis(t)
 	admin := newKey(t)
-	mr.Set(redisRoomKey("old-room-02"), `{"id":"old-room-02","members":[
+	mr.Set(redisRoomKey("old-room-02"), `{"id":"old-room-02","devices":[
 		{"name":"admin","key":"`+admin+`","kind":"ssh"}]}`)
 	mr.Set(redisKeyKey(admin), "old-room-02")
 	if r, ok, _ := s.Room("old-room-02"); !ok || r.Rev != 0 {
 		t.Fatalf("room without rev: %v rev %d", ok, r.Rev)
 	}
-	if _, err := s.SetNote("old-room-02", "admin", "hi"); err != nil {
+	if _, err := s.RenameDevice("old-room-02", "admin", "admin-1"); err != nil {
 		t.Fatal(err)
 	}
 	if r, _, _ := s.Room("old-room-02"); r.Rev != 1 {
@@ -232,7 +232,7 @@ func TestRedisRoomChangedInCommit(t *testing.T) {
 		t.Fatalf("create event = %+v", ev)
 	}
 	box := newKey(t)
-	if _, err := s.AddMember(room.ID, box, "gpu", nodeOnly); err != nil {
+	if _, err := s.AddNode(room.ID, box, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	if ev := nextEvent(t, events); ev.Room != room.ID || ev.Rev != 2 || ev.Closed {
@@ -243,10 +243,10 @@ func TestRedisRoomChangedInCommit(t *testing.T) {
 	}
 
 	// Refused: no EXEC, no event. The next event is the next change's.
-	if _, err := s.AddMember(room.ID, box, "gpu-2", nodeOnly); !errors.Is(err, ErrKeyTaken) {
-		t.Fatalf("AddMember twice: %v", err)
+	if _, err := s.AddNode(room.ID, box, "gpu-2"); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("AddNode twice: %v", err)
 	}
-	if _, err := s.SetNote(room.ID, "gpu", "hi"); err != nil {
+	if _, err := s.SetNodeNote(room.ID, "gpu", "hi"); err != nil {
 		t.Fatal(err)
 	}
 	if ev := nextEvent(t, events); ev.Rev != 3 {
@@ -287,20 +287,23 @@ func TestRedisWatchConflictDoesNotDoubleBump(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	admin := room.Members[0].Name
+	if _, err := s.AddNode(room.ID, newKey(t), "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	room, _, _ = s.Room(room.ID)
 	events := subscribeEvents(t, mr)
 
-	// Just before a's first SetNote commits, the other edge changes the
+	// Just before a's first SetNodeNote commits, the other edge changes the
 	// room: a's EXEC aborts and a retries.
 	first := h.count
 	h.before = func(n int) {
 		if n == first {
-			if _, err := other.SetNote(room.ID, admin, "from b"); err != nil {
+			if _, err := other.SetNodeNote(room.ID, "gpu", "from b"); err != nil {
 				t.Error(err)
 			}
 		}
 	}
-	if _, err := s.SetNote(room.ID, admin, "from a"); err != nil {
+	if _, err := s.SetNodeNote(room.ID, "gpu", "from a"); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.count - first; got != 2 {
@@ -308,9 +311,9 @@ func TestRedisWatchConflictDoesNotDoubleBump(t *testing.T) {
 	}
 
 	r, _, _ := s.Room(room.ID)
-	if r.Rev != room.Rev+2 || r.Members[0].Note != "from a" {
+	if r.Rev != room.Rev+2 || r.Nodes[0].Note != "from a" {
 		t.Fatalf("room after two changes = rev %d note %q, want rev %d note %q",
-			r.Rev, r.Members[0].Note, room.Rev+2, "from a")
+			r.Rev, r.Nodes[0].Note, room.Rev+2, "from a")
 	}
 	if rev := mr.HGet(redisRoomsKey, room.ID); rev != strconv.FormatUint(room.Rev+2, 10) {
 		t.Fatalf("tunn:rooms entry = %q, want %d", rev, room.Rev+2)

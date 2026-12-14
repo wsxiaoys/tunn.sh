@@ -237,7 +237,7 @@ func TestPairSignInValidation(t *testing.T) {
 	ctx := testCtx(t)
 
 	app := newTestDevice(t)
-	if _, err := f.m.AddDevice(f.room, app.authKey, "iphone"); err != nil {
+	if _, err := f.m.AddDevice(f.room, app.authKey, "iphone", store.KindApp); err != nil {
 		t.Fatal(err)
 	}
 	stranger := newTestDevice(t)
@@ -301,8 +301,8 @@ func TestPairRoomRevoke(t *testing.T) {
 		t.Fatalf("pending: %+v", pend)
 	}
 	if err := link.Approve(func(c pair.Claim) (string, error) {
-		mem, err := f.m.AddDevice(f.room, c.Key, c.Label)
-		return mem.Name, err
+		dev, err := f.m.AddDevice(f.room, c.Key, c.Label, store.KindApp)
+		return dev.Name, err
 	}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
@@ -312,10 +312,10 @@ func TestPairRoomRevoke(t *testing.T) {
 	}
 	expectClosed(t, ctx, cPair)
 
-	// Stored member is KindApp.
-	_, storedMem, ok, err := f.m.Store.Lookup(dev.authKey)
-	if err != nil || !ok || storedMem.Kind != store.KindApp {
-		t.Fatalf("stored member: ok=%v mem=%+v err=%v", ok, storedMem, err)
+	// Stored device is KindApp.
+	res, ok, err := f.m.Store.Lookup(dev.authKey)
+	if err != nil || !ok || !res.IsApp() {
+		t.Fatalf("stored device: ok=%v res=%+v err=%v", ok, res, err)
 	}
 
 	// Signing in again needs no token; welcome carries jump and the socket closes.
@@ -326,7 +326,7 @@ func TestPairRoomRevoke(t *testing.T) {
 	expectClosed(t, ctx, cPair2)
 
 	// A revoked device can no longer sign in.
-	if err := f.m.RemoveMember(f.room, "iphone-16"); err != nil {
+	if err := f.m.RemoveDevice(f.room, "iphone-16"); err != nil {
 		t.Fatal(err)
 	}
 	expectErrorCode(t, ctx, dialAndHello(t, ctx, f, dev, helloOpts{}), relayproto.CodeDenied)

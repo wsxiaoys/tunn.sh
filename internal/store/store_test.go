@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -25,11 +26,6 @@ func newKey(t *testing.T) string {
 	return KeyString(pk)
 }
 
-var (
-	nodeOnly  = Access{Node: true}
-	sshDevice = Access{Kind: KindSSH}
-)
-
 func TestRoomLifecycle(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "data")
@@ -43,34 +39,35 @@ func TestRoomLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, m, _, _ := s.Lookup(owner)
-	if r.ID != room.ID || m.Kind != KindSSH || m.Node || m.Name != "workstation-a" {
-		t.Fatalf("creator: %+v", m)
+	res, ok, _ := s.Lookup(owner)
+	if !ok || res.Room.ID != room.ID || !res.IsDevice() || res.Device.Kind != KindSSH || res.IsNode() || res.Name() != "workstation-a" {
+		t.Fatalf("creator: %+v", res)
 	}
 	if _, err := s.CreateRoom(owner); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("second CreateRoom: %v", err)
 	}
-	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", nodeOnly); err != nil {
+	if _, err := s.AddNode(room.ID, box+" me@box-1", "box-1"); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
 		key, name string
-		a         Access
 		want      error
 	}{
-		{box, "other", nodeOnly, ErrKeyTaken},
-		{newKey(t), "box-1", nodeOnly, ErrNameTaken},
-		{newKey(t), "Bad Name", nodeOnly, ErrBadName},
-		{newKey(t), "a.b", nodeOnly, ErrBadName},
-		{newKey(t), "a_b", nodeOnly, ErrBadName},
-		{newKey(t), "trailing-", nodeOnly, ErrBadName},
-		{newKey(t), "x", Access{}, ErrNoAccess},
+		{box, "other", ErrKeyTaken},
+		{newKey(t), "box-1", ErrNameTaken},
+		{newKey(t), "Bad Name", ErrBadName},
+		{newKey(t), "a.b", ErrBadName},
+		{newKey(t), "a_b", ErrBadName},
+		{newKey(t), "trailing-", ErrBadName},
 	} {
-		if _, err := s.AddMember(room.ID, c.key, c.name, c.a); !errors.Is(err, c.want) {
-			t.Errorf("AddMember(%s): %v, want %v", c.name, err, c.want)
+		if _, err := s.AddNode(room.ID, c.key, c.name); !errors.Is(err, c.want) {
+			t.Errorf("AddNode(%s): %v, want %v", c.name, err, c.want)
 		}
 	}
-	if _, err := s.AddMember(room.ID, "not a key", "y", nodeOnly); err == nil {
+	if _, err := s.AddDevice(room.ID, newKey(t), "x", ""); !errors.Is(err, ErrNoAccess) {
+		t.Errorf("AddDevice(empty kind): %v, want %v", err, ErrNoAccess)
+	}
+	if _, err := s.AddNode(room.ID, "not a key", "y"); err == nil {
 		t.Error("invalid key accepted")
 	}
 
@@ -82,18 +79,18 @@ func TestRoomLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || m.Kind != "" {
-		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
+	res, ok, _ = s2.Lookup(box)
+	if !ok || res.Room.ID != room.ID || res.Name() != "box-1" || !res.IsNode() || res.IsDevice() {
+		t.Fatalf("reload lookup: %v %+v", ok, res)
 	}
 
-	if _, err := s2.RemoveMember(room.ID, "workstation-a"); !errors.Is(err, ErrLastDevice) {
+	if _, err := s2.RemoveDevice(room.ID, "workstation-a"); !errors.Is(err, ErrLastDevice) {
 		t.Fatalf("removing last device: %v", err)
 	}
-	if _, err := s2.RemoveMember(room.ID, "box-1"); err != nil {
+	if _, err := s2.RemoveNode(room.ID, "box-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok, _ := s2.Lookup(box); ok {
+	if _, ok, _ := s2.Lookup(box); ok {
 		t.Fatal("revoked key still found")
 	}
 	if _, err := s2.CloseRoom(room.ID); err != nil {
@@ -102,7 +99,7 @@ func TestRoomLifecycle(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, RoomFile(room.ID))); !os.IsNotExist(err) {
 		t.Fatalf("closed room's file still exists: %v", err)
 	}
-	if _, _, ok, _ := s2.Lookup(owner); ok {
+	if _, ok, _ := s2.Lookup(owner); ok {
 		t.Fatal("closed room's key still found")
 	}
 	if _, err := s2.CreateRoom(owner); err != nil { // a freed key can start over
@@ -117,29 +114,29 @@ func TestSetNote(t *testing.T) {
 	s, _ := Open(dir)
 	room, _ := s.CreateRoom(newKey(t))
 	box := newKey(t)
-	s.AddMember(room.ID, box, "gpu", nodeOnly)
+	s.AddNode(room.ID, box, "gpu")
 
-	m, err := s.SetNote(room.ID, "gpu", "  gpu:   training\n")
-	if err != nil || m.Note != "gpu: training" {
-		t.Fatalf("SetNote: %+v %v", m, err)
+	n, err := s.SetNodeNote(room.ID, "gpu", "  gpu:   training\n")
+	if err != nil || n.Note != "gpu: training" {
+		t.Fatalf("SetNodeNote: %+v %v", n, err)
 	}
-	if _, m, ok, _ := s.Lookup(box); !ok || m.Note != "gpu: training" {
-		t.Fatalf("lookup note: %+v", m)
+	if res, ok, _ := s.Lookup(box); !ok || !res.IsNode() || res.Node.Note != "gpu: training" {
+		t.Fatalf("lookup note: %+v", res)
 	}
-	if _, err := s.SetNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
-		t.Fatalf("missing member: %v", err)
+	if _, err := s.SetNodeNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing node: %v", err)
 	}
 	// Persisted and reloaded.
 	s2, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, m, ok, _ := s2.Lookup(box); !ok || m.Note != "gpu: training" {
-		t.Fatalf("reloaded note: %+v", m)
+	if res, ok, _ := s2.Lookup(box); !ok || !res.IsNode() || res.Node.Note != "gpu: training" {
+		t.Fatalf("reloaded note: %+v", res)
 	}
 	// Long notes are capped at MaxNote runes, not bytes.
-	m, _ = s.SetNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
-	if got := []rune(m.Note); len(got) != MaxNote {
+	n, _ = s.SetNodeNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
+	if got := []rune(n.Note); len(got) != MaxNote {
 		t.Fatalf("capped note has %d runes", len(got))
 	}
 }
@@ -172,44 +169,53 @@ func TestNodes(t *testing.T) { testNodes(t, memStore(t)) }
 func testNodes(t *testing.T, s Store) {
 	owner, a, b := newKey(t), newKey(t), newKey(t)
 	room, _ := s.CreateRoom(owner)
-	s.AddMember(room.ID, b, "zeta", nodeOnly)
-	s.AddMember(room.ID, a, "alpha", Access{Kind: KindSSH, Node: true})
+	s.AddNode(room.ID, b, "zeta")
+	s.AddDevice(room.ID, a, "alpha", KindSSH)
+	s.AddNode(room.ID, a, "alpha")
 	room, _, _ = s.Room(room.ID)
 	if got := room.DeviceKeys(); len(got) != 2 {
 		t.Fatalf("DeviceKeys = %v", got)
 	}
-	if n := room.Nodes(); len(n) != 2 || n[0].Name != "alpha" || n[1].Name != "zeta" {
+	if n := room.Nodes; len(n) != 2 || n[0].Name != "alpha" || n[1].Name != "zeta" {
 		t.Fatalf("Nodes = %+v", n)
 	}
 }
 
-// Node and device are independent: either can change without the other.
-func TestUpdateMember(t *testing.T) { testUpdateMember(t, memStore(t)) }
+// Renaming a dual-role key updates both its Device and Node entries together.
+func TestRenameDualRole(t *testing.T) { testRenameDualRole(t, memStore(t)) }
 
-func testUpdateMember(t *testing.T, s Store) {
+func testRenameDualRole(t *testing.T, s Store) {
 	owner, box := newKey(t), newKey(t)
 	room, _ := s.CreateRoom(owner)
-	self := room.Members[0].Name
-	s.AddMember(room.ID, box, "gpu", nodeOnly)
+	self := room.Devices[0].Name
+	s.AddNode(room.ID, box, "gpu")
 
-	m, err := s.UpdateMember(room.ID, self, "laptop", Access{Kind: KindSSH, Node: true})
-	if err != nil || m.Name != "laptop" || !m.Node || m.Kind != KindSSH || m.Key != owner {
-		t.Fatalf("update: %+v %v", m, err)
+	if _, err := s.AddNode(room.ID, owner, ""); err != nil {
+		t.Fatalf("AddNode(owner): %v", err)
 	}
-	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", nodeOnly); !errors.Is(err, ErrLastDevice) {
+	d, err := s.RenameDevice(room.ID, self, "laptop")
+	if err != nil || d.Name != "laptop" || d.Kind != KindSSH || d.Key != owner {
+		t.Fatalf("RenameDevice: %+v %v", d, err)
+	}
+	res, ok, _ := s.Lookup(owner)
+	if !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "laptop" || res.Node.Name != "laptop" {
+		t.Fatalf("lookup after RenameDevice: %+v", res)
+	}
+	if _, err := s.RemoveDevice(room.ID, "laptop"); !errors.Is(err, ErrLastDevice) {
 		t.Fatalf("dropping last device: %v", err)
 	}
-	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", Access{}); !errors.Is(err, ErrNoAccess) {
-		t.Fatalf("no access at all: %v", err)
-	}
-	if _, err := s.UpdateMember(room.ID, "laptop", "gpu", Access{Kind: KindSSH, Node: true}); !errors.Is(err, ErrNameTaken) {
+	if _, err := s.RenameDevice(room.ID, "laptop", "gpu"); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("rename onto taken name: %v", err)
 	}
-	if _, err := s.UpdateMember(room.ID, "nope", "x", nodeOnly); !errors.Is(err, ErrNoMember) {
-		t.Fatalf("missing member: %v", err)
+	if _, err := s.UpdateNode(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing node: %v", err)
 	}
-	if _, _, ok, _ := s.Lookup(owner); !ok {
-		t.Fatal("key index lost after update")
+	if _, err := s.UpdateNode(room.ID, "laptop", "workstation"); err != nil {
+		t.Fatalf("UpdateNode: %v", err)
+	}
+	res, ok, _ = s.Lookup(owner)
+	if !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "workstation" || res.Node.Name != "workstation" {
+		t.Fatalf("lookup after UpdateNode: %+v", res)
 	}
 }
 
@@ -218,7 +224,7 @@ func TestDerivedNames(t *testing.T) { testDerivedNames(t, memStore(t)) }
 func testDerivedNames(t *testing.T, s Store) {
 	owner := newKey(t)
 	room, _ := s.CreateRoom(owner) // no comment: fallback
-	if n := room.Members[0].Name; !strings.HasPrefix(n, "device-") || len(n) != len("device-")+4 {
+	if n := room.Devices[0].Name; !strings.HasPrefix(n, "device-") || len(n) != len("device-")+4 {
 		t.Fatalf("fallback device name %q", n)
 	}
 	k1, k2, k3, k4 := newKey(t), newKey(t), newKey(t), newKey(t)
@@ -227,47 +233,47 @@ func testDerivedNames(t *testing.T, s Store) {
 		{k2 + " other@box.lan", "box-1"},
 		{k3 + " box", "box-2"},
 	} {
-		m, err := s.AddMember(room.ID, c.key, "", nodeOnly)
-		if err != nil || m.Name != c.want {
-			t.Fatalf("%d: %+v %v, want %q", i, m, err, c.want)
+		n, err := s.AddNode(room.ID, c.key, "")
+		if err != nil || n.Name != c.want {
+			t.Fatalf("%d: %+v %v, want %q", i, n, err, c.want)
 		}
 	}
-	m, _ := s.AddMember(room.ID, k4, "", nodeOnly)
-	if !strings.HasPrefix(m.Name, "node-") {
-		t.Fatalf("fallback node name %q", m.Name)
+	n, _ := s.AddNode(room.ID, k4, "")
+	if !strings.HasPrefix(n.Name, "node-") {
+		t.Fatalf("fallback node name %q", n.Name)
 	}
 
 	// The derived name is the name; only a human rename changes it.
-	if m, err := s.UpdateMember(room.ID, "box", "mine", nodeOnly); err != nil || m.Name != "mine" {
-		t.Fatalf("rename: %+v %v", m, err)
+	if n, err := s.UpdateNode(room.ID, "box", "mine"); err != nil || n.Name != "mine" {
+		t.Fatalf("rename: %+v %v", n, err)
 	}
 
 	// Suffixes trim the base to fit 32.
 	long := strings.Repeat("x", 32)
-	r := Room{Members: []Member{{Name: long, Key: "a"}}}
+	r := Room{Nodes: []Node{{Name: long, Key: "a"}}}
 	if got := UniqueName(r, long, ""); got != strings.Repeat("x", 30)+"-1" {
 		t.Fatalf("UniqueName long = %q", got)
 	}
 }
 
-// Members with neither node nor device (e.g. the legacy {"role": "box"}
-// format) are skipped with a warning rather than migrated.
-func TestInvalidMembersWarn(t *testing.T) {
+// Devices with unknown kind are skipped with a warning on load, and rooms with
+// no KindSSH device warn on load.
+func TestInvalidEntriesWarn(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	k1, k2 := newKey(t), newKey(t)
-	os.WriteFile(filepath.Join(dir, RoomFile("old-room-01")), []byte(`{"id":"old-room-01","members":[
-		{"name":"box","key":"`+k1+`","role":"agent"},
-		{"name":"gpu","key":"`+k2+`","node":true}]}`), 0o600)
+	os.WriteFile(filepath.Join(dir, RoomFile("old-room-01")), []byte(`{"id":"old-room-01","devices":[
+		{"name":"box","key":"`+k1+`","kind":"bogus"}],"nodes":[
+		{"name":"gpu","key":"`+k2+`"}]}`), 0o600)
 	s, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok, _ := s.Lookup(k1); ok {
-		t.Error("old-format member loaded")
+	if _, ok, _ := s.Lookup(k1); ok {
+		t.Error("invalid-kind device loaded")
 	}
-	if _, m, ok, _ := s.Lookup(k2); !ok || !m.Node {
-		t.Errorf("valid member: %+v", m)
+	if res, ok, _ := s.Lookup(k2); !ok || !res.IsNode() {
+		t.Errorf("valid node: %+v", res)
 	}
 	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"box"`) || !strings.Contains(s.Warnings()[1], "no device") {
 		t.Errorf("warnings = %q", s.Warnings())
@@ -276,7 +282,7 @@ func TestInvalidMembersWarn(t *testing.T) {
 	// A room with only a paired app key (no ssh device) also warns on load.
 	dirApp := t.TempDir()
 	ak := newKey(t)
-	os.WriteFile(filepath.Join(dirApp, RoomFile("app-only-01")), []byte(`{"id":"app-only-01","members":[
+	os.WriteFile(filepath.Join(dirApp, RoomFile("app-only-01")), []byte(`{"id":"app-only-01","devices":[
 		{"name":"iphone","key":"`+ak+`","kind":"app"}]}`), 0o600)
 	sApp, err := Open(dirApp)
 	if err != nil {
@@ -287,45 +293,50 @@ func TestInvalidMembersWarn(t *testing.T) {
 	}
 }
 
-// A device (a paired app) is not a node, persists, and is named after its
-// label.
+// A paired app device is not a node, persists, and is named after its label.
 func TestDevices(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	s, _ := Open(dir)
 	room, _ := s.CreateRoom(newKey(t))
 	dk := newKey(t)
-	m, err := s.AddDevice(room.ID, dk, "Chrome macOS")
-	if err != nil || m.Name != "chrome-macos" || m.Kind != KindApp || m.Node || m.Label() != "app" {
-		t.Fatalf("add device: %+v %v", m, err)
+	d, err := s.AddDevice(room.ID, dk, "Chrome macOS", KindApp)
+	if err != nil || d.Name != "chrome-macos" || d.Kind != KindApp || d.Label() != "app" {
+		t.Fatalf("add device: %+v %v", d, err)
 	}
 	// Same key again is a no-op; another browser with the same label is renamed.
-	if again, err := s.AddDevice(room.ID, dk, "x"); err != nil || again.Name != "chrome-macos" {
+	if again, err := s.AddDevice(room.ID, dk, "x", KindApp); err != nil || again.Name != "chrome-macos" {
 		t.Fatalf("re-add: %+v %v", again, err)
 	}
-	if m2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos"); m2.Name != "chrome-macos-1" {
-		t.Fatalf("second device: %+v", m2)
+	if d2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos", KindApp); d2.Name != "chrome-macos-1" {
+		t.Fatalf("second device: %+v", d2)
 	}
-	// An app excludes the other flags.
-	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Kind: KindApp, Node: true}); m.Kind != KindApp || m.Node {
-		t.Fatalf("update: %+v", m)
+	// An app cannot be added or enrolled as a node.
+	if _, err := s.AddNode(room.ID, dk, ""); !errors.Is(err, ErrNoAccess) {
+		t.Fatalf("AddNode(app) = %v, want ErrNoAccess", err)
+	}
+	if _, err := s.EnrollNode(room.ID, dk); !errors.Is(err, ErrNoAccess) {
+		t.Fatalf("EnrollNode(app) = %v, want ErrNoAccess", err)
+	}
+	if d, err := s.RenameDevice(room.ID, "chrome-macos", "laptop-chrome"); err != nil || d.Kind != KindApp || d.Name != "laptop-chrome" {
+		t.Fatalf("rename: %+v %v", d, err)
 	}
 	r, _, _ := s.Room(room.ID)
-	if len(r.Devices()) != 3 || len(r.Nodes()) != 0 || len(r.DeviceKeys()) != 3 {
+	if len(r.Devices) != 3 || len(r.Nodes) != 0 || len(r.DeviceKeys()) != 3 {
 		t.Fatalf("room: %+v", r)
 	}
 	s2, err := Open(dir)
 	if err != nil || len(s2.Warnings()) != 0 {
 		t.Fatalf("reopen: %v %v", err, s2.Warnings())
 	}
-	if _, m, ok, _ := s2.Lookup(dk); !ok || m.Kind != KindApp || m.Name != "laptop-chrome" {
-		t.Fatalf("reloaded: %+v", m)
+	if res, ok, _ := s2.Lookup(dk); !ok || !res.IsApp() || res.Name() != "laptop-chrome" {
+		t.Fatalf("reloaded: %+v", res)
 	}
 }
 
 // A room must always keep at least one KindSSH device: paired KindApp keys are
-// access-only and cannot substitute for the last SSH admin key on remove or
-// demote, whereas removing a KindApp key while a KindSSH key remains is allowed.
+// access-only and cannot substitute for the last SSH admin key on remove,
+// whereas removing a KindApp key while a KindSSH key remains is allowed.
 func TestLastSSHDeviceProtectedWithAppPresent(t *testing.T) {
 	t.Parallel()
 	s, err := Open("")
@@ -336,37 +347,120 @@ func TestLastSSHDeviceProtectedWithAppPresent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adminName := room.Members[0].Name
-	if _, err := s.AddDevice(room.ID, newKey(t), "iphone"); err != nil {
+	adminName := room.Devices[0].Name
+	if _, err := s.AddDevice(room.ID, newKey(t), "iphone", KindApp); err != nil {
 		t.Fatal(err)
 	}
 
 	// Removing the last KindSSH key fails even though a KindApp key exists.
-	if _, err := s.RemoveMember(room.ID, adminName); !errors.Is(err, ErrLastDevice) {
-		t.Fatalf("RemoveMember(last ssh with app present) = %v, want ErrLastDevice", err)
-	}
-	// Demoting the last KindSSH key to node-only fails.
-	if _, err := s.UpdateMember(room.ID, adminName, adminName, Access{Node: true}); !errors.Is(err, ErrLastDevice) {
-		t.Fatalf("UpdateMember(last ssh -> node-only) = %v, want ErrLastDevice", err)
-	}
-	// Demoting the last KindSSH key to KindApp also fails.
-	if _, err := s.UpdateMember(room.ID, adminName, adminName, Access{Kind: KindApp}); !errors.Is(err, ErrLastDevice) {
-		t.Fatalf("UpdateMember(last ssh -> app) = %v, want ErrLastDevice", err)
+	if _, err := s.RemoveDevice(room.ID, adminName); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("RemoveDevice(last ssh with app present) = %v, want ErrLastDevice", err)
 	}
 
 	// Removing the KindApp key while a KindSSH key remains succeeds.
-	if _, err := s.RemoveMember(room.ID, "iphone"); err != nil {
-		t.Fatalf("RemoveMember(app) = %v, want nil", err)
+	if _, err := s.RemoveDevice(room.ID, "iphone"); err != nil {
+		t.Fatalf("RemoveDevice(app) = %v, want nil", err)
 	}
 
-	// Adding a second KindSSH key allows removing or demoting the first.
-	if _, err := s.AddMember(room.ID, newKey(t), "backup-ssh", Access{Kind: KindSSH}); err != nil {
+	// Adding a second KindSSH key allows removing the first.
+	if _, err := s.AddDevice(room.ID, newKey(t), "backup-ssh", KindSSH); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UpdateMember(room.ID, adminName, adminName, Access{Kind: KindApp}); err != nil {
-		t.Fatalf("UpdateMember(ssh -> app with second ssh present) = %v, want nil", err)
+	if _, err := s.RemoveDevice(room.ID, adminName); err != nil {
+		t.Fatalf("RemoveDevice(first ssh with second ssh present) = %v, want nil", err)
 	}
-	if _, err := s.RemoveMember(room.ID, "backup-ssh"); !errors.Is(err, ErrLastDevice) {
-		t.Fatalf("RemoveMember(remaining last ssh) = %v, want ErrLastDevice", err)
+	if _, err := s.RemoveDevice(room.ID, "backup-ssh"); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("RemoveDevice(remaining last ssh) = %v, want ErrLastDevice", err)
+	}
+}
+
+// Room JSON carries "devices" and "nodes" and no "members".
+func TestRoomJSONSchema(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, box := newKey(t), newKey(t)
+	room, err := s.CreateRoom(owner + " me@laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddNode(room.ID, box, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, RoomFile(room.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("unmarshal persisted room: %v", err)
+	}
+	if _, hasMembers := fields["members"]; hasMembers {
+		t.Fatalf("persisted room JSON must not contain \"members\": %s", raw)
+	}
+	if _, hasDevices := fields["devices"]; !hasDevices {
+		t.Fatalf("persisted room JSON missing \"devices\": %s", raw)
+	}
+	if _, hasNodes := fields["nodes"]; !hasNodes {
+		t.Fatalf("persisted room JSON missing \"nodes\": %s", raw)
+	}
+}
+
+// Dual-presence key index: a key present in both Devices and Nodes stays
+// indexed until removed from both lists.
+func TestDualPresenceKeyIndex(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := s.(*Local)
+	admin, dual := newKey(t), newKey(t)
+	room, err := s.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDevice(room.ID, dual, "workstation", KindSSH); err != nil {
+		t.Fatalf("AddDevice: %v", err)
+	}
+	if _, err := s.AddNode(room.ID, dual, ""); err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+	res, ok, err := s.Lookup(dual)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "workstation" || res.Node.Name != "workstation" {
+		t.Fatalf("Lookup(dual) = (%+v, %v, %v)", res, ok, err)
+	}
+
+	// Remove from Devices: still a Node, so key remains indexed.
+	if _, err := s.RemoveDevice(room.ID, "workstation"); err != nil {
+		t.Fatalf("RemoveDevice: %v", err)
+	}
+	res, ok, err = s.Lookup(dual)
+	if err != nil || !ok || res.IsDevice() || !res.IsNode() {
+		t.Fatalf("Lookup after RemoveDevice = (%+v, %v, %v)", res, ok, err)
+	}
+	local.mu.Lock()
+	gotOwner := local.byKey[dual]
+	local.mu.Unlock()
+	if gotOwner != room.ID {
+		t.Fatalf("byKey[dual] = %q, want %q", gotOwner, room.ID)
+	}
+
+	// Remove from Nodes: now in neither list, so key is released.
+	if _, err := s.RemoveNode(room.ID, "workstation"); err != nil {
+		t.Fatalf("RemoveNode: %v", err)
+	}
+	if _, ok, err := s.Lookup(dual); err != nil || ok {
+		t.Fatalf("Lookup after RemoveNode = (%v, %v), want (false, nil)", ok, err)
+	}
+	local.mu.Lock()
+	_, stillIndexed := local.byKey[dual]
+	local.mu.Unlock()
+	if stillIndexed {
+		t.Fatal("byKey still holds dual key after removal from both lists")
 	}
 }

@@ -17,7 +17,6 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 // relayAddr is a fake net.Addr for the caller's observed TCP source IP.
@@ -156,10 +155,10 @@ func TestCmdRelaySameEdge(t *testing.T) {
 	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	targetKey, relayKey := testKey(t), testKey(t)
-	if _, err := s.Mesh.AddMember(room, targetKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, targetKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Mesh.AddMember(room, relayKey, "relay", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, relayKey, "relay"); err != nil {
 		t.Fatal(err)
 	}
 	sessB, _ := connectNodeTunnel(t, s, targetKey, relayHello(40001))
@@ -211,10 +210,10 @@ func TestCmdRelayCrossEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	targetKey, relayKey := testKey(t), testKey(t)
-	if _, err := a.Mesh.AddMember(room.ID, targetKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.Mesh.AddNode(room.ID, targetKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Mesh.AddMember(room.ID, relayKey, "relay", store.Access{Node: true}); err != nil {
+	if _, err := a.Mesh.AddNode(room.ID, relayKey, "relay"); err != nil {
 		t.Fatal(err)
 	}
 	sessB, _ := connectNodeTunnel(t, a, targetKey, relayHello(40001))
@@ -252,7 +251,7 @@ func TestCmdRelayCrossEdge(t *testing.T) {
 func TestCmdRelayErrors(t *testing.T) {
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	// The only node serves ssh, not relay: nothing to pick.
@@ -297,10 +296,10 @@ func TestCmdRelayTimeoutCleanup(t *testing.T) {
 
 	s, room, adminPK := punchServer(t)
 	targetKey, relayKey := testKey(t), testKey(t)
-	if _, err := s.Mesh.AddMember(room, targetKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, targetKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Mesh.AddMember(room, relayKey, "relay", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, relayKey, "relay"); err != nil {
 		t.Fatal(err)
 	}
 	connectNodeTunnel(t, s, targetKey, relayHello(40001))
@@ -354,7 +353,7 @@ func relayPairServer(t *testing.T, relayNames ...string) (s *Server, session *ya
 	t.Helper()
 	s, room, adminPK := punchServer(t)
 	targetKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, targetKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, targetKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	target, _ := connectNodeTunnel(t, s, targetKey, relayHello(40001))
@@ -362,7 +361,7 @@ func relayPairServer(t *testing.T, relayNames ...string) (s *Server, session *ya
 	port := 40002
 	for _, name := range relayNames {
 		key := testKey(t)
-		if _, err := s.Mesh.AddMember(room, key, name, store.Access{Node: true}); err != nil {
+		if _, err := s.Mesh.AddNode(room, key, name); err != nil {
 			t.Fatal(err)
 		}
 		sess, _ := connectNodeTunnel(t, s, key, relayHello(port))

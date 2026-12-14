@@ -87,18 +87,10 @@ func TestConnectSSHDeviceWithoutCode(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Store.Room: ok=%v err=%v", ok, err)
 	}
-	var found *store.Member
-	for i := range room.Members {
-		if room.Members[i].Key == h.adminKey {
-			found = &room.Members[i]
-			break
-		}
-	}
-	if found == nil {
-		t.Fatalf("admin key missing from room %s", h.room.ID)
-	}
-	if !found.Node || found.Kind != store.KindSSH {
-		t.Fatalf("room member = %+v; want Node=true and Kind=%q", *found, store.KindSSH)
+	dev, hasDev := room.DeviceByKey(h.adminKey)
+	_, hasNode := room.NodeByKey(h.adminKey)
+	if !hasDev || !hasNode || dev.Kind != store.KindSSH {
+		t.Fatalf("room admin = (hasDev=%v, hasNode=%v, kind=%q); want device(ssh) + node", hasDev, hasNode, dev.Kind)
 	}
 }
 
@@ -121,7 +113,7 @@ func TestConnectUnknownKeyWithoutCode(t *testing.T) {
 	if strings.Contains(out, `exec "$bin" connect --relay`) {
 		t.Fatalf("unknown key got bootstrapper:\n%s", out)
 	}
-	if _, _, ok, err := h.s.Mesh.Store.Lookup(unknownKey); err != nil || ok {
+	if _, ok, err := h.s.Mesh.Store.Lookup(unknownKey); err != nil || ok {
 		t.Fatalf("unknown key Lookup = ok=%v err=%v; want not in any room", ok, err)
 	}
 }
@@ -134,7 +126,7 @@ func TestConnectPairedAppRefused(t *testing.T) {
 
 	appSigner := newTestSigner(t)
 	appKey := string(gossh.MarshalAuthorizedKey(appSigner.PublicKey()))
-	if _, err := h.s.Mesh.AddDevice(h.room.ID, appKey, "app-ios"); err != nil {
+	if _, err := h.s.Mesh.AddDevice(h.room.ID, appKey, "app-ios", store.KindApp); err != nil {
 		t.Fatal(err)
 	}
 	c := dialSSH(t, h.addr, appSigner)
@@ -184,8 +176,8 @@ func TestConnectSSHDeviceWithCodeUsesInvite(t *testing.T) {
 	}
 
 	// While waiting for approval, the device key must not have been enrolled yet.
-	if _, mem, ok, err := h.s.Mesh.Store.Lookup(h.adminKey); err != nil || !ok || mem.Node {
-		t.Fatalf("while invite pending, Lookup = (%+v, ok=%v, err=%v); want Node=false", mem, ok, err)
+	if res, ok, err := h.s.Mesh.Store.Lookup(h.adminKey); err != nil || !ok || res.IsNode() {
+		t.Fatalf("while invite pending, Lookup = (%+v, ok=%v, err=%v); want IsNode=false", res, ok, err)
 	}
 
 	// Denying the invite refuses the join and leaves the device key non-node.
@@ -194,8 +186,8 @@ func TestConnectSSHDeviceWithCodeUsesInvite(t *testing.T) {
 	if res.code != 0 || !strings.Contains(res.out, "the invite was denied") {
 		t.Fatalf("denied invite = code %d, stderr %q, stdout:\n%s", res.code, res.stderr, res.out)
 	}
-	if _, mem, ok, err := h.s.Mesh.Store.Lookup(h.adminKey); err != nil || !ok || mem.Node {
-		t.Fatalf("after denied invite, Lookup = (%+v, ok=%v, err=%v); want Node=false", mem, ok, err)
+	if lr, ok, err := h.s.Mesh.Store.Lookup(h.adminKey); err != nil || !ok || lr.IsNode() {
+		t.Fatalf("after denied invite, Lookup = (%+v, ok=%v, err=%v); want IsNode=false", lr, ok, err)
 	}
 }
 
@@ -219,8 +211,8 @@ func TestConnectAlreadyNodeWithCodeRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !nodeMem.Node || nodeMem.Kind != "" {
-		t.Fatalf("enrolled member = %+v; want Node=true, Kind=\"\"", nodeMem)
+	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || !lr.IsNode() || lr.IsDevice() {
+		t.Fatalf("enrolled lookup = (%+v, %v, %v); want node-only", lr, ok, err)
 	}
 
 	// Room A (h.room) mints an invite code.
@@ -247,9 +239,9 @@ func TestConnectAlreadyNodeWithCodeRefused(t *testing.T) {
 	if linkA.Done() {
 		t.Fatalf("room A invite link should not be done/burned after refusal")
 	}
-	gotRoom, gotMem, ok, err := h.s.Mesh.Store.Lookup(nodeKey)
-	if err != nil || !ok || gotRoom.ID != roomB.ID || !gotMem.Node {
-		t.Fatalf("node Lookup = (room=%q, mem=%+v, ok=%v, err=%v); want room %q with Node=true", gotRoom.ID, gotMem, ok, err, roomB.ID)
+	gotRes, ok, err := h.s.Mesh.Store.Lookup(nodeKey)
+	if err != nil || !ok || gotRes.Room.ID != roomB.ID || !gotRes.IsNode() {
+		t.Fatalf("node Lookup = (%+v, ok=%v, err=%v); want room %q with IsNode=true", gotRes, ok, err, roomB.ID)
 	}
 
 	// Without --code, the already-enrolled node still gets the bootstrapper.
@@ -280,8 +272,8 @@ func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !memB.Node || memB.Kind != store.KindSSH {
-		t.Fatalf("enrolled ssh device = %+v; want Node=true, Kind=%q", memB, store.KindSSH)
+	if lr, ok, err := h.s.Mesh.Store.Lookup(adminBKey); err != nil || !ok || !lr.IsNode() || !lr.IsDevice() || lr.Device.Kind != store.KindSSH {
+		t.Fatalf("enrolled ssh device = (%+v, %v, %v); want node + ssh device", lr, ok, err)
 	}
 
 	// Room A (h.room) mints an invite code.
@@ -308,8 +300,8 @@ func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 	if linkA.Done() {
 		t.Fatalf("room A invite link should not be done/burned after refusal")
 	}
-	gotRoom, gotMem, ok, err := h.s.Mesh.Store.Lookup(adminBKey)
-	if err != nil || !ok || gotRoom.ID != roomB.ID || !gotMem.Node || gotMem.Kind != store.KindSSH {
-		t.Fatalf("ssh device Lookup = (room=%q, mem=%+v, ok=%v, err=%v); want room %q with Node=true Kind=%q", gotRoom.ID, gotMem, ok, err, roomB.ID, store.KindSSH)
+	gotRes, ok, err := h.s.Mesh.Store.Lookup(adminBKey)
+	if err != nil || !ok || gotRes.Room.ID != roomB.ID || !gotRes.IsNode() || !gotRes.IsDevice() || gotRes.Device.Kind != store.KindSSH {
+		t.Fatalf("ssh device Lookup = (%+v, ok=%v, err=%v); want room %q with node + ssh device", gotRes, ok, err, roomB.ID)
 	}
 }

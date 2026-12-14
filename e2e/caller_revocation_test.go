@@ -6,8 +6,6 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/store"
 )
 
 // callerSweepInterval is the edges' sweep of live caller sessions
@@ -52,7 +50,7 @@ func newCallerHarness(t *testing.T) *callerHarness {
 	watchFile, h.watchKey = h.keyFile("watcher")
 	h.peerCfg = h.callerConfig("peer", peerFile)
 	h.watchCfg = h.callerConfig("watcher", watchFile)
-	if _, err := h.st.AddMember(h.room, h.watchKey, "watcher", store.Access{Node: true}); err != nil {
+	if _, err := h.st.AddNode(h.room, h.watchKey, "watcher"); err != nil {
 		t.Fatal(err)
 	}
 	h.waitCaller(h.watchCfg, "watcher")
@@ -62,7 +60,7 @@ func newCallerHarness(t *testing.T) *callerHarness {
 // seedPeer (re)adds node peer to the room and waits until it reaches gpu.
 func (h *callerHarness) seedPeer() {
 	h.t.Helper()
-	if _, err := h.st.AddMember(h.room, h.peerKey, "peer", store.Access{Node: true}); err != nil {
+	if _, err := h.st.AddNode(h.room, h.peerKey, "peer"); err != nil {
 		h.t.Fatal(err)
 	}
 	h.waitCaller(h.peerCfg, "peer")

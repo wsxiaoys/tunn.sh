@@ -228,21 +228,21 @@ func (h *pushSSHHarness) adminClient() *gossh.Client {
 	return dialSSH(h.t, h.addr, h.adminSigner)
 }
 
-func (h *pushSSHHarness) addApp(name string) (gossh.Signer, store.Member, *gossh.Client) {
+func (h *pushSSHHarness) addApp(name string) (gossh.Signer, store.Device, *gossh.Client) {
 	h.t.Helper()
 	signer := newTestSigner(h.t)
-	mem, err := h.s.Mesh.AddDevice(h.room.ID, string(gossh.MarshalAuthorizedKey(signer.PublicKey())), name)
+	dev, err := h.s.Mesh.AddDevice(h.room.ID, string(gossh.MarshalAuthorizedKey(signer.PublicKey())), name, store.KindApp)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return signer, mem, dialSSH(h.t, h.addr, signer)
+	return signer, dev, dialSSH(h.t, h.addr, signer)
 }
 
 func (h *pushSSHHarness) connectNode(name string) func(fp string, counts *proto.AgentCounts) {
 	h.t.Helper()
 	nodeSigner := newTestSigner(h.t)
 	nodeKey := store.KeyString(nodeSigner.PublicKey())
-	if _, err := h.s.Mesh.AddMember(h.room.ID, nodeKey, name, store.Access{Node: true}); err != nil {
+	if _, err := h.s.Mesh.AddNode(h.room.ID, nodeKey, name); err != nil {
 		h.t.Fatal(err)
 	}
 	c1, c2 := net.Pipe()

@@ -184,7 +184,7 @@ Host *
 // seedNode (re)adds node gpu to the room.
 func (h *spliceHarness) seedNode() {
 	h.t.Helper()
-	if _, err := h.st.AddMember(h.room, h.gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := h.st.AddNode(h.room, h.gpuKey, "gpu"); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -822,7 +822,7 @@ func TestSpliceGate(t *testing.T) {
 
 		// In gpu's room: node idle (allowed for the admin, never connected).
 		idle := memberKey(t)
-		if _, err := h.st.AddMember(h.room, idle, "idle", store.Access{Node: true}); err != nil {
+		if _, err := h.st.AddNode(h.room, idle, "idle"); err != nil {
 			t.Fatal(err)
 		}
 		// Another room, whose admin outsider is no member of gpu's.

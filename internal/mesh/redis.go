@@ -346,11 +346,12 @@ func (m *Mesh) reconcileRoom(roomID string) {
 			n.kick(ErrRoomClosed.Error())
 			continue
 		}
-		switch mem, found := room.MemberByKey(n.Key); {
-		case !found:
-			n.kick(ErrMemberRevoke.Error())
-		case !mem.Node:
-			n.kick(ErrNoLongerNode.Error())
+		if _, found := room.NodeByKey(n.Key); !found {
+			if _, isDev := room.DeviceByKey(n.Key); isDev {
+				n.kick(ErrNoLongerNode.Error())
+			} else {
+				n.kick(ErrMemberRevoke.Error())
+			}
 		}
 	}
 	if ok {

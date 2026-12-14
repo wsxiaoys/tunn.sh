@@ -68,7 +68,7 @@ func TestSSH443PreservesClientIP(t *testing.T) {
 		{remoteNodeKey, "remote-node"},
 		{targetNodeKey, "target-node"},
 	} {
-		if _, err := s.Mesh.AddMember(room.ID, n.key, n.name, store.Access{Node: true}); err != nil {
+		if _, err := s.Mesh.AddNode(room.ID, n.key, n.name); err != nil {
 			t.Fatal(err)
 		}
 	}

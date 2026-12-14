@@ -65,7 +65,7 @@ func TestCmdResolve(t *testing.T) {
 		{boxKey, "box"},
 		{testKey(t), "cpu"}, // stays offline
 	} {
-		if _, err := s.Mesh.AddMember(room.ID, n.key, n.name, store.Access{Node: true}); err != nil {
+		if _, err := s.Mesh.AddNode(room.ID, n.key, n.name); err != nil {
 			t.Fatal(err)
 		}
 	}

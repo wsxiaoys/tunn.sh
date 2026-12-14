@@ -142,7 +142,7 @@ func TestCmdPunchSameEdge(t *testing.T) {
 	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
@@ -189,7 +189,7 @@ func TestCmdPunchCrossEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	gpuKey := testKey(t)
-	if _, err := a.Mesh.AddMember(room.ID, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.Mesh.AddNode(room.ID, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	sess, _ := connectNodeTunnel(t, a, gpuKey, proto.Msg{Platform: "linux/amd64",
@@ -230,7 +230,7 @@ func TestCmdPunchCrossEdge(t *testing.T) {
 func TestCmdPunchErrors(t *testing.T) {
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
@@ -244,7 +244,7 @@ func TestCmdPunchErrors(t *testing.T) {
 		t.Fatalf("old-node stderr = %q; want the too-old reason", caller.err.String())
 	}
 
-	if _, err := s.Mesh.AddMember(room, testKey(t), "cpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, testKey(t), "cpu"); err != nil {
 		t.Fatal(err)
 	}
 	caller.err.Reset()
@@ -278,7 +278,7 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
@@ -325,7 +325,7 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 func TestCmdPunchRequestLineBounds(t *testing.T) {
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",

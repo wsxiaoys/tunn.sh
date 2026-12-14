@@ -5,8 +5,9 @@
 // room and reaches every node; a paired app (kind "app", the pairing link's
 // client), which is access-only and reaches every node; or a node (a machine
 // running `connect`), which reaches every other node in the room. An ssh
-// device may also be a node. Member names are unique within a room and are the
-// nodes' addresses (`ssh -J tunn.sh <name>`).
+// device may also be a node. Entry names are unique within a room (across
+// devices and nodes, except when the same key is both) and are the nodes'
+// addresses (`ssh -J tunn.sh <name>`).
 package store
 
 import (
@@ -45,46 +46,54 @@ var (
 
 // Device kinds: Kind names the device a key is. KindSSH is a key added from
 // the TUI; KindApp is a paired app (the pairing link's client: the mobile
-// app). A node-only key has none.
+// app).
 const (
 	KindSSH = "ssh"
 	KindApp = "app"
 )
 
-// Access is what a key may do in its room. Kind names the device ("ssh" or
-// "app"); a node-only key has none. Only an ssh device manages the room (opens
-// the room TUI); both ssh and app devices reach every node through the SSH
-// front door's client commands and ssh -J. A paired app is access-only. Node
-// means the key runs `connect` and reaches every other node in the room; an
-// app is not a machine, so it is never a node.
-type Access struct {
-	Kind string `json:"kind,omitempty"` // "ssh" (a TUI ssh key) or "app" (a paired app); "" for a node-only key
-	Node bool   `json:"node,omitempty"` // runs `connect`
-}
-
-// valid normalizes a and reports whether it grants anything. An app is never a
-// node; an unknown kind grants nothing.
-func (a Access) valid() (Access, bool) {
-	switch a.Kind {
-	case KindApp:
-		return Access{Kind: KindApp}, true
-	case KindSSH, "":
-	default:
-		return Access{}, false
-	}
-	return a, a.Kind != "" || a.Node
-}
-
 // MaxNote is the longest node note, in runes.
 const MaxNote = 240
 
-// Member is one authorized public key in a room.
-type Member struct {
-	Name string `json:"name"`
-	Key  string `json:"key"`            // authorized_keys format, no comment
-	Note string `json:"note,omitempty"` // free text: what the node is for
-	Access
+// Device is one authorized device key in a room: KindSSH is a key added from
+// the TUI (it manages the room and reaches every node); KindApp is a paired
+// app (the pairing link's client), which is access-only and reaches every
+// node through the front door.
+type Device struct {
+	Name  string    `json:"name"`
+	Key   string    `json:"key"`  // authorized_keys format, no comment
+	Kind  string    `json:"kind"` // KindSSH or KindApp
 	Added time.Time `json:"added"`
+}
+
+// Node is one machine running `connect` that reaches the room's other nodes.
+type Node struct {
+	Name  string    `json:"name"` // the node's address: ssh -J tunn.sh <name>
+	Key   string    `json:"key"`
+	Note  string    `json:"note,omitempty"`
+	Added time.Time `json:"added"`
+}
+
+// Label describes the entry for display: "ssh", "app" (device) or "node".
+func (d Device) Label() string { return d.Kind }
+
+// Label describes the entry for display: "node".
+func (n Node) Label() string { return "node" }
+
+// Fingerprint returns the SHA256 fingerprint of the entry's key ("" when it
+// does not parse).
+func (d Device) Fingerprint() string { return keyFingerprint(d.Key) }
+
+// Fingerprint returns the SHA256 fingerprint of the entry's key ("" when it
+// does not parse).
+func (n Node) Fingerprint() string { return keyFingerprint(n.Key) }
+
+func keyFingerprint(key string) string {
+	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(key))
+	if err != nil {
+		return ""
+	}
+	return gossh.FingerprintSHA256(pk)
 }
 
 // NormalizeNote makes a note a single line: control characters and runs of
@@ -104,97 +113,137 @@ func NormalizeNote(s string) string {
 	return s
 }
 
-// Label describes the member's access, e.g. "node", "ssh", "app", or
-// "ssh, node" for a key that is both a device and a node.
-func (m Member) Label() string {
-	var parts []string
-	if m.Kind != "" {
-		parts = append(parts, m.Kind)
-	}
-	if m.Node {
-		parts = append(parts, "node")
-	}
-	return strings.Join(parts, ", ")
-}
-
-// Fingerprint returns the SHA256 fingerprint of the member's key.
-func (m Member) Fingerprint() string {
-	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(m.Key))
-	if err != nil {
-		return ""
-	}
-	return gossh.FingerprintSHA256(pk)
-}
-
-// Room is a membership and access boundary.
+// Room is a membership and access boundary. Devices and Nodes are kept sorted
+// by Name at all times.
 type Room struct {
 	ID      string    `json:"id"`
 	Created time.Time `json:"created"`
-	Members []Member  `json:"members"`
+	Devices []Device  `json:"devices"`
+	Nodes   []Node    `json:"nodes"`
 	// Rev is the room's revision: every committed change advances it by one,
 	// so a new room is at 1. A room stored without one reads as 0.
 	Rev uint64 `json:"rev"`
 }
 
-// Member returns the member called name.
-func (r Room) Member(name string) (Member, bool) {
-	for _, m := range r.Members {
-		if m.Name == name {
-			return m, true
+// Device returns the device called name.
+func (r Room) Device(name string) (Device, bool) {
+	for _, d := range r.Devices {
+		if d.Name == name {
+			return d, true
 		}
 	}
-	return Member{}, false
+	return Device{}, false
 }
 
-// MemberByKey returns the member with key.
-func (r Room) MemberByKey(key string) (Member, bool) {
-	for _, m := range r.Members {
-		if m.Key == key {
-			return m, true
+// Node returns the node called name.
+func (r Room) Node(name string) (Node, bool) {
+	for _, n := range r.Nodes {
+		if n.Name == name {
+			return n, true
 		}
 	}
-	return Member{}, false
+	return Node{}, false
+}
+
+// DeviceByKey returns the device with key.
+func (r Room) DeviceByKey(key string) (Device, bool) {
+	for _, d := range r.Devices {
+		if d.Key == key {
+			return d, true
+		}
+	}
+	return Device{}, false
+}
+
+// NodeByKey returns the node with key.
+func (r Room) NodeByKey(key string) (Node, bool) {
+	for _, n := range r.Nodes {
+		if n.Key == key {
+			return n, true
+		}
+	}
+	return Node{}, false
+}
+
+// HasKey reports whether the key is in either list of the room.
+func (r Room) HasKey(key string) bool {
+	_, isDev := r.DeviceByKey(key)
+	if isDev {
+		return true
+	}
+	_, isNode := r.NodeByKey(key)
+	return isNode
 }
 
 // DeviceKeys returns the keys of the room's devices (ssh and app).
 func (r Room) DeviceKeys() []string {
 	var out []string
-	for _, m := range r.Members {
-		if m.Kind != "" {
-			out = append(out, m.Key)
-		}
+	for _, d := range r.Devices {
+		out = append(out, d.Key)
 	}
-	return out
-}
-
-// Devices returns the room's devices, sorted by name.
-func (r Room) Devices() []Member {
-	var out []Member
-	for _, m := range r.Members {
-		if m.Kind != "" {
-			out = append(out, m)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-// Nodes returns the room's nodes, sorted by name.
-func (r Room) Nodes() []Member {
-	var out []Member
-	for _, m := range r.Members {
-		if m.Node {
-			out = append(out, m)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
 func (r Room) clone() Room {
 	c := r
-	c.Members = slices.Clone(r.Members)
+	c.Devices = slices.Clone(r.Devices)
+	c.Nodes = slices.Clone(r.Nodes)
 	return c
+}
+
+// LookupResult is a key's membership in one room: the room itself plus the
+// key's device entry and node entry. Device is nil when the key is not a
+// device of the room, Node is nil when it is not a node; with ok true from
+// Lookup at least one is non-nil.
+type LookupResult struct {
+	Room   Room
+	Device *Device
+	Node   *Node
+}
+
+// Name returns the key's name in the room (Device.Name, else Node.Name).
+func (l LookupResult) Name() string {
+	if l.Device != nil {
+		return l.Device.Name
+	}
+	if l.Node != nil {
+		return l.Node.Name
+	}
+	return ""
+}
+
+// Fingerprint returns the key's SHA256 fingerprint (Device fp, else Node fp).
+func (l LookupResult) Fingerprint() string {
+	if l.Device != nil {
+		return l.Device.Fingerprint()
+	}
+	if l.Node != nil {
+		return l.Node.Fingerprint()
+	}
+	return ""
+}
+
+// IsDevice reports whether the key is a device of the room.
+func (l LookupResult) IsDevice() bool { return l.Device != nil }
+
+// IsNode reports whether the key is a node of the room.
+func (l LookupResult) IsNode() bool { return l.Node != nil }
+
+// IsApp reports whether the key is a paired app device of the room.
+func (l LookupResult) IsApp() bool { return l.Device != nil && l.Device.Kind == KindApp }
+
+func lookupInRoom(r Room, key string) (LookupResult, bool) {
+	res := LookupResult{Room: r}
+	if d, ok := r.DeviceByKey(key); ok {
+		res.Device = &d
+	}
+	if n, ok := r.NodeByKey(key); ok {
+		res.Node = &n
+	}
+	if res.Device == nil && res.Node == nil {
+		return LookupResult{}, false
+	}
+	return res, true
 }
 
 // Store is the room registry.
@@ -203,16 +252,24 @@ func (r Room) clone() Room {
 // read" (err wrapping ErrUnavailable): an outage is never reported as an
 // answer about a key or a room, and never grants either.
 type Store interface {
-	Lookup(key string) (Room, Member, bool, error)
+	Lookup(key string) (LookupResult, bool, error)
 	Room(id string) (Room, bool, error)
 	CreateRoom(keyLine string) (Room, error)
-	AddMember(roomID, keyLine, name string, a Access) (Member, error)
-	AddDevice(roomID, keyLine, label string) (Member, error)
-	UpdateMember(roomID, name, newName string, a Access) (Member, error)
-	SetNote(roomID, name, note string) (Member, error)
-	RemoveMember(roomID, name string) (Member, error)
+
+	// Device ops: keys that reach the room (ssh device or paired app).
+	AddDevice(roomID, keyLine, name, kind string) (Device, error)
+	RenameDevice(roomID, name, newName string) (Device, error)
+	RemoveDevice(roomID, name string) (Device, error)
+
+	// Node ops: keys that run `connect`.
+	AddNode(roomID, keyLine, name string) (Node, error)
+	UpdateNode(roomID, name, newName string) (Node, error)
+	SetNodeNote(roomID, name, note string) (Node, error)
+	RemoveNode(roomID, name string) (Node, error)
+	EnrollNode(roomID, key string) (Node, error)
+
 	CloseRoom(roomID string) (Room, error)
-	// Warnings found while loading (skipped members, device-less rooms).
+	// Warnings found while loading (skipped entries, device-less rooms).
 	Warnings() []string
 }
 
@@ -290,30 +347,47 @@ func Open(dir string) (Store, error) {
 		if !roomIDRE.MatchString(r.ID) || filepath.Base(path) != RoomFile(r.ID) {
 			return nil, fmt.Errorf("%s: room id %q does not match the file name", path, r.ID)
 		}
-		members := r.Members[:0]
-		for _, m := range r.Members {
-			a, ok := m.Access.valid()
-			if !ok {
+		devices := r.Devices[:0]
+		for _, d := range r.Devices {
+			if d.Kind != KindSSH && d.Kind != KindApp {
 				s.warnings = append(s.warnings, fmt.Sprintf(
-					"%s: skipping member %q: neither node nor device (old format?); re-authorize its key in the TUI",
-					filepath.Base(path), m.Name))
+					"%s: skipping device %q: unknown kind %q",
+					filepath.Base(path), d.Name, d.Kind))
 				continue
 			}
-			k, err := NormalizeKey(m.Key)
+			k, err := NormalizeKey(d.Key)
 			if err != nil {
-				return nil, fmt.Errorf("room %s member %s: %w", r.ID, m.Name, err)
+				return nil, fmt.Errorf("room %s device %s: %w", r.ID, d.Name, err)
 			}
-			if other, dup := s.byKey[k]; dup {
-				return nil, fmt.Errorf("room %s member %s: key also in room %s", r.ID, m.Name, other)
+			if other, dup := s.byKey[k]; dup && other != r.ID {
+				return nil, fmt.Errorf("room %s device %s: key also in room %s", r.ID, d.Name, other)
 			}
-			m.Key, m.Access, m.Note = k, a, NormalizeNote(m.Note)
+			d.Key = k
 			s.byKey[k] = r.ID
-			members = append(members, m)
+			devices = append(devices, d)
 		}
-		r.Members = members
+		sortDevices(devices)
+		r.Devices = devices
+
+		nodes := r.Nodes[:0]
+		for _, n := range r.Nodes {
+			k, err := NormalizeKey(n.Key)
+			if err != nil {
+				return nil, fmt.Errorf("room %s node %s: %w", r.ID, n.Name, err)
+			}
+			if other, dup := s.byKey[k]; dup && other != r.ID {
+				return nil, fmt.Errorf("room %s node %s: key also in room %s", r.ID, n.Name, other)
+			}
+			n.Key, n.Note = k, NormalizeNote(n.Note)
+			s.byKey[k] = r.ID
+			nodes = append(nodes, n)
+		}
+		sortNodes(nodes)
+		r.Nodes = nodes
+
 		hasSSH := false
-		for _, m := range r.Members {
-			if m.Kind == KindSSH {
+		for _, d := range r.Devices {
+			if d.Kind == KindSSH {
 				hasSSH = true
 				break
 			}
@@ -345,21 +419,17 @@ func KeyString(pk gossh.PublicKey) string {
 	return strings.TrimSpace(string(gossh.MarshalAuthorizedKey(pk)))
 }
 
-// Lookup finds the room and member for key.
-func (s *Local) Lookup(key string) (Room, Member, bool, error) {
+// Lookup finds the room and membership for key.
+func (s *Local) Lookup(key string) (LookupResult, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id, ok := s.byKey[key]
 	if !ok {
-		return Room{}, Member{}, false, nil
+		return LookupResult{}, false, nil
 	}
 	r := s.rooms[id]
-	for _, m := range r.Members {
-		if m.Key == key {
-			return r.clone(), m, true, nil
-		}
-	}
-	return Room{}, Member{}, false, nil
+	res, ok := lookupInRoom(r.clone(), key)
+	return res, ok, nil
 }
 
 // Room returns a snapshot of room id.
@@ -373,29 +443,30 @@ func (s *Local) Room(id string) (Room, bool, error) {
 	return r.clone(), true, nil
 }
 
-// mutate applies fn to the room roomID and persists the result: it loads the
-// room, resolves lookupKey's owner in the key index, runs fn, applies the
+// mutateLocal applies fn to the room roomID and persists the result: it loads
+// the room, resolves lookupKey's owner in the key index, runs fn, applies the
 // delta to the index, and writes the room. A failed write restores the room
 // and the index. lookupKey is "" for operations that do not touch the key
 // index. It takes s.mu.
-func (s *Local) mutate(roomID, lookupKey string, fn func(r *Room, keyOwner string) (Member, roomDelta, error)) (Member, error) {
+func mutateLocal[T any](s *Local, roomID, lookupKey string, fn func(r *Room, keyOwner string) (T, roomDelta, error)) (T, error) {
+	var zero T
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rooms[roomID]
 	if !ok {
-		return Member{}, ErrNoRoom
+		return zero, ErrNoRoom
 	}
 	keyOwner := ""
 	if lookupKey != "" {
 		keyOwner = s.byKey[lookupKey]
 	}
 	before := r.clone()
-	m, delta, err := fn(r, keyOwner)
+	out, delta, err := fn(r, keyOwner)
 	if err != nil {
-		return Member{}, err
+		return zero, err
 	}
 	if !delta.changed {
-		return m, nil
+		return out, nil
 	}
 	for _, k := range delta.claim {
 		s.byKey[k] = r.ID
@@ -411,9 +482,9 @@ func (s *Local) mutate(roomID, lookupKey string, fn func(r *Room, keyOwner strin
 		for _, k := range delta.release {
 			s.byKey[k] = r.ID
 		}
-		return Member{}, err
+		return zero, err
 	}
-	return m, nil
+	return out, nil
 }
 
 // CreateRoom creates a new room with keyLine as its first device, named
@@ -446,56 +517,80 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 	return r.clone(), nil
 }
 
-// AddMember authorizes a new key in room. An empty name is derived from the
-// key comment (§1.4) when the key is added and then stays fixed.
-func (s *Local) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
-	in, err := prepareAddMember(keyLine, name, a)
+// AddDevice authorizes a device key (KindSSH or KindApp) in room.
+func (s *Local) AddDevice(roomID, keyLine, name, kind string) (Device, error) {
+	in, err := prepareAddDevice(keyLine, name, kind)
 	if err != nil {
-		return Member{}, err
+		return Device{}, err
 	}
-	return s.mutate(roomID, in.key, func(r *Room, keyOwner string) (Member, roomDelta, error) {
-		return r.addMember(in, keyOwner, time.Now().UTC())
-	})
-}
-
-// AddDevice authorizes a paired app's key as an app device, named after
-// label (e.g. "chrome-macos"), made unique in the room. A key that is already
-// an app of this room is returned as is.
-func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
-	in, err := prepareAddDevice(keyLine, label)
-	if err != nil {
-		return Member{}, err
-	}
-	return s.mutate(roomID, in.key, func(r *Room, keyOwner string) (Member, roomDelta, error) {
+	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (Device, roomDelta, error) {
 		return r.addDevice(in, keyOwner, time.Now().UTC())
 	})
 }
 
-// UpdateMember renames a member and sets its access. A member that is neither
-// a node nor a device is refused (use RemoveMember); the room must keep at
-// least one ssh device. A changed name is no longer automatic.
-func (s *Local) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
-	in, err := prepareUpdateMember(newName, a)
-	if err != nil {
-		return Member{}, err
+// RenameDevice renames the device called name (and the same key's node entry,
+// if present) to newName.
+func (s *Local) RenameDevice(roomID, name, newName string) (Device, error) {
+	if err := validateName(newName); err != nil {
+		return Device{}, err
 	}
-	return s.mutate(roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
-		return r.updateMember(name, in)
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Device, roomDelta, error) {
+		return r.renameDevice(name, newName)
 	})
 }
 
-// SetNote sets the free-text note of the member called name ("" clears it).
-func (s *Local) SetNote(roomID, name, note string) (Member, error) {
-	return s.mutate(roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
-		return r.setNote(name, note)
-	})
-}
-
-// RemoveMember revokes the member called name. The last ssh device cannot be
+// RemoveDevice revokes the device called name. The last ssh device cannot be
 // removed (close the room instead).
-func (s *Local) RemoveMember(roomID, name string) (Member, error) {
-	return s.mutate(roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
-		return r.removeMember(name)
+func (s *Local) RemoveDevice(roomID, name string) (Device, error) {
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Device, roomDelta, error) {
+		return r.removeDevice(name)
+	})
+}
+
+// AddNode authorizes a node key in room.
+func (s *Local) AddNode(roomID, keyLine, name string) (Node, error) {
+	in, err := prepareAddNode(keyLine, name)
+	if err != nil {
+		return Node{}, err
+	}
+	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (Node, roomDelta, error) {
+		return r.addNode(in, keyOwner, time.Now().UTC())
+	})
+}
+
+// UpdateNode renames the node called name (and the same key's device entry,
+// if present) to newName.
+func (s *Local) UpdateNode(roomID, name, newName string) (Node, error) {
+	if err := validateName(newName); err != nil {
+		return Node{}, err
+	}
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.updateNode(name, newName)
+	})
+}
+
+// SetNodeNote sets the free-text note of the node called name ("" clears it).
+func (s *Local) SetNodeNote(roomID, name, note string) (Node, error) {
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.setNodeNote(name, note)
+	})
+}
+
+// RemoveNode revokes the node called name.
+func (s *Local) RemoveNode(roomID, name string) (Node, error) {
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.removeNode(name)
+	})
+}
+
+// EnrollNode enrolls key as a node of roomID (the invite approve step).
+func (s *Local) EnrollNode(roomID, keyLine string) (Node, error) {
+	in, err := prepareEnrollNode(keyLine)
+	if err != nil {
+		return Node{}, err
+	}
+	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (Node, roomDelta, error) {
+		return r.enrollNode(in, keyOwner, time.Now().UTC())
 	})
 }
 

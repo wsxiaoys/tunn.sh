@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 const presenceHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPresenceHostKeyForTests"
@@ -73,10 +72,10 @@ func TestPresenceRemoteNodeOnline(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gpu, mac := newKey(t), newKey(t)
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, mac, "mac"); err != nil {
 		t.Fatal(err)
 	}
 	connectNode(t, a, mac) // held by a itself
@@ -112,7 +111,7 @@ func TestPresenceRevokedMemberDisappears(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gpu := newKey(t)
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectGPU(t, b, gpu)
@@ -121,7 +120,7 @@ func TestPresenceRevokedMemberDisappears(t *testing.T) {
 	// Keep the entry in a's view: only the membership check may hide it.
 	ad := a.nodes.(*redisDirectory)
 	l, _ := leaseOf(t, a, gpu)
-	if err := a.RemoveMember(f.room, "gpu"); err != nil {
+	if err := a.RemoveNode(f.room, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	ad.nodeOnline(gpu, l)
@@ -138,7 +137,7 @@ func TestPresenceResyncFromLeases(t *testing.T) {
 	f := newRedisFleet(t)
 	b := f.edge(t, "b")
 	gpu := newKey(t)
-	if _, err := b.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := b.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectGPU(t, b, gpu)
@@ -152,7 +151,7 @@ func TestPresenceResyncFromLeases(t *testing.T) {
 	// A phantom: another edge's node.online without a lease behind it.
 	cd := c.nodes.(*redisDirectory)
 	phantom := newKey(t)
-	if _, err := b.AddMember(f.room, phantom, "ghost", store.Access{Node: true}); err != nil {
+	if _, err := b.AddNode(f.room, phantom, "ghost"); err != nil {
 		t.Fatal(err)
 	}
 	cd.nodeOnline(phantom, nodeLease{EdgeID: "dead", EdgeAddr: "dead.internal:7443", Epoch: newEpoch(), Room: f.room})
@@ -177,10 +176,10 @@ func TestPresenceNeedsInterEdgeAddresses(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b, noAddr := f.edge(t, "a"), f.edge(t, "b"), f.edgeAt(t, "n", "")
 	gpu, mac := newKey(t), newKey(t)
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, mac, "mac"); err != nil {
 		t.Fatal(err)
 	}
 	connectGPU(t, b, gpu)
@@ -203,7 +202,7 @@ func TestPresenceNodeMovesHere(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gpu := newKey(t)
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	old := connectGPU(t, b, gpu)
@@ -246,7 +245,7 @@ func TestPresenceForgottenOnSpliceOffline(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	gpu := newKey(t)
-	if _, err := a.m.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.m.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectGPU(t, b.m, gpu)
@@ -274,7 +273,7 @@ func TestPresenceIgnoresOlderRegistrationThanLocal(t *testing.T) {
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
 	gpu := newKey(t)
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	stale := nodeLease{EdgeID: "b", EdgeAddr: "b.internal:7443", Epoch: newEpoch(), Room: f.room}
@@ -296,10 +295,10 @@ func TestPresenceLeaseCarriesRegion(t *testing.T) {
 	a := f.edgeIn(t, "a", "a.internal:7443", "")
 	b := f.edgeIn(t, "b", "b.internal:7443", "sin")
 	gpu, mac := newKey(t), newKey(t)
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, mac, "mac"); err != nil {
 		t.Fatal(err)
 	}
 	connectGPU(t, b, gpu)
@@ -333,7 +332,7 @@ func TestPresencePeriodicResyncDropsPhantom(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gpu := newKey(t)
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectGPU(t, a, gpu)

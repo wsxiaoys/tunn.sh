@@ -95,29 +95,29 @@ func (c *Cache) Room(id string) (Room, bool, error) {
 	return r, ok, err
 }
 
-// Lookup finds the room and member for key from RAM while the cache is live,
+// Lookup finds the room and membership for key from RAM while the cache is live,
 // with no Redis round trip; see Cache. A miss (a key the cache does not
 // index) or any call when the cache is not live reads through to Redis, so
 // it fails closed with store.ErrUnavailable while Redis is down.
-func (c *Cache) Lookup(key string) (Room, Member, bool, error) {
+func (c *Cache) Lookup(key string) (LookupResult, bool, error) {
 	c.mu.Lock()
 	if c.live {
 		if id, ok := c.keys[key]; ok {
 			if cached, hit := c.get(id); hit {
-				if m, ok := cached.MemberByKey(key); ok {
+				if res, ok := lookupInRoom(cached, key); ok {
 					c.mu.Unlock()
-					return cached, m, true, nil
+					return res, true, nil
 				}
 			}
 		}
 	}
 	seq := c.seq
 	c.mu.Unlock()
-	r, m, ok, err := c.Redis.Lookup(key)
+	res, ok, err := c.Redis.Lookup(key)
 	if ok {
-		c.warm(r, seq)
+		c.warm(res.Room, seq)
 	}
-	return r, m, ok, err
+	return res, ok, err
 }
 
 // ApplyRoomChanged applies room.changed{id, rev, closed} from another edge:
@@ -304,8 +304,11 @@ func (c *Cache) put(r Room) {
 	}
 	r = r.clone()
 	c.rooms[r.ID] = c.lru.PushFront(&r)
-	for _, m := range r.Members {
-		c.keys[m.Key] = r.ID
+	for _, d := range r.Devices {
+		c.keys[d.Key] = r.ID
+	}
+	for _, n := range r.Nodes {
+		c.keys[n.Key] = r.ID
 	}
 	for c.lru.Len() > cacheMaxRooms {
 		c.evict(c.lru.Back().Value.(*Room).ID)
@@ -335,9 +338,14 @@ func (c *Cache) evict(id string) {
 	}
 	c.lru.Remove(e)
 	delete(c.rooms, id)
-	for _, m := range e.Value.(*Room).Members {
-		if c.keys[m.Key] == id {
-			delete(c.keys, m.Key)
+	for _, d := range e.Value.(*Room).Devices {
+		if c.keys[d.Key] == id {
+			delete(c.keys, d.Key)
+		}
+	}
+	for _, n := range e.Value.(*Room).Nodes {
+		if c.keys[n.Key] == id {
+			delete(c.keys, n.Key)
 		}
 	}
 }

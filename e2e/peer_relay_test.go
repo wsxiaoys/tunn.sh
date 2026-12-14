@@ -23,7 +23,6 @@ import (
 
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/store"
 
 	tunnmesh "tunn.sh/internal/mesh"
 )
@@ -45,7 +44,7 @@ func (m *directMesh) addRoomNode(t *testing.T, name string) *roomNode {
 	t.Helper()
 	key := m.newKey(name)
 	pub, _ := os.ReadFile(key + ".pub")
-	if _, err := m.holder.Mesh.AddMember(m.roomID, strings.TrimSpace(string(pub)), name, store.Access{Node: true}); err != nil {
+	if _, err := m.holder.Mesh.AddNode(m.roomID, strings.TrimSpace(string(pub)), name); err != nil {
 		t.Fatal(err)
 	}
 	return &roomNode{name: name, key: key}

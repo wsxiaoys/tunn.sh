@@ -8,7 +8,6 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 // Config's SessionRate and SessionBurst shape a session's node stream: the
@@ -30,7 +29,7 @@ func TestSessionRateFromConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Mesh.AddMember(room.ID, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room.ID, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	node := connectFakeNode(t, s, gpu)

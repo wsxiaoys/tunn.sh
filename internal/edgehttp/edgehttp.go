@@ -244,25 +244,25 @@ func (e *errSignIn) Error() string { return e.err.Error() }
 // SignInMessage(nonce, origin, host) with its key. With a pairing token, an
 // unknown key waits for the room's approval in the TUI; the socket then reads
 // nothing more, and the returned ctx ends when the device goes away.
-func (s *Server) signIn(ctx context.Context, c *websocket.Conn, r *http.Request, origin string) (context.Context, store.Room, store.Member, error) {
-	room, mem, err := s.signIn1(&ctx, c, r, origin)
-	return ctx, room, mem, err
+func (s *Server) signIn(ctx context.Context, c *websocket.Conn, r *http.Request, origin string) (context.Context, store.LookupResult, error) {
+	res, err := s.signIn1(&ctx, c, r, origin)
+	return ctx, res, err
 }
 
-func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Request, origin string) (store.Room, store.Member, error) {
+func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Request, origin string) (store.LookupResult, error) {
 	ctx := *pctx
 	nonce := make([]byte, relayproto.NonceSize)
 	if _, err := rand.Read(nonce); err != nil {
-		return store.Room{}, store.Member{}, err
+		return store.LookupResult{}, err
 	}
 	if err := wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypeChallenge, Nonce: nonce}); err != nil {
-		return store.Room{}, store.Member{}, err
+		return store.LookupResult{}, err
 	}
 	hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var hello relayproto.Msg
 	if err := wsjson.Read(hctx, c, &hello); err != nil {
-		return store.Room{}, store.Member{}, err
+		return store.LookupResult{}, err
 	}
 	// Nothing more is read on the pairing socket: keep reading in the
 	// background for pings and the close (pairing may wait minutes).
@@ -270,33 +270,33 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	*pctx = ctx
 	denied := func(msg string) error { return &errSignIn{relayproto.CodeDenied, errors.New(msg)} }
 	if hello.Type != relayproto.TypeHello {
-		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodeBad, errors.New("expected hello")}
+		return store.LookupResult{}, &errSignIn{relayproto.CodeBad, errors.New("expected hello")}
 	}
 	key, pub, err := parseDeviceKey(hello.Key)
 	if err != nil {
-		return store.Room{}, store.Member{}, denied(err.Error())
+		return store.LookupResult{}, denied(err.Error())
 	}
 	if !ed25519.Verify(pub, relayproto.SignInMessage(nonce, origin, r.Host), hello.Sig) {
-		return store.Room{}, store.Member{}, denied("bad sign-in signature")
+		return store.LookupResult{}, denied("bad sign-in signature")
 	}
 
-	room, mem, ok, err := s.cfg.Mesh.Store.Lookup(key)
+	res, ok, err := s.cfg.Mesh.Store.Lookup(key)
 	if err != nil {
-		return store.Room{}, store.Member{}, s.unavailable(err)
+		return store.LookupResult{}, s.unavailable(err)
 	}
 	if ok {
-		if mem.Kind != store.KindApp {
-			return store.Room{}, store.Member{}, denied("this key is not an app in this room")
+		if !res.IsApp() {
+			return store.LookupResult{}, denied("this key is not an app in this room")
 		}
-		return room, mem, nil
+		return res, nil
 	}
 	if hello.Token == "" {
-		return store.Room{}, store.Member{}, denied("this app is not paired with a room; open a pairing link from the TUI")
+		return store.LookupResult{}, denied("this app is not paired with a room; open a pairing link from the TUI")
 	}
 
 	// Pairing: wait for the TUI.
 	if !s.limiter.allow(s.clientIP(r)) {
-		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodeLimited, errors.New("too many pairing attempts; try again in a minute")}
+		return store.LookupResult{}, &errSignIn{relayproto.CodeLimited, errors.New("too many pairing attempts; try again in a minute")}
 	}
 	fp := fingerprint(key)
 	claim := pair.Claim{Kind: pair.KindDevice, Key: key, Fingerprint: fp, Label: cleanLabel(hello.Label)}
@@ -304,17 +304,17 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 		_ = wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypePending, Fingerprint: fp})
 	})
 	if err != nil {
-		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodePairing, err}
+		return store.LookupResult{}, &errSignIn{relayproto.CodePairing, err}
 	}
-	room, mem, ok, err = s.cfg.Mesh.Store.Lookup(key)
+	res, ok, err = s.cfg.Mesh.Store.Lookup(key)
 	if err != nil {
-		return store.Room{}, store.Member{}, s.unavailable(err)
+		return store.LookupResult{}, s.unavailable(err)
 	}
-	if !ok || room.ID != roomID || mem.Kind != store.KindApp {
-		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodePairing, errors.New("pairing failed")}
+	if !ok || res.Room.ID != roomID || !res.IsApp() {
+		return store.LookupResult{}, &errSignIn{relayproto.CodePairing, errors.New("pairing failed")}
 	}
-	s.log().Info("web app paired", "room", room.ID, "app", mem.Name, "fp", fp)
-	return room, mem, nil
+	s.log().Info("web app paired", "room", res.Room.ID, "app", res.Name(), "fp", fp)
+	return res, nil
 }
 
 // parseDeviceKey accepts an ssh-ed25519 authorized key.
@@ -377,15 +377,15 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	defer c.CloseNow()
 	ctx := r.Context()
 
-	ctx, room, mem, err := s.signIn(ctx, c, r, origin)
+	ctx, res, err := s.signIn(ctx, c, r, origin)
 	if err != nil {
 		signInFailure(ctx, c, err)
 		return
 	}
 	if err := wsjson.Write(ctx, c, relayproto.Msg{
 		Type: relayproto.TypeWelcome,
-		Room: room.ID,
-		Name: mem.Name,
+		Room: res.Room.ID,
+		Name: res.Name(),
 		Jump: s.cfg.Jump,
 	}); err != nil {
 		return
@@ -468,8 +468,8 @@ func (s *Server) verifyUpgradeAuth(r *http.Request) bool {
 	if err := pub.Verify([]byte(sshAuthMessage(r, ts)), &sig); err != nil {
 		return false
 	}
-	_, mem, ok, err := s.cfg.Mesh.Store.Lookup(store.KeyString(pub))
-	return err == nil && ok && mem.Kind != store.KindApp
+	res, ok, err := s.cfg.Mesh.Store.Lookup(store.KeyString(pub))
+	return err == nil && ok && !res.IsApp()
 }
 
 // isWebSocketUpgrade reports whether r is the HTTP/1.1 WebSocket upgrade that

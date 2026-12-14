@@ -7,8 +7,6 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-
-	"tunn.sh/internal/store"
 )
 
 func (m Model) table(W int, heads []string, bases []int, n int,
@@ -166,11 +164,11 @@ func colWidths(bases []int, avail int) []int {
 	return widths
 }
 
-func (m Model) you(mem store.Member) string {
-	if mem.Key == m.selfKey {
-		return mem.Name + " (you)"
+func (m Model) you(e entry) string {
+	if e.Key == m.selfKey {
+		return e.Name + " (you)"
 	}
-	return mem.Name
+	return e.Name
 }
 
 // emptyHint explains the access model in one line.
@@ -209,7 +207,7 @@ func (m Model) nodesView(W int) string {
 		len(rows), cells, func(i int) string { return m.nodeDetail(rows[i], W) })
 }
 
-func (m Model) nodeDetail(mem store.Member, W int) string {
+func (m Model) nodeDetail(mem entry, W int) string {
 	t := m.theme
 	cmd := t.Text
 	copyHint := t.Muted.Render("  space copy")
@@ -289,7 +287,7 @@ func (m Model) devicesView(W int) string {
 // deviceStatus is a device's presence: a device is online while it has an open
 // SSH connection (the app after pairing, or a TUI session).
 
-func (m Model) deviceStatus(mem store.Member) string {
+func (m Model) deviceStatus(mem entry) string {
 	return m.presence(m.deviceOnline(mem.Key))
 }
 
@@ -310,7 +308,7 @@ func (m Model) presence(connected bool) string {
 // lastSeen describes when a device was last online: its ssh connection (the
 // app after pairing, or a TUI session).
 
-func (m Model) lastSeen(mem store.Member) string {
+func (m Model) lastSeen(mem entry) string {
 	on, last := m.mesh.SSHSeen(mem.Key)
 	switch {
 	case on:

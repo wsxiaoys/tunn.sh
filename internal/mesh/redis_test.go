@@ -156,7 +156,7 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	key := newKey(t)
-	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectLeased(t, a, key)
@@ -202,7 +202,7 @@ func TestRedisLeaseCarriesNAT(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	key := newKey(t)
-	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
@@ -239,7 +239,7 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	key := newKey(t)
-	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
@@ -346,7 +346,7 @@ func TestRedisLeaseRefreshAndExpiry(t *testing.T) {
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
 	key := newKey(t)
-	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectLeased(t, a, key)
@@ -372,7 +372,7 @@ func TestRedisEdgeWithoutAddressAdvertisesNone(t *testing.T) {
 	f := newRedisFleet(t)
 	a := f.edgeAt(t, "a", "")
 	key := newKey(t)
-	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectLeased(t, a, key)
@@ -396,10 +396,10 @@ func TestRedisRoomChangedReachesPeerEdge(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	mac, gpu := newKey(t), newKey(t)
-	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, mac, "mac"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	macNode, gpuNode := connectLeased(t, b, mac), connectLeased(t, b, gpu)
@@ -408,7 +408,7 @@ func TestRedisRoomChangedReachesPeerEdge(t *testing.T) {
 	}
 
 	watch := b.Watch()
-	if err := a.RemoveMember(f.room, "mac"); err != nil {
+	if err := a.RemoveNode(f.room, "mac"); err != nil {
 		t.Fatal(err)
 	}
 	if got := recvKick(t, macNode); got != ErrMemberRevoke.Error() {
@@ -440,11 +440,11 @@ func TestRedisBusIgnoresOwnEvents(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gen := a.Generation()
-	if _, err := a.AddMember(f.room, newKey(t), "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, newKey(t), "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	// b's change is published after a's, so a handles it after its own echo.
-	if _, err := b.SetNote(f.room, "gpu", "hi"); err != nil {
+	if _, err := b.SetNodeNote(f.room, "gpu", "hi"); err != nil {
 		t.Fatal(err)
 	}
 	fencePubSub(t, b, a)
@@ -461,7 +461,7 @@ func TestRedisReconnectKicksOlderLease(t *testing.T) {
 	f := newRedisFleet(t)
 	b, c := f.edge(t, "b"), f.edge(t, "c")
 	key := newKey(t)
-	if _, err := b.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := b.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	stale := connectLeased(t, b, key)
@@ -505,7 +505,7 @@ func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
 	f := newRedisFleet(t)
 	b := f.edge(t, "b")
 	key := newKey(t)
-	if _, err := b.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := b.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	stale := connectLeased(t, b, key)
@@ -557,7 +557,7 @@ func TestRedisRoomChangedPublishedOnceByStore(t *testing.T) {
 	room, _, _ := f.st.Room(f.room)
 
 	gen := a.Generation()
-	if _, err := a.AddMember(f.room, newKey(t), "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, newKey(t), "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	if got := a.Generation(); got != gen+1 {
@@ -621,7 +621,7 @@ func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
 	f.mr.Close()
 	waitFor(t, "b loses its subscription", func() bool { return b.Generation() > gen })
 	room.Rev++
-	room.Members[0].Note = "changed while b was not subscribed"
+	room.Devices[0].Name = "changed-while-b-was-not-subscribed"
 	raw, _ := json.Marshal(room)
 	f.mr.Set(roomKey, string(raw))
 	f.mr.HSet("tunn:rooms", f.room, strconv.FormatUint(room.Rev, 10))
@@ -651,7 +651,7 @@ func TestRedisOutageNeverRefusesANode(t *testing.T) {
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
 	key := newKey(t)
-	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectLeased(t, a, key)
@@ -876,10 +876,10 @@ func storeBehindProxy(t *testing.T, pooled int) (mr *miniredis.Miniredis, p *bla
 func timedLookup(t *testing.T, st *store.Cache, key string) (store.Room, bool, error, time.Duration) {
 	t.Helper()
 	start := time.Now()
-	r, _, ok, err := st.Lookup(key)
+	res, ok, err := st.Lookup(key)
 	took := time.Since(start)
 	t.Logf("Lookup after %v: ok %v, %v", took.Round(time.Millisecond), ok, err)
-	return r, ok, err, took
+	return res.Room, ok, err, took
 }
 
 // Regression (prod, 2026-11-27): a blip that leaves two of an edge's
@@ -956,7 +956,7 @@ func TestRedisLastSeenOnDisconnect(t *testing.T) {
 	a := f.edge(t, "a")
 	b := f.edge(t, "b")
 	gpu := newKey(t)
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 

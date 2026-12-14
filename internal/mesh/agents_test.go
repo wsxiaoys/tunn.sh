@@ -39,7 +39,7 @@ func TestLocalDirectoryAgentsParity(t *testing.T) {
 	}
 	m := New(st)
 	nodeKey := newKey(t)
-	if _, err := m.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := m.AddNode(room.ID, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -107,7 +107,7 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 	edgeB := f.edge(t, "edge-b")
 
 	nodeKey := newKey(t)
-	if _, err := edgeA.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := edgeA.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -208,7 +208,7 @@ func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
 	edgeB := f.edge(t, "edge-b")
 
 	nodeKey := newKey(t)
-	if _, err := edgeA.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := edgeA.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	rkey := redisNodeAgentsKey(nodeKey)
@@ -262,7 +262,7 @@ func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
 	// TypeAgents. put() must clear the older-epoch agents key, and refreshes out
 	// to t=40s must not keep it alive.
 	nodeKey2 := newKey(t)
-	if _, err := edgeA.AddMember(f.room, nodeKey2, "gpu2", store.Access{Node: true}); err != nil {
+	if _, err := edgeA.AddNode(f.room, nodeKey2, "gpu2"); err != nil {
 		t.Fatal(err)
 	}
 	rkey2 := redisNodeAgentsKey(nodeKey2)
@@ -307,7 +307,7 @@ func TestRedisAgentsNoResurrectionAfterRemove(t *testing.T) {
 	f := newRedisFleet(t)
 	edgeA := f.edge(t, "edge-a")
 	nodeKey := newKey(t)
-	if _, err := edgeA.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := edgeA.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	rkey := redisNodeAgentsKey(nodeKey)

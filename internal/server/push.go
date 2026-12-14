@@ -28,12 +28,12 @@ var pushEnvs = map[string]bool{
 // and `ssh tunn.sh push live ...`. Only paired app keys (KindApp) may manage
 // their push endpoint record.
 func (s *Server) cmdPush(sess ssh.Session, args []string) int {
-	room, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
 	}
-	if !ok || mem.Kind != store.KindApp {
+	if !ok || !res.IsApp() {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: push is only available to paired app keys")
 		return 1
 	}
@@ -44,18 +44,18 @@ func (s *Server) cmdPush(sess ssh.Session, args []string) int {
 
 	switch args[0] {
 	case "register":
-		return s.cmdPushRegister(sess, room.ID, mem, args[1:])
+		return s.cmdPushRegister(sess, res.Room.ID, *res.Device, args[1:])
 	case "unregister":
-		return s.cmdPushUnregister(sess, room.ID, mem, args[1:])
+		return s.cmdPushUnregister(sess, res.Room.ID, *res.Device, args[1:])
 	case "live":
-		return s.cmdPushLive(sess, room.ID, mem, args[1:])
+		return s.cmdPushLive(sess, res.Room.ID, *res.Device, args[1:])
 	default:
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
 	}
 }
 
-func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Member, args []string) int {
+func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, dev store.Device, args []string) int {
 	fs := flag.NewFlagSet("push register", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var platform, env, rawToken string
@@ -80,7 +80,7 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Memb
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
 		return 1
 	}
-	fp := mem.Fingerprint()
+	fp := dev.Fingerprint()
 	ep := store.PushEndpoint{
 		FP:        fp,
 		RoomID:    roomID,
@@ -112,7 +112,7 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Memb
 	return 0
 }
 
-func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, mem store.Member, args []string) int {
+func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, dev store.Device, args []string) int {
 	if len(args) != 0 {
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
@@ -122,7 +122,7 @@ func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, mem store.Me
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
 		return 1
 	}
-	fp := mem.Fingerprint()
+	fp := dev.Fingerprint()
 	if err := reg.DeletePushEndpoint(fp); err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
@@ -133,7 +133,7 @@ func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, mem store.Me
 	return 0
 }
 
-func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, args []string) int {
+func (s *Server) cmdPushLive(sess ssh.Session, roomID string, dev store.Device, args []string) int {
 	fs := flag.NewFlagSet("push live", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var (
@@ -187,7 +187,7 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 		return 2
 	}
 
-	fp := mem.Fingerprint()
+	fp := dev.Fingerprint()
 
 	if !enabled {
 		if rawStartToken != "" || rawUpdateToken != "" || clearUpdateToken || armedSet {
