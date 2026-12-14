@@ -361,31 +361,39 @@ void main() {
         MaterialApp(
           home: TerminalFileViewer(
             sftp: null,
-            path: '/repo/main.dart',
-            displayPath: 'main.dart',
-            name: 'main.dart',
-            subtitle: '/repo',
+            file: const TerminalFileViewerTarget(
+              path: '/repo/main.dart',
+              displayPath: 'main.dart',
+              name: 'main.dart',
+              subtitle: '/repo',
+            ),
             palette: palette,
             brightness: Brightness.dark,
-            initialText: 'void main() {}\n',
-            initialComments: const <TerminalInlineComment>[
-              TerminalInlineComment(
-                id: 'comment-1',
-                kind: TerminalInlineCommentKind.line,
-                targetLabel: 'main.dart:L1',
-                anchor: 'main.dart:L1',
-                lineNumber: 1,
-                snippet: 'void main() {}',
-                comment: 'Add args',
-              ),
-            ],
-            initialCommentsTrayOpen: true,
-            onBack: () {},
-            onInsert: (_) {},
-            onSendComments: (prompt, count) {
-              lastPrompt = prompt;
-              return true;
-            },
+            initialSnapshot: const TerminalFileViewerSnapshot(
+              cachedText: 'void main() {}\n',
+              comments: <TerminalInlineComment>[
+                TerminalInlineComment(
+                  id: 'comment-1',
+                  kind: TerminalInlineCommentKind.line,
+                  targetLabel: 'main.dart:L1',
+                  anchor: 'main.dart:L1',
+                  lineNumber: 1,
+                  snippet: 'void main() {}',
+                  comment: 'Add args',
+                ),
+              ],
+            ),
+            actions: TerminalFileViewerActions(
+              onBack: () {},
+              onInsert: (_) {},
+            ),
+            comments: TerminalFileViewerCommentsConfig(
+              initialTrayOpen: true,
+              onSendComments: (prompt, count) {
+                lastPrompt = prompt;
+                return true;
+              },
+            ),
           ),
         ),
       );

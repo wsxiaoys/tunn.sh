@@ -68,14 +68,20 @@ void main() {
           MaterialApp(
             home: TerminalFileViewer(
               sftp: null,
-              path: '/repo/lib/main.dart',
-              name: 'main.dart',
-              subtitle: '~/repo/lib',
+              file: const TerminalFileViewerTarget(
+                path: '/repo/lib/main.dart',
+                name: 'main.dart',
+                subtitle: '~/repo/lib',
+              ),
               palette: palette,
               brightness: Brightness.dark,
-              initialText: source,
-              onBack: () {},
-              onInsert: (_) {},
+              initialSnapshot: const TerminalFileViewerSnapshot(
+                cachedText: source,
+              ),
+              actions: TerminalFileViewerActions(
+                onBack: () {},
+                onInsert: (_) {},
+              ),
             ),
           ),
         );
@@ -146,14 +152,18 @@ void main() {
           MaterialApp(
             home: TerminalFileViewer(
               sftp: null,
-              path: '/repo/lib/large.dart',
-              name: 'large.dart',
-              subtitle: '~/repo/lib',
+              file: const TerminalFileViewerTarget(
+                path: '/repo/lib/large.dart',
+                name: 'large.dart',
+                subtitle: '~/repo/lib',
+              ),
               palette: palette,
               brightness: Brightness.light,
-              initialText: source,
-              onBack: () {},
-              onInsert: (_) {},
+              initialSnapshot: TerminalFileViewerSnapshot(cachedText: source),
+              actions: TerminalFileViewerActions(
+                onBack: () {},
+                onInsert: (_) {},
+              ),
             ),
           ),
         );

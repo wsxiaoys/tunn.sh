@@ -138,32 +138,38 @@ void main() {
       final deps = TerminalTabActionDeps(
         cwdTracker: cwdTracker,
         switchTracker: switchTracker,
-        isConnected: () => true,
-        isDisposed: () => false,
-        getAux: () => fakeAux,
-        getStatusEpoch: () => 1,
-        getMuxer: () => 'herdr',
-        isCtrlDegraded: () => false,
-        isUsingSnapshotTabs: () => false,
-        getLiveTabs: () => liveTabs,
-        getMutableTabs: () => optimisticSnapshotTabs ?? liveTabs,
-        getEffectiveTabs: () => liveTabs,
-        getActiveTab: activeTab,
-        findTab: findTab,
-        setLiveTabs: (next) => liveTabs = next,
-        setOptimisticSnapshotTabs: (next) => optimisticSnapshotTabs = next,
-        getExpectedBlockedTabId: () => expectedBlockedTabId,
-        setExpectedBlockedTabId: (id) => expectedBlockedTabId = id,
-        applyState: (state, {required bool applyTabs}) {
-          appliedStates.add((state, applyTabs));
-          if (applyTabs) {
-            liveTabs = state.tabs;
-          }
-        },
-        onCancelTabSwitch: () => switchTracker.clear(notify: true),
-        onReconcileTabs: () {},
-        onNotifyStatus: () => notifyCount += 1,
-        emitEvent: (kind, fields) => emittedEvents.add((kind, fields)),
+        session: TerminalTabActionSession(
+          isConnected: () => true,
+          isDisposed: () => false,
+          getAux: () => fakeAux,
+          getStatusEpoch: () => 1,
+          getMuxer: () => 'herdr',
+          isCtrlDegraded: () => false,
+        ),
+        tabs: TerminalTabActionTabs(
+          isUsingSnapshotTabs: () => false,
+          getLiveTabs: () => liveTabs,
+          getMutableTabs: () => optimisticSnapshotTabs ?? liveTabs,
+          getEffectiveTabs: () => liveTabs,
+          getActiveTab: activeTab,
+          findTab: findTab,
+          setLiveTabs: (next) => liveTabs = next,
+          setOptimisticSnapshotTabs: (next) => optimisticSnapshotTabs = next,
+          getExpectedBlockedTabId: () => expectedBlockedTabId,
+          setExpectedBlockedTabId: (id) => expectedBlockedTabId = id,
+        ),
+        hooks: TerminalTabActionHooks(
+          applyState: (state, {required bool applyTabs}) {
+            appliedStates.add((state, applyTabs));
+            if (applyTabs) {
+              liveTabs = state.tabs;
+            }
+          },
+          onCancelTabSwitch: () => switchTracker.clear(notify: true),
+          onReconcileTabs: () {},
+          onNotifyStatus: () => notifyCount += 1,
+          emitEvent: (kind, fields) => emittedEvents.add((kind, fields)),
+        ),
       );
 
       final runner = TerminalTabActionRunner(deps: deps);

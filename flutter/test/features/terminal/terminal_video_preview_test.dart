@@ -218,17 +218,25 @@ void main() {
           home: Scaffold(
             body: TerminalFileViewer(
               sftp: sftp,
-              path: path,
-              name: name,
-              subtitle: '~',
+              file: TerminalFileViewerTarget(
+                path: path,
+                name: name,
+                subtitle: '~',
+              ),
               palette: AppPalette.catppuccin,
               brightness: Brightness.dark,
-              onBack: () {},
-              onInsert: (_) {},
-              onMinimize: onMinimize,
-              initialVideoPath: initialVideoPath,
-              initialSize: initialSize,
-              videoPlayerBuilder: _fakeVideoPlayer,
+              actions: TerminalFileViewerActions(
+                onBack: () {},
+                onInsert: (_) {},
+                onMinimize: onMinimize,
+                videoPlayerBuilder: _fakeVideoPlayer,
+              ),
+              initialSnapshot: initialVideoPath == null && initialSize == 0
+                  ? null
+                  : TerminalFileViewerSnapshot(
+                      cachedVideoPath: initialVideoPath,
+                      cachedSize: initialSize,
+                    ),
             ),
           ),
         ),

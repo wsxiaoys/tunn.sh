@@ -635,13 +635,17 @@ void main() {
             home: Scaffold(
               body: TerminalFileViewer(
                 sftp: hangingSftp,
-                path: '/home/dev/README.md',
-                name: 'README.md',
-                subtitle: '~',
+                file: const TerminalFileViewerTarget(
+                  path: '/home/dev/README.md',
+                  name: 'README.md',
+                  subtitle: '~',
+                ),
                 palette: AppPalette.tunn,
                 brightness: Brightness.dark,
-                onBack: () {},
-                onInsert: (_) {},
+                actions: TerminalFileViewerActions(
+                  onBack: () {},
+                  onInsert: (_) {},
+                ),
                 linkReconnecting: true,
               ),
             ),

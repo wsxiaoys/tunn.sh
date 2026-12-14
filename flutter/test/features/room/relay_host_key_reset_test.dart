@@ -182,13 +182,15 @@ void main() {
           hasOpenWork: () => ws.sessions.isNotEmpty,
           palette: AppPalette.catppuccin,
           entries: const [],
-          onMarkRead: (_) {},
-          onMarkUnread: (_) {},
-          onMarkAllRead: () {},
-          onOpenItem: (_) {},
-          onOpenRoomTab: () {},
-          onOpenAppearance: () {},
-          onDisconnect: () {},
+          actions: InboxPageActions(
+            onMarkRead: (_) {},
+            onMarkUnread: (_) {},
+            onMarkAllRead: () {},
+            onOpenItem: (_) {},
+            onOpenRoomTab: () {},
+            onOpenAppearance: () {},
+            onDisconnect: () {},
+          ),
         ),
       );
     }

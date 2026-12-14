@@ -81,13 +81,14 @@ Future<void> _pumpViewer(
       home: Scaffold(
         body: TerminalFileViewer(
           sftp: sftp,
-          path: path,
-          name: name,
-          subtitle: '/f',
+          file: TerminalFileViewerTarget(
+            path: path,
+            name: name,
+            subtitle: '/f',
+          ),
           palette: AppPalette.catppuccin,
           brightness: Brightness.dark,
-          onBack: () {},
-          onInsert: (_) {},
+          actions: TerminalFileViewerActions(onBack: () {}, onInsert: (_) {}),
         ),
       ),
     ),
