@@ -173,9 +173,10 @@ type pinger struct {
 	udpTransport
 	// waiter signals a route's goroutine when the node's direct PunchPing
 	// arrives on the shared socket, before the relay's PunchResp returns.
-	waiter punchWaiter
-	srflx6 *proto.Candidate
-	logMu  sync.Mutex
+	waiter          punchWaiter
+	srflx6          *proto.Candidate
+	logMu           sync.Mutex
+	dialCandidateFn func(ctx context.Context, tg dialTarget, detail string) (*liveDiag, error)
 }
 
 func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {

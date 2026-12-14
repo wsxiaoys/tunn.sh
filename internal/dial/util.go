@@ -299,25 +299,6 @@ func wanPunchCandidates(cands []proto.Candidate) []proto.Candidate {
 	return dedupeCandidates(out)
 }
 
-// wanCandidates returns all WAN-routable candidates: srflx (v4 & v6) plus
-// remote public-unicast host candidates, deduplicated by (Host, Port) with
-// srflx preferred over host when both share the same endpoint.
-func wanCandidates(cands []proto.Candidate) []proto.Candidate {
-	local := netiface.List()
-	var out []proto.Candidate
-	for _, c := range cands {
-		if c.Type == "srflx" {
-			out = append(out, c)
-		}
-	}
-	for _, c := range cands {
-		if isPublicWANHost(local, c) {
-			out = append(out, c)
-		}
-	}
-	return dedupeCandidates(out)
-}
-
 // dedupeCandidates removes duplicate (Host, Port) entries while preserving
 // input order, normalizing valid IP literals (e.g. unmapping 4-in-6 forms).
 func dedupeCandidates(cands []proto.Candidate) []proto.Candidate {
