@@ -25,7 +25,6 @@ import (
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/store"
 
 	"github.com/alicebob/miniredis/v2"
 )
@@ -210,7 +209,7 @@ func (m *directMesh) setupRoom(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.roomID = room.ID
-	if _, err := m.holder.Mesh.AddMember(room.ID, strings.TrimSpace(string(nodePub)), "gpu", store.Access{Node: true}); err != nil {
+	if _, err := m.holder.Mesh.AddNode(room.ID, strings.TrimSpace(string(nodePub)), "gpu"); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -41,10 +41,10 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 	reg := m.Store.(store.PushRegistry)
 
 	nodeKey := newKey(t)
-	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := m.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	app, err := m.Store.AddDevice(f.room, newKey(t), "iphone")
+	app, err := m.Store.AddDevice(f.room, newKey(t), "iphone", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 
 	// A second node connecting now receives LiveCounts == true in TypeWelcome.
 	nodeKey2 := newKey(t)
-	if _, err := m.AddMember(f.room, nodeKey2, "cpu", store.Access{Node: true}); err != nil {
+	if _, err := m.AddNode(f.room, nodeKey2, "cpu"); err != nil {
 		t.Fatal(err)
 	}
 	fn2 := connectNode(t, m, nodeKey2)
@@ -151,10 +151,10 @@ func TestRoomAgentCountsAggregationReportedAndScheduleOnDisconnect(t *testing.T)
 	m.SetLiveObserver(spy)
 
 	node1Key, node2Key := newKey(t), newKey(t)
-	if _, err := m.AddMember(f.room, node1Key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := m.AddNode(f.room, node1Key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.AddMember(f.room, node2Key, "cpu", store.Access{Node: true}); err != nil {
+	if _, err := m.AddNode(f.room, node2Key, "cpu"); err != nil {
 		t.Fatal(err)
 	}
 	fn1 := connectNode(t, m, node1Key)
@@ -256,21 +256,21 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 	regA := edgeA.Store.(store.PushRegistry)
 
 	nodeKey := newKey(t)
-	if _, err := edgeA.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := edgeA.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	app, err := edgeA.AddDevice(f.room, newKey(t), "iphone-multi")
+	app, err := edgeA.AddDevice(f.room, newKey(t), "iphone-multi", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Wait until edgeB's cache sees both members before connecting the node on edgeB.
-	waitFor(t, "edgeB sees room members", func() bool {
+	// Wait until edgeB's cache sees both entries before connecting the node on edgeB.
+	waitFor(t, "edgeB sees room entries", func() bool {
 		r, ok, _ := edgeB.Store.Room(f.room)
 		if !ok {
 			return false
 		}
-		_, hasNode := r.MemberByKey(nodeKey)
-		_, hasApp := r.MemberByKey(app.Key)
+		_, hasNode := r.NodeByKey(nodeKey)
+		_, hasApp := r.DeviceByKey(app.Key)
 		return hasNode && hasApp
 	})
 
@@ -346,7 +346,7 @@ func TestRoomAgentCountsNoUint8Wraparound(t *testing.T) {
 	const perNodeWorking = proto.MaxAgentsPerNode // 32; 9 * 32 = 288 > 255
 	for i := 0; i < numNodes; i++ {
 		k := newKey(t)
-		if _, err := m.AddMember(f.room, k, fmt.Sprintf("node-%d", i), store.Access{Node: true}); err != nil {
+		if _, err := m.AddNode(f.room, k, fmt.Sprintf("node-%d", i)); err != nil {
 			t.Fatal(err)
 		}
 		fn := connectNode(t, m, k)

@@ -10,27 +10,41 @@ import (
 
 // Allowed reports whether caller may open an inner session (SSH, or a web
 // terminal for devices) on target.
-func Allowed(caller, target store.Member) bool {
-	return caller.Kind != "" || (caller.Node && caller.Key != target.Key)
+func Allowed(dev *store.Device, nd *store.Node, target store.Node) bool {
+	return dev != nil || (nd != nil && nd.Key != target.Key)
 }
 
 // CallerKeys returns the keys allowed to open an inner SSH session on
-// target: every member m with Allowed(m, target).
-func CallerKeys(r store.Room, target store.Member) []string {
+// target: every device key and every other node key in r, deduplicated.
+func CallerKeys(r store.Room, target store.Node) []string {
 	var keys []string
-	for _, m := range r.Members {
-		if Allowed(m, target) {
-			keys = append(keys, m.Key)
+	seen := make(map[string]struct{}, len(r.Devices)+len(r.Nodes))
+	for i := range r.Devices {
+		d := &r.Devices[i]
+		if Allowed(d, nil, target) {
+			if _, dup := seen[d.Key]; !dup {
+				seen[d.Key] = struct{}{}
+				keys = append(keys, d.Key)
+			}
+		}
+	}
+	for i := range r.Nodes {
+		n := &r.Nodes[i]
+		if Allowed(nil, n, target) {
+			if _, dup := seen[n.Key]; !dup {
+				seen[n.Key] = struct{}{}
+				keys = append(keys, n.Key)
+			}
 		}
 	}
 	return keys
 }
 
 // Reachable lists the room's nodes caller may reach, by name.
-func Reachable(r store.Room, caller store.Member) []store.Member {
-	var out []store.Member
-	for _, n := range r.Nodes() {
-		if Allowed(caller, n) {
+func Reachable(r store.Room, caller store.LookupResult) []store.Node {
+	var out []store.Node
+	for _, n := range r.Nodes {
+		if Allowed(caller.Device, caller.Node, n) {
 			out = append(out, n)
 		}
 	}
@@ -65,7 +79,7 @@ func ParseTarget(host string) (name string, err error) {
 // is not a node of the room: an unambiguous prefix relation with a node name
 // (either one prefixes the other), else a node name within a small edit
 // distance. ok is false when nothing is close enough to be a plausible typo.
-func nodeSuggestion(name string, nodes []store.Member) (string, bool) {
+func nodeSuggestion(name string, nodes []store.Node) (string, bool) {
 	var pref string
 	npref := 0
 	for _, n := range nodes {
@@ -117,24 +131,25 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 	if err != nil {
 		return nil, err
 	}
-	room, caller, ok, err := m.Store.Lookup(callerKey)
+	res, ok, err := m.Store.Lookup(callerKey)
 	if err != nil {
 		return nil, unreadable(err)
 	}
 	if !ok {
 		return nil, ErrDenied
 	}
-	target, ok := room.Member(name)
-	if !ok || !target.Node {
-		if caller.Kind != "" {
-			if cand, ok := nodeSuggestion(name, room.Nodes()); ok {
+	room := res.Room
+	target, ok := room.Node(name)
+	if !ok {
+		if res.IsDevice() {
+			if cand, ok := nodeSuggestion(name, room.Nodes); ok {
 				return nil, fmt.Errorf("%w %q (did you mean %q?)", ErrUnknownNode, name, cand)
 			}
 			return nil, fmt.Errorf("%w %q (run 'ssh tunn.sh info' to list nodes)", ErrUnknownNode, name)
 		}
 		return nil, ErrDenied // don't reveal names a node can't reach
 	}
-	if !Allowed(caller, target) {
+	if !Allowed(res.Device, res.Node, target) {
 		return nil, ErrDenied
 	}
 	t := &Target{host: host, room: room.ID, key: target.Key, caller: callerKey}

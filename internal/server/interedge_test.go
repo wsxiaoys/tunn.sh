@@ -13,7 +13,6 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 // freeEdgeAddr is a loopback HOST:PORT nothing listens on.
@@ -111,7 +110,7 @@ func TestInterEdgeTwoServers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Mesh.AddMember(room.ID, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.Mesh.AddNode(room.ID, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectFakeNode(t, a, gpu)
@@ -169,7 +168,7 @@ func TestNoEdgeAddrNoListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Mesh.AddMember(room.ID, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room.ID, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectFakeNode(t, s, gpu)

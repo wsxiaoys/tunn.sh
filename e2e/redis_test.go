@@ -109,16 +109,16 @@ func TestRedisTwoServers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, me, ok, _ := st.Lookup(strings.Join(strings.Fields(string(pub))[:2], " "))
+	me, ok, _ := st.Lookup(strings.Join(strings.Fields(string(pub))[:2], " "))
 	if !ok {
 		t.Fatal("admin key not in redis")
 	}
 	run(t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", filepath.Join(dir, "other"))
 	other, _ := os.ReadFile(filepath.Join(dir, "other.pub"))
-	if _, err := st.AddMember(roomID, string(other), "other", store.Access{Kind: store.KindSSH}); err != nil {
+	if _, err := st.AddDevice(roomID, string(other), "other", store.KindSSH); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.RemoveMember(roomID, me.Name); err != nil {
+	if _, err := st.RemoveDevice(roomID, me.Name()); err != nil {
 		t.Fatal(err)
 	}
 	for i, port := range ports {

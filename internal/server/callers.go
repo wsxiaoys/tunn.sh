@@ -138,14 +138,14 @@ func (c *callerSessions) recheck(roomID string) {
 	var unread error
 	kept := 0
 	for caller, sessions := range byCaller {
-		r, mem, ok, err := c.st.Lookup(caller)
+		res, ok, err := c.st.Lookup(caller)
 		if err != nil {
 			unread = err
 			kept += len(sessions)
 			continue
 		}
 		for _, s := range sessions {
-			if !admits(r, mem, ok, rooms[s], s.node) {
+			if !admits(res, ok, rooms[s], s.node) {
 				s.end(rooms[s])
 			}
 		}
@@ -169,11 +169,11 @@ func (c *callerSessions) closed(room string, s *callerSession) {
 	if s.ended.Load() {
 		return // the re-check or the sweep recorded it
 	}
-	r, mem, ok, err := c.st.Lookup(s.caller)
+	res, ok, err := c.st.Lookup(s.caller)
 	if err != nil {
 		return // an outage is no answer about the caller
 	}
-	if admits(r, mem, ok, room, s.node) {
+	if admits(res, ok, room, s.node) {
 		return // not a revocation
 	}
 	s.log(room)
@@ -182,10 +182,10 @@ func (c *callerSessions) closed(room string, s *callerSession) {
 // admits is the predicate handleDirectTCPIP's grant applied (Mesh.Resolve),
 // on the caller's Lookup: the caller is still a member of room (a paired
 // device included), and Allowed still holds for it on the node.
-func admits(r store.Room, caller store.Member, ok bool, room, nodeKey string) bool {
-	if !ok || r.ID != room {
+func admits(res store.LookupResult, ok bool, room, nodeKey string) bool {
+	if !ok || res.Room.ID != room {
 		return false
 	}
-	node, ok := r.MemberByKey(nodeKey)
-	return ok && node.Node && mesh.Allowed(caller, node)
+	node, ok := res.Room.NodeByKey(nodeKey)
+	return ok && mesh.Allowed(res.Device, res.Node, node)
 }

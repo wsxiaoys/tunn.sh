@@ -513,11 +513,11 @@ func (c *LiveCoordinator) flush(roomID string) {
 	nowActive := agg.active() > 0
 	keepFPs := map[string]bool{}
 
-	for _, mem := range room.Members {
-		if mem.Kind != store.KindApp {
+	for _, dev := range room.Devices {
+		if dev.Kind != store.KindApp {
 			continue
 		}
-		fp := mem.Fingerprint()
+		fp := dev.Fingerprint()
 		if fp == "" {
 			continue
 		}

@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 // cand is a candidate shorthand.
@@ -204,7 +203,7 @@ func TestMeshPickRelays(t *testing.T) {
 	connectHelloIP(t, f.m, f.gpu, relayHello(40002), "203.0.113.9")
 
 	norelay := newKey(t)
-	if _, err := f.m.AddMember(f.room, norelay, "norelay", store.Access{Node: true}); err != nil {
+	if _, err := f.m.AddNode(f.room, norelay, "norelay"); err != nil {
 		t.Fatal(err)
 	}
 	connectHelloIP(t, f.m, norelay, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
@@ -212,7 +211,7 @@ func TestMeshPickRelays(t *testing.T) {
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.8", Port: 40004}}}, "")
 
 	relayKey := newKey(t)
-	if _, err := f.m.AddMember(f.room, relayKey, "relay", store.Access{Node: true}); err != nil {
+	if _, err := f.m.AddNode(f.room, relayKey, "relay"); err != nil {
 		t.Fatal(err)
 	}
 	connectHelloIP(t, f.m, relayKey, relayHello(40003), "203.0.113.9")

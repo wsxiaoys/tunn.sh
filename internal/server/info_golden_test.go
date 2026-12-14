@@ -310,17 +310,17 @@ func TestRoomInfoGolden(t *testing.T) {
 
 	// Verify marshalInfoJSONWithAgents produces the exact wire JSON for
 	// full_online_and_offline_nodes and empty_nodes_list.
-	dev := store.Member{Name: "dev", Key: devKey, Access: store.Access{Kind: store.KindSSH}}
+	dev := store.Device{Name: "dev", Key: devKey, Kind: store.KindSSH}
 	_, otherFP := syntheticSSHKey(t, 0x40)
 	since := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
 
 	fullRoom := store.Room{
-		ID: "calm-otter-42",
-		Members: []store.Member{
-			dev,
-			{Name: "workstation-a", Key: "k-ws", Access: store.Access{Node: true}, Note: "primary dev box"},
-			{Name: "build-box", Key: "k-build", Access: store.Access{Node: true}},
-			{Name: "legacy-box", Key: "k-legacy", Access: store.Access{Node: true}, Note: "plain shell"},
+		ID:      "calm-otter-42",
+		Devices: []store.Device{dev},
+		Nodes: []store.Node{
+			{Name: "build-box", Key: "k-build"},
+			{Name: "legacy-box", Key: "k-legacy", Note: "plain shell"},
+			{Name: "workstation-a", Key: "k-ws", Note: "primary dev box"},
 		},
 	}
 	const wsSHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -369,7 +369,8 @@ func TestRoomInfoGolden(t *testing.T) {
 			Keys: map[string]string{dev.Fingerprint(): "c3RhbGUtZGVr"},
 		},
 	}
-	fullWire, err := marshalInfoJSONWithAgents(fullRoom, dev, fullOnline, fullBlobs, served)
+	fullMe := store.LookupResult{Room: fullRoom, Device: &dev}
+	fullWire, err := marshalInfoJSONWithAgents(fullRoom, fullMe, fullOnline, fullBlobs, served)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents(full): %v", err)
 	}
@@ -377,9 +378,10 @@ func TestRoomInfoGolden(t *testing.T) {
 
 	emptyRoom := store.Room{
 		ID:      "calm-otter-42",
-		Members: []store.Member{dev},
+		Devices: []store.Device{dev},
 	}
-	emptyWire, err := marshalInfoJSONWithAgents(emptyRoom, dev, nil, nil, served)
+	emptyMe := store.LookupResult{Room: emptyRoom, Device: &dev}
+	emptyWire, err := marshalInfoJSONWithAgents(emptyRoom, emptyMe, nil, nil, served)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents(empty): %v", err)
 	}

@@ -57,7 +57,7 @@ func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
 	if watch {
 		return s.watchInfo(sess, key)
 	}
-	room, mem, ok, err := s.Mesh.Store.Lookup(key)
+	res, ok, err := s.Mesh.Store.Lookup(key)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
@@ -66,11 +66,11 @@ func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
 	}
-	online := s.Mesh.Online(room.ID)
+	online := s.Mesh.Online(res.Room.ID)
 	if jsonOut {
-		return s.writeInfoJSON(sess, room, mem, online)
+		return s.writeInfoJSON(sess, res.Room, res, online)
 	}
-	s.writeInfo(sess, room, mem, online)
+	s.writeInfo(sess, res.Room, res, online)
 	return 0
 }
 
@@ -79,7 +79,7 @@ func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
 // infoWatchCoalesce) or infoWatchTick fires and the rendered JSON changed.
 func (s *Server) watchInfo(sess ssh.Session, key string) int {
 	ch := s.Mesh.Watch()
-	room, mem, ok, err := s.Mesh.Store.Lookup(key)
+	res, ok, err := s.Mesh.Store.Lookup(key)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
@@ -88,8 +88,8 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
 	}
-	online := s.Mesh.Online(room.ID)
-	line, err := s.marshalInfoJSON(room, mem, online)
+	online := s.Mesh.Online(res.Room.ID)
+	line, err := s.marshalInfoJSON(res.Room, res, online)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
@@ -119,15 +119,15 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 		case <-ticker.C:
 		}
 		ch = s.Mesh.Watch()
-		room, mem, ok, err := s.Mesh.Store.Lookup(key)
+		res, ok, err := s.Mesh.Store.Lookup(key)
 		if err != nil {
 			continue
 		}
 		if !ok {
 			return 0
 		}
-		online := s.Mesh.Online(room.ID)
-		line, err := s.marshalInfoJSON(room, mem, online)
+		online := s.Mesh.Online(res.Room.ID)
+		line, err := s.marshalInfoJSON(res.Room, res, online)
 		if err != nil {
 			continue
 		}
@@ -210,7 +210,7 @@ func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBl
 }
 
 // marshalInfoJSON builds and marshals one infoOutput JSON line.
-func (s *Server) marshalInfoJSON(room store.Room, me store.Member, online []mesh.NodeInfo) ([]byte, error) {
+func (s *Server) marshalInfoJSON(room store.Room, me store.LookupResult, online []mesh.NodeInfo) ([]byte, error) {
 	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online), s.servedClientSum)
 }
 
@@ -231,7 +231,7 @@ func trimBlobForCaller(b *proto.AgentsBlob, fp string) *proto.AgentsBlob {
 	}
 }
 
-func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, served func(platform string) string) ([]byte, error) {
+func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, served func(platform string) string) ([]byte, error) {
 	if served == nil {
 		served = func(string) string { return "" }
 	}
@@ -241,7 +241,7 @@ func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.N
 	}
 	callerFP := me.Fingerprint()
 	nodes := mesh.Reachable(room, me)
-	out := infoOutput{Room: room.ID, Self: me.Name, Nodes: make([]infoNode, 0, len(nodes))}
+	out := infoOutput{Room: room.ID, Self: me.Name(), Nodes: make([]infoNode, 0, len(nodes))}
 	for _, m := range nodes {
 		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note)}
 		if node, ok := on[m.Key]; ok {
@@ -268,7 +268,7 @@ func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.N
 // writeInfoJSON prints the reachable nodes as one JSON object on stdout, the
 // structured twin of writeInfo. The note is the full normalized note, never
 // truncated.
-func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) int {
+func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.LookupResult, online []mesh.NodeInfo) int {
 	b, err := s.marshalInfoJSON(room, me, online)
 	if err != nil {
 		fmt.Fprintf(w, "tunn.sh: %v\n", err)
@@ -282,7 +282,7 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 // can reach — its name, OS/arch and the login command, its note, and then
 // a blank line before the next node. A note that does not fit the inline
 // column wraps in full under its node.
-func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) {
+func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, online []mesh.NodeInfo) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -300,22 +300,22 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		}
 	}
 	if len(nodes) == 0 {
-		if me.Kind != "" {
-			fmt.Fprintf(w, "room %s · you are %s\n\n", room.ID, me.Name)
+		if me.IsDevice() {
+			fmt.Fprintf(w, "room %s · you are %s\n\n", room.ID, me.Name())
 			fmt.Fprintln(w, "no nodes yet: press i in `ssh "+jump+"` for an invite code, or add a key there,")
 			fmt.Fprintln(w, "then run `ssh "+jump+" connect | sh` on the machine")
 		} else {
-			fmt.Fprintf(w, "room %s · you are %s · nodes you can reach\n\n", room.ID, me.Name)
+			fmt.Fprintf(w, "room %s · you are %s · nodes you can reach\n\n", room.ID, me.Name())
 			fmt.Fprintln(w, "none")
 		}
 		return
 	}
 	// The online/total count makes the header a one-glance health summary of
 	// the whole room; it is omitted only when there is no node to count.
-	if me.Kind != "" {
-		fmt.Fprintf(w, "room %s · you are %s (%d/%d online)\n\n", room.ID, me.Name, onCount, len(nodes))
+	if me.IsDevice() {
+		fmt.Fprintf(w, "room %s · you are %s (%d/%d online)\n\n", room.ID, me.Name(), onCount, len(nodes))
 	} else {
-		fmt.Fprintf(w, "room %s · you are %s · nodes you can reach (%d/%d online)\n\n", room.ID, me.Name, onCount, len(nodes))
+		fmt.Fprintf(w, "room %s · you are %s · nodes you can reach (%d/%d online)\n\n", room.ID, me.Name(), onCount, len(nodes))
 	}
 	nameW, statusW, netW, buildW := 0, 0, 0, 0
 	maxNote := 0

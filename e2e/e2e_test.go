@@ -267,15 +267,37 @@ Host *
 	}
 
 	strip := func(k string) string { f := strings.Fields(k); return f[0] + " " + f[1] }
+	entries := edit([]member{
+		{Name: "admin", Key: strip(m.pub["admin"]), Kind: "ssh"},
+		{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
+		{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Note: "gpu: training"},
+		{Name: "node-auto", Key: strip(m.pub["auto"]), Node: true},
+		{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Kind: "app"},
+	})
+	type diskDevice struct {
+		Name string `json:"name"`
+		Key  string `json:"key"`
+		Kind string `json:"kind"`
+	}
+	type diskNode struct {
+		Name string `json:"name"`
+		Key  string `json:"key"`
+		Note string `json:"note,omitempty"`
+	}
+	var devices []diskDevice
+	var nodes []diskNode
+	for _, e := range entries {
+		if e.Kind != "" {
+			devices = append(devices, diskDevice{Name: e.Name, Key: e.Key, Kind: e.Kind})
+		}
+		if e.Node {
+			nodes = append(nodes, diskNode{Name: e.Name, Key: e.Key, Note: e.Note})
+		}
+	}
 	room := map[string]any{
-		"id": "test-room-01",
-		"members": edit([]member{
-			{Name: "admin", Key: strip(m.pub["admin"]), Kind: "ssh"},
-			{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
-			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Note: "gpu: training"},
-			{Name: "node-auto", Key: strip(m.pub["auto"]), Node: true},
-			{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Kind: "app"},
-		}),
+		"id":      "test-room-01",
+		"devices": devices,
+		"nodes":   nodes,
 	}
 	b, _ := json.Marshal(room)
 	data := filepath.Join(m.dir, "data")

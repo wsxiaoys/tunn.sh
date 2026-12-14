@@ -206,14 +206,29 @@ func (m *mesh) roomNode(t *testing.T, pub string) member {
 			return false
 		}
 		var room struct {
-			Members []member `json:"members"`
+			Devices []struct {
+				Name string `json:"name"`
+				Key  string `json:"key"`
+				Kind string `json:"kind"`
+			} `json:"devices"`
+			Nodes []struct {
+				Name string `json:"name"`
+				Key  string `json:"key"`
+				Note string `json:"note,omitempty"`
+			} `json:"nodes"`
 		}
 		if json.Unmarshal(b, &room) != nil {
 			return false
 		}
-		for _, mem := range room.Members {
-			if mem.Key == key && mem.Node {
-				found = mem
+		for _, nd := range room.Nodes {
+			if nd.Key == key {
+				found = member{Name: nd.Name, Key: nd.Key, Note: nd.Note, Node: true}
+				for _, d := range room.Devices {
+					if d.Key == key {
+						found.Kind = d.Kind
+						break
+					}
+				}
 				return true
 			}
 		}

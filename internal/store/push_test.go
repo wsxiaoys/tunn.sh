@@ -20,11 +20,11 @@ func TestRedisPushEndpointRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 	appKey := newKey(t)
-	mem, err := s.AddDevice(room.ID, appKey, "iphone")
+	dev, err := s.AddDevice(room.ID, appKey, "iphone", KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp := mem.Fingerprint()
+	fp := dev.Fingerprint()
 	if fp == "" {
 		t.Fatal("app member fingerprint is empty")
 	}
@@ -130,11 +130,11 @@ func TestRedisRemoveMemberCleansUpPushEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mem, err := s.AddDevice(room.ID, newKey(t), "iphone")
+	dev, err := s.AddDevice(room.ID, newKey(t), "iphone", KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp := mem.Fingerprint()
+	fp := dev.Fingerprint()
 	if err := reg.PutPushEndpoint(PushEndpoint{
 		FP:        fp,
 		RoomID:    room.ID,
@@ -147,14 +147,14 @@ func TestRedisRemoveMemberCleansUpPushEndpoint(t *testing.T) {
 	}
 	rawKey := "tunn:push:" + fp
 	if !mr.Exists(rawKey) {
-		t.Fatalf("expected %q to exist before RemoveMember", rawKey)
+		t.Fatalf("expected %q to exist before RemoveDevice", rawKey)
 	}
 
-	if _, err := s.RemoveMember(room.ID, mem.Name); err != nil {
-		t.Fatalf("RemoveMember: %v", err)
+	if _, err := s.RemoveDevice(room.ID, dev.Name); err != nil {
+		t.Fatalf("RemoveDevice: %v", err)
 	}
 	if mr.Exists(rawKey) {
-		t.Fatalf("key %q still exists after RemoveMember of app", rawKey)
+		t.Fatalf("key %q still exists after RemoveDevice of app", rawKey)
 	}
 }
 
@@ -168,16 +168,16 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app1, err := s.AddDevice(room.ID, newKey(t), "iphone")
+	app1, err := s.AddDevice(room.ID, newKey(t), "iphone", KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	app2, err := s.AddDevice(room.ID, newKey(t), "ipad")
+	app2, err := s.AddDevice(room.ID, newKey(t), "ipad", KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mem := range []Member{app1, app2} {
-		fp := mem.Fingerprint()
+	for _, dev := range []Device{app1, app2} {
+		fp := dev.Fingerprint()
 		if err := reg.PutPushEndpoint(PushEndpoint{
 			FP:        fp,
 			RoomID:    room.ID,
@@ -188,7 +188,7 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := claimer.ClaimLiveStart(fp, "start-"+mem.Name, time.Minute); err != nil || !ok {
+		if ok, err := claimer.ClaimLiveStart(fp, "start-"+dev.Name, time.Minute); err != nil || !ok {
 			t.Fatalf("ClaimLiveStart(%s) = (%v, %v)", fp, ok, err)
 		}
 		if !mr.Exists(redisPushKey(fp)) || !mr.Exists(redisLiveStartKey(fp)) {
@@ -199,8 +199,8 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 	if _, err := s.CloseRoom(room.ID); err != nil {
 		t.Fatalf("CloseRoom: %v", err)
 	}
-	for _, mem := range []Member{app1, app2} {
-		fp := mem.Fingerprint()
+	for _, dev := range []Device{app1, app2} {
+		fp := dev.Fingerprint()
 		if mr.Exists(redisPushKey(fp)) {
 			t.Fatalf("key %q still exists after CloseRoom", redisPushKey(fp))
 		}

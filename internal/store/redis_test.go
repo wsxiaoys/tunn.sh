@@ -57,33 +57,34 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, m, _, _ := s.Lookup(admin)
-	if r.ID != room.ID || m.Kind != KindSSH || m.Node || m.Name != "workstation-a" {
-		t.Fatalf("creator: %+v", m)
+	res, ok, _ := s.Lookup(admin)
+	if !ok || res.Room.ID != room.ID || !res.IsDevice() || res.Device.Kind != KindSSH || res.IsNode() || res.Name() != "workstation-a" {
+		t.Fatalf("creator: %+v", res)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("second CreateRoom: %v", err)
 	}
-	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", nodeOnly); err != nil {
+	if _, err := s.AddNode(room.ID, box+" me@box-1", "box-1"); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
 		room, key, name string
-		a               Access
 		want            error
 	}{
-		{room.ID, box, "other", nodeOnly, ErrKeyTaken},
-		{room.ID, newKey(t), "box-1", nodeOnly, ErrNameTaken},
-		{room.ID, newKey(t), "Bad Name", nodeOnly, ErrBadName},
-		{room.ID, newKey(t), "trailing-", nodeOnly, ErrBadName},
-		{room.ID, newKey(t), "x", Access{}, ErrNoAccess},
-		{"no-such-room", newKey(t), "x", nodeOnly, ErrNoRoom},
+		{room.ID, box, "other", ErrKeyTaken},
+		{room.ID, newKey(t), "box-1", ErrNameTaken},
+		{room.ID, newKey(t), "Bad Name", ErrBadName},
+		{room.ID, newKey(t), "trailing-", ErrBadName},
+		{"no-such-room", newKey(t), "x", ErrNoRoom},
 	} {
-		if _, err := s.AddMember(c.room, c.key, c.name, c.a); !errors.Is(err, c.want) {
-			t.Errorf("AddMember(%s): %v, want %v", c.name, err, c.want)
+		if _, err := s.AddNode(c.room, c.key, c.name); !errors.Is(err, c.want) {
+			t.Errorf("AddNode(%s): %v, want %v", c.name, err, c.want)
 		}
 	}
-	if _, err := s.AddMember(room.ID, "not a key", "y", nodeOnly); err == nil {
+	if _, err := s.AddDevice(room.ID, newKey(t), "x", ""); !errors.Is(err, ErrNoAccess) {
+		t.Errorf("AddDevice(empty kind): %v, want %v", err, ErrNoAccess)
+	}
+	if _, err := s.AddNode(room.ID, "not a key", "y"); err == nil {
 		t.Error("invalid key accepted")
 	}
 
@@ -102,21 +103,21 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	}
 
 	s2 := openRedis(t, mr)
-	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || m.Kind != "" {
-		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
+	res, ok, _ = s2.Lookup(box)
+	if !ok || res.Room.ID != room.ID || res.Name() != "box-1" || !res.IsNode() || res.IsDevice() {
+		t.Fatalf("reload lookup: %v %+v", ok, res)
 	}
 
-	if _, err := s2.RemoveMember(room.ID, "workstation-a"); !errors.Is(err, ErrLastDevice) {
+	if _, err := s2.RemoveDevice(room.ID, "workstation-a"); !errors.Is(err, ErrLastDevice) {
 		t.Fatalf("removing last device: %v", err)
 	}
-	if _, err := s2.RemoveMember(room.ID, "nope"); !errors.Is(err, ErrNoMember) {
-		t.Fatalf("removing missing member: %v", err)
+	if _, err := s2.RemoveNode(room.ID, "nope"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("removing missing node: %v", err)
 	}
-	if _, err := s2.RemoveMember(room.ID, "box-1"); err != nil {
+	if _, err := s2.RemoveNode(room.ID, "box-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok, _ := s2.Lookup(box); ok {
+	if _, ok, _ := s2.Lookup(box); ok {
 		t.Fatal("revoked key still found")
 	}
 	if mr.Exists("tunn:key:" + box) {
@@ -131,7 +132,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	if keys := mr.Keys(); len(keys) != 0 {
 		t.Fatalf("closed room left keys: %v", keys)
 	}
-	if _, _, ok, _ := s2.Lookup(admin); ok {
+	if _, ok, _ := s2.Lookup(admin); ok {
 		t.Fatal("closed room's key still found")
 	}
 	if _, err := s2.CreateRoom(admin); err != nil { // a freed key can start over
@@ -144,30 +145,30 @@ func TestRedisSetNote(t *testing.T) {
 	mr, s := newRedis(t)
 	room, _ := s.CreateRoom(newKey(t))
 	box := newKey(t)
-	s.AddMember(room.ID, box, "gpu", nodeOnly)
+	s.AddNode(room.ID, box, "gpu")
 
-	m, err := s.SetNote(room.ID, "gpu", "  gpu:   training\n")
-	if err != nil || m.Note != "gpu: training" {
-		t.Fatalf("SetNote: %+v %v", m, err)
+	n, err := s.SetNodeNote(room.ID, "gpu", "  gpu:   training\n")
+	if err != nil || n.Note != "gpu: training" {
+		t.Fatalf("SetNodeNote: %+v %v", n, err)
 	}
-	if _, err := s.SetNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
-		t.Fatalf("missing member: %v", err)
+	if _, err := s.SetNodeNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing node: %v", err)
 	}
-	if _, err := s.SetNote("no-such-room", "gpu", "x"); !errors.Is(err, ErrNoRoom) {
+	if _, err := s.SetNodeNote("no-such-room", "gpu", "x"); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("missing room: %v", err)
 	}
-	if _, m, ok, _ := openRedis(t, mr).Lookup(box); !ok || m.Note != "gpu: training" {
-		t.Fatalf("reloaded note: %+v", m)
+	if res, ok, _ := openRedis(t, mr).Lookup(box); !ok || !res.IsNode() || res.Node.Note != "gpu: training" {
+		t.Fatalf("reloaded note: %+v", res)
 	}
-	m, _ = s.SetNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
-	if got := []rune(m.Note); len(got) != MaxNote {
+	n, _ = s.SetNodeNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
+	if got := []rune(n.Note); len(got) != MaxNote {
 		t.Fatalf("capped note has %d runes", len(got))
 	}
 }
 
-func TestRedisNodes(t *testing.T)        { _, s := newRedis(t); testNodes(t, s) }
-func TestRedisUpdateMember(t *testing.T) { _, s := newRedis(t); testUpdateMember(t, s) }
-func TestRedisDerivedNames(t *testing.T) { _, s := newRedis(t); testDerivedNames(t, s) }
+func TestRedisNodes(t *testing.T)          { _, s := newRedis(t); testNodes(t, s) }
+func TestRedisRenameDualRole(t *testing.T) { _, s := newRedis(t); testRenameDualRole(t, s) }
+func TestRedisDerivedNames(t *testing.T)   { _, s := newRedis(t); testDerivedNames(t, s) }
 
 // store_test.go TestDevices on redis.
 func TestRedisDevices(t *testing.T) {
@@ -175,40 +176,40 @@ func TestRedisDevices(t *testing.T) {
 	mr, s := newRedis(t)
 	room, _ := s.CreateRoom(newKey(t))
 	dk := newKey(t)
-	m, err := s.AddDevice(room.ID, dk, "Chrome macOS")
-	if err != nil || m.Name != "chrome-macos" || m.Kind != KindApp || m.Node || m.Label() != "app" {
-		t.Fatalf("add device: %+v %v", m, err)
+	d, err := s.AddDevice(room.ID, dk, "Chrome macOS", KindApp)
+	if err != nil || d.Name != "chrome-macos" || d.Kind != KindApp || d.Label() != "app" {
+		t.Fatalf("add device: %+v %v", d, err)
 	}
-	if again, err := s.AddDevice(room.ID, dk, "x"); err != nil || again.Name != "chrome-macos" {
+	if again, err := s.AddDevice(room.ID, dk, "x", KindApp); err != nil || again.Name != "chrome-macos" {
 		t.Fatalf("re-add: %+v %v", again, err)
 	}
-	if m2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos"); m2.Name != "chrome-macos-1" {
-		t.Fatalf("second device: %+v", m2)
+	if d2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos", KindApp); d2.Name != "chrome-macos-1" {
+		t.Fatalf("second device: %+v", d2)
 	}
-	if m, _ := s.AddDevice(room.ID, newKey(t), "!!"); m.Name != "app" {
-		t.Fatalf("unnamed device: %+v", m)
+	if d, _ := s.AddDevice(room.ID, newKey(t), "!!", KindApp); d.Name != "app" {
+		t.Fatalf("unnamed device: %+v", d)
 	}
-	// A key of another room, or a non-device of this one, is taken.
+	// A key of another room, or a non-app device of this one, is taken.
 	other, _ := s.CreateRoom(newKey(t))
-	if _, err := s.AddDevice(other.ID, dk, "x"); !errors.Is(err, ErrKeyTaken) {
+	if _, err := s.AddDevice(other.ID, dk, "x", KindApp); !errors.Is(err, ErrKeyTaken) {
 		t.Fatalf("device of another room: %v", err)
 	}
-	if _, err := s.AddDevice(room.ID, room.Members[0].Key, "x"); !errors.Is(err, ErrKeyTaken) {
-		t.Fatalf("a non-app key as a device: %v", err)
+	if _, err := s.AddDevice(room.ID, room.Devices[0].Key, "x", KindApp); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("a non-app key as an app device: %v", err)
 	}
-	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Kind: KindApp, Node: true}); m.Kind != KindApp || m.Node {
-		t.Fatalf("update: %+v", m)
+	if d, err := s.RenameDevice(room.ID, "chrome-macos", "laptop-chrome"); err != nil || d.Kind != KindApp || d.Name != "laptop-chrome" {
+		t.Fatalf("rename: %+v %v", d, err)
 	}
 	r, _, _ := s.Room(room.ID)
-	if len(r.Devices()) != 4 || len(r.Nodes()) != 0 || len(r.DeviceKeys()) != 4 {
+	if len(r.Devices) != 4 || len(r.Nodes) != 0 || len(r.DeviceKeys()) != 4 {
 		t.Fatalf("room: %+v", r)
 	}
 	s2 := openRedis(t, mr)
 	if len(s2.Warnings()) != 0 {
 		t.Fatalf("warnings: %v", s2.Warnings())
 	}
-	if _, m, ok, _ := s2.Lookup(dk); !ok || m.Kind != KindApp || m.Name != "laptop-chrome" {
-		t.Fatalf("reloaded: %+v", m)
+	if res, ok, _ := s2.Lookup(dk); !ok || !res.IsApp() || res.Name() != "laptop-chrome" {
+		t.Fatalf("reloaded: %+v", res)
 	}
 }
 
@@ -221,7 +222,7 @@ func TestRedisUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	mr.Close()
-	if _, _, ok, err := s.Lookup(admin); ok || !errors.Is(err, ErrUnavailable) {
+	if _, ok, err := s.Lookup(admin); ok || !errors.Is(err, ErrUnavailable) {
 		t.Errorf("Lookup with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
 	}
 	if _, ok, err := s.Room(room.ID); ok || !errors.Is(err, ErrUnavailable) {
@@ -371,82 +372,85 @@ func TestConnectRedisSilentConns(t *testing.T) {
 	}
 }
 
-func TestRedisUpdateMemberPushEndpointCleanup(t *testing.T) {
+func TestRedisRenameDevicePushEndpointPreserved(t *testing.T) {
 	t.Parallel()
+	mr, s := newRedis(t)
+	reg := s.(PushRegistry)
+	claimer := s.(LiveStartClaimer)
 
-	setupAppWithPush := func(t *testing.T) (*miniredis.Miniredis, Store, PushRegistry, Room, Member, string) {
-		t.Helper()
-		mr, s := newRedis(t)
-		reg := s.(PushRegistry)
-		claimer := s.(LiveStartClaimer)
-
-		room, err := s.CreateRoom(newKey(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		mem, err := s.AddDevice(room.ID, newKey(t), "iphone")
-		if err != nil {
-			t.Fatal(err)
-		}
-		fp := mem.Fingerprint()
-		if err := reg.PutPushEndpoint(PushEndpoint{
-			FP: fp, RoomID: room.ID, Platform: "ios", Env: "prod",
-			Token: "deadbeef", UpdatedAt: time.Now().UTC(),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if ok, err := claimer.ClaimLiveStart(fp, "start-tok", time.Minute); err != nil || !ok {
-			t.Fatalf("ClaimLiveStart = (%v, %v)", ok, err)
-		}
-		return mr, s, reg, room, mem, fp
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := s.AddDevice(room.ID, newKey(t), "iphone", KindApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := dev.Fingerprint()
+	if err := reg.PutPushEndpoint(PushEndpoint{
+		FP: fp, RoomID: room.ID, Platform: "ios", Env: "prod",
+		Token: "deadbeef", UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := claimer.ClaimLiveStart(fp, "start-tok", time.Minute); err != nil || !ok {
+		t.Fatalf("ClaimLiveStart = (%v, %v)", ok, err)
 	}
 
-	t.Run("rename preserving KindApp keeps push endpoint", func(t *testing.T) {
-		t.Parallel()
-		mr, s, reg, room, mem, fp := setupAppWithPush(t)
+	updated, err := s.RenameDevice(room.ID, dev.Name, "iphone-renamed")
+	if err != nil {
+		t.Fatalf("RenameDevice: %v", err)
+	}
+	if updated.Kind != KindApp || updated.Name != "iphone-renamed" {
+		t.Fatalf("updated = %+v, want KindApp iphone-renamed", updated)
+	}
+	if !mr.Exists(redisPushKey(fp)) || !mr.Exists(redisLiveStartKey(fp)) {
+		t.Fatal("rename of KindApp device removed push/live-start keys")
+	}
+	if _, ok, err := reg.GetPushEndpoint(fp); err != nil || !ok {
+		t.Fatalf("GetPushEndpoint after rename = (%v, %v), want (true, nil)", ok, err)
+	}
+}
 
-		updated, err := s.UpdateMember(room.ID, mem.Name, "iphone-renamed", Access{Kind: KindApp})
-		if err != nil {
-			t.Fatalf("UpdateMember rename: %v", err)
-		}
-		if updated.Kind != KindApp || updated.Name != "iphone-renamed" {
-			t.Fatalf("updated = %+v, want KindApp iphone-renamed", updated)
-		}
-		if !mr.Exists(redisPushKey(fp)) || !mr.Exists(redisLiveStartKey(fp)) {
-			t.Fatal("rename of KindApp member removed push/live-start keys")
-		}
-		if _, ok, err := reg.GetPushEndpoint(fp); err != nil || !ok {
-			t.Fatalf("GetPushEndpoint after rename = (%v, %v), want (true, nil)", ok, err)
-		}
-	})
+// Dual-presence key index on Redis: tunn:key:<key> remains set until the key
+// is removed from both Devices and Nodes.
+func TestRedisDualPresenceKeyIndex(t *testing.T) {
+	t.Parallel()
+	mr, s := newRedis(t)
+	admin, dual := newKey(t), newKey(t)
+	room, err := s.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDevice(room.ID, dual, "workstation", KindSSH); err != nil {
+		t.Fatalf("AddDevice: %v", err)
+	}
+	if _, err := s.AddNode(room.ID, dual, ""); err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+	res, ok, err := s.Lookup(dual)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() {
+		t.Fatalf("Lookup(dual) = (%+v, %v, %v)", res, ok, err)
+	}
 
-	for _, tc := range []struct {
-		name   string
-		access Access
-	}{
-		{name: "KindApp to KindSSH", access: Access{Kind: KindSSH}},
-		{name: "KindApp to node-only", access: Access{Node: true}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			mr, s, reg, room, mem, fp := setupAppWithPush(t)
+	if _, err := s.RemoveDevice(room.ID, "workstation"); err != nil {
+		t.Fatalf("RemoveDevice: %v", err)
+	}
+	res, ok, err = s.Lookup(dual)
+	if err != nil || !ok || res.IsDevice() || !res.IsNode() {
+		t.Fatalf("Lookup after RemoveDevice = (%+v, %v, %v)", res, ok, err)
+	}
+	if id, err := mr.Get(redisKeyKey(dual)); err != nil || id != room.ID {
+		t.Fatalf("tunn:key after RemoveDevice = (%q, %v), want %q", id, err, room.ID)
+	}
 
-			updated, err := s.UpdateMember(room.ID, mem.Name, mem.Name, tc.access)
-			if err != nil {
-				t.Fatalf("UpdateMember(%+v): %v", tc.access, err)
-			}
-			if updated.Kind == KindApp {
-				t.Fatalf("updated.Kind = %q, expected non-app", updated.Kind)
-			}
-			if mr.Exists(redisPushKey(fp)) {
-				t.Fatalf("%s still exists after UpdateMember", redisPushKey(fp))
-			}
-			if mr.Exists(redisLiveStartKey(fp)) {
-				t.Fatalf("%s still exists after UpdateMember", redisLiveStartKey(fp))
-			}
-			if _, ok, err := reg.GetPushEndpoint(fp); err != nil || ok {
-				t.Fatalf("GetPushEndpoint after retype = (%v, %v), want (false, nil)", ok, err)
-			}
-		})
+	if _, err := s.RemoveNode(room.ID, "workstation"); err != nil {
+		t.Fatalf("RemoveNode: %v", err)
+	}
+	if _, ok, err := s.Lookup(dual); err != nil || ok {
+		t.Fatalf("Lookup after RemoveNode = (%v, %v), want (false, nil)", ok, err)
+	}
+	if mr.Exists(redisKeyKey(dual)) {
+		t.Fatal("tunn:key still exists after removal from both lists")
 	}
 }

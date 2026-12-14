@@ -20,30 +20,36 @@ func TestRedisTwoInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok, _ := b.Lookup(admin); !ok || r.ID != room.ID || m.Kind == "" {
-		t.Fatalf("B lookup of A's room: %v %+v %+v", ok, r, m)
+	if res, ok, _ := b.Lookup(admin); !ok || res.Room.ID != room.ID || !res.IsDevice() {
+		t.Fatalf("B lookup of A's room: %v %+v", ok, res)
 	}
 	if _, err := b.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("B CreateRoom with A's key: %v", err)
 	}
 
 	box := newKey(t)
-	if _, err := a.AddMember(room.ID, box, "gpu", nodeOnly); err != nil {
+	if _, err := a.AddNode(room.ID, box, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok, _ := b.Lookup(box); !ok || r.ID != room.ID || m.Name != "gpu" {
-		t.Fatalf("B lookup of A's member: %v %+v", ok, m)
+	if res, ok, _ := b.Lookup(box); !ok || res.Room.ID != room.ID || res.Name() != "gpu" {
+		t.Fatalf("B lookup of A's node: %v %+v", ok, res)
 	}
-	if _, err := b.UpdateMember(room.ID, "gpu", "gpu-1", Access{Kind: KindSSH, Node: true}); err != nil {
+	if _, err := b.AddDevice(room.ID, box, "", KindSSH); err != nil {
 		t.Fatal(err)
 	}
-	if _, m, _, _ := a.Lookup(box); m.Name != "gpu-1" || m.Kind != KindSSH || !m.Node {
-		t.Fatalf("A sees B's update: %+v", m)
-	}
-	if _, err := a.RemoveMember(room.ID, "gpu-1"); err != nil {
+	if _, err := b.UpdateNode(room.ID, "gpu", "gpu-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok, _ := b.Lookup(box); ok {
+	if res, _, _ := a.Lookup(box); res.Name() != "gpu-1" || !res.IsDevice() || res.Device.Kind != KindSSH || !res.IsNode() {
+		t.Fatalf("A sees B's update: %+v", res)
+	}
+	if _, err := a.RemoveDevice(room.ID, "gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.RemoveNode(room.ID, "gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := b.Lookup(box); ok {
 		t.Fatal("B still finds the key A revoked")
 	}
 }
@@ -84,8 +90,8 @@ func TestRedisConcurrentCreateSameKey(t *testing.T) {
 	if got := len(mr.Keys()); got != 3 { // one room + one key index + tunn:rooms
 		t.Fatalf("redis holds %d keys: %v", got, mr.Keys())
 	}
-	if r, _, ok, _ := b.Lookup(key); !ok || r.ID != won[0].ID {
-		t.Fatalf("lookup: %v %+v", ok, r)
+	if res, ok, _ := b.Lookup(key); !ok || res.Room.ID != won[0].ID {
+		t.Fatalf("lookup: %v %+v", ok, res)
 	}
 }
 
@@ -102,8 +108,8 @@ func TestRedisConcurrentAddSameKey(t *testing.T) {
 		key := newKey(t)
 		var wg sync.WaitGroup
 		var e1, e2 error
-		wg.Go(func() { _, e1 = a.AddMember(r1.ID, key, "", nodeOnly) })
-		wg.Go(func() { _, e2 = b.AddMember(r2.ID, key, "", nodeOnly) })
+		wg.Go(func() { _, e1 = a.AddNode(r1.ID, key, "") })
+		wg.Go(func() { _, e2 = b.AddNode(r2.ID, key, "") })
 		wg.Wait()
 		if (e1 == nil) == (e2 == nil) {
 			t.Fatalf("round %d: both or neither added: %v / %v", round, e1, e2)
@@ -115,8 +121,8 @@ func TestRedisConcurrentAddSameKey(t *testing.T) {
 		}
 		x, _, _ := a.Room(r1.ID)
 		y, _, _ := a.Room(r2.ID)
-		_, in1 := x.MemberByKey(key)
-		_, in2 := y.MemberByKey(key)
+		in1 := x.HasKey(key)
+		in2 := y.HasKey(key)
 		if in1 == in2 {
 			t.Fatalf("round %d: key in room1=%v room2=%v", round, in1, in2)
 		}
@@ -139,25 +145,25 @@ func TestRedisConcurrentAddNoLostUpdate(t *testing.T) {
 			s = b
 		}
 		key := newKey(t)
-		wg.Go(func() { _, errs[i] = s.AddMember(room.ID, key, fmt.Sprintf("n%d", i), nodeOnly) })
+		wg.Go(func() { _, errs[i] = s.AddNode(room.ID, key, fmt.Sprintf("n%d", i)) })
 	}
 	wg.Wait()
 	for i, err := range errs {
 		if err != nil {
-			t.Fatalf("AddMember %d: %v", i, err)
+			t.Fatalf("AddNode %d: %v", i, err)
 		}
 	}
 	r, _, _ := b.Room(room.ID)
-	if got := len(r.Nodes()); got != n {
+	if got := len(r.Nodes); got != n {
 		t.Fatalf("room has %d nodes, want %d", got, n)
 	}
 	// One revision per change, however many retries the races cost.
 	if r.Rev != room.Rev+n {
 		t.Fatalf("rev = %d, want %d", r.Rev, room.Rev+n)
 	}
-	for _, m := range r.Nodes() {
-		if id, _ := mr.Get("tunn:key:" + m.Key); id != room.ID {
-			t.Fatalf("%s indexed to %q", m.Name, id)
+	for _, nd := range r.Nodes {
+		if id, _ := mr.Get("tunn:key:" + nd.Key); id != room.ID {
+			t.Fatalf("%s indexed to %q", nd.Name, id)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package tui
 import (
 	"sort"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
@@ -10,6 +11,13 @@ import (
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/store"
 )
+
+// entry is one selectable row: a node (Node true) and/or a device (Kind != "").
+type entry struct {
+	Name, Key, Note, Kind string
+	Node                  bool
+	Added                 time.Time
+}
 
 func (m *Model) moveCursor(d int) {
 	m.cursor = min(max(m.cursor+d, 0), max(m.rowCount()-1, 0))
@@ -28,28 +36,50 @@ func (m *Model) clearFilter() {
 	m.filterIn.Reset()
 }
 
-func memberByKey(r store.Room, key string) (store.Member, bool) {
-	for _, mem := range r.Members {
-		if mem.Key == key {
-			return mem, true
-		}
+func lookup(r store.Room, key string) (entry, bool) {
+	d, hasDev := r.DeviceByKey(key)
+	n, hasNode := r.NodeByKey(key)
+	if !hasDev && !hasNode {
+		return entry{}, false
 	}
-	return store.Member{}, false
+	var e entry
+	if hasDev {
+		e = entry{Name: d.Name, Key: d.Key, Kind: d.Kind, Added: d.Added}
+	}
+	if hasNode {
+		if !hasDev {
+			e.Name, e.Key, e.Added = n.Name, n.Key, n.Added
+		}
+		e.Note, e.Node = n.Note, true
+	}
+	return e, true
 }
 
 // nodes lists the room's nodes by name.
 
-func (m Model) nodes() []store.Member { return m.room.Nodes() }
+func (m Model) nodes() []entry {
+	out := make([]entry, 0, len(m.room.Nodes))
+	for _, n := range m.room.Nodes {
+		e := entry{Name: n.Name, Key: n.Key, Note: n.Note, Node: true, Added: n.Added}
+		if d, ok := m.room.DeviceByKey(n.Key); ok {
+			e.Kind = d.Kind
+		}
+		out = append(out, e)
+	}
+	return out
+}
 
 // devices lists the room's devices (yours first): ssh keys (which manage the
 // room) and paired apps (access-only).
 
-func (m Model) devices() []store.Member {
-	var out []store.Member
-	for _, mem := range m.room.Members {
-		if mem.Kind != "" {
-			out = append(out, mem)
+func (m Model) devices() []entry {
+	out := make([]entry, 0, len(m.room.Devices))
+	for _, d := range m.room.Devices {
+		e := entry{Name: d.Name, Key: d.Key, Kind: d.Kind, Added: d.Added}
+		if n, ok := m.room.NodeByKey(d.Key); ok {
+			e.Node, e.Note = true, n.Note
 		}
+		out = append(out, e)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if a, b := out[i].Key == m.selfKey, out[j].Key == m.selfKey; a != b {
@@ -64,11 +94,11 @@ func (m Model) devices() []store.Member {
 
 func (m Model) rowCount() int { return len(m.rows()) }
 
-// rows is the member list of the current tab, narrowed by the active "/"
+// rows is the entry list of the current tab, narrowed by the active "/"
 // filter (the full list when the filter is empty).
 
-func (m Model) rows() []store.Member {
-	var all []store.Member
+func (m Model) rows() []entry {
+	var all []entry
 	switch m.tab {
 	case tabNodes:
 		all = m.nodes()
@@ -78,55 +108,55 @@ func (m Model) rows() []store.Member {
 	if m.query == "" {
 		return all
 	}
-	out := make([]store.Member, 0, len(all))
-	for _, mem := range all {
-		if m.matches(mem) {
-			out = append(out, mem)
+	out := make([]entry, 0, len(all))
+	for _, e := range all {
+		if m.matches(e) {
+			out = append(out, e)
 		}
 	}
 	return out
 }
 
-// matches reports whether mem passes the "/" filter: its name or note, plus
+// matches reports whether e passes the "/" filter: its name or note, plus
 // the OS on an online node, or the device type on the devices tab.
 
-func (m Model) matches(mem store.Member) bool {
+func (m Model) matches(e entry) bool {
 	q := strings.ToLower(m.query)
-	if strings.Contains(strings.ToLower(mem.Name), q) || strings.Contains(strings.ToLower(mem.Note), q) {
+	if strings.Contains(strings.ToLower(e.Name), q) || strings.Contains(strings.ToLower(e.Note), q) {
 		return true
 	}
 	switch m.tab {
 	case tabNodes:
-		if n, on := m.onlineNode(mem); on {
+		if n, on := m.onlineNode(e); on {
 			return strings.Contains(strings.ToLower(n.Platform), q)
 		}
 	case tabDevices:
-		return strings.Contains(mem.Kind, q)
+		return strings.Contains(e.Kind, q)
 	}
 	return false
 }
 
-func (m Model) selected() (store.Member, bool) {
+func (m Model) selected() (entry, bool) {
 	rows := m.rows()
 	if len(rows) == 0 {
-		return store.Member{}, false
+		return entry{}, false
 	}
 	return rows[min(m.cursor, len(rows)-1)], true
 }
 
 // jumpCmd is the E2EE command reaching a node, or "" for non-nodes.
 
-func (m Model) jumpCmd(mem store.Member) string {
-	if !mem.Node {
+func (m Model) jumpCmd(e entry) string {
+	if !e.Node {
 		return ""
 	}
-	return mesh.JumpCmd(mem.Name)
+	return mesh.JumpCmd(e.Name)
 }
 
 // online reports a node's live tunnel, if any.
 
-func (m Model) onlineNode(mem store.Member) (mesh.NodeInfo, bool) {
-	n, ok := m.online[mem.Key]
+func (m Model) onlineNode(e entry) (mesh.NodeInfo, bool) {
+	n, ok := m.online[e.Key]
 	return n, ok
 }
 

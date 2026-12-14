@@ -16,7 +16,6 @@ import (
 
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/store"
 	"tunn.sh/internal/stun"
 )
 
@@ -230,8 +229,8 @@ func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read node pub %s: %w", cfg.Name, err)
 	}
-	if _, err := cfg.Relay.Current().Mesh.AddMember(cfg.RoomID, string(trimBytes(nodePub)), cfg.Name, store.Access{Node: true}); err != nil {
-		return nil, fmt.Errorf("AddMember %s: %w", cfg.Name, err)
+	if _, err := cfg.Relay.Current().Mesh.AddNode(cfg.RoomID, string(trimBytes(nodePub)), cfg.Name); err != nil {
+		return nil, fmt.Errorf("AddNode %s: %w", cfg.Name, err)
 	}
 
 	nodeSSHConf := filepath.Join(nodeDir, "node-ssh-config")

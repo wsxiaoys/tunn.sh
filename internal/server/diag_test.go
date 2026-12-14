@@ -13,7 +13,6 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 // memPipe is a one-way, blocking, in-memory byte pipe: a Read waits until a
@@ -116,7 +115,7 @@ func diagFixture(t *testing.T, streams []string) (*Server, string, ssh.PublicKey
 	t.Helper()
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
@@ -181,7 +180,7 @@ func TestCmdDiagErrors(t *testing.T) {
 		t.Fatal("diag of a node without StreamDiag succeeded")
 	}
 
-	if _, err := s.Mesh.AddMember(room, testKey(t), "cpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, testKey(t), "cpu"); err != nil {
 		t.Fatal(err)
 	}
 	if code := s.cmdDiag(caller, []string{"cpu"}); code == 0 {

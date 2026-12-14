@@ -56,8 +56,8 @@ func TestTwoServersShareLiveMesh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok, _ := b.Mesh.Store.Lookup(admin); !ok || r.ID != room.ID || m.Kind == "" {
-		t.Fatalf("B lookup admin: %v %+v %+v", ok, r, m)
+	if res, ok, _ := b.Mesh.Store.Lookup(admin); !ok || res.Room.ID != room.ID || !res.IsDevice() {
+		t.Fatalf("B lookup admin: %v %+v", ok, res)
 	}
 	link := a.Pair.Create(room.ID, pair.KindDevice)
 	defer link.Cancel()
@@ -75,8 +75,8 @@ func TestTwoServersShareLiveMesh(t *testing.T) {
 
 	changed := b.Mesh.Watch()
 	if err := link.Approve(func(c pair.Claim) (string, error) {
-		m, err := a.Mesh.AddDevice(room.ID, c.Key, c.Label)
-		return m.Name, err
+		d, err := a.Mesh.AddDevice(room.ID, c.Key, c.Label, store.KindApp)
+		return d.Name, err
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -93,8 +93,8 @@ func TestTwoServersShareLiveMesh(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("claim on B did not resolve")
 	}
-	if r, m, ok, _ := b.Mesh.Store.Lookup(browser); !ok || r.ID != room.ID || m.Name == "" {
-		t.Fatalf("B lookup browser: %v %+v %+v", ok, r, m)
+	if res, ok, _ := b.Mesh.Store.Lookup(browser); !ok || res.Room.ID != room.ID || res.Name() == "" {
+		t.Fatalf("B lookup browser: %v %+v", ok, res)
 	}
 }
 

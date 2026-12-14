@@ -355,19 +355,19 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 
 // spliceCheck is the holding edge's re-check of a splice.
 func (m *Mesh) spliceCheck(o interedge.Open) (n *Node, name, result string) {
-	room, caller, ok, err := m.Store.Lookup(o.Caller)
+	res, ok, err := m.Store.Lookup(o.Caller)
 	if err != nil {
 		slog.Warn("inter-edge splice check failed", "err", err)
 		return nil, "?", interedge.ResultUnavailable
 	}
-	if !ok || room.ID != o.Room {
+	if !ok || res.Room.ID != o.Room {
 		return nil, "?", interedge.ResultDenied
 	}
-	target, ok := room.MemberByKey(o.Target)
-	if !ok || !target.Node || !Allowed(caller, target) {
+	target, ok := res.Room.NodeByKey(o.Target)
+	if !ok || !Allowed(res.Device, res.Node, target) {
 		return nil, "?", interedge.ResultDenied
 	}
-	if n = m.node(room.ID, target.Key); n == nil {
+	if n = m.node(res.Room.ID, target.Key); n == nil {
 		return nil, target.Name, interedge.ResultOffline
 	}
 	if !n.Serves(o.Kind) {

@@ -85,11 +85,11 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 	picked := pickRelays(peers, callerKey, targetKey, an, max)
 	var out []RelayPeer
 	for _, p := range picked {
-		mem, ok := room.MemberByKey(p.Key)
-		if !ok || !mem.Node {
+		nd, ok := room.NodeByKey(p.Key)
+		if !ok {
 			continue // revoked while the pick ran
 		}
-		out = append(out, RelayPeer{Name: mem.Name, Key: p.Key, HostKey: p.HostKey, Candidates: p.Candidates})
+		out = append(out, RelayPeer{Name: nd.Name, Key: p.Key, HostKey: p.HostKey, Candidates: p.Candidates})
 	}
 	return out
 }

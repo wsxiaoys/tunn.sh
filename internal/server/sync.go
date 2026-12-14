@@ -21,7 +21,7 @@ import (
 //
 // build is "" when the server serves no client for the platform.
 func (s *Server) cmdSync(sess ssh.Session, args []string) int {
-	room, _, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
@@ -43,7 +43,7 @@ func (s *Server) cmdSync(sess ssh.Session, args []string) int {
 	if err := json.NewEncoder(sess).Encode(struct {
 		Build string `json:"build"`
 		Skill string `json:"skill"`
-	}{Build: build, Skill: skill.Markdown(room.ID)}); err != nil {
+	}{Build: build, Skill: skill.Markdown(res.Room.ID)}); err != nil {
 		return 1
 	}
 	return 0

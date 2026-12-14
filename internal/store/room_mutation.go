@@ -2,6 +2,7 @@ package store
 
 import (
 	"slices"
+	"sort"
 	"time"
 
 	"tunn.sh/internal/naming"
@@ -10,9 +11,10 @@ import (
 // roomDelta is what a *Room mutation changes outside the room value: the keys
 // to claim in or release from the key index, the paired-app fingerprints whose
 // push endpoints to drop, and whether the room itself changed. changed is
-// false only for an idempotent no-op (an app device re-added), so the shell
-// skips its commit and the revision does not advance; a real change with an
-// otherwise empty delta (SetNote) still sets it true.
+// false only for an idempotent no-op (an app device re-added, or an already
+// enrolled node re-enrolled), so the shell skips its commit and the revision
+// does not advance; a real change with an otherwise empty delta (SetNodeNote)
+// still sets it true.
 type roomDelta struct {
 	claim    []string
 	release  []string
@@ -20,7 +22,33 @@ type roomDelta struct {
 	changed  bool
 }
 
-// newRoom builds a room whose first member is keyLine's key, a KindSSH device
+func sortDevices(ds []Device) {
+	sort.Slice(ds, func(i, j int) bool { return ds[i].Name < ds[j].Name })
+}
+
+func sortNodes(ns []Node) {
+	sort.Slice(ns, func(i, j int) bool { return ns[i].Name < ns[j].Name })
+}
+
+func validateName(name string) error {
+	if !naming.ValidName(name) {
+		return ErrBadName
+	}
+	return nil
+}
+
+// nameTakenByOther reports whether name is used in r by a different key.
+func (r Room) nameTakenByOther(name, exceptKey string) bool {
+	if d, ok := r.Device(name); ok && d.Key != exceptKey {
+		return true
+	}
+	if n, ok := r.Node(name); ok && n.Key != exceptKey {
+		return true
+	}
+	return false
+}
+
+// newRoom builds a room whose first device is keyLine's key, a KindSSH device
 // named after the key's comment (or derived from the key). The caller has
 // already normalized key and checked that no room holds it and that id is free.
 func newRoom(id, key, keyComment string, now time.Time) Room {
@@ -28,169 +56,267 @@ func newRoom(id, key, keyComment string, now time.Time) Room {
 	return Room{
 		ID:      id,
 		Created: now,
-		Members: []Member{{Name: name, Key: key, Access: Access{Kind: KindSSH}, Added: now}},
+		Devices: []Device{{Name: name, Key: key, Kind: KindSSH, Added: now}},
 	}
-}
-
-// addMemberInput is a validated AddMember request.
-type addMemberInput struct {
-	key        string
-	keyComment string
-	name       string // "" derives the name from the key comment
-	access     Access
-}
-
-// prepareAddMember normalizes keyLine and validates name (when given) and
-// access. It is independent of any room, so it runs before the room is loaded.
-func prepareAddMember(keyLine, name string, a Access) (addMemberInput, error) {
-	key, err := NormalizeKey(keyLine)
-	if err != nil {
-		return addMemberInput{}, err
-	}
-	if name != "" && !naming.ValidName(name) {
-		return addMemberInput{}, ErrBadName
-	}
-	a, ok := a.valid()
-	if !ok {
-		return addMemberInput{}, ErrNoAccess
-	}
-	return addMemberInput{key: key, keyComment: KeyComment(keyLine), name: name, access: a}, nil
-}
-
-// addMember adds in's key to r. keyOwner is the id of the room already holding
-// the key ("" if free). An empty name is derived from the key comment and made
-// unique in r.
-func (r *Room) addMember(in addMemberInput, keyOwner string, now time.Time) (Member, roomDelta, error) {
-	if keyOwner != "" {
-		return Member{}, roomDelta{}, ErrKeyTaken
-	}
-	name := in.name
-	if name == "" {
-		name = uniqueName(*r, DeriveName(in.keyComment, in.key, in.access.Node), "")
-	} else if _, taken := r.Member(name); taken {
-		return Member{}, roomDelta{}, ErrNameTaken
-	}
-	m := Member{Name: name, Key: in.key, Access: in.access, Added: now}
-	r.Members = append(r.Members, m)
-	return m, roomDelta{claim: []string{in.key}, changed: true}, nil
 }
 
 // addDeviceInput is a validated AddDevice request.
 type addDeviceInput struct {
-	key  string
-	base string // the name base: the normalized label, or "app"
+	key        string
+	keyComment string
+	name       string // for KindSSH: explicit name or ""; for KindApp: normalized label base
+	kind       string // KindSSH or KindApp
 }
 
-// prepareAddDevice normalizes keyLine and the label into a name base.
-func prepareAddDevice(keyLine, label string) (addDeviceInput, error) {
+// prepareAddDevice normalizes keyLine and validates kind and name.
+func prepareAddDevice(keyLine, name, kind string) (addDeviceInput, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return addDeviceInput{}, err
 	}
-	base := naming.NormalizeName(label)
-	if base == "" {
-		base = "app"
-	}
-	return addDeviceInput{key: key, base: base}, nil
-}
-
-// addDevice adds in's key as an app device of r, named after in.base and made
-// unique. keyOwner is the id of the room already holding the key ("" if free).
-// The key of this room's own app device is returned as is (idempotent no-op).
-func (r *Room) addDevice(in addDeviceInput, keyOwner string, now time.Time) (Member, roomDelta, error) {
-	if keyOwner != "" {
-		if m, ok := r.MemberByKey(in.key); ok && keyOwner == r.ID && m.Kind == KindApp {
-			return m, roomDelta{}, nil
+	switch kind {
+	case KindSSH:
+		if name != "" && !naming.ValidName(name) {
+			return addDeviceInput{}, ErrBadName
 		}
-		return Member{}, roomDelta{}, ErrKeyTaken
-	}
-	m := Member{Name: uniqueName(*r, in.base, ""), Key: in.key, Access: Access{Kind: KindApp}, Added: now}
-	r.Members = append(r.Members, m)
-	return m, roomDelta{claim: []string{in.key}, changed: true}, nil
-}
-
-// updateMemberInput is a validated UpdateMember request.
-type updateMemberInput struct {
-	newName string
-	access  Access
-}
-
-// prepareUpdateMember validates the new name and the new access.
-func prepareUpdateMember(newName string, a Access) (updateMemberInput, error) {
-	if !naming.ValidName(newName) {
-		return updateMemberInput{}, ErrBadName
-	}
-	a, ok := a.valid()
-	if !ok {
-		return updateMemberInput{}, ErrNoAccess
-	}
-	return updateMemberInput{newName: newName, access: a}, nil
-}
-
-// updateMember renames the member called name to in.newName and sets its
-// access. A member that is neither a node nor a device is refused (use
-// removeMember); the room must keep at least one ssh device key.
-func (r *Room) updateMember(name string, in updateMemberInput) (Member, roomDelta, error) {
-	idx, sshDevices := -1, 0
-	for i, m := range r.Members {
-		if m.Name == name {
-			idx = i
-		} else if m.Name == in.newName {
-			return Member{}, roomDelta{}, ErrNameTaken
+		return addDeviceInput{key: key, keyComment: KeyComment(keyLine), name: name, kind: kind}, nil
+	case KindApp:
+		base := naming.NormalizeName(name)
+		if base == "" {
+			base = "app"
 		}
-		if m.Kind == KindSSH {
-			sshDevices++
+		return addDeviceInput{key: key, name: base, kind: kind}, nil
+	default:
+		return addDeviceInput{}, ErrNoAccess
+	}
+}
+
+// addDevice adds in's key as a device of r. keyOwner is the id of the room
+// already holding the key ("" if free). Re-adding this room's own app device
+// is an idempotent no-op. A paired app cannot be added on a key that is
+// already a node of this room (ErrNoAccess); an ssh device may share a key
+// with a node.
+func (r *Room) addDevice(in addDeviceInput, keyOwner string, now time.Time) (Device, roomDelta, error) {
+	if keyOwner != "" && keyOwner != r.ID {
+		return Device{}, roomDelta{}, ErrKeyTaken
+	}
+	if keyOwner == r.ID {
+		if d, ok := r.DeviceByKey(in.key); ok {
+			if in.kind == KindApp && d.Kind == KindApp {
+				return d, roomDelta{}, nil
+			}
+			return Device{}, roomDelta{}, ErrKeyTaken
+		}
+		if in.kind == KindApp {
+			return Device{}, roomDelta{}, ErrNoAccess
+		}
+		// The key is already a node of this room: an ssh device may also hold
+		// a device entry (the dual presence the key index accounts for), so
+		// the add proceeds and claims nothing.
+	}
+
+	var name string
+	if in.kind == KindApp {
+		name = uniqueName(*r, in.name, "")
+	} else {
+		name = in.name
+		if name == "" {
+			if n, ok := r.NodeByKey(in.key); ok {
+				name = n.Name
+			} else {
+				name = uniqueName(*r, DeriveName(in.keyComment, in.key, false), in.key)
+			}
+		} else if r.nameTakenByOther(name, in.key) {
+			return Device{}, roomDelta{}, ErrNameTaken
 		}
 	}
+
+	d := Device{Name: name, Key: in.key, Kind: in.kind, Added: now}
+	r.Devices = append(r.Devices, d)
+	sortDevices(r.Devices)
+
+	var claim []string
+	if keyOwner == "" {
+		claim = []string{in.key}
+	}
+	return d, roomDelta{claim: claim, changed: true}, nil
+}
+
+// renameDevice renames the device called name to newName, and also renames the
+// same key's node entry if present.
+func (r *Room) renameDevice(name, newName string) (Device, roomDelta, error) {
+	idx := slices.IndexFunc(r.Devices, func(d Device) bool { return d.Name == name })
 	if idx < 0 {
-		return Member{}, roomDelta{}, ErrNoMember
+		return Device{}, roomDelta{}, ErrNoMember
 	}
-	old := r.Members[idx]
-	if old.Kind == KindSSH && in.access.Kind != KindSSH && sshDevices == 1 {
-		return Member{}, roomDelta{}, ErrLastDevice
+	d := r.Devices[idx]
+	if r.nameTakenByOther(newName, d.Key) {
+		return Device{}, roomDelta{}, ErrNameTaken
 	}
-	m := old
-	if in.newName != old.Name {
-		m.Name = in.newName
+	d.Name = newName
+	r.Devices[idx] = d
+	sortDevices(r.Devices)
+
+	if nIdx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == d.Key }); nIdx >= 0 {
+		r.Nodes[nIdx].Name = newName
+		sortNodes(r.Nodes)
 	}
-	m.Access = in.access
-	r.Members[idx] = m
-	return m, roomDelta{dropPush: appPushFP(old, m.Kind == KindApp), changed: true}, nil
+	return d, roomDelta{changed: true}, nil
 }
 
-// setNote sets the free-text note of the member called name ("" clears it).
-func (r *Room) setNote(name, note string) (Member, roomDelta, error) {
-	idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Name == name })
-	if idx < 0 {
-		return Member{}, roomDelta{}, ErrNoMember
-	}
-	m := r.Members[idx]
-	m.Note = NormalizeNote(note)
-	r.Members[idx] = m
-	return m, roomDelta{changed: true}, nil
-}
-
-// removeMember revokes the member called name. The last ssh device key cannot
+// removeDevice revokes the device called name. The last ssh device key cannot
 // be removed (close the room instead).
-func (r *Room) removeMember(name string) (Member, roomDelta, error) {
+func (r *Room) removeDevice(name string) (Device, roomDelta, error) {
 	idx, sshDevices := -1, 0
-	for i, m := range r.Members {
-		if m.Name == name {
+	for i, d := range r.Devices {
+		if d.Name == name {
 			idx = i
 		}
-		if m.Kind == KindSSH {
+		if d.Kind == KindSSH {
 			sshDevices++
 		}
 	}
 	if idx < 0 {
-		return Member{}, roomDelta{}, ErrNoMember
+		return Device{}, roomDelta{}, ErrNoMember
 	}
-	m := r.Members[idx]
-	if m.Kind == KindSSH && sshDevices == 1 {
-		return Member{}, roomDelta{}, ErrLastDevice
+	d := r.Devices[idx]
+	if d.Kind == KindSSH && sshDevices == 1 {
+		return Device{}, roomDelta{}, ErrLastDevice
 	}
-	r.Members = slices.Delete(r.Members, idx, idx+1)
-	return m, roomDelta{release: []string{m.Key}, dropPush: appPushFP(m, false), changed: true}, nil
+	r.Devices = slices.Delete(r.Devices, idx, idx+1)
+	var release []string
+	if !r.HasKey(d.Key) {
+		release = []string{d.Key}
+	}
+	return d, roomDelta{release: release, dropPush: appPushFP(d), changed: true}, nil
+}
+
+// addNodeInput is a validated AddNode / EnrollNode request.
+type addNodeInput struct {
+	key        string
+	keyComment string
+	name       string // "" derives the name (or reuses existing device name)
+}
+
+// prepareAddNode normalizes keyLine and validates name when given.
+func prepareAddNode(keyLine, name string) (addNodeInput, error) {
+	key, err := NormalizeKey(keyLine)
+	if err != nil {
+		return addNodeInput{}, err
+	}
+	if name != "" && !naming.ValidName(name) {
+		return addNodeInput{}, ErrBadName
+	}
+	return addNodeInput{key: key, keyComment: KeyComment(keyLine), name: name}, nil
+}
+
+// prepareEnrollNode normalizes keyLine for EnrollNode.
+func prepareEnrollNode(keyLine string) (addNodeInput, error) {
+	key, err := NormalizeKey(keyLine)
+	if err != nil {
+		return addNodeInput{}, err
+	}
+	return addNodeInput{key: key, keyComment: KeyComment(keyLine)}, nil
+}
+
+// addNode adds in's key as a node of r.
+func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, roomDelta, error) {
+	if keyOwner != "" && keyOwner != r.ID {
+		return Node{}, roomDelta{}, ErrKeyTaken
+	}
+	name := in.name
+	if keyOwner == r.ID {
+		if _, ok := r.NodeByKey(in.key); ok {
+			return Node{}, roomDelta{}, ErrKeyTaken
+		}
+		if d, ok := r.DeviceByKey(in.key); ok {
+			if d.Kind == KindApp {
+				return Node{}, roomDelta{}, ErrNoAccess
+			}
+			if name == "" {
+				name = d.Name
+			}
+		}
+	}
+	if name == "" {
+		name = uniqueName(*r, DeriveName(in.keyComment, in.key, true), in.key)
+	} else if r.nameTakenByOther(name, in.key) {
+		return Node{}, roomDelta{}, ErrNameTaken
+	}
+
+	n := Node{Name: name, Key: in.key, Added: now}
+	r.Nodes = append(r.Nodes, n)
+	sortNodes(r.Nodes)
+
+	var claim []string
+	if keyOwner == "" {
+		claim = []string{in.key}
+	}
+	return n, roomDelta{claim: claim, changed: true}, nil
+}
+
+// enrollNode enrolls in's key as a node of r: idempotent no-op if already a
+// node of r, ErrNoAccess if a KindApp device of r, ErrKeyTaken if in another
+// room.
+func (r *Room) enrollNode(in addNodeInput, keyOwner string, now time.Time) (Node, roomDelta, error) {
+	if keyOwner != "" && keyOwner != r.ID {
+		return Node{}, roomDelta{}, ErrKeyTaken
+	}
+	if keyOwner == r.ID {
+		if n, ok := r.NodeByKey(in.key); ok {
+			return n, roomDelta{}, nil
+		}
+	}
+	return r.addNode(in, keyOwner, now)
+}
+
+// updateNode renames the node called name to newName, and also renames the
+// same key's device entry if present.
+func (r *Room) updateNode(name, newName string) (Node, roomDelta, error) {
+	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
+	if idx < 0 {
+		return Node{}, roomDelta{}, ErrNoMember
+	}
+	n := r.Nodes[idx]
+	if r.nameTakenByOther(newName, n.Key) {
+		return Node{}, roomDelta{}, ErrNameTaken
+	}
+	n.Name = newName
+	r.Nodes[idx] = n
+	sortNodes(r.Nodes)
+
+	if dIdx := slices.IndexFunc(r.Devices, func(d Device) bool { return d.Key == n.Key }); dIdx >= 0 {
+		r.Devices[dIdx].Name = newName
+		sortDevices(r.Devices)
+	}
+	return n, roomDelta{changed: true}, nil
+}
+
+// setNodeNote sets the free-text note of the node called name ("" clears it).
+func (r *Room) setNodeNote(name, note string) (Node, roomDelta, error) {
+	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
+	if idx < 0 {
+		return Node{}, roomDelta{}, ErrNoMember
+	}
+	n := r.Nodes[idx]
+	n.Note = NormalizeNote(note)
+	r.Nodes[idx] = n
+	return n, roomDelta{changed: true}, nil
+}
+
+// removeNode revokes the node called name.
+func (r *Room) removeNode(name string) (Node, roomDelta, error) {
+	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
+	if idx < 0 {
+		return Node{}, roomDelta{}, ErrNoMember
+	}
+	n := r.Nodes[idx]
+	r.Nodes = slices.Delete(r.Nodes, idx, idx+1)
+	var release []string
+	if !r.HasKey(n.Key) {
+		release = []string{n.Key}
+	}
+	return n, roomDelta{release: release, changed: true}, nil
 }
 
 // close returns r as closed — at the revision of its close — with the keys to
@@ -199,9 +325,19 @@ func (r *Room) close() (Room, roomDelta) {
 	c := r.clone()
 	c.Rev++
 	delta := roomDelta{changed: true}
-	for _, m := range r.Members {
-		delta.release = append(delta.release, m.Key)
-		delta.dropPush = append(delta.dropPush, appPushFP(m, false)...)
+	seen := make(map[string]struct{}, len(r.Devices)+len(r.Nodes))
+	for _, d := range r.Devices {
+		if _, dup := seen[d.Key]; !dup {
+			seen[d.Key] = struct{}{}
+			delta.release = append(delta.release, d.Key)
+		}
+		delta.dropPush = append(delta.dropPush, appPushFP(d)...)
+	}
+	for _, n := range r.Nodes {
+		if _, dup := seen[n.Key]; !dup {
+			seen[n.Key] = struct{}{}
+			delta.release = append(delta.release, n.Key)
+		}
 	}
 	return c, delta
 }

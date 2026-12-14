@@ -5,8 +5,6 @@ import (
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
-
-	"tunn.sh/internal/store"
 )
 
 // `info` surfaces the lease region for a node held on another edge, exactly
@@ -24,7 +22,7 @@ func TestCrossEdgeInfoShowsRegion(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"gpu": gpu, "mac": mac} {
-		if _, err := a.Mesh.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
+		if _, err := a.Mesh.AddNode(room.ID, key, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -33,12 +31,11 @@ func TestCrossEdgeInfoShowsRegion(t *testing.T) {
 	for _, s := range []*Server{a, b} {
 		waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
 	}
-	room, _, _ = b.Mesh.Store.Room(room.ID)
-	me, _ := room.MemberByKey(admin)
+	me, _, _ := b.Mesh.Store.Lookup(admin)
 	for name, s := range map[string]*Server{"A": a, "B": b} {
 		var out bytes.Buffer
-		s.writeInfo(&out, room, me, s.Mesh.Online(room.ID))
-		want := "room " + room.ID + " · you are " + me.Name + " (2/2 online)\n\n" +
+		s.writeInfo(&out, me.Room, me, s.Mesh.Online(room.ID))
+		want := "room " + room.ID + " · you are " + me.Name() + " (2/2 online)\n\n" +
 			"gpu   linux/amd64   sjc · up <1m      ssh gpu.tunn\n\n" +
 			"mac   linux/amd64   up <1m            ssh mac.tunn\n"
 		if out.String() != want {

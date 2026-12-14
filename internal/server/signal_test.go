@@ -14,7 +14,6 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 // signalSession is an ssh.Session whose stdin carries pipelined SignalReq lines
@@ -100,7 +99,7 @@ func TestCmdSignalMultiplexes(t *testing.T) {
 	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	nodeSess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
@@ -213,11 +212,11 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	// Add an offline node ("cpu") and an online old node ("old") without StreamPunch.
-	if _, err := s.Mesh.AddMember(room, testKey(t), "cpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, testKey(t), "cpu"); err != nil {
 		t.Fatal(err)
 	}
 	oldKey := testKey(t)
-	if _, err := s.Mesh.AddMember(room, oldKey, "old", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room, oldKey, "old"); err != nil {
 		t.Fatal(err)
 	}
 	connectNodeTunnel(t, s, oldKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})

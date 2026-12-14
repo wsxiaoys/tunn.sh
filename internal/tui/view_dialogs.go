@@ -51,8 +51,10 @@ func (m Model) formView(W int) string {
 	if m.editing != "" {
 		title = "Edit " + m.editing
 		fp := ""
-		if mem, ok := m.room.Member(m.editing); ok {
-			fp = mem.Fingerprint()
+		if d, ok := m.room.Device(m.editing); ok {
+			fp = d.Fingerprint()
+		} else if n, ok := m.room.Node(m.editing); ok {
+			fp = n.Fingerprint()
 		}
 		keyRow = label(fieldKey, "Key") + t.Muted.Render(truncate(fp, inW))
 	}

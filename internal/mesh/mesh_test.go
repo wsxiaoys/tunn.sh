@@ -42,9 +42,9 @@ func newFixture(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	f.room = r.ID
-	f.m.AddMember(f.room, f.mac, "mac", store.Access{Node: true})
-	f.m.AddMember(f.room, f.gpu, "gpu", store.Access{Node: true})
-	f.m.AddMember(f.room, f.cpu, "cpu", store.Access{Node: true})
+	f.m.AddNode(f.room, f.mac, "mac")
+	f.m.AddNode(f.room, f.gpu, "gpu")
+	f.m.AddNode(f.room, f.cpu, "cpu")
 	return f
 }
 
@@ -119,22 +119,33 @@ func sameKeys(got []string, want ...string) bool {
 
 func TestAllowed(t *testing.T) {
 	t.Parallel()
-	dev := store.Member{Key: "a", Access: store.Access{Kind: store.KindSSH}}
-	node := store.Member{Key: "n", Access: store.Access{Node: true}}
-	peer := store.Member{Key: "p2", Access: store.Access{Node: true}}
-	both := store.Member{Key: "b", Access: store.Access{Kind: store.KindSSH, Node: true}}
-	app := store.Member{Key: "p", Access: store.Access{Kind: store.KindApp}}
+	dev := &store.Device{Key: "a", Kind: store.KindSSH}
+	node := &store.Node{Key: "n"}
+	peer := &store.Node{Key: "p2"}
+	bothDev := &store.Device{Key: "b", Kind: store.KindSSH}
+	bothNode := &store.Node{Key: "b"}
+	app := &store.Device{Key: "p", Kind: store.KindApp}
 	for _, c := range []struct {
-		caller, target store.Member
-		want           bool
+		name   string
+		dev    *store.Device
+		nd     *store.Node
+		target store.Node
+		want   bool
 	}{
-		{dev, node, true}, {dev, peer, true}, {app, node, true}, {app, peer, true},
-		{both, node, true}, {both, both, true},
-		{node, peer, true}, {peer, node, true}, {node, both, true},
-		{node, node, false}, {peer, peer, false}, // not itself
+		{"dev->node", dev, nil, *node, true},
+		{"dev->peer", dev, nil, *peer, true},
+		{"app->node", app, nil, *node, true},
+		{"app->peer", app, nil, *peer, true},
+		{"both->node", bothDev, bothNode, *node, true},
+		{"both->both", bothDev, bothNode, *bothNode, true},
+		{"node->peer", nil, node, *peer, true},
+		{"peer->node", nil, peer, *node, true},
+		{"node->both", nil, node, *bothNode, true},
+		{"node->node", nil, node, *node, false},
+		{"peer->peer", nil, peer, *peer, false}, // not itself
 	} {
-		if got := Allowed(c.caller, c.target); got != c.want {
-			t.Errorf("Allowed(%s → %s) = %v", c.caller.Key, c.target.Key, got)
+		if got := Allowed(c.dev, c.nd, c.target); got != c.want {
+			t.Errorf("Allowed(%s) = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -182,7 +193,7 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 	}
 
 	// A new device key is pushed to online nodes.
-	f.m.AddMember(f.room, newKey(t), "phone", store.Access{Kind: store.KindSSH})
+	f.m.AddDevice(f.room, newKey(t), "phone", store.KindSSH)
 	msg, err := mac.ctrl.Recv()
 	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 4 { // 2 devices + gpu + cpu
 		t.Fatalf("keys push: %+v %v", msg, err)
@@ -206,7 +217,7 @@ func TestRevokeKicksNode(t *testing.T) {
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
-	if err := f.m.RemoveMember(f.room, "gpu"); err != nil {
+	if err := f.m.RemoveNode(f.room, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	msg, err := n.ctrl.Recv()
@@ -389,12 +400,15 @@ func TestRelayCountsBytes(t *testing.T) {
 
 // Granting a node key device access or renaming it keeps its tunnel; dropping the
 // node side asks it to leave.
-func TestUpdateMember(t *testing.T) {
+func TestUpdateNodeAndDualRole(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.cpu)
 	waitOnline(t, f.m, f.room, 1)
-	if _, err := f.m.UpdateMember(f.room, "cpu", "cpu-1", store.Access{Kind: store.KindSSH, Node: true}); err != nil {
+	if _, err := f.m.AddDevice(f.room, f.cpu, "", store.KindSSH); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.UpdateNode(f.room, "cpu", "cpu-1"); err != nil {
 		t.Fatal(err)
 	}
 	msg, err := n.ctrl.Recv()
@@ -407,7 +421,7 @@ func TestUpdateMember(t *testing.T) {
 	if _, err := f.m.Resolve(f.admin, "cpu-1.tunn"); err != nil {
 		t.Fatalf("resolve renamed: %v", err)
 	}
-	if _, err := f.m.UpdateMember(f.room, "cpu-1", "cpu-1", store.Access{Kind: store.KindSSH}); err != nil {
+	if err := f.m.RemoveNode(f.room, "cpu-1"); err != nil {
 		t.Fatal(err)
 	}
 	for {
@@ -422,32 +436,29 @@ func TestUpdateMember(t *testing.T) {
 }
 
 // A key already in the room — a device key, typically — is upgraded to
-// a node in place: same member, same name, admin kept.
+// a node in place: same name, admin device kept.
 func TestEnrollExistingDeviceBecomesNode(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	room, _, _ := f.m.Store.Room(f.room)
-	before, ok := room.MemberByKey(f.admin)
+	before, ok := room.DeviceByKey(f.admin)
 	if !ok {
-		t.Fatal("fixture has no admin member")
+		t.Fatal("fixture has no admin device")
 	}
 
-	mem, err := f.m.Enroll(f.room, f.admin)
+	nd, err := f.m.Enroll(f.room, f.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mem.Node || mem.Kind != store.KindSSH {
-		t.Fatalf("enrolled admin: %+v", mem)
-	}
-	if mem.Name != before.Name || mem.Key != f.admin {
-		t.Fatalf("enroll must keep the member's identity: %+v", mem)
+	if nd.Name != before.Name || nd.Key != f.admin {
+		t.Fatalf("enroll must keep the key's identity: %+v", nd)
 	}
 	room, _, _ = f.m.Store.Room(f.room)
-	if len(room.Members) != 4 {
-		t.Fatalf("enroll must not add a member: %+v", room.Members)
+	if len(room.Devices) != 1 || len(room.Nodes) != 4 {
+		t.Fatalf("enroll room lists: devices=%d nodes=%d", len(room.Devices), len(room.Nodes))
 	}
-	if r, m, ok, _ := f.m.Store.Lookup(f.admin); !ok || r.ID != f.room || !m.Node || m.Kind != store.KindSSH {
-		t.Fatalf("stored member: room %s member %+v ok %v", r.ID, m, ok)
+	if res, ok, _ := f.m.Store.Lookup(f.admin); !ok || res.Room.ID != f.room || !res.IsNode() || !res.IsDevice() || res.Device.Kind != store.KindSSH {
+		t.Fatalf("stored lookup: %+v ok %v", res, ok)
 	}
 }
 
@@ -464,16 +475,17 @@ func TestEnrollKeyOfAnotherRoom(t *testing.T) {
 	}
 }
 
-// A fresh key still becomes a node-only member.
+// A fresh key still becomes a node-only entry.
 func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	mem, err := f.m.Enroll(f.room, newKey(t))
+	k := newKey(t)
+	nd, err := f.m.Enroll(f.room, k)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mem.Node || mem.Kind != "" {
-		t.Fatalf("fresh enroll: %+v", mem)
+	if res, ok, _ := f.m.Store.Lookup(nd.Key); !ok || !res.IsNode() || res.IsDevice() {
+		t.Fatalf("fresh enroll: %+v", res)
 	}
 }
 
@@ -488,20 +500,20 @@ func TestConnectKeepsName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mem, err := f.m.AddMember(f.room, line, "", store.Access{Node: true})
+	nd, err := f.m.AddNode(f.room, line, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mem.Name != "box-1" {
-		t.Fatalf("derived name: %+v", mem)
+	if nd.Name != "box-1" {
+		t.Fatalf("derived name: %+v", nd)
 	}
 	n := connectNode(t, f.m, norm)
 	if n.w.Name != "box-1" {
 		t.Fatalf("welcome name %q, want box-1", n.w.Name)
 	}
 	room, _, _ := f.m.Store.Room(f.room)
-	if m, ok := room.Member("box-1"); !ok {
-		t.Fatalf("member after connect: %+v", m)
+	if nd, ok := room.Node("box-1"); !ok {
+		t.Fatalf("node after connect: %+v", nd)
 	}
 }
 
@@ -513,7 +525,7 @@ func TestDevices(t *testing.T) {
 	waitOnline(t, f.m, f.room, 1)
 	dev := newKey(t)
 	w := f.m.Watch()
-	if _, err := f.m.AddDevice(f.room, dev, "chrome"); err != nil {
+	if _, err := f.m.AddDevice(f.room, dev, "chrome", store.KindApp); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -528,9 +540,8 @@ func TestDevices(t *testing.T) {
 	if _, err := f.m.Resolve(dev, "mac.tunn"); err != nil {
 		t.Fatalf("device resolve: %v", err)
 	}
-	room, _, _ := f.m.Store.Room(f.room)
-	d, _ := room.MemberByKey(dev)
-	if got := Reachable(room, d); len(got) != 3 {
+	res, _, _ := f.m.Store.Lookup(dev)
+	if got := Reachable(res.Room, res); len(got) != 3 {
 		t.Fatalf("device reaches %d nodes", len(got))
 	}
 }

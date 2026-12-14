@@ -31,7 +31,7 @@ func (s *Server) cmdSkill(sess ssh.Session, args []string) int {
 		fs.Usage()
 		return 2
 	}
-	room, _, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
@@ -41,9 +41,9 @@ func (s *Server) cmdSkill(sess ssh.Session, args []string) int {
 		return 1
 	}
 	if *ps1 {
-		fmt.Fprint(sess, skill.SnippetPS1(room.ID))
+		fmt.Fprint(sess, skill.SnippetPS1(res.Room.ID))
 		return 0
 	}
-	fmt.Fprint(sess, skill.Snippet(room.ID))
+	fmt.Fprint(sess, skill.Snippet(res.Room.ID))
 	return 0
 }

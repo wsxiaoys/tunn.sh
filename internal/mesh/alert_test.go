@@ -98,30 +98,30 @@ func TestAlertFanOut(t *testing.T) {
 
 	// Add a node, paired apps (2 iOS, 1 Android, 1 unaddressed, 1 live-only with empty token), and an SSH device.
 	nodeKey := newKey(t)
-	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := m.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	app1, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1")
+	app1, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	app2, err := m.Store.AddDevice(f.room, newKey(t), "iphone-2")
+	app2, err := m.Store.AddDevice(f.room, newKey(t), "iphone-2", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	androidApp, err := m.Store.AddDevice(f.room, newKey(t), "pixel-9")
+	androidApp, err := m.Store.AddDevice(f.room, newKey(t), "pixel-9", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	liveOnlyApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-live-only")
+	liveOnlyApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-live-only", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	appUnauth, err := m.Store.AddDevice(f.room, newKey(t), "iphone-unauth")
+	appUnauth, err := m.Store.AddDevice(f.room, newKey(t), "iphone-unauth", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sshDev, err := m.AddMember(f.room, newKey(t), "laptop", store.Access{Kind: store.KindSSH})
+	sshDev, err := m.AddDevice(f.room, newKey(t), "laptop", store.KindSSH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestAlertNilPushIgnored(t *testing.T) {
 		t.Fatalf("default Mesh.Push = %#v, want nil", m.Push)
 	}
 	nodeKey := newKey(t)
-	if _, err := m.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := m.AddNode(room.ID, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	fn := connectNode(t, m, nodeKey)
@@ -315,32 +315,32 @@ func TestAlertDismissFanOut(t *testing.T) {
 	t.Cleanup(m.Push.Close)
 
 	nodeKey := newKey(t)
-	nodeMem, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true})
+	nodeMem, err := m.AddNode(f.room, nodeKey, "gpu")
 	if err != nil {
 		t.Fatal(err)
 	}
-	peerNodeMem, err := m.AddMember(f.room, newKey(t), "cpu", store.Access{Node: true})
+	peerNodeMem, err := m.AddNode(f.room, newKey(t), "cpu")
 	if err != nil {
 		t.Fatal(err)
 	}
-	app1, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1")
+	app1, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	app2, err := m.Store.AddDevice(f.room, newKey(t), "iphone-2")
+	app2, err := m.Store.AddDevice(f.room, newKey(t), "iphone-2", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	androidApp, err := m.Store.AddDevice(f.room, newKey(t), "pixel-9")
+	androidApp, err := m.Store.AddDevice(f.room, newKey(t), "pixel-9", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	liveOnlyApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-live-only")
+	liveOnlyApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-live-only", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Unregistered app (KindApp without a push endpoint) must be skipped.
-	if _, err := m.Store.AddDevice(f.room, newKey(t), "iphone-unreg"); err != nil {
+	if _, err := m.Store.AddDevice(f.room, newKey(t), "iphone-unreg", store.KindApp); err != nil {
 		t.Fatal(err)
 	}
 	// Another room's app with a registered push endpoint must not receive this room's dismiss.
@@ -348,11 +348,11 @@ func TestAlertDismissFanOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherRoomApp, err := m.Store.AddDevice(otherRoom.ID, newKey(t), "iphone-other-room")
+	otherRoomApp, err := m.Store.AddDevice(otherRoom.ID, newKey(t), "iphone-other-room", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sshDev, err := m.AddMember(f.room, newKey(t), "laptop", store.Access{Kind: store.KindSSH})
+	sshDev, err := m.AddDevice(f.room, newKey(t), "laptop", store.KindSSH)
 	if err != nil {
 		t.Fatal(err)
 	}

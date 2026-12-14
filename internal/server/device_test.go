@@ -48,7 +48,7 @@ func newDeviceServer(t *testing.T) *deviceServer {
 		t.Fatal(err)
 	}
 	gpu := testKey(t)
-	if _, err := s.Mesh.AddMember(room.ID, gpu, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room.ID, gpu, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	echoNode(connectFakeNode(t, s, gpu))
@@ -70,12 +70,12 @@ func newDeviceServer(t *testing.T) *deviceServer {
 // pair (re)adds the device to the room, as an approved QR/link claim does.
 func (d *deviceServer) pair(t *testing.T) {
 	t.Helper()
-	mem, err := d.s.Mesh.AddDevice(d.room, string(gossh.MarshalAuthorizedKey(d.device.PublicKey())), "app-ios")
+	mem, err := d.s.Mesh.AddDevice(d.room, string(gossh.MarshalAuthorizedKey(d.device.PublicKey())), "app-ios", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mem.Kind != store.KindApp || mem.Node {
-		t.Fatalf("paired member = %+v; want a device", mem)
+	if mem.Kind != store.KindApp {
+		t.Fatalf("paired device = %+v; want KindApp", mem)
 	}
 }
 
@@ -234,7 +234,7 @@ func TestDeviceDirectTCPIP(t *testing.T) {
 
 	conn := directTCPIP(t, c, "gpu")
 	// A room change that still admits the device leaves its session alone.
-	if _, err := d.s.Mesh.SetNote(d.room, "gpu", "a note"); err != nil {
+	if _, err := d.s.Mesh.SetNodeNote(d.room, "gpu", "a note"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Write([]byte("more\n")); err != nil {
@@ -245,7 +245,7 @@ func TestDeviceDirectTCPIP(t *testing.T) {
 	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "more\n" {
 		t.Fatalf("a device's session did not survive an unrelated room change: %q, %v", buf, err)
 	}
-	if err := d.s.Mesh.RemoveMember(d.room, "app-ios"); err != nil {
+	if err := d.s.Mesh.RemoveDevice(d.room, "app-ios"); err != nil {
 		t.Fatal(err)
 	}
 	if !ended(conn) {

@@ -251,15 +251,16 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		return e
 	}
 
-	room, mem, ok, err := m.Store.Lookup(key)
+	res, ok, err := m.Store.Lookup(key)
 	if err != nil {
 		// No answer about the key: end the tunnel without an error message,
 		// which the node would take as a refusal and stay down; it retries.
 		return err
 	}
-	if !ok || !mem.Node {
+	if !ok || !res.IsNode() {
 		return fail(ErrNotNodeKey)
 	}
+	room, nd := res.Room, *res.Node
 
 	platform := cleanPlatform(hello.Platform)
 	client := cleanClientBuild(hello.Client)
@@ -282,10 +283,10 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	n.setNAT(cleanNAT(hello.NAT))
 	if err := ctrl.Send(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
-		Room: room.ID, Name: mem.Name,
+		Room: room.ID, Name: nd.Name,
 		Build:          build,
 		Skill:          skill.Markdown(room.ID),
-		AuthorizedKeys: CallerKeys(room, mem),
+		AuthorizedKeys: CallerKeys(room, nd),
 		LiveCounts:     m.HasLiveSubscriber(room.ID),
 	}); err != nil {
 		return err
@@ -348,15 +349,15 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 	if err != nil || !ok {
 		return
 	}
-	nodeMem, ok := room.MemberByKey(n.Key)
-	if !ok || !nodeMem.Node {
+	targetNode, ok := room.NodeByKey(n.Key)
+	if !ok {
 		return
 	}
-	for _, mem := range room.Members {
-		if mem.Kind != store.KindApp {
+	for _, dev := range room.Devices {
+		if dev.Kind != store.KindApp {
 			continue
 		}
-		fp := mem.Fingerprint()
+		fp := dev.Fingerprint()
 		if fp == "" {
 			continue
 		}
@@ -380,14 +381,14 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 			Env:         ep.Env,
 			Token:       ep.Token,
 			Room:        n.Room,
-			Node:        nodeMem.Name,
+			Node:        targetNode.Name,
 			HostEd25519: n.HostKey,
 		}, trimmed)
 	}
 }
 
 // handleAlertDismiss fans out a host-signed TypeAlertDismiss from n to every
-// registered KindApp member of n's room that is authorized to reach n.
+// registered KindApp device of n's room that is authorized to reach n.
 func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 	if m.Push == nil || !proto.AlertDismissWithinCap(d) {
 		return
@@ -400,15 +401,16 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 	if err != nil || !ok {
 		return
 	}
-	nodeMem, ok := room.MemberByKey(n.Key)
-	if !ok || !nodeMem.Node {
+	targetNode, ok := room.NodeByKey(n.Key)
+	if !ok {
 		return
 	}
-	for _, mem := range room.Members {
-		if mem.Kind != store.KindApp || !Allowed(mem, nodeMem) {
+	for i := range room.Devices {
+		dev := &room.Devices[i]
+		if dev.Kind != store.KindApp || !Allowed(dev, nil, targetNode) {
 			continue
 		}
-		fp := mem.Fingerprint()
+		fp := dev.Fingerprint()
 		if fp == "" {
 			continue
 		}
@@ -422,7 +424,7 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 			Env:         ep.Env,
 			Token:       ep.Token,
 			Room:        n.Room,
-			Node:        nodeMem.Name,
+			Node:        targetNode.Name,
 			HostEd25519: n.HostKey,
 		}, d)
 	}
@@ -627,20 +629,20 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 	held := map[string]bool{}
 	for _, n := range m.nodes.inRoom(roomID) {
 		held[n.Key] = true
-		mem, ok := room.MemberByKey(n.Key)
+		nd, ok := room.NodeByKey(n.Key)
 		if !ok {
 			continue // revoked; being kicked
 		}
-		info := n.info(mem.Name)
+		info := n.info(nd.Name)
 		info.EdgeID, info.Region = m.edgeID, m.region
 		out = append(out, info)
 	}
 	for _, n := range m.nodes.elsewhere(roomID) {
-		mem, ok := room.MemberByKey(n.Key)
+		nd, ok := room.NodeByKey(n.Key)
 		if held[n.Key] || !ok {
 			continue // held here after all, or revoked (its edge kicks it)
 		}
-		n.Name = mem.Name
+		n.Name = nd.Name
 		out = append(out, n)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

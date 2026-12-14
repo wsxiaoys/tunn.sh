@@ -52,8 +52,13 @@ func UniqueName(r Room, base, exceptKey string) string { return uniqueName(r, ba
 
 func uniqueName(r Room, base, exceptKey string) string {
 	taken := func(n string) bool {
-		m, ok := r.Member(n)
-		return ok && m.Key != exceptKey
+		if d, ok := r.Device(n); ok && d.Key != exceptKey {
+			return true
+		}
+		if nd, ok := r.Node(n); ok && nd.Key != exceptKey {
+			return true
+		}
+		return false
 	}
 	if !taken(base) {
 		return base

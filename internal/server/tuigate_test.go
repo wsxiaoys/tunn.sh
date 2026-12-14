@@ -131,15 +131,18 @@ func TestTUIEntryGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	bothSigner, bothKey := mintSigner(t)
-	if _, err := s.Mesh.AddMember(room.ID, bothKey, "laptop", store.Access{Kind: store.KindSSH, Node: true}); err != nil {
+	if _, err := s.Mesh.AddDevice(room.ID, bothKey, "laptop", store.KindSSH); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Mesh.AddNode(room.ID, bothKey, "laptop"); err != nil {
 		t.Fatal(err)
 	}
 	appSigner, appKey := mintSigner(t)
-	if _, err := s.Mesh.AddDevice(room.ID, appKey, "app"); err != nil {
+	if _, err := s.Mesh.AddDevice(room.ID, appKey, "app", store.KindApp); err != nil {
 		t.Fatal(err)
 	}
 	nodeSigner, nodeKey := mintSigner(t)
-	if _, err := s.Mesh.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := s.Mesh.AddNode(room.ID, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -199,7 +202,7 @@ func TestShellRejectsKindAppDirectly(t *testing.T) {
 		t.Fatal(err)
 	}
 	appSigner, appKey := mintSigner(t)
-	mem, err := s.Mesh.AddDevice(room.ID, appKey, "iphone")
+	mem, err := s.Mesh.AddDevice(room.ID, appKey, "iphone", store.KindApp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +218,7 @@ func TestShellRejectsKindAppDirectly(t *testing.T) {
 
 	// Direct refusedApp() call with empty args must refuse.
 	sess := &shellTestSession{pk: appSigner.PublicKey()}
-	if !refusedApp(sess, mem, nil) {
+	if !refusedApp(sess, store.LookupResult{Room: room, Device: &mem}, nil) {
 		t.Fatal("refusedApp(KindApp, nil) = false; want true")
 	}
 	if sess.code != 1 || !strings.Contains(sess.err.String(), "access-only") || !strings.Contains(sess.err.String(), "cannot open the room TUI") {

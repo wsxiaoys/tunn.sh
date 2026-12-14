@@ -168,7 +168,7 @@ func TestSpliceRelaysWithHalfClose(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := newKey(t)
-	if _, err := b.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectLeased(t, b.m, key)
@@ -224,7 +224,7 @@ func TestSpliceLocalFastPathHasNoHop(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := newKey(t)
-	if _, err := a.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := a.m.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	connectLeased(t, a.m, key)
@@ -251,7 +251,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b, c := f.spliceEdge(t, "a"), f.spliceEdge(t, "b"), f.spliceEdge(t, "c")
 	key := newKey(t)
-	if _, err := c.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := c.m.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectLeased(t, c.m, key)
@@ -314,10 +314,10 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key, ops := newKey(t), newKey(t)
-	if _, err := b.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.m.AddMember(f.room, ops, "ops", store.Access{Kind: store.KindSSH}); err != nil {
+	if _, err := b.m.AddDevice(f.room, ops, "ops", store.KindSSH); err != nil {
 		t.Fatal(err)
 	}
 	connectLeased(t, b.m, key)
@@ -337,9 +337,9 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &room); err != nil {
 		t.Fatal(err)
 	}
-	for i, m := range room.Members {
-		if m.Key == ops {
-			room.Members = append(room.Members[:i], room.Members[i+1:]...)
+	for i, d := range room.Devices {
+		if d.Key == ops {
+			room.Devices = append(room.Devices[:i], room.Devices[i+1:]...)
 			break
 		}
 	}
@@ -376,8 +376,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 func redisRoomKeyForTest(id string) string { return "tunn:room:" + id }
 
 func hasMember(r store.Room, key string) bool {
-	_, ok := r.MemberByKey(key)
-	return ok
+	return r.HasKey(key)
 }
 
 // hashicorp/yamux v0.1.2 has no stream reset: Close is a FIN that leaves a
@@ -435,7 +434,7 @@ func TestLiveStreamsCountsSplicedSessionOnBothEdges(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := newKey(t)
-	if _, err := b.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectLeased(t, b.m, key)
@@ -536,7 +535,7 @@ func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := newKey(t)
-	if _, err := b.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectPunchNode(t, b.m, key, "b")
@@ -599,7 +598,7 @@ func TestOpenWithPayloadReplaysOnStaleLease(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b, c := f.spliceEdge(t, "a"), f.spliceEdge(t, "b"), f.spliceEdge(t, "c")
 	key := newKey(t)
-	if _, err := c.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := c.m.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := connectPunchNode(t, c.m, key, "c")
@@ -664,7 +663,7 @@ func TestTargetMetadataLocalAndRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	if _, err := m.AddNode(room.ID, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	n := &Node{
