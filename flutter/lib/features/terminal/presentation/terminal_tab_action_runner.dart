@@ -261,6 +261,9 @@ class TerminalTabActionRunner {
     }
     final epoch = _deps.getStatusEpoch();
     _inFlightTabActions += 1;
+    if (_inFlightTabActions == 1) {
+      _deps.onNotifyStatus();
+    }
     TermState? state;
     var threw = false;
     try {
@@ -366,6 +369,9 @@ class TerminalTabActionRunner {
         id,
         expectSwitchReset: muxerEmitsSwitchReset(state.muxer),
       );
+    }
+    if (last) {
+      _deps.onNotifyStatus();
     }
     _emitTabAction(action, id: wireId, ok: true);
     return true;

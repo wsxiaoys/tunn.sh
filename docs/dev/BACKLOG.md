@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-13
+Last updated: 2026-12-14
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -125,40 +125,6 @@ Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
 
 ---
 
-## Zero-wait blocked-agent reply during cold start & cross-tab jump
-
-When a user taps a push notification for a blocked agent, the app already opens
-`TerminalPage` immediately via speculative cold start (`_trySpeculativeColdStartPush`),
-renders `previewSnippet`, and surfaces `TerminalBlockedKeypad` (`1 2 3 4 5 y n`),
-while `TUNN_INITIAL_TAB` skips the post-attach `selectTab` round-trip on fresh
-connects. Two edge windows still break "tap immediately without waiting":
-
-1. **Cold start / first connect before SSH session is live**: while the SSH
-   handshake and `shell` channel are still establishing (`_getSession() == null`),
-   tapping a key on `TerminalBlockedKeypad` drops the input in
-   `TerminalSessionIOBridge._sendUserInputString` (`_reportNoLiveSession`), yet
-   `TerminalBlockedKeypad` still calls `markActiveTabOptimisticallyUnblocked()`,
-   hiding the keypad as if the reply succeeded.
-2. **Warm resume with cross-tab jump (`selectTab` in flight)**: `resume` orders
-   raw bytes beneath SSH, but `ctrl` (`selectTab`) and `shell` (PTY input) are
-   separate SSH channels served by independent goroutines on the node. Sending
-   a keystroke before `selectTab(targetTab)` finishes switching the muxer can
-   deliver bytes into the previously focused tab.
-
-**Open design question (not yet settled):** whether this is best solved by
-(a) a thin, short-TTL app-layer pending input queue gated on `session != null`
-and `activeTab == targetTab`, (b) a tab-addressed `sendInput(tabId, text)` on
-the `ctrl` channel (for muxers that support direct tab addressing) so cross-tab
-misdelivery is structurally impossible, or (c) revisiting how session/resume
-layering handles pre-live input.
-
-Related: `flutter/lib/features/terminal/presentation/terminal_session_io_bridge.dart`,
-`flutter/lib/features/terminal/presentation/widgets/terminal_blocked_keypad.dart`,
-`flutter/lib/app/shell_navigation_coordinator.dart`,
-`internal/node/session_env.go`.
-
----
-
 ## Technical debt backlog (2026-12-12 status)
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
@@ -175,6 +141,20 @@ Deferred items from the December 2026 codebase-wide technical debt review — wo
 
 Considered and consciously not done. Kept so they are not re-derived — each
 carries why it was dropped and what would revive it.
+
+### Zero-wait queued blocked-agent reply during cold start & cross-tab jump — dropped 2026-12-14
+
+Buffering blocked-keypad taps in a speculative app-layer queue before the SSH
+session is live or while `selectTab` is still in flight. **Dropped:** queuing
+unseen keystrokes risks misdelivering a reply if the prompt changed, timed out,
+or resolved while connecting, and adds state-machine complexity for a sub-second
+window. Instead, `TerminalBlockedKeypad` stays mounted (preserving layout) with
+its terminal-input keys disabled and dimmed until `isBlockedKeypadReady`
+(`isConnected && isSessionAlive && !isSwitchingTab && !hasInFlightTabActions`).
+
+Revival trigger: replying directly from the Inbox or OS notification actions
+without attaching a shell, implemented via a tab-addressed `ctrl` `sendInput`
+RPC rather than a client-side speculative PTY queue.
 
 ### Built-in Voice-to-Prompt / Speech Input — dropped 2026-12-13
 

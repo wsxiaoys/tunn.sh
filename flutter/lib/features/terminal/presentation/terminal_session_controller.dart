@@ -418,6 +418,19 @@ class TerminalSessionController extends ChangeNotifier {
   /// `selectTab`/`newTab` or awaiting the target tab's redraw bytes).
   bool get isSwitchingTab => _ctrl.isSwitchingTab;
 
+  /// Whether any muxer tab action (`selectTab`, `newTab`, `closeTab`) is
+  /// currently awaiting a reply from the node.
+  bool get hasInFlightTabActions => _ctrl.hasInFlightTabActions;
+
+  /// Whether the blocked quick-reply keypad can safely send input to the
+  /// focused tab without dropping keystrokes (cold start) or racing an
+  /// in-flight cross-tab switch (`selectTab` / redraw wait).
+  bool get isBlockedKeypadReady =>
+      isConnected &&
+      isSessionAlive &&
+      !isSwitchingTab &&
+      !hasInFlightTabActions;
+
   /// Whether the active switching overlay is covering an in-flight `newTab`
   /// creation rather than switching to an existing tab.
   bool get isCreatingTab => _ctrl.isCreatingTab;
