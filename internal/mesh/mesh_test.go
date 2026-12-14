@@ -933,6 +933,23 @@ func TestNodeRestricted(t *testing.T) {
 	if _, err := f.m.Resolve(f.cpu, "gpu"); !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "node is restricted") {
 		t.Fatalf("restricted Resolve(cpu -> gpu) = %v, want ErrDenied containing 'node is restricted'", err)
 	}
+	// Anti-oracle: an existing peer and a nonexistent name must yield byte-identical
+	// ErrRestricted errors so a restricted node cannot enumerate peer names.
+	_, errA := f.m.Resolve(f.cpu, "gpu")
+	_, errB := f.m.Resolve(f.cpu, "nope123")
+	if errA == nil || errB == nil {
+		t.Fatalf("restricted Resolve(gpu/nope123) = (%v, %v), want both non-nil", errA, errB)
+	}
+	if !errors.Is(errA, ErrDenied) || !errors.Is(errB, ErrDenied) {
+		t.Fatalf("restricted Resolve(gpu/nope123) = (%v, %v), want both wrapping ErrDenied", errA, errB)
+	}
+	if errA.Error() != errB.Error() || errA.Error() != ErrRestricted.Error() {
+		t.Fatalf("restricted Resolve oracle leak: existing=%q nonexistent=%q want=%q", errA.Error(), errB.Error(), ErrRestricted.Error())
+	}
+	// Self-dial stays a plain denial (not ErrRestricted).
+	if _, err := f.m.Resolve(f.cpu, "cpu"); !errors.Is(err, ErrDenied) || strings.Contains(err.Error(), "node is restricted") {
+		t.Fatalf("restricted Resolve(cpu -> cpu) = %v, want plain ErrDenied without 'node is restricted'", err)
+	}
 	// Devices and unrestricted nodes can still dial restricted cpu.
 	if _, err := f.m.Resolve(f.admin, "cpu"); err != nil {
 		t.Fatalf("admin -> restricted cpu: %v", err)

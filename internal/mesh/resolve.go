@@ -140,6 +140,15 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 		return nil, ErrDenied
 	}
 	room := res.Room
+	// A restricted node-only caller cannot reach peers at all: decide before looking the
+	// name up, so an existing peer and a nonexistent name yield the SAME error and no
+	// name-enumeration oracle exists.
+	if res.Device == nil && res.Node != nil && res.Node.Restricted {
+		if name == res.Node.Name {
+			return nil, ErrDenied // self-dial stays a plain denial
+		}
+		return nil, ErrRestricted
+	}
 	target, ok := room.Node(name)
 	if !ok {
 		if res.IsDevice() {
@@ -151,9 +160,6 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 		return nil, ErrDenied // don't reveal names a node can't reach
 	}
 	if !Allowed(res.Device, res.Node, target) {
-		if res.Device == nil && res.Node != nil && res.Node.Restricted && res.Node.Key != target.Key {
-			return nil, ErrRestricted
-		}
 		return nil, ErrDenied
 	}
 	t := &Target{host: host, room: room.ID, key: target.Key, caller: callerKey}

@@ -94,7 +94,7 @@ func (m *Mesh) SetNodeRestricted(roomID, name string, restricted bool) (store.No
 		return nd, err
 	}
 	if !hadNode || wasRestricted != nd.Restricted {
-		m.SyncKeys(roomID)
+		m.syncKeys(roomID)
 		m.changed(roomID)
 	}
 	return nd, nil
