@@ -18,7 +18,7 @@ func runConnect(_ []string, stderr io.Writer) int {
 }
 
 func runDaemon(_ []string, stderr io.Writer) int {
-	return unsupportedNodeCmd("daemon", stderr)
+	return unsupportedNodeCmd("_daemon", stderr)
 }
 
 func statusCmd(_ []string, _, stderr io.Writer) int {

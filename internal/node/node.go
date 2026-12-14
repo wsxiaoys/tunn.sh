@@ -61,7 +61,7 @@ type Config struct {
 	NoRelay bool
 
 	// NoMDNS opts a node out of mDNS LAN peer advertising/discovery. Set by
-	// `tunn connect --mdns=false` / `tunn daemon --mdns=false` / TUNN_MDNS=0.
+	// `tunn connect --mdns=false` / `tunn _daemon --mdns=false` / TUNN_MDNS=0.
 	NoMDNS bool
 
 	// Room and NodeName optionally seed the node's room and name before the
@@ -194,7 +194,7 @@ func (h *nodeHooks) reap() func(time.Duration) {
 }
 
 // FatalError is a server-side refusal — revoked, replaced, room closed — so
-// retrying will not help. `tunn daemon` exits 0 for it (see
+// retrying will not help. `tunn _daemon` exits 0 for it (see
 // cmd/tunn.runDaemon), which is how a supervisor is told to leave the node
 // down: there is nothing left for it to try.
 type FatalError struct{ Msg string }
@@ -206,7 +206,7 @@ func (e *FatalError) Error() string { return "tunn.sh: " + e.Msg }
 // any work, so the caller must exit without a restart — the same treatment as
 // FatalError, and for the same reason: the node is either already running or
 // not wanted, so a supervisor that restarts on failure must not restart this.
-// `tunn daemon` therefore exits 0 for it and prints the message; the exit code
+// `tunn _daemon` therefore exits 0 for it and prints the message; the exit code
 // says "nothing left to do", not "failed". That is the one rule systemd
 // (Restart=on-failure) and launchd (KeepAlive{SuccessfulExit:false}) share, and
 // launchd has no exit-code allowlist to express it with anyway.
@@ -238,7 +238,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// the process's own stderr, so it is where that file is bounded: when
 	// stderr IS $state/daemon.log, log through a rotating writer instead. A
 	// systemd --user node (stderr is journald's socket) and an interactive
-	// `tunn daemon` (stderr is the terminal) are not files we own, so they are
+	// `tunn connect -f` (stderr is the terminal) are not files we own, so they are
 	// left exactly as they were.
 	if rl := daemonRotatingLog(cfg); rl != nil {
 		defer rl.Close()

@@ -7,9 +7,9 @@
 // `connect` installs the autostart unit, asking, with an arrow picker, what a
 // plain login should run; a non-interactive install keeps the login shell.
 // Where no user service manager is reachable (an unprivileged container or
-// sandbox), it falls back to a self-managed detached `tunn daemon` instead of
-// failing. The unit runs `tunn daemon` in the foreground, which is also how
-// debug and CI run the node loop directly (no daemon install, no prompt).
+// sandbox), it falls back to a self-managed detached `tunn _daemon` instead of
+// failing. The unit runs `tunn _daemon` in the foreground; `tunn connect -f`
+// runs the same loop directly for debug and CI (no daemon install, no prompt).
 // `tunn status` reports whether that daemon is running and how it was installed;
 // `tunn logs` tails its recent output wherever `status` says it is logged;
 // `tunn disconnect` stops and removes the installation (the host key in $data
@@ -19,7 +19,7 @@
 //	ssh tunn.sh install | sh         # installs tunn, ssh config, and agent skill
 //	<tunn> install [--relay tunn.sh]
 //	<tunn> dial [--relay tunn.sh] <target> [port]
-//	<tunn> daemon [--relay tunn.sh] [--shell '<cmd>']
+//	<tunn> connect [--relay tunn.sh] [-f] [--shell '<cmd>']
 //	<tunn> up [--port 22879] [--relay tunn.sh] [-f]  # local device panel + browser proxy
 //	<tunn> down                                      # restore PAC and remove service
 //	<tunn> status [--json]           # is the node daemon running?
@@ -75,8 +75,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runConnect(args[1:], stderr)
 	case "install":
 		return runInstall(args[1:], stderr)
-	case "daemon":
-		return runDaemon(args[1:], stderr)
 	case "dial":
 		return runDial(args[1:], stderr)
 	case "status":
@@ -99,6 +97,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDown(args[1:], stderr)
 	case "_up":
 		return runUpDaemon(args[1:], stderr)
+	case "_daemon", "daemon":
+		return runDaemon(args[1:], stderr)
 	case "_ssh443":
 		return runSSH443Bridge(args[1:], stderr)
 	case "_signal":
@@ -116,9 +116,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 // can never drift. Every subcommand that takes --relay defaults it to "tunn.sh",
 // so it is always shown as optional.
 const (
-	usageConnect    = "tunn connect [--relay <host[:port]>] [--peer-relay=false] [--shell '<cmd>']"
+	usageConnect    = "tunn connect [--relay <host[:port]>] [-f|--foreground] [--peer-relay=false] [--shell '<cmd>']"
 	usageInstall    = "tunn install [--relay <host[:port]>]"
-	usageDaemon     = "tunn daemon [--relay <host[:port]>] [--peer-relay=false] [--shell '<cmd>']"
 	usageDial       = "tunn dial [--relay <host[:port]>] <target> [port]"
 	usageStatus     = "tunn status [--json]"
 	usageLogs       = "tunn logs [-f] [-n N]"
@@ -134,13 +133,14 @@ const (
 	usageSSH443           = "tunn _ssh443 [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
 	usageUpInternal       = "tunn _up [--port 22879] [--relay <host[:port]>] [--log <path>]"
+	usageDaemonInternal   = "tunn _daemon [--relay <host[:port]>] [--peer-relay=false] [--shell '<cmd>']"
 )
 
 // usageTo writes the usage block, so a test can assert it without exiting.
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
 	for _, line := range []string{
-		usageConnect, usageInstall, usageDaemon, usageDial, usageStatus, usageLogs,
+		usageConnect, usageInstall, usageDial, usageStatus, usageLogs,
 		usageDisconnect, usageNetcheck, usagePing, usageUp, usageDown,
 		usageVersion,
 	} {

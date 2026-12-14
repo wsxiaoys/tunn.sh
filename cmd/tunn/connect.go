@@ -21,18 +21,24 @@ import (
 	"tunn.sh/internal/sshconfig"
 )
 
-// Test seams for runConnect.
+// Test seams for runConnect / runDaemon.
 var (
 	chooseShell   = ChooseShell
 	installDaemon = node.InstallDaemon
+	runNode       = node.Run
 )
 
 // runConnect onboards this machine as a node: it pins the identity and writes
 // the managed ssh block, asks which command a plain login should run, installs
-// the autostart daemon, and returns. The unit itself runs `tunn daemon`.
+// the autostart daemon, and returns. The unit itself runs `tunn _daemon`.
+// With -f / --foreground it runs the foreground loop directly without prompting
+// or installing anything.
 func runConnect(args []string, stderr io.Writer) int {
 	fs := newFlagSet("connect", usageConnect, stderr)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
+	var foreground bool
+	fs.BoolVar(&foreground, "f", false, "run in the foreground without installing a user service")
+	fs.BoolVar(&foreground, "foreground", false, "run in the foreground without installing a user service")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
@@ -47,6 +53,10 @@ func runConnect(args []string, stderr io.Writer) int {
 	})
 
 	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag)
+
+	if foreground {
+		return runDaemonLoop(cfg, stderr, true)
+	}
 
 	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
 	if !shellSet && cfg.Shell == "" {
@@ -149,7 +159,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	if res.Fallback {
 		fmt.Fprintf(stderr, "✔ installed (background mode)\n"+
-			"  no systemd --user / launchd here, so `tunn daemon` runs detached (log: %s)\n"+
+			"  no systemd --user / launchd here, so the node daemon runs detached (log: %s)\n"+
 			"  survives this shell/logout · does NOT survive a container restart\n"+
 			"  to also survive a restart, start it from your entrypoint / startup hook:\n"+
 			"    %s\n"+
@@ -175,13 +185,12 @@ func runConnect(args []string, stderr io.Writer) int {
 }
 
 // runDaemon runs the node loop in the foreground: it is what the installed
-// autostart unit runs (`tunn daemon --relay …`) and how debug/CI drive a node
-// without installing anything. It refreshes the managed ssh block on every
-// start, then blocks until interrupted. A second daemon on the same state dir
-// prints the "already running" message and exits 0 (see the refusal branch
-// below).
+// autostart unit runs (`tunn _daemon --relay …`). It refreshes the managed ssh
+// block on every start (when prefs.json exists), then blocks until interrupted.
+// A second daemon on the same state dir prints the "already running" message
+// and exits 0 (see the refusal branch below).
 func runDaemon(args []string, stderr io.Writer) int {
-	fs := newFlagSet("daemon", usageDaemon, stderr)
+	fs := newFlagSet("_daemon", usageDaemonInternal, stderr)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
@@ -191,17 +200,34 @@ func runDaemon(args []string, stderr io.Writer) int {
 	}
 
 	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag)
+	return runDaemonLoop(cfg, stderr, false)
+}
 
-	// Refresh the managed ssh block on every service start when enabled in prefs.
-	if p, _ := prefs.Load(cfg.DataDir); p.SSHConfig {
-		if _, err := node.InstallSSHConfig(cfg); err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+// runDaemonLoop is the single foreground node loop shared by `tunn _daemon`
+// (and its temporary `daemon` alias) and `tunn connect -f`. When
+// requirePrefsFile is true (`connect -f`), the managed ssh block is only
+// refreshed if prefs.json already exists, so a debug/CI run on a machine that
+// never ran `connect` does not write ~/.ssh/config out of prefs.Default().
+func runDaemonLoop(cfg node.Config, stderr io.Writer, requirePrefsFile bool) int {
+	refreshSSH := true
+	if requirePrefsFile {
+		if cfg.DataDir == "" {
+			refreshSSH = false
+		} else if _, err := os.Stat(prefs.Path(cfg.DataDir)); err != nil {
+			refreshSSH = false
+		}
+	}
+	if refreshSSH {
+		if p, _ := prefs.Load(cfg.DataDir); p.SSHConfig {
+			if _, err := node.InstallSSHConfig(cfg); err != nil {
+				fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+			}
 		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := node.Run(ctx, cfg); err != nil {
+	if err := runNode(ctx, cfg); err != nil {
 		fmt.Fprintln(stderr, err)
 		var fatal *node.FatalError
 		var running *node.DaemonRunningError
@@ -222,7 +248,7 @@ func runDaemon(args []string, stderr io.Writer) int {
 	return 0
 }
 
-// nodeConfig builds the node.Config shared by `connect` (install) and `daemon`
+// nodeConfig builds the node.Config shared by `connect` (install) and `_daemon`
 // (foreground loop): the server, the ssh command and the cache/state/data dirs
 // from the environment, and the login-shell command.
 func nodeConfig(relay, shell string, noRelay, noMDNS bool) node.Config {

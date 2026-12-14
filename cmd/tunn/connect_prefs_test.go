@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -205,5 +206,66 @@ func TestConnectPersistsSSH443FromEnv(t *testing.T) {
 	got, err = prefs.Load(dataDir)
 	if err != nil || got.SSH443 {
 		t.Fatalf("saved prefs after off re-run = %+v, err=%v; want SSH443=false", got, err)
+	}
+}
+
+func TestConnectForegroundSkipsInstallAndPrefs(t *testing.T) {
+	for _, flagName := range []string{"-f", "--foreground"} {
+		t.Run(flagName, func(t *testing.T) {
+			home, _ := statusEnv(t)
+			dataDir := filepath.Join(home, "data")
+			cfgPath := filepath.Join(home, ".ssh", "config")
+
+			origShell, origSetup, origDaemon, origRunNode := chooseShell, chooseSetup, installDaemon, runNode
+			t.Cleanup(func() {
+				chooseShell, chooseSetup, installDaemon, runNode = origShell, origSetup, origDaemon, origRunNode
+			})
+
+			shellCalls, setupCalls, daemonCalls, runCalls := 0, 0, 0, 0
+			chooseShell = func(string) (string, bool, error) {
+				shellCalls++
+				return "", true, nil
+			}
+			chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
+				setupCalls++
+				return initial, true, false, nil
+			}
+			installDaemon = func(_ node.Config, _ string) (node.InstallResult, error) {
+				daemonCalls++
+				return node.InstallResult{Path: "/tmp/tunn.plist"}, nil
+			}
+			var gotCfg node.Config
+			runNode = func(_ context.Context, cfg node.Config) error {
+				runCalls++
+				gotCfg = cfg
+				return nil
+			}
+
+			var out, errb strings.Builder
+			if code := run([]string{"connect", flagName, "--relay", "example.com:2222", "--shell", "zsh", "--peer-relay=false"}, &out, &errb); code != 0 {
+				t.Fatalf("connect %s exit = %d, want 0 (stderr=%q)", flagName, code, errb.String())
+			}
+			if shellCalls != 0 {
+				t.Errorf("chooseShell called %d times, want 0", shellCalls)
+			}
+			if setupCalls != 0 {
+				t.Errorf("chooseSetup called %d times, want 0", setupCalls)
+			}
+			if daemonCalls != 0 {
+				t.Errorf("installDaemon called %d times, want 0", daemonCalls)
+			}
+			if runCalls != 1 {
+				t.Fatalf("runNode called %d times, want 1", runCalls)
+			}
+			if gotCfg.Server != "example.com:2222" || gotCfg.Shell != "zsh" || !gotCfg.NoRelay {
+				t.Errorf("runNode cfg = %+v, want Server=example.com:2222 Shell=zsh NoRelay=true", gotCfg)
+			}
+			if _, err := os.Stat(prefs.Path(dataDir)); !os.IsNotExist(err) {
+				t.Errorf("connect %s created prefs.json (stat err = %v)", flagName, err)
+			}
+			if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+				t.Errorf("connect %s created %s on a fresh machine (stat err = %v)", flagName, cfgPath, err)
+			}
+		})
 	}
 }

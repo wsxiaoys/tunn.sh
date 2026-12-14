@@ -66,7 +66,7 @@ func userLocalBin(name string) string {
 // the tunn node daemon needs in order to talk exclusively to it.
 type isolatedMuxer struct {
 	Name             string
-	ShellCmd         string   // passed to `tunn daemon --shell`
+	ShellCmd         string   // passed to `tunn _daemon --shell`
 	Env              []string // KEY=VAL overrides for the node process
 	StripEnvPrefixes []string // env var prefixes to remove from inherited env (e.g. "HC_")
 	ExtraPath        string   // directory to prepend to PATH

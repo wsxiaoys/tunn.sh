@@ -225,9 +225,8 @@ variables to wire `tunn` cleanly into a container image or startup hook:
   ```
 
 - **Opt out of peer relay:** on ephemeral or bandwidth-capped containers, set
-  `TUNN_PEER_RELAY=false` (or pass `--peer-relay=false` to `tunn connect` /
-  `tunn daemon`) so the container doesn't relay traffic for other nodes in the
-  room.
+  `TUNN_PEER_RELAY=false` (or pass `--peer-relay=false` to `tunn connect`) so
+  the container doesn't relay traffic for other nodes in the room.
 
 ## 7. Use tunn.sh with coding agents
 

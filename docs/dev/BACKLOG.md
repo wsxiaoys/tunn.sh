@@ -65,7 +65,7 @@ Expose a running Docker container or Kubernetes Pod as a temporary room node
 (`tunn expose docker <container>` / `tunn expose k8s <pod>`) without rebuilding
 the image, installing `sshd`, or leaving keys inside the container.
 
-**Why `--shell` is not enough.** Today `tunn daemon --shell 'docker exec -it
+**Why `--shell` is not enough.** Today `tunn connect -f --shell 'docker exec -it
 <c> sh'` only covers interactive PTY logins: SSH `exec` ignores `--shell` and
 runs on the host (`internal/node/session.go`), `-L` / `*.tunn:<port>` dials the
 host's loopback (`internal/node/sshd.go`), SFTP serves the host filesystem
@@ -167,7 +167,7 @@ or model-bundling cost.
 ### Node Keep-Awake & Peer Wake-on-LAN — dropped 2026-12-13
 
 Adding macOS sleep-prevention (`IOPMAssertion` / `caffeinate`-style keep-awake)
-to `tunn daemon` or routing Wake-on-LAN magic packets through an online peer
+to the node daemon or routing Wake-on-LAN magic packets through an online peer
 node. **Dropped:** low ROI relative to OS power-management edge cases (battery
 drain, lid-closed clamshell semantics, WoL BIOS/NIC/subnet quirks); users who
 want an always-on host already manage sleep policy at the OS level (`pmset` /

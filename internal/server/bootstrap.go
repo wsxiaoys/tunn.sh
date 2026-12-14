@@ -695,7 +695,7 @@ if (-not $sum) {
 // bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It
 // detects the node's OS/arch, fetches the matching `tunn` client over ssh
 // itself (no curl needed), verifies its checksum, and execs the client:
-// `tunn connect` (onboard + install the autostart unit), or `tunn daemon`
+// `tunn connect` (onboard + install the autostart unit), or `tunn _daemon`
 // (foreground loop) when the caller passed --foreground.
 // The client lives at a single stable path, `$cache/tunn`, so an upgrade
 // replaces it in place (see the install block for why).
@@ -708,11 +708,11 @@ func bootstrapScript(pub Public, clients *clientSet, opts connectOpts) string {
 	if !ok {
 		return noClientScript
 	}
-	// The bootstrapper execs the foreground verb: `daemon` when the caller asked
+	// The bootstrapper execs the foreground verb: `_daemon` when the caller asked
 	// for --foreground (debug/CI), `connect` otherwise (onboard + install).
 	verb := "connect"
 	if opts.foreground {
-		verb = "daemon"
+		verb = "_daemon"
 	}
 	shell := ""
 	if opts.shell != "" {

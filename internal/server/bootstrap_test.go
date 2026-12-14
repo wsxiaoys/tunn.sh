@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -53,8 +54,12 @@ func TestBootstrapScript(t *testing.T) {
 	if !strings.Contains(s, `exec "$bin" connect --relay`) {
 		t.Errorf("default script should exec connect:\n%s", s)
 	}
-	if fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true}); !strings.Contains(fg, `exec "$bin" daemon --relay`) {
-		t.Errorf("foreground script should exec daemon:\n%s", fg)
+	fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true})
+	if !strings.Contains(fg, `exec "$bin" _daemon --relay`) {
+		t.Errorf("foreground script should exec _daemon:\n%s", fg)
+	}
+	if regexp.MustCompile(`\bdaemon\b`).MatchString(fg) {
+		t.Errorf("foreground script should not mention bare daemon verb:\n%s", fg)
 	}
 	cs.add("darwin/arm64", bin)
 	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
