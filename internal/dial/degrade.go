@@ -36,22 +36,6 @@ const (
 	DirectDegradeLossMinRTT = 100 * time.Millisecond
 	// DirectDegradeSevereLossRate marks direct suspect regardless of RTT.
 	DirectDegradeSevereLossRate = 0.30
-	// DirectDowngradeMinGain is the minimum RTT improvement required to
-	// downgrade an RTT-only-degraded direct path.
-	DirectDowngradeMinGain = 100 * time.Millisecond
-	// DirectDowngradeMaxCandRTT caps the candidate relay/peer-relay RTT
-	// allowed for an active downgrade: high enough to admit healthy
-	// trans-oceanic relays (300–450ms) when direct degrades severely, while
-	// still rejecting genuinely slow or broken relays (>= 500ms).
-	DirectDowngradeMaxCandRTT = DirectDegradeHardRTT
-	// DirectDowngradeRatioNum and DirectDowngradeRatioDen require an RTT-only
-	// downgrade candidate to be at least 1.5x faster
-	// (candRTT*3 <= directRTT*2) to prevent oscillation.
-	DirectDowngradeRatioNum = 3
-	DirectDowngradeRatioDen = 2
-	// DirectRecoverRTTCeiling caps the REATTACH RTT allowed when recovering back
-	// to direct after a degradation downgrade.
-	DirectRecoverRTTCeiling = 240 * time.Millisecond
 )
 
 // maxPortHops bounds how many fresh-source-port hops a single direct-path
@@ -77,9 +61,8 @@ type directDegradeInfo struct {
 	lossDegraded bool
 }
 
-// directHealth tracks both transient liveness/quality metrics for the current
-// live direct transport and persistent post-downgrade state used for recovery
-// anti-oscillation. Protected by mu (strictly a leaf lock).
+// directHealth tracks transient liveness/quality metrics for the current
+// live direct transport. Protected by mu (strictly a leaf lock).
 type directHealth struct {
 	mu           sync.Mutex
 	baseRTT      time.Duration
@@ -94,18 +77,6 @@ type directHealth struct {
 	prevWinSent  uint64
 	prevWinLost  uint64
 	hasStats     bool
-
-	// Persistent across a downgrade until re-upgrade or direct redial.
-	directDegraded bool
-	degradedAt     time.Time
-	degradedRTT    time.Duration
-	degradedLoss   bool
-
-	// Hedged-fallback backoff state: suppresses immediate re-upgrade to a
-	// flaky direct path after ProbeNow's hedged dial rescues the session onto
-	// the relay, escalating on repeated short-lived direct cycles.
-	hedgeStreak    int
-	hedgeHoldUntil time.Time
 }
 
 func (r *runner) degradeCheckInterval() time.Duration {
@@ -188,110 +159,46 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 }
 
 func (r *runner) markDirectDegraded(info directDegradeInfo) {
-	r.health.mu.Lock()
-	r.health.directDegraded = true
-	r.health.degradedAt = r.clockNow()
-	r.health.degradedRTT = info.rtt
-	r.health.degradedLoss = info.lossDegraded
-	r.health.mu.Unlock()
+	r.pathCtrl.markDirectDegraded(info, r.clockNow())
 }
 
 func (r *runner) clearDirectDegraded() {
-	r.health.mu.Lock()
-	r.health.directDegraded = false
-	r.health.degradedAt = time.Time{}
-	r.health.degradedRTT = 0
-	r.health.degradedLoss = false
-	r.health.mu.Unlock()
+	r.pathCtrl.clearDirectDegraded()
 }
 
 func (r *runner) directDegradedState() (directDegradeInfo, bool) {
-	r.health.mu.Lock()
-	defer r.health.mu.Unlock()
-	if !r.health.directDegraded {
-		return directDegradeInfo{}, false
-	}
-	return directDegradeInfo{
-		rtt:          r.health.degradedRTT,
-		lossDegraded: r.health.degradedLoss,
-	}, true
+	return r.pathCtrl.directDegradedState()
 }
 
 func (r *runner) directDegradeHoldRemaining(hold time.Duration) time.Duration {
-	if hold <= 0 {
-		return 0
+	return r.pathCtrl.directDegradeHoldRemaining(hold, r.clockNow())
+}
+
+func (r *runner) hedgeHoldForStreak(streak int) time.Duration {
+	cooldown := r.upgradeCooldown()
+	if streak == 2 {
+		return cooldown
 	}
-	r.health.mu.Lock()
-	degraded := r.health.directDegraded
-	at := r.health.degradedAt
-	r.health.mu.Unlock()
-	if !degraded || at.IsZero() {
-		return 0
+	if len(r.cfg.UpgradeBackoff) == 0 && r.cfg.UpgradeCooldown > 0 && r.cfg.UpgradeCooldown < DefaultUpgradeCooldown {
+		shift := min(streak-2, 2)
+		return cooldown * time.Duration(1<<shift)
 	}
-	if rem := hold - r.clockNow().Sub(at); rem > 0 {
-		return rem
-	}
-	return 0
+	return r.upgradeBackoff(streak - 2)
 }
 
 func (r *runner) recordHedgeFallback(directSince time.Time) time.Duration {
-	now := r.clockNow()
-	cooldown := r.upgradeCooldown()
-	r.health.mu.Lock()
-	if !directSince.IsZero() && now.Sub(directSince) >= 2*cooldown {
-		r.health.hedgeStreak = 1
-	} else {
-		r.health.hedgeStreak++
-	}
-	streak := r.health.hedgeStreak
-	if streak <= 1 {
-		r.health.hedgeHoldUntil = time.Time{}
-		r.health.mu.Unlock()
-		return 0
-	}
-	var hold time.Duration
-	if streak == 2 {
-		hold = cooldown
-	} else if len(r.cfg.UpgradeBackoff) == 0 && r.cfg.UpgradeCooldown > 0 && r.cfg.UpgradeCooldown < DefaultUpgradeCooldown {
-		shift := min(streak-2, 2)
-		hold = cooldown * time.Duration(1<<shift)
-	} else {
-		hold = r.upgradeBackoff(streak - 2)
-	}
-	r.health.hedgeHoldUntil = now.Add(hold)
-	r.health.mu.Unlock()
-	return hold
+	return r.pathCtrl.recordHedgeFallback(directSince, r.clockNow(), r.upgradeCooldown(), r.hedgeHoldForStreak)
 }
 
 func (r *runner) hedgeHoldRemaining() time.Duration {
-	r.health.mu.Lock()
-	until := r.health.hedgeHoldUntil
-	r.health.mu.Unlock()
-	if until.IsZero() {
-		return 0
-	}
-	if rem := until.Sub(r.clockNow()); rem > 0 {
-		return rem
-	}
-	return 0
+	return r.pathCtrl.hedgeHoldRemaining(r.clockNow())
 }
 
 // directHoldRemaining returns the longest active hold suppressing an upgrade
 // back to direct: the maximum of hedgeHoldRemaining and
 // directDegradeHoldRemaining(cooldown).
 func (r *runner) directHoldRemaining(cooldown time.Duration) time.Duration {
-	return max(r.hedgeHoldRemaining(), r.directDegradeHoldRemaining(cooldown))
-}
-
-// resetHedgeHoldOnRoam clears the hedge-fallback streak and any active hold
-// when a genuine interface change (netmon.ReasonIface) occurs, so a fallback
-// caused by one roam is not counted against the next. It must only be called
-// for a real interface change, never from a same-network Probe trigger.
-func (r *runner) resetHedgeHoldOnRoam() {
-	r.health.mu.Lock()
-	r.health.hedgeStreak = 0
-	r.health.hedgeHoldUntil = time.Time{}
-	r.health.mu.Unlock()
+	return r.pathCtrl.directHoldRemaining(cooldown, r.clockNow())
 }
 
 func isRTTSuspect(rtt, baseRTT time.Duration) bool {
@@ -545,58 +452,6 @@ func (r *runner) confirmDirectDegradation(ctx context.Context, cl *resume.Client
 	return directDegradeInfo{}, false, false
 }
 
-// acceptDowngrade decides whether a candidate relay/peer-relay with end-to-end
-// REATTACH RTT candRTT is materially better than the degraded direct link.
-func acceptDowngrade(info directDegradeInfo, candRTT time.Duration) bool {
-	if candRTT <= 0 || candRTT >= DirectDowngradeMaxCandRTT {
-		return false
-	}
-	if info.lossDegraded {
-		return candRTT <= info.rtt || (candRTT <= 150*time.Millisecond && candRTT <= info.rtt+50*time.Millisecond)
-	}
-	return info.rtt-candRTT >= DirectDowngradeMinGain && candRTT*DirectDowngradeRatioNum <= info.rtt*DirectDowngradeRatioDen
-}
-
-// acceptDirectRecoveryPolicy decides whether a direct candidate after a
-// degradation downgrade is healthy enough to re-upgrade without oscillating.
-func acceptDirectRecoveryPolicy(
-	tier pathTier,
-	kind string,
-	reattachRTT, curRTT time.Duration,
-	haveCur bool,
-	degraded directDegradeInfo,
-	hasLossDuringProbe bool,
-) bool {
-	if !acceptUpgradeForTier(tier, kind, reattachRTT, curRTT, haveCur) {
-		return false
-	}
-	if reattachRTT <= 0 || reattachRTT >= DirectRecoverRTTCeiling {
-		return false
-	}
-	if hasLossDuringProbe {
-		return false
-	}
-	if degraded.rtt > 0 && (!degraded.lossDegraded || degraded.rtt >= DirectDegradeRTTThreshold) {
-		if degraded.rtt-reattachRTT < DirectDowngradeMinGain && reattachRTT*DirectDowngradeRatioNum > degraded.rtt*DirectDowngradeRatioDen {
-			return false
-		}
-	}
-	return true
-}
-
-func (r *runner) acceptDirectRecovery(
-	tier pathTier,
-	kind string,
-	reattachRTT, curRTT time.Duration,
-	haveCur bool,
-	degraded directDegradeInfo,
-	qconn *quic.Conn,
-	lostBefore uint64,
-) bool {
-	hasLoss := qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore
-	return acceptDirectRecoveryPolicy(tier, kind, reattachRTT, curRTT, haveCur, degraded, hasLoss)
-}
-
 func (r *runner) handleDirectHealth(ctx context.Context, cl *resume.Client) directHealthResult {
 	if r.degradeWake != nil {
 		select {
@@ -644,7 +499,15 @@ func (r *runner) tryPortHop(ctx context.Context, cl *resume.Client, info directD
 		return false
 	}
 	hopRTT, ok := r.tryActiveMigrateGate(ctx, func(probeRTT time.Duration) bool {
-		return healthyHopRTT(probeRTT, info)
+		kind := r.currentRouteKind()
+		if kind == "" {
+			kind = "direct"
+		}
+		return shouldSwitch(
+			pathSnapshot{Tier: pathDirect, Kind: kind, RTT: info.rtt, LossDeg: info.lossDegraded},
+			pathSnapshot{Tier: pathDirect, Kind: kind, RTT: probeRTT},
+			switchOpts{IgnoreDwell: true},
+		)
 	})
 	if !ok {
 		r.dbg("degrade: source-port hop failed or unhealthy (probe=%s vs direct=%s loss=%v)", hopRTT, info.rtt, info.lossDegraded)
@@ -652,16 +515,6 @@ func (r *runner) tryPortHop(ctx context.Context, cl *resume.Client, info directD
 	}
 	r.dbg("degrade: hopped direct to a fresh source port (probe=%s vs direct=%s loss=%v)", hopRTT, info.rtt, info.lossDegraded)
 	return true
-}
-
-// healthyHopRTT reports whether a fresh-source-port hop's 1-RTT path probe is
-// healthy enough to keep the session direct: a real, non-zero RTT below the
-// direct-degrade threshold, and no worse than the degraded link it replaces.
-func healthyHopRTT(probeRTT time.Duration, info directDegradeInfo) bool {
-	if probeRTT <= 0 || probeRTT >= DirectDegradeRTTThreshold {
-		return false
-	}
-	return info.rtt <= 0 || probeRTT <= info.rtt
 }
 
 func (r *runner) probeDowngrade(ctx context.Context, cl *resume.Client, info directDegradeInfo) bool {
@@ -688,17 +541,20 @@ func (r *runner) trySwapDowngrade(ctx context.Context, cl *resume.Client, w *win
 		return false
 	}
 	candRTT, swapErr := cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
-		return acceptDowngrade(info, rtt)
+		return r.pathCtrl.canDowngradeTo(info, pathSnapshot{
+			Tier: tierForKind(w.kind),
+			Kind: w.kind,
+			RTT:  rtt,
+		}, r.minDwell(), r.clockNow())
 	})
 	if swapErr != nil {
 		r.dbg("downgrade: %s swap failed/rejected (cand=%s vs direct=%s): %v", w.kind, candRTT, info.rtt, swapErr)
 		return false
 	}
 	w.rtt = candRTT
-	r.markDirectDegraded(info)
-	r.setPathTier(tierForKind(w.kind))
+	toPublish := r.pathCtrl.commitDowngrade(w, info, r.clockNow())
 	r.clearActiveDirect()
-	r.reportRoute(w)
+	r.emitRoute(toPublish)
 	r.dbg("downgraded direct → %s (cand=%s vs direct=%s loss=%v)", w.kind, candRTT, info.rtt, info.lossDegraded)
 	return true
 }

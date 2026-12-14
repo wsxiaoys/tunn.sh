@@ -10,25 +10,12 @@ import (
 	"tunn.sh/internal/resume"
 )
 
-// activeChangeCoalesceWindow bounds how long an unchanged-fingerprint trigger
-// from the OTHER source is dropped after an action completes.
-//
-// Invariant: one fingerprint change is one roam epoch, and an epoch is
-// invalidation-plus-one-action, whatever the arrival order of netmon and the
-// caller's Probe channel. When the second signal for the same roam arrives with
-// the same fingerprint, Phase 1 is a no-op and Phase 2 drops it symmetrically
-// within this window (measured from when the previous handling finished, so a
-// slow tryActiveMigrate does not let the queued paired signal slip past).
-// netmon's own OS-event debounce is 20 ms, so 150 ms covers the pair without
-// swallowing a genuinely later same-network trigger.
-const activeChangeCoalesceWindow = 150 * time.Millisecond
-
 // probeOnNetworkChange watches for a userspace network change or a wake from
 // sleep (internal/netmon), as well as explicit caller-triggered Probe signals
 // (mobile foreground wake / OS connectivity callbacks), normalising both
 // sources into roamEvents for r.handleRoamEvent.
 func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
-	r.roam.init(r.snapshotFP())
+	r.pathCtrl.initFP(r.snapshotFP())
 	subscribe := r.cfg.Subscribe
 	if subscribe == nil {
 		subscribe = netmon.Subscribe
@@ -108,7 +95,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	r.token = newToken()
 	r.earlyW = nil
 	r.curRun.Store(nil)
-	r.parkedRoute.Store(nil)
+	r.pathCtrl.clearParkedRoute()
 	defer r.clearPendingPunch()
 	p, err := r.learn(ctx)
 	if err != nil {
@@ -258,20 +245,13 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 }
 
 func (r *runner) commitHedgeFallback(w *winner) {
-	wasDirect := r.currentTier() == pathDirect
-	var directSince time.Time
-	if ns := r.lastDirectChange.Load(); ns != 0 {
-		directSince = time.Unix(0, ns)
-	}
-	r.setPathTier(pathRelay)
+	toPublish, hold := r.pathCtrl.commitHedgeFallback(w, r.clockNow(), r.upgradeCooldown(), r.hedgeHoldForStreak)
 	r.clearActiveDirect()
 	r.rebindNeeded.Store(true)
-	r.reportRoute(w)
-	if wasDirect {
-		if hold := r.recordHedgeFallback(directSince); hold > 0 {
-			r.dbg("resume: hedged reattach over %s (holding direct upgrade for %s)", w.kind, hold)
-			return
-		}
+	r.emitRoute(toPublish)
+	if hold > 0 {
+		r.dbg("resume: hedged reattach over %s (holding direct upgrade for %s)", w.kind, hold)
+		return
 	}
 	r.dbg("resume: hedged reattach over %s", w.kind)
 	r.kickUpgrade()

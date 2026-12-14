@@ -209,6 +209,41 @@ func (c *fakeClock) WaitForDuration(t *testing.T, d time.Duration) {
 	}
 }
 
+// WaitForDurationRange blocks until an active timer with duration in
+// [minD, maxD] is registered on the clock, failing t if the bounded timeout
+// elapses.
+func (c *fakeClock) WaitForDurationRange(t *testing.T, minD, maxD time.Duration) {
+	t.Helper()
+	has := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, ft := range c.waiters {
+			if !ft.stopped && ft.dur >= minD && ft.dur <= maxD {
+				return true
+			}
+		}
+		return false
+	}
+	if has() {
+		return
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.armed:
+			if has() {
+				return
+			}
+		case <-timer.C:
+			if has() {
+				return
+			}
+			t.Fatalf("timed out waiting for fakeClock timer in [%s, %s]", minD, maxD)
+		}
+	}
+}
+
 // newTestPool returns an isolated RelayPool and closes it on test cleanup so
 // parallel tests never share defaultRelayPool or leak reaper goroutines.
 func newTestPool(t *testing.T) *RelayPool {

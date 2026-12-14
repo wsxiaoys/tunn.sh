@@ -33,6 +33,7 @@ import (
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/natlab"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 	"tunn.sh/internal/store"
@@ -414,7 +415,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 			},
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				c, srv := net.Pipe()
-				go func() { _ = mgr.Serve(softClose{srv}) }()
+				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
 				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
 		})
@@ -794,7 +795,7 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 			},
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				c, srv := net.Pipe()
-				go func() { _ = mgr.Serve(softClose{srv}) }()
+				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
 				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
 		})
@@ -964,6 +965,11 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 		}
 	})
 
+	var fp atomic.Value
+	fp.Store("roam-0")
+	subscribed := make(chan struct{})
+	var subOnce sync.Once
+
 	probeCh := make(chan struct{}, 4)
 	pr, pw := io.Pipe()
 	out := &bufWriter{}
@@ -977,6 +983,11 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 			HeadStart:             200 * time.Millisecond,
 			ActiveMigrateCooldown: -1,
 			Probe:                 probeCh,
+			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+				subOnce.Do(func() { close(subscribed) })
+				return nil, func() {}
+			},
+			snapshotFn: func() string { return fp.Load().(string) },
 			OnLink: func(up bool) {
 				if !up {
 					linkMu.Lock()
@@ -1010,6 +1021,11 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 	}
 
 	sendAndWait("pre-roam\n")
+	select {
+	case <-subscribed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
 
 	for round := 1; round <= 3; round++ {
 		epMu.Lock()
@@ -1018,6 +1034,7 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 		epMu.Unlock()
 
 		prev.Blackhole(true)
+		fp.Store(fmt.Sprintf("roam-%d", round))
 		probeCh <- struct{}{}
 
 		sendAndWait(fmt.Sprintf("roam-%d\n", round))
@@ -1247,7 +1264,7 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
 			startRelayFn: func(_ context.Context, ch chan<- *winner) {
 				c, srv := net.Pipe()
-				go func() { _ = mgr.Serve(softClose{srv}) }()
+				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
 				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
 		})
@@ -2976,8 +2993,13 @@ func TestHealthyHopRTT(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := healthyHopRTT(tc.probeRTT, tc.info); got != tc.want {
-				t.Fatalf("healthyHopRTT(%s, %+v) = %v, want %v", tc.probeRTT, tc.info, got, tc.want)
+			got := shouldSwitch(
+				pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: tc.info.rtt, LossDeg: tc.info.lossDegraded},
+				pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: tc.probeRTT},
+				switchOpts{IgnoreDwell: true},
+			)
+			if got != tc.want {
+				t.Fatalf("shouldSwitch(direct(%+v) -> direct(%s)) = %v, want %v", tc.info, tc.probeRTT, got, tc.want)
 			}
 		})
 	}

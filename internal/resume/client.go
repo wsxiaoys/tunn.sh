@@ -176,14 +176,11 @@ func (c *Client) Run(ctx context.Context) error {
 				})
 			}
 			c.swapMu.Lock()
-			br, openStart, rtt, herr := c.handshake(tr, commit == nil)
+			br, openStart, rtt, herr := c.handshake(tr, commit == nil, commit)
 			c.swapMu.Unlock()
 			if herr == nil {
-				if commit != nil {
-					commit()
-					if c.cfg.OnRTT != nil && openStart.IsZero() {
-						c.cfg.OnRTT(rtt)
-					}
+				if commit != nil && c.cfg.OnRTT != nil && openStart.IsZero() {
+					c.cfg.OnRTT(rtt)
 				}
 				c.drainHedged()
 				if reattaching {

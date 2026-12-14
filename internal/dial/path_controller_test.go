@@ -1,0 +1,293 @@
+package dial
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/netmon"
+)
+
+func TestPathControllerSameEpochProbeDedupAndWakeLiveness(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	var pc pathController
+	pc.initFP("wifi-1")
+	pc.setPathTier(pathDirect)
+	pc.setRouteKind("direct-wan")
+
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+
+	// Genuine fingerprint change bumps epoch 1, retires pool, runs one action + ProbeNow.
+	dec1 := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonIface,
+		fp:     "wifi-2",
+		at:     t0,
+	}, cfg)
+	if !dec1.newEpoch || dec1.epoch != 1 || !dec1.retirePool || !dec1.tryMigrate || !dec1.probeNow || dec1.kickUpgrade {
+		t.Fatalf("dec1 = %+v, want newEpoch=true epoch=1 retirePool=true tryMigrate=true probeNow=true", dec1)
+	}
+
+	// Paired late Probe arriving 1.5s later on the SAME fingerprint ("wifi-2")
+	// must NOT repeat tryMigrate or kickUpgrade, but MUST still allow ProbeNow
+	// for same-network wake/foreground liveness probing.
+	dec2 := pc.onRoamEvent(roamEvent{
+		source: roamSourceProbe,
+		fp:     "wifi-2",
+		at:     t0.Add(1500 * time.Millisecond),
+	}, cfg)
+	if dec2.newEpoch || dec2.epoch != 1 || dec2.retirePool || dec2.tryMigrate || dec2.kickUpgrade || !dec2.probeNow {
+		t.Fatalf("dec2 (1.5s same-epoch probe) = %+v, want tryMigrate=false kickUpgrade=false probeNow=true", dec2)
+	}
+
+	// Back-to-back trigger inside 150ms probeDebounceWindow suppresses ProbeNow too.
+	dec3 := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonWake,
+		fp:     "wifi-2",
+		at:     t0.Add(1550 * time.Millisecond),
+	}, cfg)
+	if dec3.probeNow || dec3.tryMigrate || dec3.kickUpgrade {
+		t.Fatalf("dec3 (within 150ms debounce) = %+v, want all actions suppressed", dec3)
+	}
+
+	// Outside 150ms debounce on same epoch (e.g. lock-screen wake 10s later):
+	// ProbeNow runs again while expensive path action stays suppressed.
+	dec4 := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonWake,
+		fp:     "wifi-2",
+		at:     t0.Add(10 * time.Second),
+	}, cfg)
+	if !dec4.probeNow || dec4.tryMigrate || dec4.kickUpgrade || dec4.retirePool {
+		t.Fatalf("dec4 (same-epoch wake at 10s) = %+v, want probeNow=true only", dec4)
+	}
+}
+
+func TestPathControllerMigrateFailureCooldownAccounting(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	var pc pathController
+	pc.initFP("wifi-1")
+	pc.setPathTier(pathDirect)
+
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+
+	// Simulate an initial migrate probe timeout/failure before any roam epoch.
+	pc.recordMigrateResult(0, outcomeProbeFailed, t0, cfg.migrateCooldown)
+	if !pc.inActiveMigrateCooldown(t0.Add(100*time.Millisecond), cfg.migrateCooldown) {
+		t.Fatal("expected migrateCooldown active immediately after probe failure")
+	}
+
+	// A same-network Probe 1s later must NOT trigger another migrate timeout,
+	// while still running ProbeNow for liveness.
+	dec := pc.onRoamEvent(roamEvent{
+		source: roamSourceProbe,
+		fp:     "wifi-1",
+		at:     t0.Add(1 * time.Second),
+	}, cfg)
+	if dec.tryMigrate || !dec.probeNow {
+		t.Fatalf("same-epoch probe during migrate failure cooldown = %+v, want tryMigrate=false probeNow=true", dec)
+	}
+
+	// Success records lastDirectAt and activates migrate cooldown too.
+	pc.recordMigrateResult(1, outcomeSuccess, t0.Add(2*time.Second), cfg.migrateCooldown)
+	if !pc.inActiveMigrateCooldown(t0.Add(4*time.Second), cfg.migrateCooldown) {
+		t.Fatal("expected migrateCooldown active 2s after migrate success")
+	}
+
+	// Gate rejection escalates failure streak cooldown cleanly, and a genuine
+	// newEpoch overrides stale cooldown so the new network migrates immediately.
+	pc.recordMigrateResult(1, outcomeRejected, t0.Add(6*time.Second), cfg.migrateCooldown)
+	if !pc.inActiveMigrateCooldown(t0.Add(9*time.Second), cfg.migrateCooldown) {
+		t.Fatal("expected migrateCooldown active after gate rejection")
+	}
+	decNew := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonIface,
+		fp:     "cell-1",
+		at:     t0.Add(9 * time.Second),
+	}, cfg)
+	if !decNew.newEpoch || !decNew.tryMigrate {
+		t.Fatalf("newEpoch after cooldown = %+v, want newEpoch=true tryMigrate=true", decNew)
+	}
+}
+
+func TestPathControllerRapidNewEpochHedgeHoldPreservation(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	var pc pathController
+	pc.initFP("net-0")
+
+	holdFn := func(streak int) time.Duration {
+		if streak == 2 {
+			return DefaultUpgradeCooldown // 30s
+		}
+		return DefaultUpgradeBackoff[min(streak-2, len(DefaultUpgradeBackoff)-1)]
+	}
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+
+	// Streak 1: direct -> short-lived -> hedge to relay (0 hold).
+	pc.setPathTier(pathDirect)
+	pc.setDirectSince(t0)
+	_, hold1 := pc.commitHedgeFallback(&winner{kind: "relay"}, t0.Add(2*time.Second), DefaultUpgradeCooldown, holdFn)
+	if hold1 != 0 {
+		t.Fatalf("streak 1 hold = %s, want 0", hold1)
+	}
+
+	// Streak 2: direct -> short-lived -> hedge to relay (30s hold).
+	pc.setPathTier(pathDirect)
+	pc.setDirectSince(t0.Add(2 * time.Second))
+	_, hold2 := pc.commitHedgeFallback(&winner{kind: "relay"}, t0.Add(4*time.Second), DefaultUpgradeCooldown, holdFn)
+	if hold2 != 30*time.Second {
+		t.Fatalf("streak 2 hold = %s, want 30s", hold2)
+	}
+
+	// Rapid newEpoch 10s after hedge (< 30s cooldown): must NOT blindly clear
+	// short-cycle hedge hold or set kickUpgrade=true, instead clamping to 15s
+	// minHold and flagging rearmHold so upgradeLoop waits the remaining 15s.
+	dec := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonIface,
+		fp:     "net-1",
+		at:     t0.Add(14 * time.Second),
+	}, cfg)
+	if !dec.newEpoch || dec.kickUpgrade || !dec.rearmHold {
+		t.Fatalf("rapid newEpoch during short-cycle hedge = %+v, want newEpoch=true kickUpgrade=false rearmHold=true", dec)
+	}
+	if rem := pc.hedgeHoldRemaining(t0.Add(14 * time.Second)); rem != 15*time.Second {
+		t.Fatalf("decayed hedgeHoldRemaining = %s, want 15s", rem)
+	}
+
+	// Genuine roam well past DefaultUpgradeCooldown (e.g. +35s from last hedge)
+	// clears the expired hedge hold cleanly and kicks upgrade.
+	decLate := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonIface,
+		fp:     "net-2",
+		at:     t0.Add(40 * time.Second),
+	}, cfg)
+	if !decLate.newEpoch || !decLate.kickUpgrade {
+		t.Fatalf("late newEpoch after cooldown = %+v, want newEpoch=true kickUpgrade=true", decLate)
+	}
+	if rem := pc.hedgeHoldRemaining(t0.Add(40 * time.Second)); rem != 0 {
+		t.Fatalf("hedgeHoldRemaining after late roam = %s, want 0", rem)
+	}
+}
+
+func TestPathControllerSingleRouteExitOrdering(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	var pc pathController
+	pc.setPathTier(pathDirect)
+	pc.setRouteKind("direct-wan")
+
+	// While link is down, hedge commit parks the new route instead of publishing.
+	pc.onLinkDown()
+	if kind, down := pc.liveRouteState(); !down || kind != "direct-wan" {
+		t.Fatalf("liveRouteState after onLinkDown = (%q, %v), want (direct-wan, true)", kind, down)
+	}
+
+	toPub, _ := pc.commitHedgeFallback(&winner{kind: "relay"}, t0, DefaultUpgradeCooldown, func(int) time.Duration { return 0 })
+	if toPub != nil {
+		t.Fatalf("commitHedgeFallback while linkDown returned %+v, want nil (parked)", toPub)
+	}
+	if kind := pc.currentRouteKind(); kind != "relay" {
+		t.Fatalf("currentRouteKind after commitHedgeFallback = %q, want relay", kind)
+	}
+
+	// onLinkUp returns the parked route so emitLink(true) can call OnRoute
+	// strictly BEFORE OnLink(true). Subsequent onLinkUp returns nil.
+	flushed := pc.onLinkUp()
+	if flushed == nil || flushed.kind != "relay" {
+		t.Fatalf("onLinkUp flushed = %+v, want relay", flushed)
+	}
+	if second := pc.onLinkUp(); second != nil {
+		t.Fatalf("second onLinkUp = %+v, want nil", second)
+	}
+}
+
+func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
+	t.Parallel()
+	var pc pathController
+	pc.initFP("init")
+
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+	holdFn := func(streak int) time.Duration {
+		return time.Duration(streak) * time.Second
+	}
+	backoffFn := func(idx int) time.Duration {
+		return time.Duration(idx+1) * 5 * time.Second
+	}
+
+	// Verify return values allow calling back into pc without deadlock
+	// (confirming mu is never held past method return).
+	pc.onLinkDown()
+	if flushed := pc.onLinkUp(); flushed != nil {
+		t.Fatalf("unexpected initial flushed route: %+v", flushed)
+	}
+
+	const goroutines = 8
+	const iters = 150
+	var wg sync.WaitGroup
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			base := time.Unix(1_700_000_000, 0)
+			for i := range iters {
+				now := base.Add(time.Duration(i*50) * time.Millisecond)
+				switch i % 6 {
+				case 0:
+					fp := fmt.Sprintf("fp-%d-%d", id, i%4)
+					dec := pc.onRoamEvent(roamEvent{
+						source: roamSourceNetmon,
+						kind:   netmon.ReasonIface,
+						fp:     fp,
+						at:     now,
+					}, cfg)
+					if dec.tryMigrate {
+						pc.recordMigrateResult(dec.epoch, outcomeSuccess, now, cfg.migrateCooldown)
+					}
+					// Confirm mu is unlocked when caller acts on dec.
+					_ = pc.currentTier()
+				case 1:
+					_ = pc.canSwitchTo(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: 40 * time.Millisecond}, 90*time.Millisecond, true, DefaultMinDwell, now)
+					_ = pc.canDowngradeTo(directDegradeInfo{rtt: 400 * time.Millisecond}, pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: 80 * time.Millisecond}, DefaultMinDwell, now)
+					_ = pc.recordUpgradeResult(pathDirect, outcomeRejected, now, backoffFn)
+				case 2:
+					pc.onLinkDown()
+					_ = pc.publishRoute(&winner{kind: "direct-wan", rtt: 30 * time.Millisecond})
+					_ = pc.onLinkUp()
+				case 3:
+					_, _ = pc.commitHedgeFallback(&winner{kind: "relay"}, now, cfg.upgradeCooldown, holdFn)
+					_ = pc.commitSwap(&winner{kind: "direct-wan", rtt: 25 * time.Millisecond}, now)
+				case 4:
+					_ = pc.commitDowngrade(&winner{kind: "peer-relay", rtt: 90 * time.Millisecond}, directDegradeInfo{rtt: 450 * time.Millisecond, lossDegraded: true}, now)
+					pc.syncUDPBoundEpoch()
+				case 5:
+					if ep, ok := pc.shouldProbeTempSocketForPeerRelay(); ok {
+						pc.markPeerRelayProbedEpoch(ep)
+					}
+					_, _ = pc.liveRouteState()
+					_ = pc.dwellRemaining(DefaultMinDwell, now)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

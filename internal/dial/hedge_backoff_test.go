@@ -115,7 +115,7 @@ func TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff(t *testing.T) {
 	}
 
 	r.setPathTier(pathDirect)
-	r.lastDirectChange.Store(clock.Now().UnixNano())
+	r.pathCtrl.setDirectSince(clock.Now())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -149,7 +149,7 @@ func TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff(t *testing.T) {
 	// Streak 2: land back on direct and hedge again after only 10ms (< 200ms).
 	// Must hold for 1x UpgradeCooldown (100ms) and ignore kicks during the hold.
 	r.setPathTier(pathDirect)
-	r.lastDirectChange.Store(clock.Now().UnixNano())
+	r.pathCtrl.setDirectSince(clock.Now())
 	clock.Advance(10 * time.Millisecond)
 
 	conn2, commit2, err := r.hedgeDial(ctx)
@@ -182,7 +182,7 @@ func TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff(t *testing.T) {
 	// Streak 3: land back on direct and hedge again after 10ms.
 	// Hold must escalate to 2x UpgradeCooldown (200ms).
 	r.setPathTier(pathDirect)
-	r.lastDirectChange.Store(clock.Now().UnixNano())
+	r.pathCtrl.setDirectSince(clock.Now())
 	clock.Advance(10 * time.Millisecond)
 
 	conn3, commit3, err := r.hedgeDial(ctx)
@@ -210,7 +210,7 @@ func TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff(t *testing.T) {
 
 	// Stable direct path (>= 2*UpgradeCooldown = 200ms): streak resets to 1 (0 hold).
 	r.setPathTier(pathDirect)
-	r.lastDirectChange.Store(clock.Now().UnixNano())
+	r.pathCtrl.setDirectSince(clock.Now())
 	clock.Advance(200 * time.Millisecond)
 
 	conn4, commit4, err := r.hedgeDial(ctx)
@@ -317,7 +317,7 @@ func TestProbeOnNetworkChangeRespectsUpgradeBackoff(t *testing.T) {
 		// Put runner into streak-2 hedge-held relay state (30s hold).
 		for i := 0; i < 2; i++ {
 			r.setPathTier(pathDirect)
-			r.lastDirectChange.Store(clock.Now().UnixNano())
+			r.pathCtrl.setDirectSince(clock.Now())
 			clock.Advance(2 * time.Second)
 			conn, commit, err := r.hedgeDial(context.Background())
 			if err != nil {

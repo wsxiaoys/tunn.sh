@@ -26,12 +26,14 @@ func invalidFrom(pl []byte) error {
 // installs the transport generation. On success it returns the buffered reader
 // (shared with the read loop so no bytes are lost), a non-zero openStart when
 // OPEN was sent optimistically and still awaits frameOK, and a nil error.
-func (c *Client) handshake(tr net.Conn, notifyRTT bool) (*bufio.Reader, time.Time, time.Duration, error) {
+// beforeAttach, when non-nil on a REATTACH, runs right after frameOK is
+// authenticated and before setReattach fires OnTransport(true).
+func (c *Client) handshake(tr net.Conn, notifyRTT bool, beforeAttach func()) (*bufio.Reader, time.Time, time.Duration, error) {
 	if !c.opened {
 		br, openStart, err := c.open(tr)
 		return br, openStart, 0, err
 	}
-	br, rtt, err := c.reattachLocked(tr, nil, 0, notifyRTT)
+	br, rtt, err := c.reattachLockedHook(tr, nil, 0, notifyRTT, beforeAttach)
 	return br, time.Time{}, rtt, err
 }
 
@@ -110,6 +112,10 @@ func (c *Client) probeRTT(tr net.Conn) (*bufio.Reader, time.Duration, error) {
 // (following probeRTT), magic was already written and measuredRTT is preserved.
 // Caller must hold swapMu.
 func (c *Client) reattachLocked(tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool) (*bufio.Reader, time.Duration, error) {
+	return c.reattachLockedHook(tr, br, measuredRTT, notifyRTT, nil)
+}
+
+func (c *Client) reattachLockedHook(tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool, beforeAttach func()) (*bufio.Reader, time.Duration, error) {
 	c.setHandshakeDeadline(tr)
 	fail := func(rtt time.Duration, err error) (*bufio.Reader, time.Duration, error) {
 		tr.Close()
@@ -155,7 +161,7 @@ func (c *Client) reattachLocked(tr net.Conn, br *bufio.Reader, measuredRTT time.
 		return fail(rtt, errBadFrame)
 	}
 	serverRecv := binary.BigEndian.Uint64(pl)
-	if _, ok := c.s.setReattach(tr, serverRecv); !ok {
+	if _, ok := c.s.setReattachHook(tr, serverRecv, beforeAttach); !ok {
 		return fail(rtt, ErrInvalidSession)
 	}
 	_ = tr.SetDeadline(time.Time{})

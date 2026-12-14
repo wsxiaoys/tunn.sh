@@ -28,22 +28,6 @@ const (
 	// the session was found detached (the reconnect owns recovery then).
 	DefaultUpgradeCooldown = 30 * time.Second
 
-	// PeerRelayRTTMargin: a peer relay must be within this of the live relay
-	// RTT to win, so a nearby peer offloads the edge but a slow cross-ocean peer
-	// never degrades a fast local edge. Both sides are 1-RTT path samples: the
-	// peer-relay candidate RTT is the post-handshake preface round trip (see
-	// probeQUIC, which peer-relay legs keep), and the relay RTT is
-	// resume.Client.SampleRTT's PING/PONG.
-	PeerRelayRTTMargin = 25 * time.Millisecond
-	// DirectRTTMargin: a direct path wins unless it is dramatically slower,
-	// protecting against bizarre asymmetric routing while never rejecting a
-	// normal LAN/WAN direct link. The direct candidate RTT is likewise a 1-RTT
-	// sample, comparable to the relay's 1-RTT PING/PONG: on a rung-3 direct leg
-	// (tunn-direct/3) it is the bare QUIC+TLS handshake duration — the connect
-	// itself, since the token rides the handshake — and on a rung-2 fallback it
-	// is the post-handshake preface round trip.
-	DirectRTTMargin = 50 * time.Millisecond
-
 	// PeerRelayLateralMinGain and PeerRelayLateralMinRatio gate a lateral
 	// peer-relay → peer-relay swap: the session only moves sideways when the
 	// candidate is materially faster, so a marginal win can never make two
@@ -98,10 +82,17 @@ func tierForKind(kind string) pathTier {
 }
 
 // setPathTier records the tier of the path the session is riding.
-func (r *runner) setPathTier(t pathTier) { r.pathTier.Store(int32(t)) }
+func (r *runner) setPathTier(t pathTier) { r.pathCtrl.setPathTier(t) }
 
 // currentTier returns the tier of the path the session is currently riding.
-func (r *runner) currentTier() pathTier { return pathTier(r.pathTier.Load()) }
+func (r *runner) currentTier() pathTier { return r.pathCtrl.currentTier() }
+
+func (r *runner) minDwell() time.Duration {
+	if r.cfg.UpgradeCooldown > 0 && r.cfg.UpgradeCooldown < DefaultMinDwell {
+		return r.cfg.UpgradeCooldown
+	}
+	return DefaultMinDwell
+}
 
 // kickUpgrade wakes the background upgrade loop without waiting for its current
 // backoff or cooldown, so a fall back to a slower tier is re-probed at once. It
@@ -201,58 +192,6 @@ func (r *runner) upgradeBackoff(idx int) time.Duration {
 	return d
 }
 
-// acceptUpgrade is the speed-selection policy: never switch to a path slower
-// than the one the session is on now (the live transport's 1-RTT sample). A
-// direct LAN/WAN path is preferred unless it is dramatically slower or would
-// land at/above DirectDegradeHardRTT while the current path is healthy (below
-// DirectDegradeHardRTT); a peer relay is preferred only when it is at least as
-// fast as the current path (within a small margin). With no current RTT sample
-// yet, any answer is accepted (a direct/peer-relay path is generally
-// preferable).
-func acceptUpgrade(kind string, candRTT, curRTT time.Duration, haveCur bool) bool {
-	if !haveCur {
-		return true
-	}
-	switch kind {
-	case "peer-relay":
-		return candRTT <= curRTT+PeerRelayRTTMargin
-	default: // direct, direct-wan
-		if candRTT >= DirectDegradeHardRTT && curRTT < DirectDegradeHardRTT {
-			return false
-		}
-		return candRTT <= curRTT*2+DirectRTTMargin
-	}
-}
-
-// acceptUpgradeForTier is acceptUpgrade extended with lateral peer-relay moves.
-// A session already riding a peer relay may only swap to another peer relay
-// when the candidate is materially faster (peerRelayLateralWins) and there is a
-// live RTT sample to compare against — never blind, so a sideways swap can
-// never fire on a stale or missing measurement. Direct upgrades (from the relay
-// or a peer relay) and peer-relay upgrades from the central relay keep
-// acceptUpgrade's policy unchanged.
-func acceptUpgradeForTier(curTier pathTier, kind string, candRTT, curRTT time.Duration, haveCur bool) bool {
-	if curTier == pathPeerRelay && kind == "peer-relay" {
-		if !haveCur {
-			return false
-		}
-		return peerRelayLateralWins(candRTT, curRTT)
-	}
-	return acceptUpgrade(kind, candRTT, curRTT, haveCur)
-}
-
-// peerRelayLateralWins reports whether swapping an existing peer relay for a
-// candidate measured at candRTT is a material improvement over curRTT. The gain
-// must clear BOTH gates: at least PeerRelayLateralMinGain absolute, and at
-// least PeerRelayLateralMinRatio relative. The ratio is checked in integer math
-// (candRTT*5 <= curRTT*4 is ≥20% faster) to avoid a float divide.
-func peerRelayLateralWins(candRTT, curRTT time.Duration) bool {
-	if curRTT-candRTT < PeerRelayLateralMinGain {
-		return false
-	}
-	return candRTT*5 <= curRTT*4
-}
-
 // startUpgrade launches the background path-upgrade loop for a resumed session.
 // It runs unconditionally — the loop decides what to do from the live path tier
 // — and TUNN_UPGRADE=false disables it.
@@ -331,9 +270,16 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 			}
 			// Compare against any live RTT sample already observed on the relay
 			// without issuing an extra blocking SampleRTT round-trip during
-			// startup; when !haveCur, acceptUpgrade prefers the direct path.
+			// startup; when !haveCur, shouldSwitch prefers the direct path.
 			curRTT, haveCur := cl.LastRTT()
-			if !acceptUpgrade(dw.kind, dw.rtt, curRTT, haveCur) {
+			if !haveCur {
+				curRTT = 0
+			}
+			if !r.pathCtrl.canCarryoverTo(pathSnapshot{
+				Tier: tierForKind(dw.kind),
+				Kind: dw.kind,
+				RTT:  dw.rtt,
+			}, curRTT) {
 				r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, dw.rtt, curRTT)
 				_ = dw.rw.Close()
 				continue
@@ -345,10 +291,10 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 			if rtt, ok := cl.LastRTT(); ok && rtt > 0 {
 				dw.rtt = rtt
 			}
-			r.setPathTier(tierForKind(dw.kind))
+			toPublish := r.pathCtrl.commitSwap(dw, r.clockNow())
 			r.setActiveDirect(dw)
 			r.dbg("resume: upgraded to direct-wan (carryover)")
-			r.reportRoute(dw)
+			r.emitRoute(toPublish)
 			return
 		}
 	}
@@ -365,7 +311,6 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 	if r.currentTier() == pathDirect && delay > DefaultUpgradeDelay {
 		delay = DefaultUpgradeDelay
 	}
-	backoff := 0
 	degradeBackoff := 0
 	pastInitialDelay := false
 	for {
@@ -382,6 +327,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			stopTimer()
 			// A fall back just re-armed us: re-probe now, not after a stale
 			// backoff or cooldown.
+			r.pathCtrl.resetUpgradeBackoff()
 			delay = 0
 			degradeBackoff = 0
 			pastInitialDelay = true
@@ -393,7 +339,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		}
 		tier := r.currentTier()
 		if tier == pathDirect {
-			backoff = 0
+			r.pathCtrl.resetUpgradeBackoff()
 			if !cl.Connected() {
 				degradeBackoff = 0
 				delay = r.degradeCheckInterval()
@@ -422,7 +368,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		if !cl.Connected() {
 			// Detached: the resume reconnect owns recovery. Re-arm after a
 			// cooldown so a fall back to the relay is picked up later.
-			backoff = 0
+			r.pathCtrl.resetUpgradeBackoff()
 			delay = r.upgradeCooldown()
 			continue
 		}
@@ -431,7 +377,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			continue
 		}
 		// Sample the live path's RTT before racing so slow direct/direct-wan
-		// probes that would fail acceptUpgrade can be discarded in-race without
+		// probes that fail shouldSwitch can be discarded in-race without
 		// canceling an in-flight peer-relay attempt.
 		curRTT, haveCur := cl.LastRTT()
 		if !haveCur {
@@ -440,36 +386,37 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			cancel()
 		}
 		if !cl.Connected() {
-			backoff = 0
+			r.pathCtrl.resetUpgradeBackoff()
 			delay = r.upgradeCooldown()
 			continue
 		}
+		if haveCur && curRTT < DirectDegradeHardRTT {
+			if rem := r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()); rem > 0 {
+				delay = rem
+				continue
+			}
+		}
 		acceptDirect := func(w *winner) bool {
-			if haveCur && !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, haveCur) {
-				return false
-			}
-			if _, isDeg := r.directDegradedState(); isDeg && w.rtt >= DirectDegradeHardRTT {
-				return false
-			}
-			return true
+			return r.pathCtrl.canSwitchTo(pathSnapshot{
+				Tier: tierForKind(w.kind),
+				Kind: w.kind,
+				RTT:  w.rtt,
+			}, curRTT, haveCur, r.minDwell(), r.clockNow())
 		}
 		// On the relay, race direct + peer-relay; on a peer relay, race direct
-		// + peer-relay too — a laterally faster peer relay (mostly, e.g., a
-		// nearer room relay than the one first-finisher racing picked) can now
-		// take over, gated by the hysteresis margin in acceptUpgradeForTier so
-		// two comparable relays never trade the session back and forth.
+		// + peer-relay too — a laterally faster peer relay can take over,
+		// gated by the unified hysteresis comparator.
 		w, err := r.probeUpgradeOpts(ctx, tier == pathRelay || tier == pathPeerRelay, acceptDirect)
 		if !cl.Connected() {
 			if w != nil && w.rw != nil {
 				_ = w.rw.Close()
 			}
-			backoff = 0
+			r.pathCtrl.resetUpgradeBackoff()
 			delay = r.upgradeCooldown()
 			continue
 		}
 		if err != nil || w == nil {
-			backoff++
-			delay = r.upgradeBackoff(backoff - 1)
+			delay = r.pathCtrl.recordUpgradeResult(pathRelay, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff)
 			if !errors.Is(err, context.Canceled) {
 				r.dbg("upgrade: no faster path (%s), backoff %s", upgradeNoWinnerReason(err), delay)
 			}
@@ -488,96 +435,71 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			curRTT, ok = cl.SampleRTT(sctx)
 			cancel()
 		}
+		candTier := tierForKind(w.kind)
+		_, isDeg := r.directDegradedState()
 		var (
 			candRTT time.Duration
 			swapErr error
 		)
-		if w.kind == "peer-relay" {
-			// Verify the candidate peer-relay path with a live 1-RTT end-to-end
-			// resume PING → PONG round trip to the target before freezing and
-			// committing frameReattach, so lateral/upgrade hysteresis compares
-			// like-for-like live RTT against curRTT.
-			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
-				return acceptUpgradeForTier(tier, w.kind, rtt, curRTT, ok)
-			})
-			if errors.Is(swapErr, resume.ErrSwapRejected) {
-				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
-				backoff++
-				delay = r.upgradeBackoff(backoff - 1)
-				continue
-			}
-		} else if degraded, isDeg := r.directDegradedState(); isDeg && tierForKind(w.kind) == pathDirect {
-			if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, ok) || w.rtt >= DirectDegradeHardRTT {
+		if candTier == pathDirect {
+			if !r.pathCtrl.canSwitchTo(pathSnapshot{
+				Tier: candTier,
+				Kind: w.kind,
+				RTT:  w.rtt,
+			}, curRTT, ok, r.minDwell(), r.clockNow()) {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
 				_ = w.rw.Close()
-				backoff++
-				delay = r.upgradeBackoff(backoff - 1)
+				delay = r.pathCtrl.recordUpgradeResult(candTier, outcomeRejected, r.clockNow(), r.upgradeBackoff)
 				continue
 			}
-			var (
-				qconn      *quic.Conn
-				lostBefore uint64
-			)
+		}
+		var (
+			qconn      *quic.Conn
+			lostBefore uint64
+		)
+		if isDeg && candTier == pathDirect {
 			if qp, isQP := w.rw.(*quicPipe); isQP {
 				qconn = qp.activeConn()
 				if qconn != nil {
 					lostBefore = qconn.ConnectionStats().PacketsLost
 				}
 			}
-			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
-				return r.acceptDirectRecovery(tier, w.kind, reattachRTT, curRTT, ok, degraded, qconn, lostBefore)
-			})
-			if errors.Is(swapErr, resume.ErrSwapRejected) {
+		}
+		candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+			hasLoss := isDeg && candTier == pathDirect && qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore
+			return r.pathCtrl.canSwitchTo(pathSnapshot{
+				Tier:    candTier,
+				Kind:    w.kind,
+				RTT:     reattachRTT,
+				LossDeg: hasLoss,
+			}, curRTT, ok, r.minDwell(), r.clockNow())
+		})
+		if errors.Is(swapErr, resume.ErrSwapRejected) {
+			if isDeg && candTier == pathDirect {
 				r.dbg("upgrade: rejected %s recovery (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
-				backoff++
-				delay = r.upgradeBackoff(backoff - 1)
-				continue
-			}
-			if candRTT <= 0 {
-				candRTT = w.rtt
-			}
-		} else {
-			if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, ok) {
-				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
-				_ = w.rw.Close()
-				backoff++
-				delay = r.upgradeBackoff(backoff - 1)
-				continue
-			}
-			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
-				return acceptUpgradeForTier(tier, w.kind, rtt, curRTT, ok)
-			})
-			if errors.Is(swapErr, resume.ErrSwapRejected) {
+			} else {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
-				backoff++
-				delay = r.upgradeBackoff(backoff - 1)
-				continue
 			}
-			if candRTT <= 0 {
-				candRTT = w.rtt
-			}
+			delay = r.pathCtrl.recordUpgradeResult(candTier, outcomeRejected, r.clockNow(), r.upgradeBackoff)
+			continue
 		}
 		if swapErr != nil {
 			r.dbg("upgrade: swap to %s failed: %v", w.kind, swapErr)
-			backoff++
-			delay = r.upgradeBackoff(backoff - 1)
+			delay = r.pathCtrl.recordUpgradeResult(candTier, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff)
 			continue
 		}
-		w.rtt = candRTT
-		// The swap has landed, so the live path really is w.kind now: record
-		// its tier so the next iteration monitors direct health or keeps
-		// probing upward (peer-relay). Non-direct swaps wait upgradeCooldown
-		// (30s default) so two relays cannot oscillate; direct swaps re-arm at
-		// degradeCheckInterval so the first health check is not delayed 30s.
-		if tierForKind(w.kind) == pathDirect {
-			r.clearDirectDegraded()
+		if candRTT <= 0 {
+			candRTT = w.rtt
 		}
-		r.setPathTier(tierForKind(w.kind))
+		w.rtt = candRTT
+		// The swap has landed, so the live path really is w.kind now: commit
+		// into pathController (clearing directDegraded when direct, updating
+		// tier/routeKind/lastDirectAt) and emit the route outside pc.mu.
+		toPublish := r.pathCtrl.commitSwap(w, r.clockNow())
 		r.setActiveDirect(w)
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
-		r.reportRoute(w)
-		backoff = 0
-		if tierForKind(w.kind) == pathDirect {
+		r.emitRoute(toPublish)
+		if candTier == pathDirect {
 			r.observeDirectRTT(candRTT)
 			delay = r.degradeCheckInterval()
 		} else {
@@ -643,14 +565,13 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		r.rebind(ctx)
 	}
 	if tier == pathPeerRelay {
-		curEpoch := r.roamEpoch.Load()
-		if curEpoch > r.udpBoundEpoch.Load() && curEpoch > r.peerRelayProbedEpoch.Load() {
+		if curEpoch, ok := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); ok {
 			// On pathPeerRelay the live session rides r.tr, so we must NOT rebind
 			// r.udpTransport in place. Instead, after a new roam epoch, run the
 			// probe over a freshly bound temporary UDP socket: if it produces a
 			// winner, retire the temporary bundle tied to that winner's QUIC conn
 			// lifetime; otherwise tear it down at once.
-			r.peerRelayProbedEpoch.Store(curEpoch)
+			r.pathCtrl.markPeerRelayProbedEpoch(curEpoch)
 			return r.probeUpgradeOnTempSocket(ctx, pctx, allowPeerRelay, acceptDirect)
 		}
 	}

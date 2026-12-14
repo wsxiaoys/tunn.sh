@@ -495,7 +495,10 @@ func TestPeerRelayRoamPreservesLiveSocketWhenProbeFails(t *testing.T) {
 // NOT bind a fresh temporary socket; only netmon.ReasonIface triggers one.
 func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 	t.Parallel()
-	cl, _ := loopbackResumeClient(t)
+	probed := make(chan struct{}, 8)
+	cl, _ := loopbackResumeClientWithConfig(t, 0, func(cfg *resume.Config) {
+		cfg.OnProbe = func() { probed <- struct{}{} }
+	})
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
 	var sockCount atomic.Int32
@@ -507,6 +510,7 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 	netChanges := make(chan netmon.Change)
 	netProbe := make(chan struct{})
 	probeRan := make(chan struct{}, 8)
+	handled := make(chan struct{}, 8)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 
 	r := newPeerRelayRunner(t, Config{
@@ -520,7 +524,8 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
 			return netChanges, func() {}
 		},
-		newSocket: newSocket,
+		newSocket:     newSocket,
+		onRoamHandled: func() { handled <- struct{}{} },
 	}, tr)
 	r.udpTransport.newSocket = newSocket
 	r.now = clock.Now
@@ -548,17 +553,28 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 		t.Fatal("timed out sending Probe")
 	}
 	select {
+	case <-probed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ProbeNow did not run on Probe")
+	}
+	select {
 	case <-probeRan:
 	case <-time.After(3 * time.Second):
 		t.Fatal("upgradeLoop did not run on Probe")
+	}
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Probe onRoamHandled")
 	}
 	if got := sockCount.Load(); got != 0 {
 		t.Fatalf("same-network Probe bound %d fresh socket(s), want 0", got)
 	}
 
-	// Advance past activeChangeCoalesceWindow so ReasonWake from netmon is not
-	// coalesced with the earlier Probe from the other source.
-	clock.Advance(activeChangeCoalesceWindow + 50*time.Millisecond)
+	// Advance past probeDebounceWindow so ReasonWake from netmon is not
+	// debounced: liveness ProbeNow must run without binding a fresh socket and
+	// without repeating kickUpgrade in the same epoch.
+	clock.Advance(probeDebounceWindow + 50*time.Millisecond)
 
 	// Trigger ReasonWake (not a real interface change).
 	select {
@@ -567,9 +583,19 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 		t.Fatal("timed out sending ReasonWake")
 	}
 	select {
-	case <-probeRan:
+	case <-probed:
 	case <-time.After(3 * time.Second):
-		t.Fatal("upgradeLoop did not run on ReasonWake")
+		t.Fatal("ProbeNow did not run on ReasonWake")
+	}
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ReasonWake onRoamHandled")
+	}
+	select {
+	case <-probeRan:
+		t.Fatal("ReasonWake unexpectedly repeated upgradeLoop probe in the same epoch")
+	default:
 	}
 	if got := sockCount.Load(); got != 0 {
 		t.Fatalf("ReasonWake bound %d fresh socket(s), want 0", got)
@@ -578,8 +604,9 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 
 // TestPeerRelayRoamReachableDuringDegradeAndHedgeHold verifies that a genuine
 // netmon.ReasonIface roam while on pathPeerRelay with BOTH a direct-degrade
-// hold and a hedge hold armed clears both holds and immediately probes on a
-// fresh temporary socket.
+// hold and a hedge hold armed clears the direct-degrade hold, caps the
+// short-cycle hedge hold to upgradeCooldown/2 (15s), and probes on a fresh
+// temporary socket once the preserved min-hold elapses.
 func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 	t.Parallel()
 	cl, _ := loopbackResumeClient(t)
@@ -597,6 +624,7 @@ func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 	var subOnce sync.Once
 	netChanges := make(chan netmon.Change)
 	probeRan := make(chan struct{}, 4)
+	handled := make(chan struct{}, 4)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 
 	r := newPeerRelayRunner(t, Config{
@@ -610,7 +638,8 @@ func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}
 		},
-		newSocket: newSocket,
+		newSocket:     newSocket,
+		onRoamHandled: func() { handled <- struct{}{} },
 		startRelayFn: func(_ context.Context, ch chan<- *winner) {
 			ch <- &winner{kind: "relay", rw: nopDuplex{}}
 		},
@@ -630,7 +659,7 @@ func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 	// Arm a 30s hedge hold (streak 2) AND a 30s direct-degrade hold on pathPeerRelay.
 	for i := 0; i < 2; i++ {
 		r.setPathTier(pathDirect)
-		r.lastDirectChange.Store(clock.Now().UnixNano())
+		r.pathCtrl.setDirectSince(clock.Now())
 		clock.Advance(2 * time.Second)
 		conn, commit, err := r.hedgeDial(context.Background())
 		if err != nil {
@@ -668,14 +697,35 @@ func TestPeerRelayRoamReachableDuringDegradeAndHedgeHold(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonIface")
 	}
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ReasonIface onRoamHandled")
+	}
+
+	if rem := r.directDegradeHoldRemaining(30 * time.Second); rem != 0 {
+		t.Fatalf("directDegradeHoldRemaining after ReasonIface = %s, want 0", rem)
+	}
+	if rem := r.hedgeHoldRemaining(); rem != 15*time.Second {
+		t.Fatalf("hedgeHoldRemaining after ReasonIface = %s, want 15s (upgradeCooldown/2)", rem)
+	}
+	select {
+	case <-probeRan:
+		t.Fatal("upgradeLoop probed immediately despite short-cycle hedge hold preservation")
+	default:
+	}
+
+	// Wait for upgradeLoop to re-arm to the 15s min-hold, then advance 15s.
+	clock.WaitForDuration(t, 15*time.Second)
+	clock.Advance(15 * time.Second)
 
 	select {
 	case <-probeRan:
 	case <-time.After(3 * time.Second):
-		t.Fatal("ReasonIface roam did not break through degrade/hedge hold to run upgrade probe")
+		t.Fatal("upgradeLoop did not probe after decayed 15s hedge hold elapsed")
 	}
 
 	if got := sockCount.Load(); got != 1 {
-		t.Fatalf("ReasonIface roam while held bound %d fresh socket(s), want 1", got)
+		t.Fatalf("ReasonIface roam after preserved hedge hold bound %d fresh socket(s), want 1", got)
 	}
 }
