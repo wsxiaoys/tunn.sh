@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/features/terminal/domain/image_markup_model.dart';
+import 'package:tunn_app/core/domain/image_markup_model.dart';
 
 void main() {
   group('ImageMarkupPoint', () {

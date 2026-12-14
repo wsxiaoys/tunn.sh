@@ -4,6 +4,7 @@ import 'dart:typed_data' show BytesBuilder;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
@@ -11,7 +12,6 @@ import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_redactor.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 
 /// Opens the unified in-app feedback modal bottom sheet.
 ///

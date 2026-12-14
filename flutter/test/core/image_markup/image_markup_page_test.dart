@@ -3,9 +3,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/image_markup_model.dart';
+import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/terminal/domain/image_markup_model.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 
 /// Generates an asymmetric 4-quadrant PNG (default 80x40) so every rotation
 /// (90/180/270) and crop produces distinct dimensions and quadrant colors:

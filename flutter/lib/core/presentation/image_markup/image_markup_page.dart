@@ -3,13 +3,13 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/image_markup_model.dart';
+import 'package:tunn_app/core/presentation/image_markup/image_markup_crop_overlay.dart';
+import 'package:tunn_app/core/presentation/image_markup/image_markup_renderer.dart';
+import 'package:tunn_app/core/presentation/image_markup/image_markup_toolbar.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/terminal/domain/image_markup_model.dart';
-import 'package:tunn_app/features/terminal/presentation/image_markup_renderer.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_crop_overlay.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_toolbar.dart';
 
-export 'package:tunn_app/features/terminal/presentation/image_markup_renderer.dart';
+export 'package:tunn_app/core/presentation/image_markup/image_markup_renderer.dart';
 
 /// Result returned by [TerminalImageMarkupPage].
 ///
