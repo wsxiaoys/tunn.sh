@@ -94,6 +94,8 @@ type PingConfig struct {
 	newSocket func() (net.PacketConn, error)
 	// hasPublicV6 overrides netiface.HasPublicIPv6(netiface.List()) (a test seam).
 	hasPublicV6 func() bool
+	// hasLocalV6 overrides local IPv6 availability for ULA/link-local candidate filtering (a test seam).
+	hasLocalV6 func() bool
 }
 
 // RouteResult is one route's outcome.
@@ -158,7 +160,7 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 		cfg:          cfg,
 		transport:    tr,
 		diagTrans:    dt,
-		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6},
+		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
 	}
 	return p.run(ctx, res)
 }

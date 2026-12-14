@@ -41,7 +41,10 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 	// means no LAN path, so skip without burning a punch round and a dial
 	// timeout on it. Public unicast host candidates (global IPv6 / public IPv4)
 	// are probed under direct-wan instead.
-	knownHost := lanHostCandidates(info.Candidates)
+	selectLAN := func(cands []proto.Candidate) []proto.Candidate {
+		return p.filterRoutableCandidates(lanHostCandidates(cands))
+	}
+	knownHost := selectLAN(info.Candidates)
 	if info.Candidates != nil && len(knownHost) == 0 {
 		return skippedAttempt(r, "no host candidates")
 	}
@@ -59,14 +62,14 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 			}
 		}
 		// Cold start: early punch on the known LAN host candidates.
-		return p.routeDirectReady(ctx, r, false, false, lanHostCandidates, knownHost, pub, nil, lanDialTimeout, start)
+		return p.routeDirectReady(ctx, r, false, false, selectLAN, knownHost, pub, nil, lanDialTimeout, start)
 	}
 	// No usable resolve info: classic punch-then-dial.
 	pr, err := p.punch(ctx, nil)
 	if err != nil {
 		return failedAttempt(r, "punch: "+err.Error(), start)
 	}
-	host := lanHostCandidates(pr.cands)
+	host := selectLAN(pr.cands)
 	if len(host) == 0 {
 		return skippedAttempt(r, "no host candidates")
 	}
@@ -103,10 +106,13 @@ func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerCla
 	ipv4PunchUsable := info.NAT != stun.NATSymmetric && (srflx != nil || callerClass == stun.NATSymmetric)
 	reversePunchUsable := info.NAT == stun.NATSymmetric && callerClass == stun.NATCone && srflx != nil
 	selectWAN := func(cands []proto.Candidate) []proto.Candidate {
+		var selected []proto.Candidate
 		if ipv4PunchUsable {
-			return wanCandidates(cands)
+			selected = wanCandidates(cands)
+		} else {
+			selected = wanDirectCandidates(cands)
 		}
-		return wanDirectCandidates(cands)
+		return p.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, selected))
 	}
 	knownWAN := selectWAN(info.Candidates)
 	if len(knownWAN) == 0 && !reversePunchUsable {
@@ -385,8 +391,9 @@ func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAtt
 		}
 		cache := p.ticketCacheFor(pub)
 		tlsx := pinTLSDirectCached(pub, off.PunchToken, proto.DirectFlagDiag, cache)
-		for _, c := range orderCandidates(off.Candidates) {
-			timeout, ok := peerRelayTargetTimeout(srflx, off.Candidates, c)
+		offerCands := p.filterRoutableCandidates(synthesizeNAT64Candidates(ctx, off.Candidates))
+		for _, c := range orderCandidates(offerCands) {
+			timeout, ok := peerRelayTargetTimeout(srflx, offerCands, c)
 			if !ok {
 				p.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 				continue

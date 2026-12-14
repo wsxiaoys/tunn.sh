@@ -523,6 +523,7 @@ func TestDualStackIPv6PingClassifiesAsWAN(t *testing.T) {
 		Log:             io.Discard,
 		Transport:       tr,
 		newSocket:       func() (net.PacketConn, error) { return callerEP, nil },
+		hasPublicV6:     func() bool { return true },
 	})
 	if err != nil {
 		t.Fatalf("Ping: %v", err)
