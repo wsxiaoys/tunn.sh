@@ -63,9 +63,9 @@ const (
 	// signalSpawnWait bounds how long a caller waits for a freshly spawned
 	// proxy's socket to become dialable.
 	signalSpawnWait = 3 * time.Second
-	// signalRequestTimeout bounds one request against the proxy (the op itself
-	// is bounded server-side by the punch/relay timeouts).
-	signalRequestTimeout = 20 * time.Second
+	// signalRequestTimeout bounds one request against the proxy when the caller
+	// context carries no tighter deadline (aligned with dial.PunchTimeout).
+	signalRequestTimeout = dial.PunchTimeout
 	// defaultSignalReconnectDelay is the backoff between upstream reconnect
 	// attempts of a persistent proxy. It is deliberately unhurried: a
 	// persistent upstream that cannot authenticate would otherwise respawn ssh
@@ -273,7 +273,10 @@ func (c signalClient) request(ctx context.Context, relay, op, target string, pay
 	if resp, err := signalRoundTrip(ctx, sock, req); err == nil {
 		return resp, nil
 	}
-	if err := c.spawn(relay, sock); err != nil {
+	if err := ctx.Err(); err != nil {
+		return proto.SignalResp{}, err
+	}
+	if err := c.spawn(ctx, relay, sock); err != nil {
 		return proto.SignalResp{}, err
 	}
 	return signalRoundTrip(ctx, sock, req)
@@ -287,16 +290,24 @@ func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (pro
 		return proto.SignalResp{}, err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	deadline := time.Now().Add(signalRequestTimeout)
 	if t, ok := ctx.Deadline(); ok && t.Before(deadline) {
 		deadline = t
 	}
 	_ = conn.SetDeadline(deadline)
 	if err := proto.WriteSignalReq(conn, req); err != nil {
+		if ctx.Err() != nil {
+			return proto.SignalResp{}, ctx.Err()
+		}
 		return proto.SignalResp{}, err
 	}
 	var resp proto.SignalResp
 	if err := proto.ReadSignalResp(conn, &resp); err != nil {
+		if ctx.Err() != nil {
+			return proto.SignalResp{}, ctx.Err()
+		}
 		return proto.SignalResp{}, err
 	}
 	if resp.Error == proto.SignalUnavailable {
@@ -317,23 +328,24 @@ func (c signalClient) warm(relay string) error {
 	if signalDialable(sock) {
 		return nil
 	}
-	if err := c.spawn(relay, sock); err != nil {
+	ctx := context.Background()
+	if err := c.spawn(ctx, relay, sock); err != nil {
 		return err
 	}
-	return waitForSignal(sock)
+	return waitForSignal(ctx, sock)
 }
 
 // spawnSignalProxy starts the detached `tunn _signal` proxy for relay if none is
 // running.
 func spawnSignalProxy(relay, sock string) error {
-	return (signalClient{}).spawn(relay, sock)
+	return (signalClient{}).spawn(context.Background(), relay, sock)
 }
 
 // spawn starts the detached `tunn _signal` proxy for relay if none is running.
 // It serializes on the spawn lock, re-checks the socket under the lock (a
 // concurrent spawner may have won), clears a stale socket file, and launches
 // the child in its own session with stdio on /dev/null.
-func (c signalClient) spawn(relay, sock string) error {
+func (c signalClient) spawn(ctx context.Context, relay, sock string) error {
 	if _, err := c.ensureDir(); err != nil {
 		return err
 	}
@@ -351,7 +363,7 @@ func (c signalClient) spawn(relay, sock string) error {
 			return err
 		}
 	}
-	return waitForSignal(sock)
+	return waitForSignal(ctx, sock)
 }
 
 // launch starts the detached proxy child. It does not wait for it.
@@ -390,18 +402,25 @@ func signalDialable(sock string) bool {
 	return true
 }
 
-// waitForSignal polls sock until a proxy accepts a connection or the spawn wait
-// elapses.
-func waitForSignal(sock string) error {
+// waitForSignal polls sock until a proxy accepts a connection, ctx is done, or
+// the spawn wait elapses.
+func waitForSignal(ctx context.Context, sock string) error {
 	deadline := time.Now().Add(signalSpawnWait)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if c, err := net.Dial("unix", sock); err == nil {
 			_ = c.Close()
 			return nil
 		} else if time.Now().After(deadline) {
 			return err
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 

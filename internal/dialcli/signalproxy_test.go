@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
@@ -483,7 +484,7 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 		done <- RunSignalProxy(ctx, cfg)
 	}()
 
-	if err := waitForSignal(sock); err != nil {
+	if err := waitForSignal(ctx, sock); err != nil {
 		t.Fatalf("proxy never came up: %v", err)
 	}
 
@@ -708,7 +709,7 @@ func TestRunSignalProxyPersistentRebuildsNowOnNetChange(t *testing.T) {
 		done <- RunSignalProxyPersistent(ctx, cfg)
 	}()
 
-	if err := waitForSignal(sock); err != nil {
+	if err := waitForSignal(ctx, sock); err != nil {
 		t.Fatalf("proxy never came up: %v", err)
 	}
 	if !waitSignalStarts(t, logPath, 1, 3*time.Second) {
@@ -772,7 +773,7 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 		t.Fatal("the first upstream never started")
 	}
 	first := time.Now()
-	if err := waitForSignal(sock); err != nil {
+	if err := waitForSignal(ctx, sock); err != nil {
 		t.Fatalf("proxy never came up: %v", err)
 	}
 	if !waitSignalStarts(t, logPath, 2, 3*time.Second) {
@@ -793,5 +794,108 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 	}
 	if signalDialable(sock) {
 		t.Error("socket still dialable after cancel")
+	}
+}
+
+// TestSignalRequestRespectsContextDeadlineWithoutRetry verifies that the
+// desktop signaling timeout constants match internal/dial's canonical 8s bounds
+// and that a stalled `_signal` proxy fails promptly when the caller context
+// expires (without spawning or retrying for another timeout window).
+func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {
+	t.Parallel()
+	if dial.PunchTimeout != 8*time.Second || dial.RelaySignalTimeout != 8*time.Second || dial.ResolveTimeout != 8*time.Second {
+		t.Fatalf("dial timeouts = (%v, %v, %v), want all 8s", dial.PunchTimeout, dial.RelaySignalTimeout, dial.ResolveTimeout)
+	}
+	if signalRequestTimeout != dial.PunchTimeout {
+		t.Fatalf("signalRequestTimeout = %v, want dial.PunchTimeout (%v)", signalRequestTimeout, dial.PunchTimeout)
+	}
+
+	rtDir := shortTempDir(t, "sigstall")
+	relay := "tunn.sh"
+	spawned := 0
+	sc := signalClient{
+		runtimeDir: rtDir,
+		sshCmd:     []string{"ssh"},
+		home:       rtDir,
+		hasHome:    true,
+		hasAgent:   true,
+		spawnFn: func(string, string) error {
+			spawned++
+			return errors.New("unexpected spawn after ctx deadline")
+		},
+	}
+	sock := sc.socketPath(relay)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Accept connections and read requests, but never answer (simulating a
+	// half-open upstream `_signal` stream).
+	var accepted []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			accepted = append(accepted, c)
+			mu.Unlock()
+			go func(c net.Conn) {
+				var req proto.SignalReq
+				_ = proto.ReadSignalReq(c, &req)
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		mu.Lock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+
+	tr := &Transport{
+		relay:  relay,
+		target: "gpu.tunn",
+		port:   "22",
+		signal: sc,
+	}
+
+	// Verify Resolve, Relay, and StartPunch().Exchange all fail at the caller's
+	// deadline without triggering a spawn/retry.
+	for _, tc := range []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{"Resolve", func(ctx context.Context) error { _, err := tr.Resolve(ctx); return err }},
+		{"Relay", func(ctx context.Context) error { _, err := tr.Relay(ctx, proto.RelayReq{}); return err }},
+		{"Exchange", func(ctx context.Context) error {
+			p, err := tr.StartPunch(ctx)
+			if err != nil {
+				return err
+			}
+			defer p.Close()
+			_, err = p.Exchange(proto.PunchReq{})
+			return err
+		}},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		start := time.Now()
+		err := tc.call(ctx)
+		elapsed := time.Since(start)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%s error = %v, want context.DeadlineExceeded", tc.name, err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("%s took %v, want ~60ms", tc.name, elapsed)
+		}
+	}
+	if spawned != 0 {
+		t.Fatalf("spawnFn called %d times after context deadline, want 0", spawned)
 	}
 }

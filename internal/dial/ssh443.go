@@ -1,6 +1,8 @@
 package dial
 
 import (
+	"context"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -16,9 +18,13 @@ import (
 // policy: off, always, or auto (probe :22 once and fall back only when it is
 // unreachable; default).
 const (
-	dialSSH443Env      = "TUNN_SSH_443"
-	dialSSH443URLEnv   = "TUNN_SSH_443_URL"
-	ssh443ProbeTimeout = 2 * time.Second
+	dialSSH443Env    = "TUNN_SSH_443"
+	dialSSH443URLEnv = "TUNN_SSH_443_URL"
+	// SSH443AutoHeadStart is how long auto mode gives direct TCP :22 before
+	// starting the :443 WebSocket fallback concurrently (Happy Eyeballs). If
+	// :22 fails immediately (e.g. RST / connection refused), :443 starts at
+	// once; if :22 is silently blackholed, :443 still connects promptly.
+	SSH443AutoHeadStart = 250 * time.Millisecond
 )
 
 // SSH443Mode returns the fallback policy: explicit TUNN_SSH_443 wins,
@@ -54,4 +60,110 @@ func SSH443URL(relay string) (string, bool) {
 		return "", false
 	}
 	return "wss://" + host + ":443", true
+}
+
+// DialSSH443Auto runs a Happy Eyeballs staggered race between direct TCP :22
+// and :443 WebSocket: dialTCP starts immediately; if it fails fast (RST /
+// refused), dialWS starts at once; if dialTCP is still pending after
+// SSH443AutoHeadStart, dialWS starts concurrently. First to succeed wins; the
+// loser's context is cancelled and any late-arriving loser connection is
+// closed.
+func DialSSH443Auto(ctx context.Context, dialTCP, dialWS func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+		isWS bool
+	}
+	tcpCtx, tcpCancel := context.WithCancel(ctx)
+	wsCtx, wsCancel := context.WithCancel(ctx)
+	defer tcpCancel()
+	defer wsCancel()
+
+	resCh := make(chan result, 2)
+	go func() {
+		conn, err := dialTCP(tcpCtx)
+		resCh <- result{conn: conn, err: err, isWS: false}
+	}()
+
+	var wsStarted bool
+	startWS := func() {
+		if wsStarted {
+			return
+		}
+		wsStarted = true
+		go func() {
+			conn, err := dialWS(wsCtx)
+			resCh <- result{conn: conn, err: err, isWS: true}
+		}()
+	}
+
+	drainLater := func(n int) {
+		if n <= 0 {
+			return
+		}
+		go func() {
+			for range n {
+				if late := <-resCh; late.conn != nil {
+					_ = late.conn.Close()
+				}
+			}
+		}()
+	}
+
+	timer := time.NewTimer(SSH443AutoHeadStart)
+	defer timer.Stop()
+
+	var tcpErr, wsErr error
+	remaining := 1
+
+	select {
+	case r := <-resCh:
+		remaining--
+		if r.err == nil {
+			return r.conn, nil
+		}
+		tcpErr = r.err
+		if ctx.Err() != nil {
+			return nil, tcpErr
+		}
+		startWS()
+		remaining++
+	case <-timer.C:
+		startWS()
+		remaining++
+	case <-ctx.Done():
+		tcpCancel()
+		drainLater(remaining)
+		return nil, ctx.Err()
+	}
+
+	for remaining > 0 {
+		select {
+		case r := <-resCh:
+			remaining--
+			if r.err == nil {
+				if r.isWS {
+					tcpCancel()
+				} else {
+					wsCancel()
+				}
+				drainLater(remaining)
+				return r.conn, nil
+			}
+			if r.isWS {
+				wsErr = r.err
+			} else {
+				tcpErr = r.err
+			}
+		case <-ctx.Done():
+			tcpCancel()
+			wsCancel()
+			drainLater(remaining)
+			return nil, ctx.Err()
+		}
+	}
+	if wsErr != nil {
+		return nil, wsErr
+	}
+	return nil, tcpErr
 }

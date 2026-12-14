@@ -10,10 +10,12 @@ import (
 )
 
 const (
-	// relaySignalTimeout bounds the peer-relay signaling exchange.
-	relaySignalTimeout = 8 * time.Second
-	// resolveTimeout bounds the resolve metadata lookup.
-	resolveTimeout = 8 * time.Second
+	// PunchTimeout bounds one punch signaling exchange over the relay.
+	PunchTimeout = 8 * time.Second
+	// RelaySignalTimeout bounds the peer-relay signaling exchange.
+	RelaySignalTimeout = 8 * time.Second
+	// ResolveTimeout bounds the resolve metadata lookup.
+	ResolveTimeout = 8 * time.Second
 )
 
 // RelayTransport is the relay-side half of `tunn dial`: the punch signaling
@@ -61,7 +63,7 @@ type resumeFallbackTransport interface{ SetResumeFallback(bool) }
 // after a network switch dials fresh instead of stalling on a half-open TCP
 // socket while concurrent reconnects coalesce onto one fresh dial) and by
 // dialcli.Transport (to re-evaluate :22 vs :443 ProxyCommand reachability on
-// roam and tear down any stale ControlMaster when the transport mode changes).
+// roam and tear down any stale ControlMaster).
 type stalePoolRetirer interface{ RetireStalePool(before time.Time) }
 
 // DiagTransport is the optional relay-side capability the diagnostic runner

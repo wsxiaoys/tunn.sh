@@ -504,3 +504,79 @@ func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
 		t.Fatalf("controlPath %q expands to %d bytes (>= 104-byte macOS sun_path limit)", got, expandedLen)
 	}
 }
+
+// TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged pins that
+// RetireStalePool always sets resetControlMaster = true so a Wi-Fi A (:22) ->
+// Wi-Fi B (:22) roam tears down the pre-roam ControlMaster with `ssh -O exit`
+// on the next DialRelay even when :22 remains reachable on the new network.
+func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is not used on Windows; see TestEnsureControlMasterSkipsWindows")
+	}
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
+
+	origProbe := probeRelay22
+	probeRelay22 = func(context.Context, string) bool { return true }
+	t.Cleanup(func() { probeRelay22 = origProbe })
+
+	ssh, logPath := recordControlMasterFakeSSH(t, 0)
+	cli := NewTransport(TransportConfig{
+		Relay:  "tunn.sh",
+		Target: "gpu.tunn",
+		Port:   "22",
+		SSH:    ssh,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Initial DialRelay: normal `-O check`, then `-W` (no `-O exit`).
+	rw, err := cli.DialRelay(ctx)
+	if err != nil {
+		t.Fatalf("initial DialRelay: %v", err)
+	}
+	_ = rw.Close()
+
+	// 2. Network roam where :22 stays reachable: RetireStalePool must still
+	// force a ControlMaster reset so `ssh -W` does not attach to a half-open
+	// pre-roam master socket.
+	cli.RetireStalePool(time.Now())
+	cli.proxyMu.Lock()
+	wantReset := cli.resetControlMaster
+	cli.proxyMu.Unlock()
+	if !wantReset {
+		t.Fatal("RetireStalePool did not set resetControlMaster = true")
+	}
+
+	rw, err = cli.DialRelay(ctx)
+	if err != nil {
+		t.Fatalf("post-roam DialRelay: %v", err)
+	}
+	_ = rw.Close()
+
+	// 3. Subsequent DialRelay without another roam: back to `-O check`, `-W`.
+	rw, err = cli.DialRelay(ctx)
+	if err != nil {
+		t.Fatalf("steady DialRelay: %v", err)
+	}
+	_ = rw.Close()
+
+	lines := readArgvLog(t, logPath)
+	// Expected sequence:
+	//   0: -O check
+	//   1: -W
+	//   2: -O exit  (forced reset after RetireStalePool, skipping -O check)
+	//   3: -W
+	//   4: -O check
+	//   5: -W
+	if len(lines) != 6 {
+		t.Fatalf("got %d ssh invocations (%q), want 6 (-O check, -W, -O exit, -W, -O check, -W)", len(lines), lines)
+	}
+	wantOps := []string{"-O check", "-W", "-O exit", "-W", "-O check", "-W"}
+	for i, op := range wantOps {
+		if !strings.Contains(lines[i], op) {
+			t.Errorf("invocation %d = %q, want %q", i, lines[i], op)
+		}
+	}
+}

@@ -104,7 +104,6 @@ const (
 	// to settle before the route's RTT is published (see dialWinner); past it
 	// the route is reported by the next race instead of a stale sample.
 	rttReportTimeout = 10 * time.Second
-	punchTimeout     = 8 * time.Second // the punch signaling exchange (ssh)
 	// stunGatherTimeout bounds the caller's STUN gather so a slow or
 	// unreachable STUN server never delays the LAN race for long: the caller
 	// punches with whatever mapping (if any) it has by then.
