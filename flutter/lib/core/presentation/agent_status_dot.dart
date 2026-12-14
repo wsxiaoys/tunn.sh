@@ -21,23 +21,24 @@ Color? agentStatusColor(
   AgentState.error => palette.dangerFor(brightness),
 };
 
-/// The dot colour for an agent [state] in compact tab rows: chromatic for
-/// attention states ([AgentState.blocked], [AgentState.done],
-/// [AgentState.error]), muted monochrome for [AgentState.working], and null
-/// for [AgentState.idle] so resting tabs draw nothing.
+/// The dot colour for an agent [state] in compact status indicators: full
+/// chromatic for urgent states ([AgentState.blocked], [AgentState.error]),
+/// muted mint for [AgentState.done], muted monochrome for
+/// [AgentState.working], and null for [AgentState.idle] so resting rows draw
+/// nothing.
 Color? agentStatusDotColor(
   AgentState state,
   AppPalette palette,
   Brightness brightness,
-) =>
-    agentStatusColor(state, palette, brightness) ??
-    switch (state) {
-      AgentState.working => palette
-          .foregroundFor(brightness)
-          .withValues(alpha: 0.45),
-      AgentState.idle => null,
-      _ => null,
-    };
+) => switch (state) {
+  AgentState.blocked ||
+  AgentState.error => agentStatusColor(state, palette, brightness),
+  AgentState.done => palette.success.withValues(alpha: 0.5),
+  AgentState.working => palette
+      .foregroundFor(brightness)
+      .withValues(alpha: 0.45),
+  AgentState.idle => null,
+};
 
 /// A small status dot (solid by default, or a hollow ring when [outlined]).
 class AgentStatusDot extends StatelessWidget {

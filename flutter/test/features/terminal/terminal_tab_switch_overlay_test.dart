@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -781,6 +782,43 @@ void main() {
         expect(
           find.descendant(of: preview, matching: find.text(snippet)),
           findsOneWidget,
+        );
+
+        // Done alert state uses the muted success dot color.
+        await _pumpSwitchingOverlay(
+          tester,
+          tabTitle: 'fix-auth',
+          blocker: TerminalSwitchBlocker.connecting,
+          previewSnippet: snippet,
+          previewAlertState: AgentState.done,
+          clock: () => fixedNow,
+        );
+        final doneDot = tester.widget<AgentStatusDot>(
+          find.descendant(
+            of: find.byKey(const ValueKey('terminal-switching-preview')),
+            matching: find.byType(AgentStatusDot),
+          ),
+        );
+        expect(
+          doneDot.color,
+          AppPalette.catppuccin.success.withValues(alpha: 0.5),
+        );
+
+        // Working state omits the snapshot status dot.
+        await _pumpSwitchingOverlay(
+          tester,
+          tabTitle: 'fix-auth',
+          blocker: TerminalSwitchBlocker.connecting,
+          previewSnippet: snippet,
+          previewAlertState: AgentState.working,
+          clock: () => fixedNow,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('terminal-switching-preview')),
+            matching: find.byType(AgentStatusDot),
+          ),
+          findsNothing,
         );
 
         // Without previewSnippet, the preview card is omitted.
