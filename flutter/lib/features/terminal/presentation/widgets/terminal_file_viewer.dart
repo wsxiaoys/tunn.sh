@@ -12,12 +12,14 @@ import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_code_view.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_params.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_parts.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_video_player.dart';
 
 export 'package:tunn_app/features/terminal/presentation/widgets/terminal_diff_view.dart'
     show TerminalDiffView, TerminalDiffViewerSnapshot;
+export 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_params.dart';
 
 /// Files larger than this are not previewed at all (for text and images).
 const int previewMaxBytes = 16 << 20;
@@ -80,72 +82,19 @@ bool looksBinary(Uint8List bytes) {
   return false;
 }
 
-/// Snapshot of a [TerminalFileViewer]'s reading position, loaded content, and
-/// queued inline comments, captured when minimizing the viewer to an
-/// edge-docked floating window.
-@immutable
-class TerminalFileViewerSnapshot {
-  const TerminalFileViewerSnapshot({
-    required this.scrollOffset,
-    required this.showSource,
-    this.cachedText,
-    this.cachedImageBytes,
-    this.cachedVideoPath,
-    this.cachedTruncated = false,
-    this.cachedSize = 0,
-    this.comments = const <TerminalInlineComment>[],
-  });
-
-  final double scrollOffset;
-  final bool showSource;
-  final String? cachedText;
-  final Uint8List? cachedImageBytes;
-  final String? cachedVideoPath;
-  final bool cachedTruncated;
-  final int cachedSize;
-  final List<TerminalInlineComment> comments;
-}
-
-/// Builder override for rendering a downloaded video file in
-/// [TerminalFileViewer], primarily for tests and golden checks.
-typedef TerminalVideoPlayerBuilder =
-    Widget Function(
-      BuildContext context,
-      String filePath,
-      AppPalette palette,
-      Brightness brightness,
-    );
-
 /// One file from the node: Markdown rendered with a source toggle, images in
 /// a pinch-zoom viewer, videos with a playback bar, code and text with line
 /// numbers, and inline comments that batch-send to the active terminal agent.
 class TerminalFileViewer extends StatefulWidget {
   const TerminalFileViewer({
     required this.sftp,
-    required this.path,
-    required this.name,
-    required this.subtitle,
+    required this.file,
     required this.palette,
     required this.brightness,
-    required this.onBack,
-    required this.onInsert,
-    this.displayPath,
-    this.onOpenLink,
+    required this.actions,
+    this.comments = const TerminalFileViewerCommentsConfig(),
+    this.initialSnapshot,
     this.linkReconnecting = false,
-    this.initialScrollOffset = 0,
-    this.initialShowSource = false,
-    this.initialText,
-    this.initialImageBytes,
-    this.initialVideoPath,
-    this.initialTruncated = false,
-    this.initialSize = 0,
-    this.initialComments = const <TerminalInlineComment>[],
-    this.initialInlineDraft,
-    this.initialCommentsTrayOpen = false,
-    this.onSendComments,
-    this.onCommentsChanged,
-    this.onMinimize,
-    this.videoPlayerBuilder,
     super.key,
   });
 
@@ -185,77 +134,20 @@ class TerminalFileViewer extends StatefulWidget {
       Key('terminal_file_viewer_comment_edit_$id');
 
   final SftpSession? sftp;
-  final String path;
-
-  /// Shortened path used in inline comment anchors and agent prompts; falls
-  /// back to [path] when omitted.
-  final String? displayPath;
-
-  /// The file's name, shown as the title.
-  final String name;
-
-  /// The file's folder, already shortened for display.
-  final String subtitle;
-
+  final TerminalFileViewerTarget file;
   final AppPalette palette;
   final Brightness brightness;
-  final VoidCallback onBack;
-  final ValueChanged<String> onInsert;
+  final TerminalFileViewerActions actions;
+  final TerminalFileViewerCommentsConfig comments;
 
-  /// Opens a link tapped in a rendered document; null leaves links inert.
-  final ValueChanged<String>? onOpenLink;
+  /// Optional snapshot captured from a minimized floating window for instant
+  /// restore of scroll offset, Markdown mode, cached content, and queued
+  /// comments.
+  final TerminalFileViewerSnapshot? initialSnapshot;
 
   /// Whether the underlying terminal session's resume link is currently
   /// reconnecting, surfaced as causal copy while the file is loading.
   final bool linkReconnecting;
-
-  /// Initial vertical scroll offset when restoring a floated viewer.
-  final double initialScrollOffset;
-
-  /// Initial Markdown source-mode toggle when restoring a floated viewer.
-  final bool initialShowSource;
-
-  /// Cached text content for instant restore while refreshing in background.
-  final String? initialText;
-
-  /// Cached image bytes for instant restore while refreshing in background.
-  final Uint8List? initialImageBytes;
-
-  /// Cached local video file path for instant restore from a floating window.
-  final String? initialVideoPath;
-
-  /// Whether [initialText] was truncated at [textMaxBytes].
-  final bool initialTruncated;
-
-  /// Byte size associated with [initialText], [initialImageBytes], or
-  /// [initialVideoPath].
-  final int initialSize;
-
-  /// Initial queued inline comments (e.g. restored from a floating window).
-  final List<TerminalInlineComment> initialComments;
-
-  /// Optional initial inline comment draft to open immediately.
-  final TerminalInlineCommentDraft? initialInlineDraft;
-
-  /// Optional initial open state for the comments review tray.
-  final bool initialCommentsTrayOpen;
-
-  /// Invoked when the user sends queued inline comments to the terminal agent.
-  /// Returns `true` on success so the viewer clears its queue.
-  final FutureOr<bool> Function(String prompt, int commentCount)?
-  onSendComments;
-
-  /// Invoked whenever the queued inline comments change so a hosting route can
-  /// keep a persisted floating window in sync.
-  final ValueChanged<List<TerminalInlineComment>>? onCommentsChanged;
-
-  /// Minimizes the viewer into a floating window, passing a snapshot of its
-  /// current scroll position, mode, loaded content, and queued comments.
-  final ValueChanged<TerminalFileViewerSnapshot>? onMinimize;
-
-  /// Optional builder for the video player body; defaults to
-  /// [TerminalVideoPlayer].
-  final TerminalVideoPlayerBuilder? videoPlayerBuilder;
 
   @override
   State<TerminalFileViewer> createState() => _TerminalFileViewerState();
@@ -277,7 +169,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   static int _videoTempFileSeq = 0;
 
   late final ScrollController _scrollController = ScrollController(
-    initialScrollOffset: widget.initialScrollOffset,
+    initialScrollOffset: widget.initialSnapshot?.scrollOffset ?? 0,
   );
   late final TerminalInlineCommentsController _commentsController;
   _ViewerPhase _phase = _ViewerPhase.loading;
@@ -296,11 +188,11 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   bool _copied = false;
   String _selectedText = '';
 
-  TerminalFileKind get _kind => terminalFileKind(widget.name);
+  TerminalFileKind get _kind => terminalFileKind(widget.file.name);
 
   String get _displayPath {
-    final override = widget.displayPath;
-    return override != null && override.isNotEmpty ? override : widget.path;
+    final override = widget.file.displayPath;
+    return override != null && override.isNotEmpty ? override : widget.file.path;
   }
 
   void _handleCommentsControllerChanged() {
@@ -312,35 +204,37 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   @override
   void initState() {
     super.initState();
-    _showSource = widget.initialShowSource;
+    final snapshot = widget.initialSnapshot;
+    _showSource = snapshot?.showSource ?? false;
     _commentsController = TerminalInlineCommentsController(
-      initialComments: widget.initialComments,
-      initialDraft: widget.initialInlineDraft,
-      initialTrayOpen: widget.initialCommentsTrayOpen,
-      onCommentsChanged: (comments) => widget.onCommentsChanged?.call(comments),
+      initialComments: snapshot?.comments ?? const <TerminalInlineComment>[],
+      initialDraft: widget.comments.initialInlineDraft,
+      initialTrayOpen: widget.comments.initialTrayOpen,
+      onCommentsChanged: (comments) =>
+          widget.comments.onCommentsChanged?.call(comments),
     );
     _commentsController.addListener(_handleCommentsControllerChanged);
 
     if (_kind == TerminalFileKind.video &&
-        widget.initialVideoPath != null &&
-        File(widget.initialVideoPath!).existsSync()) {
+        snapshot?.cachedVideoPath != null &&
+        File(snapshot!.cachedVideoPath!).existsSync()) {
       _phase = _ViewerPhase.video;
-      _videoPath = widget.initialVideoPath;
+      _videoPath = snapshot.cachedVideoPath;
       _ownsVideoFile = false;
-      _size = widget.initialSize;
+      _size = snapshot.cachedSize;
     } else if (_kind == TerminalFileKind.image &&
-        widget.initialImageBytes != null) {
+        snapshot?.cachedImageBytes != null) {
       _phase = _ViewerPhase.image;
-      _imageBytes = widget.initialImageBytes;
-      _size = widget.initialSize;
+      _imageBytes = snapshot!.cachedImageBytes;
+      _size = snapshot.cachedSize;
       if (widget.sftp != null) {
         unawaited(_load(silent: true));
       }
-    } else if (widget.initialText != null) {
+    } else if (snapshot?.cachedText != null) {
       _phase = _ViewerPhase.text;
-      _text = widget.initialText;
-      _truncated = widget.initialTruncated;
-      _size = widget.initialSize;
+      _text = snapshot!.cachedText;
+      _truncated = snapshot.cachedTruncated;
+      _size = snapshot.cachedSize;
       if (widget.sftp != null) {
         unawaited(_load(silent: true));
       }
@@ -352,7 +246,8 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   @override
   void didUpdateWidget(TerminalFileViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.path != widget.path) {
+    if (oldWidget.file.path != widget.file.path) {
+      final snapshot = widget.initialSnapshot;
       _loadGeneration++;
       if (_ownsVideoFile && !_minimizedToFloat) {
         _deleteTempVideoFile(_videoPath);
@@ -363,12 +258,12 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _videoTotalBytes = null;
       _videoWasCancelled = false;
       _minimizedToFloat = false;
-      _showSource = widget.initialShowSource;
+      _showSource = snapshot?.showSource ?? false;
       _selectedText = '';
       _commentsController.reset(
-        initialComments: widget.initialComments,
-        initialDraft: widget.initialInlineDraft,
-        initialTrayOpen: widget.initialCommentsTrayOpen,
+        initialComments: snapshot?.comments ?? const <TerminalInlineComment>[],
+        initialDraft: widget.comments.initialInlineDraft,
+        initialTrayOpen: widget.comments.initialTrayOpen,
         notify: false,
       );
       if (_scrollController.hasClients) {
@@ -444,7 +339,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     if (sftp == null) {
       return;
     }
-    final path = widget.path;
+    final path = widget.file.path;
     final generation = ++_loadGeneration;
     if (!silent) {
       setState(() {
@@ -458,7 +353,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     }
     try {
       final size = await _remoteSize(sftp, path);
-      if (!mounted || generation != _loadGeneration || widget.path != path) {
+      if (!mounted ||
+          generation != _loadGeneration ||
+          widget.file.path != path) {
         return;
       }
       if (_kind == TerminalFileKind.video) {
@@ -504,7 +401,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         return;
       }
       final data = await sftp.read(path);
-      if (!mounted || generation != _loadGeneration || widget.path != path) {
+      if (!mounted ||
+          generation != _loadGeneration ||
+          widget.file.path != path) {
         return;
       }
       if (data.length > previewMaxBytes) {
@@ -556,7 +455,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         _clampScrollAfterRefresh();
       }
     } catch (error) {
-      if (!mounted || generation != _loadGeneration || widget.path != path) {
+      if (!mounted ||
+          generation != _loadGeneration ||
+          widget.file.path != path) {
         return;
       }
       if (silent) {
@@ -581,7 +482,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     unawaited(
       _downloadVideo(
         sftp: sftp,
-        path: widget.path,
+        path: widget.file.path,
         expectedSize: expectedSize,
         generation: generation,
       ),
@@ -603,7 +504,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     required int? expectedSize,
     required int generation,
   }) async {
-    final localPath = _createVideoTempPath(widget.name);
+    final localPath = _createVideoTempPath(widget.file.name);
     setState(() {
       _phase = _ViewerPhase.videoDownloading;
       _error = null;
@@ -620,7 +521,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
         localPath,
         maxBytes: videoManualPreviewMaxBytes,
         onProgress: (bytesRead, total) {
-          if (!mounted || generation != _loadGeneration || widget.path != path) {
+          if (!mounted ||
+              generation != _loadGeneration ||
+              widget.file.path != path) {
             return;
           }
           final nowMs = progressWatch.elapsedMilliseconds;
@@ -638,9 +541,13 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
           });
         },
         isCancelled: () =>
-            !mounted || generation != _loadGeneration || widget.path != path,
+            !mounted ||
+            generation != _loadGeneration ||
+            widget.file.path != path,
       );
-      if (!mounted || generation != _loadGeneration || widget.path != path) {
+      if (!mounted ||
+          generation != _loadGeneration ||
+          widget.file.path != path) {
         _deleteTempVideoFile(localPath);
         return;
       }
@@ -658,7 +565,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       });
     } on SftpDownloadCancelledException {
       _deleteTempVideoFile(localPath);
-      if (!mounted || generation != _loadGeneration || widget.path != path) {
+      if (!mounted ||
+          generation != _loadGeneration ||
+          widget.file.path != path) {
         return;
       }
       setState(() {
@@ -668,7 +577,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       });
     } on SftpFileTooLargeException catch (error) {
       _deleteTempVideoFile(localPath);
-      if (!mounted || generation != _loadGeneration || widget.path != path) {
+      if (!mounted ||
+          generation != _loadGeneration ||
+          widget.file.path != path) {
         return;
       }
       setState(() {
@@ -680,7 +591,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       });
     } catch (error) {
       _deleteTempVideoFile(localPath);
-      if (!mounted || generation != _loadGeneration || widget.path != path) {
+      if (!mounted ||
+          generation != _loadGeneration ||
+          widget.file.path != path) {
         return;
       }
       setState(() {
@@ -725,7 +638,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   Future<void> _dispatchSendComments(
     List<TerminalInlineComment> payload,
   ) async {
-    final callback = widget.onSendComments;
+    final callback = widget.comments.onSendComments;
     if (callback == null) {
       return;
     }
@@ -877,8 +790,8 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                   else if (isCodeBody)
                     TerminalCodeView(
                       text: text ?? '',
-                      fileName: widget.name,
-                      filePath: widget.path,
+                      fileName: widget.file.name,
+                      filePath: widget.file.path,
                       truncated: _truncated,
                       scrollController: _scrollController,
                       palette: palette,
@@ -895,8 +808,8 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                           ),
                     )
                   else if (_phase == _ViewerPhase.video && _videoPath != null)
-                    widget.videoPlayerBuilder != null
-                        ? widget.videoPlayerBuilder!(
+                    widget.actions.videoPlayerBuilder != null
+                        ? widget.actions.videoPlayerBuilder!(
                             context,
                             _videoPath!,
                             palette,
@@ -904,7 +817,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                           )
                         : TerminalVideoPlayer(
                             filePath: _videoPath!,
-                            title: widget.name,
+                            title: widget.file.name,
                             palette: palette,
                             brightness: brightness,
                           )
@@ -1037,14 +950,14 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
             color: foreground,
             visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.arrow_back_rounded),
-            onPressed: widget.onBack,
+            onPressed: widget.actions.onBack,
           ),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  widget.name,
+                  widget.file.name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -1054,7 +967,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                   ),
                 ),
                 Text(
-                  widget.subtitle,
+                  widget.file.subtitle,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -1083,7 +996,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
               icon: Icon(_copied ? Icons.check_rounded : Icons.copy_rounded),
               onPressed: () => _copy(_text!),
             ),
-          if (widget.onMinimize != null)
+          if (widget.actions.onMinimize != null)
             IconButton(
               key: const ValueKey('terminal-file-viewer-minimize'),
               tooltip: 'Float window',
@@ -1094,8 +1007,8 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                 _minimizedToFloat = true;
                 final offset = _scrollController.hasClients
                     ? _scrollController.offset
-                    : widget.initialScrollOffset;
-                widget.onMinimize!(
+                    : (widget.initialSnapshot?.scrollOffset ?? 0);
+                widget.actions.onMinimize!(
                   TerminalFileViewerSnapshot(
                     scrollOffset: offset,
                     showSource: _showSource,
@@ -1114,7 +1027,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
             color: foreground,
             visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.input_rounded),
-            onPressed: () => widget.onInsert(widget.path),
+            onPressed: () => widget.actions.onInsert(widget.file.path),
           ),
         ],
       ),
@@ -1199,7 +1112,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
                   brightness: brightness,
                   fontSize: 14,
                   selectable: true,
-                  onOpenLink: widget.onOpenLink,
+                  onOpenLink: widget.actions.onOpenLink,
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 72),
                 ),
               ),

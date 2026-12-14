@@ -632,20 +632,28 @@ Specific detail sentence here.
           MaterialApp(
             home: TerminalFileViewer(
               sftp: null,
-              path: '/repo/lib/main.dart',
-              displayPath: '~/repo/lib/main.dart',
-              name: 'main.dart',
-              subtitle: '~/repo/lib',
-              initialText: code,
+              file: const TerminalFileViewerTarget(
+                path: '/repo/lib/main.dart',
+                displayPath: '~/repo/lib/main.dart',
+                name: 'main.dart',
+                subtitle: '~/repo/lib',
+              ),
+              initialSnapshot: const TerminalFileViewerSnapshot(
+                cachedText: code,
+              ),
               palette: palette,
               brightness: Brightness.dark,
-              onBack: () {},
-              onInsert: (_) {},
-              onSendComments: (prompt, count) {
-                sentPrompt = prompt;
-                sentCount = count;
-                return true;
-              },
+              actions: TerminalFileViewerActions(
+                onBack: () {},
+                onInsert: (_) {},
+              ),
+              comments: TerminalFileViewerCommentsConfig(
+                onSendComments: (prompt, count) {
+                  sentPrompt = prompt;
+                  sentCount = count;
+                  return true;
+                },
+              ),
             ),
           ),
         );
@@ -726,20 +734,28 @@ Specific detail sentence here.
           MaterialApp(
             home: TerminalFileViewer(
               sftp: null,
-              path: '/repo/README.md',
-              displayPath: '~/repo/README.md',
-              name: 'README.md',
-              subtitle: '~/repo',
-              initialText: markdown,
+              file: const TerminalFileViewerTarget(
+                path: '/repo/README.md',
+                displayPath: '~/repo/README.md',
+                name: 'README.md',
+                subtitle: '~/repo',
+              ),
+              initialSnapshot: const TerminalFileViewerSnapshot(
+                cachedText: markdown,
+              ),
               palette: palette,
               brightness: Brightness.dark,
-              onBack: () {},
-              onInsert: (_) {},
-              onSendComments: (prompt, count) {
-                sentPrompt = prompt;
-                sentCount = count;
-                return true;
-              },
+              actions: TerminalFileViewerActions(
+                onBack: () {},
+                onInsert: (_) {},
+              ),
+              comments: TerminalFileViewerCommentsConfig(
+                onSendComments: (prompt, count) {
+                  sentPrompt = prompt;
+                  sentCount = count;
+                  return true;
+                },
+              ),
             ),
           ),
         );

@@ -42,15 +42,19 @@ void main() {
         hasOpenWork: () => false,
         palette: AppPalette.catppuccin,
         entries: entries,
-        onMarkRead: onMarkRead ?? (_) {},
-        onMarkUnread: onMarkUnread ?? (_) {},
-        onMarkAllRead: onMarkAllRead ?? () {},
-        onOpenItem: onOpenItem ?? (_) {},
-        onOpenRoomTab: onOpenRoomTab ?? () {},
-        onOpenAppearance: () {},
-        onDisconnect: () {},
-        clock: () => fixedNow,
-        initialFilter: initialFilter,
+        actions: InboxPageActions(
+          onMarkRead: onMarkRead ?? (_) {},
+          onMarkUnread: onMarkUnread ?? (_) {},
+          onMarkAllRead: onMarkAllRead ?? () {},
+          onOpenItem: onOpenItem ?? (_) {},
+          onOpenRoomTab: onOpenRoomTab ?? () {},
+          onOpenAppearance: () {},
+          onDisconnect: () {},
+        ),
+        options: InboxPageOptions(
+          clock: () => fixedNow,
+          initialFilter: initialFilter,
+        ),
       ),
     );
   }
@@ -914,16 +918,20 @@ void main() {
             hasOpenWork: () => false,
             palette: AppPalette.catppuccin,
             entries: entries,
-            onMarkRead: (_) {},
-            onMarkUnread: (_) {},
-            onMarkAllRead: () {},
-            onOpenItem: (_) {},
-            onOpenRoomTab: () {},
-            onOpenAppearance: () {},
-            onDisconnect: () {},
-            clock: () => fixedNow,
-            filter: filter,
-            onFilterChanged: onFilterChanged,
+            actions: InboxPageActions(
+              onMarkRead: (_) {},
+              onMarkUnread: (_) {},
+              onMarkAllRead: () {},
+              onOpenItem: (_) {},
+              onOpenRoomTab: () {},
+              onOpenAppearance: () {},
+              onDisconnect: () {},
+            ),
+            options: InboxPageOptions(
+              clock: () => fixedNow,
+              filter: filter,
+              onFilterChanged: onFilterChanged,
+            ),
           ),
         );
       }
@@ -968,4 +976,19 @@ void main() {
       );
     },
   );
+
+  test('InboxPageOptions asserts filter and onFilterChanged are paired', () {
+    expect(
+      () => InboxPageOptions(filter: InboxFilter.unread),
+      throwsAssertionError,
+    );
+    expect(
+      () => InboxPageOptions(onFilterChanged: (_) {}),
+      throwsAssertionError,
+    );
+    const defaults = InboxPageOptions();
+    expect(defaults.initialFilter, InboxFilter.unread);
+    expect(defaults.filter, isNull);
+    expect(defaults.onFilterChanged, isNull);
+  });
 }

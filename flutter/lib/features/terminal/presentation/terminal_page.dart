@@ -751,162 +751,171 @@ class _TerminalPageState extends State<TerminalPage>
                           Expanded(
                             child: TerminalPane(
                               session: activeSession,
-                              palette: palette,
-                              brightness: brightness,
-                              fontFamily: widget
-                                  .themeController
-                                  .terminalFont
-                                  .fontFamily,
-                              fontSize: widget.themeController.terminalFontSize,
-                              onFontSizeChanged: (fontSize) {
-                                unawaited(
-                                  widget.themeController.setTerminalFontSize(
-                                    fontSize,
-                                  ),
-                                );
-                              },
-                              terminalMouseInput:
-                                  widget.themeController.terminalMouseInput,
-                              autoResize:
-                                  widget.themeController.terminalAutoResize,
-                              keyboardRows:
-                                  widget.themeController.terminalKeyboardRows,
-                              focusNode: _focusNode,
-                              scrollController: _terminalScrollController,
-                              scrollToBottomSignal: _scrollToBottomSignal,
-                              onScrollToBottom: _snapTerminalToBottom,
-                              composeController: _composeController,
-                              inputLineActive: inputLineActive,
-                              keyboardUp: keyboardUp,
-                              keyboardInset: keyboardInset,
-                              onTapTerminal: () {
-                                _tapResolutionGeneration += 1;
-                                activeSession.notifyFocus(force: true);
-                                if (!widget.workspace.floatingWindows.tucked &&
-                                    widget.workspace.floatingWindows
-                                        .hasItemsForNode(
-                                          activeSession.host.id,
-                                        )) {
-                                  widget.workspace.floatingWindows.setTucked(
-                                    true,
+                              style: TerminalPaneStyle(
+                                palette: palette,
+                                brightness: brightness,
+                                fontFamily: widget
+                                    .themeController
+                                    .terminalFont
+                                    .fontFamily,
+                                fontSize:
+                                    widget.themeController.terminalFontSize,
+                                onFontSizeChanged: (fontSize) {
+                                  unawaited(
+                                    widget.themeController.setTerminalFontSize(
+                                      fontSize,
+                                    ),
                                   );
-                                }
-                                if (inputLineActive) {
-                                  _dismissKeyboard();
-                                }
-                              },
-                              onTapUrl:
-                                  widget.deps.onOpenBrowserUrl == null &&
-                                      widget.deps.devPreviewBridgeFactory ==
-                                          null
-                                  ? null
-                                  : _handleTerminalUrlTap,
-                              onTapFilePath: (target) => unawaited(
-                                _handleTerminalFilePathTap(
-                                  activeSession,
-                                  target,
-                                ),
+                                },
+                                terminalMouseInput:
+                                    widget.themeController.terminalMouseInput,
+                                autoResize:
+                                    widget.themeController.terminalAutoResize,
                               ),
-                              onClaimPlainTextFilePath: (target) =>
-                                  _claimPlainTextFilePathTap(
+                              input: TerminalPaneInput(
+                                keyboardRows:
+                                    widget.themeController.terminalKeyboardRows,
+                                focusNode: _focusNode,
+                                scrollController: _terminalScrollController,
+                                scrollToBottomSignal: _scrollToBottomSignal,
+                                onScrollToBottom: _snapTerminalToBottom,
+                                composeController: _composeController,
+                                inputLineActive: inputLineActive,
+                                keyboardUp: keyboardUp,
+                                keyboardInset: keyboardInset,
+                                hasRecentScreenshot:
+                                    _recentScreenshotBytes != null,
+                                queuedCommentCount: activeTuiComments.length,
+                              ),
+                              callbacks: TerminalPaneCallbacks(
+                                onTapTerminal: () {
+                                  _tapResolutionGeneration += 1;
+                                  activeSession.notifyFocus(force: true);
+                                  if (!widget.workspace.floatingWindows.tucked &&
+                                      widget.workspace.floatingWindows
+                                          .hasItemsForNode(
+                                            activeSession.host.id,
+                                          )) {
+                                    widget.workspace.floatingWindows.setTucked(
+                                      true,
+                                    );
+                                  }
+                                  if (inputLineActive) {
+                                    _dismissKeyboard();
+                                  }
+                                },
+                                onTapUrl:
+                                    widget.deps.onOpenBrowserUrl == null &&
+                                        widget.deps.devPreviewBridgeFactory ==
+                                            null
+                                    ? null
+                                    : _handleTerminalUrlTap,
+                                onTapFilePath: (target) => unawaited(
+                                  _handleTerminalFilePathTap(
                                     activeSession,
                                     target,
                                   ),
-                              onInvalidateTapResolution:
-                                  _invalidateTapResolution,
-                              onComposeSend: (line) => _handleComposeSend(
-                                activeSession,
-                                line,
-                                bracketedMultiline: true,
-                              ),
-                              onComposeInsert: (text) =>
-                                  _handleComposeInsert(activeSession, text),
-                              onOpenTabs: () =>
-                                  unawaited(_openTabSelector(activeSession)),
-                              onDismissKeyboard: _dismissKeyboard,
-                              onUpload: () =>
-                                  unawaited(_handleUploadTap(activeSession)),
-                              hasRecentScreenshot:
-                                  _recentScreenshotBytes != null,
-                              onUploadLongPress: () =>
-                                  unawaited(_openUploadFlow(activeSession)),
-                              blockedTargets: blockedTargets,
-                              showNextBlockedPill: showNextBlockedPill,
-                              onSelectBlockedTarget:
-                                  widget.deps.onSelectBlockedTarget == null
-                                  ? null
-                                  : _handleSelectBlockedTarget,
-                              onDismissNextBlockedPill:
-                                  _handleDismissNextBlockedPill,
-                              floatingItems: widget.workspace.floatingWindows
-                                  .itemsForNode(activeSession.host.id),
-                              floatingDockEdge:
-                                  widget.workspace.floatingWindows.edge,
-                              floatingVerticalFraction: widget
-                                  .workspace
-                                  .floatingWindows
-                                  .verticalFraction,
-                              floatingTucked:
-                                  widget.workspace.floatingWindows.tucked,
-                              onDockPositionChanged: (edge, fraction) => widget
-                                  .workspace
-                                  .floatingWindows
-                                  .setDockPosition(
-                                    edge: edge,
-                                    verticalFraction: fraction,
-                                  ),
-                              onFloatingTuckedChanged:
-                                  widget.workspace.floatingWindows.setTucked,
-                              onRestoreFloatingItem: (item) => unawaited(
-                                _restoreFloatingItem(activeSession, item),
-                              ),
-                              onOpenFloatingSwitcher: () => unawaited(
-                                _openFloatingSwitcher(activeSession),
-                              ),
-                              onDismissFloatingItem: (item) {
-                                final matchesActive =
-                                    item.isDevPreview &&
-                                    _devPreviewNodeId ==
-                                        activeSession.host.id &&
-                                    (item.browserTabId != null
-                                        ? _devPreviewBridge?.tabId ==
-                                              item.browserTabId
-                                        : _devPreviewFloatingItemId == item.id);
-                                widget.workspace.floatingWindows.removeItem(
-                                  activeSession.host.id,
-                                  item.id,
-                                );
-                                if (matchesActive) {
-                                  _closeDevPreview(removeFloatingItem: false);
-                                }
-                              },
-                              onDismissFloatingItems: () {
-                                final nodeId = activeSession.host.id;
-                                widget.workspace.floatingWindows.clearNode(
-                                  nodeId,
-                                );
-                                if (_devPreviewNodeId == nodeId) {
-                                  _closeDevPreview(removeFloatingItem: false);
-                                }
-                              },
-                              onComposeImageInserted: (bytes, mimeType, uri) =>
-                                  unawaited(
-                                    _handleComposeImageInserted(
-                                      activeSession,
-                                      bytes,
-                                      mimeType,
-                                      uri,
-                                    ),
-                                  ),
-                              onComposeLargeTextPasted: (text) => unawaited(
-                                _handleComposeLargeTextPasted(
-                                  activeSession,
-                                  text,
                                 ),
+                                onClaimPlainTextFilePath: (target) =>
+                                    _claimPlainTextFilePathTap(
+                                      activeSession,
+                                      target,
+                                    ),
+                                onInvalidateTapResolution:
+                                    _invalidateTapResolution,
+                                onComposeSend: (line) => _handleComposeSend(
+                                  activeSession,
+                                  line,
+                                  bracketedMultiline: true,
+                                ),
+                                onComposeInsert: (text) =>
+                                    _handleComposeInsert(activeSession, text),
+                                onOpenTabs: () =>
+                                    unawaited(_openTabSelector(activeSession)),
+                                onDismissKeyboard: _dismissKeyboard,
+                                onUpload: () =>
+                                    unawaited(_handleUploadTap(activeSession)),
+                                onUploadLongPress: () =>
+                                    unawaited(_openUploadFlow(activeSession)),
+                                onComposeImageInserted:
+                                    (bytes, mimeType, uri) => unawaited(
+                                      _handleComposeImageInserted(
+                                        activeSession,
+                                        bytes,
+                                        mimeType,
+                                        uri,
+                                      ),
+                                    ),
+                                onComposeLargeTextPasted: (text) => unawaited(
+                                  _handleComposeLargeTextPasted(
+                                    activeSession,
+                                    text,
+                                  ),
+                                ),
+                                onCommentSelection: _openTuiCommentSelection,
+                                onOpenComments: _openTuiCommentsTray,
                               ),
-                              onCommentSelection: _openTuiCommentSelection,
-                              queuedCommentCount: activeTuiComments.length,
-                              onOpenComments: _openTuiCommentsTray,
+                              nextBlocked: TerminalPaneNextBlocked(
+                                targets: blockedTargets,
+                                showPill: showNextBlockedPill,
+                                onSelectTarget:
+                                    widget.deps.onSelectBlockedTarget == null
+                                    ? null
+                                    : _handleSelectBlockedTarget,
+                                onDismissPill: _handleDismissNextBlockedPill,
+                              ),
+                              floatingDock: TerminalPaneFloatingDock(
+                                items: widget.workspace.floatingWindows
+                                    .itemsForNode(activeSession.host.id),
+                                edge: widget.workspace.floatingWindows.edge,
+                                verticalFraction: widget
+                                    .workspace
+                                    .floatingWindows
+                                    .verticalFraction,
+                                tucked: widget.workspace.floatingWindows.tucked,
+                                onPositionChanged: (edge, fraction) => widget
+                                    .workspace
+                                    .floatingWindows
+                                    .setDockPosition(
+                                      edge: edge,
+                                      verticalFraction: fraction,
+                                    ),
+                                onTuckedChanged:
+                                    widget.workspace.floatingWindows.setTucked,
+                                onRestoreItem: (item) => unawaited(
+                                  _restoreFloatingItem(activeSession, item),
+                                ),
+                                onOpenSwitcher: () => unawaited(
+                                  _openFloatingSwitcher(activeSession),
+                                ),
+                                onDismissItem: (item) {
+                                  final matchesActive =
+                                      item.isDevPreview &&
+                                      _devPreviewNodeId ==
+                                          activeSession.host.id &&
+                                      (item.browserTabId != null
+                                          ? _devPreviewBridge?.tabId ==
+                                                item.browserTabId
+                                          : _devPreviewFloatingItemId ==
+                                                item.id);
+                                  widget.workspace.floatingWindows.removeItem(
+                                    activeSession.host.id,
+                                    item.id,
+                                  );
+                                  if (matchesActive) {
+                                    _closeDevPreview(removeFloatingItem: false);
+                                  }
+                                },
+                                onDismissItems: () {
+                                  final nodeId = activeSession.host.id;
+                                  widget.workspace.floatingWindows.clearNode(
+                                    nodeId,
+                                  );
+                                  if (_devPreviewNodeId == nodeId) {
+                                    _closeDevPreview(removeFloatingItem: false);
+                                  }
+                                },
+                              ),
                             ),
                           ),
                         ],

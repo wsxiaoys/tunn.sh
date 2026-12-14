@@ -39,7 +39,7 @@ class TerminalTabActionRunner {
     }
     _tabActionFailure = null;
     if (notify) {
-      _deps.onNotifyStatus();
+      _deps.hooks.onNotifyStatus();
     }
   }
 
@@ -49,7 +49,7 @@ class TerminalTabActionRunner {
     _hasOptimisticTabOverride = false;
     _optimisticStartedOnSnapshot = false;
     _preOptimisticTabs = null;
-    _deps.setOptimisticSnapshotTabs(null);
+    _deps.tabs.setOptimisticSnapshotTabs(null);
     _optimisticClosedTabIds.clear();
     _deps.cwdTracker.clearPreOptimisticCwd();
   }
@@ -57,46 +57,47 @@ class TerminalTabActionRunner {
   void _setOptimisticTabs(List<TerminalTab> nextTabs) {
     if (!_hasOptimisticTabOverride) {
       _hasOptimisticTabOverride = true;
-      _optimisticStartedOnSnapshot = _deps.isUsingSnapshotTabs();
+      _optimisticStartedOnSnapshot = _deps.tabs.isUsingSnapshotTabs();
       _preOptimisticTabs = _optimisticStartedOnSnapshot
           ? null
-          : _deps.getLiveTabs();
+          : _deps.tabs.getLiveTabs();
     }
     _tabMutationEpoch += 1;
     final immutable = List<TerminalTab>.unmodifiable(nextTabs);
     if (_optimisticStartedOnSnapshot) {
-      _deps.setOptimisticSnapshotTabs(immutable);
+      _deps.tabs.setOptimisticSnapshotTabs(immutable);
     } else {
-      _deps.setLiveTabs(immutable);
+      _deps.tabs.setLiveTabs(immutable);
     }
-    _deps.onNotifyStatus();
+    _deps.hooks.onNotifyStatus();
   }
 
   void _reportFailure(
     TerminalTabAction action, {
     required bool ctrlUnavailable,
   }) {
-    if (_deps.isDisposed()) {
+    if (_deps.session.isDisposed()) {
       return;
     }
     _tabActionFailure = formatTabActionFailure(
       action,
       ctrlUnavailable: ctrlUnavailable,
     );
-    _deps.onNotifyStatus();
+    _deps.hooks.onNotifyStatus();
   }
 
   Future<bool> selectTab(String id, {bool silentFailure = false}) async {
-    if (!_deps.isConnected() || isPendingTerminalTabId(id)) {
-      if (!_deps.isConnected() && _deps.switchTracker.switchingTabId == id) {
-        _deps.onCancelTabSwitch();
+    if (!_deps.session.isConnected() || isPendingTerminalTabId(id)) {
+      if (!_deps.session.isConnected() &&
+          _deps.switchTracker.switchingTabId == id) {
+        _deps.hooks.onCancelTabSwitch();
       }
       _emitTabAction(TerminalTabAction.select, id: id, ok: false);
       return false;
     }
-    if (_deps.getAux() == null) {
+    if (_deps.session.getAux() == null) {
       if (_deps.switchTracker.switchingTabId == id) {
-        _deps.onCancelTabSwitch();
+        _deps.hooks.onCancelTabSwitch();
       }
       if (!silentFailure) {
         _reportFailure(TerminalTabAction.select, ctrlUnavailable: true);
@@ -104,12 +105,12 @@ class TerminalTabActionRunner {
       _emitTabAction(TerminalTabAction.select, id: id, ok: false);
       return false;
     }
-    final expectedBlocked = _deps.getExpectedBlockedTabId();
+    final expectedBlocked = _deps.tabs.getExpectedBlockedTabId();
     if (expectedBlocked != null && expectedBlocked != id) {
-      _deps.setExpectedBlockedTabId(null);
+      _deps.tabs.setExpectedBlockedTabId(null);
     }
     final alreadyActive =
-        _deps.getActiveTab()?.id == id &&
+        _deps.tabs.getActiveTab()?.id == id &&
         !_deps.switchTracker.isSwitchingTab &&
         _inFlightTabActions == 0;
     if (!alreadyActive) {
@@ -117,21 +118,24 @@ class TerminalTabActionRunner {
       _deps.cwdTracker.clearPreserveOptimisticCwdOnEmpty();
       _deps.switchTracker.startSelect(
         id,
-        tabTitle: tabTitleForId(id, _deps.getEffectiveTabs()),
+        tabTitle: tabTitleForId(id, _deps.tabs.getEffectiveTabs()),
         hasInFlightActions: _inFlightTabActions > 0,
       );
-      _deps.cwdTracker.applyOptimisticDirectoryForTab(id, _deps.findTab(id));
+      _deps.cwdTracker.applyOptimisticDirectoryForTab(
+        id,
+        _deps.tabs.findTab(id),
+      );
     }
     // Optimistically move the highlight so a swipe or tap feels instant; the
     // node's reply (or the next poll) is the source of truth.
-    final mutableTabs = _deps.getMutableTabs();
+    final mutableTabs = _deps.tabs.getMutableTabs();
     if (mutableTabs.any((tab) => tab.id == id)) {
       _setOptimisticTabs([
         for (final tab in mutableTabs) tab.copyWith(active: tab.id == id),
       ]);
     } else if (!alreadyActive) {
       _tabMutationEpoch += 1;
-      _deps.onNotifyStatus();
+      _deps.hooks.onNotifyStatus();
     }
     return _runTabAction(
       TerminalTabAction.select,
@@ -145,16 +149,16 @@ class TerminalTabActionRunner {
     String? harness,
     String? prompt,
   }) async {
-    if (!_deps.isConnected()) {
+    if (!_deps.session.isConnected()) {
       _emitTabAction(TerminalTabAction.newTab, ok: false);
       return false;
     }
-    if (_deps.getAux() == null) {
+    if (_deps.session.getAux() == null) {
       _reportFailure(TerminalTabAction.newTab, ctrlUnavailable: true);
       _emitTabAction(TerminalTabAction.newTab, ok: false);
       return false;
     }
-    _deps.setExpectedBlockedTabId(null);
+    _deps.tabs.setExpectedBlockedTabId(null);
     _deps.cwdTracker.capturePreOptimisticCwd();
     _deps.cwdTracker.applyOptimisticNewTabCwd(cwd);
     _pendingTabSeq += 1;
@@ -165,10 +169,11 @@ class TerminalTabActionRunner {
       tabTitle: trimmedHarness.isEmpty ? null : trimmedHarness,
       hasInFlightActions: _inFlightTabActions > 0,
     );
-    if (_deps.getMuxer().isNotEmpty || _deps.isUsingSnapshotTabs()) {
+    if (_deps.session.getMuxer().isNotEmpty ||
+        _deps.tabs.isUsingSnapshotTabs()) {
       _setOptimisticTabs(
         buildOptimisticNewTabList(
-          _deps.getMutableTabs(),
+          _deps.tabs.getMutableTabs(),
           pendingTabSeq: _pendingTabSeq,
           cwd: cwd,
           harness: harness,
@@ -176,7 +181,7 @@ class TerminalTabActionRunner {
       );
     } else {
       _tabMutationEpoch += 1;
-      _deps.onNotifyStatus();
+      _deps.hooks.onNotifyStatus();
     }
     return _runTabAction(
       TerminalTabAction.newTab,
@@ -188,19 +193,19 @@ class TerminalTabActionRunner {
   }
 
   Future<bool> closeTab(String id) async {
-    if (!_deps.isConnected() || isPendingTerminalTabId(id)) {
+    if (!_deps.session.isConnected() || isPendingTerminalTabId(id)) {
       _emitTabAction(TerminalTabAction.close, id: id, ok: false);
       return false;
     }
-    if (_deps.getAux() == null) {
+    if (_deps.session.getAux() == null) {
       _reportFailure(TerminalTabAction.close, ctrlUnavailable: true);
       _emitTabAction(TerminalTabAction.close, id: id, ok: false);
       return false;
     }
-    if (_deps.getExpectedBlockedTabId() == id) {
-      _deps.setExpectedBlockedTabId(null);
+    if (_deps.tabs.getExpectedBlockedTabId() == id) {
+      _deps.tabs.setExpectedBlockedTabId(null);
     }
-    final mutableTabs = _deps.getMutableTabs();
+    final mutableTabs = _deps.tabs.getMutableTabs();
     final index = mutableTabs.indexWhere((tab) => tab.id == id);
     if (index >= 0 && mutableTabs[index].active) {
       _deps.cwdTracker.capturePreOptimisticCwd();
@@ -213,21 +218,24 @@ class TerminalTabActionRunner {
         _deps.cwdTracker.clearPreserveOptimisticCwdOnEmpty();
         final nextActive = result.nextActive;
         if (nextActive != null) {
-          _deps.cwdTracker.applyOptimisticDirectoryForTab(nextActive.id, nextActive);
+          _deps.cwdTracker.applyOptimisticDirectoryForTab(
+            nextActive.id,
+            nextActive,
+          );
         } else {
           _deps.cwdTracker.clearOptimisticDirectory();
         }
       }
       _setOptimisticTabs(result.remaining);
-      _deps.onTabCloseStarted?.call(id);
+      _deps.hooks.onTabCloseStarted?.call(id);
     } else if (hadSwitch) {
-      _deps.onNotifyStatus();
+      _deps.hooks.onNotifyStatus();
     }
     return _runTabAction(TerminalTabAction.close, id: id);
   }
 
   Future<bool> selectAdjacentTab(int offset) async {
-    final currentTabs = _deps.getEffectiveTabs();
+    final currentTabs = _deps.tabs.getEffectiveTabs();
     if (currentTabs.length < 2) {
       return false;
     }
@@ -249,20 +257,20 @@ class TerminalTabActionRunner {
     bool silentFailure = false,
   }) async {
     final wireId = action == TerminalTabAction.newTab ? null : id;
-    final aux = _deps.getAux();
-    if (aux == null || !_deps.isConnected()) {
+    final aux = _deps.session.getAux();
+    if (aux == null || !_deps.session.isConnected()) {
       _emitTabAction(action, id: wireId, ok: false);
       return false;
     }
-    if (_deps.isCtrlDegraded() || _deps.isUsingSnapshotTabs()) {
+    if (_deps.session.isCtrlDegraded() || _deps.tabs.isUsingSnapshotTabs()) {
       // Explicit user action: bypass backoff and attempt control-channel
       // recovery immediately.
       aux.resetCtrlBackoff();
     }
-    final epoch = _deps.getStatusEpoch();
+    final epoch = _deps.session.getStatusEpoch();
     _inFlightTabActions += 1;
     if (_inFlightTabActions == 1) {
-      _deps.onNotifyStatus();
+      _deps.hooks.onNotifyStatus();
     }
     TermState? state;
     var threw = false;
@@ -278,7 +286,9 @@ class TerminalTabActionRunner {
       state = null;
       threw = true;
     }
-    if (_deps.isDisposed() || !_deps.isConnected() || epoch != _deps.getStatusEpoch()) {
+    if (_deps.session.isDisposed() ||
+        !_deps.session.isConnected() ||
+        epoch != _deps.session.getStatusEpoch()) {
       _emitTabAction(action, id: wireId, ok: false);
       return false;
     }
@@ -295,8 +305,8 @@ class TerminalTabActionRunner {
           _deps.switchTracker.clear(notify: false);
         }
         if (action == TerminalTabAction.select &&
-            _deps.getExpectedBlockedTabId() == id) {
-          _deps.setExpectedBlockedTabId(null);
+            _deps.tabs.getExpectedBlockedTabId() == id) {
+          _deps.tabs.setExpectedBlockedTabId(null);
         }
         final wasSnapshot = _optimisticStartedOnSnapshot;
         final rollback = _preOptimisticTabs;
@@ -304,26 +314,28 @@ class TerminalTabActionRunner {
         _optimisticStartedOnSnapshot = false;
         _preOptimisticTabs = null;
         if (wasSnapshot) {
-          _deps.setOptimisticSnapshotTabs(null);
+          _deps.tabs.setOptimisticSnapshotTabs(null);
         } else if (rollback != null) {
-          _deps.setLiveTabs(rollback);
+          _deps.tabs.setLiveTabs(rollback);
         }
         final rolledBackCloses = List<String>.of(_optimisticClosedTabIds);
         _optimisticClosedTabIds.clear();
         for (final closedId in rolledBackCloses) {
-          _deps.onTabCloseRolledBack?.call(closedId);
+          _deps.hooks.onTabCloseRolledBack?.call(closedId);
         }
         _deps.cwdTracker.rollbackOptimisticCwd();
         if (!silentFailure) {
           _reportFailure(
             action,
             ctrlUnavailable:
-                _deps.isCtrlDegraded() || _deps.isUsingSnapshotTabs() || threw,
+                _deps.session.isCtrlDegraded() ||
+                _deps.tabs.isUsingSnapshotTabs() ||
+                threw,
           );
         } else {
-          _deps.onNotifyStatus();
+          _deps.hooks.onNotifyStatus();
         }
-        _deps.onReconcileTabs();
+        _deps.hooks.onReconcileTabs();
       }
       _emitTabAction(action, id: wireId, ok: false);
       return false;
@@ -332,7 +344,7 @@ class TerminalTabActionRunner {
       _hasOptimisticTabOverride = false;
       _optimisticStartedOnSnapshot = false;
       _preOptimisticTabs = null;
-      _deps.setOptimisticSnapshotTabs(null);
+      _deps.tabs.setOptimisticSnapshotTabs(null);
       final remainingTabIds = <String>{for (final tab in state.tabs) tab.id};
       final survivingCloses = <String>[
         for (final closedId in _optimisticClosedTabIds)
@@ -340,7 +352,7 @@ class TerminalTabActionRunner {
       ];
       _optimisticClosedTabIds.clear();
       for (final closedId in survivingCloses) {
-        _deps.onTabCloseRolledBack?.call(closedId);
+        _deps.hooks.onTabCloseRolledBack?.call(closedId);
       }
       _deps.cwdTracker.clearOptimisticSnapshots();
     }
@@ -357,7 +369,7 @@ class TerminalTabActionRunner {
         expectSwitchReset: muxerEmitsSwitchReset(state.muxer),
       );
     }
-    _deps.applyState(state, applyTabs: last);
+    _deps.hooks.applyState(state, applyTabs: last);
     if (last &&
         action == TerminalTabAction.select &&
         id != null &&
@@ -371,7 +383,7 @@ class TerminalTabActionRunner {
       );
     }
     if (last) {
-      _deps.onNotifyStatus();
+      _deps.hooks.onNotifyStatus();
     }
     _emitTabAction(action, id: wireId, ok: true);
     return true;
@@ -382,12 +394,12 @@ class TerminalTabActionRunner {
     String? id,
     required bool ok,
   }) {
-    _deps.emitEvent('tab_action', {
+    _deps.hooks.emitEvent('tab_action', {
       'action': action.wireName,
       'id': id,
       'ok': ok,
-      'active_after': _deps.getActiveTab()?.id,
-      'count_after': _deps.getEffectiveTabs().length,
+      'active_after': _deps.tabs.getActiveTab()?.id,
+      'count_after': _deps.tabs.getEffectiveTabs().length,
     });
   }
 }

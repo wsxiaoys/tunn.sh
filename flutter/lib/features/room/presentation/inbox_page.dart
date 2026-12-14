@@ -12,8 +12,11 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
+import 'package:tunn_app/features/room/presentation/inbox_page_params.dart';
 import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+
+export 'package:tunn_app/features/room/presentation/inbox_page_params.dart';
 
 /// Persistent agent reminder inbox across all nodes in the room with
 /// `Unread` and `All` filters.
@@ -23,71 +26,19 @@ class InboxPage extends StatefulWidget {
     required this.hasOpenWork,
     required this.palette,
     required this.entries,
-    required this.onMarkRead,
-    required this.onMarkUnread,
-    required this.onMarkAllRead,
-    required this.onOpenItem,
-    required this.onOpenRoomTab,
-    required this.onOpenAppearance,
-    required this.onDisconnect,
-    this.onSendFeedback,
-    this.activeWebTabCount = 0,
-    this.onOpenWebHub,
-    this.showPushDeniedHint = false,
-    this.onOpenPushSettings,
-    this.onDismissPushDeniedHint,
-    this.clock = DateTime.now,
-    this.initialFilter = InboxFilter.unread,
-    this.filter,
-    this.onFilterChanged,
-    this.projectRoom,
+    required this.actions,
+    this.pushHint = const InboxPushHintConfig(),
+    this.options = const InboxPageOptions(),
     super.key,
-  }) : assert(
-         (filter == null) == (onFilterChanged == null),
-         'filter and onFilterChanged must be provided together',
-       );
+  });
 
   final RoomController controller;
   final bool Function() hasOpenWork;
   final AppPalette palette;
   final List<InboxEntry> entries;
-  final ValueChanged<InboxProjectionItem> onMarkRead;
-  final ValueChanged<InboxProjectionItem> onMarkUnread;
-  final VoidCallback onMarkAllRead;
-  final ValueChanged<InboxProjectionItem> onOpenItem;
-  final VoidCallback onOpenRoomTab;
-  final VoidCallback onOpenAppearance;
-  final VoidCallback onDisconnect;
-  final VoidCallback? onSendFeedback;
-  final int activeWebTabCount;
-  final VoidCallback? onOpenWebHub;
-
-  /// True when iOS push authorization is denied and the passive hint has not
-  /// been dismissed.
-  final bool showPushDeniedHint;
-
-  /// Opens this app's page in the iOS system Settings app.
-  final VoidCallback? onOpenPushSettings;
-
-  /// Dismisses the passive push-denied hint.
-  final VoidCallback? onDismissPushDeniedHint;
-
-  /// Injectable clock for deterministic relative time formatting in tests.
-  final DateTime Function() clock;
-
-  /// Initial filter tab (defaults to [InboxFilter.unread]) when uncontrolled.
-  final InboxFilter initialFilter;
-
-  /// Optional controlled filter tab paired with [onFilterChanged].
-  final InboxFilter? filter;
-
-  /// Called when the user switches the filter tab in controlled mode.
-  final ValueChanged<InboxFilter>? onFilterChanged;
-
-  /// Optional memoized projector (e.g. `InboxCoordinator.project`) so building
-  /// this page reuses the coordinator's cached [InboxProjection] instead of
-  /// recomputing [projectInbox] on every frame.
-  final InboxProjection Function(RoomInfo room)? projectRoom;
+  final InboxPageActions actions;
+  final InboxPushHintConfig pushHint;
+  final InboxPageOptions options;
 
   @override
   State<InboxPage> createState() => _InboxPageState();
@@ -96,19 +47,19 @@ class InboxPage extends StatefulWidget {
 class _InboxPageState extends State<InboxPage> {
   late InboxFilter _filter;
 
-  InboxFilter get _effectiveFilter => widget.filter ?? _filter;
+  InboxFilter get _effectiveFilter => widget.options.filter ?? _filter;
 
   @override
   void initState() {
     super.initState();
-    _filter = widget.filter ?? widget.initialFilter;
+    _filter = widget.options.filter ?? widget.options.initialFilter;
   }
 
   @override
   void didUpdateWidget(covariant InboxPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.filter == null && oldWidget.filter != null) {
-      _filter = oldWidget.filter!;
+    if (widget.options.filter == null && oldWidget.options.filter != null) {
+      _filter = oldWidget.options.filter!;
     }
   }
 
@@ -120,7 +71,7 @@ class _InboxPageState extends State<InboxPage> {
         final room = widget.controller.room;
         final projection = room == null
             ? null
-            : (widget.projectRoom?.call(room) ??
+            : (widget.options.projectRoom?.call(room) ??
                   projectInbox(room, widget.entries));
         final showMarkAllRead =
             projection != null && projection.hasMarkableUnreadItems;
@@ -134,17 +85,17 @@ class _InboxPageState extends State<InboxPage> {
                   key: const ValueKey('inbox-mark-all-read'),
                   icon: const Icon(Icons.done_all_rounded),
                   tooltip: 'Mark all read',
-                  onPressed: widget.onMarkAllRead,
+                  onPressed: widget.actions.onMarkAllRead,
                 ),
               ...buildRoomAppBarActions(
                 context: context,
                 controller: widget.controller,
                 hasOpenWork: widget.hasOpenWork,
-                onOpenAppearance: widget.onOpenAppearance,
-                onSendFeedback: widget.onSendFeedback,
-                onDisconnect: widget.onDisconnect,
-                activeWebTabCount: widget.activeWebTabCount,
-                onOpenWebHub: widget.onOpenWebHub,
+                onOpenAppearance: widget.actions.onOpenAppearance,
+                onSendFeedback: widget.actions.onSendFeedback,
+                onDisconnect: widget.actions.onDisconnect,
+                activeWebTabCount: widget.actions.activeWebTabCount,
+                onOpenWebHub: widget.actions.onOpenWebHub,
                 webHubButtonKey: const ValueKey('inbox-appbar-web-hub'),
                 webHubBadgeKey: const ValueKey('inbox-web-hub-badge'),
                 bodyOwnsInitialLoading: true,
@@ -188,11 +139,11 @@ class _InboxPageState extends State<InboxPage> {
 
     final colorScheme = Theme.of(context).colorScheme;
     final visibleItems = projection.itemsFor(_effectiveFilter);
-    final now = widget.clock();
-    final deniedHint = widget.showPushDeniedHint
+    final now = widget.options.clock();
+    final deniedHint = widget.pushHint.show
         ? _PushDeniedHintBanner(
-            onOpenSettings: widget.onOpenPushSettings,
-            onDismiss: widget.onDismissPushDeniedHint,
+            onOpenSettings: widget.pushHint.onOpenSettings,
+            onDismiss: widget.pushHint.onDismiss,
           )
         : null;
 
@@ -205,8 +156,8 @@ class _InboxPageState extends State<InboxPage> {
           unreadCount: projection.unreadCount,
           onSelected: (next) {
             if (_effectiveFilter != next) {
-              if (widget.onFilterChanged != null) {
-                widget.onFilterChanged!(next);
+              if (widget.options.onFilterChanged != null) {
+                widget.options.onFilterChanged!(next);
               } else {
                 setState(() => _filter = next);
               }
@@ -245,7 +196,7 @@ class _InboxPageState extends State<InboxPage> {
                     filter: _effectiveFilter,
                     workingCount: projection.workingCount,
                     idleCount: projection.idleCount,
-                    onOpenRoomTab: widget.onOpenRoomTab,
+                    onOpenRoomTab: widget.actions.onOpenRoomTab,
                   ),
                   if (widget.controller.errorMessage != null)
                     Padding(
@@ -307,9 +258,9 @@ class _InboxPageState extends State<InboxPage> {
               filter: _effectiveFilter,
               palette: widget.palette,
               now: now,
-              onTap: () => widget.onOpenItem(item),
-              onMarkRead: () => widget.onMarkRead(item),
-              onMarkUnread: () => widget.onMarkUnread(item),
+              onTap: () => widget.actions.onOpenItem(item),
+              onMarkRead: () => widget.actions.onMarkRead(item),
+              onMarkUnread: () => widget.actions.onMarkUnread(item),
             ),
             const SizedBox(height: 8),
           ],

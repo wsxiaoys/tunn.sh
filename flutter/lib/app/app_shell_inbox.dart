@@ -8,25 +8,31 @@ extension _AppShellInbox on _AppShellState {
       hasOpenWork: _hasOpenWork,
       palette: widget.themeController.palette,
       entries: _inboxCoordinator.entries,
-      onMarkRead: _inboxCoordinator.markRead,
-      onMarkUnread: _inboxCoordinator.markUnread,
-      onMarkAllRead: _inboxCoordinator.markAllRead,
-      onOpenItem: _onOpenInboxItem,
-      onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
-      onOpenAppearance: _openAppearance,
-      onSendFeedback: _openFeedback,
-      activeWebTabCount: _browserWorkspace.tabCount,
-      onOpenWebHub: () => unawaited(_openWebHub()),
-      onDisconnect: _disconnect,
-      showPushDeniedHint: showDeniedHint,
-      onOpenPushSettings: push == null
-          ? null
-          : () => unawaited(push.openSystemSettings()),
-      onDismissPushDeniedHint: push?.dismissDeniedHint,
-      clock: widget.deps.clock,
-      filter: _navigationCoordinator.inboxFilter,
-      onFilterChanged: _navigationCoordinator.setInboxFilter,
-      projectRoom: _inboxCoordinator.project,
+      actions: InboxPageActions(
+        onMarkRead: _inboxCoordinator.markRead,
+        onMarkUnread: _inboxCoordinator.markUnread,
+        onMarkAllRead: _inboxCoordinator.markAllRead,
+        onOpenItem: _onOpenInboxItem,
+        onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
+        onOpenAppearance: _openAppearance,
+        onSendFeedback: _openFeedback,
+        activeWebTabCount: _browserWorkspace.tabCount,
+        onOpenWebHub: () => unawaited(_openWebHub()),
+        onDisconnect: _disconnect,
+      ),
+      pushHint: InboxPushHintConfig(
+        show: showDeniedHint,
+        onOpenSettings: push == null
+            ? null
+            : () => unawaited(push.openSystemSettings()),
+        onDismiss: push?.dismissDeniedHint,
+      ),
+      options: InboxPageOptions(
+        clock: widget.deps.clock,
+        filter: _navigationCoordinator.inboxFilter,
+        onFilterChanged: _navigationCoordinator.setInboxFilter,
+        projectRoom: _inboxCoordinator.project,
+      ),
     );
     return ListenableBuilder(
       listenable: push == null

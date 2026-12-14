@@ -313,27 +313,37 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
     final restore = widget.initialFloatingItem;
     return TerminalFileViewer(
       sftp: _sftp,
-      path: widget.path,
-      displayPath: tildePath(widget.path, _home ?? ''),
-      name: baseName(widget.path),
-      subtitle: subtitle,
+      file: TerminalFileViewerTarget(
+        path: widget.path,
+        displayPath: tildePath(widget.path, _home ?? ''),
+        name: baseName(widget.path),
+        subtitle: subtitle,
+      ),
       palette: palette,
       brightness: brightness,
-      onBack: _pop,
-      onInsert: _insertPath,
-      onOpenLink: widget.onOpenLink,
+      actions: TerminalFileViewerActions(
+        onBack: _pop,
+        onInsert: _insertPath,
+        onOpenLink: widget.onOpenLink,
+        onMinimize: widget.onFloatItem != null ? _floatFile : null,
+      ),
+      comments: TerminalFileViewerCommentsConfig(
+        onSendComments: _sendComments,
+        onCommentsChanged: widget.onCommentsChanged,
+      ),
+      initialSnapshot: restore == null
+          ? null
+          : TerminalFileViewerSnapshot(
+              scrollOffset: restore.scrollOffset,
+              showSource: restore.showSource,
+              cachedText: restore.cachedText,
+              cachedImageBytes: restore.cachedImageBytes,
+              cachedVideoPath: restore.cachedVideoPath,
+              cachedTruncated: restore.cachedTruncated,
+              cachedSize: restore.cachedSize,
+              comments: restore.comments,
+            ),
       linkReconnecting: widget.session.linkReconnecting,
-      initialScrollOffset: restore?.scrollOffset ?? 0,
-      initialShowSource: restore?.showSource ?? false,
-      initialText: restore?.cachedText,
-      initialImageBytes: restore?.cachedImageBytes,
-      initialVideoPath: restore?.cachedVideoPath,
-      initialTruncated: restore?.cachedTruncated ?? false,
-      initialSize: restore?.cachedSize ?? 0,
-      initialComments: restore?.comments ?? const <TerminalInlineComment>[],
-      onSendComments: _sendComments,
-      onCommentsChanged: widget.onCommentsChanged,
-      onMinimize: widget.onFloatItem != null ? _floatFile : null,
     );
   }
 }

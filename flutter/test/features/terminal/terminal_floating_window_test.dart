@@ -853,15 +853,21 @@ void main() {
           home: Scaffold(
             body: TerminalFileViewer(
               sftp: sftp,
-              path: '/home/dev/notes.md',
-              name: 'notes.md',
-              subtitle: '~',
+              file: const TerminalFileViewerTarget(
+                path: '/home/dev/notes.md',
+                name: 'notes.md',
+                subtitle: '~',
+              ),
               palette: themeController.palette,
               brightness: Brightness.dark,
-              initialText: '# Stale cached markdown',
-              onBack: () {},
-              onInsert: (_) {},
-              onMinimize: (_) {},
+              initialSnapshot: const TerminalFileViewerSnapshot(
+                cachedText: '# Stale cached markdown',
+              ),
+              actions: TerminalFileViewerActions(
+                onBack: () {},
+                onInsert: (_) {},
+                onMinimize: (_) {},
+              ),
             ),
           ),
         ),
@@ -901,14 +907,18 @@ void main() {
             child: Scaffold(
               body: TerminalFileViewer(
                 sftp: sftp,
-                path: '/home/dev/very_long_architecture_plan_name.md',
-                name: 'very_long_architecture_plan_name.md',
-                subtitle: '~/projects/long/nested/directory',
+                file: const TerminalFileViewerTarget(
+                  path: '/home/dev/very_long_architecture_plan_name.md',
+                  name: 'very_long_architecture_plan_name.md',
+                  subtitle: '~/projects/long/nested/directory',
+                ),
                 palette: themeController.palette,
                 brightness: Brightness.dark,
-                onBack: () {},
-                onInsert: (_) {},
-                onMinimize: (_) {},
+                actions: TerminalFileViewerActions(
+                  onBack: () {},
+                  onInsert: (_) {},
+                  onMinimize: (_) {},
+                ),
               ),
             ),
           ),
