@@ -464,3 +464,49 @@ func TestDualPresenceKeyIndex(t *testing.T) {
 		t.Fatal("byKey still holds dual key after removal from both lists")
 	}
 }
+
+func TestAddAppDeviceOnNodeOnlyKeyRejected(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, nodeKey := newKey(t), newKey(t)
+	room, err := s.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddNode(room.ID, nodeKey, "box"); err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+
+	if _, err := s.AddDevice(room.ID, nodeKey, "phone", KindApp); !errors.Is(err, ErrNoAccess) {
+		t.Fatalf("AddDevice(node-only key, KindApp) = %v, want ErrNoAccess", err)
+	}
+
+	r, ok, err := s.Room(room.ID)
+	if err != nil || !ok {
+		t.Fatalf("Room(%q) = (%v, %v)", room.ID, ok, err)
+	}
+	if len(r.Devices) != 1 || len(r.Nodes) != 1 {
+		t.Fatalf("room after rejected AddDevice: %d devices, %d nodes, want 1 and 1", len(r.Devices), len(r.Nodes))
+	}
+	if _, hasDev := r.DeviceByKey(nodeKey); hasDev {
+		t.Fatal("nodeKey unexpectedly present in Devices after rejected KindApp add")
+	}
+
+	if _, err := s.AddDevice(room.ID, nodeKey, "", KindSSH); err != nil {
+		t.Fatalf("AddDevice(node-only key, KindSSH) = %v, want nil", err)
+	}
+	r, ok, err = s.Room(room.ID)
+	if err != nil || !ok {
+		t.Fatalf("Room(%q) = (%v, %v)", room.ID, ok, err)
+	}
+	if len(r.Devices) != 2 || len(r.Nodes) != 1 {
+		t.Fatalf("room after KindSSH AddDevice: %d devices, %d nodes, want 2 and 1", len(r.Devices), len(r.Nodes))
+	}
+	res, ok, err := s.Lookup(nodeKey)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Kind != KindSSH {
+		t.Fatalf("Lookup(nodeKey) = (%+v, %v, %v), want IsDevice && IsNode && KindSSH", res, ok, err)
+	}
+}

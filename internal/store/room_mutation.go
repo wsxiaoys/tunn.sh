@@ -93,7 +93,9 @@ func prepareAddDevice(keyLine, name, kind string) (addDeviceInput, error) {
 
 // addDevice adds in's key as a device of r. keyOwner is the id of the room
 // already holding the key ("" if free). Re-adding this room's own app device
-// is an idempotent no-op.
+// is an idempotent no-op. A paired app cannot be added on a key that is
+// already a node of this room (ErrNoAccess); an ssh device may share a key
+// with a node.
 func (r *Room) addDevice(in addDeviceInput, keyOwner string, now time.Time) (Device, roomDelta, error) {
 	if keyOwner != "" && keyOwner != r.ID {
 		return Device{}, roomDelta{}, ErrKeyTaken
@@ -105,9 +107,12 @@ func (r *Room) addDevice(in addDeviceInput, keyOwner string, now time.Time) (Dev
 			}
 			return Device{}, roomDelta{}, ErrKeyTaken
 		}
-		// The key is already a node of this room: it may also hold a device
-		// entry (the dual presence the key index accounts for), so the add
-		// proceeds and claims nothing.
+		if in.kind == KindApp {
+			return Device{}, roomDelta{}, ErrNoAccess
+		}
+		// The key is already a node of this room: an ssh device may also hold
+		// a device entry (the dual presence the key index accounts for), so
+		// the add proceeds and claims nothing.
 	}
 
 	var name string
