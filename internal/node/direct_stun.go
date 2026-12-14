@@ -322,16 +322,16 @@ func (d *directLink) keepaliveStun(ctx context.Context) {
 // is kept.
 func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	d.stunRefreshCount.Add(1)
-	wantV6 := netiface.HasPublicIPv6(netiface.List())
-	v4Legs, v6s, err := stun.ResolveDual(ctx, d.stun.Primary, d.stun.Secondaries, wantV6)
+	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
+	defer cancel()
+	wantV6 := netiface.HasRoutedPublicIPv6(netiface.List())
+	v4Legs, v6s, err := stun.ResolveDual(rctx, d.stun.Primary, d.stun.Secondaries, wantV6)
 	if err != nil {
 		if initial {
 			fmt.Fprintf(d.log, "tunn.sh: stun: %v (srflx disabled)\n", err)
 		}
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
-	defer cancel()
 	res, err := stun.DetectNATDual(rctx, d.stunPC, v4Legs, v6s, stunV6Grace)
 	if err != nil {
 		return

@@ -812,20 +812,38 @@ func resolveV4Leg(server string, nat64 netiface.NAT64Prefix) (*net.UDPAddr, erro
 
 // ResolveV6 resolves an IPv6 ("udp6") STUN server address from primary,
 // falling back to secondaries in order when primary has no AAAA record.
-// Returns nil when none resolves to an IPv6 address.
-func ResolveV6(primary string, secondaries []string) *net.UDPAddr {
-	if a, err := resolveUDPAddr("udp6", primary); err == nil && a != nil {
+// Returns nil when ctx is cancelled or none resolves to an IPv6 address.
+func ResolveV6(ctx context.Context, primary string, secondaries []string) *net.UDPAddr {
+	if ctx.Err() != nil {
+		return nil
+	}
+	resCh := make(chan *net.UDPAddr, 1)
+	go func() {
+		if a, err := resolveUDPAddr("udp6", primary); err == nil && a != nil {
+			resCh <- a
+			return
+		}
+		for _, s := range secondaries {
+			if ctx.Err() != nil {
+				resCh <- nil
+				return
+			}
+			if s == "" || s == "off" {
+				continue
+			}
+			if a, err := resolveUDPAddr("udp6", s); err == nil && a != nil {
+				resCh <- a
+				return
+			}
+		}
+		resCh <- nil
+	}()
+	select {
+	case a := <-resCh:
 		return a
+	case <-ctx.Done():
+		return nil
 	}
-	for _, s := range secondaries {
-		if s == "" || s == "off" {
-			continue
-		}
-		if a, err := resolveUDPAddr("udp6", s); err == nil && a != nil {
-			return a
-		}
-	}
-	return nil
 }
 
 // ResolveDual resolves the ordered IPv4 legs (leg 0 = primary) and the optional
@@ -869,7 +887,7 @@ func ResolveDual(ctx context.Context, primary string, secondaries []string, want
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			v6Server = ResolveV6(primary, secondaries)
+			v6Server = ResolveV6(ctx, primary, secondaries)
 		}()
 	}
 	done := make(chan struct{})

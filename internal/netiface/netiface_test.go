@@ -120,8 +120,8 @@ func TestIsPublic(t *testing.T) {
 
 func TestHasPublicIPv6(t *testing.T) {
 	t.Parallel()
-	if HasPublicIPv6(nil) {
-		t.Error("HasPublicIPv6(nil) = true, want false")
+	if hasPublicIPv6(nil) {
+		t.Error("hasPublicIPv6(nil) = true, want false")
 	}
 	v4AndULA := []Addr{
 		{IP: addr(t, "192.168.1.20")},
@@ -130,12 +130,12 @@ func TestHasPublicIPv6(t *testing.T) {
 		{IP: addr(t, "fe80::1")},
 		{IP: addr(t, "::ffff:203.0.113.5")},
 	}
-	if HasPublicIPv6(v4AndULA) {
-		t.Error("HasPublicIPv6(v4 + ULA + link-local + 4-in-6) = true, want false")
+	if hasPublicIPv6(v4AndULA) {
+		t.Error("hasPublicIPv6(v4 + ULA + link-local + 4-in-6) = true, want false")
 	}
 	withGlobalV6 := append(v4AndULA, Addr{IP: addr(t, "2001:db8::1")})
-	if !HasPublicIPv6(withGlobalV6) {
-		t.Error("HasPublicIPv6(with 2001:db8::1) = false, want true")
+	if !hasPublicIPv6(withGlobalV6) {
+		t.Error("hasPublicIPv6(with 2001:db8::1) = false, want true")
 	}
 }
 
@@ -160,7 +160,7 @@ func TestHasRoutedPublicIPv6(t *testing.T) {
 	if !HasRoutedPublicIPv6(v6OnDefault) {
 		t.Error("HasRoutedPublicIPv6(public v6 on default) = false, want true")
 	}
-	// No default-route priority reported: falls back to HasPublicIPv6.
+	// No default-route priority reported: falls back to hasPublicIPv6.
 	noDefaultWithV6 := []Addr{
 		{IP: addr(t, "192.168.1.20"), Iface: "en0", Priority: prioPhysical},
 		{IP: addr(t, "2001:db8::20"), Iface: "en1", Priority: prioPhysical},
@@ -429,8 +429,11 @@ func TestSetPlatformInterfaces(t *testing.T) {
 	if got[2].Priority != prioVirtual || got[2].Iface != "vpn0" {
 		t.Fatalf("List()[2] = %+v, want virtual vpn0 (IsPointToPoint)", got[2])
 	}
-	if !HasPublicIPv6(got) {
-		t.Fatal("HasPublicIPv6(List()) = false, want true")
+	if !hasPublicIPv6(got) {
+		t.Fatal("hasPublicIPv6(List()) = false, want true")
+	}
+	if HasRoutedPublicIPv6(got) {
+		t.Fatal("HasRoutedPublicIPv6(List()) = true, want false (default wlan0 has no public IPv6)")
 	}
 
 	// ListMonitor retains CGNAT (100.64.5.6) as well.

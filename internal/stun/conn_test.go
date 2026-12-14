@@ -773,7 +773,7 @@ func TestResolveDual(t *testing.T) {
 	if len(v4_2) != 2 || v4_2[1].Addr != nil || !errors.Is(v4_2[1].ResolveErr, ErrResolve) || v6_2 != nil {
 		t.Errorf("got v4=%+v v6=%v, want 2 v4 legs (second with ErrResolve) and v6 nil", v4_2, v6_2)
 	}
-	if got := ResolveV6("192.0.2.10:3478", []string{"198.51.100.11:3478", "[2001:db8::10]:3478"}); got == nil || got.String() != "[2001:db8::10]:3478" {
+	if got := ResolveV6(t.Context(), "192.0.2.10:3478", []string{"198.51.100.11:3478", "[2001:db8::10]:3478"}); got == nil || got.String() != "[2001:db8::10]:3478" {
 		t.Errorf("ResolveV6 = %v, want [2001:db8::10]:3478", got)
 	}
 }
@@ -857,6 +857,50 @@ func TestResolveDualCancel(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("ResolveDual did not return promptly on context cancel")
+	}
+}
+
+func TestResolveV6Cancel(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	exited := make(chan struct{}, 1)
+
+	origResolve := resolveUDPAddr
+	resolveUDPAddr = func(_, _ string) (*net.UDPAddr, error) {
+		entered <- struct{}{}
+		<-release
+		exited <- struct{}{}
+		return nil, errors.New("unblocked after test")
+	}
+	t.Cleanup(func() {
+		close(release)
+		<-exited
+		resolveUDPAddr = origResolve
+	})
+
+	// Already-canceled context returns nil immediately without resolving.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if got := ResolveV6(canceledCtx, "primary.example:3478", []string{"secondary.example:3478"}); got != nil {
+		t.Fatalf("ResolveV6(canceled) = %v, want nil", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	resCh := make(chan *net.UDPAddr, 1)
+	go func() {
+		resCh <- ResolveV6(ctx, "primary.example:3478", []string{"secondary.example:3478"})
+	}()
+
+	<-entered
+	cancel()
+
+	select {
+	case got := <-resCh:
+		if got != nil {
+			t.Fatalf("ResolveV6 = %v, want nil on context cancel", got)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("ResolveV6 did not return promptly on context cancel")
 	}
 }
 

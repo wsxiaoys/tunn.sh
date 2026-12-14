@@ -165,9 +165,9 @@ func Run(ctx context.Context, cfg Config) Result {
 	return r
 }
 
-// hasPublicIPv6 reports whether the host has a global unicast IPv6 address.
+// hasPublicIPv6 reports whether the host has a routed global unicast IPv6 address.
 // Package var so unit tests can exercise dual-stack IPv6 STUN on IPv4-only hosts.
-var hasPublicIPv6 = func() bool { return netiface.HasPublicIPv6(netiface.List()) }
+var hasPublicIPv6 = func() bool { return netiface.HasRoutedPublicIPv6(netiface.List()) }
 
 // stunV6Grace bounds how long IPv6 STUN may lag behind a completed IPv4 STUN
 // check so an IPv6 UDP blackhole cannot stall `tunn netcheck`.
