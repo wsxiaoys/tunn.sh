@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:tunn_app/features/terminal/domain/image_markup_model.dart';
+import 'package:tunn_app/core/domain/image_markup_model.dart';
 
 enum _CropHandle {
   topLeft,

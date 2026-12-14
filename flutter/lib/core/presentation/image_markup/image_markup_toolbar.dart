@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:tunn_app/features/terminal/domain/image_markup_model.dart';
+import 'package:tunn_app/core/domain/image_markup_model.dart';
 
 /// Translucent floating top action bar for the image markup editor.
 class TerminalImageMarkupTopBar extends StatelessWidget {

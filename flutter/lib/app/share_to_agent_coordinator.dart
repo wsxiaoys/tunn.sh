@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
+import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -17,7 +18,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/share_to_agent_sheet.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 
 /// Maximum image file size (8 MiB) eagerly read into memory for thumbnail
 /// previews in [ShareToAgentSheet]. Larger images still upload from disk.

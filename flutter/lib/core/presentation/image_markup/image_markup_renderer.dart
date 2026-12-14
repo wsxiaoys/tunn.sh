@@ -3,7 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:tunn_app/features/terminal/domain/image_markup_model.dart';
+import 'package:tunn_app/core/domain/image_markup_model.dart';
 
 /// Returns the pixel dimensions of an image of [imageSize] after rotating
 /// clockwise by [quarterTurns] (modulo 4).

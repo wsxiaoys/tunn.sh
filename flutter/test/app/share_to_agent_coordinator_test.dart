@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/share_to_agent_coordinator.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
+import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
@@ -17,7 +18,6 @@ import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/share_to_agent_sheet.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_image_markup_page.dart';
 
 import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
