@@ -71,7 +71,7 @@ func retryConfig(t *testing.T, log io.Writer, hooks *nodeHooks) Config {
 // TestRunRetriesTransientInitialConnect: a failure before the first successful
 // handshake must not exit Run — it retries with backoff and connects once the
 // "network" comes back. This is the detached/container recovery: with no
-// supervisor to restart `tunn daemon`, the old exit-on-first-failure killed the
+// supervisor to restart `tunn _daemon`, the old exit-on-first-failure killed the
 // node permanently on a startup DNS/network blip.
 func TestRunRetriesTransientInitialConnect(t *testing.T) {
 	t.Parallel()

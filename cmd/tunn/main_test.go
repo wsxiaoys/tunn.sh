@@ -529,8 +529,8 @@ func TestUsageRelayOptional(t *testing.T) {
 	usageTo(&b)
 	out := b.String()
 	for _, want := range []string{
-		"tunn connect [--relay <host[:port]>]",
-		"tunn daemon [--relay <host[:port]>]",
+		"tunn connect [--relay <host[:port]>] [-f|--foreground]",
+		"tunn disconnect",
 		"tunn dial [--relay <host[:port]>]",
 		"tunn netcheck [--relay <host[:port]>]",
 		"tunn ping [--relay <host[:port]>]",
@@ -539,14 +539,20 @@ func TestUsageRelayOptional(t *testing.T) {
 			t.Errorf("usage missing %q:\n%s", want, out)
 		}
 	}
-	// No subcommand may still show --relay as a required (unbracketed) argument.
+	// No subcommand may still show --relay as a required (unbracketed) argument,
+	// and no hidden `_` verb may appear in usageTo.
 	for _, bad := range []string{
 		"connect --relay <host[:port]>",
-		"daemon --relay <host[:port]>",
 		"dial --relay <host[:port]>",
 	} {
 		if strings.Contains(out, bad) {
 			t.Errorf("usage still shows --relay as required (%q):\n%s", bad, out)
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "tunn" && strings.HasPrefix(fields[1], "_") {
+			t.Errorf("usage must not list hidden verb %q:\n%s", fields[1], out)
 		}
 	}
 }
@@ -675,6 +681,76 @@ func TestTopLevelVersion(t *testing.T) {
 		} else if got != first {
 			t.Errorf("run(%q) stdout = %q, want same as version %q", arg, got, first)
 		}
+	}
+}
+
+// Both `_daemon` and its temporary silent `daemon` alias dispatch to the node
+// foreground loop without printing a deprecation line. When the cleanup PR
+// removes the `"daemon"` alias one release later, flip only the `"daemon"`
+// entry below to wantCode: exitUsage, wantRun: false.
+func TestDaemonAliasDispatch(t *testing.T) {
+	statusEnv(t)
+	origRunNode := runNode
+	t.Cleanup(func() { runNode = origRunNode })
+
+	cases := []struct {
+		verb     string
+		wantCode int
+		wantRun  bool
+	}{
+		{verb: "_daemon", wantCode: 0, wantRun: true},
+		{verb: "daemon", wantCode: 0, wantRun: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.verb, func(t *testing.T) {
+			var gotCfg node.Config
+			calls := 0
+			runNode = func(_ context.Context, cfg node.Config) error {
+				calls++
+				gotCfg = cfg
+				return nil
+			}
+			var out, errb strings.Builder
+			code := run([]string{tc.verb, "--relay", "example.com:2222", "--mdns=false"}, &out, &errb)
+			if code != tc.wantCode {
+				t.Fatalf("run(%q) exit = %d, want %d (stderr=%q)", tc.verb, code, tc.wantCode, errb.String())
+			}
+			if tc.wantRun {
+				if calls != 1 {
+					t.Fatalf("run(%q) runNode calls = %d, want 1", tc.verb, calls)
+				}
+				if gotCfg.Server != "example.com:2222" || !gotCfg.NoMDNS {
+					t.Fatalf("run(%q) cfg = %+v, want Server=example.com:2222 NoMDNS=true", tc.verb, gotCfg)
+				}
+				if out.Len() != 0 {
+					t.Errorf("run(%q) stdout = %q, want empty", tc.verb, out.String())
+				}
+				if errb.Len() != 0 {
+					t.Errorf("run(%q) stderr = %q, want empty (no deprecation line)", tc.verb, errb.String())
+				}
+			} else if calls != 0 {
+				t.Fatalf("run(%q) runNode calls = %d, want 0", tc.verb, calls)
+			}
+		})
+	}
+
+	// Neither `_daemon` nor `daemon` appears as a verb in usageTo.
+	var usage strings.Builder
+	usageTo(&usage)
+	for _, line := range strings.Split(usage.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "tunn" && (fields[1] == "_daemon" || fields[1] == "daemon") {
+			t.Errorf("usageTo must hide %q, found line %q:\n%s", fields[1], line, usage.String())
+		}
+	}
+
+	// `_daemon -h` is hidden from usageTo but still prints its own usage line.
+	var out, errb strings.Builder
+	if code := run([]string{"_daemon", "-h"}, &out, &errb); code != 0 {
+		t.Fatalf("run(_daemon -h) exit = %d, want 0", code)
+	}
+	if !strings.Contains(errb.String(), "usage: "+usageDaemonInternal) {
+		t.Errorf("run(_daemon -h) stderr = %q, want %q", errb.String(), "usage: "+usageDaemonInternal)
 	}
 }
 

@@ -83,9 +83,9 @@ type InstallResult struct {
 }
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
-// --user on Linux, launchd on macOS) running `<bin> daemon --relay …
+// --user on Linux, launchd on macOS) running `<bin> _daemon --relay …
 // [--shell …]` with the current TUNN_SSH / TUNN_CACHE / TUNN_STATE / TUNN_DATA
-// / PATH. `daemon` is the
+// / PATH. `_daemon` is the
 // foreground verb: unlike `connect` (which installs the unit and exits), it
 // runs the node loop directly, so the unit's ExecStart / ProgramArguments
 // need no extra flag to keep it in the foreground of the service manager.
@@ -93,7 +93,7 @@ type InstallResult struct {
 // When no supported user service manager is reachable — an unprivileged
 // container or sandbox with no `systemd --user`, or a macOS SSH session with
 // no GUI launchd domain — it does NOT write a dead unit file and does NOT
-// fail: it falls back to a self-managed detached `tunn daemon` (installDetached)
+// fail: it falls back to a self-managed detached `tunn _daemon` (installDetached)
 // so `tunn connect` still exits 0 and the node comes online.
 //
 // It is idempotent: when the generated unit is byte-identical to the one on
@@ -140,7 +140,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	return installDetached(cfg, bin, log)
 }
 
-// daemonSpec is the user service `tunn connect` installs: `tunn daemon --relay
+// daemonSpec is the user service `tunn connect` installs: `tunn _daemon --relay
 // … [--shell …]` with the installing user's TUNN_SSH / TUNN_CACHE / TUNN_STATE /
 // TUNN_DATA / PATH.
 //
@@ -188,7 +188,7 @@ func daemonInstallOptions(log io.Writer) usersvc.Options {
 }
 
 // installDetached is the fallback when no user service manager is available:
-// run `tunn daemon` as a self-managed detached background process instead of a
+// run `tunn _daemon` as a self-managed detached background process instead of a
 // systemd / launchd unit. The node's stdio is bound to /dev/null and the log
 // file — never to the caller's pipes — so `ssh host 'ssh tunn.sh connect | sh'`
 // does not hang waiting for them to close. The launcher Setsid-detaches it from
@@ -237,7 +237,7 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 // detachedScript is the /bin/sh line the detached launcher runs: stop a
 // previous instance (after a short delay, so `connect` — which runs inside the
 // session that node serves — prints its ✔ and exits before the node goes away),
-// then start a fresh `tunn daemon` with its stdio bound to /dev/null and
+// then start a fresh `tunn _daemon` with its stdio bound to /dev/null and
 // $state/daemon.log. It does not write the pid file: the daemon records its own
 // pid once it holds the lock, so a refused start leaves the running node's pid
 // (and thus the next replace) intact.
@@ -279,7 +279,7 @@ func (l *daemonLock) release() {
 // enough that a replace-style restart — the launcher stops the old node, then
 // starts a new one — does not depend on millisecond timing), then reports it as
 // DaemonRunningError rather than waiting forever: a second start must give up
-// fast and cleanly, because `tunn daemon` exits 0 for it (see
+// fast and cleanly, because `tunn _daemon` exits 0 for it (see
 // cmd/tunn.runDaemon) and a supervisor's restart-on-failure rule then leaves
 // the node down instead of relaunching it into the same refusal.
 //
@@ -519,7 +519,7 @@ func Disconnect(cfg Config) ([]string, error) {
 // persistCommand is the command a user places in a container entrypoint or
 // startup hook to start the node without `connect`.
 func persistCommand(cfg Config, bin string) string {
-	c := bin + " daemon --relay " + cfg.Server
+	c := bin + " connect -f --relay " + cfg.Server
 	if cfg.Shell != "" {
 		c += " --shell " + shQuote(cfg.Shell)
 	}
@@ -533,7 +533,7 @@ func persistCommand(cfg Config, bin string) string {
 }
 
 func daemonArgs(cfg Config, bin string) []string {
-	args := []string{bin, "daemon", "--relay", cfg.Server}
+	args := []string{bin, "_daemon", "--relay", cfg.Server}
 	if cfg.Shell != "" {
 		args = append(args, "--shell", cfg.Shell)
 	}

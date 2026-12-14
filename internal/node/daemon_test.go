@@ -22,17 +22,17 @@ import (
 
 func TestDaemonArgs(t *testing.T) {
 	got := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
-	want := []string{"/cache/tunn", "daemon", "--relay", "tunn.sh"}
+	want := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("daemonArgs = %v, want %v", got, want)
 	}
 	gotShell := daemonArgs(Config{Server: "tunn.sh:2222", Shell: "herdr"}, "/cache/tunn")
-	wantShell := []string{"/cache/tunn", "daemon", "--relay", "tunn.sh:2222", "--shell", "herdr"}
+	wantShell := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh:2222", "--shell", "herdr"}
 	if !slices.Equal(gotShell, wantShell) {
 		t.Fatalf("daemonArgs with shell = %v, want %v", gotShell, wantShell)
 	}
 	gotNoRelay := daemonArgs(Config{Server: "tunn.sh", NoRelay: true}, "/cache/tunn")
-	wantNoRelay := []string{"/cache/tunn", "daemon", "--relay", "tunn.sh", "--peer-relay=false"}
+	wantNoRelay := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh", "--peer-relay=false"}
 	if !slices.Equal(gotNoRelay, wantNoRelay) {
 		t.Fatalf("daemonArgs with peer-relay=false = %v, want %v", gotNoRelay, wantNoRelay)
 	}
@@ -180,13 +180,13 @@ func TestInstallDaemonFirstInstallSystemd(t *testing.T) {
 		t.Fatalf("read unit: %v", err)
 	}
 	unit := string(got)
-	for _, want := range []string{"Restart=on-failure", "ExecStart=", "KillMode=process"} {
+	for _, want := range []string{"Restart=on-failure", "ExecStart=", "_daemon", "KillMode=process"} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("unit missing %q:\n%s", want, unit)
 		}
 	}
 	// A refusal must not be restarted, and that is carried by the exit code
-	// alone (`tunn daemon` exits 0 for it), so the unit needs no
+	// alone (`tunn _daemon` exits 0 for it), so the unit needs no
 	// RestartPreventExitStatus — which launchd has no equivalent of anyway.
 	if strings.Contains(unit, "RestartPreventExitStatus") {
 		t.Fatalf("unit should not carry RestartPreventExitStatus:\n%s", unit)
@@ -377,8 +377,8 @@ func TestInstallDaemonFirstInstallLaunchd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read plist: %v", err)
 	}
-	if plist := string(got); !strings.Contains(plist, "<key>AbandonProcessGroup</key><true/>") {
-		t.Fatalf("plist missing AbandonProcessGroup:\n%s", plist)
+	if plist := string(got); !strings.Contains(plist, "<key>AbandonProcessGroup</key><true/>") || !strings.Contains(plist, "<string>_daemon</string>") {
+		t.Fatalf("plist missing AbandonProcessGroup or _daemon:\n%s", plist)
 	}
 }
 
@@ -449,7 +449,7 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 	}
 	line := h.detached[0]
 	for _, want := range []string{
-		"'/cache/tunn'", "'daemon'", "'--relay'", "'tunn.sh'",
+		"'/cache/tunn'", "'_daemon'", "'--relay'", "'tunn.sh'",
 		"</dev/null", "daemon.log",
 	} {
 		if !strings.Contains(line, want) {
@@ -464,7 +464,7 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 	if strings.Contains(line, "sleep") {
 		t.Fatalf("a first install must start at once, got %q", line)
 	}
-	if res.Command != "/cache/tunn daemon --relay tunn.sh" {
+	if res.Command != "/cache/tunn connect -f --relay tunn.sh" {
 		t.Fatalf("persist command = %q", res.Command)
 	}
 }
@@ -931,7 +931,7 @@ var shellUnitCases = []struct {
 }
 
 // SHELL must survive into the generated unit. The service manager starts
-// `tunn daemon` with a bare environment, so without SHELL the node's
+// `tunn _daemon` with a bare environment, so without SHELL the node's
 // userShell() silently falls back to /bin/sh: interactive logins skip
 // ~/.zshrc / ~/.bashrc and `--shell` PATH resolution lands on the wrong shell.
 func TestInstallDaemonPreservesShell(t *testing.T) {

@@ -199,7 +199,7 @@ func copyFile(src, dst string) error {
 // $state/daemon.log: true for a launchd install (the plist points both
 // StandardOutPath and StandardErrorPath at it) and for the detached launcher
 // (`>> $state/daemon.log`), false for a systemd --user node (stderr is
-// journald's socket) and for an interactive `tunn daemon` (stderr is the
+// journald's socket) and for an interactive `tunn connect -f` (stderr is the
 // terminal). Only the first case is a file this process owns and must bound.
 func stderrIsDaemonLog(stateDir string) bool {
 	stderr, err := stderrStat()

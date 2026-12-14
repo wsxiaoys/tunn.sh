@@ -170,7 +170,7 @@ func (r *relayServer) Restart(roomID, nodeName string, waitTimeout time.Duration
 	return nil
 }
 
-// managedNode wraps a `tunn daemon` subprocess so qaharness can restart the
+// managedNode wraps a `tunn _daemon` subprocess so qaharness can restart the
 // primary node or lazily spawn auxiliary nodes (WAN srflx node, peer-relay
 // helper node) over the FaultCtrlURL HTTP API.
 type managedNode struct {
@@ -358,7 +358,7 @@ func (m *managedNode) startLocked() error {
 	// the newly bound port rather than a previous incarnation's port.
 	_ = os.Remove(filepath.Join(m.nodeState, "daemon.json"))
 
-	args := []string{"daemon", "--relay", m.relayAddr}
+	args := []string{"_daemon", "--relay", m.relayAddr}
 	if m.peerRelay {
 		args = append(args, "--peer-relay=true")
 	} else {
