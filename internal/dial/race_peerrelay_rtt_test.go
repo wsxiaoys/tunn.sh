@@ -20,10 +20,7 @@ import (
 // sample.
 func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
 	t.Parallel()
-	const (
-		d             = 15 * time.Millisecond
-		slowHandshake = 300 * time.Millisecond
-	)
+	const d = 15 * time.Millisecond
 
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
@@ -32,13 +29,15 @@ func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
 	cand := proto.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.port}
 
 	// Measure the harness's steady 1-RTT path latency before injecting the
-	// slow handshake so both durations are verified distinct.
+	// slow handshake so both durations are verified distinct even under
+	// parallel -race CPU contention.
 	dw, _ := probeOnce(t, r, cand, "direct", "tok-pr", pinTLSDirect(pub, "tok-pr", 0))
 	steady := dw.rtt
 	_ = dw.rw.Close()
-	if steady <= 0 || slowHandshake < 5*steady {
-		t.Fatalf("harness durations not separated: steady=%v, slowHandshake=%v (want steady > 0 and slowHandshake >= 5*steady)", steady, slowHandshake)
+	if steady <= 0 {
+		t.Fatalf("steady RTT = %v, want > 0", steady)
 	}
+	slowHandshake := max(300*time.Millisecond, 5*steady)
 
 	simAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.port}
 	r.dialFn = func(ctx context.Context, _ net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {

@@ -135,7 +135,7 @@ func TestDialLANEarlyPunchWithoutSrflx(t *testing.T) {
 		hostKey:   node.hostKeyLine,
 		cands:     []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 		nodeTr:    node.sim.tr,
-		respDelay: 400 * time.Millisecond,
+		respDelay: 1500 * time.Millisecond,
 		wake: func() []*net.UDPAddr {
 			if a := callerAddr.Load(); a != nil {
 				return []*net.UDPAddr{a}

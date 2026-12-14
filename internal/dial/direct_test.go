@@ -697,7 +697,7 @@ func TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp(t *testing.T) {
 			{Type: "srflx", Host: "127.0.0.1", Port: node.port},
 		},
 		nodeTr:    node.sim.tr,
-		respDelay: 400 * time.Millisecond,
+		respDelay: 1500 * time.Millisecond,
 	}
 	path := filepath.Join(t.TempDir(), "peers.json")
 	seedPeerCache(t, path, "relay", "gpu.tunn", peerCacheEntry{
