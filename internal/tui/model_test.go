@@ -1439,3 +1439,84 @@ func TestFormErrorPersistsAcrossBlinkAndNav(t *testing.T) {
 		t.Fatalf("editing input should clear formErr, still got %q", m.formErr)
 	}
 }
+
+func TestNodeRestrictedTUI(t *testing.T) {
+	t.Parallel()
+	m, ms := newTestModel(t, 80, 28)
+
+	// 1) Add node form renders the [ ] Restricted checkbox + exact helper text,
+	//    toggles with space, and applies Restricted on submit.
+	m = send(m, keyPress("a"))
+	formBefore := plain(m)
+	if !strings.Contains(formBefore, "[ ] Restricted") {
+		t.Fatalf("add form missing unchecked checkbox:\n%s", formBefore)
+	}
+	const helper = "Accepts connections, but cannot reach other nodes in the room."
+	if !strings.Contains(formBefore, helper) {
+		t.Fatalf("add form missing helper text %q:\n%s", helper, formBefore)
+	}
+
+	k := newKey(t, "dev@sandbox")
+	m = send(m, tea.PasteMsg{Content: k})
+	// Focus order on add: fieldKey -> fieldName -> fieldNote -> fieldRestricted.
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("tab"))
+	if m.focus != fieldRestricted {
+		t.Fatalf("focus = %d, want fieldRestricted (%d)", m.focus, fieldRestricted)
+	}
+	m = send(m, keyPress(" "))
+	if !m.restricted {
+		t.Fatal("space should toggle restricted to true")
+	}
+	if !strings.Contains(plain(m), "[x] Restricted") {
+		t.Fatalf("toggled form missing [x] Restricted:\n%s", plain(m))
+	}
+	m = send(m, keyPress("enter"))
+	if m.mode != modeNormal {
+		t.Fatalf("submit failed: mode=%v formErr=%q", m.mode, m.formErr)
+	}
+	nd, ok := m.room.Node("sandbox")
+	if !ok || !nd.Restricted {
+		t.Fatalf("submitted node = (%+v, %v), want Restricted=true", nd, ok)
+	}
+
+	// 2) Add an unrestricted peer node too; verify list badge and detail access row.
+	if _, err := ms.AddNode(m.roomID, newKey(t, "dev@gpu"), "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	m.refresh()
+
+	// Nodes are sorted by name: gpu (0), sandbox (1).
+	m.cursor = 0
+	gpuView := plain(m)
+	if !strings.Contains(gpuView, "access") || !strings.Contains(gpuView, "full") {
+		t.Errorf("unrestricted node detail missing access full:\n%s", gpuView)
+	}
+
+	m.cursor = 1
+	sandboxView := plain(m)
+	if !strings.Contains(sandboxView, "○ offline restricted") {
+		t.Errorf("restricted node list row missing restricted badge:\n%s", sandboxView)
+	}
+	if !strings.Contains(sandboxView, "access") || !strings.Contains(sandboxView, "restricted") {
+		t.Errorf("restricted node detail missing access restricted:\n%s", sandboxView)
+	}
+
+	// 3) Edit form toggles Restricted on an existing node and persists via SetNodeRestricted.
+	m = send(m, keyPress("e"))
+	if m.mode != modeForm || !m.restricted {
+		t.Fatalf("edit form setup: mode=%v restricted=%v", m.mode, m.restricted)
+	}
+	// Focus order on edit: fieldName -> fieldNote -> fieldRestricted.
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress(" "))
+	if m.restricted {
+		t.Fatal("space on edit form should toggle restricted to false")
+	}
+	nd, _ = m.room.Node("sandbox")
+	if nd.Restricted {
+		t.Fatal("edit form space should persist Restricted=false via SetNodeRestricted")
+	}
+	m = send(m, keyPress("esc"))
+	if m.mode != modeNormal {
+		t.Fatalf("esc should close edit form, mode=%v", m.mode)
+	}
+}

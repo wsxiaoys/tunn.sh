@@ -100,6 +100,31 @@
           }
         ]
       }
+    },
+    {
+      "name": "restricted_node",
+      "description": "Room with a restricted node (restricted: true) and an unrestricted node (restricted omitted)",
+      "wire": {
+        "room": "calm-otter-42",
+        "self": "dev",
+        "nodes": [
+          {
+            "name": "sandbox",
+            "online": true,
+            "platform": "linux/amd64",
+            "note": "isolated runner",
+            "restricted": true,
+            "client": {
+              "status": "unknown"
+            }
+          },
+          {
+            "name": "worker",
+            "online": false,
+            "note": ""
+          }
+        ]
+      }
     }
   ],
   "edge_cases": [

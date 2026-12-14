@@ -34,6 +34,7 @@ import (
 // Errors returned when resolving targets.
 var (
 	ErrDenied       = errors.New(proto.ErrDenied)
+	ErrRestricted   = fmt.Errorf("%w: node is restricted", ErrDenied)
 	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>, or ssh <name>.tunn; install the ssh config block once with `ssh tunn.sh install | sh`")
 	ErrUnknownNode  = errors.New("unknown node")
 	ErrOffline      = errors.New("node is offline")

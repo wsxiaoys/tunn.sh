@@ -141,6 +141,79 @@ func TestSetNote(t *testing.T) {
 	}
 }
 
+func TestSetNodeRestricted(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	box := newKey(t)
+	if _, err := s.AddNode(room.ID, box, "sandbox"); err != nil {
+		t.Fatal(err)
+	}
+	r0, _, _ := s.Room(room.ID)
+	if r0.Nodes[0].Restricted {
+		t.Fatal("new node should default to Restricted=false")
+	}
+
+	// Re-setting false -> false is a no-op and does not advance Rev.
+	if n, err := s.SetNodeRestricted(room.ID, "sandbox", false); err != nil || n.Restricted {
+		t.Fatalf("SetNodeRestricted(false): %+v %v", n, err)
+	}
+	r1, _, _ := s.Room(room.ID)
+	if r1.Rev != r0.Rev {
+		t.Fatalf("no-op SetNodeRestricted(false) advanced Rev %d -> %d", r0.Rev, r1.Rev)
+	}
+
+	// Flipping false -> true advances Rev and persists across reload.
+	if n, err := s.SetNodeRestricted(room.ID, "sandbox", true); err != nil || !n.Restricted {
+		t.Fatalf("SetNodeRestricted(true): %+v %v", n, err)
+	}
+	r2, _, _ := s.Room(room.ID)
+	if r2.Rev != r0.Rev+1 {
+		t.Fatalf("flip to true Rev = %d, want %d", r2.Rev, r0.Rev+1)
+	}
+
+	// Re-setting true -> true is a no-op and does not advance Rev.
+	if n, err := s.SetNodeRestricted(room.ID, "sandbox", true); err != nil || !n.Restricted {
+		t.Fatalf("repeat SetNodeRestricted(true): %+v %v", n, err)
+	}
+	r3, _, _ := s.Room(room.ID)
+	if r3.Rev != r2.Rev {
+		t.Fatalf("no-op SetNodeRestricted(true) advanced Rev %d -> %d", r2.Rev, r3.Rev)
+	}
+
+	// Persisted and reloaded.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, ok, _ := s2.Lookup(box); !ok || !res.IsNode() || !res.Node.Restricted {
+		t.Fatalf("reloaded restricted flag: %+v", res)
+	}
+
+	// Flipping true -> false advances Rev.
+	if n, err := s.SetNodeRestricted(room.ID, "sandbox", false); err != nil || n.Restricted {
+		t.Fatalf("SetNodeRestricted(false): %+v %v", n, err)
+	}
+	r4, _, _ := s.Room(room.ID)
+	if r4.Rev != r2.Rev+1 {
+		t.Fatalf("flip to false Rev = %d, want %d", r4.Rev, r2.Rev+1)
+	}
+
+	if _, err := s.SetNodeRestricted(room.ID, "nope", true); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing node: %v", err)
+	}
+	if _, err := s.SetNodeRestricted("no-such-room", "sandbox", true); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("missing room: %v", err)
+	}
+}
+
 func TestNormalizeNote(t *testing.T) {
 	t.Parallel()
 	for in, want := range map[string]string{

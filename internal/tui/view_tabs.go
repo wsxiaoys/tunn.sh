@@ -198,10 +198,17 @@ func (m Model) nodesView(W int) string {
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		n, on := m.onlineNode(mem)
-		if !on {
-			return []string{m.you(mem), "", "○ offline"}, false
+		status := "○ offline"
+		if on {
+			status = "● online"
 		}
-		return []string{m.you(mem), n.Platform, "● online"}, true
+		if mem.Restricted {
+			status += " restricted"
+		}
+		if !on {
+			return []string{m.you(mem), "", status}, false
+		}
+		return []string{m.you(mem), n.Platform, status}, true
 	}
 	return m.table(W, []string{"NAME", "OS", "STATUS"}, []int{listNameW, listInfoW, listStatusW},
 		len(rows), cells, func(i int) string { return m.nodeDetail(rows[i], W) })
@@ -219,6 +226,11 @@ func (m Model) nodeDetail(mem entry, W int) string {
 	} else {
 		lines = append(lines, row("start", cmd.Render(m.connectCmd())+copyHint+t.Muted.Render("  (on "+mem.Name+")")))
 	}
+	access := "full"
+	if mem.Restricted {
+		access = "restricted"
+	}
+	lines = append(lines, row("access", t.Text.Render(access)))
 	if mem.Note != "" {
 		lines = append(lines, row("note", t.Text.Render(truncate(mem.Note, max(W-detailLabelW, 10)))))
 	}

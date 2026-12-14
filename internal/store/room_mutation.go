@@ -304,6 +304,23 @@ func (r *Room) setNodeNote(name, note string) (Node, roomDelta, error) {
 	return n, roomDelta{changed: true}, nil
 }
 
+// setNodeRestricted sets whether the node called name is restricted from
+// reaching other nodes in the room. Re-setting the same value is a no-op
+// that does not advance Room.Rev.
+func (r *Room) setNodeRestricted(name string, restricted bool) (Node, roomDelta, error) {
+	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
+	if idx < 0 {
+		return Node{}, roomDelta{}, ErrNoMember
+	}
+	n := r.Nodes[idx]
+	if n.Restricted == restricted {
+		return n, roomDelta{}, nil
+	}
+	n.Restricted = restricted
+	r.Nodes[idx] = n
+	return n, roomDelta{changed: true}, nil
+}
+
 // removeNode revokes the node called name.
 func (r *Room) removeNode(name string) (Node, roomDelta, error) {
 	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })

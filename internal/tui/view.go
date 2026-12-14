@@ -36,10 +36,10 @@ const (
 	listStatusW = 10
 
 	// detailH is the slice of the body reserved for the selected row's
-	// detail block. Node detail is the tallest (ssh/start, note, shell, edge,
-	// key), so reserving it keeps the block on the same line whichever tab or
-	// row is selected, and keeps the list's row count constant as the selection
-	// moves.
+	// detail block. Node detail is the tallest (ssh/start, access, note, shell,
+	// edge, key), so reserving it keeps the block on the same line whichever tab
+	// or row is selected, and keeps the list's row count constant as the
+	// selection moves.
 	detailH = 6
 )
 
@@ -280,6 +280,9 @@ func (m Model) footer(W int) string {
 		}
 		if m.focus == fieldNote {
 			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "edit")))
+		}
+		if m.focus == fieldRestricted {
+			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")))
 		}
 		if m.editing != "" {
 			hints = append(hints, key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "done")))

@@ -304,6 +304,7 @@ class RoomNode {
     required this.online,
     this.platform = '',
     this.note = '',
+    this.restricted = false,
     this.hostKey = '',
     this.shell = '',
     this.agents = const [],
@@ -315,6 +316,10 @@ class RoomNode {
   final bool online;
   final String platform;
   final String note;
+
+  /// True when the node accepts inbound connections but cannot dial or reach
+  /// other nodes in the room.
+  final bool restricted;
 
   /// The node's inner SSH host key, as an OpenSSH `authorized_keys` line
   /// (`ssh-ed25519 AAAA…`). Shown to the caller for out-of-band verification;
@@ -352,6 +357,7 @@ class RoomNode {
       online: json['online'] == true,
       platform: platform is String ? platform : '',
       note: note is String ? note : '',
+      restricted: json['restricted'] == true,
       hostKey: hostKey is String ? hostKey : '',
       shell: shell is String ? shell : '',
       agentsBlob: RoomAgentsBlob.fromJson(json['blob']),
@@ -364,6 +370,7 @@ class RoomNode {
     online: online,
     platform: platform,
     note: note,
+    restricted: restricted,
     hostKey: hostKey,
     shell: shell,
     agents: List<RoomAgent>.unmodifiable(agents),
@@ -380,6 +387,7 @@ class RoomNode {
     'online': online,
     'platform': platform,
     'note': note,
+    if (restricted) 'restricted': true,
     'host_key': hostKey,
     'shell': shell,
   };

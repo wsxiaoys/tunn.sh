@@ -61,6 +61,18 @@ func (m Model) formView(W int) string {
 	lines := []string{t.Bold.Render(title), "", keyRow, label(fieldName, "Name") + m.inputs[fieldName].View()}
 	if nodeTab {
 		lines = append(lines, label(fieldNote, "Note")+m.noteDisplay(inW))
+		box := "[ ]"
+		if m.restricted {
+			box = "[x]"
+		}
+		valStyle := t.Muted
+		if m.focus == fieldRestricted {
+			valStyle = t.Text
+		}
+		lines = append(lines,
+			label(fieldRestricted, "Access")+valStyle.Render(box+" Restricted")+t.Subtle.Render("  (space to toggle)"),
+			strings.Repeat(" ", formLabelW)+t.Muted.Render("Accepts connections, but cannot reach other nodes in the room."),
+		)
 	}
 	lines = append(lines, "")
 	switch {

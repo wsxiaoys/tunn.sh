@@ -65,6 +65,7 @@ const (
 	fieldKey = iota
 	fieldName
 	fieldNote
+	fieldRestricted
 )
 
 type keyMap struct {
@@ -129,14 +130,15 @@ type Model struct {
 	filterIn textinput.Model
 
 	// Form (add or edit a key) for the tab it was opened in.
-	formTab   tab
-	editing   string             // member being edited ("" = adding a key)
-	inputs    [2]textinput.Model // public key, name
-	noteIn    textarea.Model     // note: wraps so a long note stays readable
-	noteBack  string             // note value held while the note dialog is open
-	focus     int                // fieldKey / fieldName / fieldNote
-	suggested string             // derived name pre-filled from the key comment
-	formErr   string
+	formTab    tab
+	editing    string             // member being edited ("" = adding a key)
+	inputs     [2]textinput.Model // public key, name
+	noteIn     textarea.Model     // note: wraps so a long note stays readable
+	noteBack   string             // note value held while the note dialog is open
+	restricted bool               // node-only: accepts inbound, cannot reach peers
+	focus      int                // fieldKey / fieldName / fieldNote / fieldRestricted
+	suggested  string             // derived name pre-filled from the key comment
+	formErr    string
 
 	flash   string
 	flashAt time.Time
