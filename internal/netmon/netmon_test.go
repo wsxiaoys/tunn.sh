@@ -690,3 +690,226 @@ func TestDefaultOSMonitorDisabledInSynctest(t *testing.T) {
 		w.Stop()
 	})
 }
+
+// TestFingerprintWithRoute verifies that default-route egress (interface and
+// gateway for IPv4 and IPv6) is included in the fingerprint so dual-NIC route
+// switches and gateway changes emit ReasonIface even when interface IPs do not
+// change, while offline empty addrs always remain "".
+func TestFingerprintWithRoute(t *testing.T) {
+	t.Parallel()
+
+	dualNIC := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.5"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+		{
+			Iface:  "en1",
+			IP:     netip.MustParseAddr("10.0.0.5"),
+			Prefix: netip.MustParsePrefix("10.0.0.0/24"),
+		},
+	}
+
+	rWiFi := netiface.DefaultRoute{
+		Iface4:   "en0",
+		Gateway4: netip.MustParseAddr("192.168.1.1"),
+	}
+	rEth := netiface.DefaultRoute{
+		Iface4:   "en1",
+		Gateway4: netip.MustParseAddr("10.0.0.1"),
+	}
+	rWiFiNewGW := netiface.DefaultRoute{
+		Iface4:   "en0",
+		Gateway4: netip.MustParseAddr("192.168.1.254"),
+	}
+
+	fpWiFi := fingerprintWithRoute(dualNIC, rWiFi)
+	fpEth := fingerprintWithRoute(dualNIC, rEth)
+	fpWiFiNewGW := fingerprintWithRoute(dualNIC, rWiFiNewGW)
+
+	if fpWiFi == fpEth {
+		t.Fatalf("dual-NIC default route switch produced identical fingerprint %q", fpWiFi)
+	}
+	if fpWiFi == fpWiFiNewGW {
+		t.Fatalf("gateway change on same iface produced identical fingerprint %q", fpWiFi)
+	}
+
+	// IPv6 default route switch on dual-stack host with identical IPv4 route.
+	rV6A := netiface.DefaultRoute{
+		Iface4:   "en0",
+		Gateway4: netip.MustParseAddr("192.168.1.1"),
+		Iface6:   "en0",
+		Gateway6: netip.MustParseAddr("fe80::1").WithZone("en0"),
+	}
+	rV6B := netiface.DefaultRoute{
+		Iface4:   "en0",
+		Gateway4: netip.MustParseAddr("192.168.1.1"),
+		Iface6:   "en1",
+		Gateway6: netip.MustParseAddr("fe80::2"),
+	}
+	fpV6A := fingerprintWithRoute(dualNIC, rV6A)
+	fpV6B := fingerprintWithRoute(dualNIC, rV6B)
+	if fpV6A == fpV6B {
+		t.Fatalf("IPv6 default route switch produced identical fingerprint %q", fpV6A)
+	}
+	// IPv6 gateway zone must be stripped so zone formatting cannot cause churn.
+	rV6ANoZone := rV6A
+	rV6ANoZone.Gateway6 = netip.MustParseAddr("fe80::1")
+	if fpV6A != fingerprintWithRoute(dualNIC, rV6ANoZone) {
+		t.Fatalf("IPv6 gateway zone was not stripped: %q vs %q", fpV6A, fingerprintWithRoute(dualNIC, rV6ANoZone))
+	}
+
+	// Offline empty addrs must always produce "" even if a stale route is passed.
+	if got := fingerprintWithRoute(nil, rWiFi); got != "" {
+		t.Fatalf("offline fingerprint with non-zero route = %q, want empty", got)
+	}
+}
+
+// TestWatcherTrailingEdgeDebounceCoalescesSpacedBurst verifies that a spaced
+// burst of OS events (e.g. LINK -> IPv4 -> IPv6 -> ROUTE) with gaps shorter
+// than debounce and total duration shorter than debounceMax coalesces into a
+// SINGLE snapshot check and SINGLE ReasonIface event carrying the final state.
+func TestWatcherTrailingEdgeDebounceCoalescesSpacedBurst(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		clk := &stepClock{step: int64(10 * time.Millisecond)}
+		var snap atomic.Value
+		snap.Store("initial")
+		var snapCalls atomic.Int32
+
+		mon := newFakeOSMon()
+		w := newWatcher(Config{Interval: time.Hour}, clk.now, func() string {
+			snapCalls.Add(1)
+			return snap.Load().(string)
+		})
+		w.osMonFn = func() (osMonitor, error) { return mon, nil }
+		w.debounce = 30 * time.Millisecond
+		w.debounceMax = 100 * time.Millisecond
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w.Start(ctx)
+		defer w.Stop()
+		synctest.Wait()
+
+		if got := snapCalls.Load(); got != 1 {
+			t.Fatalf("baseline snapCalls = %d, want 1", got)
+		}
+
+		// Simulate LINK -> IPv4 -> IPv6 -> ROUTE arriving 15ms apart (< 30ms
+		// debounce, total 45ms < 100ms maxWait).
+		stages := []string{"link", "ipv4", "ipv6", "route-final"}
+		for i, s := range stages {
+			snap.Store(s)
+			mon.ch <- struct{}{}
+			synctest.Wait()
+			if i+1 < len(stages) {
+				time.Sleep(15 * time.Millisecond)
+				synctest.Wait()
+			}
+		}
+
+		// Still within the 30ms trailing quiet window: no check yet.
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+		if got := snapCalls.Load(); got != 1 {
+			t.Fatalf("snapCalls before trailing edge = %d, want 1", got)
+		}
+
+		// Advance past the 30ms trailing window (20 + 15 = 35ms > 30ms).
+		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
+
+		select {
+		case c := <-w.Changes():
+			if c.Reason != ReasonIface {
+				t.Fatalf("reason = %q, want %q", c.Reason, ReasonIface)
+			}
+			if c.Fingerprint != "route-final" {
+				t.Fatalf("fingerprint = %q, want %q", c.Fingerprint, "route-final")
+			}
+		default:
+			t.Fatal("expected ReasonIface change after trailing debounce window")
+		}
+
+		// Baseline (1) + 1 trailing-edge coalesced check = 2 calls.
+		if got := snapCalls.Load(); got != 2 {
+			t.Fatalf("snapCalls = %d, want 2 (1 baseline + 1 coalesced burst)", got)
+		}
+
+		// No second event fires at the old maxWait deadline.
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case c := <-w.Changes():
+			t.Fatalf("unexpected extra change: %+v", c)
+		default:
+		}
+	})
+}
+
+// TestWatcherTrailingEdgeDebounceBoundedByMaxWait verifies that a continuous
+// stream of OS events spaced closer than debounce cannot starve detection:
+// debounceMax bounds latency from the first event in the burst.
+func TestWatcherTrailingEdgeDebounceBoundedByMaxWait(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		clk := &stepClock{step: int64(10 * time.Millisecond)}
+		var snap atomic.Value
+		snap.Store("before")
+		var snapCalls atomic.Int32
+
+		mon := newFakeOSMon()
+		w := newWatcher(Config{Interval: time.Hour}, clk.now, func() string {
+			snapCalls.Add(1)
+			return snap.Load().(string)
+		})
+		w.osMonFn = func() (osMonitor, error) { return mon, nil }
+		w.debounce = 30 * time.Millisecond
+		w.debounceMax = 100 * time.Millisecond
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w.Start(ctx)
+		defer w.Stop()
+		synctest.Wait()
+
+		snap.Store("after")
+		start := time.Now()
+		// Emit OS events every 20ms (< 30ms debounce) so the trailing-edge
+		// timer keeps resetting; maxWait (100ms) must fire at t=100ms.
+		for i := 0; i < 4; i++ {
+			mon.ch <- struct{}{}
+			synctest.Wait()
+			time.Sleep(20 * time.Millisecond)
+			synctest.Wait()
+		}
+		// At t=80ms (< 100ms), maxWait has not fired yet.
+		if got := snapCalls.Load(); got != 1 {
+			t.Fatalf("snapCalls at t=80ms = %d, want 1", got)
+		}
+
+		// Emit another event at t=80ms and advance 20ms to t=100ms.
+		mon.ch <- struct{}{}
+		synctest.Wait()
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+
+		elapsed := time.Since(start)
+		select {
+		case c := <-w.Changes():
+			if c.Reason != ReasonIface || c.Fingerprint != "after" {
+				t.Fatalf("got %+v, want ReasonIface/after", c)
+			}
+		default:
+			t.Fatalf("expected change at maxWait (elapsed=%v)", elapsed)
+		}
+		if elapsed != 100*time.Millisecond {
+			t.Fatalf("bounded max-wait detection elapsed = %v, want 100ms", elapsed)
+		}
+		if got := snapCalls.Load(); got != 2 {
+			t.Fatalf("snapCalls = %d, want 2", got)
+		}
+	})
+}

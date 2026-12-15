@@ -165,9 +165,10 @@ func TestDialDeps(t *testing.T) {
 
 // buildinfo, relayproto, resume, diag, usersvc, and naming are dependency-free
 // (standard library only). netmon is stdlib-only except for the one OS-specific
-// job it does (see modAllowed below), and additionally uses netiface, itself
-// stdlib-only. proto is stdlib-only except for the sealed room-agent snapshot
-// (see modAllowed below).
+// job it does (see modAllowed below), and additionally uses netiface (stdlib-only
+// on Unix, golang.org/x/sys/windows on Windows for IP Helper route lookup).
+// proto is stdlib-only except for the sealed room-agent snapshot (see
+// modAllowed below).
 func TestProtoStdlibOnly(t *testing.T) {
 	t.Parallel()
 	pkgs := []string{
