@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-14
+Last updated: 2026-12-15
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -105,6 +105,140 @@ Related: `cmd/tunn/connect.go`, `internal/node/sshd.go`,
 
 ---
 
+## Room OIDC federated identity for CI / ephemeral workloads
+
+Allow CI runners (GitHub Actions, GitLab CI, Kubernetes, cloud workloads) to
+join an existing room as transient, `Restricted` nodes with **zero static
+secrets**, **full concurrency**, and **zero room-revision churn** — built
+directly on top of #979 (`Room.Devices` / `Room.Nodes` + `Node.Restricted`).
+
+**Why OIDC over fixed keys or roomless tunnels.** A fixed pre-authorized node
+key stored as a CI secret forces serial execution (concurrent runs kick each
+other off `tunn:node:<key>` and collide on node name) and requires manual
+rotation; a separate CI room breaks `<node>.tunn` ergonomics. With #979's
+`Node.Restricted`, CI can safely join the user's own room (unable to see or
+dial any peer node, excluded from other nodes' `CallerKeys`) while remaining
+directly reachable as `ssh <ci-node>.tunn` from CLI and the mobile app.
+
+**Shape:**
+
+- **Room trust policy (`Room.OIDC`):** configure issuer + claim matchers per
+  room (e.g. `iss = https://token.actions.githubusercontent.com`,
+  `repository == "wsxiaoys/tunn.sh"`, `event_name == "workflow_dispatch"`,
+  `actor == "wsxiaoys"`). Relay caches the issuer's public JWKS in RAM for
+  offline signature verification.
+- **Audience binding (`aud = tunn.sh/<room>`):** the runner requests its OIDC
+  JWT with `audience=tunn.sh/<room>` (e.g. appending `&audience=tunn.sh/<room>`
+  to `ACTIONS_ID_TOKEN_REQUEST_URL`) and passes it via `TUNN_OIDC_TOKEN` env
+  var (keeping `tunn` platform-agnostic with no GitHub-specific fetch code).
+  Binding `aud` to the target room prevents cross-room replay and lets multiple
+  rooms safely trust the same repository. Runtime knobs (`--ttl`, `--name`,
+  `--idle-timeout`) stay on `ssh tunn.sh connect --foreground` and are sent in
+  `hello`, with `--ttl` clamped by `rule.max_ttl`.
+- **Unified public entry (`ssh tunn.sh connect --foreground --room <room> | sh`)
+  & handshake (`proto.Msg` `TypeHello`):** keep `ssh tunn.sh connect` as the
+  single stable public interface — the server bootstrapper handles OS/arch
+  download, SHA-256 verification, and `exec "$bin" daemon …`, leaving internal
+  `tunn daemon` flags free to evolve. On a fresh runner, mint an ephemeral
+  Ed25519 key (in memory via native `x/crypto/ssh` or a throwaway key in
+  `$RUNNER_TEMP`), and send `room` + `oidc_token` (+ optional `ttl`/`name`) in
+  the encrypted `hello` message.
+- **Transient `Restricted` admission & lease (no `Room.Nodes` write):** because
+  an OIDC node is strictly `Restricted: true` (never added to other nodes'
+  `CallerKeys`), it does not need to mutate `tunn:room:<id>` or bump room
+  revisions. Once the OIDC JWT verifies, record the ephemeral public key's
+  transient admission in Redis with a server-controlled TTL (e.g. 1 h, so
+  uplink reconnects work directly via SSH pubkey auth even after the ~5 min
+  GitHub JWT expires, and revoking/kicking it is a single `DEL`) alongside its
+  live room-scoped lease (`EX 30`, refreshed on heartbeat, `DEL` on disconnect)
+  with a unique per-run name (e.g. `ci-ubuntu-<run_id>`). Pair with foreground
+  exit controls (`--idle-timeout`, `--exit-on-disconnect`, or in-session
+  `tunn done`).
+
+**Trigger:** recurring unattended CI runner debugging / live acceptance testing
+(e.g. hosted Android emulator) or ephemeral cloud/K8s workloads that should
+appear directly in the room without managing secrets or leaving offline nodes.
+
+Related: issue #979, `internal/proto/proto.go`, `internal/server/server.go`,
+`internal/mesh/redis.go`, `internal/store/store.go`, `cmd/tunn/connect.go`.
+
+---
+
+## Signed Room (`tunn lock` / `unlock`) & Ed25519 release signing
+
+Close the remaining control-plane trust gaps beyond PR #1035 (which pinned
+`selfupdate.AllowedURLPrefix` to official GitHub Releases and moved `SKILL.md`
+to local embedded rendering):
+
+### 1. Signed Room (`tunn lock` / `unlock`) — zero-trust control plane
+
+Eliminate control-plane authority to inject rogue SSH keys (`setKeys`) or MITM
+first-time `host_ed25519` TOFU dials, without breaking zero-install `ssh tunn.sh`
+TUI ergonomics or OIDC auto-join on unlocked rooms.
+
+**Shape (single Day-1 signed model, no dual unlocked/locked codepaths):**
+
+- **One `Room` struct — no parallel `RoomManifest`:** reuse `store.Room` (adding
+  `Epoch`, `SignerHash`, and `Node.HostKey` alongside existing monotonic `Rev`
+  and immutable `Created`/`Added`) inside a `SignedRoom` envelope
+  (`{raw, signer_fp, sig}` signing `"tunn-room-v1\n" || raw`). Always verify
+  over raw bytes before `json.Unmarshal`, avoiding canonical-JSON drift.
+- **Keep `Notes` outside `SignedRoom`:** `Node.Note` is the only mutable display
+  field independent of membership changes; store `Notes map[string]string` on
+  the outer `RoomRecord` beside `SignedRoom` so editing notes never requires
+  re-signing or bumping `Rev` (or keep `Note` inside `Room` if agent-routing
+  tamper resistance is preferred; never do partial-field signing).
+- **Two-layer storage (bounded on server, strictly O(1) on every client):**
+  - `SignerChain` (`[]SignerEntry`: `{epoch, prev_hash, signers[], signer_fp, sig}`):
+    appended **only** when `ssh` signers change or on `lock`/`unlock` (capped on
+    the server, e.g. last 64 epochs), so high-churn ephemeral/CI nodes never
+    bloat the chain.
+  - `SignedRoom`: strictly **O(1)** latest signed snapshot overwritten on each
+    `Rev++`.
+  - Nodes, `tunn` CLI, and the Flutter app each persist a single **O(1)**
+    `manifest.json`/record (`epoch`, `signer_hash`, `signers[]`, `rev`, `Room`)
+    and reuse existing local SSH private keys / `ssh-agent` for signing.
+    Zero-install `ssh -J` stores 0 bytes and continues working unchanged.
+- **Per-deployment managed server signer (`TUNN_SIGNER_KEY`):** a single
+  deployment-wide Ed25519 key kept in server env/secrets (separate from
+  `TUNN_HOST_KEY`, never stored in Redis). On Day 1, `signers` contains the
+  user's `ssh` key(s) plus the server signer, preserving server-side TUI
+  approvals and OIDC admission. Emergency rotation is supported via an optional
+  `TUNN_SIGNER_KEY_OLD` signing a normal `SignerEntry` swap (no routine rotation
+  required).
+- **`tunn lock` / `tunn unlock` & recovery:**
+  - `tunn lock`: prints all current members/nodes with provenance (highlighting
+    keys added by the managed server signer) for explicit audit before signing a
+    `SignerEntry` that removes the server signer. Optional birth-locked creation
+    (`tunn room create --locked`) and optional offline recovery key in `signers`
+    (solving total `ssh`-device loss without a separate disablement-secret
+    protocol).
+  - `tunn unlock`: local `ssh` device signs a `SignerEntry` re-adding the
+    server's current `signer_pub` after fingerprint confirmation.
+  - OIDC interaction: locked rooms intentionally block server-side OIDC
+    admission (keep OIDC rooms unlocked, or run a user-controlled auto-signer).
+
+### 2. Ed25519 release signing for `selfupdate`
+
+Close the residual GitHub Release rollback gap left by URL-prefix pinning and
+enable untrusted mirrors/CDNs:
+
+- Sign per-platform `(platform, sha256, release_unix_ts)` into
+  `dist/SHA256SUMS.sig` in `.github/workflows/release.yml` using an offline/CI
+  Ed25519 secret (`RELEASE_SIGN_KEY_BASE64`, never deployed to runtime edges).
+- Embed verifying pubkey(s) in `internal/selfupdate` (overridable via
+  `-ldflags`) and stamp `build_ts` into `internal/buildinfo`; verify signature
+  and `release_ts >= build_ts` before `Preflight`.
+
+**Trigger:** adversarial-relay / enterprise threat-model demand, or adding
+regional binary mirrors/CDNs outside GitHub Releases.
+
+Related: `docs/security-model.md`, `internal/store/store.go`,
+`internal/selfupdate/selfupdate.go`, `internal/proto/proto.go`,
+`.github/workflows/release.yml`.
+
+---
+
 ## Multi-edge placement & drain polish (Phase 4)
 
 - **Target-aware edge selection / Home Edge probing**: BGP anycast knows
@@ -172,21 +306,6 @@ node. **Dropped:** low ROI relative to OS power-management edge cases (battery
 drain, lid-closed clamshell semantics, WoL BIOS/NIC/subnet quirks); users who
 want an always-on host already manage sleep policy at the OS level (`pmset` /
 `caffeinate` / server host).
-
-### Signed Room Manifest — dropped 2026-12-09
-
-Signing room membership and node `host_ed25519` manifests with an admin SSH key
-and monotonic revision (similar to Tailscale Lock) would prevent a compromised
-central relay from MITMing first-time TOFU dials or injecting a rogue member
-key. **Dropped:** disproportionate product and operational complexity for
-personal/small-team rooms — it introduces a root signing key / recovery-key
-lockout hazard, multi-admin signing chains with CAS revision conflict handling,
-local anti-rollback persistence on every node and client, and breaks
-zero-friction auto-enrollment of newly booted nodes (which would block until an
-online signing device counter-signs).
-
-Revival trigger: enterprise / adversarial-relay threat-model demand, implemented
-strictly as an opt-in room setting (default off).
 
 ### Cloud VM spawning & orchestration — dropped 2026-12-08
 
