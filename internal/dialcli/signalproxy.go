@@ -734,6 +734,7 @@ type signalMux struct {
 	idle time.Duration
 
 	mu        sync.Mutex
+	stopped   bool
 	conns     map[*signalClientConn]struct{}
 	pending   map[uint64]pendingSignal
 	nextID    uint64
@@ -784,6 +785,9 @@ func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idl
 func (p *signalMux) armIdle() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stopped {
+		return
+	}
 	p.idleTimer = time.AfterFunc(p.idle, func() { p.stop(ErrSignalIdle) })
 }
 
@@ -791,9 +795,10 @@ func (p *signalMux) armIdle() {
 func (p *signalMux) touch() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.idleTimer != nil {
-		p.idleTimer.Reset(p.idle)
+	if p.stopped || p.idleTimer == nil {
+		return
 	}
+	p.idleTimer.Reset(p.idle)
 }
 
 // stop tears the mux down once: it fails in-flight requests, closes every
@@ -802,8 +807,10 @@ func (p *signalMux) stop(err error) error {
 	p.once.Do(func() {
 		p.stopErr = err
 		p.mu.Lock()
+		p.stopped = true
 		if p.idleTimer != nil {
 			p.idleTimer.Stop()
+			p.idleTimer = nil
 		}
 		pend := make([]pendingSignal, 0, len(p.pending))
 		for _, pr := range p.pending {
@@ -870,6 +877,11 @@ func (p *signalMux) acceptLoop() {
 		}
 		sc := &signalClientConn{Conn: c}
 		p.mu.Lock()
+		if p.stopped {
+			p.mu.Unlock()
+			_ = c.Close()
+			return
+		}
 		p.conns[sc] = struct{}{}
 		p.mu.Unlock()
 		go p.serveConn(sc)
@@ -898,6 +910,11 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 		}
 		local := req.ID
 		p.mu.Lock()
+		if p.stopped {
+			p.mu.Unlock()
+			_ = c.writeResp(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
+			return
+		}
 		p.nextID++
 		req.ID = p.nextID
 		p.pending[req.ID] = pendingSignal{conn: c, id: local}

@@ -204,10 +204,8 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 
 	// End the session if the caller's context is cancelled, so the byte pipe
 	// and Run unblock instead of lingering on an idle-but-live transport.
-	go func() {
-		<-ctx.Done()
-		_ = cl.Close()
-	}()
+	stopClose := context.AfterFunc(rctx, func() { _ = cl.Close() })
+	defer stopClose()
 
 	// The read side drives termination: when the node closes the session (the
 	// inner sshd exits) the stream reads EOF and we return, without joining the
