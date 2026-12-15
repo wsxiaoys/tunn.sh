@@ -1,6 +1,9 @@
 package server
 
 import (
+	"bytes"
+	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -13,10 +16,6 @@ import (
 
 func startSSHProxyTestServer(t *testing.T, proxyProto bool) (*Server, string, <-chan string) {
 	t.Helper()
-	if proxyProto {
-		prev := proxyproto.DefaultPolicy
-		t.Cleanup(func() { proxyproto.DefaultPolicy = prev })
-	}
 	s := newSSHTestServer(t, Config{SSHProxyProtocol: proxyProto})
 	seenIPs := make(chan string, 8)
 	orig := s.SSH.Handler
@@ -24,7 +23,7 @@ func startSSHProxyTestServer(t *testing.T, proxyProto bool) (*Server, string, <-
 		seenIPs <- clientIP(sess.RemoteAddr())
 		orig(sess)
 	}
-	return s, listenSSHTest(t, s, false).Addr().String(), seenIPs
+	return s, listenSSHTest(t, s, true).Addr().String(), seenIPs
 }
 
 func runInfoSession(t *testing.T, cl *gossh.Client) {
@@ -56,6 +55,7 @@ func waitSeenIP(t *testing.T, seenIPs <-chan string) string {
 // sessions), while a plain headerless SSH connection still succeeds and reports
 // the raw socket peer IP (127.0.0.1).
 func TestSSHProxyProtocolPreservesClientIP(t *testing.T) {
+	t.Parallel()
 	s, addr, seenIPs := startSSHProxyTestServer(t, true)
 
 	adminSigner, adminKey := mintSigner(t)
@@ -134,6 +134,25 @@ func TestSSHProxyProtocolPreservesClientIP(t *testing.T) {
 		t.Fatalf("proxied session clientIP = %q, want %q", got, wantIP)
 	}
 
+	// 2b. Normal SSH session with a PROXY v2 header also preserves the real client IP.
+	v2Hdr := proxyproto.HeaderProxyFromAddrs(2,
+		&net.TCPAddr{IP: net.ParseIP("198.51.100.88"), Port: 52000},
+		&net.TCPAddr{IP: net.ParseIP("198.51.100.9"), Port: 2222},
+	)
+	var v2Buf bytes.Buffer
+	if _, err := v2Hdr.WriteTo(&v2Buf); err != nil {
+		t.Fatalf("encode PROXY v2 header: %v", err)
+	}
+	v2Cl, err := dialSSHWithPrefix(t, addr, v2Buf.String(), adminSigner)
+	if err != nil {
+		t.Fatalf("dialSSHWithPrefix (v2 session): %v", err)
+	}
+	runInfoSession(t, v2Cl)
+	_ = v2Cl.Close()
+	if got := waitSeenIP(t, seenIPs); got != "198.51.100.88" {
+		t.Fatalf("proxied v2 session clientIP = %q, want 198.51.100.88", got)
+	}
+
 	// 3. With the flag ON, a plain headerless SSH connection must still complete
 	// the handshake and report 127.0.0.1 (optional-header behaviour via proxyproto.USE).
 	plainCl, err := dialSSHWithPrefix(t, addr, "", adminSigner)
@@ -152,6 +171,7 @@ func TestSSHProxyProtocolPreservesClientIP(t *testing.T) {
 // PROXY-header-prefixed connection cannot spoof RemoteAddr (either rejected, or
 // ignored as an RFC 4253 pre-banner line while still reporting 127.0.0.1).
 func TestSSHProxyProtocolOff(t *testing.T) {
+	t.Parallel()
 	s, addr, seenIPs := startSSHProxyTestServer(t, false)
 
 	adminSigner, adminKey := mintSigner(t)
@@ -181,4 +201,36 @@ func TestSSHProxyProtocolOff(t *testing.T) {
 			t.Fatalf("PROXY-prefixed session with SSHProxyProtocol=false reported clientIP = %q, want 127.0.0.1", got)
 		}
 	}
+}
+
+// TestSSHProxyProtocolMalformedHeaderRejected verifies that a malformed PROXY
+// header is rejected on a WrapSSHListener-wrapped SSH listener and increments
+// the proxy_header rejection metric via ConnectionFailedCallback.
+func TestSSHProxyProtocolMalformedHeaderRejected(t *testing.T) {
+	t.Parallel()
+
+	s := newSSHTestServer(t, Config{
+		MetricsAddr:      "127.0.0.1:0",
+		SSHProxyProtocol: true,
+	})
+	addr := listenSSHTest(t, s, true).Addr().String()
+
+	raw, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer raw.Close()
+
+	if _, err := io.WriteString(raw, "PROXY GARBAGE\r\n"); err != nil {
+		t.Fatalf("write malformed header: %v", err)
+	}
+	_ = raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = raw.Read(make([]byte, 16))
+	if err == nil {
+		t.Fatalf("expected connection to be closed after malformed PROXY header")
+	}
+
+	waitFor(t, "proxy_header metric incremented", func() bool {
+		return gatherMetricValue(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "proxy_header"}) >= 1
+	})
 }

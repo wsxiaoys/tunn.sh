@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"charm.land/ssh"
-	proxyproto "github.com/pires/go-proxyproto"
 	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/time/rate"
 )
@@ -530,8 +529,7 @@ func TestSSHLimitListenerLoopbackExemption(t *testing.T) {
 // ── 4. PROXY protocol + limiter integration ────────────────────────────────
 
 func TestSSHProxyProtocolWithLimiter(t *testing.T) {
-	prev := proxyproto.DefaultPolicy
-	t.Cleanup(func() { proxyproto.DefaultPolicy = prev })
+	t.Parallel()
 
 	s := newSSHTestServer(t, Config{SSHProxyProtocol: true})
 

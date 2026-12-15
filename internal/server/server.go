@@ -272,7 +272,7 @@ func validateDownloadBaseURL(raw string) (string, error) {
 	return strings.TrimRight(raw, "/"), nil
 }
 
-// New builds a tunn.sh server. Call SSH.ListenAndServe or SSH.Serve.
+// New builds a tunn.sh server. Call ListenAndServeSSH or SSH.Serve(WrapSSHListener(ln)).
 func New(cfg Config) (*Server, error) {
 	var m *metrics.Metrics
 	if cfg.MetricsAddr != "" {
@@ -425,15 +425,6 @@ func New(cfg Config) (*Server, error) {
 		opts = append(opts, wish.WithHostKeyPEM(cfg.HostKeyPEM))
 	case cfg.HostKeyPath != "":
 		opts = append(opts, wish.WithHostKeyPath(cfg.HostKeyPath))
-	}
-	if cfg.SSHProxyProtocol {
-		// Allow both PROXY-prefixed connections (from a trusted proxy) and plain
-		// headerless connections (e.g. direct dials or health checks): when a
-		// header is present its source IP/port become sess.RemoteAddr(); when
-		// absent the raw socket peer is kept rather than failing with
-		// ErrNoProxyProtocol.
-		proxyproto.DefaultPolicy = proxyproto.USE
-		opts = append(opts, ssh.EnableProxyProtocol())
 	}
 	srv, err := wish.NewServer(opts...)
 	if err != nil {
