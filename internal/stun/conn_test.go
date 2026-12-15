@@ -244,11 +244,11 @@ func legsOf(addrs ...*net.UDPAddr) []Leg {
 	return out
 }
 
-// TestDetectSymmetric covers the outcomes of the multi-leg STUN check: same
-// mapping (not symmetric), different port on same IP (symmetric), different IP
-// (split-exit, not symmetric), silent secondary (degrades), silent primary
-// (errors — no substitution), and all silent (errors).
-func TestDetectSymmetric(t *testing.T) {
+// TestDetectNATTwoLegOutcomes covers the two-leg STUN outcomes: same mapping
+// (cone, not symmetric), different port on same IP (symmetric), different IP
+// (split-exit, not symmetric), silent secondary (degrades, primary retained),
+// silent primary (no substitution from secondary), and both silent (timeout).
+func TestDetectNATTwoLegOutcomes(t *testing.T) {
 	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
@@ -256,20 +256,20 @@ func TestDetectSymmetric(t *testing.T) {
 
 	// Zero netip.AddrPort represents a silent (blackhole) STUN server.
 	tests := []struct {
-		name      string
-		primary   netip.AddrPort
-		secondary netip.AddrPort
-		wantSym   bool
-		wantMap   netip.AddrPort
-		wantErr   error
-		wantAnyEr bool
+		name           string
+		primary        netip.AddrPort
+		secondary      netip.AddrPort
+		wantClass      string
+		wantSym        bool
+		wantMap        netip.AddrPort
+		wantPrimaryErr error
 	}{
-		{name: "same mapping", primary: a, secondary: a, wantSym: false, wantMap: a},
-		{name: "different port", primary: a, secondary: b, wantSym: true, wantMap: a},
-		{name: "different ip is split-exit not symmetric", primary: a, secondary: farIP, wantSym: false, wantMap: a},
-		{name: "secondary silent degrades", primary: a, wantSym: false, wantMap: a},
-		{name: "primary silent errors without substituting secondary", secondary: a, wantErr: ErrNoResponse},
-		{name: "both silent errors", wantAnyEr: true},
+		{name: "same mapping", primary: a, secondary: a, wantClass: NATCone, wantSym: false, wantMap: a},
+		{name: "different port", primary: a, secondary: b, wantClass: NATSymmetric, wantSym: true, wantMap: a},
+		{name: "different ip is split-exit not symmetric", primary: a, secondary: farIP, wantClass: NATSplitExit, wantSym: false, wantMap: a},
+		{name: "secondary silent degrades", primary: a, wantClass: NATUnknown, wantSym: false, wantMap: a},
+		{name: "primary silent does not substitute secondary", secondary: a, wantClass: NATUnknown, wantPrimaryErr: ErrNoResponse},
+		{name: "both silent times out", wantClass: NATStunTimeout, wantPrimaryErr: ErrNoResponse},
 	}
 	legAddr := func(t *testing.T, ap netip.AddrPort) *net.UDPAddr {
 		t.Helper()
@@ -283,27 +283,27 @@ func TestDetectSymmetric(t *testing.T) {
 			primary := legAddr(t, tc.primary)
 			secondary := legAddr(t, tc.secondary)
 			pc := clientSocket(t)
-			mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, legsOf(primary, secondary))
-			if tc.wantErr != nil {
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("detectSymmetric: err = %v, want %v", err, tc.wantErr)
-				}
-				return
-			}
-			if tc.wantAnyEr {
-				if err == nil {
-					t.Fatal("detectSymmetric: err = nil, want error")
-				}
-				return
-			}
+			res, err := testClient().detectNAT(t.Context(), pc, legsOf(primary, secondary))
 			if err != nil {
-				t.Fatalf("detectSymmetric: %v", err)
+				t.Fatalf("detectNAT: %v", err)
 			}
-			if sym != tc.wantSym {
+			if res.Class != tc.wantClass {
+				t.Errorf("class = %q, want %q", res.Class, tc.wantClass)
+			}
+			if sym := res.Class == NATSymmetric; sym != tc.wantSym {
 				t.Errorf("symmetric = %v, want %v", sym, tc.wantSym)
 			}
-			if mapped != tc.wantMap {
-				t.Errorf("mapped = %s, want %s", mapped, tc.wantMap)
+			if tc.wantPrimaryErr != nil {
+				if res.Mapped.IsValid() {
+					t.Errorf("mapped = %s, want invalid", res.Mapped)
+				}
+				if len(res.Legs) == 0 || !errors.Is(res.Legs[0].Err, tc.wantPrimaryErr) {
+					t.Errorf("leg 0 err = %v, want %v", res.Legs[0].Err, tc.wantPrimaryErr)
+				}
+				return
+			}
+			if res.Mapped != tc.wantMap {
+				t.Errorf("mapped = %s, want %s", res.Mapped, tc.wantMap)
 			}
 		})
 	}

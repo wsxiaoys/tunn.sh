@@ -149,7 +149,7 @@ func (w *WAN) AddSplit(name string, direct NATKind) *Endpoint {
 }
 
 // STUN registers a STUN Binding responder at ip:3478 on the WAN and returns its
-// address, for a Production DetectNAT/DetectSymmetric to query.
+// address, for a production DetectNAT to query.
 func (w *WAN) STUN(ip netip.Addr) netip.AddrPort {
 	ap := netip.AddrPortFrom(ip, 3478)
 	w.mu.Lock()

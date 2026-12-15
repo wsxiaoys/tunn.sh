@@ -15,7 +15,7 @@ import (
 )
 
 // PacketConn is the datagram socket a STUN exchange runs over: the subset of
-// net.PacketConn that Serve, Bind and DetectSymmetric use. A real *net.UDPConn
+// net.PacketConn that Serve, Bind and DetectNAT use. A real *net.UDPConn
 // satisfies it directly; rung 2's single UDP socket can satisfy it with a
 // demultiplexed view, so the puncher's socket is the same one STUN gathers on
 // and QUIC later binds to (the direct-connect PRD's "interface point").
@@ -100,7 +100,7 @@ func (b *tokenBucket) allow(now time.Time) bool {
 	return true
 }
 
-// defaultClient is the timeout/retry policy Bind and DetectSymmetric use; the
+// defaultClient is the timeout/retry policy Bind and DetectNAT use; the
 // unexported client type lets tests drive a shorter one without a race on a
 // package-level variable.
 var defaultClient = client{timeout: defaultBindTimeout, retries: defaultBindRetries}
@@ -277,7 +277,7 @@ func (c client) bind(ctx context.Context, pc PacketConn, server *net.UDPAddr) (n
 
 // bindRTT is bind plus the round-trip time to the first accepted Binding
 // Success Response, so a gather can report the STUN latency alongside the
-// mapping (Bind and DetectSymmetric keep the narrower signature).
+// mapping (Bind keeps the narrower signature).
 func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr) (netip.AddrPort, time.Duration, error) {
 	if nat64, ok := netiface.NAT64(ctx); ok {
 		server = synthesizeUDPAddrForNAT64(server, nat64)
@@ -619,38 +619,6 @@ func (c client) bindLegs(ctx context.Context, pc PacketConn, legs []Leg, v6Serve
 	return outcomes, v6Res, nil
 }
 
-// DetectSymmetric queries the ordered STUN legs over the same socket pc and
-// reports leg 0's server-reflexive mapping. symmetric is true only when the
-// answered legs vote NATSymmetric, meaning the NAT assigns a mapping per
-// destination — punching cannot work and the caller falls back to the relay
-// (PRD §6e). NATSplitExit reports symmetric == false so the primary mapping is
-// retained. Legs are queried concurrently (see DetectNAT). An error is returned
-// when leg 0 did not report a mapping (no substitution from other legs).
-func DetectSymmetric(ctx context.Context, pc PacketConn, legs []Leg) (mapped netip.AddrPort, symmetric bool, err error) {
-	return defaultClient.detectSymmetric(ctx, pc, legs)
-}
-
-func (c client) detectSymmetric(ctx context.Context, pc PacketConn, legs []Leg) (netip.AddrPort, bool, error) {
-	res, err := c.detectNAT(ctx, pc, legs)
-	if err != nil {
-		return netip.AddrPort{}, false, err
-	}
-	if !res.Mapped.IsValid() {
-		primary := ""
-		if len(legs) > 0 {
-			primary = legs[0].Server
-			if primary == "" && legs[0].Addr != nil {
-				primary = legs[0].Addr.String()
-			}
-		}
-		if res.Class == NATUDPBlocked {
-			return netip.AddrPort{}, false, fmt.Errorf("%w to %s", ErrWrite, primary)
-		}
-		return netip.AddrPort{}, false, fmt.Errorf("%w from %s", ErrNoResponse, primary)
-	}
-	return res.Mapped, res.Class == NATSymmetric, nil
-}
-
 // NAT classification values. They are the stable vocabulary the node publishes
 // (proto.Msg.NAT over hello and candidates), the shared lease carries, and
 // `ssh tunn.sh info --json` and `tunn netcheck` print. Every value says what
@@ -827,8 +795,8 @@ func summarizeOutcomes(outcomes []LegOutcome, hasV6 bool) (NATResult, error) {
 }
 
 // DetectNAT classifies the socket's NAT across the ordered IPv4 legs and
-// reports leg 0's mapping and RTT, distinguishing the failure modes
-// DetectSymmetric folds into a bare error. All legs are queried concurrently on
+// reports leg 0's mapping and RTT, distinguishing failure modes explicitly. All
+// legs are queried concurrently on
 // pc, so the exchange costs one round trip rather than their sum. It returns an
 // error only when it cannot classify at all — a canceled context; a blocked or
 // silent server is itself a classification (NATUDPBlocked / NATStunTimeout) and
