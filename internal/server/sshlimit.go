@@ -9,6 +9,8 @@ import (
 
 	proxyproto "github.com/pires/go-proxyproto"
 	"golang.org/x/time/rate"
+
+	"tunn.sh/internal/metrics"
 )
 
 const (
@@ -285,6 +287,7 @@ func (l *sshConnLimiter) releaseIPOnly(ent *sshIPEntry) {
 type trackedConn struct {
 	net.Conn
 	limiter *sshConnLimiter
+	metrics *metrics.Metrics
 
 	mu         sync.Mutex
 	entry      *sshIPEntry
@@ -334,6 +337,7 @@ func (c *trackedConn) Close() error {
 		c.entry = nil
 		c.mu.Unlock()
 		c.limiter.release(ent)
+		c.metrics.DecSSHConnsActive("tcp22")
 		err = c.Conn.Close()
 	})
 	return err
@@ -344,6 +348,7 @@ func (c *trackedConn) Close() error {
 type sshLimitListener struct {
 	net.Listener
 	limiter    *sshConnLimiter
+	metrics    *metrics.Metrics
 	deferredIP bool
 }
 
@@ -355,23 +360,29 @@ func (l *sshLimitListener) Accept() (net.Conn, error) {
 		}
 		if l.deferredIP {
 			if !l.limiter.admitGlobal() {
+				l.metrics.IncSSHConnRejected("sshlimit")
 				_ = conn.Close()
 				continue
 			}
+			l.metrics.IncSSHConnsActive("tcp22")
 			return &trackedConn{
 				Conn:       conn,
 				limiter:    l.limiter,
+				metrics:    l.metrics,
 				deferredIP: true,
 			}, nil
 		}
 		ent, ok := l.limiter.admitAll(conn.RemoteAddr())
 		if !ok {
+			l.metrics.IncSSHConnRejected("sshlimit")
 			_ = conn.Close()
 			continue
 		}
+		l.metrics.IncSSHConnsActive("tcp22")
 		return &trackedConn{
 			Conn:    conn,
 			limiter: l.limiter,
+			metrics: l.metrics,
 			entry:   ent,
 		}, nil
 	}

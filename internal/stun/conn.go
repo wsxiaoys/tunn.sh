@@ -50,9 +50,10 @@ const (
 // serveConfig is the rate-limit and clock policy Serve uses; the unexported
 // type lets tests inject a smaller budget and a deterministic clock.
 type serveConfig struct {
-	rate  float64
-	burst int
-	now   func() time.Time
+	rate     float64
+	burst    int
+	now      func() time.Time
+	onPacket func(result string)
 }
 
 var defaultServeConfig = serveConfig{
@@ -132,10 +133,24 @@ func Serve(ctx context.Context, pc PacketConn) error {
 	return serve(ctx, pc, defaultServeConfig)
 }
 
+// ServeWithObserver behaves like Serve, invoking onPacket (when non-nil) for
+// each received UDP datagram with one of "ok", "rate_limited", "ignored", or
+// "write_error".
+func ServeWithObserver(ctx context.Context, pc PacketConn, onPacket func(result string)) error {
+	cfg := defaultServeConfig
+	cfg.onPacket = onPacket
+	return serve(ctx, pc, cfg)
+}
+
 func serve(ctx context.Context, pc PacketConn, cfg serveConfig) error {
 	nowFn := cfg.now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	observe := func(result string) {
+		if cfg.onPacket != nil {
+			cfg.onPacket(result)
+		}
 	}
 
 	// A blocking ReadFrom does not observe ctx, so a watcher nudges the
@@ -169,15 +184,22 @@ func serve(ctx context.Context, pc PacketConn, cfg serveConfig) error {
 			return err
 		}
 		if !limiter.allow(nowFn()) {
+			observe("rate_limited")
 			continue
 		}
 		resp := answer(buf[:n], from)
 		if resp == nil {
+			observe("ignored")
 			continue
 		}
-		if _, err := pc.WriteTo(resp, from); err != nil && ctx.Err() != nil {
-			return nil
+		if _, err := pc.WriteTo(resp, from); err != nil {
+			observe("write_error")
+			if ctx.Err() != nil {
+				return nil
+			}
+			continue
 		}
+		observe("ok")
 	}
 }
 

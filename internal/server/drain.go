@@ -84,6 +84,9 @@ func (s *Server) stopAccepting() {
 	if s.Web != nil {
 		_ = s.Web.Shutdown(now)
 	}
+	if s.Metrics != nil {
+		_ = s.Metrics.Shutdown(now)
+	}
 	if s.InterEdge != nil {
 		_ = s.InterEdge.Close()
 	}
@@ -103,6 +106,9 @@ func (s *Server) closeAll() {
 	}
 	if s.Web != nil {
 		_ = s.Web.Close()
+	}
+	if s.Metrics != nil {
+		_ = s.Metrics.Close()
 	}
 	if s.Peers != nil {
 		s.Peers.Close()

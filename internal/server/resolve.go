@@ -51,12 +51,15 @@ func (s *Server) cmdResolve(sess ssh.Session, args []string) int {
 func (s *Server) resolveInfo(key, arg string) (resolveOutput, error) {
 	name, host, err := resolveTarget(arg)
 	if err != nil {
+		s.metrics.IncSignal("resolve", signalErrorResult(err))
 		return resolveOutput{}, err
 	}
 	t, err := s.Mesh.Resolve(key, host)
 	if err != nil {
+		s.metrics.IncSignal("resolve", signalErrorResult(err))
 		return resolveOutput{}, err
 	}
+	s.metrics.IncSignal("resolve", "ok")
 	cands := t.Candidates()
 	if cands == nil {
 		cands = []proto.Candidate{}

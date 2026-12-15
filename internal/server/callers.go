@@ -64,12 +64,19 @@ func (s *callerSession) log(room string) bool {
 type callerSessions struct {
 	st store.Store
 
+	active atomic.Int64
+
 	mu    sync.Mutex
 	rooms map[string]map[string]map[*callerSession]bool // room → caller key → sessions
 }
 
 func newCallerSessions(st store.Store) *callerSessions {
 	return &callerSessions{st: st, rooms: map[string]map[string]map[*callerSession]bool{}}
+}
+
+// Count returns the current number of active caller sessions.
+func (c *callerSessions) Count() int64 {
+	return c.active.Load()
 }
 
 // add registers s, granted in room; call the returned func when it ends.
@@ -83,16 +90,21 @@ func (c *callerSessions) add(room string, s *callerSession) (remove func()) {
 		c.rooms[room][s.caller] = map[*callerSession]bool{}
 	}
 	c.rooms[room][s.caller][s] = true
+	c.active.Add(1)
+	var once sync.Once
 	return func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		delete(c.rooms[room][s.caller], s)
-		if len(c.rooms[room][s.caller]) == 0 {
-			delete(c.rooms[room], s.caller)
-		}
-		if len(c.rooms[room]) == 0 {
-			delete(c.rooms, room)
-		}
+		once.Do(func() {
+			c.active.Add(-1)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			delete(c.rooms[room][s.caller], s)
+			if len(c.rooms[room][s.caller]) == 0 {
+				delete(c.rooms[room], s.caller)
+			}
+			if len(c.rooms[room]) == 0 {
+				delete(c.rooms, room)
+			}
+		})
 	}
 }
 

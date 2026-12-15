@@ -101,10 +101,6 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: relay <name>")
 		return 2
 	}
-	if _, _, err := resolveTarget(args[0]); err != nil {
-		writeRelayErr(sess, err)
-		return 1
-	}
 	caller := sessionKey(sess)
 	// Authorize the caller before reading its request, so a denied or unknown
 	// target fails without waiting on input (matching cmdPunch).
@@ -115,6 +111,7 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 	}
 	var req proto.RelayReq
 	if err := proto.ReadRelayLine(sess, &req); err != nil {
+		s.metrics.IncSignal("peer_relay_arm", "error")
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: relay: %v\n", err)
 		return 1
 	}
@@ -126,9 +123,15 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 func (s *Server) relayTarget(caller, arg string) (*mesh.Target, error) {
 	_, host, err := resolveTarget(arg)
 	if err != nil {
+		s.metrics.IncSignal("peer_relay_arm", signalErrorResult(err))
 		return nil, err
 	}
-	return s.Mesh.Resolve(caller, host)
+	t, err := s.Mesh.Resolve(caller, host)
+	if err != nil {
+		s.metrics.IncSignal("peer_relay_arm", signalErrorResult(err))
+		return nil, err
+	}
+	return t, nil
 }
 
 // relaySignal runs the in-room peer-relay signaling for a caller's target: it
@@ -152,8 +155,10 @@ func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req proto.RelayR
 	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
 	offers := s.setupRelays(caller, t, peers, req.Candidates)
 	if len(offers) == 0 {
+		s.metrics.IncSignal("peer_relay_arm", "no_relay")
 		return proto.RelayResp{Error: "no peer relay available", Code: proto.ErrCodeNoRelay}
 	}
+	s.metrics.IncSignal("peer_relay_arm", "ok")
 	return proto.RelayResp{OK: true, Relays: offers}
 }
 

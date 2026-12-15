@@ -35,6 +35,8 @@
 #   TUNN_NODE_RATE bytes per second a node's relayed data streams (ssh -J)
 #                 may move in aggregate, both directions together,
 #                 after its first burst (default 125000; 0 = no limit)
+#   TUNN_METRICS_ADDR HTTP listen address for Prometheus /metrics on a dedicated
+#                 internal server, e.g. ":9091" (unset = off)
 #
 # tunn.sh (HTTP/WebSocket relay for the mobile app and :443 fallback):
 #   TUNN_WEB_ADDR       relay HTTP/WebSocket listen address (default :8080; empty = off)
@@ -96,6 +98,7 @@ esac
 [ -n "$edge_region" ] && set -- --edge-region "$edge_region" "$@"
 [ -n "${TUNN_STUN_ADDR:-}" ] && set -- --stun-addr "$TUNN_STUN_ADDR" "$@"
 [ -n "${TUNN_NODE_RATE:-}" ] && set -- --node-rate "$TUNN_NODE_RATE" "$@"
+[ -n "${TUNN_METRICS_ADDR:-}" ] && set -- --metrics-addr "$TUNN_METRICS_ADDR" "$@"
 dl_base_url="${TUNN_DL_BASE_URL-https://github.com/wsxiaoys/tunn.sh/releases/download/prod}"
 [ -n "$dl_base_url" ] && set -- --dl-base-url "$dl_base_url" "$@"
 

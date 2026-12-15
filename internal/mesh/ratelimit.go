@@ -4,10 +4,12 @@ import (
 	"context"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/yamux"
 	"golang.org/x/time/rate"
 
+	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/proto"
 )
 
@@ -115,11 +117,12 @@ func (t *trackedStream) release() {
 // only this stream's pending WaitN calls without disturbing other streams
 // sharing the node's limiter.
 type shapedStream struct {
-	st     *yamux.Stream
-	lim    *rate.Limiter
-	slice  int // the most bytes one wait covers; never more than the burst
-	ctx    context.Context
-	cancel context.CancelFunc
+	st      *yamux.Stream
+	lim     *rate.Limiter
+	slice   int // the most bytes one wait covers; never more than the burst
+	ctx     context.Context
+	cancel  context.CancelFunc
+	metrics *metrics.Metrics
 }
 
 // shape paces st with its own limiter at bytesPerSec after a burst of burst
@@ -132,17 +135,35 @@ func shape(st *yamux.Stream, bytesPerSec, burst int) io.ReadWriteCloser {
 // shapeWithLimiter paces st using lim and slice, or returns st as is when lim
 // is nil.
 func shapeWithLimiter(st *yamux.Stream, lim *rate.Limiter, slice int) io.ReadWriteCloser {
+	return shapeWithLimiterMetrics(st, lim, slice, nil)
+}
+
+// shapeWithLimiterMetrics paces st using lim and slice and records throttle
+// events on m when non-nil, or returns st as is when lim is nil.
+func shapeWithLimiterMetrics(st *yamux.Stream, lim *rate.Limiter, slice int, m *metrics.Metrics) io.ReadWriteCloser {
 	if lim == nil {
 		return st
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &shapedStream{
-		st:     st,
-		lim:    lim,
-		slice:  slice,
-		ctx:    ctx,
-		cancel: cancel,
+		st:      st,
+		lim:     lim,
+		slice:   slice,
+		ctx:     ctx,
+		cancel:  cancel,
+		metrics: m,
 	}
+}
+
+func (s *shapedStream) waitN(k int) error {
+	if s.metrics == nil {
+		return s.lim.WaitN(s.ctx, k)
+	}
+	if s.lim.AllowN(time.Now(), k) {
+		return nil
+	}
+	s.metrics.IncRelayThrottled()
+	return s.lim.WaitN(s.ctx, k)
 }
 
 // Read waits for the tokens of what it read before returning it, so the
@@ -153,7 +174,7 @@ func (s *shapedStream) Read(p []byte) (int, error) {
 	}
 	n, err := s.st.Read(p)
 	if n > 0 {
-		if werr := s.lim.WaitN(s.ctx, n); werr != nil && err == nil {
+		if werr := s.waitN(n); werr != nil && err == nil {
 			err = werr
 		}
 	}
@@ -165,7 +186,7 @@ func (s *shapedStream) Write(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
 		k := min(len(p), s.slice)
-		if err := s.lim.WaitN(s.ctx, k); err != nil {
+		if err := s.waitN(k); err != nil {
 			return written, err
 		}
 		n, err := s.st.Write(p[:k])

@@ -37,6 +37,7 @@ import (
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
@@ -79,6 +80,9 @@ type Config struct {
 	// /app/*, and the Universal Links / App Links /.well-known files on
 	// tunn.sh via edgehttp's reverse proxy ("" = off).
 	AppUpstream string
+	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
+	// HTTP server ("" = off). Never mounted on WebAddr.
+	MetricsAddr string
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -93,6 +97,7 @@ const (
 type Server struct {
 	SSH      *ssh.Server
 	Web      *http.Server // tunn.sh; nil when Config.WebAddr is ""
+	Metrics  *http.Server // Prometheus /metrics; nil when Config.MetricsAddr is ""
 	Mesh     *mesh.Mesh
 	LivePush *push.LiveCoordinator
 	Pair     *pair.Registry
@@ -126,6 +131,7 @@ type Server struct {
 	proxyProtocol     bool
 	sshLimiter        *sshConnLimiter
 	roomCreateLimiter *roomCreateLimiter
+	metrics           *metrics.Metrics
 }
 
 // live is where a server keeps its rooms and its live mesh: the mesh (on
@@ -163,7 +169,7 @@ func (lv *live) close() {
 // first. EdgeAddr without RedisURL is refused, "auto" included:
 // with no shared directory there is no peer, so the address could only
 // fail silently.
-func openLive(cfg Config) (live, error) {
+func openLive(cfg Config, m *metrics.Metrics) (live, error) {
 	switch {
 	case cfg.RedisURL != "" && cfg.RoomsDir != "":
 		return live{}, errors.New("config: RoomsDir and RedisURL are both set; use one")
@@ -182,6 +188,9 @@ func openLive(cfg Config) (live, error) {
 		c, err := store.ConnectRedis(cfg.RedisURL)
 		if err != nil {
 			return live{}, err
+		}
+		if m != nil {
+			c.AddHook(m.RedisHook())
 		}
 		// One edge id for the store's room.changed events, the mesh and the
 		// inter-edge hello, so the mesh ignores exactly its own edge's
@@ -265,7 +274,11 @@ func validateDownloadBaseURL(raw string) (string, error) {
 
 // New builds a tunn.sh server. Call SSH.ListenAndServe or SSH.Serve.
 func New(cfg Config) (*Server, error) {
-	lv, err := openLive(cfg)
+	var m *metrics.Metrics
+	if cfg.MetricsAddr != "" {
+		m = metrics.New(cfg.EdgeRegion)
+	}
+	lv, err := openLive(cfg, m)
 	if err != nil {
 		return nil, err
 	}
@@ -312,6 +325,23 @@ func New(cfg Config) (*Server, error) {
 		proxyProtocol:     cfg.SSHProxyProtocol,
 		sshLimiter:        defaultSSHConnLimiter(),
 		roomCreateLimiter: defaultRoomCreateLimiter(),
+		metrics:           m,
+	}
+	s.Mesh.Metrics = m
+	if m != nil {
+		m.RegisterGauges(
+			func() float64 { return float64(s.Mesh.HeldNodes()) },
+			func() float64 { return float64(s.callers.Count()) },
+		)
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("GET /metrics", m.Handler())
+		s.Metrics = &http.Server{
+			Addr:              cfg.MetricsAddr,
+			Handler:           metricsMux,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    64 << 10,
+		}
 	}
 	s.Mesh.OnRoomChanged(s.callers.recheck)
 	s.sweepStop = s.callers.sweep(callerSweepInterval)
@@ -350,7 +380,11 @@ func New(cfg Config) (*Server, error) {
 			slog.Info("push enabled", "platforms", strings.Join(r.Platforms(), ","))
 		}
 		reg, _ := s.Mesh.Store.(store.PushRegistry)
-		sender := push.NewSender(pushProv, reg, push.SenderOptions{})
+		var onPush func(platform, kind, result string)
+		if m != nil {
+			onPush = m.IncPush
+		}
+		sender := push.NewSender(pushProv, reg, push.SenderOptions{OnEvent: onPush})
 		s.Mesh.Push = sender
 		s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{})
 		if s.LivePush != nil {
@@ -412,6 +446,11 @@ func New(cfg Config) (*Server, error) {
 	// sessions, `ssh -J` forwards and one-shot commands alike.
 	srv.ServerConfigCallback = func(ctx ssh.Context) *gossh.ServerConfig {
 		return &gossh.ServerConfig{
+			AuthLogCallback: func(_ gossh.ConnMetadata, method string, err error) {
+				if err != nil && method != "none" {
+					s.metrics.IncSSHConnRejected("auth_failed")
+				}
+			},
 			VerifiedPublicKeyCallback: func(_ gossh.ConnMetadata, pk gossh.PublicKey, perms *gossh.Permissions, _ string) (*gossh.Permissions, error) {
 				if pk != nil {
 					key := store.KeyString(pk)
@@ -433,6 +472,23 @@ func New(cfg Config) (*Server, error) {
 	srv.ReversePortForwardingCallback = nil
 	srv.HandshakeTimeout = defaultSSHHandshakeTimeout
 	srv.ConnCallback = s.sshConnCallback
+	srv.ConnectionFailedCallback = func(_ net.Conn, err error) {
+		if s.metrics == nil || err == nil {
+			return
+		}
+		if isProxyProtoError(err) {
+			s.metrics.IncSSHConnRejected("proxy_header")
+			return
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			s.metrics.IncSSHConnRejected("handshake_timeout")
+			return
+		}
+		if strings.Contains(err.Error(), "signature did not verify") {
+			s.metrics.IncSSHConnRejected("auth_failed")
+		}
+	}
 	s.SSH = srv
 	if cfg.WebAddr != "" {
 		origins := cfg.WebOrigins
@@ -453,7 +509,7 @@ func New(cfg Config) (*Server, error) {
 		}
 		rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
-			HandleSSH: s.HandleConn, AppUpstream: appUpstream,
+			HandleSSH: s.HandleConn, AppUpstream: appUpstream, Metrics: m,
 			Installer: httpInstaller{pub: s.Public, clients: s.clients, dlBaseURL: s.DownloadBaseURL}})
 		s.Web = &http.Server{
 			Addr:              cfg.WebAddr,
@@ -474,8 +530,12 @@ func New(cfg Config) (*Server, error) {
 		}
 		ctx, stop := context.WithCancel(context.Background())
 		s.stunPC, s.stunStop, s.StunAddr = pc, stop, pc.LocalAddr().String()
+		var onSTUN func(string)
+		if m != nil {
+			onSTUN = m.IncSTUNPacket
+		}
 		go func() {
-			if err := stun.Serve(ctx, pc); err != nil {
+			if err := stun.ServeWithObserver(ctx, pc, onSTUN); err != nil {
 				slog.Error("stun serve failed", "addr", s.StunAddr, "err", err)
 			}
 		}()
@@ -494,6 +554,7 @@ func (s *Server) WrapSSHListener(ln net.Listener) net.Listener {
 		limitLn := &sshLimitListener{
 			Listener:   ln,
 			limiter:    s.sshLimiter,
+			metrics:    s.metrics,
 			deferredIP: true,
 		}
 		return &proxyproto.Listener{
@@ -507,6 +568,7 @@ func (s *Server) WrapSSHListener(ln net.Listener) net.Listener {
 	return &sshLimitListener{
 		Listener: ln,
 		limiter:  s.sshLimiter,
+		metrics:  s.metrics,
 	}
 }
 
@@ -530,6 +592,7 @@ func (s *Server) sshConnCallback(_ ssh.Context, conn net.Conn) net.Conn {
 		return conn
 	}
 	if !tc.admitDeferredIP(conn.RemoteAddr()) {
+		s.metrics.IncSSHConnRejected("sshlimit")
 		return nil
 	}
 	return conn
@@ -538,6 +601,8 @@ func (s *Server) sshConnCallback(_ ssh.Context, conn net.Conn) net.Conn {
 // HandleConn serves an SSH connection directly (e.g. from edgehttp's :443
 // WebSocket upgrade) without an intermediate loopback TCP socket.
 func (s *Server) HandleConn(conn net.Conn) {
+	s.metrics.IncSSHConnsActive("ws443")
+	defer s.metrics.DecSSHConnsActive("ws443")
 	s.SSH.HandleConn(conn)
 }
 
@@ -679,6 +744,7 @@ func (s *Server) shell(sess ssh.Session) {
 			return
 		}
 		if allowed, scope := s.roomCreateLimiter.allow(sess.RemoteAddr()); !allowed {
+			s.metrics.IncRoomCreate("rate_limited_" + scope)
 			slog.Warn("room creation rate limited", "scope", scope, "ip", clientIP(sess.RemoteAddr()), "fp", fingerprint(sess.PublicKey()))
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: too many rooms created recently; please try again later\r\n")
 			_ = sess.Exit(1)
@@ -686,10 +752,12 @@ func (s *Server) shell(sess ssh.Session) {
 		}
 		room, err := s.Mesh.Store.CreateRoom(key)
 		if err != nil {
+			s.metrics.IncRoomCreate("error")
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\r\n", err)
 			_ = sess.Exit(1)
 			return
 		}
+		s.metrics.IncRoomCreate("ok")
 		detach := s.Mesh.AttachSSH(key)
 		defer detach()
 		slog.Info("room created", "room", room.ID, "fp", fingerprint(sess.PublicKey()))
@@ -887,12 +955,31 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 		}
 	}
 	if err != nil {
+		s.metrics.IncPairAttempt(inviteErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
 		fmt.Fprint(sess, inviteErrorScript(s.Public, inviteReason(err, roomID)))
 		return 0
 	}
+	s.metrics.IncPairAttempt("ok")
 	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 	return 0
+}
+
+func inviteErrorResult(err error) string {
+	switch {
+	case errors.Is(err, pair.ErrInvalid):
+		return "invalid"
+	case errors.Is(err, pair.ErrDenied):
+		return "denied"
+	case errors.Is(err, pair.ErrCanceled), errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, store.ErrKeyTaken):
+		return "key_taken"
+	case errors.Is(err, store.ErrUnavailable):
+		return "unavailable"
+	default:
+		return "error"
+	}
 }
 
 // inviteRoomID returns the room the key already belongs to, for the
@@ -994,11 +1081,13 @@ type forwardData struct {
 func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
 	var d forwardData
 	if err := gossh.Unmarshal(nc.ExtraData(), &d); err != nil {
+		s.metrics.IncRelayStreamRejected("error")
 		_ = nc.Reject(gossh.ConnectionFailed, "bad forward request")
 		return
 	}
 	key := contextKey(ctx)
 	if _, _, err := s.Mesh.Store.Lookup(key); err != nil {
+		s.metrics.IncRelayStreamRejected("unavailable")
 		slog.Warn("ssh -J lookup failed", "err", err)
 		_ = nc.Reject(gossh.ConnectionFailed, store.ErrUnavailable.Error())
 		return
@@ -1018,6 +1107,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	}
 	t, stream, err := s.openTarget(key, dest, kind)
 	if err != nil {
+		s.metrics.IncRelayStreamRejected(relayStreamRejectReason(err))
 		reason := gossh.ConnectionFailed
 		if errors.Is(err, mesh.ErrDenied) {
 			reason = gossh.Prohibited
@@ -1065,4 +1155,44 @@ func fingerprint(pk ssh.PublicKey) string {
 		return "?"
 	}
 	return gossh.FingerprintSHA256(pk)
+}
+
+func relayStreamRejectReason(err error) string {
+	switch {
+	case errors.Is(err, mesh.ErrTooManyStreams):
+		return "stream_cap"
+	case errors.Is(err, mesh.ErrOffline):
+		return "node_offline"
+	case errors.Is(err, mesh.ErrDenied):
+		return "unauthorized"
+	case errors.Is(err, mesh.ErrUnsupported):
+		return "unsupported"
+	case errors.Is(err, store.ErrUnavailable):
+		return "unavailable"
+	default:
+		return "error"
+	}
+}
+
+func isProxyProtoError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, proxyproto.ErrCantReadVersion1Header) ||
+		errors.Is(err, proxyproto.ErrVersion1HeaderTooLong) ||
+		errors.Is(err, proxyproto.ErrLineMustEndWithCrlf) ||
+		errors.Is(err, proxyproto.ErrCantReadProtocolVersionAndCommand) ||
+		errors.Is(err, proxyproto.ErrCantReadAddressFamilyAndProtocol) ||
+		errors.Is(err, proxyproto.ErrCantReadLength) ||
+		errors.Is(err, proxyproto.ErrCantResolveSourceUnixAddress) ||
+		errors.Is(err, proxyproto.ErrCantResolveDestinationUnixAddress) ||
+		errors.Is(err, proxyproto.ErrNoProxyProtocol) ||
+		errors.Is(err, proxyproto.ErrUnknownProxyProtocolVersion) ||
+		errors.Is(err, proxyproto.ErrUnsupportedProtocolVersionAndCommand) ||
+		errors.Is(err, proxyproto.ErrUnsupportedAddressFamilyAndProtocol) ||
+		errors.Is(err, proxyproto.ErrInvalidLength) ||
+		errors.Is(err, proxyproto.ErrInvalidAddress) ||
+		errors.Is(err, proxyproto.ErrInvalidPortNumber) ||
+		errors.Is(err, proxyproto.ErrSuperfluousProxyHeader) ||
+		strings.Contains(err.Error(), "proxyproto:")
 }

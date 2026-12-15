@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"charm.land/ssh"
@@ -16,6 +17,8 @@ import (
 // its request or reads its answer, or a node that never answers, must not pin a
 // node stream. It is a variable so a test can shorten it.
 var punchTimeout = 5 * time.Second
+
+var errPunchTimeout = errors.New("timed out reading the punch request")
 
 // cmdPunch is `ssh tunn.sh punch <name>`: it opens a StreamPunch stream to the
 // node and proxies the caller's bytes to it and back, so `tunn dial` can
@@ -39,11 +42,13 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	}
 	_, host, err := resolveTarget(args[0])
 	if err != nil {
+		s.metrics.IncSignal("punch", signalErrorResult(err))
 		writePunchErr(sess, err)
 		return 1
 	}
 	t, err := s.Mesh.Resolve(sessionKey(sess), host)
 	if err != nil {
+		s.metrics.IncSignal("punch", signalErrorResult(err))
 		writePunchErr(sess, err)
 		return 1
 	}
@@ -51,7 +56,9 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	// writes its PunchReq once the stream is up, so a node that cannot serve
 	// StreamPunch must fail here, not after a read that never returns.
 	if !t.Serves(proto.StreamPunch) {
-		writePunchErr(sess, mesh.Unsupported(proto.StreamPunch))
+		err := mesh.Unsupported(proto.StreamPunch)
+		s.metrics.IncSignal("punch", signalErrorResult(err))
+		writePunchErr(sess, err)
 		return 1
 	}
 	// Read the caller's one-line PunchReq raw, so the relay stays a blind
@@ -60,11 +67,17 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	// terminating '\n', so the node's line reader frames it as written.
 	reqLine, err := readPunchReq(sess, punchTimeout)
 	if err != nil {
+		if errors.Is(err, errPunchTimeout) {
+			s.metrics.IncSignal("punch", "timeout")
+		} else {
+			s.metrics.IncSignal("punch", signalErrorResult(err))
+		}
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: punch: %v\n", err)
 		return 1
 	}
 	stream, err := s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
 	if err != nil {
+		s.metrics.IncSignal("punch", signalErrorResult(err))
 		writePunchErr(sess, err)
 		return 1
 	}
@@ -73,7 +86,9 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	// Bound the exchange. When the timer fires, closing the node stream
 	// unblocks the answer copy below and closing the session unblocks the
 	// caller.
+	var timedOut atomic.Bool
 	timer := time.AfterFunc(punchTimeout, func() {
+		timedOut.Store(true)
 		stream.Close()
 		_ = sess.Close()
 	})
@@ -82,7 +97,15 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	// The PunchReq was written with the stream; the node's answer (PunchResp)
 	// is the part we wait on, and the node closes the stream once it has
 	// answered.
-	_, _ = io.Copy(sess, stream)
+	_, err = io.Copy(sess, stream)
+	switch {
+	case timedOut.Load():
+		s.metrics.IncSignal("punch", "timeout")
+	case err != nil:
+		s.metrics.IncSignal("punch", signalErrorResult(err))
+	default:
+		s.metrics.IncSignal("punch", "ok")
+	}
 	return 0
 }
 
@@ -96,26 +119,41 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 func (s *Server) punchExchange(key, arg string, reqLine []byte) ([]byte, error) {
 	_, host, err := resolveTarget(arg)
 	if err != nil {
+		s.metrics.IncSignal("punch", signalErrorResult(err))
 		return nil, err
 	}
 	t, err := s.Mesh.Resolve(key, host)
 	if err != nil {
+		s.metrics.IncSignal("punch", signalErrorResult(err))
 		return nil, err
 	}
 	if !t.Serves(proto.StreamPunch) {
-		return nil, mesh.Unsupported(proto.StreamPunch)
+		err := mesh.Unsupported(proto.StreamPunch)
+		s.metrics.IncSignal("punch", signalErrorResult(err))
+		return nil, err
 	}
 	stream, err := s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
 	if err != nil {
+		s.metrics.IncSignal("punch", signalErrorResult(err))
 		return nil, err
 	}
 	defer stream.Close()
-	timer := time.AfterFunc(punchTimeout, stream.Close)
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(punchTimeout, func() {
+		timedOut.Store(true)
+		stream.Close()
+	})
 	defer timer.Stop()
 	line, err := proto.ReadRawLine(stream)
 	if err != nil {
+		if timedOut.Load() {
+			s.metrics.IncSignal("punch", "timeout")
+		} else {
+			s.metrics.IncSignal("punch", signalErrorResult(err))
+		}
 		return nil, err
 	}
+	s.metrics.IncSignal("punch", "ok")
 	return line, nil
 }
 
@@ -135,7 +173,7 @@ func readPunchReq(sess ssh.Session, timeout time.Duration) ([]byte, error) {
 	line, err := proto.ReadRawLine(sess)
 	select {
 	case <-timedOut:
-		return nil, errors.New("timed out reading the punch request")
+		return nil, errPunchTimeout
 	default:
 	}
 	if err != nil {
