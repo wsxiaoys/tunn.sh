@@ -91,26 +91,98 @@ func (s *session) runProto(src muxer.ProtoSource) {
 	s.protoCancel = cancel
 	unit := s.selectedUnit
 	s.mu.Unlock()
+	defer s.cleanupProto()
 
-	defer func() {
-		s.mu.Lock()
-		ps := s.proto
-		s.proto = nil
-		s.protoReady = false
-		s.protoSwitch = nil
-		s.protoCancel = nil
-		s.protoDone = true
-		s.broadcastInputLocked()
-		s.mu.Unlock()
-		if ps != nil {
-			_ = ps.Close()
+	s.startProtoInputPump(switchCh)
+
+	switched := false
+	noticeEmitted := false
+	initialFallbackPending := unit != ""
+	for {
+		stream, nextUnit, retarget, hangingUp, err := s.openProtoStreamWithFallback(ctx, src, switchCh, unit, &initialFallbackPending)
+		if retarget {
+			unit = nextUnit
+			continue
 		}
-	}()
+		if hangingUp {
+			s.finish(nil)
+			return
+		}
+		if err != nil {
+			s.finish(err)
+			return
+		}
+		unit = nextUnit
 
-	// Single reader goroutine for client keystrokes -> active protoStream.
-	// Hold keystrokes across transient retarget windows (while a previous
-	// stream is closing and the next stream is opening) so typing immediately
-	// after tabAction returns ok is never silently dropped.
+		resolvedUnit, nextUnit, retarget, hangingUp := s.adoptProtoStream(stream, switchCh, unit)
+		if hangingUp {
+			s.finish(nil)
+			return
+		}
+		initialFallbackPending = false
+		if retarget {
+			unit = nextUnit
+			continue
+		}
+		unit = resolvedUnit
+
+		s.writeProtoPreamble(ctx, stream, switchCh, switched, &noticeEmitted)
+		s.publishProtoReady(stream, switchCh)
+
+		_, copyErr := io.Copy(s.ch, stream)
+
+		s.clearProtoStream(stream)
+
+		// Drain any queued retarget (waiting for an in-flight tabAction("close")
+		// to finish first so a dying block's EOF cannot race ahead of CloseTab).
+		nextUnit, retarget, hangingUp = s.awaitRetarget(ctx, switchCh)
+		if retarget {
+			unit = nextUnit
+			switched = true
+			continue
+		}
+
+		// If the attached block exited on its own (e.g. `exit` in the shell)
+		// while other blocks remain, switch to a surviving block instead of
+		// dropping the SSH session.
+		if !hangingUp && (copyErr == nil || errors.Is(copyErr, io.EOF)) {
+			nextUnit, retarget, hangingUp = s.tryProtoFallback(ctx, src, switchCh, unit)
+			if retarget {
+				unit = nextUnit
+				switched = true
+				continue
+			}
+		}
+
+		if hangingUp || copyErr == nil || errors.Is(copyErr, io.EOF) {
+			s.finish(nil)
+			return
+		}
+		s.finish(copyErr)
+		return
+	}
+}
+
+func (s *session) cleanupProto() {
+	s.mu.Lock()
+	ps := s.proto
+	s.proto = nil
+	s.protoReady = false
+	s.protoSwitch = nil
+	s.protoCancel = nil
+	s.protoDone = true
+	s.broadcastInputLocked()
+	s.mu.Unlock()
+	if ps != nil {
+		_ = ps.Close()
+	}
+}
+
+// startProtoInputPump runs the single reader goroutine for client keystrokes ->
+// active protoStream. It holds keystrokes across transient retarget windows
+// (while a previous stream is closing and the next stream is opening) so typing
+// immediately after tabAction returns ok is never silently dropped.
+func (s *session) startProtoInputPump(switchCh <-chan string) {
 	go func() {
 		buf := make([]byte, 4096)
 		for {
@@ -145,243 +217,231 @@ func (s *session) runProto(src muxer.ProtoSource) {
 			}
 		}
 	}()
+}
 
-	switched := false
-	noticeEmitted := false
-	initialFallbackPending := unit != ""
-	for {
-		q := s.term().muxQuery(false)
+func (s *session) protoQuery() muxer.Query {
+	q := s.term().muxQuery(false)
+	s.mu.Lock()
+	if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
+		q.Cols, q.Rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
+		q.CellW, q.CellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
+	}
+	q.KeepSize = s.keepSize
+	s.mu.Unlock()
+	return q
+}
+
+// openProtoStreamWithFallback dials the target unit's protoStream, falling back
+// to the default unit once if a client-requested TUNN_INITIAL_TAB is stale or
+// closed, and honoring any queued retarget or hangup on error.
+func (s *session) openProtoStreamWithFallback(ctx context.Context, src muxer.ProtoSource, switchCh <-chan string, unit string, initialFallbackPending *bool) (stream muxer.ProtoStream, nextUnit string, retarget, hangingUp bool, err error) {
+	q := s.protoQuery()
+	stream, err = src.Source(ctx, q, unit)
+	if err != nil && *initialFallbackPending && unit != "" && ctx.Err() == nil {
+		// A client-requested TUNN_INITIAL_TAB may be stale or closed; clear
+		// it and fall back to the default unit instead of dropping the SSH
+		// session.
+		stale := unit
 		s.mu.Lock()
-		if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
-			q.Cols, q.Rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
-			q.CellW, q.CellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
+		var queued string
+		var hasQueued bool
+		if !s.hangingUp {
+			select {
+			case queued = <-switchCh:
+				hasQueued = true
+			default:
+			}
 		}
-		q.KeepSize = s.keepSize
+		hangingUp = s.hangingUp
+		if !hasQueued && !hangingUp && s.selectedUnit == stale {
+			s.selectedUnit = ""
+		}
 		s.mu.Unlock()
-		stream, err := src.Source(ctx, q, unit)
-		if err != nil && initialFallbackPending && unit != "" && ctx.Err() == nil {
-			// A client-requested TUNN_INITIAL_TAB may be stale or closed; clear
-			// it and fall back to the default unit instead of dropping the SSH
-			// session.
-			stale := unit
-			s.mu.Lock()
-			var queued string
-			var hasQueued bool
-			if !s.hangingUp {
-				select {
-				case queued = <-switchCh:
-					hasQueued = true
-				default:
-				}
-			}
-			hangingUp := s.hangingUp
-			if !hasQueued && !hangingUp && s.selectedUnit == stale {
-				s.selectedUnit = ""
-			}
-			s.mu.Unlock()
-			if hangingUp {
-				s.finish(nil)
-				return
-			}
-			initialFallbackPending = false
-			if hasQueued {
-				unit = queued
-				continue
-			}
-			unit = ""
-			q.Unit = ""
-			stream, err = src.Source(ctx, q, "")
+		if hangingUp {
+			return nil, "", false, true, nil
 		}
-		if err != nil {
-			nextUnit, retarget, hangingUp := s.awaitRetarget(ctx, switchCh)
-			if retarget {
-				initialFallbackPending = false
-				unit = nextUnit
-				continue
-			}
-			if hangingUp {
-				s.finish(nil)
-				return
-			}
-			s.finish(err)
-			return
+		*initialFallbackPending = false
+		if hasQueued {
+			return nil, queued, true, false, nil
 		}
+		unit = ""
+		q.Unit = ""
+		stream, err = src.Source(ctx, q, "")
+	}
+	if err != nil {
+		nextUnit, retarget, hangingUp = s.awaitRetarget(ctx, switchCh)
+		if retarget {
+			*initialFallbackPending = false
+			return nil, nextUnit, true, false, nil
+		}
+		if hangingUp {
+			return nil, "", false, true, nil
+		}
+		return nil, "", false, false, err
+	}
+	return stream, unit, false, false, nil
+}
 
-		s.mu.Lock()
-		if s.hangingUp {
-			s.mu.Unlock()
-			_ = stream.Close()
-			s.finish(nil)
-			return
-		}
-		select {
-		case nextUnit := <-switchCh:
-			s.mu.Unlock()
-			_ = stream.Close()
-			initialFallbackPending = false
-			unit = nextUnit
-			continue
-		default:
-		}
-		initialFallbackPending = false
-		s.proto = stream
-		s.protoReady = false
-		if u, ok := stream.(muxer.ProtoUnit); ok {
-			if resolved := u.UnitID(); resolved != "" {
-				unit = resolved
-				if s.selectedUnit == "" {
-					s.selectedUnit = resolved
-				}
-			}
-		}
-		var cols, rows, cellW, cellH uint16
-		if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
-			cols, rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
-			cellW, cellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
-		}
-		keepSize := s.keepSize
+// adoptProtoStream installs a newly opened stream as s.proto (closing it if a
+// hangup or retarget already arrived), resolves its unit ID, and applies the
+// session's current PTY size and focus state.
+func (s *session) adoptProtoStream(stream muxer.ProtoStream, switchCh <-chan string, unit string) (resolvedUnit, nextUnit string, retarget, hangingUp bool) {
+	s.mu.Lock()
+	if s.hangingUp {
 		s.mu.Unlock()
-
-		if !keepSize && cols > 0 && rows > 0 {
-			if pr, ok := stream.(muxer.ProtoPixelResizer); ok && cellW > 0 && cellH > 0 {
-				_ = pr.ResizePixels(cols, rows, cellW, cellH)
-			} else {
-				_ = stream.Resize(cols, rows)
-			}
-		}
-		s.focusMu.Lock()
-		s.mu.Lock()
-		applyFocus := s.focused && s.proto == stream
+		_ = stream.Close()
+		return "", "", false, true
+	}
+	select {
+	case next := <-switchCh:
 		s.mu.Unlock()
-		if applyFocus {
-			if f, ok := stream.(muxer.ProtoFocuser); ok {
-				_ = f.Focus()
+		_ = stream.Close()
+		return "", next, true, false
+	default:
+	}
+	s.proto = stream
+	s.protoReady = false
+	if u, ok := stream.(muxer.ProtoUnit); ok {
+		if resolved := u.UnitID(); resolved != "" {
+			unit = resolved
+			if s.selectedUnit == "" {
+				s.selectedUnit = resolved
 			}
 		}
-		s.focusMu.Unlock()
+	}
+	var cols, rows, cellW, cellH uint16
+	if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
+		cols, rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
+		cellW, cellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
+	}
+	keepSize := s.keepSize
+	s.mu.Unlock()
 
-		// Build any attach/switch preamble (terminal reset + screen replay, or
-		// a once-per-session fallback notice) before pumping live output.
-		// Combining reset + replay into one write avoids a blank flash while a
-		// client's tab-switch scrim waits for the first stdout bytes.
-		var preamble []byte
-		emittedNotice := false
-		if replayer, ok := stream.(muxer.ProtoReplayer); ok {
-			replay, rerr := replayer.Replay(ctx)
-			reset := protoAttachReset
-			if switched {
-				reset = protoSwitchReset
-			}
-			if rerr == nil {
-				preamble = make([]byte, 0, len(reset)+len(replay))
-				preamble = append(preamble, reset...)
-				preamble = append(preamble, replay...)
-			} else {
-				s.mu.Lock()
-				aborted := s.hangingUp || len(switchCh) > 0
-				s.mu.Unlock()
-				if !aborted {
-					preamble = append(preamble, reset...)
-					if !noticeEmitted {
-						if noticer, ok := stream.(muxer.ProtoNoticer); ok {
-							if notice := noticer.AttachNotice(); len(notice) > 0 {
-								preamble = append(preamble, notice...)
-								emittedNotice = true
-							}
-						}
-					}
-				}
-			}
+	if !keepSize && cols > 0 && rows > 0 {
+		if pr, ok := stream.(muxer.ProtoPixelResizer); ok && cellW > 0 && cellH > 0 {
+			_ = pr.ResizePixels(cols, rows, cellW, cellH)
 		} else {
-			if switched {
-				preamble = append(preamble, protoSwitchReset...)
-			}
-			if !noticeEmitted {
-				if noticer, ok := stream.(muxer.ProtoNoticer); ok {
-					if notice := noticer.AttachNotice(); len(notice) > 0 {
-						preamble = append(preamble, notice...)
-						emittedNotice = true
-					}
-				}
-			}
+			_ = stream.Resize(cols, rows)
 		}
-		if len(preamble) > 0 {
+	}
+	s.focusMu.Lock()
+	s.mu.Lock()
+	applyFocus := s.focused && s.proto == stream
+	s.mu.Unlock()
+	if applyFocus {
+		if f, ok := stream.(muxer.ProtoFocuser); ok {
+			_ = f.Focus()
+		}
+	}
+	s.focusMu.Unlock()
+	return unit, "", false, false
+}
+
+// writeProtoPreamble builds and writes any attach/switch preamble (terminal
+// reset + screen replay, or a once-per-session fallback notice) before pumping
+// live output. Combining reset + replay into one write avoids a blank flash
+// while a client's tab-switch scrim waits for the first stdout bytes.
+func (s *session) writeProtoPreamble(ctx context.Context, stream muxer.ProtoStream, switchCh <-chan string, switched bool, noticeEmitted *bool) {
+	var preamble []byte
+	emittedNotice := false
+	if replayer, ok := stream.(muxer.ProtoReplayer); ok {
+		replay, rerr := replayer.Replay(ctx)
+		reset := protoAttachReset
+		if switched {
+			reset = protoSwitchReset
+		}
+		if rerr == nil {
+			preamble = make([]byte, 0, len(reset)+len(replay))
+			preamble = append(preamble, reset...)
+			preamble = append(preamble, replay...)
+		} else {
 			s.mu.Lock()
 			aborted := s.hangingUp || len(switchCh) > 0
 			s.mu.Unlock()
 			if !aborted {
-				_, _ = s.ch.Write(preamble)
-				if emittedNotice {
-					noticeEmitted = true
-				}
+				preamble = append(preamble, reset...)
+				preamble, emittedNotice = appendAttachNotice(preamble, stream, *noticeEmitted)
 			}
 		}
-
-		// Publish the stream for client keystrokes only after Replay() and
-		// preamble emission have completed so keystrokes never race with
-		// rexStream.Replay's liveBuf drain and lose their output.
-		s.mu.Lock()
-		if s.proto == stream && !s.hangingUp && len(switchCh) == 0 {
-			s.protoReady = true
-			s.broadcastInputLocked()
+	} else {
+		if switched {
+			preamble = append(preamble, protoSwitchReset...)
 		}
-		s.mu.Unlock()
-
-		_, copyErr := io.Copy(s.ch, stream)
-
-		s.mu.Lock()
-		if s.proto == stream {
-			s.proto = nil
-			s.protoReady = false
-		}
-		s.mu.Unlock()
-		_ = stream.Close()
-
-		// Drain any queued retarget (waiting for an in-flight tabAction("close")
-		// to finish first so a dying block's EOF cannot race ahead of CloseTab).
-		nextUnit, retarget, hangingUp := s.awaitRetarget(ctx, switchCh)
-		if retarget {
-			unit = nextUnit
-			switched = true
-			continue
-		}
-
-		// If the attached block exited on its own (e.g. `exit` in the shell)
-		// while other blocks remain, switch to a surviving block instead of
-		// dropping the SSH session.
-		if !hangingUp && (copyErr == nil || errors.Is(copyErr, io.EOF)) {
-			if fb, ok := src.(muxer.UnitFallbacker); ok {
-				fbCtx, fbCancel := context.WithTimeout(ctx, stateTimeout)
-				fallback := fb.FallbackUnit(fbCtx, s.term().muxQuery(false), unit)
-				fbCancel()
-				nextUnit, retarget, hangingUp = s.awaitRetarget(ctx, switchCh)
-				if retarget {
-					unit = nextUnit
-					switched = true
-					continue
-				}
-				if !hangingUp && fallback != "" && fallback != unit {
-					s.mu.Lock()
-					if !s.hangingUp {
-						s.selectedUnit = fallback
-						unit = fallback
-						switched = true
-						s.mu.Unlock()
-						continue
-					}
-					s.mu.Unlock()
-					hangingUp = true
-				}
-			}
-		}
-
-		if hangingUp || copyErr == nil || errors.Is(copyErr, io.EOF) {
-			s.finish(nil)
-			return
-		}
-		s.finish(copyErr)
+		preamble, emittedNotice = appendAttachNotice(preamble, stream, *noticeEmitted)
+	}
+	if len(preamble) == 0 {
 		return
 	}
+	s.mu.Lock()
+	aborted := s.hangingUp || len(switchCh) > 0
+	s.mu.Unlock()
+	if !aborted {
+		_, _ = s.ch.Write(preamble)
+		if emittedNotice {
+			*noticeEmitted = true
+		}
+	}
+}
+
+func appendAttachNotice(preamble []byte, stream muxer.ProtoStream, noticeEmitted bool) ([]byte, bool) {
+	if noticeEmitted {
+		return preamble, false
+	}
+	if noticer, ok := stream.(muxer.ProtoNoticer); ok {
+		if notice := noticer.AttachNotice(); len(notice) > 0 {
+			return append(preamble, notice...), true
+		}
+	}
+	return preamble, false
+}
+
+// publishProtoReady releases client keystrokes to stream once Replay() and
+// preamble emission have completed, so keystrokes never race with
+// rexStream.Replay's liveBuf drain and lose their output.
+func (s *session) publishProtoReady(stream muxer.ProtoStream, switchCh <-chan string) {
+	s.mu.Lock()
+	if s.proto == stream && !s.hangingUp && len(switchCh) == 0 {
+		s.protoReady = true
+		s.broadcastInputLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *session) clearProtoStream(stream muxer.ProtoStream) {
+	s.mu.Lock()
+	if s.proto == stream {
+		s.proto = nil
+		s.protoReady = false
+	}
+	s.mu.Unlock()
+	_ = stream.Close()
+}
+
+// tryProtoFallback queries a UnitFallbacker provider for a surviving unit after
+// the active stream closes cleanly, honoring any concurrent retarget or hangup.
+func (s *session) tryProtoFallback(ctx context.Context, src muxer.ProtoSource, switchCh <-chan string, unit string) (nextUnit string, retarget, hangingUp bool) {
+	fb, ok := src.(muxer.UnitFallbacker)
+	if !ok {
+		return "", false, false
+	}
+	fbCtx, fbCancel := context.WithTimeout(ctx, stateTimeout)
+	fallback := fb.FallbackUnit(fbCtx, s.term().muxQuery(false), unit)
+	fbCancel()
+	nextUnit, retarget, hangingUp = s.awaitRetarget(ctx, switchCh)
+	if retarget {
+		return nextUnit, true, false
+	}
+	if !hangingUp && fallback != "" && fallback != unit {
+		s.mu.Lock()
+		if !s.hangingUp {
+			s.selectedUnit = fallback
+			s.mu.Unlock()
+			return fallback, true, false
+		}
+		s.mu.Unlock()
+		return "", false, true
+	}
+	return "", false, hangingUp
 }
 
 // awaitRetarget drains any queued retarget from switchCh under s.mu. If a

@@ -1,0 +1,377 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/buildinfo"
+	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/proto"
+)
+
+// errTunnelNetChanged is returned by runOnce when watchTunnel tore the live
+// relay tunnel down because a netmon event (a host wake or an interface switch)
+// left it half-open. Run treats it like a deliberate teardown — reset the
+// backoff and reconnect at once — rather than a relay outage to back off from.
+var errTunnelNetChanged = errors.New("relay tunnel torn down after a network change")
+
+// probeSession reports whether the yamux session answers a Ping within timeout
+// (defaulting to defaultNetmonPingTimeout when <= 0). A half-open SSH pipe — a
+// laptop that slept, or a Wi-Fi switch the relay leg did not ride out — never
+// answers, which is exactly the dead link OpenSSH's ServerAlive would otherwise
+// take up to 45s to notice.
+func probeSession(sess *yamux.Session, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = defaultNetmonPingTimeout
+	}
+	done := make(chan error, 1)
+	go func() { _, err := sess.Ping(); done <- err }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-timer.C:
+		return false
+	}
+}
+
+// watchTunnel supervises a live relay session against local network changes. On
+// each netmon event it pings the session: a tunnel that answers is left
+// undisturbed (a roam the relay leg already rode out), one that does not is
+// torn down via teardown, so runOnce returns at once and Run reconnects
+// immediately instead of waiting out ServerAlive. changes is the shared netmon
+// change stream (nil disables the watcher); done ends the watcher when runOnce
+// returns for any other reason.
+func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon.Change, pingTimeout time.Duration, log io.Writer, teardown func(), done <-chan struct{}) {
+	if changes == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case ch, ok := <-changes:
+			if !ok {
+				return
+			}
+			if probeSession(sess, pingTimeout) {
+				continue
+			}
+			fmt.Fprintf(log, "tunn.sh: relay tunnel unresponsive after network change (%s); reconnecting\n", ch.Reason)
+			teardown()
+			return
+		}
+	}
+}
+
+// sshDialArgs builds the ssh argument vector (excluding argv[0]) for dialing
+// the relay, sharing identity flags, fallback ProxyCommand, port, and host
+// between the long-lived tunnel and one-shot client downloads.
+func sshDialArgs(cfg Config, fallback bool, opts, remote []string) []string {
+	host, port := splitServer(cfg.Server)
+	var args []string
+	if len(cfg.SSH) > 1 {
+		args = append(args, cfg.SSH[1:]...)
+	}
+	args = append(args, "-T")
+	args = append(args, opts...)
+	if fallback {
+		args = append(args, "-o", "ProxyCommand="+ssh443ProxyCommand(cfg))
+	} else {
+		args = append(args, "-o", "ProxyCommand=none")
+	}
+	if port != "" {
+		args = append(args, "-p", port)
+	}
+	args = append(args, host)
+	return append(args, remote...)
+}
+
+// sshArgs builds the stock ssh invocation opening the node subsystem. When
+// fallback is set, ssh reaches the relay through the :443 WebSocket bridge
+// (a ProxyCommand) instead of a direct TCP :22 connection.
+func sshArgs(cfg Config, fallback bool) []string {
+	return sshDialArgs(cfg, fallback,
+		[]string{"-s", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"},
+		[]string{proto.Subsystem},
+	)
+}
+
+// pipeConn joins an ssh subprocess's stdout/stdin into one stream.
+type pipeConn struct {
+	io.Reader
+	io.WriteCloser
+	cmd *exec.Cmd
+}
+
+func (p *pipeConn) Close() error {
+	_ = p.WriteCloser.Close()
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	return nil
+}
+
+// yamuxConfig is the node's dial-out yamux session configuration: the defaults
+// plus the raised stream window, so the node<->edge tunnel is not throttled to
+// window/RTT on a high-BDP link (see netwin). The edge's Mesh.Serve uses the
+// same window.
+func yamuxConfig() *yamux.Config {
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.KeepAliveInterval = netwin.SessionKeepAlive
+	cfg.MaxStreamWindowSize = netwin.SessionStreamWindow
+	return cfg
+}
+
+func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLink, connected *bool, fallback bool) error {
+	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg, fallback)...)
+	cmd.Stderr = cfg.Log
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start ssh: %w", err)
+	}
+	trackChild(cmd)
+	waitErr := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		untrackChild(cmd)
+		waitErr <- err
+	}()
+	conn := &pipeConn{Reader: stdout, WriteCloser: stdin, cmd: cmd}
+
+	sess, err := yamux.Client(conn, yamuxConfig())
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer sess.Close()
+
+	// Probe the live tunnel on every local network change: a session that
+	// stops answering is torn down at once — the yamux session closed and the
+	// ssh child killed — so this function returns and Run reconnects
+	// immediately, instead of the node serving nothing on a half-open socket
+	// until OpenSSH's ServerAlive fires 45s later. netChanged marks that the
+	// teardown was this watcher's doing, so the sentinel below lets Run skip
+	// the reconnect backoff.
+	tunnelDone := make(chan struct{})
+	defer close(tunnelDone)
+	var netChanged atomic.Bool
+	go watchTunnel(ctx, sess, srv.watch, cfg.hooks.pingTimeout(), cfg.Log, func() {
+		netChanged.Store(true)
+		_ = conn.Close()
+		_ = sess.Close()
+	}, tunnelDone)
+
+	result := make(chan error, 1)
+	go func() {
+		result <- handshake(sess, cfg, srv, direct, connected, fallback)
+	}()
+
+	select {
+	case err := <-result:
+		if netChanged.Load() {
+			return errTunnelNetChanged
+		}
+		return err
+	case err := <-waitErr:
+		// ssh exited (network / auth failure, or the server hung up).
+		sess.Close()
+		if netChanged.Load() {
+			return errTunnelNetChanged
+		}
+		select {
+		case herr := <-result:
+			if herr != nil {
+				var fatal *FatalError
+				if errors.As(herr, &fatal) {
+					return herr
+				}
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+		if err == nil {
+			return errors.New("ssh exited")
+		}
+		return fmt.Errorf("ssh: %w", err)
+	}
+}
+
+// handshake runs the control stream and the accept loop.
+func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *directLink, connected *bool, fallback bool) error {
+	st, err := sess.OpenStream()
+	if err != nil {
+		return err
+	}
+	ctrl := proto.NewConn(st)
+	if err := ctrl.Send(proto.Msg{
+		Type:       proto.TypeHello,
+		Version:    proto.Version,
+		HostKey:    srv.hostKeyString(),
+		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
+		Shell:      cfg.Shell,
+		Streams:    advertisedStreams(direct, cfg.NoRelay, srv.resume != nil),
+		Candidates: direct.candidates(),
+		NAT:        direct.natClass(),
+		Client:     clientBuild(cfg),
+	}); err != nil {
+		return err
+	}
+	w, err := ctrl.Recv()
+	if err != nil {
+		return fmt.Errorf("handshake: %w", err)
+	}
+	switch w.Type {
+	case proto.TypeError:
+		return &FatalError{w.Error}
+	case proto.TypeWelcome:
+	default:
+		return fmt.Errorf("handshake: unexpected %q", w.Type)
+	}
+	// From here a STUN-driven srflx change can push a live candidates refresh
+	// on this stream; clear it when the connection ends.
+	direct.setControl(ctrl)
+	defer direct.setControl(nil)
+	// Inject room ID, live-counts opt-in, and authorized recipients BEFORE
+	// attaching the control stream so the initial sealed agent snapshot has
+	// them populated.
+	srv.agents.setRoom(w.Room, w.Name)
+	direct.setRoom(w.Room, w.Name)
+	srv.agents.setLiveCounts(w.LiveCounts)
+	srv.setKeys(w.AuthorizedKeys)
+	srv.agents.setControl(ctrl)
+	defer srv.agents.setControl(nil)
+
+	// Record the live connection for `tunn status` (best-effort; the writer
+	// drops any error). The direct fields are re-refreshed later by the STUN
+	// keepalive via statusWriter.updateDirect, so a not-yet-complete first
+	// gather here just shows the port with no NAT class yet.
+	if srv.status != nil {
+		nat, port, cands := "", 0, 0
+		if direct != nil {
+			nat, port = direct.natClass(), direct.port
+			cands = len(direct.candidates())
+		}
+		srv.status.connected(liveStatus{
+			Room:       w.Room,
+			Node:       w.Name,
+			Relay:      cfg.Server,
+			Transport:  transportLabel(fallback),
+			NAT:        nat,
+			DirectPort: port,
+			Candidates: cands,
+			Shell:      cfg.Shell,
+			Since:      time.Now(),
+		})
+	}
+	// The agent skill is rendered locally from the embedded template using the
+	// validated room ID from the welcome, refreshed on every connect when
+	// enabled in prefs.
+	if p, _ := prefs.Load(cfg.DataDir); p.Skill && w.Room != "" {
+		if err := installSkill(w.Room); err != nil {
+			fmt.Fprintf(cfg.Log, "tunn.sh: skill: %v\n", err)
+		}
+	}
+
+	verb := "connected to"
+	if *connected || srv.everConnected.Load() {
+		verb = "reconnected to"
+	}
+	srv.everConnected.Store(true)
+	*connected = true
+	detail := strings.Join(labels(), ", ")
+	if cfg.Shell != "" {
+		detail += "  shell: " + cfg.Shell
+	}
+	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s\n", verb, w.Room, w.Name, detail)
+
+	if upgradeAvailable(cfg, w.Build) {
+		cfg.sshFallback = fallback
+		cfg.downloadURL = w.DownloadURL
+		srv.upgradeOnWelcome(cfg, w.Build)
+	} else if isUpgradeLeft(cfg, w.Build) {
+		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
+	}
+
+	fatal := make(chan error, 1)
+	go func() {
+		for {
+			m, err := ctrl.Recv()
+			if err != nil {
+				return
+			}
+			switch m.Type {
+			case proto.TypeKeys:
+				srv.agents.setLiveCounts(m.LiveCounts)
+				srv.setKeys(m.AuthorizedKeys)
+			case proto.TypeError:
+				fatal <- &FatalError{m.Error}
+				sess.Close()
+				return
+			}
+		}
+	}()
+
+	for {
+		st, err := sess.AcceptStream()
+		if err != nil {
+			select {
+			case f := <-fatal:
+				return f
+			case <-time.After(50 * time.Millisecond):
+			}
+			return err
+		}
+		go srv.serveStream(st)
+	}
+}
+
+// clientBuild returns the hello's ClientBuild describing the binary this node
+// is running: release version and VCS commit from buildinfo, and binary sha256
+// from the selfBuild hook.
+func clientBuild(cfg Config) *proto.ClientBuild {
+	return &proto.ClientBuild{
+		Version: strings.TrimSpace(buildinfo.Version),
+		Commit:  buildinfo.Commit(),
+		SHA256:  cfg.hooks.build(),
+	}
+}
+
+// advertisedStreams is the stream-kind set a node puts in its hello: the base
+// kinds it always serves (StreamSSHResume only when resume is enabled; the
+// diagnostic stream always), plus the in-room peer-relay capability when its
+// direct listener is up and it has not opted out (--peer-relay=false). A node
+// without the capability is never picked as R. Resume is advertised exactly when
+// enableResume ran, so the punch's PunchResp.Resume and this set agree.
+func advertisedStreams(direct *directLink, noRelay, resume bool) []string {
+	streams := []string{proto.StreamSSH}
+	if resume {
+		streams = append(streams, proto.StreamSSHResume)
+	}
+	streams = append(streams, proto.StreamPunch, proto.StreamDiag)
+	if direct != nil && !noRelay {
+		streams = append(streams, proto.StreamRelay)
+	}
+	return streams
+}
