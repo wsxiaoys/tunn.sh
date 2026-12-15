@@ -27,6 +27,10 @@ func (s *Server) cmdSync(sess ssh.Session, args []string) int {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
 	}
+	return s.cmdSyncWithLookup(sess, args, res, ok)
+}
+
+func (s *Server) cmdSyncWithLookup(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
