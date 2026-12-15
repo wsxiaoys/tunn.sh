@@ -13,6 +13,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.da
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
@@ -873,4 +874,213 @@ void main() {
       expect(vt.keyboardInset, 300.0);
     },
   );
+
+  group('TerminalBlockedKeypad default mode transitions', () {
+    TermState twoTabBlockedState({
+      required String activeId,
+      bool tab2Blocked = true,
+      bool tab1Blocked = false,
+    }) => TermState(
+      muxer: 'rex',
+      tabs: [
+        TerminalTab(
+          id: 'tab-1',
+          title: 'shell',
+          active: activeId == 'tab-1',
+          status: AgentStatus(
+            state: tab1Blocked ? AgentState.blocked : AgentState.working,
+            kind: tab1Blocked ? AgentBlockedKind.permission : null,
+          ),
+        ),
+        TerminalTab(
+          id: 'tab-2',
+          title: 'claude',
+          active: activeId == 'tab-2',
+          status: AgentStatus(
+            state: tab2Blocked ? AgentState.blocked : AgentState.working,
+            kind: tab2Blocked ? AgentBlockedKind.permission : null,
+          ),
+        ),
+      ],
+    );
+
+    Future<({ControllableAuxSession aux, TerminalWorkspaceController workspace})>
+    pumpBlockedTerminalPage(
+      WidgetTester tester, {
+      required bool inputLineMode,
+      TermState? initialState,
+    }) async {
+      addTearDown(installNoopWakelock());
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+      await themeController.setTerminalInputLineMode(inputLineMode);
+
+      final aux = ControllableAuxSession(
+        state: initialState ?? twoTabBlockedState(activeId: 'tab-2'),
+      );
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.immediate(aux),
+      );
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('blocked-node'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+      return (aux: aux, workspace: workspace);
+    }
+
+    testWidgets(
+      'Compose enabled: tapping Standard keys hides blocked keypad and restores Compose bar',
+      (tester) async {
+        await pumpBlockedTerminalPage(tester, inputLineMode: true);
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+
+        await tester.tap(find.byKey(keyboardBarExitBlockedKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byType(TerminalComposeInputBar), findsOneWidget);
+        expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+        final field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.focusNode?.hasFocus ?? false, isFalse);
+      },
+    );
+
+    testWidgets(
+      'Compose disabled: tapping Standard keys hides blocked keypad and keeps Compose bar hidden',
+      (tester) async {
+        await pumpBlockedTerminalPage(tester, inputLineMode: false);
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+
+        await tester.tap(find.byKey(keyboardBarExitBlockedKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+        expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Compose enabled: tapping Show keyboard opens Compose bar and focuses it instead of raw terminal',
+      (tester) async {
+        await pumpBlockedTerminalPage(tester, inputLineMode: true);
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+
+        await tester.tap(find.byKey(keyboardBarShowKeyboardKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byType(TerminalComposeInputBar), findsOneWidget);
+
+        final composeField = tester.widget<TextField>(find.byType(TextField));
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(composeField.focusNode?.hasFocus, isTrue);
+        expect(vtView.focusNode?.hasFocus ?? false, isFalse);
+        expect(vtView.readOnly, isTrue);
+      },
+    );
+
+    testWidgets(
+      'Compose disabled: tapping Show keyboard focuses raw terminal and returns blocked keypad after soft keyboard dismisses',
+      (tester) async {
+        await pumpBlockedTerminalPage(tester, inputLineMode: false);
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+
+        await tester.tap(find.byKey(keyboardBarShowKeyboardKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+        final vtView = tester.widget<VtTerminalView>(
+          find.byType(VtTerminalView),
+        );
+        expect(vtView.focusNode?.hasFocus, isTrue);
+        expect(vtView.readOnly, isFalse);
+
+        // Soft keyboard rises -> blocked keypad hides while typing.
+        tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+        addTearDown(tester.view.resetViewInsets);
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+
+        // Soft keyboard dismisses while still blocked -> blocked keypad returns.
+        tester.view.viewInsets = FakeViewPadding.zero;
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'leaving blocked state or switching tabs resets restored Compose override so blocked keypad returns',
+      (tester) async {
+        final env = await pumpBlockedTerminalPage(
+          tester,
+          inputLineMode: true,
+          initialState: twoTabBlockedState(activeId: 'tab-2', tab1Blocked: true),
+        );
+        final session = env.workspace.activeSession!;
+
+        // 1. Dismiss blocked keypad on tab-2 -> Compose bar is restored.
+        await tester.tap(find.byKey(keyboardBarExitBlockedKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byType(TerminalComposeInputBar), findsOneWidget);
+
+        // 2. Switch to another blocked tab (tab-1) -> override resets and
+        // blocked keypad shows again.
+        await session.selectTab('tab-1');
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+
+        // 3. Dismiss blocked keypad on tab-1 -> Compose bar is restored.
+        await tester.tap(find.byKey(keyboardBarExitBlockedKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byType(TerminalComposeInputBar), findsOneWidget);
+
+        // 4. Tab-1 unblocks -> Compose bar stays visible; then tab-1 blocks
+        // again -> override was cleared so blocked keypad returns.
+        env.aux.state = twoTabBlockedState(activeId: 'tab-1');
+        session.refreshState();
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byType(TerminalComposeInputBar), findsOneWidget);
+
+        env.aux.state = twoTabBlockedState(
+          activeId: 'tab-1',
+          tab1Blocked: true,
+        );
+        session.refreshState();
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byType(TerminalComposeInputBar), findsNothing);
+      },
+    );
+  });
 }

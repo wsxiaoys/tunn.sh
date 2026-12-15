@@ -137,6 +137,7 @@ class TerminalPage extends StatefulWidget {
 class _TerminalPageState extends State<TerminalPage>
     with WidgetsBindingObserver {
   final _focusNode = FocusNode();
+  final _composeFocusNode = FocusNode();
   final _composeController = TextEditingController();
   final ScrollController _terminalScrollController = ScrollController();
   final ValueNotifier<int> _scrollToBottomSignal = ValueNotifier<int>(0);
@@ -328,6 +329,7 @@ class _TerminalPageState extends State<TerminalPage>
     _terminalScrollController.dispose();
     _tuiCommentsController.dispose();
     _composeController.dispose();
+    _composeFocusNode.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -439,6 +441,8 @@ class _TerminalPageState extends State<TerminalPage>
   void _syncWorkspace({bool notifyComments = true}) {
     final active = widget.workspace.activeSession;
     if (active == null) {
+      _allowInputLineWhileBlocked = false;
+      _blockedScopeKey = null;
       _dismissedWhileBlockedScopeKey = null;
       _dismissNextBlockedPill();
       _wasActiveTabBlocked = false;
@@ -505,6 +509,10 @@ class _TerminalPageState extends State<TerminalPage>
       _showPostUnblockPill();
     }
     final snapRequested = _takePendingSnapToBottom(active);
+    if (blocked && snapRequested && _allowInputLineWhileBlocked) {
+      _allowInputLineWhileBlocked = false;
+      _blockedScopeKey = null;
+    }
     final shouldDismissForBlocked =
         blocked &&
         (!wasBlocked ||
@@ -574,6 +582,58 @@ class _TerminalPageState extends State<TerminalPage>
       });
       unawaited(widget.themeController.setTerminalInputLineMode(true));
       _dismissKeyboard();
+    }
+  }
+
+  void _handleDismissBlockedKeypad() {
+    final active = widget.workspace.activeSession;
+    final blocked = active?.isActiveTabBlocked ?? false;
+    if (!blocked || active == null) {
+      return;
+    }
+    if (widget.themeController.terminalInputLineMode ||
+        _temporaryInputLineMode) {
+      setState(() {
+        _allowInputLineWhileBlocked = true;
+        _blockedScopeKey = TerminalComposeDraftBinder.scopeKeyOf(active);
+      });
+    }
+  }
+
+  void _handleShowBlockedKeyboard() {
+    final active = widget.workspace.activeSession;
+    if (widget.themeController.terminalInputLineMode ||
+        _temporaryInputLineMode) {
+      final blocked = active?.isActiveTabBlocked ?? false;
+      final targetScopeKey = active != null
+          ? TerminalComposeDraftBinder.scopeKeyOf(active)
+          : null;
+      if (blocked && active != null) {
+        setState(() {
+          _allowInputLineWhileBlocked = true;
+          _blockedScopeKey = targetScopeKey;
+        });
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final current = widget.workspace.activeSession;
+        if (!mounted ||
+            !_isTopRoute ||
+            !_effectiveInputLineMode(current) ||
+            (targetScopeKey != null &&
+                (current == null ||
+                    TerminalComposeDraftBinder.scopeKeyOf(current) !=
+                        targetScopeKey))) {
+          return;
+        }
+        if (_composeFocusNode.context != null &&
+            _composeFocusNode.canRequestFocus) {
+          _composeFocusNode.requestFocus();
+        }
+      });
+      return;
+    }
+    if (_focusNode.canRequestFocus) {
+      _focusNode.requestFocus();
     }
   }
 
@@ -780,6 +840,7 @@ class _TerminalPageState extends State<TerminalPage>
                                 scrollToBottomSignal: _scrollToBottomSignal,
                                 onScrollToBottom: _snapTerminalToBottom,
                                 composeController: _composeController,
+                                composeFocusNode: _composeFocusNode,
                                 inputLineActive: inputLineActive,
                                 keyboardUp: keyboardUp,
                                 keyboardInset: keyboardInset,
@@ -833,6 +894,10 @@ class _TerminalPageState extends State<TerminalPage>
                                 onOpenTabs: () =>
                                     unawaited(_openTabSelector(activeSession)),
                                 onDismissKeyboard: _dismissKeyboard,
+                                onDismissBlockedKeypad:
+                                    _handleDismissBlockedKeypad,
+                                onShowBlockedKeyboard:
+                                    _handleShowBlockedKeyboard,
                                 onUpload: () =>
                                     unawaited(_handleUploadTap(activeSession)),
                                 onUploadLongPress: () =>

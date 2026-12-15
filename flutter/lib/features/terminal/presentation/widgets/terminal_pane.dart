@@ -306,6 +306,7 @@ class _TerminalPaneState extends State<TerminalPane> {
             palette: style.palette,
             brightness: style.brightness,
             controller: input.composeController,
+            focusNode: input.composeFocusNode,
             onSend: callbacks.onComposeSend,
             onInsert: callbacks.onComposeInsert,
             modifiersArmed: () =>
@@ -326,6 +327,8 @@ class _TerminalPaneState extends State<TerminalPane> {
           keyboardUp: input.keyboardUp,
           onOpenTabs: callbacks.onOpenTabs,
           onDismissKeyboard: callbacks.onDismissKeyboard,
+          onDismissBlockedKeypad: callbacks.onDismissBlockedKeypad,
+          onShowBlockedKeyboard: callbacks.onShowBlockedKeyboard,
           onUpload: callbacks.onUpload,
           hasRecentScreenshot: input.hasRecentScreenshot,
           onUploadLongPress: callbacks.onUploadLongPress,

@@ -50,6 +50,7 @@ class TerminalComposeInputBar extends StatefulWidget {
     required this.onInsert,
     required this.modifiersArmed,
     required this.onModifierChord,
+    this.focusNode,
     this.onImageInserted,
     this.onLargeTextPasted,
     this.queuedCommentCount = 0,
@@ -63,6 +64,10 @@ class TerminalComposeInputBar extends StatefulWidget {
   /// Owned by the parent terminal page so the unsent draft survives Input line
   /// toggles and external path insertions can update the field directly.
   final TextEditingController controller;
+
+  /// Optional external focus node owned by the parent. When omitted, the bar
+  /// creates and disposes its own internal [FocusNode].
+  final FocusNode? focusNode;
 
   /// Submits [text] as a line: the caller appends Enter.
   final ValueChanged<String> onSend;
@@ -101,11 +106,14 @@ class TerminalComposeInputBar extends StatefulWidget {
 }
 
 class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
-  final _focusNode = FocusNode();
+  FocusNode? _ownedFocusNode;
+
+  FocusNode get _focusNode =>
+      widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
 
   @override
   void dispose() {
-    _focusNode.dispose();
+    _ownedFocusNode?.dispose();
     super.dispose();
   }
 

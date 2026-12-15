@@ -40,6 +40,7 @@ class TerminalPaneInput {
     required this.scrollToBottomSignal,
     required this.onScrollToBottom,
     required this.composeController,
+    this.composeFocusNode,
     required this.inputLineActive,
     required this.keyboardUp,
     this.keyboardInset = 0,
@@ -53,6 +54,7 @@ class TerminalPaneInput {
   final ValueListenable<int> scrollToBottomSignal;
   final VoidCallback onScrollToBottom;
   final TextEditingController composeController;
+  final FocusNode? composeFocusNode;
   final bool inputLineActive;
   final bool keyboardUp;
   final double keyboardInset;
@@ -71,6 +73,8 @@ class TerminalPaneCallbacks {
     required this.onComposeInsert,
     required this.onOpenTabs,
     required this.onDismissKeyboard,
+    this.onDismissBlockedKeypad,
+    this.onShowBlockedKeyboard,
     required this.onUpload,
     this.onClaimPlainTextFilePath,
     this.onInvalidateTapResolution,
@@ -91,6 +95,8 @@ class TerminalPaneCallbacks {
   final ValueChanged<String> onComposeInsert;
   final VoidCallback onOpenTabs;
   final VoidCallback onDismissKeyboard;
+  final VoidCallback? onDismissBlockedKeypad;
+  final VoidCallback? onShowBlockedKeyboard;
   final VoidCallback onUpload;
   final VoidCallback? onUploadLongPress;
   final TerminalComposeImageInsertedCallback? onComposeImageInserted;
