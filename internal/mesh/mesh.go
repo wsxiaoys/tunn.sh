@@ -85,6 +85,10 @@ type Node struct {
 	sess *yamux.Session
 	ctrl *proto.Conn
 
+	ctrlMu   sync.Mutex
+	welcomed bool
+	pending  []proto.Msg
+
 	bytesIn     atomic.Int64 // caller → node
 	bytesOut    atomic.Int64 // node → caller
 	streams     atomic.Int64 // live relayed connections
@@ -152,8 +156,37 @@ func (n *Node) Candidates() []proto.Candidate {
 // setCandidates replaces the node's candidates with the sanitized set c.
 func (n *Node) setCandidates(c []proto.Candidate) { n.cands.Store(&c) }
 
+// pushWelcome sends the initial TypeWelcome message and flushes any control
+// messages queued while the node was registered before its welcome went out.
+func (n *Node) pushWelcome(m proto.Msg) error {
+	n.ctrlMu.Lock()
+	defer n.ctrlMu.Unlock()
+	if err := n.ctrl.Send(m); err != nil {
+		return err
+	}
+	n.welcomed = true
+	for _, p := range n.pending {
+		_ = n.ctrl.Send(p)
+	}
+	n.pending = nil
+	return nil
+}
+
+// control sends a control message to the node, queuing it behind TypeWelcome
+// if the welcome has not yet been written.
+func (n *Node) control(m proto.Msg) {
+	n.ctrlMu.Lock()
+	if !n.welcomed {
+		n.pending = append(n.pending, m)
+		n.ctrlMu.Unlock()
+		return
+	}
+	n.ctrlMu.Unlock()
+	_ = n.ctrl.Send(m)
+}
+
 func (n *Node) kick(reason string) {
-	_ = n.ctrl.Send(proto.Msg{Type: proto.TypeError, Error: reason})
+	n.control(proto.Msg{Type: proto.TypeError, Error: reason})
 	// Give the message a moment to flush before tearing down the session.
 	time.AfterFunc(200*time.Millisecond, func() { _ = n.sess.Close() })
 }
@@ -303,7 +336,11 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))
-	if err := ctrl.Send(proto.Msg{
+	// Register before sending TypeWelcome so a node that has received its
+	// welcome is already reachable on this edge.
+	m.register(n)
+	defer m.unregister(n)
+	if err := n.pushWelcome(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
 		Room: room.ID, Name: nd.Name,
 		Build:          build,
@@ -314,8 +351,6 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	}); err != nil {
 		return err
 	}
-	m.register(n)
-	defer m.unregister(n)
 
 	// The control stream stays open: a node that goes away closes it, and a
 	// node's live "candidates" refresh updates its candidates — and, on

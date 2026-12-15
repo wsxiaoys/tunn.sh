@@ -201,6 +201,27 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 	gpu.ctrl.Recv()
 }
 
+func TestNodeResolvableOnWelcome(t *testing.T) {
+	t.Parallel()
+	hello := proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	}
+	for i := range 64 {
+		f := newFixture(t)
+		n := connectHello(t, f.m, f.gpu, hello)
+		if n.w.Type != proto.TypeWelcome {
+			t.Fatalf("iter %d: welcome type = %v, want %v", i, n.w.Type, proto.TypeWelcome)
+		}
+		if _, err := f.m.Resolve(f.admin, "gpu.tunn"); err != nil {
+			t.Fatalf("iter %d: Resolve immediately after welcome: %v", i, err)
+		}
+		_ = n.sess.Close()
+		<-n.done
+	}
+}
+
 func TestRefusals(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
