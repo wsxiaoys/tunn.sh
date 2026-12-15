@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -338,6 +339,21 @@ func TestPairingRateLimiter(t *testing.T) {
 	ctx := testCtx(t)
 	dev := newTestDevice(t)
 
+	dialRateLimited := func(ip string) {
+		t.Helper()
+		hdr := http.Header{
+			"Origin":    {testOrigin},
+			"X-Real-IP": {ip},
+		}
+		_, resp, err := websocket.Dial(ctx, f.url+relayproto.PathPair, &websocket.DialOptions{HTTPHeader: hdr})
+		if err == nil {
+			t.Fatalf("ip %q: expected HTTP 429, got upgraded WebSocket", ip)
+		}
+		if resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("ip %q: got resp %v (err %v), want status %d", ip, resp, err, http.StatusTooManyRequests)
+		}
+	}
+
 	// 10 pairing attempts per minute from one IP are allowed (each fails with CodePairing).
 	for i := range 10 {
 		c := dialAndHello(t, ctx, f, dev, helloOpts{token: "bad", clientIP: "198.51.100.1"})
@@ -347,9 +363,23 @@ func TestPairingRateLimiter(t *testing.T) {
 		}
 	}
 
-	// The 11th attempt from the same IP is rate-limited.
-	expectErrorCode(t, ctx, dialAndHello(t, ctx, f, dev, helloOpts{token: "bad", clientIP: "198.51.100.1"}), relayproto.CodeLimited)
+	// The 11th attempt from the same IP is rejected pre-upgrade with HTTP 429.
+	dialRateLimited("198.51.100.1")
 
 	// A different IP has its own bucket and is not limited.
 	expectErrorCode(t, ctx, dialAndHello(t, ctx, f, dev, helloOpts{token: "bad", clientIP: "198.51.100.2"}), relayproto.CodePairing)
+
+	// IPv6 addresses in the same /64 share a bucket.
+	for i := range 10 {
+		ip := fmt.Sprintf("2001:db8:abcd:1234::%x", i+1)
+		c := dialAndHello(t, ctx, f, dev, helloOpts{token: "bad", clientIP: ip})
+		m := readMsg(t, ctx, c)
+		if m.Type != relayproto.TypeError || m.Code != relayproto.CodePairing {
+			t.Fatalf("ipv6 attempt %d (%s): got %+v, want %q", i+1, ip, m, relayproto.CodePairing)
+		}
+	}
+	dialRateLimited("2001:db8:abcd:1234::ff")
+
+	// A different IPv6 /64 has its own bucket and is not limited.
+	expectErrorCode(t, ctx, dialAndHello(t, ctx, f, dev, helloOpts{token: "bad", clientIP: "2001:db8:abcd:1235::1"}), relayproto.CodePairing)
 }

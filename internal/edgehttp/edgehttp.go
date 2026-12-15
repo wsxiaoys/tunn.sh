@@ -295,9 +295,6 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	}
 
 	// Pairing: wait for the TUI.
-	if !s.limiter.allow(s.clientIP(r)) {
-		return store.LookupResult{}, &errSignIn{relayproto.CodeLimited, errors.New("too many pairing attempts; try again in a minute")}
-	}
 	fp := fingerprint(key)
 	claim := pair.Claim{Kind: pair.KindDevice, Key: key, Fingerprint: fp, Label: cleanLabel(hello.Label)}
 	roomID, _, err := s.cfg.Pair.Claim(ctx, hello.Token, claim, func(string) {
@@ -370,6 +367,10 @@ func signInFailure(ctx context.Context, c *websocket.Conn, err error) {
 // ── pairing socket ──────────────────────────────────────────────────────────
 
 func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
+	if !s.limiter.allow(s.clientIP(r)) {
+		http.Error(w, "too many pairing attempts; try again in a minute", http.StatusTooManyRequests)
+		return
+	}
 	c, origin, ok := s.accept(w, r)
 	if !ok {
 		return

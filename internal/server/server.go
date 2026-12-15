@@ -397,7 +397,13 @@ func New(cfg Config) (*Server, error) {
 			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
 			HandleSSH: s.HandleConn, AppUpstream: appUpstream,
 			Installer: httpInstaller{pub: s.Public, clients: s.clients}})
-		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
+		s.Web = &http.Server{
+			Addr:              cfg.WebAddr,
+			Handler:           rel.Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    64 << 10,
+		}
 	}
 	// The optional STUN server for the direct (rung 2) path. It binds here, at
 	// startup, so a bad address (a taken port, a bad --stun-addr) fails the
