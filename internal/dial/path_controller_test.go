@@ -291,3 +291,55 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPathControllerFallbackAndRedialClearStaleDwell(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0)
+	holdFn := func(streak int) time.Duration { return 30 * time.Second }
+
+	// Case 1: commitSwap(direct) -> streak-1 commitHedgeFallback within < 5s
+	// must clear tierChangedAt so kickUpgrade() is not stalled by the dead path's dwell.
+	var pc pathController
+	pc.commitSwap(&winner{kind: "direct-wan", rtt: 30 * time.Millisecond}, now)
+	if rem := pc.dwellRemaining(DefaultMinDwell, now.Add(time.Second)); rem <= 0 {
+		t.Fatalf("expected active dwell after commitSwap, got %s", rem)
+	}
+	_, hold := pc.commitHedgeFallback(&winner{kind: "relay"}, now.Add(time.Second), 30*time.Second, holdFn)
+	if hold != 0 {
+		t.Fatalf("streak-1 hedge hold = %s, want 0", hold)
+	}
+	if rem := pc.dwellRemaining(DefaultMinDwell, now.Add(time.Second)); rem != 0 {
+		t.Fatalf("dwellRemaining after streak-1 hedge fallback = %s, want 0", rem)
+	}
+
+	// Case 2: commitSwap(peer-relay) -> commitHedgeFallback within < 5s also clears dwell.
+	var pc2 pathController
+	pc2.commitSwap(&winner{kind: "peer-relay", rtt: 50 * time.Millisecond}, now)
+	_, hold2 := pc2.commitHedgeFallback(&winner{kind: "relay"}, now.Add(time.Second), 30*time.Second, holdFn)
+	if hold2 != 0 {
+		t.Fatalf("peer-relay hedge hold = %s, want 0", hold2)
+	}
+	if rem := pc2.dwellRemaining(DefaultMinDwell, now.Add(time.Second)); rem != 0 {
+		t.Fatalf("dwellRemaining after peer-relay hedge fallback = %s, want 0", rem)
+	}
+
+	// Case 3: commitSwap(direct) -> commitRedial(relay) within < 5s clears dwell,
+	// whereas commitRedial(direct) anchors a fresh dwell and clears directDegraded.
+	var pc3 pathController
+	pc3.commitSwap(&winner{kind: "direct-wan", rtt: 30 * time.Millisecond}, now)
+	pc3.commitRedial(&winner{kind: "relay"}, true, now.Add(time.Second))
+	if pc3.currentTier() != pathRelay || pc3.currentRouteKind() != "relay" {
+		t.Fatalf("after commitRedial(relay): tier=%s kind=%s", pc3.currentTier(), pc3.currentRouteKind())
+	}
+	if rem := pc3.dwellRemaining(DefaultMinDwell, now.Add(time.Second)); rem != 0 {
+		t.Fatalf("dwellRemaining after commitRedial(relay) = %s, want 0", rem)
+	}
+	pc3.markDirectDegraded(directDegradeInfo{rtt: 400 * time.Millisecond}, now.Add(time.Second))
+	pc3.commitRedial(&winner{kind: "direct-wan", rtt: 30 * time.Millisecond}, true, now.Add(2*time.Second))
+	if _, deg := pc3.directDegradedState(); deg {
+		t.Fatal("commitRedial(direct) must clear directDegraded")
+	}
+	if rem := pc3.dwellRemaining(DefaultMinDwell, now.Add(3*time.Second)); rem != 4*time.Second {
+		t.Fatalf("dwellRemaining after commitRedial(direct) = %s, want 4s", rem)
+	}
+}

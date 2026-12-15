@@ -674,11 +674,44 @@ func (pc *pathController) commitHedgeFallback(w *winner, now time.Time, cooldown
 	}
 	if wasDirect {
 		hold = pc.recordHedgeFallbackLocked(directSince, now, cooldown, holdFn)
-		if hold > 0 {
-			pc.tierChangedAt = now
-		}
+	}
+	if hold > 0 {
+		pc.tierChangedAt = now
+	} else {
+		pc.tierChangedAt = time.Time{}
 	}
 	return toPublish, hold
+}
+
+// commitRedial atomically updates path tier, route kind (and optionally parks
+// the route), degraded state, and dwell anchor after a resume redial lands on w.
+// Falling back to relay/peer-relay clears tierChangedAt so kickUpgrade() can
+// re-probe immediately without being stalled by the dead path's minDwell.
+func (pc *pathController) commitRedial(w *winner, park bool, now time.Time) {
+	if w == nil {
+		return
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	newTier := tierForKind(w.kind)
+	pc.tier = newTier
+	pc.routeKind = w.kind
+	if park {
+		pc.parkedRoute = w
+	}
+	pc.upgradeFailStreak = 0
+	pc.clearTierCooldownLocked(newTier)
+	if newTier == pathDirect {
+		pc.directDegraded = false
+		pc.degradedAt = time.Time{}
+		pc.degradedRTT = 0
+		pc.degradedLoss = false
+		pc.tierChangedAt = now
+		pc.lastDirectAt = now
+	} else {
+		pc.tierChangedAt = time.Time{}
+		pc.lastDirectAt = time.Time{}
+	}
 }
 
 func (pc *pathController) recordUpgradeResult(candTier pathTier, outcome pathOutcome, now time.Time, backoffFn func(idx int) time.Duration) time.Duration {

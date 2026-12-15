@@ -25,7 +25,7 @@ import (
 
 // TestAcceptUpgradePolicy pins the unified speed-selection comparator when
 // upgrading from pathRelay: direct and peer-relay paths carry fixed additive
-// tier bonuses (-40ms and -15ms) and must clear HysteresisMinGain (25ms) +
+// tier bonuses (-75ms and -15ms) and must clear HysteresisMinGain (25ms) +
 // 20% relative gain (never admitting paths >= DirectDegradeHardRTT over a
 // healthy relay). With no live sample, strict tier upgrades below the hard
 // RTT ceiling are accepted.
