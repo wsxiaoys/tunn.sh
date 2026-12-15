@@ -75,9 +75,8 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, dev store.Devi
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
 	}
-	reg, ok := s.Mesh.Store.(store.PushRegistry)
+	reg, ok := s.pushRegistry(sess)
 	if !ok {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
 		return 1
 	}
 	fp := dev.Fingerprint()
@@ -117,9 +116,8 @@ func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, dev store.De
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
 	}
-	reg, ok := s.Mesh.Store.(store.PushRegistry)
+	reg, ok := s.pushRegistry(sess)
 	if !ok {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
 		return 1
 	}
 	fp := dev.Fingerprint()
@@ -133,129 +131,148 @@ func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, dev store.De
 	return 0
 }
 
-func (s *Server) cmdPushLive(sess ssh.Session, roomID string, dev store.Device, args []string) int {
-	fs := flag.NewFlagSet("push live", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var (
-		enabledStr       string
-		armedStr         string
-		platform         string
-		env              string
-		rawStartToken    string
-		rawUpdateToken   string
-		clearUpdateToken bool
-	)
-	fs.StringVar(&enabledStr, "enabled", "", "")
-	fs.StringVar(&armedStr, "armed", "", "")
-	fs.StringVar(&platform, "platform", "", "")
-	fs.StringVar(&env, "env", "", "")
-	fs.StringVar(&rawStartToken, "start-token", "", "")
-	fs.StringVar(&rawUpdateToken, "update-token", "", "")
-	fs.BoolVar(&clearUpdateToken, "clear-update-token", false, "")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintln(sess.Stderr(), pushUsage)
-		return 2
-	}
-
-	var enabled bool
-	switch enabledStr {
-	case "true":
-		enabled = true
-	case "false":
-		enabled = false
-	default:
-		fmt.Fprintln(sess.Stderr(), pushUsage)
-		return 2
-	}
-	var armed, armedSet bool
-	switch armedStr {
-	case "":
-	case "true":
-		armed, armedSet = true, true
-	case "false":
-		armed, armedSet = false, true
-	default:
-		fmt.Fprintln(sess.Stderr(), pushUsage)
-		return 2
-	}
-	if platform != "" && !pushPlatforms[platform] {
-		fmt.Fprintln(sess.Stderr(), pushUsage)
-		return 2
-	}
-	if env != "" && !pushEnvs[env] {
-		fmt.Fprintln(sess.Stderr(), pushUsage)
-		return 2
-	}
-
-	fp := dev.Fingerprint()
-
-	if !enabled {
-		if rawStartToken != "" || rawUpdateToken != "" || clearUpdateToken || armedSet {
-			fmt.Fprintln(sess.Stderr(), pushUsage)
-			return 2
-		}
-		reg, ok := s.Mesh.Store.(store.PushRegistry)
-		if !ok {
-			fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
-			return 1
-		}
-		cur, found, err := reg.GetPushEndpoint(fp)
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
-		if !found {
-			if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
-				_ = claimer.ReleaseLiveStart(fp)
-			}
-			return 0
-		}
-		cur.LiveEnabled = false
-		cur.PushToStartArmed = false
-		cur.LiveStartToken = ""
-		cur.LiveUpdateToken = ""
-		cur.UpdatedAt = time.Now().UTC()
-		if err := reg.PutPushEndpoint(cur); err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
-		if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
-			_ = claimer.ReleaseLiveStart(fp)
-		}
-		s.LivePush.ClearSubscriber(roomID, fp)
-		s.Mesh.NotifyLiveChanged(roomID, fp)
-		s.Mesh.SyncKeys(roomID)
-		return 0
-	}
-
-	if clearUpdateToken && rawUpdateToken != "" {
-		fmt.Fprintln(sess.Stderr(), pushUsage)
-		return 2
-	}
-	var startToken, updateToken string
-	if rawStartToken != "" {
-		var ok bool
-		startToken, ok = normalizeLiveHexToken(rawStartToken)
-		if !ok {
-			fmt.Fprintln(sess.Stderr(), pushUsage)
-			return 2
-		}
-	}
-	if rawUpdateToken != "" {
-		var ok bool
-		updateToken, ok = normalizeLiveHexToken(rawUpdateToken)
-		if !ok {
-			fmt.Fprintln(sess.Stderr(), pushUsage)
-			return 2
-		}
-	}
-
+func (s *Server) pushRegistry(sess ssh.Session) (store.PushRegistry, bool) {
 	reg, ok := s.Mesh.Store.(store.PushRegistry)
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
-		return 1
+		return nil, false
+	}
+	return reg, true
+}
+
+func (s *Server) releaseLiveStart(fp string) {
+	if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
+		_ = claimer.ReleaseLiveStart(fp)
+	}
+}
+
+type pushLiveArgs struct {
+	enabled          bool
+	armed            bool
+	armedSet         bool
+	platform         string
+	env              string
+	startToken       string
+	updateToken      string
+	clearUpdateToken bool
+}
+
+func parsePushLiveArgs(args []string) (pushLiveArgs, bool) {
+	fs := flag.NewFlagSet("push live", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var (
+		enabledStr     string
+		armedStr       string
+		rawStartToken  string
+		rawUpdateToken string
+		opts           pushLiveArgs
+	)
+	fs.StringVar(&enabledStr, "enabled", "", "")
+	fs.StringVar(&armedStr, "armed", "", "")
+	fs.StringVar(&opts.platform, "platform", "", "")
+	fs.StringVar(&opts.env, "env", "", "")
+	fs.StringVar(&rawStartToken, "start-token", "", "")
+	fs.StringVar(&rawUpdateToken, "update-token", "", "")
+	fs.BoolVar(&opts.clearUpdateToken, "clear-update-token", false, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		return pushLiveArgs{}, false
 	}
 
+	switch enabledStr {
+	case "true":
+		opts.enabled = true
+	case "false":
+		opts.enabled = false
+	default:
+		return pushLiveArgs{}, false
+	}
+	switch armedStr {
+	case "":
+	case "true":
+		opts.armed, opts.armedSet = true, true
+	case "false":
+		opts.armed, opts.armedSet = false, true
+	default:
+		return pushLiveArgs{}, false
+	}
+	if opts.platform != "" && !pushPlatforms[opts.platform] {
+		return pushLiveArgs{}, false
+	}
+	if opts.env != "" && !pushEnvs[opts.env] {
+		return pushLiveArgs{}, false
+	}
+
+	if !opts.enabled {
+		if rawStartToken != "" || rawUpdateToken != "" || opts.clearUpdateToken || opts.armedSet {
+			return pushLiveArgs{}, false
+		}
+		return opts, true
+	}
+
+	if opts.clearUpdateToken && rawUpdateToken != "" {
+		return pushLiveArgs{}, false
+	}
+	if rawStartToken != "" {
+		tok, ok := normalizeLiveHexToken(rawStartToken)
+		if !ok {
+			return pushLiveArgs{}, false
+		}
+		opts.startToken = tok
+	}
+	if rawUpdateToken != "" {
+		tok, ok := normalizeLiveHexToken(rawUpdateToken)
+		if !ok {
+			return pushLiveArgs{}, false
+		}
+		opts.updateToken = tok
+	}
+	return opts, true
+}
+
+func (s *Server) cmdPushLive(sess ssh.Session, roomID string, dev store.Device, args []string) int {
+	opts, ok := parsePushLiveArgs(args)
+	if !ok {
+		fmt.Fprintln(sess.Stderr(), pushUsage)
+		return 2
+	}
+	reg, ok := s.pushRegistry(sess)
+	if !ok {
+		return 1
+	}
+	fp := dev.Fingerprint()
+	if !opts.enabled {
+		return s.disablePushLive(sess, reg, roomID, fp)
+	}
+	return s.enablePushLive(sess, reg, roomID, fp, opts)
+}
+
+func (s *Server) disablePushLive(sess ssh.Session, reg store.PushRegistry, roomID, fp string) int {
+	cur, found, err := reg.GetPushEndpoint(fp)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
+	}
+	if !found {
+		s.releaseLiveStart(fp)
+		return 0
+	}
+	cur.LiveEnabled = false
+	cur.PushToStartArmed = false
+	cur.LiveStartToken = ""
+	cur.LiveUpdateToken = ""
+	cur.UpdatedAt = time.Now().UTC()
+	if err := reg.PutPushEndpoint(cur); err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
+	}
+	s.releaseLiveStart(fp)
+	s.LivePush.ClearSubscriber(roomID, fp)
+	s.Mesh.NotifyLiveChanged(roomID, fp)
+	s.Mesh.SyncKeys(roomID)
+	return 0
+}
+
+func (s *Server) enablePushLive(sess ssh.Session, reg store.PushRegistry, roomID, fp string, opts pushLiveArgs) int {
 	cur, found, err := reg.GetPushEndpoint(fp)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
@@ -263,25 +280,25 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, dev store.Device, 
 	}
 	prevStartToken := ""
 	if !found {
-		if platform == "" || env == "" {
+		if opts.platform == "" || opts.env == "" {
 			fmt.Fprintln(sess.Stderr(), pushUsage)
 			return 2
 		}
 		cur = store.PushEndpoint{
 			FP:       fp,
 			RoomID:   roomID,
-			Platform: platform,
-			Env:      env,
+			Platform: opts.platform,
+			Env:      opts.env,
 		}
 	} else {
 		prevStartToken = cur.LiveStartToken
 		cur.FP = fp
 		cur.RoomID = roomID
-		if platform != "" {
-			cur.Platform = platform
+		if opts.platform != "" {
+			cur.Platform = opts.platform
 		}
-		if env != "" {
-			cur.Env = env
+		if opts.env != "" {
+			cur.Env = opts.env
 		}
 		if !pushPlatforms[cur.Platform] || !pushEnvs[cur.Env] {
 			fmt.Fprintln(sess.Stderr(), pushUsage)
@@ -289,26 +306,9 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, dev store.Device, 
 		}
 	}
 
-	if cur.Platform == "android" {
-		if startToken != "" || updateToken != "" || clearUpdateToken || armedSet {
-			fmt.Fprintln(sess.Stderr(), pushUsage)
-			return 2
-		}
-		cur.PushToStartArmed = false
-		cur.LiveStartToken = ""
-		cur.LiveUpdateToken = ""
-	} else {
-		if armedSet {
-			cur.PushToStartArmed = armed
-		}
-		if startToken != "" {
-			cur.LiveStartToken = startToken
-		}
-		if clearUpdateToken {
-			cur.LiveUpdateToken = ""
-		} else if updateToken != "" {
-			cur.LiveUpdateToken = updateToken
-		}
+	if !applyPushLiveOptions(&cur, opts) {
+		fmt.Fprintln(sess.Stderr(), pushUsage)
+		return 2
 	}
 
 	cur.LiveEnabled = true
@@ -317,20 +317,40 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, dev store.Device, 
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	if clearUpdateToken {
-		if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
-			_ = claimer.ReleaseLiveStart(fp)
-		}
+	if opts.clearUpdateToken {
+		s.releaseLiveStart(fp)
 		s.LivePush.ClearSubscriber(roomID, fp)
 		s.Mesh.NotifyLiveChanged(roomID, fp)
-	} else if startToken != "" && startToken != prevStartToken {
-		if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
-			_ = claimer.ReleaseLiveStart(fp)
-		}
+	} else if opts.startToken != "" && opts.startToken != prevStartToken {
+		s.releaseLiveStart(fp)
 	}
 	s.Mesh.SyncKeys(roomID)
 	s.LivePush.Schedule(roomID)
 	return 0
+}
+
+func applyPushLiveOptions(ep *store.PushEndpoint, opts pushLiveArgs) bool {
+	if ep.Platform == "android" {
+		if opts.startToken != "" || opts.updateToken != "" || opts.clearUpdateToken || opts.armedSet {
+			return false
+		}
+		ep.PushToStartArmed = false
+		ep.LiveStartToken = ""
+		ep.LiveUpdateToken = ""
+		return true
+	}
+	if opts.armedSet {
+		ep.PushToStartArmed = opts.armed
+	}
+	if opts.startToken != "" {
+		ep.LiveStartToken = opts.startToken
+	}
+	if opts.clearUpdateToken {
+		ep.LiveUpdateToken = ""
+	} else if opts.updateToken != "" {
+		ep.LiveUpdateToken = opts.updateToken
+	}
+	return true
 }
 
 func normalizeLiveHexToken(raw string) (string, bool) {
