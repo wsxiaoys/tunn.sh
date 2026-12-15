@@ -119,7 +119,7 @@ Future<
 _pumpUploadPage(
   WidgetTester tester, {
   SftpRepository? sftpRepository,
-  Future<List<SftpUploadFile>> Function()? uploadFilePicker,
+  TerminalUploadFilePicker? uploadFilePicker,
   Stream<void>? screenshotEvents,
   Future<Uint8List?> Function()? captureScreenshotOverride,
   Duration recentScreenshotTtl = const Duration(seconds: 30),
@@ -475,7 +475,7 @@ void main() {
   group('Terminal upload flow', () {
     Future<void> tapUploadKeycap(WidgetTester tester) async {
       await tester.scrollUntilVisible(
-        find.byIcon(Icons.upload_file_rounded),
+        find.byIcon(Icons.add_photo_alternate_rounded),
         80,
         scrollable: find
             .descendant(
@@ -484,7 +484,26 @@ void main() {
             )
             .first,
       );
-      await tester.tap(find.byIcon(Icons.upload_file_rounded));
+      await tester.tap(find.byIcon(Icons.add_photo_alternate_rounded));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+    }
+
+    Future<void> longPressUploadKeycap(WidgetTester tester) async {
+      final uploadIcon = find.byIcon(Icons.add_photo_alternate_rounded);
+      await tester.scrollUntilVisible(
+        uploadIcon,
+        80,
+        scrollable: find
+            .descendant(
+              of: find.byType(TerminalKeyboardBar),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      final gesture = await tester.startGesture(tester.getCenter(uploadIcon));
+      await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+      await gesture.up();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
     }
@@ -494,14 +513,17 @@ void main() {
       (tester) async {
         const names = ['first shot.png', 'my shot.png', 'second.png'];
         var pickCount = 0;
+        final pickedSources = <TerminalUploadSource>[];
         final env = await _pumpUploadPage(
           tester,
-          uploadFilePicker: () async => [
-            _file(names[pickCount++], samplePng),
-          ],
+          uploadFilePicker: (source) async {
+            pickedSources.add(source);
+            return [_file(names[pickCount++], samplePng)];
+          },
         );
 
         await tapUploadKeycap(tester);
+        expect(pickedSources, [TerminalUploadSource.image]);
 
         // Single image skips the pending sheet and opens markup directly.
         await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
@@ -586,7 +608,7 @@ void main() {
       (tester) async {
         final env = await _pumpUploadPage(
           tester,
-          uploadFilePicker: () async => [_file('my shot.png', samplePng)],
+          uploadFilePicker: (_) async => [_file('my shot.png', samplePng)],
         );
 
         // Hide the Input line to enter direct keyboard mode.
@@ -626,7 +648,7 @@ void main() {
       (tester) async {
         final env = await _pumpUploadPage(
           tester,
-          uploadFilePicker: () async => [
+          uploadFilePicker: (_) async => [
             _file('shot-1.png', samplePng),
             _file('shot-2.png', samplePng),
             _file('shot-3.png', samplePng),
@@ -667,7 +689,7 @@ void main() {
       final env = await _pumpUploadPage(
         tester,
         sftpRepository: ThrowingSftpRepository(),
-        uploadFilePicker: () async => [
+        uploadFilePicker: (_) async => [
           _file('a.txt', [1]),
         ],
       );
@@ -699,7 +721,7 @@ void main() {
         final env = await _pumpUploadPage(
           tester,
           sftpRepository: FakeSftpRepository(sftpSession),
-          uploadFilePicker: () async => [
+          uploadFilePicker: (_) async => [
             _file('first.png', [1]),
             _file('second.png', [2]),
           ],
@@ -746,7 +768,7 @@ void main() {
       final env = await _pumpUploadPage(
         tester,
         sftpRepository: _GatedSftpRepository(connect.future),
-        uploadFilePicker: () async => [
+        uploadFilePicker: (_) async => [
           _file('a.txt', [1]),
         ],
       );
@@ -776,6 +798,48 @@ void main() {
 
       await tester.pump(const Duration(milliseconds: 300));
     });
+
+    testWidgets(
+      'long-press on normal upload keycap requests local file picker, uploads non-image directly, and inserts quoted path',
+      (tester) async {
+        final pickedSources = <TerminalUploadSource>[];
+        final env = await _pumpUploadPage(
+          tester,
+          uploadFilePicker: (source) async {
+            pickedSources.add(source);
+            return [
+              _file('report draft.pdf', [10, 20, 30, 40]),
+            ];
+          },
+        );
+
+        await longPressUploadKeycap(tester);
+        await pumpUntilCondition(
+          tester,
+          () => env.sftpSession.writtenFiles.isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        expect(pickedSources, [TerminalUploadSource.file]);
+        expect(find.byKey(const ValueKey('markup-canvas')), findsNothing);
+        expect(find.byType(TerminalUploadSheet), findsNothing);
+        expect(
+          env.sftpSession.writtenFiles.keys.single,
+          endsWith('/report draft.pdf'),
+        );
+        final field = tester.widget<TextField>(find.byType(TextField));
+        expect(
+          field.controller!.text,
+          matches(
+            RegExp(
+              r"^~/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/'report draft\.pdf' $",
+            ),
+          ),
+        );
+
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
   });
 
   group('TerminalUploadSheet bottom safe area', () {
@@ -832,7 +896,7 @@ void main() {
   group('Screenshot-aware upload button in TerminalPage', () {
     Future<void> scrollUploadKeyVisible(WidgetTester tester) async {
       await tester.scrollUntilVisible(
-        find.byIcon(Icons.upload_file_rounded),
+        find.byIcon(Icons.add_photo_alternate_rounded),
         80,
         scrollable: find
             .descendant(
@@ -862,7 +926,10 @@ void main() {
           find.byKey(const ValueKey('terminal-upload-screenshot-ready')),
           findsNothing,
         );
-        expect(find.byTooltip('Upload image'), findsOneWidget);
+        expect(
+          find.byTooltip('Upload photo · Hold for files'),
+          findsOneWidget,
+        );
 
         // Emit screenshot -> keycap becomes screenshot-aware.
         screenshotEvents.add(null);
@@ -874,7 +941,9 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.byTooltip('Markup & upload recent screenshot'),
+          find.byTooltip(
+            'Markup & upload recent screenshot · Hold for files',
+          ),
           findsOneWidget,
         );
 
@@ -925,18 +994,18 @@ void main() {
     );
 
     testWidgets(
-      'long-press on screenshot-ready upload keycap opens normal photo picker',
+      'long-press on screenshot-ready upload keycap requests local file picker',
       (tester) async {
         final screenshotEvents = StreamController<void>.broadcast();
         addTearDown(screenshotEvents.close);
 
-        var pickerCalls = 0;
+        final pickedSources = <TerminalUploadSource>[];
         await _pumpUploadPage(
           tester,
           screenshotEvents: screenshotEvents.stream,
           captureScreenshotOverride: () async => samplePng,
-          uploadFilePicker: () async {
-            pickerCalls += 1;
+          uploadFilePicker: (source) async {
+            pickedSources.add(source);
             return [_file('picked.png', samplePng)];
           },
         );
@@ -951,15 +1020,64 @@ void main() {
         );
         expect(keycap, findsOneWidget);
 
-        // Long-press past kLongPressTimeout opens the file picker, and the
-        // picked image goes straight into the markup editor (no pending sheet).
+        // Long-press past kLongPressTimeout requests the local file picker,
+        // and a single picked image goes straight into the markup editor.
         final gesture = await tester.startGesture(tester.getCenter(keycap));
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
         await gesture.up();
         await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
 
-        expect(pickerCalls, 1);
+        expect(pickedSources, [TerminalUploadSource.file]);
         expect(find.byType(TerminalUploadSheet), findsNothing);
+        expect(find.byKey(const ValueKey('markup-canvas')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('markup-cancel')));
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
+
+    testWidgets(
+      'tapping markup-pick-other from screenshot-ready markup requests image picker',
+      (tester) async {
+        final screenshotEvents = StreamController<void>.broadcast();
+        addTearDown(screenshotEvents.close);
+
+        final pickedSources = <TerminalUploadSource>[];
+        await _pumpUploadPage(
+          tester,
+          screenshotEvents: screenshotEvents.stream,
+          captureScreenshotOverride: () async => samplePng,
+          uploadFilePicker: (source) async {
+            pickedSources.add(source);
+            return [_file('other.png', samplePng)];
+          },
+        );
+        await scrollUploadKeyVisible(tester);
+
+        screenshotEvents.add(null);
+        await tester.pump();
+        await tester.pump();
+
+        await tester.tap(
+          find.byKey(const ValueKey('terminal-upload-screenshot-ready')),
+        );
+        await pumpUntilFound(
+          tester,
+          find.byKey(const ValueKey('markup-canvas')),
+        );
+        expect(find.byKey(const ValueKey('markup-pick-other')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('markup-pick-other')));
+        await pumpUntilCondition(tester, () => pickedSources.isNotEmpty);
+        expect(pickedSources, [TerminalUploadSource.image]);
+
+        await pumpUntilCondition(
+          tester,
+          () => find.byType(CircularProgressIndicator).evaluate().isEmpty,
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('markup-pick-other')), findsNothing);
         expect(find.byKey(const ValueKey('markup-canvas')), findsOneWidget);
 
         await tester.tap(find.byKey(const ValueKey('markup-cancel')));
