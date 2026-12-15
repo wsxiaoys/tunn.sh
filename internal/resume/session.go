@@ -899,23 +899,28 @@ func (s *session) effectiveProbeTimeout() time.Duration {
 
 // effectiveHedgeDelay returns the delay before ProbeNow starts a speculative
 // parallel dial, adapted upward to at least 1.5× measured RTT so a healthy
-// high-RTT link's PONG returns before hedging triggers. Returns 0 when hedging
-// is disabled (HedgeDelay <= 0 or effective delay >= probeTimeout).
+// high-RTT link's PONG returns before hedging triggers, and capped at
+// probeTimeout/2 so hedging still has enough time to complete before
+// probeTimeout severs the link. Returns 0 when hedging is disabled
+// (HedgeDelay <= 0 or base HedgeDelay >= probeTimeout).
 func (s *session) effectiveHedgeDelay(probeTimeout time.Duration) time.Duration {
 	d := s.cfg.HedgeDelay
-	if d <= 0 {
+	if d <= 0 || d >= probeTimeout {
 		return 0
 	}
 	s.mu.Lock()
 	rtt, haveRTT := s.rtt, s.haveRTT
 	s.mu.Unlock()
 	if haveRTT && rtt > 0 {
-		if rttBound := rtt + rtt/2; rttBound > d {
-			d = rttBound
+		if maxDelay := probeTimeout / 2; maxDelay > d {
+			if rttBound := rtt + rtt/2; rttBound > d {
+				if rttBound > maxDelay {
+					d = maxDelay
+				} else {
+					d = rttBound
+				}
+			}
 		}
-	}
-	if d >= probeTimeout {
-		return 0
 	}
 	return d
 }

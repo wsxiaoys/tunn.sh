@@ -928,8 +928,13 @@ func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEnt
 		cache.putEntry(key, natCacheEntry{Class: natCacheSplit, NoHairpin: noHairpin})
 	case stun.NATSymmetric:
 		cache.putEntry(key, natCacheEntry{Class: natCacheSymmetric, NoHairpin: noHairpin})
-	case stun.NATUDPBlocked, stun.NATStunTimeout:
+	case stun.NATUDPBlocked:
 		cache.putEntry(key, natCacheEntry{Class: natCacheBlocked, NoHairpin: noHairpin})
+	case stun.NATStunTimeout:
+		// Transient STUN timeout (e.g. during an interface roam): do not cache
+		// as natCacheBlocked (which would lock out IPv4 STUN for 60s), and
+		// leave any existing non-blocked entry intact.
+		return
 	case stun.NATUnknown:
 		if hit && cached.Class == natCacheCone {
 			cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})

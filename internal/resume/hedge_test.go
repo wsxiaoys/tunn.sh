@@ -253,10 +253,16 @@ func TestEffectiveHedgeDelayAdaptsToRTT(t *testing.T) {
 	if got := s.effectiveHedgeDelay(2 * time.Second); got != 750*time.Millisecond {
 		t.Fatalf("500ms RTT: got %s, want 750ms", got)
 	}
-	// Very high RTT (1500ms -> 1.5x = 2250ms >= 2s probeTimeout): disables hedging.
+	// Very high RTT (1500ms -> 1.5x = 2250ms): capped at probeTimeout/2 (1s)
+	// so hedging still starts early enough to finish before probeTimeout severs
+	// the link.
 	s.setRTT(1500*time.Millisecond, false)
-	if got := s.effectiveHedgeDelay(2 * time.Second); got != 0 {
-		t.Fatalf("1500ms RTT with 2s probeTimeout: got %s, want 0", got)
+	if got := s.effectiveHedgeDelay(2 * time.Second); got != time.Second {
+		t.Fatalf("1500ms RTT with 2s probeTimeout: got %s, want 1s (probeTimeout/2 cap)", got)
+	}
+	// Base HedgeDelay >= probeTimeout disables hedging.
+	if got := s.effectiveHedgeDelay(400 * time.Millisecond); got != 0 {
+		t.Fatalf("base HedgeDelay == probeTimeout: got %s, want 0", got)
 	}
 }
 
@@ -581,7 +587,7 @@ func TestStartHedgedDialAtomicWithDetach(t *testing.T) {
 		h.cl.s.detach(gen)
 		h.cl.startHedgedDial(gen, start, recvSeq, time.Second)
 
-		if hd := h.cl.activeHedgedDial(); hd != nil {
+		if hd, _ := h.cl.activeHedgedDial(); hd != nil {
 			t.Fatal("activeHedgedDial is non-nil after detached startHedgedDial")
 		}
 		if got := hedgeCalls.Load(); got != 0 {
@@ -752,9 +758,12 @@ func TestHedgeDialTimeoutBoundsReconnect(t *testing.T) {
 		}
 
 		elapsed := rStart.Sub(hStart)
-		if elapsed > hedgeDialTimeout+50*time.Millisecond || elapsed >= 4*time.Second {
-			t.Fatalf("elapsed from hedge start to Run reconnect dial = %s, want <= %s and < 4s",
-				elapsed, hedgeDialTimeout+50*time.Millisecond)
+		// Run aborts the stuck hedge after hedgeHandoffWait post-detach (well
+		// below hedgeDialTimeout).
+		maxWant := cfg.ProbeTimeout - cfg.HedgeDelay + cfg.Backoff[0] + hedgeHandoffWait + 100*time.Millisecond
+		if elapsed > maxWant || elapsed > hedgeDialTimeout {
+			t.Fatalf("elapsed from hedge start to Run reconnect dial = %s, want <= %s",
+				elapsed, maxWant)
 		}
 
 		var hErr error
@@ -763,11 +772,244 @@ func TestHedgeDialTimeoutBoundsReconnect(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("HedgeDial did not report its context error")
 		}
-		if !errors.Is(hErr, context.DeadlineExceeded) {
-			t.Fatalf("HedgeDial hctx.Err() = %v, want context.DeadlineExceeded", hErr)
+		if !errors.Is(hErr, context.Canceled) && !errors.Is(hErr, context.DeadlineExceeded) {
+			t.Fatalf("HedgeDial hctx.Err() = %v, want Canceled or DeadlineExceeded", hErr)
 		}
 
 		unblockPong()
 		h.close()
 	})
+}
+
+// TestProbeNowRoamCancelsFailingHedgeAndRetries verifies that when a second
+// ProbeNow arrives (e.g. a new iface roam) while an earlier HedgeDial is stuck
+// failing on the old network, the old HedgeDial's context is cancelled and a
+// fresh HedgeDial is started and can complete the live swap.
+func TestProbeNowRoamCancelsFailingHedgeAndRetries(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+
+		var (
+			pongSeen        = make(chan struct{})
+			releasePong     = make(chan struct{})
+			releaseOnce     sync.Once
+			hedge1Started   = make(chan struct{})
+			hedge1Cancelled = make(chan struct{})
+			hedge2Started   = make(chan struct{})
+			hedgeCall       atomic.Int32
+			commitCount     atomic.Int32
+		)
+		unblockPong := func() { releaseOnce.Do(func() { close(releasePong) }) }
+		defer unblockPong()
+
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cfg.ProbeTimeout = 2 * time.Second
+		cfg.HedgeDelay = 400 * time.Millisecond
+		cfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
+			switch hedgeCall.Add(1) {
+			case 1:
+				close(hedge1Started)
+				<-hctx.Done()
+				close(hedge1Cancelled)
+				return nil, nil, hctx.Err()
+			case 2:
+				close(hedge2Started)
+				c2, s2 := net.Pipe()
+				h.track(c2, s2)
+				h.serve(s2)
+				return c2, func() { commitCount.Add(1) }, nil
+			default:
+				return nil, nil, errors.New("unexpected hedge dial")
+			}
+		}
+
+		var dialN atomic.Int32
+		h.start(func() (net.Conn, error) {
+			if dialN.Add(1) > 1 {
+				return nil, errors.New("unexpected primary redial")
+			}
+			c1, s1 := net.Pipe()
+			h.track(c1, s1)
+			h.serve(&gatePongConn{Conn: s1, seenCh: pongSeen, release: releasePong})
+			return c1, nil
+		}, cfg)
+		h.confirmOpen()
+
+		// Roam #1 triggers ProbeNow -> HedgeDial #1 starts at 400ms and stalls.
+		h.cl.ProbeNow()
+		<-pongSeen
+		<-hedge1Started
+
+		// Roam #2 arrives while HedgeDial #1 is stuck: ProbeNow must cancel
+		// HedgeDial #1 and immediately launch HedgeDial #2, which swaps live.
+		h.cl.ProbeNow()
+
+		select {
+		case <-hedge1Cancelled:
+		case <-time.After(time.Second):
+			t.Fatal("HedgeDial #1 was not cancelled on second ProbeNow")
+		}
+		select {
+		case <-hedge2Started:
+		case <-time.After(time.Second):
+			t.Fatal("HedgeDial #2 did not start on second ProbeNow")
+		}
+		synctest.Wait()
+
+		const msg = "roam-retry-hedge-ok"
+		if _, err := h.cl.Conn().Write([]byte(msg)); err != nil {
+			t.Fatalf("write after second hedge swap: %v", err)
+		}
+		if got := string(readN(t, h.sc, len(msg))); got != msg {
+			t.Fatalf("read = %q, want %q", got, msg)
+		}
+		if got := commitCount.Load(); got != 1 {
+			t.Fatalf("commitCount = %d, want 1", got)
+		}
+		if got := dialN.Load(); got != 1 {
+			t.Fatalf("primary dialN = %d, want 1 (live swap should avoid redial)", got)
+		}
+
+		unblockPong()
+		h.close()
+	})
+}
+
+// TestProbeNowHedgeAllowedAgainOnSameGen verifies that a transport generation
+// is not permanently locked out of hedging after one hedge attempt fails or is
+// discarded when the old transport recovers.
+func TestProbeNowHedgeAllowedAgainOnSameGen(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+
+		var (
+			hedgeCall     atomic.Int32
+			commitCount   atomic.Int32
+			hedge2Started = make(chan struct{})
+			mu            sync.Mutex
+			gateActive    = true
+			pongSeen      = make(chan struct{}, 2)
+			releasePong   = make(chan struct{})
+		)
+
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cfg.ProbeTimeout = 2 * time.Second
+		cfg.HedgeDelay = 400 * time.Millisecond
+		cfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
+			if hedgeCall.Add(1) == 1 {
+				return nil, nil, errors.New("transient hedge failure")
+			}
+			close(hedge2Started)
+			c2, s2 := net.Pipe()
+			h.track(c2, s2)
+			h.serve(s2)
+			return c2, func() { commitCount.Add(1) }, nil
+		}
+
+		h.start(func() (net.Conn, error) {
+			c1, s1 := net.Pipe()
+			h.track(c1, s1)
+			h.serve(&dynamicGatePongConn{
+				Conn: s1,
+				shouldGate: func() (bool, chan struct{}, chan struct{}) {
+					mu.Lock()
+					defer mu.Unlock()
+					return gateActive, pongSeen, releasePong
+				},
+			})
+			return c1, nil
+		}, cfg)
+		h.confirmOpen()
+
+		// First ProbeNow: HedgeDial #1 fails transiently, then old transport
+		// answers PONG so the session stays on gen 1.
+		gen1 := h.cl.s.genOf()
+		h.cl.ProbeNow()
+		<-pongSeen
+		time.Sleep(500 * time.Millisecond)
+		if got := hedgeCall.Load(); got != 1 {
+			t.Fatalf("after first probe: hedgeCall = %d, want 1", got)
+		}
+
+		// Let the old transport recover on gen 1.
+		mu.Lock()
+		gateActive = false
+		close(releasePong)
+		mu.Unlock()
+		synctest.Wait()
+		time.Sleep(50 * time.Millisecond)
+
+		if got := h.cl.s.genOf(); got != gen1 {
+			t.Fatalf("gen changed from %d to %d after old transport recovered", gen1, got)
+		}
+
+		// Second ProbeNow on the SAME gen 1: must NOT be locked out of hedging.
+		mu.Lock()
+		releasePong = make(chan struct{})
+		gateActive = true
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			if gateActive {
+				gateActive = false
+				close(releasePong)
+			}
+			mu.Unlock()
+		}()
+
+		h.cl.ProbeNow()
+		<-pongSeen
+		select {
+		case <-hedge2Started:
+		case <-time.After(time.Second):
+			t.Fatal("second HedgeDial did not start on same gen")
+		}
+		synctest.Wait()
+
+		const msg = "second-hedge-same-gen"
+		if _, err := h.cl.Conn().Write([]byte(msg)); err != nil {
+			t.Fatalf("write after second hedge: %v", err)
+		}
+		if got := string(readN(t, h.sc, len(msg))); got != msg {
+			t.Fatalf("read = %q, want %q", got, msg)
+		}
+		if got := hedgeCall.Load(); got != 2 {
+			t.Fatalf("hedgeCall = %d, want 2", got)
+		}
+		if got := commitCount.Load(); got != 1 {
+			t.Fatalf("commitCount = %d, want 1", got)
+		}
+
+		mu.Lock()
+		if gateActive {
+			gateActive = false
+			close(releasePong)
+		}
+		mu.Unlock()
+		h.close()
+	})
+}
+
+type dynamicGatePongConn struct {
+	net.Conn
+	shouldGate func() (bool, chan struct{}, chan struct{})
+}
+
+func (g *dynamicGatePongConn) Write(p []byte) (int, error) {
+	if len(p) == 5 && p[0] == framePong {
+		if active, seen, rel := g.shouldGate(); active {
+			select {
+			case seen <- struct{}{}:
+			default:
+			}
+			<-rel
+		}
+	}
+	return g.Conn.Write(p)
 }

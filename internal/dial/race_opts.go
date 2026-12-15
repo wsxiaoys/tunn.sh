@@ -13,6 +13,10 @@ type raceOpts struct {
 	allowPeerRelay bool
 	eagerPeerRelay bool
 	relayFirst     bool
+	// fastRelay, set by raceRedial, starts the central relay immediately after
+	// any local-LAN head start (skipping wanWindow and peer-relay delays) so
+	// disconnected sessions recover promptly and then upgrade in the background.
+	fastRelay bool
 	// acceptDirect, when non-nil, filters completed direct/direct-wan probes
 	// in non-relayFirst races before they claim run.chosen. A rejected probe
 	// closes its connection and exits without canceling other in-flight stages

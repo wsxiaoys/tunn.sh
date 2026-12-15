@@ -39,10 +39,11 @@ type Client struct {
 	// probeMu guards the network-change liveness probe state (see ProbeNow): at
 	// most one probe is in flight per transport generation. Lock order is
 	// strictly probeMu -> s.mu (never s.mu -> probeMu).
-	probeMu     sync.Mutex
-	activeProbe *probeFlight
-	hedgedGen   uint64
-	hedgedDone  chan struct{}
+	probeMu      sync.Mutex
+	activeProbe  *probeFlight
+	hedgedSeq    uint64
+	hedgedDone   chan struct{}
+	hedgedCancel context.CancelFunc
 
 	// hedgedCh hands a speculatively dialed transport from ProbeNow's hedged
 	// dial to Run() if the old transport detaches before SwapTransport runs.
@@ -150,13 +151,30 @@ func (c *Client) Run(ctx context.Context) error {
 			commit func()
 			derr   error
 		)
-		if hd := c.activeHedgedDial(); hd != nil {
+		if hd, hcancel := c.activeHedgedDial(); hd != nil {
+			// Give an almost-finished hedged dial a short grace window to hand
+			// off its transport, but do not sit idle for seconds waiting on a
+			// failing hedge after the link is already down.
+			wait := time.NewTimer(hedgeHandoffWait)
 			select {
 			case <-hd:
+				wait.Stop()
+			case <-wait.C:
+				if hcancel != nil {
+					hcancel()
+				}
 			case <-ctx.Done():
+				wait.Stop()
+				if hcancel != nil {
+					hcancel()
+				}
 				c.s.terminate(ctx.Err())
 				return ctx.Err()
 			case <-c.s.done:
+				wait.Stop()
+				if hcancel != nil {
+					hcancel()
+				}
 				return c.s.closeErrOf()
 			}
 		}
