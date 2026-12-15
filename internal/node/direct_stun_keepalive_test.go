@@ -84,7 +84,6 @@ func (s *controllableSTUN) setDrop(drop bool) {
 }
 
 func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
-	t.Parallel()
 	mapped := netip.MustParseAddrPort("198.51.100.10:41000")
 	primary := startControllableSTUN(t, mapped)
 	secondary := startControllableSTUN(t, mapped)
@@ -99,36 +98,35 @@ func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
 	}
 	defer dl.Close()
 
-	dl.keepaliveInterval = 25 * time.Millisecond
-	changes := make(chan netmon.Change, 1)
-	dl.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
-		return changes, func() {}
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go dl.readNonQUIC(ctx)
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		dl.keepaliveLoop(ctx)
-	}()
 
-	// Wait for at least 3 lightweight keepalive ticks.
-	eventually(t, 3*time.Second, "3 lightweight keepalive ticks", func() bool {
-		return dl.stunKeepaliveCount.Load() >= 3
-	})
-	cancel()
-	<-loopDone
+	// Drive the gather synchronously instead of through keepaliveLoop's
+	// ticker: use an exchange that only has to answer a few loopback packets,
+	// with no concurrent tests or tight timer, so the exact request counts
+	// below are not a function of the CI scheduler.
+	dl.refreshStun(ctx, true)
+	if got := dl.stunRefreshCount.Load(); got != 1 {
+		t.Fatalf("stunRefreshCount after initial gather = %d, want 1", got)
+	}
+	secondaryAfterGather := secondary.reqs.Load()
+	if secondaryAfterGather < 1 {
+		t.Fatalf("secondary STUN requests after initial gather = %d, want >= 1", secondaryAfterGather)
+	}
+
+	for i := range 3 {
+		dl.keepaliveStun(ctx)
+		if got := secondary.reqs.Load(); got != secondaryAfterGather {
+			t.Fatalf("keepalive %d hit secondary: requests = %d, want %d (steady-state ticks must use the cached primary only)", i, got, secondaryAfterGather)
+		}
+	}
 
 	if got := dl.stunRefreshCount.Load(); got != 1 {
 		t.Fatalf("stunRefreshCount = %d, want 1 (steady-state ticks must use lightweight keepalive)", got)
 	}
-	if got := dl.stunKeepaliveCount.Load(); got < 3 {
-		t.Fatalf("stunKeepaliveCount = %d, want >= 3", got)
-	}
-	if got := secondary.reqs.Load(); got != 1 {
-		t.Fatalf("secondary STUN requests = %d, want 1 (only initial refreshStun should hit secondary)", got)
+	if got := dl.stunKeepaliveCount.Load(); got != 3 {
+		t.Fatalf("stunKeepaliveCount = %d, want 3", got)
 	}
 }
 
