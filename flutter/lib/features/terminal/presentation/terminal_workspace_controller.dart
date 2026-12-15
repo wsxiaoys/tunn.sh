@@ -25,6 +25,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
   final ResumeLatencyTracker? _latencyTracker;
 
   final List<TerminalSessionController> _sessions = [];
+  final Map<TerminalSessionController, VoidCallback> _sessionListeners = {};
+  final Set<TerminalSessionController> _pendingRouteClose = {};
   final TerminalFloatingController floatingWindows =
       TerminalFloatingController();
   final Map<String, List<RoomAgent>> _snapshotAgentsByHostId = {};
@@ -191,6 +193,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
       final existing = _sessions[existingIndex];
       if (existing.lastTabClosed) {
         removedExisting = existing;
+        _pendingRouteClose.remove(existing);
         existing.notifyBlur();
         _sessions.removeAt(existingIndex);
         if (_sessions.isEmpty) {
@@ -227,7 +230,9 @@ class TerminalWorkspaceController extends ChangeNotifier {
       eventSink: _eventSink,
       latencyTracker: _latencyTracker,
     );
-    session.addListener(notifyListeners);
+    void listener() => _handleSessionChanged(session);
+    _sessionListeners[session] = listener;
+    session.addListener(listener);
     _sessions.add(session);
     _activeIndex = _sessions.length - 1;
     if (previous != null && !identical(previous, removedExisting)) {
@@ -250,12 +255,57 @@ class TerminalWorkspaceController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Defers automatic closing of [session] (for example after its last tab
+  /// closes) until [whenDone] settles, such as a popping route's completion
+  /// future, so the outgoing route does not flash another node mid-animation.
+  void deferCloseUntil(
+    TerminalSessionController session,
+    Future<void> whenDone,
+  ) {
+    if (_disposed || !_sessions.contains(session)) {
+      return;
+    }
+    _pendingRouteClose.add(session);
+    unawaited(
+      whenDone.whenComplete(() {
+        _pendingRouteClose.remove(session);
+        if (!_disposed) {
+          unawaited(close(session));
+        }
+      }),
+    );
+  }
+
+  void _handleSessionChanged(TerminalSessionController session) {
+    if (_disposed) {
+      return;
+    }
+    notifyListeners();
+    if (!_disposed &&
+        session.lastTabClosed &&
+        !_pendingRouteClose.contains(session) &&
+        _sessions.contains(session)) {
+      unawaited(close(session));
+    }
+  }
+
+  void _detachListener(TerminalSessionController session) {
+    final listener = _sessionListeners.remove(session);
+    if (listener != null) {
+      session.removeListener(listener);
+    }
+  }
+
   Future<void> close(TerminalSessionController session) async {
+    if (_disposed) {
+      return;
+    }
     final index = _sessions.indexOf(session);
     if (index == -1) {
       return;
     }
 
+    _pendingRouteClose.remove(session);
     final wasActive = identical(session, activeSession);
     session.notifyBlur();
     _sessions.removeAt(index);
@@ -271,7 +321,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
     notifyListeners();
 
-    session.removeListener(notifyListeners);
+    _detachListener(session);
     await session.disconnect();
     session.dispose();
   }
@@ -281,6 +331,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
   /// slow (or stalled) close never holds up the others.
   Future<void> closeAll() async {
     final sessions = List<TerminalSessionController>.from(_sessions);
+    _pendingRouteClose.clear();
     _sessions.clear();
     _activeIndex = 0;
     notifyListeners();
@@ -291,7 +342,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
   }
 
   Future<void> _closeDetached(TerminalSessionController session) async {
-    session.removeListener(notifyListeners);
+    _pendingRouteClose.remove(session);
+    _detachListener(session);
     try {
       await session.disconnect();
     } catch (_) {
@@ -306,14 +358,16 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _disposed = true;
     _onTabCloseStarted = null;
     _onTabCloseRolledBack = null;
+    _pendingRouteClose.clear();
     for (final cancelGate in List<VoidCallback>.of(_cancelResumeGates)) {
       cancelGate();
     }
     _cancelResumeGates.clear();
     for (final session in _sessions) {
-      session.removeListener(notifyListeners);
+      _detachListener(session);
       session.dispose();
     }
+    _sessionListeners.clear();
     _sessions.clear();
     floatingWindows.dispose();
     super.dispose();

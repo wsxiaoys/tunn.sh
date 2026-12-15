@@ -109,9 +109,9 @@ class TerminalTabActionRunner {
       _emitTabAction(TerminalTabAction.select, id: id, ok: false);
       return false;
     }
+    _closingLastTab = false;
     final expectedBlocked = _deps.tabs.getExpectedBlockedTabId();
     if (expectedBlocked != null && expectedBlocked != id) {
-      _closingLastTab = false;
       _deps.tabs.setExpectedBlockedTabId(null);
     }
     final alreadyActive =
@@ -395,7 +395,10 @@ class TerminalTabActionRunner {
       _deps.hooks.onNotifyStatus();
     }
     _emitTabAction(action, id: wireId, ok: true);
-    if (wasClosingLastTab && state.tabs.isEmpty) {
+    if (last &&
+        (wasClosingLastTab ||
+            (action == TerminalTabAction.close && state.muxer.isNotEmpty)) &&
+        state.tabs.isEmpty) {
       _deps.hooks.onLastTabClosed?.call();
     }
     return true;

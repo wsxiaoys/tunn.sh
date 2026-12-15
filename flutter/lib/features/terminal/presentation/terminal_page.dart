@@ -457,7 +457,19 @@ class _TerminalPageState extends State<TerminalPage>
         final route = ModalRoute.of(context);
         if (route == null || route.isActive) {
           _exitingForLastTabClosed = true;
-          _exitForLastTabClosed(active, route);
+          if (notifyComments) {
+            _exitForLastTabClosed(active, route);
+          } else {
+            if (route != null) {
+              widget.workspace.deferCloseUntil(active, route.completed);
+            }
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) {
+                return;
+              }
+              _exitForLastTabClosed(active, route);
+            });
+          }
         }
       }
       return;
@@ -580,14 +592,11 @@ class _TerminalPageState extends State<TerminalPage>
       navigator.popUntil((candidate) => identical(candidate, terminalRoute));
     }
     if (navigator.canPop()) {
-      navigator.pop();
       if (terminalRoute != null) {
-        unawaited(
-          terminalRoute.completed.whenComplete(() {
-            unawaited(widget.workspace.close(session));
-          }),
-        );
-      } else {
+        widget.workspace.deferCloseUntil(session, terminalRoute.completed);
+      }
+      navigator.pop();
+      if (terminalRoute == null) {
         unawaited(widget.workspace.close(session));
       }
     } else {
