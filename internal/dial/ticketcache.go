@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"tunn.sh/internal/env"
 )
@@ -230,7 +231,21 @@ func (c *ticketCache) save(f ticketFile) {
 			return
 		}
 		_ = os.Chmod(name, 0o600)
-		if err := os.Rename(name, c.path); err != nil {
+		// On Windows, os.Open opens without FILE_SHARE_DELETE, so a concurrent
+		// reader (e.g. waitTicket polling) can briefly cause MoveFileEx to fail
+		// with sharing/access errors. Retry briefly before giving up.
+		const renameAttempts = 10
+		var renamed bool
+		for attempt := range renameAttempts {
+			if attempt > 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if err := os.Rename(name, c.path); err == nil {
+				renamed = true
+				break
+			}
+		}
+		if !renamed {
 			_ = os.Remove(name)
 		}
 	})

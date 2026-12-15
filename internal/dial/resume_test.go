@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1623,9 +1624,10 @@ func TestRedialWarmLANHeadStartBeatsRelay(t *testing.T) {
 
 	r := &runner{
 		cfg: Config{
-			Target:    "warm-lan-redial",
-			Log:       io.Discard,
-			HeadStart: 150 * time.Millisecond,
+			Target:          "warm-lan-redial",
+			Log:             io.Discard,
+			HeadStart:       150 * time.Millisecond,
+			TicketCachePath: filepath.Join(t.TempDir(), "ticket.json"),
 		},
 		transport:   tr,
 		upgradeKick: make(chan struct{}, 1),
