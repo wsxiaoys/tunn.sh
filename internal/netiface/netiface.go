@@ -9,8 +9,9 @@
 // or VPC), only deprioritized — never dropped by name. Name heuristics are a
 // priority hint, never an exclusion.
 //
-// It is stdlib-only (net, net/netip) so the tiny static `tunn` client does not
-// grow a dependency for this.
+// It is stdlib-only on Unix (net, net/netip, syscall) and uses
+// golang.org/x/sys/windows on Windows for IP Helper default-route lookup, so
+// the tiny static `tunn` client grows no new dependencies.
 package netiface
 
 import (

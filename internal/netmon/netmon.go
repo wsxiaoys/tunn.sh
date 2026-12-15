@@ -1,9 +1,10 @@
 // Package netmon detects userspace network changes and host sleep/wake with no
 // privileges: on Linux (AF_NETLINK / NETLINK_ROUTE), Darwin (PF_ROUTE), and
 // Windows (NotifyIpInterfaceChange / NotifyRouteChange2) it listens for
-// OS-native interface, address, and route events with brief burst coalescing
-// for sub-50ms roam detection, backed by a 2s polling fallback that also
-// compares wall vs. monotonic clocks to detect host suspend/resume.
+// OS-native interface, address, and route events with bounded trailing-edge
+// burst coalescing (30ms quiet window, 100ms max wait), backed by a 2s polling
+// fallback that also compares wall vs. monotonic clocks to detect host
+// suspend/resume.
 package netmon
 
 import (
@@ -37,9 +38,15 @@ const DefaultInterval = 2 * time.Second
 // interval, so ordinary scheduling jitter never trips it.
 const DefaultWakeThreshold = 5 * time.Second
 
-// defaultOSDebounce coalesces bursts of OS link/address/route events into a
-// single snapshot check so interface transitions react in <50ms without storms.
-const defaultOSDebounce = 20 * time.Millisecond
+// defaultOSDebounce is the trailing-edge quiet window that coalesces bursts of
+// OS link/address/route events (e.g. LINK -> IPv4 -> IPv6 -> ROUTE) into a
+// single snapshot check.
+const defaultOSDebounce = 30 * time.Millisecond
+
+// defaultOSMaxWait caps how long a continuous burst of OS events may defer a
+// snapshot check from the first event in the burst, guaranteeing bounded
+// detection latency.
+const defaultOSMaxWait = 100 * time.Millisecond
 
 // osMonitor is the platform-native event stream (AF_NETLINK on Linux, PF_ROUTE
 // on Darwin, IP Helper notifications on Windows). Close unblocks and stops the
@@ -80,8 +87,9 @@ type Watcher struct {
 	snapFn func() string
 	// osMonFn opens an optional OS-native network event monitor. Nil disables
 	// OS event watching (used by deterministic unit tests with custom clocks).
-	osMonFn  func() (osMonitor, error)
-	debounce time.Duration
+	osMonFn     func() (osMonitor, error)
+	debounce    time.Duration
+	debounceMax time.Duration
 
 	changes chan Change
 	stopCh  chan struct{}
@@ -123,6 +131,7 @@ func New(cfg Config) *Watcher {
 		snapFn:        Fingerprint,
 		osMonFn:       defaultOSMonitor,
 		debounce:      defaultOSDebounce,
+		debounceMax:   defaultOSMaxWait,
 		changes:       make(chan Change, 1),
 		stopCh:        make(chan struct{}),
 		done:          make(chan struct{}),
@@ -295,13 +304,30 @@ func (w *Watcher) loop(ctx context.Context) {
 	if debounce <= 0 {
 		debounce = defaultOSDebounce
 	}
+	debounceMax := w.debounceMax
+	if debounceMax <= 0 {
+		debounceMax = defaultOSMaxWait
+	}
+	if debounceMax < debounce {
+		debounceMax = debounce
+	}
 	var debounceTimer *time.Timer
 	var debounceCh <-chan time.Time
-	defer func() {
+	var maxWaitTimer *time.Timer
+	var maxWaitCh <-chan time.Time
+	stopTimers := func() {
 		if debounceTimer != nil {
 			debounceTimer.Stop()
+			debounceTimer = nil
+			debounceCh = nil
 		}
-	}()
+		if maxWaitTimer != nil {
+			maxWaitTimer.Stop()
+			maxWaitTimer = nil
+			maxWaitCh = nil
+		}
+	}
+	defer stopTimers()
 
 	prevWall, prevMono := w.now()
 	prev := w.snapFn()
@@ -315,11 +341,18 @@ func (w *Watcher) loop(ctx context.Context) {
 			if debounceTimer == nil {
 				debounceTimer = time.NewTimer(debounce)
 				debounceCh = debounceTimer.C
+				maxWaitTimer = time.NewTimer(debounceMax)
+				maxWaitCh = maxWaitTimer.C
+			} else {
+				// Trailing-edge debounce: extend the quiet window without
+				// resetting the max-wait cap.
+				debounceTimer.Reset(debounce)
 			}
 			continue
 		case <-debounceCh:
-			debounceTimer = nil
-			debounceCh = nil
+			stopTimers()
+		case <-maxWaitCh:
+			stopTimers()
 		case <-t.C:
 		}
 		cur := w.snapFn()
@@ -358,9 +391,9 @@ func (w *Watcher) emit(c Change) {
 }
 
 // Fingerprint returns the canonical, order-stable fingerprint of the host's
-// current local network interfaces and addresses.
+// current local network interfaces, addresses, and default-route egress.
 func Fingerprint() string {
-	return fingerprint(netiface.ListMonitor())
+	return fingerprintWithRoute(netiface.ListMonitor(), netiface.LookupDefaultRoute())
 }
 
 // fingerprint is a canonical, order-stable string for a set of local addresses:
@@ -370,6 +403,13 @@ func Fingerprint() string {
 // spurious ReasonIface events. It is pure so the change detector can be tested
 // without a real host.
 func fingerprint(addrs []netiface.Addr) string {
+	return fingerprintWithRoute(addrs, netiface.DefaultRoute{})
+}
+
+func fingerprintWithRoute(addrs []netiface.Addr, route netiface.DefaultRoute) string {
+	if len(addrs) == 0 {
+		return ""
+	}
 	var b strings.Builder
 	var seenV6 map[string]struct{}
 	for _, a := range addrs {
@@ -404,6 +444,24 @@ func fingerprint(addrs []netiface.Addr) string {
 		b.WriteString(a.IP.String())
 		b.WriteByte('/')
 		b.WriteString(strconv.Itoa(a.Prefix.Bits()))
+		b.WriteByte(';')
+	}
+	if route.Iface4 != "" || route.Gateway4.IsValid() {
+		b.WriteString("def4=")
+		b.WriteString(route.Iface4)
+		if route.Gateway4.IsValid() {
+			b.WriteByte('/')
+			b.WriteString(route.Gateway4.Unmap().String())
+		}
+		b.WriteByte(';')
+	}
+	if route.Iface6 != "" || route.Gateway6.IsValid() {
+		b.WriteString("def6=")
+		b.WriteString(route.Iface6)
+		if route.Gateway6.IsValid() {
+			b.WriteByte('/')
+			b.WriteString(route.Gateway6.Unmap().WithZone("").String())
+		}
 		b.WriteByte(';')
 	}
 	return b.String()
