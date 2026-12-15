@@ -37,6 +37,8 @@ class TerminalKeyboardBar extends StatefulWidget {
     this.keyboardUp = false,
     this.onOpenTabs,
     this.onDismissKeyboard,
+    this.onDismissBlockedKeypad,
+    this.onShowBlockedKeyboard,
     this.onUpload,
     this.hasRecentScreenshot = false,
     this.onUploadLongPress,
@@ -64,6 +66,14 @@ class TerminalKeyboardBar extends StatefulWidget {
 
   /// Hides the soft keyboard; null hides the dismiss button.
   final VoidCallback? onDismissKeyboard;
+
+  /// Called when the user dismisses the blocked quick-reply keypad via its
+  /// "Standard keys" button.
+  final VoidCallback? onDismissBlockedKeypad;
+
+  /// Called when the user taps "Show keyboard" on the blocked quick-reply
+  /// keypad. When null, the keypad focuses [focusNode] directly.
+  final VoidCallback? onShowBlockedKeyboard;
 
   /// Starts the phone-file upload flow for the active session; null hides the
   /// Upload key.
@@ -156,6 +166,8 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   bool get keyboardUp => widget.keyboardUp;
   VoidCallback? get onOpenTabs => widget.onOpenTabs;
   VoidCallback? get onDismissKeyboard => widget.onDismissKeyboard;
+  VoidCallback? get onDismissBlockedKeypad => widget.onDismissBlockedKeypad;
+  VoidCallback? get onShowBlockedKeyboard => widget.onShowBlockedKeyboard;
   VoidCallback? get onUpload => widget.onUpload;
   bool get hasRecentScreenshot => widget.hasRecentScreenshot;
   VoidCallback? get onUploadLongPress => widget.onUploadLongPress;
@@ -245,9 +257,13 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                                 brightness: brightness,
                                 safePadding: safePadding,
                                 enabled: controller.isBlockedKeypadReady,
-                                onDismiss: () => setState(
-                                  () => _dismissedBlockedKeypad = true,
-                                ),
+                                onDismiss: () {
+                                  setState(
+                                    () => _dismissedBlockedKeypad = true,
+                                  );
+                                  onDismissBlockedKeypad?.call();
+                                },
+                                onShowKeyboard: onShowBlockedKeyboard,
                               )
                             : _expanded
                             ? _buildDrawer(

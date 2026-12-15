@@ -16,6 +16,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
     required this.brightness,
     required this.safePadding,
     required this.onDismiss,
+    this.onShowKeyboard,
     this.enabled = true,
     super.key,
   });
@@ -26,6 +27,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
   final Brightness brightness;
   final EdgeInsets safePadding;
   final VoidCallback onDismiss;
+  final VoidCallback? onShowKeyboard;
 
   /// Whether the session and target tab are ready to accept quick-reply input.
   /// When false, terminal-input keys are disabled and dimmed while preserving
@@ -90,6 +92,11 @@ class TerminalBlockedKeypad extends StatelessWidget {
                   icon: Icons.keyboard_rounded,
                   color: palette.mutedForegroundFor(brightness),
                   onPressed: () {
+                    final onShowKeyboard = this.onShowKeyboard;
+                    if (onShowKeyboard != null) {
+                      onShowKeyboard();
+                      return;
+                    }
                     if (focusNode.canRequestFocus) {
                       focusNode.requestFocus();
                     }
