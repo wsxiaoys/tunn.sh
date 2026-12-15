@@ -588,8 +588,18 @@ func TestValidateDownloadURL(t *testing.T) {
 		{"query_string", prefix + "prod/tunn-linux-amd64?foo=bar"},
 		{"empty_query", prefix + "prod/tunn-linux-amd64?"},
 		{"fragment", prefix + "prod/tunn-linux-amd64#frag"},
+		{"bare_fragment", prefix + "prod/tunn-linux-amd64#"},
 		{"prefix_only", prefix},
 		{"prefix_without_trailing_slash", strings.TrimSuffix(prefix, "/")},
+		{"dot_segment_only", prefix + "."},
+		{"dot_segment_nested", prefix + "./tunn-linux-amd64"},
+		{"dot_segment_mid", prefix + "prod/./tunn-linux-amd64"},
+		{"empty_segment_root", prefix + "/"},
+		{"empty_segment_double_slash", prefix + "prod//tunn-linux-amd64"},
+		{"trailing_slash_dir", prefix + "prod/"},
+		{"explicit_port_mismatch", "https://github.com:443/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"},
+		{"space_in_path", prefix + "prod/tunn linux"},
+		{"control_char", prefix + "prod/tunn\n"},
 		{"dotdot_traversal", prefix + "../../../evil/repo/releases/download/v1/tunn"},
 		{"dotdot_trailing", prefix + "prod/.."},
 		{"encoded_dotdot_lower", prefix + "%2e%2e/evil/tunn"},
@@ -607,6 +617,22 @@ func TestValidateDownloadURL(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("prefix_without_trailing_slash_boundary", func(t *testing.T) {
+		noSlash := "https://releases.example.com/bin"
+		if err := ValidateDownloadURL("https://releases.example.com/bin/tunn", noSlash); err != nil {
+			t.Errorf("ValidateDownloadURL valid under no-slash prefix: %v", err)
+		}
+		if err := ValidateDownloadURL("https://releases.example.com/bin-evil/tunn", noSlash); err == nil {
+			t.Error("ValidateDownloadURL accepted sibling path bin-evil under no-slash prefix")
+		}
+	})
+
+	t.Run("whitespace_prefix_fails_closed", func(t *testing.T) {
+		if err := ValidateDownloadURL(prefix+"prod/tunn-linux-amd64", "   "); err == nil {
+			t.Error("ValidateDownloadURL with whitespace-only prefix = nil, want error")
+		}
+	})
 }
 
 func TestDownloadRefusesUntrustedAndFallbackWhenPinned(t *testing.T) {
