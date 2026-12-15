@@ -2,10 +2,13 @@ package resume
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,17 +27,96 @@ func invalidFrom(pl []byte) error {
 
 // handshake performs OPEN (first time) or the REATTACH challenge-response, then
 // installs the transport generation. On success it returns the buffered reader
-// (shared with the read loop so no bytes are lost), a non-zero openStart when
-// OPEN was sent optimistically and still awaits frameOK, and a nil error.
-// beforeAttach, when non-nil on a REATTACH, runs right after frameOK is
-// authenticated and before setReattach fires OnTransport(true).
-func (c *Client) handshake(tr net.Conn, notifyRTT bool, beforeAttach func()) (*bufio.Reader, time.Time, time.Duration, error) {
+// (shared with the read loop so no bytes are lost), the installed transport
+// generation, a non-zero openStart when OPEN was sent optimistically and still
+// awaits frameOK, the measured RTT, and a nil error. When br is non-nil on a
+// REATTACH (following probeRTT), magic is not resent and measuredRTT is
+// preserved. beforeAttach, when non-nil on a REATTACH, runs right after
+// frameOK is authenticated and before setReattach fires OnTransport(true).
+func (c *Client) handshake(ctx context.Context, tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool, beforeAttach func()) (*bufio.Reader, uint64, time.Time, time.Duration, error) {
 	if !c.opened {
-		br, openStart, err := c.open(tr)
-		return br, openStart, 0, err
+		if br != nil {
+			_ = tr.Close()
+			return nil, 0, time.Time{}, 0, errBadFrame
+		}
+		br, gen, openStart, err := c.open(tr)
+		return br, gen, openStart, 0, err
 	}
-	br, rtt, err := c.reattachLockedHook(tr, nil, 0, notifyRTT, beforeAttach)
-	return br, time.Time{}, rtt, err
+	br, gen, rtt, err := c.reattachLockedHook(ctx, tr, br, measuredRTT, notifyRTT, beforeAttach)
+	return br, gen, time.Time{}, rtt, err
+}
+
+// startHandshakeGuard bounds a handshake I/O phase on tr by timeout, ctx, and
+// c.s.done. It sets a net.Conn deadline (when timeout > 0) and runs a watcher
+// goroutine that closes tr if ctx, c.s.done, or timeout fires first — ensuring
+// transports without deadline support (e.g. Windows os.Pipe) still abort
+// promptly.
+//
+// The returned disarm function MUST be called before returning from the
+// guarded phase (and strictly before installing tr into the session). It
+// atomically claims ownership of tr, stops and joins the watcher goroutine, and
+// returns nil if the caller retained ownership or the cancellation error if the
+// watcher already closed tr.
+func (c *Client) startHandshakeGuard(ctx context.Context, tr net.Conn, timeout time.Duration) func() error {
+	var (
+		claimed    atomic.Bool
+		cancelErr  error
+		stopCancel = make(chan struct{})
+		cancelDone = make(chan struct{})
+		disarmOnce sync.Once
+		disarmErr  error
+	)
+	var (
+		timer  *time.Timer
+		timerC <-chan time.Time
+	)
+	if timeout > 0 {
+		_ = tr.SetDeadline(time.Now().Add(timeout))
+		timer = time.NewTimer(timeout)
+		timerC = timer.C
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	go func() {
+		defer close(cancelDone)
+		if timer != nil {
+			defer timer.Stop()
+		}
+		select {
+		case <-stopCancel:
+		case <-ctxDone:
+			if claimed.CompareAndSwap(false, true) {
+				cancelErr = ctx.Err()
+				_ = tr.Close()
+			}
+		case <-c.s.done:
+			if claimed.CompareAndSwap(false, true) {
+				cancelErr = c.s.closeErrOf()
+				if cancelErr == nil {
+					cancelErr = ErrClosed
+				}
+				_ = tr.Close()
+			}
+		case <-timerC:
+			if claimed.CompareAndSwap(false, true) {
+				cancelErr = context.DeadlineExceeded
+				_ = tr.Close()
+			}
+		}
+	}()
+	return func() error {
+		disarmOnce.Do(func() {
+			won := claimed.CompareAndSwap(false, true)
+			close(stopCancel)
+			<-cancelDone
+			if !won {
+				disarmErr = cancelErr
+			}
+		})
+		return disarmErr
+	}
 }
 
 // setHandshakeDeadline bounds a handshake's I/O when configured.
@@ -50,7 +132,7 @@ func (c *Client) setHandshakeDeadline(tr net.Conn) {
 // without waiting a round trip for frameOK. The handshake deadline stays armed
 // on tr until readLoopOpen receives frameOK; if tr fails before frameOK, Run
 // rotates the session id and replays all pipelined bytes from offset 0.
-func (c *Client) open(tr net.Conn) (*bufio.Reader, time.Time, error) {
+func (c *Client) open(tr net.Conn) (*bufio.Reader, uint64, time.Time, error) {
 	c.setHandshakeDeadline(tr)
 	br := bufio.NewReader(tr)
 	sid := c.SID()
@@ -61,10 +143,10 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, time.Time, error) {
 	if err := writeMagicAndFrame(tr, frameOpen, payload); err != nil {
 		tr.Close()
 		c.rotateSID()
-		return nil, time.Time{}, err
+		return nil, 0, time.Time{}, err
 	}
-	c.s.setOpenPending(tr)
-	return br, start, nil
+	gen := c.s.setOpenPending(tr)
+	return br, gen, start, nil
 }
 
 // reattach performs a 1-RTT tunnres! REATTACH on tr and, on success, installs
@@ -73,36 +155,56 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, time.Time, error) {
 // until the peer has authenticated us: every failure closes only tr. Caller
 // must hold swapMu. It is used by the reconnect loop.
 func (c *Client) reattach(tr net.Conn) (*bufio.Reader, error) {
-	br, _, err := c.reattachLocked(tr, nil, 0, true)
+	br, _, _, err := c.reattachLocked(context.Background(), tr, nil, 0, true)
 	return br, err
 }
 
 // probeRTT sends magic + framePing on tr and waits for framePong, measuring
 // the 1-RTT end-to-end round trip to the peer without freezing or touching the
-// live session. On success it returns the buffered reader (which must be reused
-// for a subsequent frameReattach without resending magic) and the measured RTT.
-func (c *Client) probeRTT(tr net.Conn) (*bufio.Reader, time.Duration, error) {
-	c.setHandshakeDeadline(tr)
+// live session. It is bounded by timeout (falling back to HandshakeTimeout when
+// timeout <= 0), ctx.Done(), and c.s.done. On success it returns the buffered
+// reader (which must be reused for a subsequent frameReattach without resending
+// magic) and the measured RTT.
+func (c *Client) probeRTT(ctx context.Context, tr net.Conn, timeout time.Duration) (*bufio.Reader, time.Duration, error) {
+	if ctx != nil && ctx.Err() != nil {
+		_ = tr.Close()
+		return nil, 0, ctx.Err()
+	}
+	if c.s.isClosed() {
+		_ = tr.Close()
+		return nil, 0, ErrClosed
+	}
+	if timeout <= 0 {
+		timeout = c.cfg.HandshakeTimeout
+	}
+	disarm := c.startHandshakeGuard(ctx, tr, timeout)
+	fail := func(rtt time.Duration, err error) (*bufio.Reader, time.Duration, error) {
+		if cerr := disarm(); cerr != nil {
+			return nil, rtt, cerr
+		}
+		_ = tr.Close()
+		return nil, rtt, err
+	}
 	br := bufio.NewReader(tr)
 	start := c.s.clockNow()
 	if err := writeMagicAndFrame(tr, framePing, nil); err != nil {
-		tr.Close()
-		return nil, 0, err
+		return fail(0, err)
 	}
 	typ, pl, err := readFrame(br)
 	if err != nil {
-		tr.Close()
-		return nil, 0, err
+		return fail(0, err)
 	}
 	rtt := clampRTT(c.s.clockNow().Sub(start))
 	if typ == frameInvalid {
-		tr.Close()
-		return nil, rtt, invalidFrom(pl)
+		return fail(rtt, invalidFrom(pl))
 	}
 	if typ != framePong {
-		tr.Close()
-		return nil, rtt, errBadFrame
+		return fail(rtt, errBadFrame)
 	}
+	if cerr := disarm(); cerr != nil {
+		return nil, rtt, cerr
+	}
+	_ = tr.SetDeadline(time.Time{})
 	return br, rtt, nil
 }
 
@@ -111,15 +213,26 @@ func (c *Client) probeRTT(tr net.Conn) (*bufio.Reader, time.Duration, error) {
 // the same Write and RTT is measured across REATTACH → OK; when br is non-nil
 // (following probeRTT), magic was already written and measuredRTT is preserved.
 // Caller must hold swapMu.
-func (c *Client) reattachLocked(tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool) (*bufio.Reader, time.Duration, error) {
-	return c.reattachLockedHook(tr, br, measuredRTT, notifyRTT, nil)
+func (c *Client) reattachLocked(ctx context.Context, tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool) (*bufio.Reader, uint64, time.Duration, error) {
+	return c.reattachLockedHook(ctx, tr, br, measuredRTT, notifyRTT, nil)
 }
 
-func (c *Client) reattachLockedHook(tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool, beforeAttach func()) (*bufio.Reader, time.Duration, error) {
-	c.setHandshakeDeadline(tr)
-	fail := func(rtt time.Duration, err error) (*bufio.Reader, time.Duration, error) {
-		tr.Close()
-		return nil, rtt, err
+func (c *Client) reattachLockedHook(ctx context.Context, tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool, beforeAttach func()) (*bufio.Reader, uint64, time.Duration, error) {
+	if ctx != nil && ctx.Err() != nil {
+		_ = tr.Close()
+		return nil, 0, measuredRTT, ctx.Err()
+	}
+	if c.s.isClosed() {
+		_ = tr.Close()
+		return nil, 0, measuredRTT, ErrClosed
+	}
+	disarm := c.startHandshakeGuard(ctx, tr, c.cfg.HandshakeTimeout)
+	fail := func(rtt time.Duration, err error) (*bufio.Reader, uint64, time.Duration, error) {
+		if cerr := disarm(); cerr != nil {
+			return nil, 0, rtt, cerr
+		}
+		_ = tr.Close()
+		return nil, 0, rtt, err
 	}
 	sendMagic := br == nil
 	if sendMagic {
@@ -160,13 +273,18 @@ func (c *Client) reattachLockedHook(tr net.Conn, br *bufio.Reader, measuredRTT t
 	if typ != frameOK || len(pl) != 8 {
 		return fail(rtt, errBadFrame)
 	}
-	serverRecv := binary.BigEndian.Uint64(pl)
-	if _, ok := c.s.setReattachHook(tr, serverRecv, beforeAttach); !ok {
-		return fail(rtt, ErrInvalidSession)
+	if cerr := disarm(); cerr != nil {
+		return nil, 0, rtt, cerr
 	}
 	_ = tr.SetDeadline(time.Time{})
+	serverRecv := binary.BigEndian.Uint64(pl)
+	gen, ok := c.s.setReattachHook(tr, serverRecv, beforeAttach)
+	if !ok {
+		_ = tr.Close()
+		return nil, 0, rtt, ErrInvalidSession
+	}
 	c.s.setRTT(rtt, notifyRTT)
-	return br, rtt, nil
+	return br, gen, rtt, nil
 }
 
 // serveTransport serves tr and any transports swapped in for it, until the
@@ -179,10 +297,9 @@ func (c *Client) reattachLockedHook(tr net.Conn, br *bufio.Reader, measuredRTT t
 // its initial frameOK. serveTransport returns (openConfirmed, openErr); if
 // openConfirmed is false, frameOK never arrived and Run must rotate the SID and
 // retry OPEN.
-func (c *Client) serveTransport(tr net.Conn, br *bufio.Reader, openStart time.Time) (bool, error) {
+func (c *Client) serveTransport(tr net.Conn, br *bufio.Reader, gen uint64, openStart time.Time) (bool, error) {
 	openConfirmed := openStart.IsZero()
 	for {
-		gen := c.s.genOf()
 		c.startWatchdog(tr, gen)
 		if !openConfirmed {
 			ok, openErr := c.serveOpen(tr, br, gen, openStart)
@@ -197,7 +314,7 @@ func (c *Client) serveTransport(tr net.Conn, br *bufio.Reader, openStart time.Ti
 		if sc == nil {
 			return openConfirmed, nil
 		}
-		tr, br = sc.tr, sc.br
+		tr, br, gen = sc.tr, sc.br, sc.gen
 	}
 }
 

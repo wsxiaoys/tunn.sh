@@ -756,6 +756,15 @@ func (s *session) connectedAndGen() (bool, bool, uint64) {
 	return s.connected, s.openPending, s.gen
 }
 
+// heartbeatState reports whether the session is connected, whether its initial
+// OPEN is still awaiting frameOK, whether it is currently frozen for a live
+// swap, and its current generation.
+func (s *session) heartbeatState() (connected, openPending, frozen bool, gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.connected, s.openPending, s.frozen, s.gen
+}
+
 // isConnected reports whether the session currently has a live transport.
 func (s *session) isConnected() bool {
 	s.mu.Lock()
@@ -787,16 +796,17 @@ func (s *session) lastDataTime() time.Time {
 }
 
 // armProbe reports the current transport generation, the frame-receive
-// sequence counter at probe start, and whether a probe may be armed on it. It
-// returns false when the session is not connected (already detached or closed),
-// in which case the reconnect loop already owns recovery.
-func (s *session) armProbe() (uint64, uint64, bool) {
+// sequence counter at probe start, whether the initial 0-RTT OPEN is still
+// awaiting frameOK, and whether a probe may be armed on it. It returns ok=false
+// when the session is not connected (already detached or closed), in which case
+// the reconnect loop already owns recovery.
+func (s *session) armProbe() (gen, recvSeq uint64, openPending, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || !s.connected || s.openPending {
-		return 0, 0, false
+	if s.closed || !s.connected {
+		return 0, 0, false, false
 	}
-	return s.gen, s.recvSeq, true
+	return s.gen, s.recvSeq, s.openPending, true
 }
 
 // receivedSince reports whether any frame has been received since (t, seq). A
@@ -904,7 +914,7 @@ func (s *session) effectiveHedgeDelay(probeTimeout time.Duration) time.Duration 
 func (s *session) shouldHedge(gen uint64, since time.Time, sinceSeq uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || !s.connected || s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) || s.frozen || s.backpressuredLocked() {
+	if s.closed || !s.connected || s.openPending || s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) || s.frozen || s.backpressuredLocked() {
 		return false
 	}
 	return true

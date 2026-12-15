@@ -14,10 +14,11 @@ import (
 var ErrSwapRejected = errors.New("resume: swap rejected")
 
 // swapConn is a freshly reattached transport handed by SwapTransport to the Run
-// loop, which starts serving it.
+// loop, which starts serving it under its exact installed generation.
 type swapConn struct {
-	tr net.Conn
-	br *bufio.Reader
+	tr  net.Conn
+	br  *bufio.Reader
+	gen uint64
 }
 
 // enqueueSwapLocked drains and closes any unread superseded swapConn sitting in
@@ -58,7 +59,7 @@ func (c *Client) takeSwap() *swapConn {
 // failed handshake or a detached session closes newTr and leaves the live
 // transport untouched.
 func (c *Client) SwapTransport(ctx context.Context, newTr net.Conn) error {
-	_, err := c.SwapTransportIf(ctx, newTr, nil)
+	_, err := c.SwapTransportIf(ctx, newTr, nil, nil)
 	return err
 }
 
@@ -100,15 +101,17 @@ func (c *Client) waitOpenConfirmed(ctx context.Context) error {
 	}
 }
 
-// SwapTransportIf is SwapTransport with an RTT gate: when accept is non-nil,
-// it first probes newTr with a leading PING → PONG round trip WITHOUT freezing
-// the live transport and passes the measured RTT to accept. If accept returns
-// false, newTr is closed and (rtt, ErrSwapRejected) is returned without ever
-// stalling the live transport. If accept returns true (or accept is nil), it
-// freezes the live read loop, runs 1-RTT REATTACH, installs newTr, records rtt
-// as the session's current RTT (without firing Config.OnRTT, so the caller can
-// publish the new route kind alongside rtt), and returns (rtt, nil).
-func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept func(time.Duration) bool) (time.Duration, error) {
+// SwapTransportIf is SwapTransport with an RTT gate and optional pre-attach
+// hook: it always probes newTr with a leading PING → PONG round trip BEFORE
+// acquiring swapMu or freezing the live transport, so a stalled or half-open
+// candidate never disturbs the live session. When accept is non-nil and returns
+// false for the measured RTT, newTr is closed and (rtt, ErrSwapRejected) is
+// returned. Otherwise it freezes the live read loop, runs 1-RTT REATTACH,
+// invokes beforeAttach (if non-nil) while swapMu is held and strictly before
+// OnTransport(true), installs newTr, records rtt as the session's current RTT
+// (without firing Config.OnRTT, so the caller can publish the new route kind
+// alongside rtt), and returns (rtt, nil).
+func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept func(time.Duration) bool, beforeAttach func()) (time.Duration, error) {
 	if ctx != nil && ctx.Err() != nil {
 		_ = newTr.Close()
 		return 0, ctx.Err()
@@ -117,20 +120,13 @@ func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept fun
 		_ = newTr.Close()
 		return 0, err
 	}
-	var (
-		br       *bufio.Reader
-		probeRTT time.Duration
-	)
-	if accept != nil {
-		var err error
-		br, probeRTT, err = c.probeRTT(newTr)
-		if err != nil {
-			return probeRTT, err
-		}
-		if !accept(probeRTT) {
-			_ = newTr.Close()
-			return probeRTT, ErrSwapRejected
-		}
+	br, probeRTT, err := c.probeRTT(ctx, newTr, c.s.effectiveProbeTimeout())
+	if err != nil {
+		return probeRTT, err
+	}
+	if accept != nil && !accept(probeRTT) {
+		_ = newTr.Close()
+		return probeRTT, ErrSwapRejected
 	}
 	c.swapMu.Lock()
 	defer c.swapMu.Unlock()
@@ -142,22 +138,21 @@ func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept fun
 		_ = newTr.Close()
 		return probeRTT, ErrClosed
 	}
-	gen, recvSeq, prevLastRecv, ok := c.s.freezeCurrent()
-	if !ok {
+	if _, ok := c.s.freezeCurrent(); !ok {
 		// No live transport to hand off from (already detached or superseded):
 		// let the reconnect loop own recovery instead of swapping.
 		_ = newTr.Close()
 		return probeRTT, errors.New("resume: no live transport to swap")
 	}
-	br, rtt, err := c.reattachLocked(newTr, br, probeRTT, false)
+	br, newGen, rtt, err := c.reattachLockedHook(ctx, newTr, br, probeRTT, false, beforeAttach)
 	if err != nil {
-		c.s.unfreezeRestoreLastRecv(gen, recvSeq, prevLastRecv)
+		c.s.unfreeze()
 		return rtt, err
 	}
 	// reattach installed newTr and scheduled the old transport's close. Wake the
 	// frozen read loop (it returns because its generation is now stale); the Run
 	// loop starts serving the new transport.
 	c.s.unfreeze()
-	c.enqueueSwapLocked(&swapConn{tr: newTr, br: br})
+	c.enqueueSwapLocked(&swapConn{tr: newTr, br: br, gen: newGen})
 	return rtt, nil
 }

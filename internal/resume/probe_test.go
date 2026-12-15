@@ -1,6 +1,7 @@
 package resume
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -885,4 +887,168 @@ func TestOverlappingPingsFIFORTT(t *testing.T) {
 		t.Fatalf("pingSent = %v, want nil after draining", s.pingSent)
 	}
 	s.mu.Unlock()
+}
+
+// TestProbeNowDuringOpenPending (B18) proves that ProbeNow() works while the
+// initial 0-RTT OPEN is still awaiting frameOK (s.openPending == true):
+//   - On a blackholed initial transport it does NOT launch HedgeDial, severs at
+//     ProbeTimeout (well before HandshakeTimeout), rotates SID, and reconnects
+//     cleanly delivering pipelined bytes.
+//   - When frameOK arrives before ProbeTimeout, the probe resolves without
+//     severing or redialing.
+func TestProbeNowDuringOpenPending(t *testing.T) {
+	t.Parallel()
+
+	t.Run("blackholed-open-severs-at-probe-timeout", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+
+			var (
+				dialN      atomic.Int32
+				hedgeCalls atomic.Int32
+				openRead   = make(chan struct{})
+			)
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.HandshakeTimeout = 10 * time.Second
+			cfg.ProbeTimeout = 500 * time.Millisecond
+			cfg.HedgeDelay = 100 * time.Millisecond
+			cfg.Backoff = []time.Duration{50 * time.Millisecond}
+			cfg.HedgeDial = func(ctx context.Context) (net.Conn, func(), error) {
+				hedgeCalls.Add(1)
+				return nil, nil, errors.New("unexpected HedgeDial during openPending")
+			}
+
+			h.newClient(func() (net.Conn, error) {
+				if dialN.Add(1) == 1 {
+					// Blackhole initial transport: read frameOpen, never send frameOK.
+					c1, s1 := net.Pipe()
+					h.track(c1, s1)
+					go func() {
+						br := bufio.NewReader(s1)
+						if err := readMagic(br); err != nil {
+							return
+						}
+						if _, _, err := readFrame(br); err != nil {
+							return
+						}
+						close(openRead)
+						// Drain any pipelined DATA frames without replying.
+						for {
+							if _, _, err := readFrame(br); err != nil {
+								return
+							}
+						}
+					}()
+					return c1, nil
+				}
+				c2, s2 := net.Pipe()
+				h.track(c2)
+				h.serve(s2)
+				return c2, nil
+			}, cfg)
+			h.run()
+			h.waitReady()
+			<-openRead
+
+			sidBefore := h.cl.SID()
+			// Pipeline data while openPending is true.
+			const msg = "pipelined-before-ok"
+			if _, err := h.cl.Conn().Write([]byte(msg)); err != nil {
+				t.Fatalf("pipelined write: %v", err)
+			}
+
+			// Verify openPending is true before calling ProbeNow.
+			if _, openPending, _ := h.cl.s.connectedAndGen(); !openPending {
+				t.Fatal("expected openPending=true before ProbeNow")
+			}
+
+			probeStart := time.Now()
+			h.cl.ProbeNow()
+
+			// Accept on the second (healthy) transport; must happen well before
+			// HandshakeTimeout (10s).
+			sc := h.accept()
+			elapsed := time.Since(probeStart)
+			if elapsed >= 2*time.Second {
+				t.Fatalf("reconnect after openPending ProbeNow took %v, want ~ProbeTimeout (500ms)", elapsed)
+			}
+			if got := string(readN(t, sc, len(msg))); got != msg {
+				t.Fatalf("server read = %q, want %q", got, msg)
+			}
+			if sidAfter := h.cl.SID(); sidAfter == sidBefore {
+				t.Fatal("SID was not rotated after unconfirmed openPending sever")
+			}
+			if got := hedgeCalls.Load(); got != 0 {
+				t.Fatalf("HedgeDial called %d times during openPending, want 0", got)
+			}
+
+			h.close()
+		})
+	})
+
+	t.Run("frameOK-before-probe-timeout-resolves", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+
+			var (
+				dialN      atomic.Int32
+				hedgeCalls atomic.Int32
+			)
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.HandshakeTimeout = 10 * time.Second
+			cfg.ProbeTimeout = 500 * time.Millisecond
+			cfg.HedgeDelay = 100 * time.Millisecond
+			cfg.HedgeDial = func(ctx context.Context) (net.Conn, func(), error) {
+				hedgeCalls.Add(1)
+				return nil, nil, errors.New("unexpected HedgeDial during openPending")
+			}
+
+			// Delay frameOK by 150ms (< 500ms ProbeTimeout, > 100ms HedgeDelay).
+			c1, s1 := net.Pipe()
+			h.track(c1)
+			h.serve(&delayOKConn{Conn: s1, delay: 150 * time.Millisecond})
+
+			h.newClient(func() (net.Conn, error) {
+				if dialN.Add(1) > 1 {
+					return nil, errors.New("unexpected redial")
+				}
+				return c1, nil
+			}, cfg)
+			h.run()
+			h.waitReady()
+
+			if _, openPending, _ := h.cl.s.connectedAndGen(); !openPending {
+				t.Fatal("expected openPending=true before frameOK")
+			}
+			gen0 := h.cl.s.genOf()
+
+			h.cl.ProbeNow()
+			h.accept()
+
+			// Wait well past ProbeTimeout (500ms): frameOK arrived at 150ms so
+			// the probe must have resolved without severing or hedging.
+			time.Sleep(time.Second)
+
+			if g := h.cl.s.genOf(); g != gen0 {
+				t.Fatalf("gen changed from %d to %d after frameOK arrived before ProbeTimeout", gen0, g)
+			}
+			if !h.cl.Connected() {
+				t.Fatal("session detached despite frameOK arriving before ProbeTimeout")
+			}
+			if got := dialN.Load(); got != 1 {
+				t.Fatalf("dialN = %d, want 1", got)
+			}
+			if got := hedgeCalls.Load(); got != 0 {
+				t.Fatalf("HedgeDial called %d times during openPending, want 0", got)
+			}
+
+			h.close()
+		})
+	})
 }

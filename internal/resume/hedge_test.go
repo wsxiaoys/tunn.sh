@@ -1,6 +1,7 @@
 package resume
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
@@ -321,6 +322,354 @@ func TestProbeNowHedgeDialCommitAndDiscard(t *testing.T) {
 		}
 		if got := commitCount.Load(); got != 0 {
 			t.Fatalf("commitCount = %d, want 0", got)
+		}
+
+		h.close()
+	})
+}
+
+// TestTrySwapOrHandoffBlackholedHedgeDoesNotFreezeOrHoldSwapMu (B9) proves
+// that a blackholed/stalled hedged net.Conn in trySwapOrHandoff runs probeRTT
+// BEFORE acquiring swapMu or freezing the session, aborts within ProbeTimeout
+// (well below HandshakeTimeout), and allows ProbeTimeout to sever the dead old
+// transport on time.
+func TestTrySwapOrHandoffBlackholedHedgeDoesNotFreezeOrHoldSwapMu(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+
+		var (
+			dialN        atomic.Int32
+			pongSeen     = make(chan struct{})
+			releasePong  = make(chan struct{})
+			hedgePinged  = make(chan struct{})
+			hedgeClosed  = make(chan struct{})
+			downAt       atomic.Int64
+			probeStartAt time.Time
+		)
+
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cfg.HandshakeTimeout = 10 * time.Second
+		cfg.ProbeTimeout = 2 * time.Second
+		cfg.HedgeDelay = 400 * time.Millisecond
+		cfg.Backoff = []time.Duration{50 * time.Millisecond}
+		cfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
+			// Return a blackholed conn (no deadline support, peer reads PING
+			// and never replies).
+			c2Raw, s2 := net.Pipe()
+			h.track(c2Raw, s2)
+			go func() {
+				br := bufio.NewReader(s2)
+				if err := readMagic(br); err != nil {
+					return
+				}
+				if _, _, err := readFrame(br); err != nil {
+					return
+				}
+				close(hedgePinged)
+				<-h.ctx.Done()
+			}()
+			return &noDeadlineConn{Conn: &closeNotifyConn{Conn: c2Raw, closed: hedgeClosed}}, nil, nil
+		}
+
+		h.start(func() (net.Conn, error) {
+			n := dialN.Add(1)
+			if n == 1 {
+				c1, s1 := net.Pipe()
+				h.track(c1, s1)
+				h.serve(&gatePongConn{Conn: s1, seenCh: pongSeen, release: releasePong})
+				return c1, nil
+			}
+			c3, s3 := net.Pipe()
+			h.track(c3)
+			h.serve(s3)
+			return c3, nil
+		}, cfg)
+		h.confirmOpen()
+
+		h.cl.OnTransport(func(up bool) {
+			if !up {
+				downAt.CompareAndSwap(0, time.Now().UnixNano())
+			}
+		})
+		defer h.cl.OnTransport(nil)
+
+		probeStartAt = time.Now()
+		h.cl.ProbeNow()
+
+		<-pongSeen
+		<-hedgePinged
+
+		// While the blackholed hedge is stuck in probeRTT, neither swapMu nor
+		// s.frozen may be held.
+		if !h.cl.swapMu.TryLock() {
+			t.Fatal("swapMu is held while hedged probeRTT is in flight")
+		}
+		h.cl.swapMu.Unlock()
+		h.cl.s.mu.Lock()
+		frozen := h.cl.s.frozen
+		h.cl.s.mu.Unlock()
+		if frozen {
+			t.Fatal("session is frozen while hedged probeRTT is in flight")
+		}
+
+		// Advance past ProbeTimeout (2s) + hedge probeRTT timeout (2s from 400ms
+		// = 2.4s), well below HandshakeTimeout (10s).
+		select {
+		case <-hedgeClosed:
+		case <-time.After(4 * time.Second):
+			t.Fatal("blackholed hedged conn was not aborted within ProbeTimeout")
+		}
+
+		// Old transport must have been severed right around ProbeTimeout (2s).
+		if got := downAt.Load(); got == 0 {
+			t.Fatal("old transport was never severed by ProbeTimeout")
+		} else {
+			elapsed := time.Unix(0, got).Sub(probeStartAt)
+			if elapsed > 2500*time.Millisecond {
+				t.Fatalf("old transport severed after %v, want ~%v (ProbeTimeout)", elapsed, cfg.ProbeTimeout)
+			}
+		}
+
+		// Reconnect via primary dial (c3) must succeed and deliver bytes.
+		if _, err := h.cl.Conn().Write([]byte("recovered")); err != nil {
+			t.Fatalf("write after blackholed hedge: %v", err)
+		}
+		if got := string(readN(t, h.sc, len("recovered"))); got != "recovered" {
+			t.Fatalf("read = %q, want recovered", got)
+		}
+		close(releasePong)
+		h.close()
+	})
+}
+
+// TestHandoffHedgedLockedDiscardsStaleGenAfterReconnect (B14) proves that if
+// gen detaches and Run reconnects to gen+1 before trySwapOrHandoff reaches
+// handoffHedgedLocked, hr.tr is closed immediately and NOT leaked into hedgedCh
+// (so a later disconnect does not reuse the stale transport).
+func TestHandoffHedgedLockedDiscardsStaleGenAfterReconnect(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+
+		var (
+			dialN atomic.Int32
+			mu    sync.Mutex
+			conns []net.Conn
+		)
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cfg.HedgeDelay = -1 // drive trySwapOrHandoff / handoffHedgedLocked directly
+		cfg.Backoff = []time.Duration{10 * time.Millisecond}
+
+		h.start(func() (net.Conn, error) {
+			dialN.Add(1)
+			c, s := net.Pipe()
+			mu.Lock()
+			conns = append(conns, c, s)
+			mu.Unlock()
+			h.track(c)
+			h.serve(s)
+			return c, nil
+		}, cfg)
+		h.confirmOpen()
+
+		gen1 := h.cl.s.genOf()
+		start := time.Now()
+		h.cl.s.mu.Lock()
+		recvSeq1 := h.cl.s.recvSeq
+		h.cl.s.mu.Unlock()
+
+		// Disconnect gen 1 and let Run reconnect to gen 2.
+		mu.Lock()
+		_ = conns[0].Close()
+		_ = conns[1].Close()
+		mu.Unlock()
+		for h.cl.s.genOf() == gen1 || !h.cl.Connected() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		gen2 := h.cl.s.genOf()
+		if gen2 <= gen1 {
+			t.Fatalf("expected gen > %d after reconnect, got %d", gen1, gen2)
+		}
+
+		// Case 1: trySwapOrHandoff for stale gen 1 while gen 2 is connected.
+		stale1Raw, stale1Peer := net.Pipe()
+		stale1Closed := make(chan struct{})
+		h.track(stale1Raw, stale1Peer)
+		h.cl.trySwapOrHandoff(gen1, start, recvSeq1, time.Second, hedgedResult{
+			tr: &closeNotifyConn{Conn: stale1Raw, closed: stale1Closed},
+		})
+		select {
+		case <-stale1Closed:
+		default:
+			t.Fatal("stale hedged conn #1 was not closed immediately")
+		}
+
+		// Case 2: even if gen 2 is currently detached, handoffHedgedLocked for
+		// stale gen 1 must close hr.tr and NOT enqueue into hedgedCh.
+		h.cl.s.detach(gen2)
+		stale2Raw, stale2Peer := net.Pipe()
+		stale2Closed := make(chan struct{})
+		h.track(stale2Raw, stale2Peer)
+		h.cl.swapMu.Lock()
+		h.cl.handoffHedgedLocked(gen1, hedgedResult{
+			tr: &closeNotifyConn{Conn: stale2Raw, closed: stale2Closed},
+		})
+		h.cl.swapMu.Unlock()
+		select {
+		case <-stale2Closed:
+		default:
+			t.Fatal("stale hedged conn #2 was not closed immediately on gen mismatch")
+		}
+		select {
+		case leaked := <-h.cl.hedgedCh:
+			_ = leaked.tr.Close()
+			t.Fatal("stale hedged conn leaked into hedgedCh")
+		default:
+		}
+
+		// Run should reconnect via primary dial (dial #3) cleanly.
+		if _, err := h.cl.Conn().Write([]byte("gen3-ok")); err != nil {
+			t.Fatalf("write after stale handoff: %v", err)
+		}
+		if got := string(readN(t, h.sc, len("gen3-ok"))); got != "gen3-ok" {
+			t.Fatalf("read = %q, want gen3-ok", got)
+		}
+		if got := dialN.Load(); got < 3 {
+			t.Fatalf("dialN = %d, want >= 3", got)
+		}
+
+		h.close()
+	})
+}
+
+// TestStartHedgedDialAtomicWithDetach (B14) proves startHedgedDial checks
+// shouldHedge under probeMu atomically with hedgedDone registration, so a
+// detached generation never launches a parallel hedged dial.
+func TestStartHedgedDialAtomicWithDetach(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+		var hedgeCalls atomic.Int32
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cfg.HedgeDelay = -1
+		cfg.Backoff = []time.Duration{time.Hour}
+		cfg.HedgeDial = func(ctx context.Context) (net.Conn, func(), error) {
+			hedgeCalls.Add(1)
+			return nil, nil, errors.New("should not be called")
+		}
+
+		c1, s1 := net.Pipe()
+		h.track(c1)
+		h.serve(s1)
+		h.start(oneShotDial(c1), cfg)
+		h.confirmOpen()
+
+		h.cl.s.mu.Lock()
+		gen := h.cl.s.gen
+		recvSeq := h.cl.s.recvSeq
+		h.cl.s.mu.Unlock()
+		start := time.Now()
+
+		// Detach gen before startHedgedDial runs.
+		h.cl.s.detach(gen)
+		h.cl.startHedgedDial(gen, start, recvSeq, time.Second)
+
+		if hd := h.cl.activeHedgedDial(); hd != nil {
+			t.Fatal("activeHedgedDial is non-nil after detached startHedgedDial")
+		}
+		if got := hedgeCalls.Load(); got != 0 {
+			t.Fatalf("HedgeDial called %d times on detached gen, want 0", got)
+		}
+		h.close()
+	})
+}
+
+// TestTrySwapOrHandoffDetachMidProbeReusesBrWithoutDoubleMagic (B9 + B14)
+// proves that when gen detaches while trySwapOrHandoff is running probeRTT on
+// the hedged transport, the completed hr (carrying br and probeRTT) is handed
+// off to Run and reattached cleanly without resending magic.
+func TestTrySwapOrHandoffDetachMidProbeReusesBrWithoutDoubleMagic(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+
+		var (
+			dialN           atomic.Int32
+			commitN         atomic.Int32
+			oldPongSeen     = make(chan struct{})
+			releaseOldPong  = make(chan struct{})
+			hedgePongSeen   = make(chan struct{})
+			releaseHedgePng = make(chan struct{})
+			mu              sync.Mutex
+			firstC, firstS  net.Conn
+		)
+
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cfg.ProbeTimeout = 2 * time.Second
+		cfg.HedgeDelay = 400 * time.Millisecond
+		cfg.Backoff = []time.Duration{50 * time.Millisecond}
+		cfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
+			c2, s2 := net.Pipe()
+			h.track(c2, s2)
+			h.serve(&gatePongConn{Conn: s2, seenCh: hedgePongSeen, release: releaseHedgePng})
+			return c2, func() { commitN.Add(1) }, nil
+		}
+
+		h.start(func() (net.Conn, error) {
+			if dialN.Add(1) > 1 {
+				return nil, errors.New("unexpected primary redial")
+			}
+			c1, s1 := net.Pipe()
+			mu.Lock()
+			firstC, firstS = c1, s1
+			mu.Unlock()
+			h.track(c1, s1)
+			h.serve(&gatePongConn{Conn: s1, seenCh: oldPongSeen, release: releaseOldPong})
+			return c1, nil
+		}, cfg)
+		h.confirmOpen()
+
+		h.cl.ProbeNow()
+		<-oldPongSeen
+		// Wait for HedgeDelay (400ms) -> HedgeDial -> trySwapOrHandoff -> probeRTT
+		// sending magic+PING on c2 and server gating PONG on s2.
+		<-hedgePongSeen
+
+		// Detach old transport mid-probeRTT! Run will wait on activeHedgedDial().
+		mu.Lock()
+		c1, s1 := firstC, firstS
+		mu.Unlock()
+		_ = c1.Close()
+		_ = s1.Close()
+		close(releaseOldPong)
+		synctest.Wait()
+
+		// Release PONG on hedged s2: probeRTT finishes with hr.br != nil,
+		// trySwapOrHandoff sees hedgeDetached and hands hr off to Run, which
+		// must reattach using hr.br without resending magic.
+		close(releaseHedgePng)
+
+		const msg = "mid-probe-handoff-ok"
+		if _, err := h.cl.Conn().Write([]byte(msg)); err != nil {
+			t.Fatalf("write after mid-probe handoff: %v", err)
+		}
+		if got := string(readN(t, h.sc, len(msg))); got != msg {
+			t.Fatalf("read = %q, want %q", got, msg)
+		}
+		if got := dialN.Load(); got != 1 {
+			t.Fatalf("primary dialN = %d, want 1 (Run must reuse pre-probed hedged conn)", got)
+		}
+		if got := commitN.Load(); got != 1 {
+			t.Fatalf("commitN = %d, want 1", got)
 		}
 
 		h.close()
