@@ -1,9 +1,56 @@
 package mesh
 
 import (
+	"container/list"
 	"sync"
 	"time"
 )
+
+const defaultMaxSeen = 4096
+
+type seenEntry struct {
+	key string
+	at  time.Time
+}
+
+// touchSeen records activity for key at time at, maintaining an LRU bounded by
+// maxSeen (defaultMaxSeen when <= 0). Caller must hold m.mu.
+func (m *Mesh) touchSeen(key string, at time.Time) {
+	if m.seen == nil {
+		m.seen = map[string]*list.Element{}
+	}
+	if m.seenLRU == nil {
+		m.seenLRU = list.New()
+	}
+	if el, ok := m.seen[key]; ok {
+		el.Value.(*seenEntry).at = at
+		m.seenLRU.MoveToFront(el)
+		return
+	}
+	el := m.seenLRU.PushFront(&seenEntry{key: key, at: at})
+	m.seen[key] = el
+	limit := m.maxSeen
+	if limit <= 0 {
+		limit = defaultMaxSeen
+	}
+	for len(m.seen) > limit {
+		var victim *list.Element
+		for e := m.seenLRU.Back(); e != nil; e = e.Prev() {
+			if m.ssh[e.Value.(*seenEntry).key] == 0 {
+				victim = e
+				break
+			}
+		}
+		if victim == nil {
+			victim = m.seenLRU.Back()
+		}
+		if victim == nil {
+			break
+		}
+		m.seenLRU.Remove(victim)
+		delete(m.seen, victim.Value.(*seenEntry).key)
+	}
+}
 
 // AttachSSH registers an open SSH connection of key; call the returned func
 // when the connection ends. Presence only: the server ends a revoked key's
@@ -11,8 +58,11 @@ import (
 // access as they run.
 func (m *Mesh) AttachSSH(key string) (detach func()) {
 	m.mu.Lock()
+	if m.ssh == nil {
+		m.ssh = map[string]int{}
+	}
 	m.ssh[key]++
-	m.seen[key] = time.Now()
+	m.touchSeen(key, time.Now())
 	m.mu.Unlock()
 	var once sync.Once
 	return func() {
@@ -21,7 +71,9 @@ func (m *Mesh) AttachSSH(key string) (detach func()) {
 			if m.ssh[key]--; m.ssh[key] <= 0 {
 				delete(m.ssh, key)
 			}
-			m.seen[key] = time.Now()
+			if _, ok := m.seen[key]; ok {
+				m.touchSeen(key, time.Now())
+			}
 			m.mu.Unlock()
 		})
 	}
@@ -32,7 +84,10 @@ func (m *Mesh) AttachSSH(key string) (detach func()) {
 func (m *Mesh) SSHSeen(key string) (connected bool, last time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.ssh[key] > 0, m.seen[key]
+	if el, ok := m.seen[key]; ok {
+		last = el.Value.(*seenEntry).at
+	}
+	return m.ssh[key] > 0, last
 }
 
 // Generation is incremented on every membership or presence change.
@@ -71,6 +126,11 @@ func (m *Mesh) notifyRoomChanged(roomID string) {
 // re-added starts with no last-seen timestamp until it connects again.
 func (m *Mesh) dropSeen(key string) {
 	m.mu.Lock()
-	delete(m.seen, key)
+	if el, ok := m.seen[key]; ok {
+		if m.seenLRU != nil {
+			m.seenLRU.Remove(el)
+		}
+		delete(m.seen, key)
+	}
 	m.mu.Unlock()
 }

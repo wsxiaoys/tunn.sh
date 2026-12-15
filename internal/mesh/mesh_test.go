@@ -571,6 +571,114 @@ func TestSSHPresence(t *testing.T) {
 	}
 }
 
+func TestSSHSeenLRUEviction(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.m.maxSeen = 3
+
+	// Insert k1, k2, k3 (oldest -> newest: k1, k2, k3).
+	f.m.AttachSSH("k1")()
+	f.m.AttachSSH("k2")()
+	f.m.AttachSSH("k3")()
+
+	// Touch k1 so k2 becomes the least-recently-used key.
+	f.m.AttachSSH("k1")()
+
+	// Insert k4: k2 must be evicted, while k1, k3, k4 stay.
+	f.m.AttachSSH("k4")()
+
+	if _, last := f.m.SSHSeen("k2"); !last.IsZero() {
+		t.Fatalf("k2 should have been evicted, got last=%v", last)
+	}
+	for _, k := range []string{"k1", "k3", "k4"} {
+		if on, last := f.m.SSHSeen(k); on || last.IsZero() {
+			t.Fatalf("SSHSeen(%s) = (%v, %v), want (false, non-zero)", k, on, last)
+		}
+	}
+
+	// Strictly bounded under many insertions.
+	for i := 0; i < 20; i++ {
+		f.m.AttachSSH(fmt.Sprintf("extra-%d", i))()
+		f.m.mu.Lock()
+		nMap, nList := len(f.m.seen), f.m.seenLRU.Len()
+		f.m.mu.Unlock()
+		if nMap > 3 || nList > 3 || nMap != nList {
+			t.Fatalf("after extra-%d: len(seen)=%d, seenLRU.Len()=%d, want <= 3 and equal", i, nMap, nList)
+		}
+	}
+}
+
+func TestSSHSeenEvictsDisconnectedBeforeConnected(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.m.maxSeen = 3
+
+	// k1 is oldest and stays connected; k2 is newer and disconnected; k3 stays connected.
+	d1 := f.m.AttachSSH("k1")
+	f.m.AttachSSH("k2")()
+	d3 := f.m.AttachSSH("k3")
+
+	// Inserting k4 must prefer evicting disconnected k2 over older connected k1.
+	d4 := f.m.AttachSSH("k4")
+	if _, last := f.m.SSHSeen("k2"); !last.IsZero() {
+		t.Fatalf("disconnected k2 should have been evicted before connected k1, got last=%v", last)
+	}
+	for _, k := range []string{"k1", "k3", "k4"} {
+		if on, last := f.m.SSHSeen(k); !on || last.IsZero() {
+			t.Fatalf("SSHSeen(%s) = (%v, %v), want (true, non-zero)", k, on, last)
+		}
+	}
+
+	// When all entries are connected, cap is still strictly enforced by evicting
+	// the oldest connected entry (k1).
+	d5 := f.m.AttachSSH("k5")
+	f.m.mu.Lock()
+	nMap, nList := len(f.m.seen), f.m.seenLRU.Len()
+	f.m.mu.Unlock()
+	if nMap != 3 || nList != 3 {
+		t.Fatalf("len(seen)=%d, seenLRU.Len()=%d, want 3", nMap, nList)
+	}
+	if on, last := f.m.SSHSeen("k1"); !on || !last.IsZero() {
+		t.Fatalf("SSHSeen(k1) = (%v, %v), want (true, zero) after fallback eviction", on, last)
+	}
+	for _, k := range []string{"k3", "k4", "k5"} {
+		if on, last := f.m.SSHSeen(k); !on || last.IsZero() {
+			t.Fatalf("SSHSeen(%s) = (%v, %v), want (true, non-zero)", k, on, last)
+		}
+	}
+
+	d1()
+	d3()
+	d4()
+	d5()
+}
+
+func TestDropSeenWhileConnectedDoesNotResurrect(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	detach := f.m.AttachSSH(f.admin)
+	if on, last := f.m.SSHSeen(f.admin); !on || last.IsZero() {
+		t.Fatalf("SSHSeen(admin) = (%v, %v), want (true, non-zero)", on, last)
+	}
+
+	f.m.dropSeen(f.admin)
+	if on, last := f.m.SSHSeen(f.admin); !on || !last.IsZero() {
+		t.Fatalf("after dropSeen while connected: SSHSeen(admin) = (%v, %v), want (true, zero)", on, last)
+	}
+
+	detach()
+	if on, last := f.m.SSHSeen(f.admin); on || !last.IsZero() {
+		t.Fatalf("after detach: SSHSeen(admin) = (%v, %v), want (false, zero)", on, last)
+	}
+	f.m.mu.Lock()
+	nMap, nList := len(f.m.seen), f.m.seenLRU.Len()
+	f.m.mu.Unlock()
+	if nMap != 0 || nList != 0 {
+		t.Fatalf("len(seen)=%d, seenLRU.Len()=%d, want 0", nMap, nList)
+	}
+}
+
 // cleanCandidates keeps only usable candidates: a peer-dialable IP, a real
 // port, a known type ("host" or "srflx"), and no loopback/link-local/
 // unspecified/multicast/CGNAT address. A "srflx" candidate must also be
