@@ -9,10 +9,12 @@ import (
 	"strings"
 )
 
-// ClientDownload describes a downloadable tunn client binary on disk.
+// ClientDownload describes a downloadable tunn client binary, either as a
+// local filesystem path or as an external HTTPS redirect target.
 type ClientDownload struct {
-	Path     string // filesystem path to the binary
-	Filename string // e.g. "tunn-darwin-arm64" or "tunn-windows-amd64.exe"
+	Path        string // filesystem path to the binary (local dev/tests)
+	RedirectURL string // external HTTPS URL to 302-redirect to (production)
+	Filename    string // e.g. "tunn-darwin-arm64" or "tunn-windows-amd64.exe"
 }
 
 // Installer supplies the public HTTPS device install scripts and client
@@ -39,7 +41,16 @@ func (s *Server) serveInstallPS1(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request) {
 	dl, ok := s.cfg.Installer.Download(r.PathValue("os"), r.PathValue("arch"))
-	if !ok || dl.Path == "" {
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if dl.RedirectURL != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, dl.RedirectURL, http.StatusFound)
+		return
+	}
+	if dl.Path == "" {
 		http.NotFound(w, r)
 		return
 	}

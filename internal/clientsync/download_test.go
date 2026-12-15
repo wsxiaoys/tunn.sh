@@ -2,6 +2,8 @@ package clientsync
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -63,7 +65,7 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sshCmd, dir, bin := stageBinary(t, []byte(tc.body))
-			err := downloadBinary(context.Background(), sshCmd, "tunn.sh", platform, dir, shaOf([]byte(tc.body)))
+			err := downloadBinary(context.Background(), sshCmd, "tunn.sh", platform, dir, shaOf([]byte(tc.body)), "")
 			if tc.wantErr && err == nil {
 				t.Fatal("downloadBinary accepted a binary that fails the pre-flight check")
 			}
@@ -80,5 +82,33 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 				t.Errorf("$cache/tunn = %q, want the payload", got)
 			}
 		})
+	}
+}
+
+func TestDownloadBinaryHTTP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX #!/bin/sh scripts")
+	}
+	body := []byte("#!/bin/sh\nexit 0\n")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "tunn")
+	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Passing a nonexistent ssh command proves downloadBinary uses HTTP when downloadURL is set.
+	if err := downloadBinary(context.Background(), []string{"/nonexistent-ssh"}, "tunn.sh", runtime.GOOS+"/"+runtime.GOARCH, dir, shaOf(body), ts.URL+"/tunn"); err != nil {
+		t.Fatalf("downloadBinary(HTTP) = %v, want nil", err)
+	}
+	got, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(body) {
+		t.Errorf("$cache/tunn = %q, want %q", got, body)
 	}
 }

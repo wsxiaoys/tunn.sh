@@ -418,3 +418,38 @@ func TestNewLogger(t *testing.T) {
 		}
 	})
 }
+
+func TestParseConfigDownloadBaseURL(t *testing.T) {
+	t.Parallel()
+	t.Run("env_default", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
+			mapEnv(map[string]string{"TUNN_DL_BASE_URL": "https://env.example/dl"}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.DownloadBaseURL != "https://env.example/dl" {
+			t.Errorf("DownloadBaseURL = %q, want https://env.example/dl", cfg.DownloadBaseURL)
+		}
+	})
+
+	t.Run("flag_overrides_env", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--dl-base-url", "https://flag.example/dl"},
+			mapEnv(map[string]string{"TUNN_DL_BASE_URL": "https://env.example/dl"}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.DownloadBaseURL != "https://flag.example/dl" {
+			t.Errorf("DownloadBaseURL = %q, want https://flag.example/dl", cfg.DownloadBaseURL)
+		}
+	})
+}

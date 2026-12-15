@@ -167,6 +167,10 @@ type Msg struct {
 	// node's platform, so the node can replace itself when the server
 	// publishes a newer build. "" when the server has none for the platform.
 	Build string `json:"build,omitempty"`
+	// DownloadURL is the HTTPS URL for downloading the client binary matching
+	// Build (e.g. a GitHub Release asset). "" when the server serves binaries
+	// over SSH download instead (local dev/tests).
+	DownloadURL string `json:"download_url,omitempty"`
 	// Skill is the room's agent skill (markdown), which the node installs on
 	// every connect (M12). The server is its single source of truth.
 	Skill string `json:"skill,omitempty"`

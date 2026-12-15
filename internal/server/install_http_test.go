@@ -274,12 +274,102 @@ func TestHTTPInstallSHFallbackWhenNoClient(t *testing.T) {
 func TestInstallSnippetHTTPSanitizesNewlines(t *testing.T) {
 	t.Parallel()
 	pub := ParsePublic("tunn.sh")
-	sh := installSnippetHTTP(pub, nil, "https://tunn.sh\nrm -rf /")
+	sh := installSnippetHTTP(pub, nil, "", "https://tunn.sh\nrm -rf /")
 	if strings.Contains(sh, "\nrm -rf /") {
 		t.Errorf("newline injected into installSnippetHTTP:\n%s", sh)
 	}
-	ps1 := installSnippetHTTPPS1(pub, nil, "https://tunn.sh\r\nWrite-Host pwned")
+	ps1 := installSnippetHTTPPS1(pub, nil, "", "https://tunn.sh\r\nWrite-Host pwned")
 	if strings.Contains(ps1, "\nWrite-Host pwned") {
 		t.Errorf("newline injected into installSnippetHTTPPS1:\n%s", ps1)
+	}
+}
+
+func TestHTTPInstallWithDownloadBaseURL(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	linuxSum := strings.Repeat("a", 64)
+	winSum := strings.Repeat("b", 64)
+	manifest := linuxSum + "  tunn-linux-amd64\n" + winSum + "  tunn-windows-amd64.exe\n"
+	if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const dlBase = "https://releases.example.com/prod"
+	srv, err := New(Config{
+		Addr:            "127.0.0.1:2222",
+		HostKeyPath:     filepath.Join(t.TempDir(), "host_ed25519"),
+		WebAddr:         "127.0.0.1:0",
+		Public:          "tunn.sh",
+		ClientsDir:      dir,
+		DownloadBaseURL: dlBase,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Web.Handler)
+	defer ts.Close()
+
+	// GET /dl/{os}/{arch} returns 302 Found to <dlBase>/<filename>.
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := noRedirect.Get(ts.URL + "/dl/linux/amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("GET /dl/linux/amd64 = %d, want 302", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Location"); got != dlBase+"/tunn-linux-amd64" {
+		t.Errorf("Location = %q, want %q", got, dlBase+"/tunn-linux-amd64")
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+
+	// GET /dl/windows/amd64 redirects to .exe filename.
+	resp, err = noRedirect.Get(ts.URL + "/dl/windows/amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != dlBase+"/tunn-windows-amd64.exe" {
+		t.Errorf("GET /dl/windows/amd64 = %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// GET /install.sh uses direct <dlBase>/tunn-$os-$arch URL.
+	resp, err = http.Get(ts.URL + "/install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shBody, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(shBody), `url='`+dlBase+`'"/tunn-$os-$arch"`) {
+		t.Errorf("/install.sh missing direct dlBaseURL:\n%s", shBody)
+	}
+	if strings.Contains(string(shBody), "/dl/$os/$arch") {
+		t.Errorf("/install.sh should not use /dl/ when dlBaseURL is set:\n%s", shBody)
+	}
+
+	// GET /install.ps1 uses direct <dlBase>/tunn-windows-$arch.exe URL.
+	resp, err = http.Get(ts.URL + "/install.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps1Body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ps1Body), `$url = '`+dlBase+`' + "/tunn-windows-$arch.exe"`) {
+		t.Errorf("/install.ps1 missing direct dlBaseURL:\n%s", ps1Body)
+	}
+	if strings.Contains(string(ps1Body), "/dl/windows/$arch") {
+		t.Errorf("/install.ps1 should not use /dl/ when dlBaseURL is set:\n%s", ps1Body)
 	}
 }

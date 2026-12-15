@@ -47,18 +47,19 @@ import (
 
 // Config configures the server.
 type Config struct {
-	Addr        string // listen address
-	HostKeyPath string // generated on first run if absent
-	HostKeyPEM  []byte // inline private key; alternative to HostKeyPath
-	RoomsDir    string // room-<id>.json files ("" = in memory)
-	RedisURL    string // keep rooms in this Redis instead; alternative to RoomsDir
-	ClientPath  string // single `tunn` client binary (server OS/arch)
-	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
-	Public      string // how clients reach us: "tunn.sh" or "host:port"
-	EdgeAddr    string // inter-edge HOST:PORT, bound and advertised verbatim, or "auto" ("" = none); needs RedisURL
-	EdgeRegion  string // this edge's region, shown on the nodes it holds ("" = none); used with RedisURL only
-	NodeRate    int    // bytes per second per node across its relayed data streams, both directions together (0 = no limit)
-	NodeBurst   int    // bytes a node moves before NodeRate applies (0 = mesh.DefaultNodeBurst); no flag
+	Addr            string // listen address
+	HostKeyPath     string // generated on first run if absent
+	HostKeyPEM      []byte // inline private key; alternative to HostKeyPath
+	RoomsDir        string // room-<id>.json files ("" = in memory)
+	RedisURL        string // keep rooms in this Redis instead; alternative to RoomsDir
+	ClientPath      string // single `tunn` client binary (server OS/arch)
+	ClientsDir      string // directory of tunn-<os>-<arch> binaries or SHA256SUMS (overrides ClientPath)
+	DownloadBaseURL string // external HTTPS base URL for client binary downloads ("" = local files or default in SHA256SUMS-only mode)
+	Public          string // how clients reach us: "tunn.sh" or "host:port"
+	EdgeAddr        string // inter-edge HOST:PORT, bound and advertised verbatim, or "auto" ("" = none); needs RedisURL
+	EdgeRegion      string // this edge's region, shown on the nodes it holds ("" = none); used with RedisURL only
+	NodeRate        int    // bytes per second per node across its relayed data streams, both directions together (0 = no limit)
+	NodeBurst       int    // bytes a node moves before NodeRate applies (0 = mesh.DefaultNodeBurst); no flag
 
 	WebAddr          string   // tunn.sh HTTP listen address ("" = off)
 	WebOrigins       []string // allowed page origins (default: AppURL's origin)
@@ -83,8 +84,9 @@ type Config struct {
 // The hosted page and relay. A pairing link names the relay only when it
 // differs from DefaultRelayURL (the page's default).
 const (
-	DefaultAppURL   = "https://tunn.sh"
-	DefaultRelayURL = "wss://tunn.sh"
+	DefaultAppURL          = "https://tunn.sh"
+	DefaultRelayURL        = "wss://tunn.sh"
+	DefaultDownloadBaseURL = "https://github.com/wsxiaoys/tunn.sh/releases/download/prod"
 )
 
 // Server bundles the SSH server with its shared state.
@@ -97,12 +99,13 @@ type Server struct {
 	// InterEdge listens on Config.EdgeAddr and serves splices to the nodes
 	// this edge holds; Peers dials the other edges for splices to theirs
 	// Both nil without an inter-edge address.
-	InterEdge *interedge.Listener
-	Peers     *interedge.Pool
-	EdgeAddr  string // the inter-edge address peers see: Config.EdgeAddr, or what "auto" resolved to ("" = none)
-	Live      string // where the store, mesh and pairing live: "local" or "redis (edge <id>[, region <r>])"
-	Public    Public
-	AppURL    string
+	InterEdge       *interedge.Listener
+	Peers           *interedge.Pool
+	EdgeAddr        string // the inter-edge address peers see: Config.EdgeAddr, or what "auto" resolved to ("" = none)
+	Live            string // where the store, mesh and pairing live: "local" or "redis (edge <id>[, region <r>])"
+	Public          Public
+	AppURL          string
+	DownloadBaseURL string // effective HTTPS base URL for client binary downloads ("" = local files)
 
 	// StunAddr is the bound STUN UDP address ("" = off). It is the real bound
 	// address, so a wildcard or an ingress-preserving address resolves to what
@@ -239,6 +242,24 @@ func edgeIdentity() string {
 	return host + "-" + hex.EncodeToString(b)
 }
 
+// validateDownloadBaseURL validates cfg.DownloadBaseURL when non-empty and
+// returns it with any trailing slash removed.
+func validateDownloadBaseURL(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] == 0x7f {
+			return "", fmt.Errorf("bad download base URL %q", raw)
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("bad download base URL %q", raw)
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
 // New builds a tunn.sh server. Call SSH.ListenAndServe or SSH.Serve.
 func New(cfg Config) (*Server, error) {
 	lv, err := openLive(cfg)
@@ -260,23 +281,31 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	dlBaseURL, err := validateDownloadBaseURL(cfg.DownloadBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	if dlBaseURL == "" && !clients.empty() && !clients.hasLocalFiles() {
+		dlBaseURL = DefaultDownloadBaseURL
+	}
 	if cfg.AppURL == "" {
 		cfg.AppURL = DefaultAppURL
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
 	s = &Server{
-		Mesh:      lv.mesh,
-		Pair:      lv.pair,
-		InterEdge: lv.interEdge,
-		Peers:     lv.peers,
-		EdgeAddr:  lv.edgeAddr,
-		Live:      lv.desc,
-		Public:    ParsePublic(cfg.Public),
-		AppURL:    cfg.AppURL,
-		relayURL:  cfg.RelayURL,
-		meshStop:  lv.stopMesh,
-		clients:   clients,
-		callers:   newCallerSessions(lv.mesh.Store),
+		Mesh:            lv.mesh,
+		Pair:            lv.pair,
+		InterEdge:       lv.interEdge,
+		Peers:           lv.peers,
+		EdgeAddr:        lv.edgeAddr,
+		Live:            lv.desc,
+		Public:          ParsePublic(cfg.Public),
+		AppURL:          cfg.AppURL,
+		DownloadBaseURL: dlBaseURL,
+		relayURL:        cfg.RelayURL,
+		meshStop:        lv.stopMesh,
+		clients:         clients,
+		callers:         newCallerSessions(lv.mesh.Store),
 	}
 	s.Mesh.OnRoomChanged(s.callers.recheck)
 	s.sweepStop = s.callers.sweep(callerSweepInterval)
@@ -293,6 +322,16 @@ func New(cfg Config) (*Server, error) {
 		}
 		sum := c.sum()
 		return sum, sum != ""
+	}
+	s.Mesh.ClientDownloadURL = func(platform string) string {
+		if s.DownloadBaseURL == "" {
+			return ""
+		}
+		c, ok := clients.get(platform)
+		if !ok || c.filename == "" {
+			return ""
+		}
+		return s.DownloadBaseURL + "/" + c.filename
 	}
 	pushProv, err := push.NewFromEnv()
 	if err != nil {
@@ -407,7 +446,7 @@ func New(cfg Config) (*Server, error) {
 		rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
 			HandleSSH: s.HandleConn, AppUpstream: appUpstream,
-			Installer: httpInstaller{pub: s.Public, clients: s.clients}})
+			Installer: httpInstaller{pub: s.Public, clients: s.clients, dlBaseURL: s.DownloadBaseURL}})
 		s.Web = &http.Server{
 			Addr:              cfg.WebAddr,
 			Handler:           rel.Handler(),
@@ -737,7 +776,7 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 		return 1
 	case ok && res.IsNode() && opts.code == "":
 		// Already a node: a retried connect prints the bootstrapper.
-		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
+		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
 	case ok && res.IsNode() && opts.code != "":
 		// Already a node in a room: refuse --code without calling cmdInvite
@@ -753,7 +792,7 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+err.Error()))
 			return 1
 		}
-		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
+		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
 	case opts.code != "":
 		// A code may be redeemed by an unknown key, or by a key already in
@@ -787,7 +826,7 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 		fmt.Fprint(sess, inviteErrorScript(s.Public, inviteReason(err, roomID)))
 		return 0
 	}
-	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
+	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 	return 0
 }
 
@@ -841,6 +880,14 @@ func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
 	c, ok := s.clients.get(args[0])
 	if !ok {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn client for %s (available: %s)\n", args[0], s.clients.list())
+		return 1
+	}
+	if s.DownloadBaseURL != "" {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: binary downloads are served over HTTPS at %s/%s; re-run the installer to upgrade\n", s.DownloadBaseURL, c.filename)
+		return 1
+	}
+	if c.path == "" {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn client for %s on this server\n", args[0])
 		return 1
 	}
 	f, err := os.Open(c.path)

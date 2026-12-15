@@ -3,7 +3,6 @@ package server
 import (
 	"flag"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"charm.land/ssh"
@@ -40,14 +39,14 @@ func (s *Server) cmdInstall(sess ssh.Session, args []string) int {
 	}
 	if *ps1 {
 		if *dial {
-			fmt.Fprint(sess, installSnippetPS1(s.Public, s.clients))
+			fmt.Fprint(sess, installSnippetPS1(s.Public, s.clients, s.DownloadBaseURL))
 			return 0
 		}
 		fmt.Fprint(sess, sshconfig.SnippetPS1(s.Public.Host, s.Public.Port, ""))
 		return 0
 	}
 	if *dial {
-		fmt.Fprint(sess, installSnippet(s.Public, s.clients))
+		fmt.Fprint(sess, installSnippet(s.Public, s.clients, s.DownloadBaseURL))
 		return 0
 	}
 	fmt.Fprint(sess, sshconfig.Snippet(s.Public.Host, s.Public.Port, ""))
@@ -59,8 +58,8 @@ func (s *Server) cmdInstall(sess ssh.Session, args []string) int {
 // run the interactive setup checklist and apply chosen components. If the
 // download fails, it falls back cleanly to writing the ProxyJump ssh config
 // block so `ssh <name>.tunn` still works without the client binary.
-func installSnippet(pub Public, clients *clientSet) string {
-	fetch, _ := clientInstallScript(pub, clients, false, `"$cache/tunn"`)
+func installSnippet(pub Public, clients *clientSet, dlBaseURL string) string {
+	fetch, _ := clientInstallScript(pub, clients, dlBaseURL, false, `"$cache/tunn"`)
 	return `#!/bin/sh
 # tunn.sh installer — pipe me to sh:  ` + pub.SSH() + ` install | sh
 set -eu
@@ -80,12 +79,16 @@ fi
 // directly as UTF-8 without BOM. Wrapped in `& { ... }` so
 // `$ErrorActionPreference` and local variables stay isolated from the caller's
 // interactive session when piped to `Invoke-Expression`.
-func installSnippetPS1(pub Public, clients *clientSet) string {
-	fetch := clientInstallScriptPS1(pub, clients)
+func installSnippetPS1(pub Public, clients *clientSet, dlBaseURL string) string {
+	fetch := clientInstallScriptPS1(pub, clients, dlBaseURL)
+	progress := ""
+	if dlBaseURL != "" {
+		progress = "$ProgressPreference = 'SilentlyContinue'\n"
+	}
 	return `# tunn.sh installer (PowerShell) — run:  ` + pub.SSH() + ` install --ps1 | Out-String | iex
 & {
 $ErrorActionPreference = 'Stop'
-` + fetch + `if (Test-Path -LiteralPath $bin) {
+` + progress + fetch + `if (Test-Path -LiteralPath $bin) {
   $prevCache = $env:TUNN_CACHE
   $prevSSH = $env:TUNN_SSH
   $prevEAP = $ErrorActionPreference
@@ -116,11 +119,11 @@ func sanitizeBaseURL(baseURL string) string {
 // the tunn client over HTTPS (no ssh required), verifies SHA-256, links
 // ~/.local/bin/tunn, and execs `tunn install --relay <relay>`. Falls back to
 // writing the ProxyJump ssh config block if the download fails.
-func installSnippetHTTP(pub Public, clients *clientSet, baseURL string) string {
-	baseURL = sanitizeBaseURL(baseURL)
-	fetch := clientInstallScriptHTTP(clients, baseURL)
+func installSnippetHTTP(pub Public, clients *clientSet, dlBaseURL, reqBaseURL string) string {
+	reqBaseURL = sanitizeBaseURL(reqBaseURL)
+	fetch := clientInstallScriptHTTP(clients, dlBaseURL, reqBaseURL)
 	return `#!/bin/sh
-# tunn.sh installer — pipe me to sh:  curl -fsSL ` + baseURL + `/install.sh | sh
+# tunn.sh installer — pipe me to sh:  curl -fsSL ` + reqBaseURL + `/install.sh | sh
 set -eu
 umask 077
 # Install the tunn client at $cache/tunn, then run ` + "`tunn install`" + ` so you can
@@ -133,10 +136,10 @@ fi
 
 // installSnippetHTTPPS1 is the HTTPS Windows PowerShell (5.1 and 7+) device
 // installer served at `GET /install.ps1` (`irm https://tunn.sh/install.ps1 | iex`).
-func installSnippetHTTPPS1(pub Public, clients *clientSet, baseURL string) string {
-	baseURL = sanitizeBaseURL(baseURL)
-	fetch := clientInstallScriptHTTPPS1(clients, baseURL)
-	return `# tunn.sh installer (PowerShell) — run:  irm ` + baseURL + `/install.ps1 | iex
+func installSnippetHTTPPS1(pub Public, clients *clientSet, dlBaseURL, reqBaseURL string) string {
+	reqBaseURL = sanitizeBaseURL(reqBaseURL)
+	fetch := clientInstallScriptHTTPPS1(clients, dlBaseURL, reqBaseURL)
+	return `# tunn.sh installer (PowerShell) — run:  irm ` + reqBaseURL + `/install.ps1 | iex
 & {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -164,16 +167,17 @@ $ProgressPreference = 'SilentlyContinue'
 // httpInstaller adapts Server's Public config and clientSet to
 // edgehttp.Installer so edgehttp stays independent of internal/server.
 type httpInstaller struct {
-	pub     Public
-	clients *clientSet
+	pub       Public
+	clients   *clientSet
+	dlBaseURL string
 }
 
 func (h httpInstaller) InstallSH(baseURL string) string {
-	return installSnippetHTTP(h.pub, h.clients, baseURL)
+	return installSnippetHTTP(h.pub, h.clients, h.dlBaseURL, baseURL)
 }
 
 func (h httpInstaller) InstallPS1(baseURL string) string {
-	return installSnippetHTTPPS1(h.pub, h.clients, baseURL)
+	return installSnippetHTTPPS1(h.pub, h.clients, h.dlBaseURL, baseURL)
 }
 
 func (h httpInstaller) Download(goos, goarch string) (edgehttp.ClientDownload, bool) {
@@ -181,11 +185,20 @@ func (h httpInstaller) Download(goos, goarch string) (edgehttp.ClientDownload, b
 		return edgehttp.ClientDownload{}, false
 	}
 	c, ok := h.clients.get(goos + "/" + goarch)
-	if !ok || c.path == "" {
+	if !ok {
+		return edgehttp.ClientDownload{}, false
+	}
+	if h.dlBaseURL != "" {
+		return edgehttp.ClientDownload{
+			RedirectURL: h.dlBaseURL + "/" + c.filename,
+			Filename:    c.filename,
+		}, true
+	}
+	if c.path == "" {
 		return edgehttp.ClientDownload{}, false
 	}
 	return edgehttp.ClientDownload{
 		Path:     c.path,
-		Filename: filepath.Base(c.path),
+		Filename: c.filename,
 	}, true
 }

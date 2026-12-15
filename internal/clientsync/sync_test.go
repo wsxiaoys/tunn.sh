@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -457,5 +459,52 @@ func TestRunRespectsIndividualPrefs(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")); !os.IsNotExist(err) {
 		t.Errorf("Skill=false still installed skill")
+	}
+}
+
+func TestRunAppliesWithDownloadURL(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TUNN_SYNC", "")
+	dir := evalTempDir(t)
+
+	bin := filepath.Join(dir, selfupdate.BinaryName())
+	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("#!/bin/sh\nexit 0\n")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer ts.Close()
+
+	resp, _ := json.Marshal(struct {
+		Build       string `json:"build"`
+		DownloadURL string `json:"download_url"`
+		Skill       string `json:"skill"`
+	}{Build: shaOf(body), DownloadURL: ts.URL + "/tunn", Skill: "SKILL-HTTPS"})
+
+	// sync-inline fails if ssh download is called, proving HTTPS download_url was used.
+	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", string(resp), "--"}
+
+	old := execPath
+	t.Cleanup(func() { execPath = old })
+	execPath = func() (string, error) { return bin, nil }
+	if runtime.GOOS == "windows" {
+		oldPreflight := preflightCheck
+		t.Cleanup(func() { preflightCheck = oldPreflight })
+		preflightCheck = func(context.Context, string) error { return nil }
+	}
+
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err != nil {
+		t.Fatalf("Run(download_url) = %v", err)
+	}
+	got, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(body) {
+		t.Errorf("<cache>/tunn = %q, want %q", got, body)
 	}
 }

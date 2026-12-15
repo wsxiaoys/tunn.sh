@@ -1111,3 +1111,34 @@ func TestNodeRestrictedLivePush(t *testing.T) {
 		t.Fatalf("after unrestrict AuthorizedKeys = %v, want [admin mac cpu]", msg.AuthorizedKeys)
 	}
 }
+
+func TestWelcomeDownloadURL(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.m.ClientSum = func(platform string) (string, bool) {
+		if platform == "linux/amd64" {
+			return strings.Repeat("a", 64), true
+		}
+		return "", false
+	}
+	f.m.ClientDownloadURL = func(platform string) string {
+		if platform == "linux/amd64" {
+			return "https://github.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"
+		}
+		return ""
+	}
+	nd := connectNode(t, f.m, f.gpu)
+	if nd.w.Build != strings.Repeat("a", 64) {
+		t.Fatalf("welcome Build = %q", nd.w.Build)
+	}
+	wantURL := "https://github.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"
+	if nd.w.DownloadURL != wantURL {
+		t.Fatalf("welcome DownloadURL = %q, want %q", nd.w.DownloadURL, wantURL)
+	}
+
+	// Unknown platform -> empty Build and empty DownloadURL.
+	nd2 := connectHello(t, f.m, f.cpu, proto.Msg{Type: proto.TypeHello, Platform: "plan9/mips"})
+	if nd2.w.Build != "" || nd2.w.DownloadURL != "" {
+		t.Fatalf("unknown platform welcome = (%q, %q), want empty", nd2.w.Build, nd2.w.DownloadURL)
+	}
+}

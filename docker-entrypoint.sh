@@ -14,7 +14,10 @@
 #                 set, TUNN_ROOMS is ignored
 #   TUNN_HOST_KEY SSH host private key as inline OpenSSH/PEM text; when set,
 #                 no key file and no volume is needed
-#   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients (default: image path)
+#   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients or SHA256SUMS (default: image path)
+#   TUNN_DL_BASE_URL HTTPS base URL for tunn client binary downloads
+#                 (default: https://github.com/wsxiaoys/tunn.sh/releases/download/prod;
+#                 empty = serve local binaries from TUNN_CLIENTS when present)
 #   TUNN_EDGE_ADDR this machine's private inter-edge HOST:PORT, bound and
 #                 advertised verbatim, or "auto": the host's single ULA IPv6
 #                 address (fc00::/7) on :7443, so one fleet-wide value serves
@@ -93,6 +96,8 @@ esac
 [ -n "$edge_region" ] && set -- --edge-region "$edge_region" "$@"
 [ -n "${TUNN_STUN_ADDR:-}" ] && set -- --stun-addr "$TUNN_STUN_ADDR" "$@"
 [ -n "${TUNN_NODE_RATE:-}" ] && set -- --node-rate "$TUNN_NODE_RATE" "$@"
+dl_base_url="${TUNN_DL_BASE_URL-https://github.com/wsxiaoys/tunn.sh/releases/download/prod}"
+[ -n "$dl_base_url" ] && set -- --dl-base-url "$dl_base_url" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
 # --key (which would be a second, conflicting source) must not be passed.

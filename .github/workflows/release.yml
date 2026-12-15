@@ -4,10 +4,12 @@ name: release
 # (or triggered manually via workflow_dispatch). The `build` job builds and
 # signs the dist/ binaries ONCE; two consumers take that same artifact — a
 # `latest` GitHub Release carrying the five Go tunn clients, and the container
-# image pushed to GHCR as `:latest`. (The sideloadable Android APK is built by
-# android.yml alongside the Play bundle and published to the `prod` release.)
-# The image packages the built binaries (the Dockerfile is package-only); it
-# does not rebuild them.
+# image pushed to GHCR as `:latest` (which ships the server binary plus
+# SHA256SUMS, and runs after `clients` so release assets are live before the
+# image referencing their checksums is pushed). (The sideloadable Android APK
+# is built by android.yml alongside the Play bundle and published to the `prod`
+# release.) The image packages the built artifacts (the Dockerfile is
+# package-only); it does not rebuild them.
 on:
   workflow_run:
     workflows: ["build"]
@@ -224,7 +226,7 @@ jobs:
 
   image:
     name: build + push image (ghcr :latest)
-    needs: build
+    needs: [build, clients]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -232,8 +234,9 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      # The Dockerfile is package-only: it COPYs dist/ and ships whatever
-      # signature the darwin client already carries from the build job.
+      # The Dockerfile is package-only: it COPYs the server binary and
+      # SHA256SUMS from dist/ (not the 5 client binaries, which `clients`
+      # already published to GitHub Releases).
       - uses: actions/download-artifact@v4
         with:
           name: dist

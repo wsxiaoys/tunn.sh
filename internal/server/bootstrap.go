@@ -48,10 +48,13 @@ func (p Public) SSH() string {
 
 // ── client binaries ────────────────────────────────────────────────────────
 
-// client is one `tunn` binary served to nodes.
+// client is one `tunn` binary known to this server, either present on disk
+// (path != "") or referenced by checksum from SHA256SUMS (path == "").
 type client struct {
-	path     string
-	platform string // "darwin/arm64"
+	path      string
+	filename  string // e.g. "tunn-linux-amd64", "tunn-windows-amd64.exe"
+	platform  string // "darwin/arm64"
+	fixedHash string // sha256 from SHA256SUMS when path == ""
 
 	mu   sync.Mutex
 	size int64
@@ -70,6 +73,28 @@ func newClientSet() *clientSet {
 	return &clientSet{byPlatform: map[string]*client{}}
 }
 
+// clientFilename returns the release artifact filename for platform (e.g.
+// "tunn-linux-amd64" or "tunn-windows-amd64.exe").
+func clientFilename(platform string) (string, bool) {
+	goos, goarch, ok := strings.Cut(platform, "/")
+	if !ok {
+		return "", false
+	}
+	switch goarch {
+	case "amd64", "arm64":
+	default:
+		return "", false
+	}
+	switch goos {
+	case "linux", "darwin":
+		return "tunn-" + goos + "-" + goarch, true
+	case "windows":
+		return "tunn-windows-" + goarch + ".exe", true
+	default:
+		return "", false
+	}
+}
+
 func (cs *clientSet) add(platform, path string) {
 	if cs.byPlatform == nil {
 		cs.byPlatform = map[string]*client{}
@@ -78,7 +103,36 @@ func (cs *clientSet) add(platform, path string) {
 		cs.platforms = append(cs.platforms, platform)
 		sort.Strings(cs.platforms)
 	}
-	cs.byPlatform[platform] = &client{path: path, platform: platform}
+	filename := filepath.Base(path)
+	if _, ok := parseClientName(filename); !ok {
+		if fn, ok := clientFilename(platform); ok {
+			filename = fn
+		}
+	}
+	cs.byPlatform[platform] = &client{path: path, filename: filename, platform: platform}
+}
+
+func (cs *clientSet) addSum(platform, filename, sum string) {
+	if cs.byPlatform == nil {
+		cs.byPlatform = map[string]*client{}
+	}
+	if _, ok := cs.byPlatform[platform]; !ok {
+		cs.platforms = append(cs.platforms, platform)
+		sort.Strings(cs.platforms)
+	}
+	cs.byPlatform[platform] = &client{filename: filename, platform: platform, fixedHash: sum}
+}
+
+func (cs *clientSet) hasLocalFiles() bool {
+	if cs == nil {
+		return false
+	}
+	for _, c := range cs.byPlatform {
+		if c.path != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (cs *clientSet) get(platform string) (*client, bool) {
@@ -125,8 +179,22 @@ func parseClientName(name string) (platform string, ok bool) {
 	return parts[0] + "/" + parts[1], true
 }
 
-// loadClientSet builds the set from a directory of tunn-<os>-<arch> files,
-// or from a single client binary for the server's own platform.
+func isValidSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// loadClientSet builds the set from a directory of tunn-<os>-<arch> files
+// and/or a SHA256SUMS manifest, or from a single client binary for the server's
+// own platform. On-disk binaries take precedence over SHA256SUMS entries.
 func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 	cs := newClientSet()
 	if clientsDir != "" {
@@ -144,8 +212,37 @@ func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 			}
 			cs.add(platform, filepath.Join(clientsDir, e.Name()))
 		}
+		sumsPath := filepath.Join(clientsDir, "SHA256SUMS")
+		data, err := os.ReadFile(sumsPath)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("clients: %w", err)
+		}
+		if err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				fields := strings.Fields(line)
+				if len(fields) < 2 {
+					continue
+				}
+				sum := strings.ToLower(fields[0])
+				name := filepath.Base(strings.TrimPrefix(fields[1], "*"))
+				platform, ok := parseClientName(name)
+				if !ok {
+					continue
+				}
+				if !isValidSHA256(sum) {
+					return nil, fmt.Errorf("clients: invalid sha256 for %s in SHA256SUMS", name)
+				}
+				if _, exists := cs.byPlatform[platform]; !exists {
+					cs.addSum(platform, name, sum)
+				}
+			}
+		}
 		if cs.empty() {
-			return nil, fmt.Errorf("clients: no tunn-<os>-<arch> binaries in %s", clientsDir)
+			return nil, fmt.Errorf("clients: no tunn-<os>-<arch> binaries or SHA256SUMS entries in %s", clientsDir)
 		}
 		return cs, nil
 	}
@@ -157,6 +254,9 @@ func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 
 // sum returns the sha256 of the client binary, or "" if unavailable.
 func (c *client) sum() string {
+	if c.path == "" {
+		return c.fixedHash
+	}
 	fi, err := os.Stat(c.path)
 	if err != nil || fi.IsDir() {
 		return ""
@@ -275,7 +375,7 @@ const ps1PathSetup = `if (Test-Path -LiteralPath $bin) {
 // binExpr is the shell word naming the installed client in the warm line:
 // `"$bin"` for the bootstrapper (which sets bin itself), `"$cache/tunn"` for
 // the dial installer.
-func clientInstallScript(pub Public, clients *clientSet, strict bool, binExpr string) (string, bool) {
+func clientInstallScript(pub Public, clients *clientSet, dlBaseURL string, strict bool, binExpr string) (string, bool) {
 	var cases strings.Builder
 	var available []string
 	if clients != nil {
@@ -294,6 +394,7 @@ func clientInstallScript(pub Public, clients *clientSet, strict bool, binExpr st
 	if len(available) == 0 && strict {
 		return "", false
 	}
+	dlBaseURL = strings.TrimRight(dlBaseURL, "/")
 	sshArgs := pub.Host
 	if pub.Port != "22" && pub.Port != "" {
 		sshArgs = "-p " + pub.Port + " " + pub.Host
@@ -301,6 +402,41 @@ func clientInstallScript(pub Public, clients *clientSet, strict bool, binExpr st
 	relay := shq(pub.Jump())
 
 	if !strict {
+		var fetchBlock string
+		if dlBaseURL != "" {
+			fetchBlock = `    url=` + shq(dlBaseURL) + `"/tunn-$os-$arch"
+    echo "tunn.sh: fetching tunn client ($platform)" >&2
+    fetch_ok=0
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL "$url" -o "$tmp" 2>/dev/null; then fetch_ok=1; fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -qO "$tmp" "$url" 2>/dev/null; then fetch_ok=1; fi
+    else
+      echo "tunn.sh: neither curl nor wget is installed" >&2
+    fi
+    if [ "$fetch_ok" = 1 ]; then
+      got=$(sha256_of "$tmp")
+      if [ -z "$got" ] || [ "$got" = "$sum" ]; then
+        chmod 755 "$tmp"; mv -f "$tmp" "$bin"
+      else
+        echo "tunn.sh: checksum mismatch for tunn client; keeping the relay path" >&2
+      fi
+    else
+      echo "tunn.sh: could not fetch the tunn client; the ssh config falls back to the relay" >&2
+    fi`
+		} else {
+			fetchBlock = `    echo "tunn.sh: fetching tunn client ($platform)" >&2
+    if $ssh_cmd ` + sshArgs + ` download "$platform" </dev/null > "$tmp" 2>/dev/null; then
+      got=$(sha256_of "$tmp")
+      if [ -z "$got" ] || [ "$got" = "$sum" ]; then
+        chmod 755 "$tmp"; mv -f "$tmp" "$bin"
+      else
+        echo "tunn.sh: checksum mismatch for tunn client; keeping the relay path" >&2
+      fi
+    else
+      echo "tunn.sh: could not fetch the tunn client; the ssh config falls back to the relay" >&2
+    fi`
+		}
 		return `ssh_cmd=${TUNN_SSH:-ssh}
 cache=${TUNN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh}
 os=$(uname -s | tr 'A-Z' 'a-z')
@@ -326,17 +462,7 @@ if [ -n "$sum" ]; then
     mkdir -p "$cache"
     tmp="$bin.tmp.$$"
     trap 'rm -f "$tmp"' EXIT
-    echo "tunn.sh: fetching tunn client ($platform)" >&2
-    if $ssh_cmd ` + sshArgs + ` download "$platform" </dev/null > "$tmp" 2>/dev/null; then
-      got=$(sha256_of "$tmp")
-      if [ -z "$got" ] || [ "$got" = "$sum" ]; then
-        chmod 755 "$tmp"; mv -f "$tmp" "$bin"
-      else
-        echo "tunn.sh: checksum mismatch for tunn client; keeping the relay path" >&2
-      fi
-    else
-      echo "tunn.sh: could not fetch the tunn client; the ssh config falls back to the relay" >&2
-    fi
+` + fetchBlock + `
     trap - EXIT
     rm -f "$tmp"
   fi
@@ -345,6 +471,22 @@ if [ -n "$sum" ]; then
 # caller resolve/punch is fast; a failure here is ignored.
 if [ -x ` + binExpr + ` ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache ` + binExpr + ` _signal --relay ` + relay + ` --warm >/dev/null 2>&1 || true; fi
 `, true
+	}
+
+	var strictFetch string
+	if dlBaseURL != "" {
+		strictFetch = `  url=` + shq(dlBaseURL) + `"/tunn-$os-$arch"
+  echo "tunn.sh: fetching tunn client ($platform)" >&2
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$tmp"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$tmp" "$url"
+  else
+    echo "tunn.sh: neither curl nor wget is installed" >&2; exit 1
+  fi`
+	} else {
+		strictFetch = `  echo "tunn.sh: fetching tunn client ($platform)" >&2
+  $ssh_cmd ` + sshArgs + ` download "$platform" </dev/null > "$tmp"`
 	}
 
 	return `ssh_cmd=${TUNN_SSH:-ssh}
@@ -377,8 +519,7 @@ if [ "$need" = 1 ]; then
   mkdir -p "$cache"
   tmp="$bin.tmp.$$"
   trap 'rm -f "$tmp"' EXIT
-  echo "tunn.sh: fetching tunn client ($platform)" >&2
-  $ssh_cmd ` + sshArgs + ` download "$platform" </dev/null > "$tmp"
+` + strictFetch + `
   got=$(sha256_of "$tmp")
   if [ -n "$got" ] && [ "$got" != "$sum" ]; then
     echo "tunn.sh: checksum mismatch for tunn client" >&2; exit 1
@@ -394,12 +535,15 @@ if [ -x ` + binExpr + ` ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache ` + binExpr 
 }
 
 // clientInstallScriptPS1 builds the Windows PowerShell (5.1 and 7+) bootstrap
-// preamble that detects windows/amd64 or windows/arm64, fetches tunn.exe via
-// raw stdout bytes ([System.Diagnostics.Process] StandardOutput.BaseStream,
-// avoiding PS 5.1 text-pipeline corruption), verifies its SHA-256 digest,
-// installs it at $cache\tunn.exe (moving a locked binary aside to .old), and
-// idempotently adds $cache to the User PATH and current session PATH.
-func clientInstallScriptPS1(pub Public, clients *clientSet) string {
+// preamble that detects windows/amd64 or windows/arm64, fetches tunn.exe (over
+// HTTPS when dlBaseURL is configured, else over SSH download for local dev/tests),
+// verifies its SHA-256 digest, installs it at $cache\tunn.exe (moving a locked
+// binary aside to .old), and idempotently adds $cache to the User PATH and
+// current session PATH.
+func clientInstallScriptPS1(pub Public, clients *clientSet, dlBaseURL string) string {
+	if dlBaseURL != "" {
+		return clientInstallScriptHTTPPS1(clients, dlBaseURL, "")
+	}
 	var sums strings.Builder
 	if clients != nil {
 		for _, platform := range clients.platforms {
@@ -522,10 +666,11 @@ if (-not $sum) {
 
 // clientInstallScriptHTTP builds the best-effort POSIX sh fetch preamble for
 // `GET /install.sh`: it detects OS/arch, downloads the binary from
-// `<baseURL>/dl/$os/$arch` via curl (falling back to wget) without needing ssh,
-// verifies its SHA-256 checksum, installs it at $cache/tunn, cleans up old
-// versioned copies, and links ~/.local/bin/tunn.
-func clientInstallScriptHTTP(clients *clientSet, baseURL string) string {
+// `<dlBaseURL>/tunn-$os-$arch` (or `<reqBaseURL>/dl/$os/$arch` when dlBaseURL
+// is empty) via curl (falling back to wget) without needing ssh, verifies its
+// SHA-256 checksum, installs it at $cache/tunn, cleans up old versioned copies,
+// and links ~/.local/bin/tunn.
+func clientInstallScriptHTTP(clients *clientSet, dlBaseURL, reqBaseURL string) string {
 	var cases strings.Builder
 	if clients != nil {
 		for _, platform := range clients.platforms {
@@ -539,7 +684,12 @@ func clientInstallScriptHTTP(clients *clientSet, baseURL string) string {
 			fmt.Fprintf(&cases, "  %s) sum=%s ;;\n", shq(platform), sum)
 		}
 	}
-	baseURL = strings.TrimRight(baseURL, "/")
+	dlBaseURL = strings.TrimRight(dlBaseURL, "/")
+	reqBaseURL = strings.TrimRight(reqBaseURL, "/")
+	urlExpr := shq(reqBaseURL) + `"/dl/$os/$arch"`
+	if dlBaseURL != "" {
+		urlExpr = shq(dlBaseURL) + `"/tunn-$os-$arch"`
+	}
 	return `ssh_cmd=${TUNN_SSH:-ssh}
 cache=${TUNN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh}
 os=$(uname -s | tr 'A-Z' 'a-z')
@@ -565,7 +715,7 @@ if [ -n "$sum" ]; then
     mkdir -p "$cache"
     tmp="$bin.tmp.$$"
     trap 'rm -f "$tmp"' EXIT
-    url=` + shq(baseURL) + `"/dl/$os/$arch"
+    url=` + urlExpr + `
     echo "tunn.sh: fetching tunn client ($platform)" >&2
     fetch_ok=0
     if command -v curl >/dev/null 2>&1; then
@@ -593,11 +743,13 @@ if [ -n "$sum" ]; then
 }
 
 // clientInstallScriptHTTPPS1 builds the Windows PowerShell (5.1 and 7+) HTTPS
-// fetch preamble for `GET /install.ps1`: detects windows/amd64 or windows/arm64,
-// downloads `<baseURL>/dl/windows/$arch` via Invoke-WebRequest -UseBasicParsing,
-// verifies SHA-256, installs at $cache\tunn.exe (moving a locked binary aside
-// to .old), and idempotently adds $cache to User PATH and session PATH.
-func clientInstallScriptHTTPPS1(clients *clientSet, baseURL string) string {
+// fetch preamble for `GET /install.ps1` (and `ssh tunn.sh install --ps1` when
+// dlBaseURL is configured): detects windows/amd64 or windows/arm64, downloads
+// `<dlBaseURL>/tunn-windows-$arch.exe` (or `<reqBaseURL>/dl/windows/$arch`
+// when dlBaseURL is empty) via Invoke-WebRequest -UseBasicParsing, verifies
+// SHA-256, installs at $cache\tunn.exe (moving a locked binary aside to .old),
+// and idempotently adds $cache to User PATH and session PATH.
+func clientInstallScriptHTTPPS1(clients *clientSet, dlBaseURL, reqBaseURL string) string {
 	var sums strings.Builder
 	if clients != nil {
 		for _, platform := range clients.platforms {
@@ -611,7 +763,12 @@ func clientInstallScriptHTTPPS1(clients *clientSet, baseURL string) string {
 			fmt.Fprintf(&sums, "  %s = %s\n", psq(platform), psq(sum))
 		}
 	}
-	baseURL = strings.TrimRight(baseURL, "/")
+	dlBaseURL = strings.TrimRight(dlBaseURL, "/")
+	reqBaseURL = strings.TrimRight(reqBaseURL, "/")
+	urlExpr := psq(reqBaseURL) + ` + "/dl/windows/$arch"`
+	if dlBaseURL != "" {
+		urlExpr = psq(dlBaseURL) + ` + "/tunn-windows-$arch.exe"`
+	}
 	return `$rawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 $rawArchUpper = if ($rawArch) { $rawArch.ToUpperInvariant() } else { '' }
 $arch = switch ($rawArchUpper) {
@@ -656,7 +813,7 @@ if (-not $sum) {
       New-Item -ItemType Directory -Path $cache -Force | Out-Null
     }
     $tmp = "$bin.tmp.$PID.exe"
-    $url = ` + psq(baseURL) + ` + "/dl/windows/$arch"
+    $url = ` + urlExpr + `
     [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
     try {
       try {
@@ -703,8 +860,8 @@ if (-not $sum) {
 // TUNN_SSH overrides the ssh command (default "ssh"), e.g.
 // `ssh tunn.sh connect | TUNN_SSH='ssh -i ~/.ssh/node' sh`; TUNN_SHELL is
 // the --shell default (the connect flag wins).
-func bootstrapScript(pub Public, clients *clientSet, opts connectOpts) string {
-	fetch, ok := clientInstallScript(pub, clients, true, `"$bin"`)
+func bootstrapScript(pub Public, clients *clientSet, dlBaseURL string, opts connectOpts) string {
+	fetch, ok := clientInstallScript(pub, clients, dlBaseURL, true, `"$bin"`)
 	if !ok {
 		return noClientScript
 	}

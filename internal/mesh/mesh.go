@@ -168,6 +168,11 @@ type Mesh struct {
 	// tests and non-server uses) simply omits Build from the welcome.
 	ClientSum func(platform string) (string, bool)
 
+	// ClientDownloadURL, when set, returns the HTTPS download URL for the
+	// tunn client for a platform (e.g. a GitHub Release asset). Included in
+	// a node's welcome alongside Build so the node self-updates over HTTPS.
+	ClientDownloadURL func(platform string) string
+
 	// Push, when set, dispatches sealed TypeAlert and TypeAlertDismiss frames
 	// to registered paired apps. Nil disables push fan-out (e.g. when APNs/FCM
 	// env is unset).
@@ -285,6 +290,10 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	if m.ClientSum != nil {
 		build, _ = m.ClientSum(platform)
 	}
+	downloadURL := ""
+	if build != "" && m.ClientDownloadURL != nil {
+		downloadURL = m.ClientDownloadURL(platform)
+	}
 	n := &Node{
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: platform, Shell: hello.Shell,
@@ -298,6 +307,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Type: proto.TypeWelcome, Version: proto.Version,
 		Room: room.ID, Name: nd.Name,
 		Build:          build,
+		DownloadURL:    downloadURL,
 		Skill:          skill.Markdown(room.ID),
 		AuthorizedKeys: CallerKeys(room, nd),
 		LiveCounts:     m.HasLiveSubscriber(room.ID),
