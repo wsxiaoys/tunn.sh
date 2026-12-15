@@ -107,7 +107,7 @@ func TestProbeNowHealthyNoDisrupt(t *testing.T) {
 	if !waitFor(3*time.Second, func() bool {
 		cl.probeMu.Lock()
 		defer cl.probeMu.Unlock()
-		return !cl.probing
+		return cl.activeProbe == nil
 	}) {
 		t.Fatal("probe did not complete on a healthy transport")
 	}
@@ -1008,4 +1008,223 @@ func TestProbeNowDuringOpenPending(t *testing.T) {
 			h.close()
 		})
 	})
+}
+
+func TestProbeNowWithAlive(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Healthy", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ccfg := ClientDefaults()
+			ccfg.PingInterval = time.Hour
+			ccfg.DeadTimeout = time.Hour
+			ccfg.ProbeTimeout = 200 * time.Millisecond
+			ccfg.HedgeDelay = -1
+
+			h := newSynctestHarness(t)
+			h.start(h.dial, ccfg)
+			h.confirmOpen()
+
+			alive := make(chan struct{}, 1)
+			h.cl.ProbeNowWithAlive(func() { alive <- struct{}{} })
+
+			select {
+			case <-alive:
+			case <-time.After(time.Second):
+				t.Fatal("onAlive did not fire on healthy transport")
+			}
+			h.close()
+		})
+	})
+
+	t.Run("BlackholedTimeout", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ccfg := ClientDefaults()
+			ccfg.PingInterval = time.Hour
+			ccfg.DeadTimeout = time.Hour
+			ccfg.ProbeTimeout = 150 * time.Millisecond
+			ccfg.HedgeDelay = -1
+
+			h := newSynctestHarness(t)
+			h.start(h.dial, ccfg)
+			h.confirmOpen()
+			h.stall()
+
+			var aliveCount atomic.Int32
+			h.cl.ProbeNowWithAlive(func() { aliveCount.Add(1) })
+
+			// Wait for ProbeTimeout to sever and Run to reattach.
+			msg := []byte("recovered")
+			if _, err := h.cl.Conn().Write(msg); err != nil {
+				t.Fatal(err)
+			}
+			if got := readN(t, h.sc, len(msg)); !bytes.Equal(got, msg) {
+				t.Fatalf("got %q, want %q", got, msg)
+			}
+			synctest.Wait()
+			if got := aliveCount.Load(); got != 0 {
+				t.Fatalf("onAlive fired %d time(s) on blackholed transport, want 0", got)
+			}
+			h.close()
+		})
+	})
+
+	t.Run("SupersededByHedgedDial", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ccfg := ClientDefaults()
+			ccfg.PingInterval = time.Hour
+			ccfg.DeadTimeout = time.Hour
+			ccfg.ProbeTimeout = 500 * time.Millisecond
+			ccfg.HedgeDelay = 50 * time.Millisecond
+
+			h := newSynctestHarness(t)
+			var hedged atomic.Int32
+			ccfg.HedgeDial = func(ctx context.Context) (net.Conn, func(), error) {
+				hedged.Add(1)
+				c, err := h.dial()
+				return c, func() {}, err
+			}
+			h.start(h.dial, ccfg)
+			h.confirmOpen()
+			gen0 := h.cl.s.genOf()
+			h.stall()
+
+			var aliveCount atomic.Int32
+			h.cl.ProbeNowWithAlive(func() { aliveCount.Add(1) })
+
+			// Advance past HedgeDelay so the hedged dial swaps to a new generation
+			// before ProbeTimeout.
+			time.Sleep(300 * time.Millisecond)
+			synctest.Wait()
+
+			if hedged.Load() == 0 {
+				t.Fatal("expected HedgeDial to run")
+			}
+			if g := h.cl.s.genOf(); g == gen0 {
+				t.Fatalf("gen stayed %d, expected hedged swap to advance generation", g)
+			}
+			if got := aliveCount.Load(); got != 0 {
+				t.Fatalf("onAlive fired %d time(s) when superseded by hedged dial, want 0", got)
+			}
+			h.close()
+		})
+	})
+
+	t.Run("JoinsInFlightProbe", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ccfg := ClientDefaults()
+			ccfg.PingInterval = time.Hour
+			ccfg.DeadTimeout = time.Hour
+			ccfg.ProbeTimeout = 500 * time.Millisecond
+			ccfg.HedgeDelay = -1
+
+			h := newSynctestHarness(t)
+			// Delay server responses slightly so the first probe stays in flight
+			// when the second ProbeNowWithAlive joins it.
+			var dialN atomic.Int32
+			c1, s1 := net.Pipe()
+			h.track(c1)
+			release := make(chan struct{})
+			go func() {
+				// Forward OPEN/OK immediately, then gate subsequent client->server
+				// frames until release is closed.
+				h.serve(&gatedReadConn{Conn: s1, gate: release})
+			}()
+			h.start(func() (net.Conn, error) {
+				if dialN.Add(1) > 1 {
+					return nil, errors.New("unexpected redial")
+				}
+				return c1, nil
+			}, ccfg)
+			h.confirmOpen()
+
+			var cb1, cb2 atomic.Int32
+			h.cl.ProbeNowWithAlive(func() { cb1.Add(1) })
+			synctest.Wait()
+			// Second call while first probe is still in flight joins it.
+			h.cl.ProbeNowWithAlive(func() { cb2.Add(1) })
+			synctest.Wait()
+
+			if cb1.Load() != 0 || cb2.Load() != 0 {
+				t.Fatalf("callbacks fired prematurely: cb1=%d cb2=%d", cb1.Load(), cb2.Load())
+			}
+
+			close(release)
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			if cb1.Load() != 1 || cb2.Load() != 1 {
+				t.Fatalf("callbacks = (%d, %d), want (1, 1)", cb1.Load(), cb2.Load())
+			}
+			h.close()
+		})
+	})
+
+	t.Run("AlreadyDetached", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ccfg := ClientDefaults()
+			ccfg.PingInterval = time.Hour
+			ccfg.DeadTimeout = time.Hour
+			ccfg.ProbeTimeout = 150 * time.Millisecond
+			ccfg.HedgeDelay = -1
+			ccfg.Backoff = []time.Duration{10 * time.Second}
+
+			h := newSynctestHarness(t)
+			var allowDial atomic.Bool
+			allowDial.Store(true)
+			h.start(func() (net.Conn, error) {
+				if !allowDial.Load() {
+					return nil, errors.New("offline")
+				}
+				return h.dial()
+			}, ccfg)
+			h.confirmOpen()
+
+			// Detach the transport while dial fails so client parks in backoff.
+			allowDial.Store(false)
+			h.cut()
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+			if h.cl.Connected() {
+				t.Fatal("expected client detached")
+			}
+
+			var aliveCount atomic.Int32
+			allowDial.Store(true)
+			h.cl.ProbeNowWithAlive(func() { aliveCount.Add(1) })
+			// Should wake retry immediately without firing onAlive.
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			if !h.cl.Connected() {
+				t.Fatal("expected ProbeNowWithAlive to wake detached backoff")
+			}
+			if got := aliveCount.Load(); got != 0 {
+				t.Fatalf("onAlive fired %d time(s) when detached, want 0", got)
+			}
+			h.close()
+		})
+	})
+}
+
+// gatedReadConn passes reads through until gate is created and closed; after
+// the first read (OPEN) completes, subsequent reads block until gate closes.
+type gatedReadConn struct {
+	net.Conn
+	gate     <-chan struct{}
+	passOnce sync.Once
+	passed   atomic.Bool
+}
+
+func (g *gatedReadConn) Read(b []byte) (int, error) {
+	if g.passed.Load() {
+		<-g.gate
+	} else {
+		g.passOnce.Do(func() { g.passed.Store(true) })
+	}
+	return g.Conn.Read(b)
 }

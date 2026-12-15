@@ -53,7 +53,7 @@ func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	w, err := r.dialPeerRelayWinner(ctx, cand, 100, "", pinTLSDirect(pub, "tok-pr", 0), nil, false)
+	w, err := r.dialPeerRelayWinner(ctx, "relay-1", cand, 100, "", pinTLSDirect(pub, "tok-pr", 0), nil, false)
 	if err != nil {
 		t.Fatalf("dialPeerRelayWinner: %v", err)
 	}

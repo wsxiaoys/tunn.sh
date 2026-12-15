@@ -126,6 +126,9 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	// Record the tier and active direct link before starting the network-change
 	// watcher and upgrade loop so an immediate path change sees the live state.
 	r.setPathTier(tierForKind(w.kind))
+	if tierForKind(w.kind) == pathPeerRelay {
+		r.pathCtrl.setActivePeerRelay(w.relayName)
+	}
 	r.setActiveDirect(w)
 	if w.rttPending && tierForKind(w.kind) == pathDirect {
 		if rtt, ok := cl.LastRTT(); ok && rtt > 0 {

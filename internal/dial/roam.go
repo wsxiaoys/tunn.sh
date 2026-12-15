@@ -76,7 +76,16 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 		}
 	}
 	if dec.probeNow {
-		cl.ProbeNow()
+		if dec.kickUpgradeOnAlive {
+			epoch := dec.epoch
+			cl.ProbeNowWithAlive(func() {
+				if r.pathCtrl.consumePendingUpgrade(epoch, r.upgradeCooldown(), r.clockNow()) {
+					r.kickUpgrade()
+				}
+			})
+		} else {
+			cl.ProbeNow()
+		}
 	}
 	if dec.kickUpgrade || dec.rearmHold {
 		r.kickUpgrade()

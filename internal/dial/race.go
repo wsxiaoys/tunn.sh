@@ -185,6 +185,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	cnt := newCounter()
 	run := r.newRace()
 	run.acceptDirect = opts.acceptDirect
+	run.skipPeerRelay = opts.skipPeerRelay
 	launched := newLaunchedSet()
 
 	for _, c := range launched.filter(orderCandidates(lan)) {

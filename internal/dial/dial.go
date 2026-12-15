@@ -537,8 +537,9 @@ func (c *counter) maybeDone() {
 
 // winner is a ready path.
 type winner struct {
-	kind string
-	rw   duplex
+	kind      string
+	relayName string
+	rw        duplex
 	// rtt is the candidate path's measured latency: the post-handshake direct
 	// preface round trip (WriteDirectHello → ReadDirectAck) on the already
 	// established QUIC connection, i.e. one end-to-end RTT. It deliberately
@@ -642,6 +643,9 @@ type raceRun struct {
 	// probe goroutine starts; when non-nil, direct/direct-wan probes that fail
 	// it are discarded without claiming chosen or aborting in-flight peers.
 	acceptDirect func(*winner) bool
+	// skipPeerRelay, when non-empty, names the currently active peer relay to
+	// omit during background upgrade probes so we never re-dial the same relay.
+	skipPeerRelay string
 }
 
 // newRace installs a fresh raceRun as the runner's active run and returns it.

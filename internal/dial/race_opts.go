@@ -18,6 +18,10 @@ type raceOpts struct {
 	// closes its connection and exits without canceling other in-flight stages
 	// (such as peer-relay).
 	acceptDirect func(*winner) bool
+	// skipPeerRelay, when non-empty, skips the named peer relay offer during
+	// background upgrade races so an active peer-relay session does not re-dial
+	// its own relay.
+	skipPeerRelay string
 	// deferRoute, set only by the resume redial (raceRedial), parks the settled
 	// winner's Config.OnRoute publication until the transport is actually
 	// attached: the redial's winner is only a candidate while the link is down,

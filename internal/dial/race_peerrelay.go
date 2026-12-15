@@ -47,7 +47,9 @@ func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, 
 	if !ok {
 		return
 	}
-	r.dialPeerRelays(ctx, offers, ch, cnt, run)
+	if r.dialPeerRelays(ctx, offers, ch, cnt, run) == 0 {
+		return
+	}
 	r.holdPeerRelay(ctx, deadline)
 }
 
@@ -86,11 +88,19 @@ func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp
 }
 
 // dialPeerRelays dials every offered in-room relay in parallel (each on its own
-// leg), so the first one to answer wins the race.
-func (r *runner) dialPeerRelays(ctx context.Context, offers []proto.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) {
+// leg), so the first one to answer wins the race. It returns the number of
+// offers launched after applying any skipPeerRelay filter.
+func (r *runner) dialPeerRelays(ctx context.Context, offers []proto.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) int {
+	launched := 0
 	for _, off := range offers {
+		if run != nil && run.skipPeerRelay != "" && off.Name == run.skipPeerRelay {
+			r.dbg("peer-relay: skipping active relay %s", off.Name)
+			continue
+		}
 		r.launchPeerRelay(ctx, off, ch, cnt, run)
+		launched++
 	}
+	return launched
 }
 
 // holdPeerRelay keeps the peer-relay stage open until deadline (its window),
@@ -140,24 +150,24 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 			continue
 		}
-		r.launchPeerRelayCandidate(ctx, c, off.VNI, off.Token, tlsx, timeout, allow0RTT, ch, cnt, run)
+		r.launchPeerRelayCandidate(ctx, off.Name, c, off.VNI, off.Token, tlsx, timeout, allow0RTT, ch, cnt, run)
 	}
 }
 
-func (r *runner) launchPeerRelayCandidate(ctx context.Context, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
+func (r *runner) launchPeerRelayCandidate(ctx context.Context, relayName string, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
 	actx, acancel := context.WithTimeout(ctx, timeout)
 	a := run.register(acancel)
 	if cnt != nil {
 		cnt.launch()
 	}
-	go r.probePeerRelay(actx, a, c, vni, bindToken, tlsx, allow0RTT, ch, cnt, run)
+	go r.probePeerRelay(actx, a, relayName, c, vni, bindToken, tlsx, allow0RTT, ch, cnt, run)
 }
 
-func (r *runner) probePeerRelay(ctx context.Context, a *attempt, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
+func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName string, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, allow0RTT bool, ch chan<- *winner, cnt *counter, run *raceRun) {
 	if cnt != nil {
 		defer cnt.finish()
 	}
-	w, err := r.dialPeerRelayWinner(ctx, c, vni, bindToken, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
+	w, err := r.dialPeerRelayWinner(ctx, relayName, c, vni, bindToken, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
 	if err != nil {
 		r.dbg("probe peer-relay %s: %v", c.Host, err)
 		return
@@ -177,7 +187,7 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, c proto.Candida
 	ch <- w
 }
 
-func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
+func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c proto.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
 	if (r.relayQUICTransport() == nil && r.dialFn == nil) || tlsx == nil {
 		return nil, errors.New("no transport")
 	}
@@ -227,7 +237,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni
 	// published for the path is the live session's own end-to-end sample
 	// (resume Config.OnRTT → reportLiveRTT), the same 1-RTT sample the
 	// peer-relay acceptance path uses at upgrade.go:500-505.
-	return &winner{kind: "peer-relay", rw: pipe}, nil
+	return &winner{kind: "peer-relay", relayName: relayName, rw: pipe}, nil
 }
 
 // peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports
