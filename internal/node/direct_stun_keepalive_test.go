@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
 
@@ -283,5 +284,221 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 
 	if got := dl.stunRefreshCount.Load(); got != 2 {
 		t.Fatalf("stunRefreshCount after netmon change = %d, want 2", got)
+	}
+}
+
+// TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync verifies that
+// networkChanged clears stale srflx/nat and publishes clean host candidates
+// immediately even when WAN STUN is blackholed, and later publishes the new
+// srflx/nat once STUN recovers.
+func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
+	t.Parallel()
+	mapped1 := netip.MustParseAddrPort("198.51.100.20:42001")
+	mapped2 := netip.MustParseAddrPort("198.51.100.21:42002")
+	primary := startControllableSTUN(t, mapped1)
+	secondary := startControllableSTUN(t, mapped1)
+
+	srv := newInnerServer(hostKey(t), "")
+	dl := listenDirect(srv, io.Discard, StunConfig{
+		Primary:     primary.addr,
+		Secondaries: []string{secondary.addr},
+	})
+	if dl == nil {
+		t.Fatal("listenDirect returned nil")
+	}
+	defer dl.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go dl.readNonQUIC(ctx)
+
+	// Install an in-memory control stream to capture TypeCandidates publishes.
+	nodeConn, peerConn := net.Pipe()
+	defer nodeConn.Close()
+	defer peerConn.Close()
+	dl.setControl(proto.NewConn(nodeConn))
+
+	published := make(chan proto.Msg, 16)
+	go func() {
+		pc := proto.NewConn(peerConn)
+		for {
+			m, err := pc.Recv()
+			if err != nil {
+				return
+			}
+			published <- m
+		}
+	}()
+
+	// Initial STUN gather learns mapped1.
+	dl.refreshStun(ctx, true)
+	select {
+	case m := <-published:
+		if m.Type != proto.TypeCandidates || m.NAT == "" {
+			t.Fatalf("initial publish = %+v, want TypeCandidates with NAT", m)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial publish")
+	}
+
+	// Blackhole WAN STUN so a blocking refresh would stall for stunRefreshTimeout (4s).
+	primary.setDrop(true)
+	secondary.setDrop(true)
+
+	start := time.Now()
+	dl.networkChanged(ctx)
+	elapsed := time.Since(start)
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("networkChanged blocked for %v with blackholed STUN, want <200ms", elapsed)
+	}
+
+	// First publish must have cleared stale srflx and nat.
+	select {
+	case m := <-published:
+		if m.Type != proto.TypeCandidates {
+			t.Fatalf("publish type = %q, want %q", m.Type, proto.TypeCandidates)
+		}
+		if m.NAT != "" {
+			t.Fatalf("publish after networkChanged kept stale NAT = %q, want empty", m.NAT)
+		}
+		for _, c := range m.Candidates {
+			if c.Type == "srflx" {
+				t.Fatalf("publish after networkChanged kept stale srflx candidate: %+v", c)
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for immediate clean publish")
+	}
+
+	// Now STUN comes back with mapped2: async refresh must publish the new srflx + NAT.
+	primary.setMapped(mapped2)
+	secondary.setMapped(mapped2)
+	primary.setDrop(false)
+	secondary.setDrop(false)
+
+	select {
+	case m := <-published:
+		if m.Type != proto.TypeCandidates || m.NAT == "" {
+			t.Fatalf("async STUN publish = %+v, want TypeCandidates with NAT", m)
+		}
+		foundNew := false
+		for _, c := range m.Candidates {
+			if c.Type == "srflx" && c.Host == "198.51.100.21" && c.Port == 42002 {
+				foundNew = true
+			}
+		}
+		if !foundNew {
+			t.Fatalf("async STUN publish missing new srflx 198.51.100.21:42002: %+v", m.Candidates)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async STUN refresh publish")
+	}
+
+	dl.cancelStunRefresh()
+	dl.stunWG.Wait()
+}
+
+// TestNetworkChangedRapidEventsCancelPriorStunRefresh verifies that rapid
+// consecutive networkChanged events cancel earlier STUN refreshes cleanly under
+// -race and never publish a stale mapping from an earlier network.
+func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
+	t.Parallel()
+	mappedOld := netip.MustParseAddrPort("198.51.100.30:43001")
+	mappedNew := netip.MustParseAddrPort("198.51.100.31:43002")
+	primary := startControllableSTUN(t, mappedOld)
+	secondary := startControllableSTUN(t, mappedOld)
+
+	srv := newInnerServer(hostKey(t), "")
+	dl := listenDirect(srv, io.Discard, StunConfig{
+		Primary:     primary.addr,
+		Secondaries: []string{secondary.addr},
+	})
+	if dl == nil {
+		t.Fatal("listenDirect returned nil")
+	}
+	defer dl.Close()
+
+	dl.keepaliveInterval = time.Hour
+	changes := make(chan netmon.Change, 16)
+	dl.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+		return changes, func() {}
+	}
+
+	nodeConn, peerConn := net.Pipe()
+	defer nodeConn.Close()
+	defer peerConn.Close()
+	dl.setControl(proto.NewConn(nodeConn))
+
+	var (
+		mu       sync.Mutex
+		lastMsg  proto.Msg
+		gotFinal = make(chan struct{}, 1)
+	)
+	go func() {
+		pc := proto.NewConn(peerConn)
+		for {
+			m, err := pc.Recv()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			lastMsg = m
+			mu.Unlock()
+			for _, c := range m.Candidates {
+				if c.Type == "srflx" && c.Host == "198.51.100.31" && c.Port == 43002 {
+					select {
+					case gotFinal <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go dl.readNonQUIC(ctx)
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		dl.keepaliveLoop(ctx)
+	}()
+
+	// Wait for initial gather.
+	deadline := time.Now().Add(2 * time.Second)
+	for dl.stunRefreshCount.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Blackhole STUN while firing several rapid network changes, then switch to
+	// mappedNew on the final change.
+	primary.setDrop(true)
+	secondary.setDrop(true)
+	for i := 0; i < 5; i++ {
+		changes <- netmon.Change{Reason: netmon.ReasonIface}
+	}
+	time.Sleep(20 * time.Millisecond)
+	primary.setMapped(mappedNew)
+	secondary.setMapped(mappedNew)
+	primary.setDrop(false)
+	secondary.setDrop(false)
+	changes <- netmon.Change{Reason: netmon.ReasonIface}
+
+	select {
+	case <-gotFinal:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for final mappedNew srflx publish")
+	}
+
+	cancel()
+	<-loopDone
+
+	mu.Lock()
+	final := lastMsg
+	mu.Unlock()
+	for _, c := range final.Candidates {
+		if c.Type == "srflx" && c.Host == "198.51.100.30" {
+			t.Fatalf("final publish contained stale srflx from old network: %+v", final.Candidates)
+		}
 	}
 }

@@ -390,6 +390,31 @@ func TestWatchTunnelNilWatcherIsInert(t *testing.T) {
 	}
 }
 
+// TestWatchTunnelExitsOnClosedChanges verifies that closing the netmon changes
+// channel causes watchTunnel to exit cleanly without calling teardown or spinning.
+func TestWatchTunnelExitsOnClosedChanges(t *testing.T) {
+	t.Parallel()
+	changes := make(chan netmon.Change)
+	close(changes)
+
+	var torn atomic.Bool
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		watchTunnel(context.Background(), nil, changes, 50*time.Millisecond, io.Discard, func() {
+			torn.Store(true)
+		}, make(chan struct{}))
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("watchTunnel did not exit when changes channel closed")
+	}
+	if torn.Load() {
+		t.Fatal("watchTunnel called teardown when changes channel closed")
+	}
+}
+
 // blackhole is a conn that swallows writes and never delivers a byte, mimicking
 // a half-open TCP socket after a laptop sleep: a yamux Ping is written into the
 // void and no ack ever comes back.

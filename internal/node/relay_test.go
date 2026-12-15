@@ -530,3 +530,134 @@ func TestRelayTableDroppedBindAckRecovery(t *testing.T) {
 		t.Fatalf("ackCount = %d; want >= 2 (first dropped, second recovered)", ackCount.Load())
 	}
 }
+
+// TestRelayTableRejectsStaleCandidateRaceAndAllowsRoaming verifies that:
+//  1. When two candidates race BindReq on R and cand1 wins, a late BindAnswer
+//     from cand2 is rejected and cannot overwrite slot.addrA or blackhole cand1.
+//  2. A late BindReq+BindAnswer from cand2 while cand1 is actively forwarding
+//     QUIC packets (dataSeq advances between BindReq and BindAnswer) is also
+//     rejected.
+//  3. A legitimate roaming rebind (fresh BindReq+BindAnswer after cand1 stops
+//     sending QUIC packets) is accepted and updates slot.addrA.
+func TestRelayTableRejectsStaleCandidateRaceAndAllowsRoaming(t *testing.T) {
+	t.Parallel()
+	tt := newRelayTable(5*time.Second, 10*time.Second, 8)
+	defer tt.Close()
+
+	const vni = uint32(0x778899)
+	tokA := "0123456789abcdef0123456789abcdef"
+	tokB := "fedcba9876543210fedcba9876543210"
+	if _, ok := tt.install(vni, tokA, tokB, nil, nil, 0, 0); !ok {
+		t.Fatal("install failed")
+	}
+
+	type sentPkt struct {
+		data []byte
+		dst  net.Addr
+	}
+	var (
+		mu   sync.Mutex
+		sent []sentPkt
+	)
+	writeTo := func(p []byte, a net.Addr) (int, error) {
+		mu.Lock()
+		sent = append(sent, sentPkt{data: append([]byte(nil), p...), dst: a})
+		mu.Unlock()
+		return len(p), nil
+	}
+	popSent := func() []sentPkt {
+		mu.Lock()
+		out := sent
+		sent = nil
+		mu.Unlock()
+		return out
+	}
+	makeQUICPkt := func(payload string) []byte {
+		b := make([]byte, proto.GeneveHeaderLen+len(payload))
+		proto.WriteGeneveHeader(b, proto.GeneveProtoQUIC, vni)
+		copy(b[proto.GeneveHeaderLen:], payload)
+		return b
+	}
+	sendBindReq := func(addr *net.UDPAddr, tok string) [proto.GeneveNonceLen]byte {
+		t.Helper()
+		req := proto.EncodeGeneveBindReq(vni, tok)
+		tt.handleControl(vni, addr, req[proto.GeneveHeaderLen:], writeTo)
+		pkts := popSent()
+		if len(pkts) != 1 {
+			t.Fatalf("BindReq from %s drew %d responses, want 1", addr, len(pkts))
+		}
+		nonce, ok := proto.DecodeGeneveBindChallenge(pkts[0].data[proto.GeneveHeaderLen:])
+		if !ok {
+			t.Fatalf("response to %s was not BindChallenge", addr)
+		}
+		return nonce
+	}
+	sendBindAns := func(addr *net.UDPAddr, nonce [proto.GeneveNonceLen]byte) []sentPkt {
+		ans := proto.EncodeGeneveBindAnswer(vni, nonce)
+		tt.handleControl(vni, addr, ans[proto.GeneveHeaderLen:], writeTo)
+		return popSent()
+	}
+
+	cand1 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41001}
+	cand2 := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41002}
+	roamA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41003}
+	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 20), Port: 42001}
+
+	// Bind B first.
+	nonceB := sendBindReq(addrB, tokB)
+	if acks := sendBindAns(addrB, nonceB); len(acks) != 1 || !proto.IsGeneveBindAck(acks[0].data[proto.GeneveHeaderLen:]) {
+		t.Fatalf("B bind failed: %+v", acks)
+	}
+
+	// 1. Multi-candidate race: both cand1 and cand2 send BindReq before either binds.
+	nonce1 := sendBindReq(cand1, tokA)
+	nonce2 := sendBindReq(cand2, tokA)
+
+	// cand1 answers first and binds.
+	if acks := sendBindAns(cand1, nonce1); len(acks) != 1 || !proto.IsGeneveBindAck(acks[0].data[proto.GeneveHeaderLen:]) {
+		t.Fatalf("cand1 bind failed: %+v", acks)
+	}
+	// Late BindAnswer from cand2 must be rejected (no BindAck, no overwrite).
+	if acks := sendBindAns(cand2, nonce2); len(acks) != 0 {
+		t.Fatalf("stale race BindAnswer from cand2 drew %d packet(s), want 0", len(acks))
+	}
+	// cand1's QUIC forwarding must remain intact (and B->A still goes to cand1).
+	pkt1 := makeQUICPkt("cand1-live")
+	tt.forward(vni, cand1, pkt1, writeTo)
+	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != addrB.String() {
+		t.Fatalf("cand1->B forward failed after stale cand2 answer: %+v", pkts)
+	}
+	pktB := makeQUICPkt("b-to-cand1")
+	tt.forward(vni, addrB, pktB, writeTo)
+	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != cand1.String() {
+		t.Fatalf("B->cand1 forward went to %+v, want %s", pkts, cand1)
+	}
+
+	// 2. Late BindReq from cand2 while cand1 is actively forwarding QUIC packets:
+	// dataSeqA advances between cand2's BindReq and BindAnswer, so cand2 is rejected.
+	nonce2Late := sendBindReq(cand2, tokA)
+	tt.forward(vni, cand1, makeQUICPkt("cand1-active-quic"), writeTo)
+	_ = popSent()
+	if acks := sendBindAns(cand2, nonce2Late); len(acks) != 0 {
+		t.Fatalf("BindAnswer from cand2 while cand1 actively forwarding drew %d packet(s), want 0", len(acks))
+	}
+	tt.forward(vni, addrB, makeQUICPkt("b-still-cand1"), writeTo)
+	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != cand1.String() {
+		t.Fatalf("B->A after active-data rejection went to %+v, want %s", pkts, cand1)
+	}
+
+	// 3. Legitimate roaming rebind: cand1 stops sending QUIC; roamA sends fresh
+	// BindReq + BindAnswer -> accepted and updates slot.addrA to roamA.
+	nonceRoam := sendBindReq(roamA, tokA)
+	if acks := sendBindAns(roamA, nonceRoam); len(acks) != 1 || !proto.IsGeneveBindAck(acks[0].data[proto.GeneveHeaderLen:]) {
+		t.Fatalf("legitimate roaming rebind failed: %+v", acks)
+	}
+	tt.forward(vni, addrB, makeQUICPkt("b-to-roamA"), writeTo)
+	if pkts := popSent(); len(pkts) != 1 || pkts[0].dst.String() != roamA.String() {
+		t.Fatalf("B->roamA forward went to %+v, want %s", pkts, roamA)
+	}
+	tt.forward(vni, cand1, makeQUICPkt("old-cand1"), writeTo)
+	if pkts := popSent(); len(pkts) != 0 {
+		t.Fatalf("old cand1 was still forwarded after roaming rebind: %+v", pkts)
+	}
+}

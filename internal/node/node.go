@@ -330,18 +330,21 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	srv.watch = changes
 
-	connected := false
+	everConnected := false
 	initBackoff := cfg.hooks.backoff()
 	backoff := initBackoff
-	// useFallback starts set when the policy forces :443; in auto mode the
-	// first direct :22 failure flips it on and the node retries over :443.
-	// Once chosen it stays on across reconnects, so a blocked :22 is not
-	// re-probed on every drop.
-	useFallback := cfg.hooks.ssh443Policy(cfg.DataDir) == "always" && ssh443Applies(cfg)
-	triedFallback := useFallback
+	// useFallback starts set when the policy forces :443; in auto mode any
+	// direct :22 failure before handshake flips it on and the node retries over
+	// :443 immediately without sleeping. On roam or backoff wake it re-arms so
+	// moving back to an open network recovers :22.
+	useFallback, triedFallback := resetSSH443(cfg)
 	for {
 		start := time.Now()
-		err := cfg.hooks.connect()(ctx, cfg, srv, direct, &connected, useFallback)
+		attemptConnected := false
+		err := cfg.hooks.connect()(ctx, cfg, srv, direct, &attemptConnected, useFallback)
+		if attemptConnected {
+			everConnected = true
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -349,18 +352,21 @@ func Run(ctx context.Context, cfg Config) error {
 			// watchTunnel tore the relay tunnel down because a netmon event
 			// (a wake or an interface switch) left it half-open. It is a
 			// deliberate teardown, not a relay outage: reset the backoff and
-			// reconnect at once instead of sleeping out the disconnect timer.
+			// re-arm :22 -> :443 probing so a roam recovers :22 or falls back
+			// to :443 at once.
 			fmt.Fprintf(cfg.Log, "tunn.sh: relay tunnel torn down after a network change; reconnecting now\n")
 			backoff = initBackoff
+			useFallback, triedFallback = resetSSH443(cfg)
 			continue
 		}
 		var fatal *FatalError
 		if errors.As(err, &fatal) {
 			return err
 		}
-		if !connected {
-			// First direct :22 failure in auto mode: retry over :443 at
-			// once, without sleeping.
+		if !attemptConnected {
+			// Direct :22 failure in auto mode: retry over :443 at once,
+			// without sleeping, whether this is the initial connect or a
+			// reconnect after roaming onto a :22-blocked network.
 			if mode := cfg.hooks.ssh443Policy(cfg.DataDir); mode == "auto" && !triedFallback && ssh443Applies(cfg) {
 				triedFallback = true
 				useFallback = true
@@ -368,6 +374,8 @@ func Run(ctx context.Context, cfg Config) error {
 					cfg.Server, errOr(err, "closed"))
 				continue
 			}
+		}
+		if !everConnected {
 			if err == nil {
 				err = errors.New("connection closed")
 			}
@@ -384,45 +392,59 @@ func Run(ctx context.Context, cfg Config) error {
 				LastError: err.Error(),
 				RetryIn:   backoff.String(),
 			})
-			select {
-			case <-ctx.Done():
-				return nil
-			case ch := <-watchChanges(changes):
-				// The network came back (a wake from sleep, a Wi-Fi
-				// switch): retry at once with a fresh backoff rather
-				// than waiting out the rest of the timer.
-				fmt.Fprintf(cfg.Log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
+		} else {
+			if attemptConnected && time.Since(start) > time.Minute {
 				backoff = initBackoff
-			case <-time.After(jitterBackoff(backoff)):
-				backoff = min(backoff*2, 30*time.Second)
 			}
-			// In auto mode re-arm the :22 → :443 probe on every retry, so both
-			// endpoints get a chance once the network comes back (the :443
-			// choice sticks for a live connection, not for the whole loop).
-			if cfg.hooks.ssh443Policy(cfg.DataDir) == "auto" && ssh443Applies(cfg) {
-				triedFallback = false
-				useFallback = false
-			}
-			continue
+			fmt.Fprintf(cfg.Log, "tunn.sh: disconnected (%v); reconnecting in %s\n", errOr(err, "closed"), backoff)
+			status.reconnecting(liveStatus{
+				Relay:     cfg.Server,
+				Transport: transportLabel(useFallback),
+				LastError: errOr(err, "closed"),
+				RetryIn:   backoff.String(),
+			})
 		}
-		if time.Since(start) > time.Minute {
-			backoff = initBackoff
+		if !waitReconnect(ctx, cfg.Log, &changes, &backoff, initBackoff) {
+			return nil
 		}
-		fmt.Fprintf(cfg.Log, "tunn.sh: disconnected (%v); reconnecting in %s\n", errOr(err, "closed"), backoff)
-		status.reconnecting(liveStatus{
-			Relay:     cfg.Server,
-			Transport: transportLabel(useFallback),
-			LastError: errOr(err, "closed"),
-			RetryIn:   backoff.String(),
-		})
+		// Re-arm :22 -> :443 probing after waking from backoff or a network
+		// change so moving back to an open network recovers :22 (while a
+		// blocked :22 falls back immediately to :443 without sleeping).
+		useFallback, triedFallback = resetSSH443(cfg)
+	}
+}
+
+func resetSSH443(cfg Config) (useFallback, triedFallback bool) {
+	if !ssh443Applies(cfg) {
+		return false, false
+	}
+	if cfg.hooks.ssh443Policy(cfg.DataDir) == "always" {
+		return true, true
+	}
+	return false, false
+}
+
+func waitReconnect(ctx context.Context, log io.Writer, changes *<-chan netmon.Change, backoff *time.Duration, initBackoff time.Duration) bool {
+	timer := time.NewTimer(jitterBackoff(*backoff))
+	defer timer.Stop()
+	for {
 		select {
 		case <-ctx.Done():
-			return nil
-		case ch := <-watchChanges(changes):
-			fmt.Fprintf(cfg.Log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
-			backoff = initBackoff
-		case <-time.After(jitterBackoff(backoff)):
-			backoff = min(backoff*2, 30*time.Second)
+			return false
+		case ch, ok := <-watchChanges(*changes):
+			if !ok {
+				*changes = nil
+				continue
+			}
+			// The network came back (a wake from sleep, a Wi-Fi switch):
+			// retry at once with a fresh backoff rather than waiting out the
+			// rest of the timer.
+			fmt.Fprintf(log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
+			*backoff = initBackoff
+			return true
+		case <-timer.C:
+			*backoff = min(*backoff*2, 30*time.Second)
+			return true
 		}
 	}
 }
@@ -495,7 +517,10 @@ func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon
 			return
 		case <-done:
 			return
-		case ch := <-changes:
+		case ch, ok := <-changes:
+			if !ok {
+				return
+			}
 			if probeSession(sess, pingTimeout) {
 				continue
 			}
@@ -761,9 +786,10 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	}
 
 	verb := "connected to"
-	if *connected {
+	if *connected || srv.everConnected.Load() {
 		verb = "reconnected to"
 	}
+	srv.everConnected.Store(true)
 	*connected = true
 	detail := strings.Join(labels(), ", ")
 	if cfg.Shell != "" {

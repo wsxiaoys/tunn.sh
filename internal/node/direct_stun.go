@@ -220,6 +220,10 @@ func (d *directLink) spray(token string, cands []proto.Candidate, seen chan stru
 // process-wide netmon.Subscribe, so this listener shares one poll loop with
 // every other consumer in the process.
 func (d *directLink) keepaliveLoop(ctx context.Context) {
+	defer func() {
+		d.cancelStunRefresh()
+		d.stunWG.Wait()
+	}()
 	sub := d.subscribeNetmon
 	if sub == nil {
 		sub = netmon.Subscribe
@@ -249,26 +253,76 @@ func (d *directLink) keepaliveLoop(ctx context.Context) {
 			return
 		case <-tickC:
 			d.keepaliveStun(ctx)
-		case <-changes:
+		case _, ok := <-changes:
+			if !ok {
+				changes = nil
+				continue
+			}
 			d.networkChanged(ctx)
 		}
 	}
 }
 
-// networkChanged reacts to a netmon event (an interface switch or a wake from
-// sleep): it re-gathers the srflx when WAN STUN is on, and always pushes the
-// current candidate set even if the srflx is unchanged, because the machine's
-// local host addresses are exactly what a LAN move changes. Without this the
-// new host candidates would not be published until the next keepalive tick
-// (stunKeepalive = 25s) or a relay drop and reconnect.
-func (d *directLink) networkChanged(ctx context.Context) {
-	if !d.stun.disabled() {
+func (d *directLink) cancelStunRefresh() {
+	d.stunCancelMu.Lock()
+	cancel := d.stunCancel
+	d.stunCancel = nil
+	d.stunCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (d *directLink) startAsyncStunRefresh(ctx context.Context, gen uint64) {
+	select {
+	case <-d.closed:
+		return
+	default:
+	}
+	rctx, rcancel := context.WithCancel(ctx)
+	d.stunCancelMu.Lock()
+	prev := d.stunCancel
+	d.stunCancel = rcancel
+	d.stunCancelMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	d.stunWG.Add(1)
+	go func() {
+		defer d.stunWG.Done()
+		defer rcancel()
+		d.stunMu.Lock()
+		defer d.stunMu.Unlock()
+		if rctx.Err() != nil {
+			return
+		}
 		d.clearStunKeepaliveCache()
-		d.refreshStun(ctx, false)
+		d.refreshStunLocked(rctx, false, gen)
+	}()
+}
+
+// networkChanged reacts to a netmon event (an interface switch or a wake from
+// sleep): it immediately clears stale STUN state, publishes the fresh local
+// host candidates and reloads mDNS without blocking on WAN STUN, then kicks off
+// an asynchronous STUN refresh fenced by stunGen.
+func (d *directLink) networkChanged(ctx context.Context) {
+	var gen uint64
+	if !d.stun.disabled() {
+		d.cancelStunRefresh()
+		d.mu.Lock()
+		d.stunGen++
+		gen = d.stunGen
+		d.srflx = nil
+		d.srflx6 = nil
+		d.nat = ""
+		d.mu.Unlock()
 	}
 	d.publish()
 	d.reloadMDNS()
 	d.refreshStatus()
+	if !d.stun.disabled() {
+		d.startAsyncStunRefresh(ctx, gen)
+	}
 }
 
 // stunV6Grace bounds how long IPv6 STUN may lag behind a completed IPv4 STUN
@@ -295,8 +349,12 @@ func (d *directLink) clearStunKeepaliveCache() {
 // observed mapping changes, or after stunKeepaliveFailThreshold consecutive
 // failures.
 func (d *directLink) keepaliveStun(ctx context.Context) {
+	if !d.stunMu.TryLock() {
+		return
+	}
+	defer d.stunMu.Unlock()
 	if d.stunPrimaryV4 == nil || !d.stunLastV4Mapped.IsValid() || d.natClass() == "" {
-		d.refreshStun(ctx, false)
+		d.refreshStunLocked(ctx, false, 0)
 		return
 	}
 	d.stunKeepaliveCount.Add(1)
@@ -310,13 +368,13 @@ func (d *directLink) keepaliveStun(ctx context.Context) {
 		d.stunKeepaliveFails++
 		if d.stunKeepaliveFails >= stunKeepaliveFailThreshold {
 			d.clearStunKeepaliveCache()
-			d.refreshStun(ctx, false)
+			d.refreshStunLocked(ctx, false, 0)
 		}
 		return
 	}
 	if mappedV4 != d.stunLastV4Mapped {
 		d.stunKeepaliveFails = 0
-		d.refreshStun(ctx, false)
+		d.refreshStunLocked(ctx, false, 0)
 		return
 	}
 	if d.stunPrimaryV6 != nil && d.stunLastV6Mapped.IsValid() {
@@ -328,13 +386,13 @@ func (d *directLink) keepaliveStun(ctx context.Context) {
 			d.stunKeepaliveFails++
 			if d.stunKeepaliveFails >= stunKeepaliveFailThreshold {
 				d.clearStunKeepaliveCache()
-				d.refreshStun(ctx, false)
+				d.refreshStunLocked(ctx, false, 0)
 			}
 			return
 		}
 		if mappedV6 != d.stunLastV6Mapped {
 			d.stunKeepaliveFails = 0
-			d.refreshStun(ctx, false)
+			d.refreshStunLocked(ctx, false, 0)
 			return
 		}
 	}
@@ -347,6 +405,17 @@ func (d *directLink) keepaliveStun(ctx context.Context) {
 // IPv4 symmetric NAT the IPv4 srflx is dropped, while any learned IPv6 srflx
 // is kept.
 func (d *directLink) refreshStun(ctx context.Context, initial bool) {
+	d.stunMu.Lock()
+	defer d.stunMu.Unlock()
+	d.refreshStunLocked(ctx, initial, 0)
+}
+
+func (d *directLink) refreshStunLocked(ctx context.Context, initial bool, gen uint64) {
+	if gen == 0 {
+		d.mu.Lock()
+		gen = d.stunGen
+		d.mu.Unlock()
+	}
 	d.stunRefreshCount.Add(1)
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
@@ -362,6 +431,33 @@ func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	if err != nil {
 		return
 	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	newSrflx := srflxCandidate(res.V4.Mapped, res.V4.Class == stun.NATSymmetric)
+	newSrflx6 := srflxCandidate(res.V6, false)
+
+	d.mu.Lock()
+	if d.stunGen != gen {
+		d.mu.Unlock()
+		return
+	}
+	changed := false
+	if res.V4.Class != "" && d.nat != res.V4.Class {
+		d.nat = res.V4.Class
+		changed = true
+	}
+	if !sameCandidate(d.srflx, newSrflx) {
+		d.srflx = newSrflx
+		changed = true
+	}
+	if !sameCandidate(d.srflx6, newSrflx6) {
+		d.srflx6 = newSrflx6
+		changed = true
+	}
+	d.mu.Unlock()
+
 	if len(v4Legs) > 0 && v4Legs[0].Addr != nil {
 		d.stunPrimaryV4 = v4Legs[0].Addr
 	} else {
@@ -372,20 +468,20 @@ func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	d.stunLastV6Mapped = res.V6
 	d.stunKeepaliveFails = 0
 
-	changed := false
-	if res.V4.Class != "" && d.setNAT(res.V4.Class) {
-		changed = true
-	}
-	if d.setSrflx(srflxCandidate(res.V4.Mapped, res.V4.Class == stun.NATSymmetric)) {
-		changed = true
-	}
-	if d.setSrflx6(srflxCandidate(res.V6, false)) {
-		changed = true
-	}
 	if changed {
 		d.publish()
 	}
 	d.refreshStatus()
+}
+
+func sameCandidate(a, b *proto.Candidate) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 // srflxCandidate is the server-reflexive candidate for a STUN mapping, or nil

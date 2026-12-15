@@ -185,3 +185,59 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 		t.Errorf("background BindAnswer retry did not fire: ansCount = %d", ansCount.Load())
 	}
 }
+
+func TestBinderBindCancelStopsBackgroundRetry(t *testing.T) {
+	t.Parallel()
+	const vni = uint32(0x535353)
+	const tok = "0123456789abcdef0123456789abcdef"
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001}
+	var nonce [proto.GeneveNonceLen]byte
+	for i := range nonce {
+		nonce[i] = byte(i + 1)
+	}
+
+	var (
+		binder   *Binder
+		ansCount atomic.Int32
+		closedCh = make(chan struct{})
+	)
+	defer close(closedCh)
+
+	writeTo := func(p []byte, _ net.Addr) (int, error) {
+		et, gotVNI, ok := proto.ParseGeneveHeader(p)
+		if !ok || et != proto.GeneveProtoControl || gotVNI != vni {
+			return len(p), nil
+		}
+		payload := p[proto.GeneveHeaderLen:]
+		switch payload[0] {
+		case proto.GeneveBindReq:
+			chal := proto.EncodeGeneveBindChallenge(vni, nonce)
+			go binder.HandleControl(vni, relayAddr, chal[proto.GeneveHeaderLen:])
+		case proto.GeneveBindAnswer:
+			// Never send BindAck so only cancel() can stop retryAnswerBG.
+			ansCount.Add(1)
+		}
+		return len(p), nil
+	}
+
+	binder = NewBinder(writeTo, closedCh)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	cancelBind, err := binder.BindCancel(ctx, relayAddr, vni, tok, false)
+	if err != nil {
+		t.Fatalf("BindCancel: %v", err)
+	}
+	if cancelBind == nil {
+		t.Fatal("BindCancel returned nil cancel func on success")
+	}
+	cancelBind()
+	// Calling cancelBind again must be idempotent.
+	cancelBind()
+
+	afterCancel := ansCount.Load()
+	time.Sleep(180 * time.Millisecond)
+	if got := ansCount.Load(); got != afterCancel {
+		t.Fatalf("BindAnswer retries continued after cancelBind: before=%d after=%d", afterCancel, got)
+	}
+}

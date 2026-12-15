@@ -190,9 +190,13 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, c proto.Candidate, vni
 		return nil, errors.New("invalid relay address")
 	}
 	if r.dialFn == nil {
-		if err := r.bindGeneve(ctx, addr, vni, bindToken); err != nil {
+		cancelBind, err := r.bindGeneve(ctx, addr, vni, bindToken)
+		if err != nil {
 			return nil, err
 		}
+		defer cancelBind()
+		stopBindCancel := context.AfterFunc(ctx, cancelBind)
+		defer stopBindCancel()
 	}
 	gaddr := geneve.NewAddr(ap, vni)
 	var qconn *quic.Conn

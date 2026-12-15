@@ -198,6 +198,7 @@ type directLink struct {
 	relays *relayTable
 
 	mu       sync.Mutex
+	stunGen  uint64           // incremented on each networkChanged to fence superseded STUN refreshes
 	srflx    *proto.Candidate // IPv4 srflx; nil when absent or symmetric NAT
 	srflx6   *proto.Candidate // IPv6 srflx; nil when absent
 	nat      string           // NAT classification (internal/stun taxonomy); "" until the first gather
@@ -241,12 +242,18 @@ type directLink struct {
 	// stunKeepaliveCount counts lightweight keepaliveStun probes (observable seam for tests).
 	stunKeepaliveCount atomic.Int64
 
-	// Steady-state STUN keepalive state (owned by keepaliveLoop).
+	// Steady-state STUN keepalive state (guarded by stunMu).
+	stunMu             sync.Mutex
 	stunPrimaryV4      *net.UDPAddr
 	stunPrimaryV6      *net.UDPAddr
 	stunLastV4Mapped   netip.AddrPort
 	stunLastV6Mapped   netip.AddrPort
 	stunKeepaliveFails int
+
+	// Async STUN refresh lifecycle (networkChanged cancels any prior refresh).
+	stunCancelMu sync.Mutex
+	stunCancel   context.CancelFunc
+	stunWG       sync.WaitGroup
 
 	// verifyLimiter rate-limits unvalidated QUIC handshakes; when Allow()
 	// returns false, Transport.VerifySourceAddress triggers QUIC Retry.
@@ -585,6 +592,7 @@ func (d *directLink) Close() error {
 		return nil
 	}
 	d.closeOnce.Do(func() {
+		d.cancelStunRefresh()
 		d.mu.Lock()
 		svc := d.mdnsSvc
 		d.mu.Unlock()

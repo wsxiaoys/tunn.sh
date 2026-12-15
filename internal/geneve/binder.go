@@ -26,10 +26,12 @@ type bindAttempt struct {
 	vni       uint32
 	relayAddr *net.UDPAddr
 
-	ready     chan struct{}
-	readyOnce sync.Once
-	acked     chan struct{}
-	ackedOnce sync.Once
+	ready      chan struct{}
+	readyOnce  sync.Once
+	acked      chan struct{}
+	ackedOnce  sync.Once
+	cancel     chan struct{}
+	cancelOnce sync.Once
 
 	mu       sync.Mutex
 	hasNonce bool
@@ -56,6 +58,10 @@ func (a *bindAttempt) markReady() {
 func (a *bindAttempt) markAcked() {
 	a.ackedOnce.Do(func() { close(a.acked) })
 	a.markReady()
+}
+
+func (a *bindAttempt) stop() {
+	a.cancelOnce.Do(func() { close(a.cancel) })
 }
 
 // Binder drives the 3-way anti-amplification Geneve Bind handshake
@@ -106,6 +112,11 @@ func (b *Binder) HandleControl(vni uint32, from net.Addr, payload []byte) {
 		if !ok {
 			return
 		}
+		select {
+		case <-att.cancel:
+			return
+		default:
+		}
 		att.setNonce(nonce)
 		if ans := proto.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
 			_, _ = b.writeTo(ans, from)
@@ -129,16 +140,24 @@ func (b *Binder) HandleControl(vni uint32, from net.Addr, payload []byte) {
 // When waitAck is true (passive target B), Bind waits until R confirms the
 // binding with BindAck, retrying BindReq and BindAnswer with short backoff.
 func (b *Binder) Bind(ctx context.Context, relayAddr *net.UDPAddr, vni uint32, token string, waitAck bool) error {
+	_, err := b.BindCancel(ctx, relayAddr, vni, token, waitAck)
+	return err
+}
+
+// BindCancel runs the 3-way Geneve bind like Bind and, on success, returns an
+// idempotent cancel function that stops any background BindAnswer retries and
+// removes the attempt from the binder.
+func (b *Binder) BindCancel(ctx context.Context, relayAddr *net.UDPAddr, vni uint32, token string, waitAck bool) (func(), error) {
 	if b == nil {
-		return errors.New("geneve: nil binder")
+		return nil, errors.New("geneve: nil binder")
 	}
 	ap, ok := UDPAddrPort(relayAddr)
 	if !ok {
-		return errors.New("geneve: invalid relay address")
+		return nil, errors.New("geneve: invalid relay address")
 	}
 	reqPkt := proto.EncodeGeneveBindReq(vni, token)
 	if reqPkt == nil {
-		return errors.New("geneve: invalid vni or token")
+		return nil, errors.New("geneve: invalid vni or token")
 	}
 	target := net.UDPAddrFromAddrPort(ap)
 	key := bindKey{vni: vni, relay: ap}
@@ -147,6 +166,7 @@ func (b *Binder) Bind(ctx context.Context, relayAddr *net.UDPAddr, vni uint32, t
 		relayAddr: target,
 		ready:     make(chan struct{}),
 		acked:     make(chan struct{}),
+		cancel:    make(chan struct{}),
 	}
 
 	b.mu.Lock()
@@ -159,6 +179,10 @@ func (b *Binder) Bind(ctx context.Context, relayAddr *net.UDPAddr, vni uint32, t
 			delete(b.attempts, key)
 		}
 		b.mu.Unlock()
+	}
+	cancelFn := func() {
+		att.stop()
+		cleanup()
 	}
 
 	// Phase 1: send BindReq with short backoff until BindChallenge is answered.
@@ -173,11 +197,11 @@ phase1:
 		case <-att.ready:
 			break phase1
 		case <-ctx.Done():
-			cleanup()
-			return ctx.Err()
+			cancelFn()
+			return nil, ctx.Err()
 		case <-b.closed:
-			cleanup()
-			return net.ErrClosed
+			cancelFn()
+			return nil, net.ErrClosed
 		case <-timer.C:
 			_, _ = b.writeTo(reqPkt, target)
 			backoff = min(backoff*2, bindMaxBackoff)
@@ -189,22 +213,22 @@ phase1:
 		// Check if BindAck already arrived.
 		select {
 		case <-att.acked:
-			cleanup()
-			return nil
+			cancelFn()
+			return cancelFn, nil
 		default:
 		}
 		// Return immediately so caller A can pipeline QUIC ClientHello behind
 		// BindAnswer, while retrying BindAnswer briefly in the background in
 		// case the first BindAnswer datagram was lost. Do not bind this retry
 		// to the Bind call's ctx (which may be cancelled right after Bind
-		// returns); it is strictly bounded by bgAnswerMaxRetries, att.acked,
-		// and b.closed.
+		// returns); callers stop it early via cancelFn, and it is strictly
+		// bounded by bgAnswerMaxRetries, att.acked, att.cancel, and b.closed.
 		go b.retryAnswerBG(att, cleanup)
-		return nil
+		return cancelFn, nil
 	}
 
 	// Phase 2 (waitAck == true): wait for BindAck, retrying BindAnswer on backoff.
-	defer cleanup()
+	defer cancelFn()
 	backoff = bindInitialBackoff
 	if !timer.Stop() {
 		select {
@@ -217,11 +241,11 @@ phase1:
 	for {
 		select {
 		case <-att.acked:
-			return nil
+			return cancelFn, nil
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-b.closed:
-			return net.ErrClosed
+			return nil, net.ErrClosed
 		case <-timer.C:
 			if nonce, ok := att.getNonce(); ok {
 				if ans := proto.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
@@ -245,9 +269,16 @@ func (b *Binder) retryAnswerBG(att *bindAttempt, cleanup func()) {
 		select {
 		case <-att.acked:
 			return
+		case <-att.cancel:
+			return
 		case <-b.closed:
 			return
 		case <-timer.C:
+			select {
+			case <-att.cancel:
+				return
+			default:
+			}
 			if nonce, ok := att.getNonce(); ok {
 				if ans := proto.EncodeGeneveBindAnswer(att.vni, nonce); ans != nil {
 					_, _ = b.writeTo(ans, att.relayAddr)

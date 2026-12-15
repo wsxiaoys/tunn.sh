@@ -1,12 +1,21 @@
 package node
 
 import (
+	"context"
+	"errors"
+	"net"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/proto"
 )
 
 // The fallback policy: TUNN_SSH_443 selects off/auto/always, default auto.
@@ -182,5 +191,298 @@ func TestDownloadCommandFallback(t *testing.T) {
 	custom := Config{Server: "127.0.0.1:2222", SSH: []string{"ssh"}}
 	if got := downloadCommand(custom); !slices.Contains(got, "ProxyCommand=none") || slices.ContainsFunc(got, func(s string) bool { return strings.Contains(s, "_ssh443") }) {
 		t.Fatalf("custom-port relay under always should use ProxyCommand=none, got: %v", got)
+	}
+}
+
+// TestRunSSH443FallbackAfterRoamToBlocked22 verifies that a node that already
+// connected over :22 (everConnected == true) still falls back immediately to
+// :443 without sleeping an extra backoff cycle when it later disconnects (via
+// normal drop or errTunnelNetChanged) onto a :22-blocked network.
+func TestRunSSH443FallbackAfterRoamToBlocked22(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		dropErr     error
+		wantDropLog string
+	}{
+		{"normal_disconnect", errors.New("relay closed"), "disconnected"},
+		{"netmon_teardown", errTunnelNetChanged, "relay tunnel torn down after a network change"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fw := &netmonFake{}
+			log := &lockedBuf{}
+
+			var (
+				mu           sync.Mutex
+				calls        []bool
+				fallbackDone = make(chan struct{})
+				attempt      int
+			)
+			cfg := retryConfig(t, log, &nodeHooks{
+				initialBackoff:  10 * time.Second,
+				subscribeNetmon: fw.subscribe,
+				ssh443Mode:      func() string { return "auto" },
+				connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, fallback bool) error {
+					mu.Lock()
+					attempt++
+					n := attempt
+					calls = append(calls, fallback)
+					mu.Unlock()
+					switch n {
+					case 1:
+						// First connect succeeds on :22, then drops.
+						*connected = true
+						return tc.dropErr
+					case 2:
+						// Reconnect probe on :22 fails (port 22 now blocked).
+						return errors.New("dial tcp :22: i/o timeout")
+					case 3:
+						// Immediate :443 fallback succeeds.
+						*connected = true
+						close(fallbackDone)
+						<-ctx.Done()
+						return ctx.Err()
+					default:
+						<-ctx.Done()
+						return ctx.Err()
+					}
+				},
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, cfg) }()
+
+			if tc.dropErr != errTunnelNetChanged {
+				// Wake Run out of its post-disconnect backoff via netmon.
+				await(t, "Run to enter post-disconnect backoff", func() bool {
+					return strings.Contains(log.String(), tc.wantDropLog)
+				})
+				fw.fire(netmon.ReasonIface)
+			}
+
+			start := time.Now()
+			select {
+			case <-fallbackDone:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("node did not fall back to :443; log:\n%s", log.String())
+			}
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Fatalf("fallback to :443 took %v, want immediate retry without backoff sleep", elapsed)
+			}
+
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("Run returned %v, want nil", err)
+			}
+
+			mu.Lock()
+			gotCalls := append([]bool(nil), calls...)
+			mu.Unlock()
+			wantCalls := []bool{false, false, true}
+			if !slices.Equal(gotCalls, wantCalls) {
+				t.Fatalf("fallback flags per attempt = %v, want %v", gotCalls, wantCalls)
+			}
+			if s := log.String(); !strings.Contains(s, "retrying over :443") {
+				t.Fatalf("missing :443 fallback log line:\n%s", s)
+			}
+		})
+	}
+}
+
+// TestRunSSH443Recovers22AfterRoamToOpenNetwork verifies that a node connected
+// over :443 re-probes :22 first after roaming back to an open network (both via
+// errTunnelNetChanged and via disconnect + netmon wake) and reconnects on :22.
+func TestRunSSH443Recovers22AfterRoamToOpenNetwork(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		dropErr error
+	}{
+		{"netmon_teardown", errTunnelNetChanged},
+		{"disconnect_then_netmon_wake", errors.New("eof")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fw := &netmonFake{}
+			log := &lockedBuf{}
+
+			var (
+				mu            sync.Mutex
+				calls         []bool
+				recoveredOn22 = make(chan struct{})
+				attempt       int
+			)
+			cfg := retryConfig(t, log, &nodeHooks{
+				initialBackoff:  10 * time.Second,
+				subscribeNetmon: fw.subscribe,
+				ssh443Mode:      func() string { return "auto" },
+				connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, fallback bool) error {
+					mu.Lock()
+					attempt++
+					n := attempt
+					calls = append(calls, fallback)
+					mu.Unlock()
+					switch n {
+					case 1:
+						// Initial :22 blocked.
+						return errors.New("dial tcp :22: connection refused")
+					case 2:
+						// Fallback :443 connects, then roams.
+						*connected = true
+						return tc.dropErr
+					case 3:
+						// Back on open network: must re-probe :22 first and succeed.
+						*connected = true
+						close(recoveredOn22)
+						<-ctx.Done()
+						return ctx.Err()
+					default:
+						<-ctx.Done()
+						return ctx.Err()
+					}
+				},
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, cfg) }()
+
+			if tc.dropErr != errTunnelNetChanged {
+				await(t, "Run to enter post-disconnect backoff", func() bool {
+					return strings.Contains(log.String(), "disconnected")
+				})
+				fw.fire(netmon.ReasonIface)
+			}
+
+			select {
+			case <-recoveredOn22:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("node did not recover :22; log:\n%s", log.String())
+			}
+
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("Run returned %v, want nil", err)
+			}
+
+			mu.Lock()
+			gotCalls := append([]bool(nil), calls...)
+			mu.Unlock()
+			wantCalls := []bool{false, true, false}
+			if !slices.Equal(gotCalls, wantCalls) {
+				t.Fatalf("fallback flags per attempt = %v, want %v", gotCalls, wantCalls)
+			}
+		})
+	}
+}
+
+// TestHandshakeAndRunConnectReconnectWording verifies that first-connect logs
+// use "could not connect" / "connected to", while subsequent reconnects use
+// "disconnected" / "reconnected to" even when Run passes a fresh per-attempt
+// connected flag.
+func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
+	t.Parallel()
+
+	// 1. Handshake wording across two attempts on the same innerServer with
+	// fresh per-attempt connected booleans (matching Run's loop).
+	srv := newInnerServer(hostKey(t), "")
+	hsLog := &lockedBuf{}
+	runOneHandshake := func() {
+		client, server := net.Pipe()
+		csess, err := yamux.Client(client, yamuxConfig())
+		if err != nil {
+			t.Fatalf("yamux.Client: %v", err)
+		}
+		defer csess.Close()
+		ssess, err := yamux.Server(server, yamuxConfig())
+		if err != nil {
+			t.Fatalf("yamux.Server: %v", err)
+		}
+		defer ssess.Close()
+
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			st, err := ssess.AcceptStream()
+			if err != nil {
+				return
+			}
+			pc := proto.NewConn(st)
+			if _, err := pc.Recv(); err != nil {
+				return
+			}
+			_ = pc.Send(proto.Msg{Type: proto.TypeWelcome, Room: "test-room", Name: "node-1"})
+			_ = ssess.Close()
+		}()
+
+		attemptConnected := false
+		_ = handshake(csess, Config{Server: "tunn.sh", DataDir: t.TempDir(), Log: hsLog}, srv, nil, &attemptConnected, false)
+		<-srvDone
+		if !attemptConnected {
+			t.Fatal("handshake did not set attemptConnected = true")
+		}
+	}
+
+	runOneHandshake()
+	runOneHandshake()
+	s := hsLog.String()
+	if !strings.Contains(s, "✔ connected to test-room as node-1") {
+		t.Fatalf("first handshake missing 'connected to':\n%s", s)
+	}
+	if !strings.Contains(s, "✔ reconnected to test-room as node-1") {
+		t.Fatalf("second handshake missing 'reconnected to':\n%s", s)
+	}
+
+	// 2. Run retry wording: initial failure logs "could not connect", post-connect
+	// failure logs "disconnected".
+	runLog := &lockedBuf{}
+	var attempt int
+	reconnected := make(chan struct{})
+	cfg := retryConfig(t, runLog, &nodeHooks{
+		initialBackoff: time.Millisecond,
+		ssh443Mode:     func() string { return "off" },
+		connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, _ bool) error {
+			attempt++
+			switch attempt {
+			case 1:
+				return errors.New("initial fail")
+			case 2:
+				*connected = true
+				return errors.New("dropped")
+			default:
+				*connected = true
+				select {
+				case <-reconnected:
+				default:
+					close(reconnected)
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	select {
+	case <-reconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Run did not reach reconnect:\n%s", runLog.String())
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned %v", err)
+	}
+	rs := runLog.String()
+	if !strings.Contains(rs, "could not connect to tunn.sh") {
+		t.Fatalf("initial failure missing 'could not connect':\n%s", rs)
+	}
+	if !strings.Contains(rs, "disconnected (dropped); reconnecting in") {
+		t.Fatalf("post-connect failure missing 'disconnected':\n%s", rs)
 	}
 }
