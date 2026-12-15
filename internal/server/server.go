@@ -31,6 +31,7 @@ import (
 	"charm.land/ssh"
 	"charm.land/wish/v2"
 	wishtea "charm.land/wish/v2/bubbletea"
+	proxyproto "github.com/pires/go-proxyproto"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/edgehttp"
@@ -59,11 +60,12 @@ type Config struct {
 	NodeRate    int    // bytes per second per node across its relayed data streams, both directions together (0 = no limit)
 	NodeBurst   int    // bytes a node moves before NodeRate applies (0 = mesh.DefaultNodeBurst); no flag
 
-	WebAddr     string   // tunn.sh HTTP listen address ("" = off)
-	WebOrigins  []string // allowed page origins (default: AppURL's origin)
-	AppURL      string   // the page, e.g. "https://tunn.sh" (pairing links)
-	RelayURL    string   // how the page reaches the relay, e.g. "wss://tunn.sh"
-	WebIPHeader string   // client IP header from a trusted proxy, e.g. "X-Real-IP"
+	WebAddr          string   // tunn.sh HTTP listen address ("" = off)
+	WebOrigins       []string // allowed page origins (default: AppURL's origin)
+	AppURL           string   // the page, e.g. "https://tunn.sh" (pairing links)
+	RelayURL         string   // how the page reaches the relay, e.g. "wss://tunn.sh"
+	WebIPHeader      string   // client IP header from a trusted proxy, e.g. "X-Real-IP"
+	SSHProxyProtocol bool     // honour PROXY protocol on the SSH listener; off = raw socket peer
 
 	// STUNAddr is the UDP address of the optional STUN server for the direct
 	// (rung 2) path: a node learns the server-reflexive mapping of its
@@ -344,6 +346,15 @@ func New(cfg Config) (*Server, error) {
 		opts = append(opts, wish.WithHostKeyPEM(cfg.HostKeyPEM))
 	case cfg.HostKeyPath != "":
 		opts = append(opts, wish.WithHostKeyPath(cfg.HostKeyPath))
+	}
+	if cfg.SSHProxyProtocol {
+		// Allow both PROXY-prefixed connections (from a trusted proxy) and plain
+		// headerless connections (e.g. direct dials or health checks): when a
+		// header is present its source IP/port become sess.RemoteAddr(); when
+		// absent the raw socket peer is kept rather than failing with
+		// ErrNoProxyProtocol.
+		proxyproto.DefaultPolicy = proxyproto.USE
+		opts = append(opts, ssh.EnableProxyProtocol())
 	}
 	srv, err := wish.NewServer(opts...)
 	if err != nil {

@@ -40,12 +40,13 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		clients = fs.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> (overrides --client)")
 		public  = fs.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
 
-		webAddr     = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
-		appURL      = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
-		appUpstream = fs.String("app-upstream", "", `HTTP(S) upstream origin for /app, /app/*, and /.well-known app links on tunn.sh ("" = off)`)
-		relayURL    = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
-		webOrigins  = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
-		webIP       = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
+		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
+		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
+		appUpstream      = fs.String("app-upstream", "", `HTTP(S) upstream origin for /app, /app/*, and /.well-known app links on tunn.sh ("" = off)`)
+		relayURL         = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
+		webOrigins       = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
+		webIP            = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
+		sshProxyProtocol = fs.Bool("ssh-proxy-protocol", false, "honour the HAProxy PROXY protocol header on the SSH listener (when behind a proxy that sends one)")
 
 		edgeAddr   = fs.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim, or "auto" for this host's single ULA IPv6 address (fc00::/7) on :7443; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 		edgeRegion = fs.String("edge-region", "", `this edge's region, shown on the nodes whose tunnel it holds, e.g. "sin"; used with TUNN_REDIS_URL only ("" = none shown)`)
@@ -120,24 +121,25 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	}
 
 	return server.Config{
-		Addr:        *addr,
-		HostKeyPath: *key,
-		HostKeyPEM:  []byte(hostKeyPEM),
-		RoomsDir:    *rooms,
-		RedisURL:    redisURL,
-		ClientPath:  *client,
-		ClientsDir:  *clients,
-		Public:      *public,
-		WebAddr:     *webAddr,
-		AppURL:      *appURL,
-		AppUpstream: *appUpstream,
-		RelayURL:    *relayURL,
-		WebOrigins:  splitList(*webOrigins),
-		WebIPHeader: *webIP,
-		EdgeAddr:    *edgeAddr,
-		EdgeRegion:  *edgeRegion,
-		NodeRate:    *nodeRate,
-		STUNAddr:    *stunAddr,
+		Addr:             *addr,
+		HostKeyPath:      *key,
+		HostKeyPEM:       []byte(hostKeyPEM),
+		RoomsDir:         *rooms,
+		RedisURL:         redisURL,
+		ClientPath:       *client,
+		ClientsDir:       *clients,
+		Public:           *public,
+		WebAddr:          *webAddr,
+		AppURL:           *appURL,
+		AppUpstream:      *appUpstream,
+		RelayURL:         *relayURL,
+		WebOrigins:       splitList(*webOrigins),
+		WebIPHeader:      *webIP,
+		SSHProxyProtocol: *sshProxyProtocol,
+		EdgeAddr:         *edgeAddr,
+		EdgeRegion:       *edgeRegion,
+		NodeRate:         *nodeRate,
+		STUNAddr:         *stunAddr,
 	}, nil
 }
 
