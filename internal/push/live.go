@@ -61,6 +61,36 @@ func (c liveCounts) active() int {
 	return c.working + c.blocked + c.error
 }
 
+func (c liveCounts) matches(st liveDispatchState) bool {
+	return c.working == st.working && c.blocked == st.blocked && c.error == st.error && c.done == st.done
+}
+
+func (c liveCounts) summary(event string, highPriority bool) LiveSummary {
+	return LiveSummary{
+		Event:        event,
+		Working:      c.working,
+		Blocked:      c.blocked,
+		Error:        c.error,
+		Done:         c.done,
+		HighPriority: highPriority,
+	}
+}
+
+func liveEndpoint(ep store.PushEndpoint, platform, token, kind, roomID string) Endpoint {
+	return Endpoint{
+		FP:        ep.FP,
+		Platform:  platform,
+		Env:       ep.Env,
+		Token:     token,
+		TokenKind: kind,
+		Room:      roomID,
+	}
+}
+
+func isDeadUpdateToken(prev liveDispatchState, hasPrev bool, updateToken string) bool {
+	return hasPrev && prev.ended && updateToken != "" && prev.updateToken == updateToken
+}
+
 type liveDispatchState struct {
 	working     int
 	blocked     int
@@ -382,18 +412,14 @@ func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string, gen uin
 		return
 	}
 
-	if c.sender.EnqueueLive(Endpoint{
-		FP:        ep.FP,
-		Platform:  "ios",
-		Env:       ep.Env,
-		Token:     expectedToken,
-		TokenKind: TokenKindLiveUpdate,
-		Room:      roomID,
-	}, LiveSummary{
-		Event:        LiveEventEnd,
-		Done:         st.done,
-		HighPriority: true,
-	}) {
+	if c.sender.EnqueueLive(
+		liveEndpoint(ep, "ios", expectedToken, TokenKindLiveUpdate, roomID),
+		LiveSummary{
+			Event:        LiveEventEnd,
+			Done:         st.done,
+			HighPriority: true,
+		},
+	) {
 		c.clearUpdateTokenAndReleaseClaim(fp, expectedToken)
 		c.setState(roomID, fp, liveDispatchState{
 			active:      false,
@@ -544,247 +570,253 @@ func (c *LiveCoordinator) flush(roomID string) {
 		switch platform {
 		case "ios":
 			if nowActive {
-				deadUpdate := hasPrev && prev.ended && ep.LiveUpdateToken != "" && prev.updateToken == ep.LiveUpdateToken
-				usableUpdate := ep.LiveUpdateToken != "" && !deadUpdate
-				if usableUpdate {
-					newUpdateToken := !hasPrev || prev.updateToken != ep.LiveUpdateToken
-					if !newUpdateToken && prevActive &&
-						agg.working == prev.working && agg.blocked == prev.blocked && agg.error == prev.error && agg.done == prev.done {
-						continue
-					}
-					if c.sender.EnqueueLive(Endpoint{
-						FP:        ep.FP,
-						Platform:  "ios",
-						Env:       ep.Env,
-						Token:     ep.LiveUpdateToken,
-						TokenKind: TokenKindLiveUpdate,
-						Room:      roomID,
-					}, LiveSummary{
-						Event:        LiveEventUpdate,
-						Working:      agg.working,
-						Blocked:      agg.blocked,
-						Error:        agg.error,
-						Done:         agg.done,
-						HighPriority: highPriority,
-					}) {
-						c.stopEndTimer(roomID, fp)
-						c.setState(roomID, fp, liveDispatchState{
-							working:     agg.working,
-							blocked:     agg.blocked,
-							error:       agg.error,
-							done:        agg.done,
-							active:      true,
-							lingering:   false,
-							updateToken: ep.LiveUpdateToken,
-						})
-					}
-				} else if ep.LiveStartToken != "" {
-					if !ep.PushToStartArmed {
-						continue
-					}
-					if hasPrev && prev.startSent && prev.startToken == ep.LiveStartToken {
-						if prev.active {
-							continue
-						}
-						if c.claimer == nil && c.startCooldown > 0 &&
-							(prev.startSentAt.IsZero() || c.now().Before(prev.startSentAt.Add(c.startCooldown))) {
-							continue
-						}
-					}
-					claimed := false
-					if c.claimer != nil && c.startCooldown > 0 {
-						ok, err := c.claimer.ClaimLiveStart(fp, ep.LiveStartToken, c.startCooldown)
-						if err != nil {
-							continue
-						}
-						if !ok {
-							next := liveDispatchState{
-								working:     agg.working,
-								blocked:     agg.blocked,
-								error:       agg.error,
-								done:        agg.done,
-								active:      true,
-								startSent:   true,
-								startToken:  ep.LiveStartToken,
-								startSentAt: c.now(),
-							}
-							if deadUpdate {
-								next.updateToken = ep.LiveUpdateToken
-								next.ended = true
-							}
-							c.setState(roomID, fp, next)
-							continue
-						}
-						claimed = true
-					}
-					if c.sender.EnqueueLive(Endpoint{
-						FP:        ep.FP,
-						Platform:  "ios",
-						Env:       ep.Env,
-						Token:     ep.LiveStartToken,
-						TokenKind: TokenKindLiveStart,
-						Room:      roomID,
-					}, LiveSummary{
-						Event:        LiveEventStart,
-						Working:      agg.working,
-						Blocked:      agg.blocked,
-						Error:        agg.error,
-						Done:         agg.done,
-						HighPriority: true,
-					}) {
-						c.stopEndTimer(roomID, fp)
-						c.setState(roomID, fp, liveDispatchState{
-							working:     agg.working,
-							blocked:     agg.blocked,
-							error:       agg.error,
-							done:        agg.done,
-							active:      true,
-							startSent:   true,
-							startToken:  ep.LiveStartToken,
-							startSentAt: c.now(),
-							updateToken: ep.LiveUpdateToken,
-							ended:       deadUpdate,
-						})
-					} else if claimed {
-						c.releaseStartClaim(fp)
-					}
-				}
+				c.flushIOSActive(roomID, fp, ep, agg, prev, hasPrev, highPriority)
 			} else {
-				deadUpdate := hasPrev && prev.ended && ep.LiveUpdateToken != "" && prev.updateToken == ep.LiveUpdateToken
-				if ep.LiveUpdateToken != "" && !deadUpdate {
-					if hasPrev && prev.lingering && prev.updateToken == ep.LiveUpdateToken {
-						continue
-					}
-					if hasPrev && prev.active && c.endLinger > 0 {
-						if c.sender.EnqueueLive(Endpoint{
-							FP:        ep.FP,
-							Platform:  "ios",
-							Env:       ep.Env,
-							Token:     ep.LiveUpdateToken,
-							TokenKind: TokenKindLiveUpdate,
-							Room:      roomID,
-						}, LiveSummary{
-							Event:        LiveEventUpdate,
-							Done:         agg.done,
-							HighPriority: true,
-							StaleAfter:   c.endLinger,
-						}) {
-							gen := c.nextLingerGen()
-							c.setState(roomID, fp, liveDispatchState{
-								done:        agg.done,
-								active:      false,
-								lingering:   true,
-								lingerGen:   gen,
-								updateToken: ep.LiveUpdateToken,
-							})
-							c.startEndTimer(roomID, fp, ep.LiveUpdateToken, gen)
-						}
-					} else if (hasPrev && prev.active) ||
-						(reportedCounts && (!hasPrev || ep.LiveUpdateToken != prev.updateToken)) {
-						// Avoid firing LiveEventEnd to a brand-new subscriber before
-						// online nodes have responded to TypeKeys{LiveCounts: true}
-						// with their first non-nil Counts snapshot.
-						c.stopEndTimer(roomID, fp)
-						if c.sender.EnqueueLive(Endpoint{
-							FP:        ep.FP,
-							Platform:  "ios",
-							Env:       ep.Env,
-							Token:     ep.LiveUpdateToken,
-							TokenKind: TokenKindLiveUpdate,
-							Room:      roomID,
-						}, LiveSummary{
-							Event:        LiveEventEnd,
-							Done:         1,
-							HighPriority: true,
-						}) {
-							c.clearUpdateTokenAndReleaseClaim(fp, ep.LiveUpdateToken)
-							c.setState(roomID, fp, liveDispatchState{
-								active:      false,
-								lingering:   false,
-								updateToken: ep.LiveUpdateToken,
-								ended:       true,
-							})
-						}
-					}
-				} else {
-					c.stopEndTimer(roomID, fp)
-					if hasPrev && prev.startSent && c.claimer == nil && c.startCooldown > 0 {
-						next := liveDispatchState{
-							active:      false,
-							startSent:   true,
-							startToken:  prev.startToken,
-							startSentAt: prev.startSentAt,
-						}
-						if deadUpdate {
-							next.updateToken = ep.LiveUpdateToken
-							next.ended = true
-						}
-						c.setState(roomID, fp, next)
-					} else if hasPrev && (prev.active || prev.startSent || prev.lingering) {
-						next := liveDispatchState{active: false}
-						if deadUpdate {
-							next.updateToken = ep.LiveUpdateToken
-							next.ended = true
-						}
-						c.setState(roomID, fp, next)
-					}
-				}
+				c.flushIOSIdle(roomID, fp, ep, agg, prev, hasPrev, reportedCounts)
 			}
-
 		case "android":
-			if ep.Token == "" {
-				continue
-			}
-			if nowActive {
-				if prevActive && prev.updateToken == ep.Token &&
-					agg.working == prev.working && agg.blocked == prev.blocked && agg.error == prev.error && agg.done == prev.done {
-					continue
-				}
-				if c.sender.EnqueueLive(Endpoint{
-					FP:        ep.FP,
-					Platform:  "android",
-					Env:       ep.Env,
-					Token:     ep.Token,
-					TokenKind: TokenKindDevice,
-					Room:      roomID,
-				}, LiveSummary{
-					Event:        LiveEventUpdate,
-					Working:      agg.working,
-					Blocked:      agg.blocked,
-					Error:        agg.error,
-					Done:         agg.done,
-					HighPriority: highPriority,
-				}) {
-					c.setState(roomID, fp, liveDispatchState{
-						working:     agg.working,
-						blocked:     agg.blocked,
-						error:       agg.error,
-						done:        agg.done,
-						active:      true,
-						updateToken: ep.Token,
-					})
-				}
-			} else if prevActive {
-				if c.sender.EnqueueLive(Endpoint{
-					FP:        ep.FP,
-					Platform:  "android",
-					Env:       ep.Env,
-					Token:     ep.Token,
-					TokenKind: TokenKindDevice,
-					Room:      roomID,
-				}, LiveSummary{
-					Event:        LiveEventEnd,
-					Done:         1,
-					HighPriority: true,
-				}) {
-					c.setState(roomID, fp, liveDispatchState{
-						active:      false,
-						updateToken: ep.Token,
-					})
-				}
-			}
+			c.flushAndroid(roomID, fp, ep, agg, prev, prevActive, nowActive, highPriority)
 		}
 	}
 
 	c.pruneRoomFPs(roomID, keepFPs)
+}
+
+func (c *LiveCoordinator) flushIOSActive(
+	roomID, fp string,
+	ep store.PushEndpoint,
+	agg liveCounts,
+	prev liveDispatchState,
+	hasPrev, highPriority bool,
+) {
+	deadUpdate := isDeadUpdateToken(prev, hasPrev, ep.LiveUpdateToken)
+	if ep.LiveUpdateToken != "" && !deadUpdate {
+		newUpdateToken := !hasPrev || prev.updateToken != ep.LiveUpdateToken
+		if !newUpdateToken && prev.active && agg.matches(prev) {
+			return
+		}
+		if c.sender.EnqueueLive(
+			liveEndpoint(ep, "ios", ep.LiveUpdateToken, TokenKindLiveUpdate, roomID),
+			agg.summary(LiveEventUpdate, highPriority),
+		) {
+			c.stopEndTimer(roomID, fp)
+			c.setState(roomID, fp, liveDispatchState{
+				working:     agg.working,
+				blocked:     agg.blocked,
+				error:       agg.error,
+				done:        agg.done,
+				active:      true,
+				lingering:   false,
+				updateToken: ep.LiveUpdateToken,
+			})
+		}
+		return
+	}
+	if ep.LiveStartToken != "" {
+		c.flushIOSPushToStart(roomID, fp, ep, agg, prev, hasPrev, deadUpdate)
+	}
+}
+
+func (c *LiveCoordinator) flushIOSPushToStart(
+	roomID, fp string,
+	ep store.PushEndpoint,
+	agg liveCounts,
+	prev liveDispatchState,
+	hasPrev, deadUpdate bool,
+) {
+	if !ep.PushToStartArmed {
+		return
+	}
+	if hasPrev && prev.startSent && prev.startToken == ep.LiveStartToken {
+		if prev.active {
+			return
+		}
+		if c.claimer == nil && c.startCooldown > 0 &&
+			(prev.startSentAt.IsZero() || c.now().Before(prev.startSentAt.Add(c.startCooldown))) {
+			return
+		}
+	}
+	claimed := false
+	if c.claimer != nil && c.startCooldown > 0 {
+		ok, err := c.claimer.ClaimLiveStart(fp, ep.LiveStartToken, c.startCooldown)
+		if err != nil {
+			return
+		}
+		if !ok {
+			next := liveDispatchState{
+				working:     agg.working,
+				blocked:     agg.blocked,
+				error:       agg.error,
+				done:        agg.done,
+				active:      true,
+				startSent:   true,
+				startToken:  ep.LiveStartToken,
+				startSentAt: c.now(),
+			}
+			if deadUpdate {
+				next.updateToken = ep.LiveUpdateToken
+				next.ended = true
+			}
+			c.setState(roomID, fp, next)
+			return
+		}
+		claimed = true
+	}
+	if c.sender.EnqueueLive(
+		liveEndpoint(ep, "ios", ep.LiveStartToken, TokenKindLiveStart, roomID),
+		agg.summary(LiveEventStart, true),
+	) {
+		c.stopEndTimer(roomID, fp)
+		c.setState(roomID, fp, liveDispatchState{
+			working:     agg.working,
+			blocked:     agg.blocked,
+			error:       agg.error,
+			done:        agg.done,
+			active:      true,
+			startSent:   true,
+			startToken:  ep.LiveStartToken,
+			startSentAt: c.now(),
+			updateToken: ep.LiveUpdateToken,
+			ended:       deadUpdate,
+		})
+	} else if claimed {
+		c.releaseStartClaim(fp)
+	}
+}
+
+func (c *LiveCoordinator) flushIOSIdle(
+	roomID, fp string,
+	ep store.PushEndpoint,
+	agg liveCounts,
+	prev liveDispatchState,
+	hasPrev, reportedCounts bool,
+) {
+	deadUpdate := isDeadUpdateToken(prev, hasPrev, ep.LiveUpdateToken)
+	if ep.LiveUpdateToken == "" || deadUpdate {
+		c.clearIOSIdleWithoutUpdateToken(roomID, fp, ep, prev, hasPrev, deadUpdate)
+		return
+	}
+	if hasPrev && prev.lingering && prev.updateToken == ep.LiveUpdateToken {
+		return
+	}
+	if hasPrev && prev.active && c.endLinger > 0 {
+		if c.sender.EnqueueLive(
+			liveEndpoint(ep, "ios", ep.LiveUpdateToken, TokenKindLiveUpdate, roomID),
+			LiveSummary{
+				Event:        LiveEventUpdate,
+				Done:         agg.done,
+				HighPriority: true,
+				StaleAfter:   c.endLinger,
+			},
+		) {
+			gen := c.nextLingerGen()
+			c.setState(roomID, fp, liveDispatchState{
+				done:        agg.done,
+				active:      false,
+				lingering:   true,
+				lingerGen:   gen,
+				updateToken: ep.LiveUpdateToken,
+			})
+			c.startEndTimer(roomID, fp, ep.LiveUpdateToken, gen)
+		}
+		return
+	}
+	if (hasPrev && prev.active) ||
+		(reportedCounts && (!hasPrev || ep.LiveUpdateToken != prev.updateToken)) {
+		// Avoid firing LiveEventEnd to a brand-new subscriber before
+		// online nodes have responded to TypeKeys{LiveCounts: true}
+		// with their first non-nil Counts snapshot.
+		c.stopEndTimer(roomID, fp)
+		if c.sender.EnqueueLive(
+			liveEndpoint(ep, "ios", ep.LiveUpdateToken, TokenKindLiveUpdate, roomID),
+			LiveSummary{
+				Event:        LiveEventEnd,
+				Done:         1,
+				HighPriority: true,
+			},
+		) {
+			c.clearUpdateTokenAndReleaseClaim(fp, ep.LiveUpdateToken)
+			c.setState(roomID, fp, liveDispatchState{
+				active:      false,
+				lingering:   false,
+				updateToken: ep.LiveUpdateToken,
+				ended:       true,
+			})
+		}
+	}
+}
+
+func (c *LiveCoordinator) clearIOSIdleWithoutUpdateToken(
+	roomID, fp string,
+	ep store.PushEndpoint,
+	prev liveDispatchState,
+	hasPrev, deadUpdate bool,
+) {
+	c.stopEndTimer(roomID, fp)
+	if hasPrev && prev.startSent && c.claimer == nil && c.startCooldown > 0 {
+		next := liveDispatchState{
+			active:      false,
+			startSent:   true,
+			startToken:  prev.startToken,
+			startSentAt: prev.startSentAt,
+		}
+		if deadUpdate {
+			next.updateToken = ep.LiveUpdateToken
+			next.ended = true
+		}
+		c.setState(roomID, fp, next)
+	} else if hasPrev && (prev.active || prev.startSent || prev.lingering) {
+		next := liveDispatchState{active: false}
+		if deadUpdate {
+			next.updateToken = ep.LiveUpdateToken
+			next.ended = true
+		}
+		c.setState(roomID, fp, next)
+	}
+}
+
+func (c *LiveCoordinator) flushAndroid(
+	roomID, fp string,
+	ep store.PushEndpoint,
+	agg liveCounts,
+	prev liveDispatchState,
+	prevActive, nowActive, highPriority bool,
+) {
+	if ep.Token == "" {
+		return
+	}
+	if nowActive {
+		if prevActive && prev.updateToken == ep.Token && agg.matches(prev) {
+			return
+		}
+		if c.sender.EnqueueLive(
+			liveEndpoint(ep, "android", ep.Token, TokenKindDevice, roomID),
+			agg.summary(LiveEventUpdate, highPriority),
+		) {
+			c.setState(roomID, fp, liveDispatchState{
+				working:     agg.working,
+				blocked:     agg.blocked,
+				error:       agg.error,
+				done:        agg.done,
+				active:      true,
+				updateToken: ep.Token,
+			})
+		}
+		return
+	}
+	if prevActive {
+		if c.sender.EnqueueLive(
+			liveEndpoint(ep, "android", ep.Token, TokenKindDevice, roomID),
+			LiveSummary{
+				Event:        LiveEventEnd,
+				Done:         1,
+				HighPriority: true,
+			},
+		) {
+			c.setState(roomID, fp, liveDispatchState{
+				active:      false,
+				updateToken: ep.Token,
+			})
+		}
+	}
 }
