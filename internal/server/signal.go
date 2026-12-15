@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 
 	"charm.land/ssh"
@@ -109,6 +110,7 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 		var rreq proto.RelayReq
 		if len(req.Payload) > 0 {
 			if err := json.Unmarshal(req.Payload, &rreq); err != nil {
+				s.metrics.IncSignal("peer_relay_arm", "error")
 				resp.Error = "relay: " + err.Error()
 				return resp
 			}
@@ -148,4 +150,15 @@ func signalErrorCode(err error) string {
 	default:
 		return ""
 	}
+}
+
+func signalErrorResult(err error) string {
+	if code := signalErrorCode(err); code != "" {
+		return code
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		return "timeout"
+	}
+	return "error"
 }

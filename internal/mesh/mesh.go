@@ -25,6 +25,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/interedge"
+	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
@@ -216,6 +217,10 @@ type Mesh struct {
 	// directions together), in bytes per second once NodeBurst bytes are
 	// spent; 0 = no limit. Signaling and diagnostic streams are never shaped.
 	NodeRate, NodeBurst int
+
+	// Metrics, when set, records relay byte counters, active relay streams, and
+	// rate-limiter throttle events. Nil disables metrics with zero overhead.
+	Metrics *metrics.Metrics
 
 	nodes  nodeDirectory // online node tunnels
 	events eventBus      // change fanout (for UIs)

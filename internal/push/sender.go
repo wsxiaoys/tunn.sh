@@ -55,6 +55,7 @@ type SenderOptions struct {
 	LiveBurst    int
 	PushTimeout  time.Duration
 	Now          func() time.Time
+	OnEvent      func(platform, kind, result string)
 }
 
 type sendJob struct {
@@ -82,6 +83,7 @@ type Sender struct {
 	liveBurst        int
 	pushTimeout      time.Duration
 	now              func() time.Time
+	onEvent          func(platform, kind, result string)
 
 	queue  chan sendJob
 	ctx    context.Context
@@ -157,6 +159,7 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 		liveBurst:        lBurst,
 		pushTimeout:      timeout,
 		now:              nowFn,
+		onEvent:          opts.OnEvent,
 		queue:            make(chan sendJob, qSize),
 		ctx:              ctx,
 		cancel:           cancel,
@@ -181,6 +184,7 @@ func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
 	}
 	if !s.allowToken(ep.Token) {
 		s.rateDropped.Add(1)
+		s.emit(ep.Platform, "alert", "rate_dropped")
 		s.logDrops()
 		return false
 	}
@@ -189,6 +193,7 @@ func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
 		return true
 	default:
 		s.queueDropped.Add(1)
+		s.emit(ep.Platform, "alert", "queue_dropped")
 		s.logDrops()
 		return false
 	}
@@ -204,6 +209,7 @@ func (s *Sender) EnqueueDismiss(ep Endpoint, d *proto.AlertDismiss) bool {
 	}
 	if !s.allowDismissToken(ep.Token) {
 		s.rateDropped.Add(1)
+		s.emit(ep.Platform, "dismiss", "rate_dropped")
 		s.logDrops()
 		return false
 	}
@@ -212,6 +218,7 @@ func (s *Sender) EnqueueDismiss(ep Endpoint, d *proto.AlertDismiss) bool {
 		return true
 	default:
 		s.queueDropped.Add(1)
+		s.emit(ep.Platform, "dismiss", "queue_dropped")
 		s.logDrops()
 		return false
 	}
@@ -226,6 +233,7 @@ func (s *Sender) EnqueueLive(ep Endpoint, summary LiveSummary) bool {
 	}
 	if !s.allowLiveToken(ep.Token) {
 		s.rateDropped.Add(1)
+		s.emit(ep.Platform, "live", "rate_dropped")
 		s.logDrops()
 		return false
 	}
@@ -235,6 +243,7 @@ func (s *Sender) EnqueueLive(ep Endpoint, summary LiveSummary) bool {
 		return true
 	default:
 		s.queueDropped.Add(1)
+		s.emit(ep.Platform, "live", "queue_dropped")
 		s.logDrops()
 		return false
 	}
@@ -310,24 +319,42 @@ func (s *Sender) worker() {
 	}
 }
 
+func (s *Sender) emit(platform, kind, result string) {
+	if s.onEvent != nil {
+		s.onEvent(platform, kind, result)
+	}
+}
+
 func (s *Sender) deliver(job sendJob) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.pushTimeout)
 	defer cancel()
 
-	var err error
+	var (
+		kind string
+		err  error
+	)
 	switch {
 	case job.live != nil:
+		kind = "live"
 		err = s.provider.PushLive(ctx, job.ep, *job.live)
 	case job.dismiss != nil:
+		kind = "dismiss"
 		err = s.provider.Dismiss(ctx, job.ep, job.dismiss)
 	default:
+		kind = "alert"
 		err = s.provider.Push(ctx, job.ep, job.env)
 	}
 	if err == nil {
+		s.emit(job.ep.Platform, kind, "ok")
 		return
 	}
-	if errors.Is(err, ErrBadToken) && s.registry != nil {
-		s.pruneIfUnchanged(job.ep)
+	if errors.Is(err, ErrBadToken) {
+		s.emit(job.ep.Platform, kind, "bad_token")
+		if s.registry != nil {
+			s.pruneIfUnchanged(job.ep)
+		}
+	} else {
+		s.emit(job.ep.Platform, kind, "error")
 	}
 	slog.Warn("push delivery failed", "fp", job.ep.FP, "platform", job.ep.Platform, "err", err)
 }

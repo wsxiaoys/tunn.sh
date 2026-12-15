@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/interedge"
+	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
@@ -164,6 +165,7 @@ type Stream struct {
 	st         io.ReadWriteCloser // the node stream, shaped where it is opened (openNode); or the splice
 	node       *Node              // held here, and counts the bytes; nil when spliced (the holding edge counts)
 	splicedOut *atomic.Int64      // the mesh's count of live spliced-out streams, when node is nil
+	metrics    *metrics.Metrics
 }
 
 // Open opens a stream of kind (e.g. proto.StreamSSH) to t and
@@ -206,7 +208,7 @@ func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream,
 		}
 		switch result {
 		case interedge.ResultOK:
-			return &Stream{st: st, splicedOut: &m.splicedOut}, nil
+			return &Stream{st: st, splicedOut: &m.splicedOut, metrics: m.Metrics}, nil
 		case interedge.ResultDenied:
 			return nil, ErrDenied
 		case interedge.ResultUnsupported:
@@ -245,7 +247,7 @@ func (m *Mesh) openLocal(t *Target, n *Node, kind string, payload []byte) (*Stre
 		}
 		return nil, err
 	}
-	return &Stream{st: st, node: n}, nil
+	return &Stream{st: st, node: n, metrics: m.Metrics}, nil
 }
 
 var errNodeGone = errors.New("node tunnel closed")
@@ -292,7 +294,7 @@ func (m *Mesh) openNode(n *Node, kind string, payload []byte) (io.ReadWriteClose
 		return st, nil
 	}
 	lim, slice := n.limiter(m.NodeRate, m.NodeBurst)
-	return &trackedStream{st: shapeWithLimiter(st, lim, slice), node: n}, nil
+	return &trackedStream{st: shapeWithLimiterMetrics(st, lim, slice, m.Metrics), node: n}, nil
 }
 
 // splice opens a stream to the edge holding l's node and asks it for the
@@ -374,9 +376,11 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 	_ = st.SetDeadline(time.Time{})
 	n.streams.Add(1)
 	defer n.streams.Add(-1)
+	m.Metrics.IncRelayStreamsActive("inter_edge")
+	defer m.Metrics.DecRelayStreamsActive("inter_edge")
 	// The inter-edge stream is the caller here; its Close is a FIN, the
 	// half-close an SSH channel's CloseWrite is on the caller's edge.
-	relay(st, st.Close, ns, &n.bytesIn, &n.bytesOut)
+	relay(st, st.Close, ns, &n.bytesIn, &n.bytesOut, m.Metrics, "inter_edge")
 }
 
 // spliceCheck is the holding edge's re-check of a splice.
@@ -410,12 +414,16 @@ func (s *Stream) Relay(caller io.ReadWriteCloser, closeWrite func() error) {
 	if s.node == nil {
 		s.splicedOut.Add(1)
 		defer s.splicedOut.Add(-1)
-		relay(caller, closeWrite, s.st, nil, nil)
+		s.metrics.IncRelayStreamsActive("inter_edge")
+		defer s.metrics.DecRelayStreamsActive("inter_edge")
+		relay(caller, closeWrite, s.st, nil, nil, s.metrics, "inter_edge")
 		return
 	}
 	s.node.streams.Add(1)
 	defer s.node.streams.Add(-1)
-	relay(caller, closeWrite, s.st, &s.node.bytesIn, &s.node.bytesOut)
+	s.metrics.IncRelayStreamsActive("local")
+	defer s.metrics.DecRelayStreamsActive("local")
+	relay(caller, closeWrite, s.st, &s.node.bytesIn, &s.node.bytesOut, s.metrics, "local")
 }
 
 // Close ends a stream that will not be relayed (the caller went away
@@ -430,14 +438,35 @@ func (s *Stream) Read(p []byte) (int, error) { return s.st.Read(p) }
 // Write writes the node stream directly, as Read does.
 func (s *Stream) Write(p []byte) (int, error) { return s.st.Write(p) }
 
+type countingReader struct {
+	r       io.Reader
+	metrics *metrics.Metrics
+	scope   string
+	dir     string
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.metrics.AddRelayBytes(c.scope, c.dir, int64(n))
+	}
+	return n, err
+}
+
 // relay copies caller ↔ st with the half-close semantics of one edge, on
 // both edges of a splice. yamux Close is a FIN: a caller's
 // EOF reaches the node as a write-close and the node's output still drains
 // back. in and out, if set, count caller → node and node → caller bytes.
-func relay(caller io.ReadWriteCloser, closeWrite func() error, st io.ReadWriteCloser, in, out *atomic.Int64) {
+func relay(caller io.ReadWriteCloser, closeWrite func() error, st io.ReadWriteCloser, in, out *atomic.Int64, m *metrics.Metrics, scope string) {
+	var rxSrc io.Reader = caller
+	var txSrc io.Reader = st
+	if m != nil {
+		rxSrc = &countingReader{r: caller, metrics: m, scope: scope, dir: "rx"}
+		txSrc = &countingReader{r: st, metrics: m, scope: scope, dir: "tx"}
+	}
 	done := make(chan struct{})
 	go func() {
-		c, _ := io.Copy(st, caller)
+		c, _ := io.Copy(st, rxSrc)
 		add(in, c)
 		_ = st.Close() // FIN
 		if closeWrite == nil {
@@ -447,7 +476,7 @@ func relay(caller io.ReadWriteCloser, closeWrite func() error, st io.ReadWriteCl
 		}
 		close(done)
 	}()
-	c, _ := io.Copy(caller, st)
+	c, _ := io.Copy(caller, txSrc)
 	add(out, c)
 	if closeWrite != nil {
 		_ = closeWrite()

@@ -28,6 +28,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
@@ -60,6 +61,7 @@ type Config struct {
 	// Installer, when non-nil, serves the public HTTPS device install scripts
 	// (/install.sh, /install.ps1) and client binary downloads (/dl/{os}/{arch}).
 	Installer Installer
+	Metrics   *metrics.Metrics
 	Log       *slog.Logger
 }
 
@@ -152,9 +154,12 @@ func (s *Server) appProxy(upstream *url.URL) http.Handler {
 // to the room's SSH service (M-ssh-443); anything else is an ordinary GET /
 // — the landing page (or the relay's pointer) with 200, never an upgrade.
 func (s *Server) root(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.HandleSSH != nil && isWebSocketUpgrade(r) && s.verifyUpgradeAuth(r) {
-		s.serveSSH(w, r)
-		return
+	if s.cfg.HandleSSH != nil && isWebSocketUpgrade(r) {
+		if s.verifyUpgradeAuth(r) {
+			s.serveSSH(w, r)
+			return
+		}
+		s.cfg.Metrics.IncSSHConnRejected("auth_failed")
 	}
 	if requestHost(r) == siteHost {
 		serveSite(w)
@@ -213,11 +218,13 @@ func (s *Server) clientIP(r *http.Request) string {
 func (s *Server) accept(w http.ResponseWriter, r *http.Request) (*websocket.Conn, string, bool) {
 	origin := r.Header.Get("Origin")
 	if !s.originAllowed(origin) {
+		s.cfg.Metrics.IncPairAttempt("origin_denied")
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return nil, "", false
 	}
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // origin checked above
 	if err != nil {
+		s.cfg.Metrics.IncPairAttempt("error")
 		return nil, "", false
 	}
 	c.SetReadLimit(64 << 10)
@@ -239,6 +246,7 @@ type errSignIn struct {
 }
 
 func (e *errSignIn) Error() string { return e.err.Error() }
+func (e *errSignIn) Unwrap() error { return e.err }
 
 // signIn runs the challenge: the device signs
 // SignInMessage(nonce, origin, host) with its key. With a pairing token, an
@@ -366,8 +374,36 @@ func signInFailure(ctx context.Context, c *websocket.Conn, err error) {
 
 // ── pairing socket ──────────────────────────────────────────────────────────
 
+func pairErrorResult(err error) string {
+	switch {
+	case errors.Is(err, pair.ErrInvalid):
+		return "invalid"
+	case errors.Is(err, pair.ErrDenied):
+		return "denied"
+	case errors.Is(err, pair.ErrCanceled), errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, store.ErrKeyTaken):
+		return "key_taken"
+	case errors.Is(err, store.ErrUnavailable):
+		return "unavailable"
+	}
+	var e *errSignIn
+	if errors.As(err, &e) {
+		switch e.code {
+		case relayproto.CodeDenied:
+			return "denied"
+		case relayproto.CodeUnavailable:
+			return "unavailable"
+		case relayproto.CodeBad:
+			return "invalid"
+		}
+	}
+	return "error"
+}
+
 func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	if !s.limiter.allow(s.clientIP(r)) {
+		s.cfg.Metrics.IncPairAttempt("rate_limited")
 		http.Error(w, "too many pairing attempts; try again in a minute", http.StatusTooManyRequests)
 		return
 	}
@@ -380,6 +416,7 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 
 	ctx, res, err := s.signIn(ctx, c, r, origin)
 	if err != nil {
+		s.cfg.Metrics.IncPairAttempt(pairErrorResult(err))
 		signInFailure(ctx, c, err)
 		return
 	}
@@ -389,8 +426,10 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		Name: res.Name(),
 		Jump: s.cfg.Jump,
 	}); err != nil {
+		s.cfg.Metrics.IncPairAttempt("error")
 		return
 	}
+	s.cfg.Metrics.IncPairAttempt("ok")
 	// Complete the close handshake so the client sees a clean 1000, not an
 	// abnormal 1006 when the deferred CloseNow drops the TCP connection.
 	_ = c.Close(websocket.StatusNormalClosure, "")

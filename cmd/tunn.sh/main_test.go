@@ -453,3 +453,54 @@ func TestParseConfigDownloadBaseURL(t *testing.T) {
 		}
 	})
 }
+
+func TestParseConfigMetricsAddr(t *testing.T) {
+	t.Parallel()
+	t.Run("default_empty", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.MetricsAddr != "" {
+			t.Errorf("MetricsAddr = %q, want empty", cfg.MetricsAddr)
+		}
+	})
+
+	t.Run("env_default", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
+			mapEnv(map[string]string{"TUNN_METRICS_ADDR": ":9091"}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.MetricsAddr != ":9091" {
+			t.Errorf("MetricsAddr = %q, want :9091", cfg.MetricsAddr)
+		}
+	})
+
+	t.Run("flag_overrides_env", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--metrics-addr", "127.0.0.1:9100"},
+			mapEnv(map[string]string{"TUNN_METRICS_ADDR": ":9091"}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.MetricsAddr != "127.0.0.1:9100" {
+			t.Errorf("MetricsAddr = %q, want 127.0.0.1:9100", cfg.MetricsAddr)
+		}
+	})
+}
