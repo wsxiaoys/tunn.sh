@@ -29,6 +29,7 @@ enum BrowserProxyConfig {
   ) -> ProxyConfiguration? {
     guard !host.isEmpty,
       let rawPort = UInt16(exactly: portNumber),
+      rawPort > 0,
       let port = NWEndpoint.Port(rawValue: rawPort)
     else {
       return nil

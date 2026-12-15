@@ -674,6 +674,16 @@ func newTestHCStreamForSync(quietGap, hardCap time.Duration) *hcStream {
 
 func readStreamUntil(t *testing.T, s *hcStream, wantSuffix string, timeout time.Duration) string {
 	t.Helper()
+	return readStreamUntilMatch(t, s, wantSuffix, strings.HasSuffix, "suffix", timeout)
+}
+
+func readStreamUntilContains(t *testing.T, s *hcStream, wantSubstr string, timeout time.Duration) string {
+	t.Helper()
+	return readStreamUntilMatch(t, s, wantSubstr, strings.Contains, "substring", timeout)
+}
+
+func readStreamUntilMatch(t *testing.T, s *hcStream, want string, match func(string, string) bool, kind string, timeout time.Duration) string {
+	t.Helper()
 	type res struct {
 		data string
 		err  error
@@ -686,7 +696,7 @@ func readStreamUntil(t *testing.T, s *hcStream, wantSuffix string, timeout time.
 			n, err := s.Read(buf)
 			if n > 0 {
 				out.Write(buf[:n])
-				if wantSuffix != "" && strings.HasSuffix(out.String(), wantSuffix) {
+				if want != "" && match(out.String(), want) {
 					ch <- res{data: out.String()}
 					return
 				}
@@ -699,12 +709,12 @@ func readStreamUntil(t *testing.T, s *hcStream, wantSuffix string, timeout time.
 	}()
 	select {
 	case r := <-ch:
-		if r.err != nil && wantSuffix != "" && !strings.HasSuffix(r.data, wantSuffix) {
-			t.Fatalf("readStreamUntil(%q) err=%v, got=%q", wantSuffix, r.err, r.data)
+		if r.err != nil && want != "" && !match(r.data, want) {
+			t.Fatalf("readStreamUntil(%q) err=%v, got=%q", want, r.err, r.data)
 		}
 		return r.data
 	case <-time.After(timeout):
-		t.Fatalf("timed out waiting for suffix %q", wantSuffix)
+		t.Fatalf("timed out waiting for %s %q", kind, want)
 		return ""
 	}
 }
@@ -787,12 +797,13 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 			}
 		}()
 
-		got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
+		got := readStreamUntilContains(t, s, syncOutputEnd, 2*time.Second)
 		close(stop)
 		<-done
 
-		if !strings.HasPrefix(got, syncOutputBegin) || !strings.HasSuffix(got, syncOutputEnd) {
-			t.Fatalf("hard-cap output = %q, want outer sync markers", got)
+		endIdx := strings.Index(got, syncOutputEnd)
+		if !strings.HasPrefix(got, syncOutputBegin) || endIdx <= len(syncOutputBegin) {
+			t.Fatalf("hard-cap output = %q, want outer sync markers around payload", got)
 		}
 	})
 

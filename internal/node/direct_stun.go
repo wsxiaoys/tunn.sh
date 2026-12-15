@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -240,6 +241,9 @@ func (d *directLink) keepaliveLoop(ctx context.Context) {
 		tickC = t.C
 	}
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -300,6 +304,9 @@ func (d *directLink) keepaliveStun(ctx context.Context) {
 	defer cancel()
 	mappedV4, err := stun.Bind(rctx, d.stunPC, d.stunPrimaryV4)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		d.stunKeepaliveFails++
 		if d.stunKeepaliveFails >= stunKeepaliveFailThreshold {
 			d.clearStunKeepaliveCache()
@@ -315,6 +322,9 @@ func (d *directLink) keepaliveStun(ctx context.Context) {
 	if d.stunPrimaryV6 != nil && d.stunLastV6Mapped.IsValid() {
 		mappedV6, v6err := stun.Bind(rctx, d.stunPC, d.stunPrimaryV6)
 		if v6err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return
+			}
 			d.stunKeepaliveFails++
 			if d.stunKeepaliveFails >= stunKeepaliveFailThreshold {
 				d.clearStunKeepaliveCache()

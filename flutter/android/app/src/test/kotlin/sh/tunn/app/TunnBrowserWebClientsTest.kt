@@ -106,7 +106,7 @@ class TunnBrowserWebClientsTest {
         assertTrue(client.shouldOverrideUrlLoading(host.currentWebView, intentReq))
         assertEquals(1, host.externalUris.size)
 
-        assertFalse(client.shouldOverrideUrlLoading(host.currentWebView, null))
+        assertFalse(client.shouldOverrideUrlLoading(host.currentWebView, null as WebResourceRequest?))
     }
 
     @Test
