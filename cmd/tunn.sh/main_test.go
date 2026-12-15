@@ -80,6 +80,9 @@ func TestParseConfigValid(t *testing.T) {
 		if cfg.NodeRate != mesh.DefaultNodeRate {
 			t.Errorf("NodeRate = %d, want %d", cfg.NodeRate, mesh.DefaultNodeRate)
 		}
+		if cfg.SSHProxyProtocol {
+			t.Errorf("SSHProxyProtocol = true, want false")
+		}
 	})
 
 	t.Run("env_and_all_flags", func(t *testing.T) {
@@ -95,6 +98,7 @@ func TestParseConfigValid(t *testing.T) {
 				"--relay-url", "wss://relay.example",
 				"--web-origins", "https://app.example, https://preview.example",
 				"--web-ip-header", "X-Real-IP",
+				"--ssh-proxy-protocol",
 				"--edge-addr", "auto",
 				"--edge-region", "sin",
 				"--stun-addr", "203.0.113.7:3478",
@@ -123,6 +127,9 @@ func TestParseConfigValid(t *testing.T) {
 		}
 		if cfg.WebAddr != ":8080" || cfg.WebIPHeader != "X-Real-IP" {
 			t.Errorf("WebAddr=%q WebIPHeader=%q", cfg.WebAddr, cfg.WebIPHeader)
+		}
+		if !cfg.SSHProxyProtocol {
+			t.Errorf("SSHProxyProtocol = false, want true")
 		}
 		if cfg.AppURL != "https://app.example" || cfg.RelayURL != "wss://relay.example" {
 			t.Errorf("AppURL=%q RelayURL=%q", cfg.AppURL, cfg.RelayURL)

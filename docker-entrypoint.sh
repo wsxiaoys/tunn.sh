@@ -6,6 +6,9 @@
 #
 #   TUNN_PUBLIC   host[:port] clients use to reach this server (default tunn.sh)
 #   TUNN_ADDR     listen address (default :2222)
+#   TUNN_SSH_PROXY_PROTOCOL when non-empty, honour the HAProxy PROXY protocol
+#                 header on the SSH listener (for deployments behind a proxy
+#                 that sends one); unset = off
 #   TUNN_ROOMS    directory of room-<id>.json files (default /data/rooms)
 #   TUNN_REDIS_URL keep the rooms in this Redis instead (redis[s]://…); when
 #                 set, TUNN_ROOMS is ignored
@@ -81,6 +84,7 @@ set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
 [ -n "${TUNN_RELAY_URL:-}" ] && set -- --relay-url "$TUNN_RELAY_URL" "$@"
 [ -n "${TUNN_WEB_ORIGINS:-}" ] && set -- --web-origins "$TUNN_WEB_ORIGINS" "$@"
 [ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
+[ -n "${TUNN_SSH_PROXY_PROTOCOL:-}" ] && set -- --ssh-proxy-protocol "$@"
 [ -n "${TUNN_EDGE_ADDR:-}" ] && set -- --edge-addr "$TUNN_EDGE_ADDR" "$@"
 edge_region="${TUNN_EDGE_REGION:-}"
 case "$edge_region" in
