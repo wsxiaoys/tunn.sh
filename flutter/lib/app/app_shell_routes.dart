@@ -76,6 +76,62 @@ extension _AppShellRoutes on _AppShellState {
     _dismissWatchedTargetAlert();
     _inboxCoordinator.maybeAutoReadViewedTab();
     _syncBlockedTargets();
+    await _pushTerminalRoute();
+  }
+
+  void _handleLastTabCloseRolledBack(TerminalSessionController session) {
+    if (!mounted ||
+        !widget.workspaceController.sessions.contains(session) ||
+        session.lastTabClosed) {
+      return;
+    }
+    final failureMessage = session.tabActionFailure;
+    if (_terminalPageOpen ||
+        _browserPageOpen ||
+        _roomInfoPageOpen ||
+        _dialRecorderPageOpen ||
+        _demoPageOpen) {
+      return;
+    }
+    unawaited(
+      _reopenTerminalAfterLastTabRollback(
+        session,
+        failureMessage: failureMessage,
+      ),
+    );
+  }
+
+  Future<void> _reopenTerminalAfterLastTabRollback(
+    TerminalSessionController session, {
+    String? failureMessage,
+  }) async {
+    if (!mounted ||
+        _terminalPageOpen ||
+        !widget.workspaceController.sessions.contains(session) ||
+        session.lastTabClosed) {
+      return;
+    }
+    _terminalPageOpen = true;
+    _navigationCoordinator.runPreparingTerminal(() {
+      widget.workspaceController.activate(session);
+      session.requestSnapToBottom();
+    });
+    _dismissWatchedTargetAlert();
+    _inboxCoordinator.maybeAutoReadViewedTab();
+    _syncBlockedTargets();
+    if (failureMessage != null && failureMessage.isNotEmpty) {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) {
+          return;
+        }
+        showTunnToastForMessenger(messenger, failureMessage);
+      });
+    }
+    await _pushTerminalRoute();
+  }
+
+  Future<void> _pushTerminalRoute() async {
     final route = MaterialPageRoute<void>(
       builder: (_) => TerminalPage(
         workspace: widget.workspaceController,

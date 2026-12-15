@@ -216,7 +216,8 @@ class TerminalTabActionRunner {
     if (index >= 0) {
       _optimisticClosedTabIds.add(id);
       final result = buildOptimisticCloseTabList(mutableTabs, index);
-      if (result.remaining.isEmpty) {
+      final closingLastTab = result.remaining.isEmpty;
+      if (closingLastTab) {
         _closingLastTab = true;
       }
       if (result.closedWasActive) {
@@ -233,6 +234,9 @@ class TerminalTabActionRunner {
       }
       _setOptimisticTabs(result.remaining);
       _deps.hooks.onTabCloseStarted?.call(id);
+      if (closingLastTab) {
+        _deps.hooks.onLastTabCloseStarted?.call();
+      }
     } else if (hadSwitch) {
       _deps.hooks.onNotifyStatus();
     }
@@ -304,6 +308,7 @@ class TerminalTabActionRunner {
     final last = _inFlightTabActions == 0;
     if (state == null) {
       if (last) {
+        final wasClosingLastTab = _closingLastTab;
         _closingLastTab = false;
         if ((action == TerminalTabAction.select ||
                 action == TerminalTabAction.newTab) &&
@@ -340,6 +345,9 @@ class TerminalTabActionRunner {
           );
         } else {
           _deps.hooks.onNotifyStatus();
+        }
+        if (wasClosingLastTab) {
+          _deps.hooks.onLastTabCloseRolledBack?.call();
         }
         _deps.hooks.onReconcileTabs();
       }
@@ -400,6 +408,8 @@ class TerminalTabActionRunner {
             (action == TerminalTabAction.close && state.muxer.isNotEmpty)) &&
         state.tabs.isEmpty) {
       _deps.hooks.onLastTabClosed?.call();
+    } else if (last && wasClosingLastTab && state.tabs.isNotEmpty) {
+      _deps.hooks.onLastTabCloseRolledBack?.call();
     }
     return true;
   }

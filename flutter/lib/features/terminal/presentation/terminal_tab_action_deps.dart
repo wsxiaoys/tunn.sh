@@ -65,6 +65,8 @@ class TerminalTabActionHooks {
     required this.emitEvent,
     this.onTabCloseStarted,
     this.onTabCloseRolledBack,
+    this.onLastTabCloseStarted,
+    this.onLastTabCloseRolledBack,
     this.onLastTabClosed,
   });
 
@@ -75,6 +77,8 @@ class TerminalTabActionHooks {
   final void Function(String kind, Map<String, Object?> fields) emitEvent;
   final void Function(String tabId)? onTabCloseStarted;
   final void Function(String tabId)? onTabCloseRolledBack;
+  final VoidCallback? onLastTabCloseStarted;
+  final VoidCallback? onLastTabCloseRolledBack;
   final VoidCallback? onLastTabClosed;
 }
 

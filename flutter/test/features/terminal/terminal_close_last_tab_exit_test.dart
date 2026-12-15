@@ -58,6 +58,15 @@ void main() {
           unawaited(controller.closeTab('t1').then((v) => closeResult = v));
           fake.flushMicrotasks();
 
+          // Optimistic exit fires BEFORE the reply, without disconnecting.
+          expect(closeResult, isNull);
+          expect(controller.lastTabClosed, isTrue);
+          expect(controller.isLastTabCloseConfirmed, isFalse);
+          expect(controller.shouldConnect, isFalse);
+          expect(controller.isConnected, isTrue);
+          expect(controller.status, TerminalConnectionStatus.connected);
+          expect(controller.tabs, isEmpty);
+
           // Release reply with empty tab list.
           session.releaseNextTabAction(
             overrideState: const TermState(cwd: '/home/dev', muxer: 'herdr'),
@@ -66,6 +75,7 @@ void main() {
 
           expect(closeResult, isTrue);
           expect(controller.lastTabClosed, isTrue);
+          expect(controller.isLastTabCloseConfirmed, isTrue);
           expect(controller.status, TerminalConnectionStatus.disconnected);
           expect(controller.isReconnecting, isFalse);
           expect(controller.shouldConnect, isFalse);
@@ -202,11 +212,21 @@ void main() {
             ),
           );
           final repo = FakeTerminalRepository.counting((_) => session);
+          String? failureAtRollback;
           final controller = TerminalSessionController(
             host: buildHost('node-a'),
             repository: repo,
+            onLastTabCloseRolledBack: () {
+              // Captured synchronously before the post-refusal reconcile poll
+              // clears tabActionFailure.
+              failureAtRollback = 'observed';
+            },
           );
           addTearDown(controller.dispose);
+          String? observedFailure;
+          controller.addListener(() {
+            observedFailure ??= controller.tabActionFailure;
+          });
 
           unawaited(controller.connect());
           fake.flushMicrotasks();
@@ -216,8 +236,11 @@ void main() {
           unawaited(controller.closeTab('t1').then((v) => closeResult = v));
           fake.flushMicrotasks();
 
-          // Optimistically removed while in flight.
+          // Optimistically removed and marked lastTabClosed while in flight.
           expect(controller.tabs, isEmpty);
+          expect(controller.lastTabClosed, isTrue);
+          expect(controller.isLastTabCloseConfirmed, isFalse);
+          expect(controller.isConnected, isTrue);
 
           // Node refuses the close while staying connected.
           session.releaseNextTabAction(refuse: true);
@@ -225,8 +248,17 @@ void main() {
 
           expect(closeResult, isFalse);
           expect(controller.lastTabClosed, isFalse);
+          expect(controller.isLastTabCloseConfirmed, isFalse);
           expect(controller.isConnected, isTrue);
           expect(controller.tabs.map((t) => t.id), ['t1']);
+          expect(failureAtRollback, 'observed');
+          expect(observedFailure, 'Could not close tab.');
+
+          // Auto-reconnect was re-enabled on rollback: a genuine drop later
+          // still schedules reconnect.
+          session.triggerDrop();
+          fake.flushMicrotasks();
+          expect(controller.isReconnecting, isTrue);
         });
       },
     );
@@ -348,15 +380,20 @@ void main() {
           fake.flushMicrotasks();
 
           // Release first reply (still 1 tab left on server), then second (0 tabs).
+          // Because closeTab('t2') already emptied the optimistic tab list,
+          // lastTabClosed is true optimistically while still connected.
           session.releaseNextTabAction();
           fake.flushMicrotasks();
           expect(firstResult, isTrue);
-          expect(controller.lastTabClosed, isFalse);
+          expect(controller.lastTabClosed, isTrue);
+          expect(controller.isLastTabCloseConfirmed, isFalse);
+          expect(controller.isConnected, isTrue);
 
           session.releaseNextTabAction();
           fake.flushMicrotasks();
           expect(secondResult, isTrue);
           expect(controller.lastTabClosed, isTrue);
+          expect(controller.isLastTabCloseConfirmed, isTrue);
           expect(controller.status, TerminalConnectionStatus.disconnected);
           expect(controller.isReconnecting, isFalse);
 
@@ -475,6 +512,53 @@ void main() {
           expect(reopened.lastTabClosed, isFalse);
           expect(workspace.sessions, [reopened]);
           expect(workspace.activeSession, same(reopened));
+        });
+      },
+    );
+
+    test(
+      'open(host) does not dispose a session whose last-tab close RPC is still in flight',
+      () {
+        fakeAsync((fake) {
+          final session = ControllableAuxSession(
+            holdTabActions: true,
+            state: const TermState(
+              cwd: '/home/dev',
+              muxer: 'herdr',
+              tabs: [TerminalTab(id: 't1', title: 'only', active: true)],
+            ),
+          );
+          final workspace = TerminalWorkspaceController(
+            FakeTerminalRepository.immediate(session),
+          );
+          addTearDown(workspace.dispose);
+
+          final host = buildHost('node-a');
+          final first = workspace.open(host);
+          unawaited(first.connect());
+          fake.flushMicrotasks();
+
+          unawaited(first.closeTab('t1'));
+          fake.flushMicrotasks();
+          expect(first.lastTabClosed, isTrue);
+          expect(first.isLastTabCloseConfirmed, isFalse);
+          expect(first.isConnected, isTrue);
+
+          // Re-opening while the close RPC is still in flight keeps `first`
+          // alive so settlement / refusal rollback can still complete.
+          final reopened = workspace.open(host);
+          fake.flushMicrotasks();
+          expect(identical(reopened, first), isTrue);
+          expect(first.isConnected, isTrue);
+          expect(workspace.sessions, [first]);
+
+          // Once the close RPC confirms, the workspace closes the session.
+          session.releaseNextTabAction(
+            overrideState: const TermState(cwd: '/home/dev', muxer: 'herdr'),
+          );
+          fake.flushMicrotasks();
+          expect(first.isLastTabCloseConfirmed, isTrue);
+          expect(workspace.sessions, isEmpty);
         });
       },
     );
@@ -783,13 +867,13 @@ void main() {
         final activeController = workspace.activeSession!;
         unawaited(activeController.closeTab('t1'));
         await tester.pump();
-
-        // Manually pop TerminalPage before the closeTab reply arrives.
-        final navigator = tester.state<NavigatorState>(find.byType(Navigator));
-        navigator.pop();
         await tester.pumpAndSettle();
+
+        // Optimistic close already popped TerminalPage, while keeping the
+        // session alive in the workspace until the close RPC settles.
         expect(find.byType(TerminalPage), findsNothing);
         expect(workspace.sessions, hasLength(1));
+        expect(activeController.isConnected, isTrue);
 
         // Now the in-flight closeTab completes with empty tabs: workspace must
         // automatically remove and dispose the session without leaking it.
@@ -797,7 +881,190 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(activeController.lastTabClosed, isTrue);
+        expect(activeController.isLastTabCloseConfirmed, isTrue);
         expect(workspace.sessions, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'closing the last tab from the tab selector pops sheet and TerminalPage immediately before the closeTab reply arrives, then closes session on reply',
+      (tester) async {
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+
+        final session = ControllableAuxSession(
+          holdTabActions: true,
+          applyTabActionOnRelease: true,
+          state: const TermState(
+            cwd: '/home/dev',
+            muxer: 'herdr',
+            tabs: [TerminalTab(id: 't0', title: 'shell', active: true)],
+          ),
+        );
+        final repo = FakeTerminalRepository.counting((_) => session);
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        final host = buildHost('node-a');
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    key: const Key('open-terminal'),
+                    onPressed: () {
+                      workspace.open(host);
+                      unawaited(
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => TerminalPage(
+                              workspace: workspace,
+                              themeController: theme,
+                              sftpRepository: NoNetworkSftpRepository(),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Rooms Home'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open-terminal')));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
+
+        // Tap close on the only tab while the closeTab RPC is held.
+        await tester.tap(find.byKey(terminalTabCloseKey('t0')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+
+        // Both the sheet and TerminalPage popped BEFORE any RPC reply.
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.text('Rooms Home'), findsOneWidget);
+        // Session stays alive and connected while the close RPC is in flight.
+        expect(workspace.sessions, hasLength(1));
+        expect(workspace.sessions.single.lastTabClosed, isTrue);
+        expect(workspace.sessions.single.isLastTabCloseConfirmed, isFalse);
+        expect(workspace.sessions.single.isConnected, isTrue);
+
+        // Releasing the reply confirms teardown and closes the workspace session.
+        session.releaseNextTabAction();
+        await tester.pumpAndSettle();
+        expect(workspace.sessions, isEmpty);
+        expect(repo.connectCount, 1);
+      },
+    );
+
+    testWidgets(
+      'AppShell re-pushes TerminalPage with restored tab and failure toast when a held last-tab close is refused',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        var connectCalls = 0;
+        late ControllableAuxSession auxSession;
+        final terminalRepo = FakeTerminalRepository.callback((
+          host,
+          initialTabId,
+          index,
+        ) {
+          connectCalls += 1;
+          auxSession = ControllableAuxSession(
+            holdTabActions: true,
+            applyTabActionOnRelease: true,
+            state: const TermState(
+              cwd: '/home/dev',
+              muxer: 'herdr',
+              tabs: [TerminalTab(id: 'tab-0', title: 'shell', active: true)],
+            ),
+          );
+          return auxSession;
+        });
+
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [RoomNode(name: 'laptop', online: true)],
+          ),
+        );
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          client,
+        );
+        addTearDown(roomController.dispose);
+        final workspace = TerminalWorkspaceController(terminalRepo);
+        addTearDown(workspace.dispose);
+        final inboxRepo = KvInboxRepository(MemoryKvStore());
+
+        await tester.pumpWidget(
+          buildAppShell(
+            roomController: roomController,
+            workspaceController: workspace,
+            terminalRepository: terminalRepo,
+            deps: AppShellDeps(
+              inboxRepository: inboxRepo,
+              clock: () => DateTime.utc(2026, 12, 15, 10),
+            ),
+          ),
+        );
+        await settleAppShell(tester, frames: 15);
+
+        // Switch to Room tab and open laptop.
+        await tester.tap(find.text('Room'));
+        await settleAppShell(tester, frames: 10);
+        await tester.tap(find.text('laptop'));
+        await settleAppShell(tester, frames: 15);
+
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(connectCalls, 1);
+        final sessionCtrl = workspace.activeSession!;
+
+        // Open tab selector and tap close on the only tab (RPC held).
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabCloseKey('tab-0')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+
+        // Sheet and TerminalPage popped optimistically before the RPC settles.
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(workspace.sessions, [sessionCtrl]);
+        expect(sessionCtrl.lastTabClosed, isTrue);
+        expect(sessionCtrl.isConnected, isTrue);
+
+        // Node refuses the closeTab RPC -> rollback restores TerminalPage,
+        // tab list, and shows the failure toast without reconnecting.
+        auxSession.releaseNextTabAction(refuse: true);
+        await settleAppShell(tester, frames: 15);
+
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(sessionCtrl.lastTabClosed, isFalse);
+        expect(sessionCtrl.isConnected, isTrue);
+        expect(sessionCtrl.isReconnecting, isFalse);
+        expect(sessionCtrl.tabs.map((t) => t.id), ['tab-0']);
+        expect(connectCalls, 1);
+        expect(
+          find.descendant(
+            of: find.byType(TerminalPage),
+            matching: find.text('Could not close tab.'),
+          ),
+          findsOneWidget,
+        );
       },
     );
   });

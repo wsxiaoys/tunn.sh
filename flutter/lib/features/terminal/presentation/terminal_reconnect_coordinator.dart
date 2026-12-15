@@ -84,6 +84,13 @@ class TerminalReconnectCoordinator {
     cancelAutoReconnect();
   }
 
+  /// Clears a prior user-disconnected flag (for example when an optimistic
+  /// last-tab close is rolled back by the node) so automatic reconnect is
+  /// re-enabled for future unexpected drops.
+  void clearUserDisconnect() {
+    _userDisconnected = false;
+  }
+
   /// Called when the app moves to the background or becomes inactive.
   void handleAppPaused() {
     _onAppPaused();
