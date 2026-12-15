@@ -1,5 +1,3 @@
-// ignore_for_file: avoid_print
-
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui';
@@ -23,14 +21,6 @@ void main() {
       final row1 = frame.viewportRows[1];
       final row0Text = row0.cells.join().trimRight();
       final row1Text = row1.cells.join().trimRight();
-
-      print(
-        'row0="$row0Text" fg[0]=${row0.foregrounds[0]} '
-        'fg[6]=${row0.foregrounds[6]} defaultFg=${frame.defaultForeground}',
-      );
-      print(
-        'row1="$row1Text" widths[0..9]=${row1.widths.take(10).toList()}',
-      );
 
       expect(frame.cols, 40);
       expect(frame.rows, 6);
@@ -82,7 +72,6 @@ void main() {
     try {
       terminal.write(_bytes('abcde'));
       final frame1 = viewport.update();
-      print('cursor1=${frame1.cursor}');
 
       expect(frame1.cursor, isNotNull);
       expect(frame1.cursor!.isVisible, isTrue);
@@ -91,7 +80,6 @@ void main() {
       // Change cursor style to underline (DECSCUSR 4) and hide cursor (DECTCEM).
       terminal.write(_bytes('\x1b[4 q\x1b[?25l'));
       final frame2 = viewport.update();
-      print('cursor2=${frame2.cursor}');
 
       expect(frame2.cursor, isNotNull);
       expect(frame2.cursor!.style, VtCursorStyle.underline);
@@ -109,13 +97,6 @@ void main() {
     try {
       terminal.resize(120, 40, cellWidthPx: 9, cellHeightPx: 18);
       final frame = viewport.update();
-
-      print(
-        'resized: viewport=${viewport.cols}x${viewport.rows} '
-        '(${viewport.widthPx}x${viewport.heightPx}px) '
-        'frame=${frame.cols}x${frame.rows} '
-        '(${frame.widthPx}x${frame.heightPx}px)',
-      );
 
       expect(viewport.cols, 120);
       expect(viewport.rows, 40);
@@ -139,28 +120,16 @@ void main() {
     try {
       terminal.write(_bytes('line 0\r\nline 1\r\n'));
       final fullFrame = viewport.update();
-      print(
-        'full: dirty=${fullFrame.dirty} '
-        'dirtyRowIndices=${fullFrame.dirtyRowIndices}',
-      );
       expect(fullFrame.dirty, RenderDirtyState.full);
       expect(fullFrame.dirtyRowIndices, [0, 1, 2, 3, 4, 5, 6, 7]);
 
       viewport.clearDirty();
       final cleanFrame = viewport.update();
-      print(
-        'clean: dirty=${cleanFrame.dirty} '
-        'dirtyRowIndices=${cleanFrame.dirtyRowIndices}',
-      );
       expect(cleanFrame.dirty, RenderDirtyState.clean);
       expect(cleanFrame.dirtyRowIndices, isEmpty);
 
       terminal.write(_bytes('one line\r\n'));
       final partialFrame = viewport.update();
-      print(
-        'partial: dirty=${partialFrame.dirty} '
-        'dirtyRowIndices=${partialFrame.dirtyRowIndices}',
-      );
       expect(partialFrame.dirty, RenderDirtyState.partial);
       expect(partialFrame.dirtyRowIndices, [2, 3]);
     } finally {
@@ -183,7 +152,6 @@ void main() {
 
       final snap1 = frame1.viewportRows[0].cells.join().trimRight();
       final snap2 = frame2.viewportRows[0].cells.join().trimRight();
-      print('snapshot survival: frame1="$snap1" frame2="$snap2"');
 
       expect(snap1, 'first frame');
       expect(snap2, 'second frame');
@@ -204,10 +172,6 @@ void main() {
       final bar0 = viewport.scrollbar;
       final f0 = viewport.update();
       final f0First = f0.viewportRows.first.cells.join().trimRight();
-      print(
-        'bar0=$bar0 isAtBottom=${bar0.isAtBottom} '
-        'dirty=${f0.dirty} rows=${f0.viewportRows.length} first="$f0First"',
-      );
 
       expect(bar0.total, 21);
       expect(bar0.offset, 17);
@@ -226,9 +190,6 @@ void main() {
       final beforeFirst = beforeScroll.viewportRows.first.cells
           .join()
           .trimRight();
-      print(
-        'before scroll: dirty=${beforeScroll.dirty} first="$beforeFirst"',
-      );
       expect(beforeScroll.dirty, RenderDirtyState.clean);
       expect(beforeFirst, 'scroll line 17');
 
@@ -238,12 +199,6 @@ void main() {
           .join()
           .trimRight();
       final barAfterScroll = viewport.scrollbar;
-      print(
-        'after scroll -6: dirty=${afterScroll.dirty} '
-        'first="$afterFirst" '
-        'viewportY0=${afterScroll.viewportRows.first.viewportY} '
-        'bar=$barAfterScroll isAtBottom=${barAfterScroll.isAtBottom}',
-      );
 
       expect(afterScroll.dirty, RenderDirtyState.full);
       expect(afterFirst, 'scroll line 11');
@@ -258,10 +213,6 @@ void main() {
       final beforeSnapshotAfter = beforeScroll.viewportRows.first.cells
           .join()
           .trimRight();
-      print(
-        'frame isolation: identical=${identical(beforeScroll, afterScroll)} '
-        'before="$beforeSnapshotAfter" after="$afterFirst"',
-      );
       expect(identical(beforeScroll, afterScroll), isFalse);
       expect(beforeSnapshotAfter, 'scroll line 17');
       expect(afterFirst, 'scroll line 11');
@@ -276,10 +227,6 @@ void main() {
           .join()
           .trimRight();
       final barBottom = viewport.scrollbar;
-      print(
-        'after bottom: dirty=${bottomFrame.dirty} '
-        'first="$bottomFirst" bar=$barBottom isAtBottom=${barBottom.isAtBottom}',
-      );
       expect(bottomFrame.dirty, RenderDirtyState.full);
       expect(bottomFirst, 'scroll line 17');
       expect(barBottom.offset, 17);
@@ -290,10 +237,6 @@ void main() {
       final topFrame = viewport.update();
       final topFirst = topFrame.viewportRows.first.cells.join().trimRight();
       final barTop = viewport.scrollbar;
-      print(
-        'after top: dirty=${topFrame.dirty} '
-        'first="$topFirst" bar=$barTop isAtBottom=${barTop.isAtBottom}',
-      );
       expect(topFrame.dirty, RenderDirtyState.full);
       expect(topFirst, 'scroll line 0');
       expect(topFrame.viewportRows.first.viewportY, 0);
@@ -345,24 +288,9 @@ void main() {
         }
       }
 
-      const labels = [
-        'plain',
-        'SGR 1 (bold)',
-        'SGR 3 (italic)',
-        'SGR 4 (underline)',
-        'SGR 7 (inverse)',
-        'SGR 2 (faint)',
-        'SGR 9 (strikethrough)',
-        'SGR 8 (invisible)',
-        'SGR 53 (overline)',
-        'SGR 1;4;58:2::255:80:40 (combined)',
-      ];
-      for (var x = 0; x < labels.length; x++) {
+      for (var x = 0; x < engineStyles.length; x++) {
         final attr = row0.attributes[x];
         final eng = engineStyles[x];
-        print(
-          'col $x "${row0.cells[x]}" ${labels[x]} -> $attr (engine: $eng)',
-        );
         expect(attr.bold, eng.bold);
         expect(attr.italic, eng.italic);
         expect(attr.faint, eng.faint);
@@ -441,12 +369,6 @@ void main() {
 
       final enginePlacement = enginePlacements.single;
       final placement = frame.imagePlacements.single;
-      print(
-        'kitty placement: $enginePlacement '
-        '(cellSize=${cellWidthPx}x${cellHeightPx}px, '
-        'viewport=${frame.widthPx.toInt()}x${frame.heightPx.toInt()}px, '
-        'gen=${frame.imagePlacementsGeneration})',
-      );
 
       expect(placement.protocol, ImageProtocol.kitty);
       expect(placement.imageId, 1);
@@ -490,14 +412,6 @@ void main() {
 
         final row0 = frame.viewportRows[0];
         final row1 = frame.viewportRows[1];
-        print(
-          'wide row0="${row0.text}" isWrapped=${row0.isWrapped} '
-          'isWrapContinuation=${row0.isWrapContinuation}',
-        );
-        print(
-          'wide row1="${row1.text}" isWrapped=${row1.isWrapped} '
-          'isWrapContinuation=${row1.isWrapContinuation}',
-        );
 
         expect(row0.text, '打开这个链接https://example.com/long/pat');
         expect(row1.text, 'h/after-cjk');
@@ -551,12 +465,6 @@ void main() {
         for (var y = 0; y < frame.rows; y++) {
           final row = frame.viewportRows[y];
           final gridRow = terminal.gridRef(GridPoint.viewport(0, y))!.row;
-          print(
-            'wrap row $y: text="${row.text}" isWrapped=${row.isWrapped} '
-            'isWrapContinuation=${row.isWrapContinuation} '
-            '(engine GridRow: isWrapped=${gridRow.isWrapped}, '
-            'isWrapContinuation=${gridRow.isWrapContinuation})',
-          );
           // Pin the exact engine source: VtFrameRow.isWrapped and
           // isWrapContinuation both mirror GridRow.isWrapContinuation.
           expect(row.isWrapped, gridRow.isWrapContinuation);
@@ -605,9 +513,6 @@ void main() {
       );
       final frame = viewport.update();
       final row0 = frame.viewportRows[0];
-
-      final flags = [for (var x = 0; x < 13; x++) row0.hasHyperlinkAt(x)];
-      print('osc8 text="${row0.text}" hyperlinks[0..12]=$flags');
 
       expect(row0.text, 'pre link post');
       for (var x = 0; x < 4; x++) {

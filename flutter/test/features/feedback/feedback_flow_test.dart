@@ -10,7 +10,6 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
-import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
@@ -22,46 +21,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/main.dart';
 
 import '../../support/core_doubles.dart';
+import '../../support/feedback_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
-
-class _FakeScreenshotSignal implements ScreenshotSignal {
-  _FakeScreenshotSignal();
-
-  static const DeviceFeedbackInfo defaultDeviceInfo = DeviceFeedbackInfo(
-    platform: 'ios',
-    appVersion: '1.5.0',
-    buildNumber: '39',
-    osVersion: '18.2',
-    deviceModel: 'iPhone16,1',
-  );
-
-  final StreamController<void> _controller = StreamController<void>.broadcast();
-
-  void emitScreenshot() => _controller.add(null);
-
-  Future<void> dispose() => _controller.close();
-
-  @override
-  Stream<void> get onScreenshot => _controller.stream;
-
-  @override
-  Future<DeviceFeedbackInfo> getDeviceInfo() async => defaultDeviceInfo;
-}
-
-class _FakeFeedbackService implements FeedbackService {
-  final List<FeedbackSubmission> submissions = <FeedbackSubmission>[];
-  Object? errorToThrow;
-
-  @override
-  Future<void> submit(FeedbackSubmission submission) async {
-    if (errorToThrow != null) {
-      throw errorToThrow!;
-    }
-    submissions.add(submission);
-  }
-}
 
 /// Generates a real 32x32 solid-color PNG using `dart:ui` so `Image.memory`
 /// and `TerminalImageMarkupPage` can decode and rasterize strokes cleanly.
@@ -82,8 +45,8 @@ Future<Uint8List> _makeSolidPng(Color color) async {
 
 Widget _buildHarness({
   required bool enabled,
-  required _FakeFeedbackService feedbackService,
-  required _FakeScreenshotSignal signal,
+  required FakeFeedbackService feedbackService,
+  required FakeScreenshotSignal signal,
   required Future<Uint8List?> Function() captureOverride,
   Future<List<Uint8List>> Function()? pickScreenshotsOverride,
 }) {
@@ -135,7 +98,7 @@ void main() {
     greenPng = await _makeSolidPng(Colors.green);
   });
 
-  Future<({_FakeScreenshotSignal signal, _FakeFeedbackService service})>
+  Future<({FakeScreenshotSignal signal, FakeFeedbackService service})>
   pumpFeedback(
     WidgetTester tester, {
     bool enabled = true,
@@ -144,8 +107,8 @@ void main() {
     Object? errorToThrow,
     MediaQueryData? mediaQuery,
   }) async {
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService()..errorToThrow = errorToThrow;
+    final signal = FakeScreenshotSignal();
+    final service = FakeFeedbackService()..errorToThrow = errorToThrow;
     addTearDown(signal.dispose);
 
     Widget harness = _buildHarness(
@@ -174,8 +137,8 @@ void main() {
   testWidgets(
     'multi-screenshot pill -> Share -> edit -> add via picker -> remove -> compact diagnostics -> submit',
     (tester) async {
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
+      final signal = FakeScreenshotSignal();
+      final service = FakeFeedbackService();
       var captureCount = 0;
       addTearDown(signal.dispose);
 
@@ -307,7 +270,7 @@ void main() {
       final submitted = service.submissions.single;
       expect(submitted.message, 'Cursor shifted after resize');
       expect(submitted.contact, '@tester');
-      expect(submitted.deviceInfo, _FakeScreenshotSignal.defaultDeviceInfo);
+      expect(submitted.deviceInfo, FakeScreenshotSignal.defaultDeviceInfo);
       expect(submitted.diagnostics, 'room=ready, nodes=1/1 online');
       expect(submitted.screenshots, hasLength(2));
       // First screenshot was edited so it differs from the original whitePng.
@@ -519,8 +482,8 @@ void main() {
   testWidgets(
     'long-pressing dismiss pill inside MaterialApp.builder does not throw No Overlay',
     (tester) async {
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
+      final signal = FakeScreenshotSignal();
+      final service = FakeFeedbackService();
       final navKey = GlobalKey<NavigatorState>();
       addTearDown(signal.dispose);
 
@@ -770,8 +733,8 @@ void main() {
   testWidgets(
     'screenshot card fits 390pt phone width, keeps 44pt+ tap targets, and survives 2x text scale',
     (tester) async {
-      final signal = _FakeScreenshotSignal();
-      final service = _FakeFeedbackService();
+      final signal = FakeScreenshotSignal();
+      final service = FakeFeedbackService();
       addTearDown(signal.dispose);
 
       tester.view.physicalSize = const Size(390, 844);
@@ -916,8 +879,8 @@ void main() {
       required RoomController roomController,
       required FakeTerminalRepository terminalRepository,
       required TerminalWorkspaceController workspaceController,
-      required _FakeFeedbackService feedbackService,
-      required _FakeScreenshotSignal screenshotSignal,
+      required FakeFeedbackService feedbackService,
+      required FakeScreenshotSignal screenshotSignal,
     })
     buildRoot,
     required String logTag,
@@ -927,8 +890,8 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
 
-    final signal = _FakeScreenshotSignal();
-    final service = _FakeFeedbackService();
+    final signal = FakeScreenshotSignal();
+    final service = FakeFeedbackService();
     addTearDown(signal.dispose);
 
     final terminalRepo = FakeTerminalRepository.noNetwork();

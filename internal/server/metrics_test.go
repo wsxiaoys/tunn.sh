@@ -46,6 +46,18 @@ func gatherMetricValue(t *testing.T, s *Server, name string, wantLabels map[stri
 	return 0
 }
 
+func waitMetric(t *testing.T, s *Server, name string, wantLabels map[string]string, timeout time.Duration, pred func(float64) bool) float64 {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		got := gatherMetricValue(t, s, name, wantLabels)
+		if pred(got) || !time.Now().Before(deadline) {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func matchLabels(got []*dto.LabelPair, want map[string]string) bool {
 	if len(want) == 0 {
 		return true
@@ -157,20 +169,12 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 		_, _ = raw2.Read(buf)
 		_ = raw2.Close()
 	}
-	deadline := time.Now().Add(time.Second)
-	for gatherMetricValue(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "sshlimit"}) < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := gatherMetricValue(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "sshlimit"}); got < 1 {
+	if got := waitMetric(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "sshlimit"}, time.Second, func(v float64) bool { return v >= 1 }); got < 1 {
 		t.Errorf("tunn_ssh_conn_rejected_total{sshlimit} = %v, want >= 1", got)
 	}
 
 	_ = c1.Close()
-	deadline = time.Now().Add(time.Second)
-	for gatherMetricValue(t, s, "tunn_ssh_conns_active", map[string]string{"transport": "tcp22"}) != 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := gatherMetricValue(t, s, "tunn_ssh_conns_active", map[string]string{"transport": "tcp22"}); got != 0 {
+	if got := waitMetric(t, s, "tunn_ssh_conns_active", map[string]string{"transport": "tcp22"}, time.Second, func(v float64) bool { return v == 0 }); got != 0 {
 		t.Errorf("tunn_ssh_conns_active{tcp22} after close = %v, want 0", got)
 	}
 
@@ -184,11 +188,7 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 	_, _ = rawBadProxy.Read(make([]byte, 16))
 	_ = rawBadProxy.Close()
 
-	deadline = time.Now().Add(time.Second)
-	for gatherMetricValue(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "proxy_header"}) < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := gatherMetricValue(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "proxy_header"}); got < 1 {
+	if got := waitMetric(t, s, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "proxy_header"}, time.Second, func(v float64) bool { return v >= 1 }); got < 1 {
 		t.Errorf("tunn_ssh_conn_rejected_total{proxy_header} = %v, want >= 1", got)
 	}
 
@@ -201,11 +201,7 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer rawStall.Close()
-	deadline = time.Now().Add(2 * time.Second)
-	for gatherMetricValue(t, s2, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "handshake_timeout"}) < 1 && time.Now().Before(deadline) {
-		time.Sleep(15 * time.Millisecond)
-	}
-	if got := gatherMetricValue(t, s2, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "handshake_timeout"}); got < 1 {
+	if got := waitMetric(t, s2, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "handshake_timeout"}, 2*time.Second, func(v float64) bool { return v >= 1 }); got < 1 {
 		t.Errorf("tunn_ssh_conn_rejected_total{handshake_timeout} = %v, want >= 1", got)
 	}
 
@@ -220,11 +216,7 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 	if err == nil {
 		t.Fatal("corrupted publickey auth succeeded, want error")
 	}
-	deadline = time.Now().Add(time.Second)
-	for gatherMetricValue(t, s2, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "auth_failed"}) < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := gatherMetricValue(t, s2, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "auth_failed"}); got < 1 {
+	if got := waitMetric(t, s2, "tunn_ssh_conn_rejected_total", map[string]string{"reason": "auth_failed"}, time.Second, func(v float64) bool { return v >= 1 }); got < 1 {
 		t.Errorf("tunn_ssh_conn_rejected_total{auth_failed} = %v, want >= 1", got)
 	}
 
@@ -245,11 +237,7 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 		defer close(done)
 		s.HandleConn(cA)
 	}()
-	deadline = time.Now().Add(time.Second)
-	for gatherMetricValue(t, s, "tunn_ssh_conns_active", map[string]string{"transport": "ws443"}) != 1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := gatherMetricValue(t, s, "tunn_ssh_conns_active", map[string]string{"transport": "ws443"}); got != 1 {
+	if got := waitMetric(t, s, "tunn_ssh_conns_active", map[string]string{"transport": "ws443"}, time.Second, func(v float64) bool { return v == 1 }); got != 1 {
 		t.Errorf("tunn_ssh_conns_active{ws443} = %v, want 1", got)
 	}
 	_ = cB.Close()
@@ -290,10 +278,7 @@ func TestMetricsRoomCreatePairAndSTUN(t *testing.T) {
 	if err := sess1.Shell(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for gatherMetricValue(t, s, "tunn_room_create_total", map[string]string{"result": "ok"}) < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitMetric(t, s, "tunn_room_create_total", map[string]string{"result": "ok"}, 2*time.Second, func(v float64) bool { return v >= 1 })
 	_ = sess1.Close()
 	_ = c1.Close()
 
@@ -344,15 +329,12 @@ func TestMetricsRoomCreatePairAndSTUN(t *testing.T) {
 	if _, err := pc.WriteTo([]byte("not-a-stun-packet"), stunAddr); err != nil {
 		t.Fatalf("WriteTo garbage: %v", err)
 	}
-	deadline = time.Now().Add(time.Second)
-	for gatherMetricValue(t, s, "tunn_stun_packets_total", map[string]string{"result": "ignored"}) < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	ignored := waitMetric(t, s, "tunn_stun_packets_total", map[string]string{"result": "ignored"}, time.Second, func(v float64) bool { return v >= 1 })
 	if got := gatherMetricValue(t, s, "tunn_stun_packets_total", map[string]string{"result": "ok"}); got < 1 {
 		t.Errorf("tunn_stun_packets_total{ok} = %v, want >= 1", got)
 	}
-	if got := gatherMetricValue(t, s, "tunn_stun_packets_total", map[string]string{"result": "ignored"}); got < 1 {
-		t.Errorf("tunn_stun_packets_total{ignored} = %v, want >= 1", got)
+	if ignored < 1 {
+		t.Errorf("tunn_stun_packets_total{ignored} = %v, want >= 1", ignored)
 	}
 }
 
@@ -391,11 +373,7 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 
 	// Bring node online and check tunn_nodes_online == 1.
 	nodeSess := connectFakeNode(t, s, nodeKey)
-	deadline := time.Now().Add(time.Second)
-	for gatherMetricValue(t, s, "tunn_nodes_online", nil) != 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := gatherMetricValue(t, s, "tunn_nodes_online", nil); got != 1 {
+	if got := waitMetric(t, s, "tunn_nodes_online", nil, time.Second, func(v float64) bool { return v == 1 }); got != 1 {
 		t.Errorf("tunn_nodes_online = %v, want 1", got)
 	}
 
@@ -443,10 +421,7 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 		t.Fatalf("echo len = %d, want %d", len(gotEcho), len(payload))
 	}
 
-	deadline = time.Now().Add(time.Second)
-	for gatherMetricValue(t, s, "tunn_relay_streams_active", map[string]string{"scope": "local"}) != 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitMetric(t, s, "tunn_relay_streams_active", map[string]string{"scope": "local"}, time.Second, func(v float64) bool { return v == 0 })
 	if got := gatherMetricValue(t, s, "tunn_relay_bytes_total", map[string]string{"scope": "local", "direction": "rx"}); got < 400 {
 		t.Errorf("tunn_relay_bytes_total{local,rx} = %v, want >= 400", got)
 	}
@@ -493,11 +468,7 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	ep := push.Endpoint{Platform: "ios", Token: "tok-1", FP: "fp-1"}
 	sender.Enqueue(ep, &proto.AlertEnvelope{})
 	sender.Enqueue(ep, &proto.AlertEnvelope{}) // rate_dropped
-	deadline = time.Now().Add(time.Second)
-	for gatherMetricValue(t, s, "tunn_push_total", map[string]string{"platform": "ios", "kind": "alert", "result": "bad_token"}) < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := gatherMetricValue(t, s, "tunn_push_total", map[string]string{"platform": "ios", "kind": "alert", "result": "bad_token"}); got != 1 {
+	if got := waitMetric(t, s, "tunn_push_total", map[string]string{"platform": "ios", "kind": "alert", "result": "bad_token"}, time.Second, func(v float64) bool { return v >= 1 }); got != 1 {
 		t.Errorf("tunn_push_total{ios,alert,bad_token} = %v, want 1", got)
 	}
 	if got := gatherMetricValue(t, s, "tunn_push_total", map[string]string{"platform": "ios", "kind": "alert", "result": "rate_dropped"}); got != 1 {

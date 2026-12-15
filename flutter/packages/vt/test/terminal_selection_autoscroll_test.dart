@@ -1,5 +1,3 @@
-// ignore_for_file: avoid_print
-
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -110,11 +108,6 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       final pixelsAfter100ms = position.pixels;
       final rowsAfter100ms = _selectionScreenRows(env.state);
-      print(
-        'top-edge auto-scroll: before=$pixelsAtStart after100ms=$pixelsAfter100ms '
-        'rowsBefore=${rowsAtStart.startRow}..${rowsAtStart.endRow} '
-        'rowsAfter=${rowsAfter100ms.startRow}..${rowsAfter100ms.endRow}',
-      );
 
       expect(
         pixelsAfter100ms,

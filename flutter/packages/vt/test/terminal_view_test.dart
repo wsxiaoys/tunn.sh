@@ -1,5 +1,3 @@
-// ignore_for_file: avoid_print
-
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -9,9 +7,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vt/vt.dart';
-
-String _hex(Uint8List bytes) =>
-    bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
 
 void _write(VtTerminal terminal, String text) {
   terminal.write(Uint8List.fromList(utf8.encode(text)));
@@ -100,12 +95,6 @@ void main() {
       expect(emitted[0], Uint8List.fromList([0x61])); // 'a'
       expect(emitted[1], Uint8List.fromList([0x0d])); // '\r'
       expect(emitted[2], Uint8List.fromList([0x03])); // Ctrl+C
-      print(
-        'encoded key bytes: '
-        'a=[${_hex(emitted[0])}] '
-        'Enter=[${_hex(emitted[1])}] '
-        'Ctrl+C=[${_hex(emitted[2])}]',
-      );
 
       // Enable bracketed paste (DEC mode 2004) and verify paste framing.
       _write(terminal, '\x1b[?2004h');
@@ -192,7 +181,6 @@ void main() {
       final dragEnd = dragOrdered.end.pointIn(PointSpace.viewport);
       expect(dragStart, const GridPoint.viewport(0, 0));
       expect(dragEnd, const GridPoint.viewport(10, 0));
-      print('long-press+drag selection: start=$dragStart end=$dragEnd');
 
       final copiedDrag = await state.copySelection();
       expect(copiedDrag, 'alpha bravo');
@@ -213,7 +201,6 @@ void main() {
       final wordEnd = wordOrdered.end.pointIn(PointSpace.viewport);
       expect(wordStart, const GridPoint.viewport(6, 0));
       expect(wordEnd, const GridPoint.viewport(10, 0));
-      print('double-tap word selection: start=$wordStart end=$wordEnd');
 
       final copiedWord = await state.copySelection();
       expect(copiedWord, 'bravo');
@@ -306,13 +293,6 @@ void main() {
         afterScrollToBottom.total - afterScrollToBottom.length,
       );
       expect(state.isStickingToBottom, isTrue);
-
-      print(
-        'scrollbar triples: '
-        'before=(${beforeFling.total}, ${beforeFling.offset}, ${beforeFling.length}) '
-        'afterFling=(${afterFling.total}, ${afterFling.offset}, ${afterFling.length}) '
-        'afterScrollToBottom=(${afterScrollToBottom.total}, ${afterScrollToBottom.offset}, ${afterScrollToBottom.length})',
-      );
 
       // Scroll up again and test scrollToBottomSignal re-pinning.
       await tester.drag(find.byType(VtTerminalView), const Offset(0, 120));
@@ -598,7 +578,6 @@ void main() {
         final outFile = File('doc/vt_terminal_view_frame.png');
         outFile.parent.createSync(recursive: true);
         outFile.writeAsBytesSync(pngBytes);
-        print('captured PNG: ${outFile.path} (${pngBytes.length} bytes)');
       }
     },
   );

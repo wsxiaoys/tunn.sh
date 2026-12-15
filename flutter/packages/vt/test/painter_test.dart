@@ -1,5 +1,3 @@
-// ignore_for_file: avoid_print
-
 import 'dart:typed_data';
 import 'dart:ui';
 
@@ -463,11 +461,6 @@ void main() {
     );
     final expectedInverseStyle = _rawTextStyle(color: defaultBg);
 
-    print('default TextStyle: $expectedDefaultStyle');
-    print('styled  TextStyle: $expectedStyledStyle');
-    print('faint   TextStyle: $expectedFaintStyle');
-    print('inverse TextStyle: $expectedInverseStyle');
-
     // Compare rasterized bytes of each drawn Paragraph against independently
     // built expected Paragraphs.
     final expectedStyles = [
@@ -613,7 +606,6 @@ void main() {
 
       for (final (label, build, expected) in cases) {
         final actual = build();
-        print('$label -> $actual');
         // Whole-style equality against the raw literal...
         expect(actual, expected, reason: '$label style mismatch');
         // ...and explicit per-property asserts so a dropped attribute reports

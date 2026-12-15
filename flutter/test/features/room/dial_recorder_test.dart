@@ -21,6 +21,7 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 
 import '../../support/core_doubles.dart';
+import '../../support/feedback_doubles.dart';
 import '../../support/room_doubles.dart';
 
 const _singleOnlineNode = [
@@ -65,39 +66,6 @@ FakePingProbe _defaultPingProbe() => FakePingProbe(
     verdict: 'fastest: peer-relay (14ms vs relay 41ms)',
   ),
 );
-
-class _FakeFeedbackService implements FeedbackService {
-  final submissions = <FeedbackSubmission>[];
-  Object? error;
-
-  @override
-  Future<void> submit(FeedbackSubmission submission) async {
-    if (error != null) {
-      throw error!;
-    }
-    submissions.add(submission);
-  }
-}
-
-class _FakeScreenshotSignal implements ScreenshotSignal {
-  final _controller = StreamController<void>.broadcast();
-
-  @override
-  Stream<void> get onScreenshot => _controller.stream;
-
-  @override
-  Future<DeviceFeedbackInfo> getDeviceInfo() async => const DeviceFeedbackInfo(
-    platform: 'ios',
-    appVersion: '1.5.0',
-    buildNumber: '39',
-    osVersion: '18.2',
-    deviceModel: 'iPhone16,1',
-  );
-
-  void dispose() {
-    unawaited(_controller.close());
-  }
-}
 
 Future<RoomController> _readyRoomController({
   List<RoomNode> nodes = const [
@@ -159,7 +127,7 @@ Future<
     FakeNetcheckProbe netcheckProbe,
     FakePingProbe pingProbe,
     FakeTunnDial tunnDial,
-    _FakeFeedbackService feedbackService,
+    FakeFeedbackService feedbackService,
     List<bool> wakelockCalls,
   })
 >
@@ -187,7 +155,7 @@ _createRecorder({
   final netcheckProbe = FakeNetcheckProbe();
   final pingProbe = _defaultPingProbe();
   final tunnDial = FakeTunnDial.withSessions(onSessionConnect: onConnect);
-  final feedbackService = _FakeFeedbackService();
+  final feedbackService = FakeFeedbackService();
   final wakelockCalls = <bool>[];
   final recorder = DialRecorderController(
     roomController: room,
@@ -436,7 +404,7 @@ void main() {
           ..writeAsStringSync(
             '10:00:00.000 INF historical-pre-recording-line\n',
           );
-        final screenshotSignal = _FakeScreenshotSignal();
+        final screenshotSignal = FakeScreenshotSignal();
         addTearDown(screenshotSignal.dispose);
 
         final env = await _createRecorder(
@@ -996,7 +964,7 @@ void main() {
               pingProbe: _defaultPingProbe(),
               debugLogStore: debugLogStore,
               onSubmitDialRecorderFeedback: _feedbackSubmitter(
-                _FakeFeedbackService(),
+                FakeFeedbackService(),
               ),
             ),
           ),
@@ -1119,7 +1087,7 @@ void main() {
         final debugLogStore = DebugLogStore.mock(enabled: true);
         addTearDown(debugLogStore.dispose);
 
-        final feedbackService = _FakeFeedbackService();
+        final feedbackService = FakeFeedbackService();
         final connected = Completer<FakeTunnDialSession>();
         final tunnDial = FakeTunnDial.withSessions(
           onSessionConnect: (session) {
