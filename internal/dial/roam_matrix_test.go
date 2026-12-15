@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
 )
 
 type roamArrivalOrder string
@@ -29,30 +28,12 @@ const (
 )
 
 type roamMatrixCounts struct {
-	migrateCalls     int32
-	stalePoolRetires int32
-	hedgeHoldCleared bool
-	tempSocketProbes int32
-}
-
-type matrixRecordingTransport struct {
-	retires atomic.Int32
-}
-
-func (t *matrixRecordingTransport) StartPunch(context.Context) (RelayPunch, error) {
-	return prPunch{}, nil
-}
-
-func (t *matrixRecordingTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay"}, nil
-}
-
-func (t *matrixRecordingTransport) DialRelay(context.Context) (duplex, error) {
-	return nopDuplex{}, nil
-}
-
-func (t *matrixRecordingTransport) RetireStalePool(time.Time) {
-	t.retires.Add(1)
+	migrateCalls       int32
+	stalePoolRetires   int32
+	hedgeHoldCleared   bool
+	degradeHoldCleared bool
+	tempSocketProbes   int32
+	freshSockets       int32
 }
 
 func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order roamArrivalOrder) roamMatrixCounts {
@@ -66,8 +47,10 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	var (
 		migrateCalls     atomic.Int32
 		tempSocketProbes atomic.Int32
+		freshSockets     atomic.Int32
 	)
 	newSocket := func() (net.PacketConn, error) {
+		freshSockets.Add(1)
 		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	}
 
@@ -78,7 +61,7 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	handled := make(chan struct{}, 16)
 	probeRan := make(chan struct{}, 16)
 
-	tr := &matrixRecordingTransport{}
+	tr := &stubRelayTransport{}
 	cl, _ := loopbackResumeClient(t)
 
 	r := newPeerRelayRunner(t, Config{
@@ -138,6 +121,11 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	r.setPathTier(tier)
 	if tier == pathDirect {
 		r.pathCtrl.setDirectSince(clock.Now())
+	} else {
+		// Also arm a 30s direct-degrade hold so every non-direct cell verifies
+		// that a genuine roam clears directDegradeHoldRemaining while a
+		// same-network wake preserves it.
+		r.markDirectDegraded(directDegradeInfo{rtt: 600 * time.Millisecond})
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -216,6 +204,16 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	}
 
 	finishFirstRoamHold := func() {
+		if tier != pathDirect {
+			if rem := r.directDegradeHoldRemaining(30 * time.Second); rem != 0 {
+				t.Fatalf("tier %s order %s: directDegradeHoldRemaining after roam = %s, want 0", tier, order, rem)
+			}
+			select {
+			case <-probeRan:
+				t.Fatalf("tier %s order %s: upgradeLoop probed immediately despite preserved hedge hold", tier, order)
+			default:
+			}
+		}
 		wantRem := 15*time.Second - 20*time.Millisecond
 		if rem := r.hedgeHoldRemaining(); rem != wantRem {
 			t.Fatalf("tier %s order %s: hedgeHoldRemaining after 10s roam = %s, want %s", tier, order, rem, wantRem)
@@ -255,9 +253,14 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	case scenarioSameNetworkWake:
 		// Within DefaultActiveMigrateCooldown (5s) and same fingerprint ("net-0"):
 		// no epoch bump, no invalidation, no migration, no temp-socket probe,
-		// and full ~29s hedge hold preserved.
+		// and full ~29s hedge + direct-degrade holds preserved.
 		clock.Advance(1 * time.Second)
 		deliverPair(netmon.ReasonWake, "net-0")
+		if tier != pathDirect {
+			if rem := r.directDegradeHoldRemaining(30 * time.Second); rem <= 0 {
+				t.Fatalf("tier %s order %s: directDegradeHoldRemaining after same-network wake = %s, want > 0", tier, order, rem)
+			}
+		}
 
 	default:
 		t.Fatalf("unknown scenario %q", scenario)
@@ -278,10 +281,12 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	}
 
 	return roamMatrixCounts{
-		migrateCalls:     migrateCalls.Load(),
-		stalePoolRetires: tr.retires.Load(),
-		hedgeHoldCleared: r.hedgeHoldRemaining() == 0,
-		tempSocketProbes: tempSocketProbes.Load(),
+		migrateCalls:       migrateCalls.Load(),
+		stalePoolRetires:   tr.retires.Load(),
+		hedgeHoldCleared:   r.hedgeHoldRemaining() == 0,
+		degradeHoldCleared: r.directDegradeHoldRemaining(30*time.Second) == 0,
+		tempSocketProbes:   tempSocketProbes.Load(),
+		freshSockets:       freshSockets.Load(),
 	}
 }
 
@@ -303,10 +308,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathDirect,
 			scenario: scenarioSingleRoam,
 			want: roamMatrixCounts{
-				migrateCalls:     1,
-				stalePoolRetires: 1,
-				hedgeHoldCleared: true,
-				tempSocketProbes: 0,
+				migrateCalls:       1,
+				stalePoolRetires:   1,
+				hedgeHoldCleared:   true,
+				degradeHoldCleared: true,
+				tempSocketProbes:   0,
+				freshSockets:       0,
 			},
 		},
 		{
@@ -314,10 +321,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathDirect,
 			scenario: scenarioSecondRoam1800,
 			want: roamMatrixCounts{
-				migrateCalls:     2,
-				stalePoolRetires: 2,
-				hedgeHoldCleared: true,
-				tempSocketProbes: 0,
+				migrateCalls:       2,
+				stalePoolRetires:   2,
+				hedgeHoldCleared:   true,
+				degradeHoldCleared: true,
+				tempSocketProbes:   0,
+				freshSockets:       0,
 			},
 		},
 		{
@@ -325,10 +334,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathDirect,
 			scenario: scenarioSameNetworkWake,
 			want: roamMatrixCounts{
-				migrateCalls:     0,
-				stalePoolRetires: 0,
-				hedgeHoldCleared: false,
-				tempSocketProbes: 0,
+				migrateCalls:       0,
+				stalePoolRetires:   0,
+				hedgeHoldCleared:   false,
+				degradeHoldCleared: true,
+				tempSocketProbes:   0,
+				freshSockets:       0,
 			},
 		},
 		{
@@ -336,10 +347,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathPeerRelay,
 			scenario: scenarioSingleRoam,
 			want: roamMatrixCounts{
-				migrateCalls:     0,
-				stalePoolRetires: 1,
-				hedgeHoldCleared: true,
-				tempSocketProbes: 1,
+				migrateCalls:       0,
+				stalePoolRetires:   1,
+				hedgeHoldCleared:   true,
+				degradeHoldCleared: true,
+				tempSocketProbes:   1,
+				freshSockets:       1,
 			},
 		},
 		{
@@ -347,10 +360,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathPeerRelay,
 			scenario: scenarioSecondRoam1800,
 			want: roamMatrixCounts{
-				migrateCalls:     0,
-				stalePoolRetires: 2,
-				hedgeHoldCleared: true,
-				tempSocketProbes: 2,
+				migrateCalls:       0,
+				stalePoolRetires:   2,
+				hedgeHoldCleared:   true,
+				degradeHoldCleared: true,
+				tempSocketProbes:   2,
+				freshSockets:       2,
 			},
 		},
 		{
@@ -358,10 +373,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathPeerRelay,
 			scenario: scenarioSameNetworkWake,
 			want: roamMatrixCounts{
-				migrateCalls:     0,
-				stalePoolRetires: 0,
-				hedgeHoldCleared: false,
-				tempSocketProbes: 0,
+				migrateCalls:       0,
+				stalePoolRetires:   0,
+				hedgeHoldCleared:   false,
+				degradeHoldCleared: false,
+				tempSocketProbes:   0,
+				freshSockets:       0,
 			},
 		},
 		{
@@ -369,10 +386,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathRelay,
 			scenario: scenarioSingleRoam,
 			want: roamMatrixCounts{
-				migrateCalls:     0,
-				stalePoolRetires: 1,
-				hedgeHoldCleared: true,
-				tempSocketProbes: 0,
+				migrateCalls:       0,
+				stalePoolRetires:   1,
+				hedgeHoldCleared:   true,
+				degradeHoldCleared: true,
+				tempSocketProbes:   0,
+				freshSockets:       1,
 			},
 		},
 		{
@@ -380,10 +399,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathRelay,
 			scenario: scenarioSecondRoam1800,
 			want: roamMatrixCounts{
-				migrateCalls:     0,
-				stalePoolRetires: 2,
-				hedgeHoldCleared: true,
-				tempSocketProbes: 0,
+				migrateCalls:       0,
+				stalePoolRetires:   2,
+				hedgeHoldCleared:   true,
+				degradeHoldCleared: true,
+				tempSocketProbes:   0,
+				freshSockets:       2,
 			},
 		},
 		{
@@ -391,10 +412,12 @@ func TestRoamEpochMatrix(t *testing.T) {
 			tier:     pathRelay,
 			scenario: scenarioSameNetworkWake,
 			want: roamMatrixCounts{
-				migrateCalls:     0,
-				stalePoolRetires: 0,
-				hedgeHoldCleared: false,
-				tempSocketProbes: 0,
+				migrateCalls:       0,
+				stalePoolRetires:   0,
+				hedgeHoldCleared:   false,
+				degradeHoldCleared: false,
+				tempSocketProbes:   0,
+				freshSockets:       0,
 			},
 		},
 	}

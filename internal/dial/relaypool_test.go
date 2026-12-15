@@ -26,6 +26,9 @@ type testSSHRelay struct {
 }
 
 type testSSHRelayOpts struct {
+	// preHandshake, if set, runs before ssh.NewServerConn on each accepted TCP
+	// connection (e.g. to gate or stall the SSH handshake).
+	preHandshake func(connNum int32, c net.Conn)
 	// echoDirectTCPIP accepts "direct-tcpip" channels and echoes bytes back.
 	echoDirectTCPIP bool
 	// onSession handles incoming "session" channels before Accept (e.g. to
@@ -64,6 +67,9 @@ func startTestSSHRelay(t *testing.T, opts testSSHRelayOpts) *testSSHRelay {
 			n := srv.connNum.Add(1)
 			go func(c net.Conn, n int32) {
 				defer c.Close()
+				if opts.preHandshake != nil {
+					opts.preHandshake(n, c)
+				}
 				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
 				if err != nil {
 					return
@@ -2633,56 +2639,21 @@ func TestRelayPoolGetNoRetryOnCancelOrClose(t *testing.T) {
 //  3. A dialCall started before `before` that finishes after `before` records
 //     startedAt as createdAt and is still retired by a subsequent retireStale.
 func TestRelayPoolRetireStaleInflight(t *testing.T) {
-	startGatedRelay := func(t *testing.T, gate func(connNum int32, c net.Conn)) (string, *atomic.Int32) {
-		t.Helper()
-		hostSigner := testSigner(t)
-		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-		srvCfg.AddHostKey(hostSigner)
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ln.Close() })
-		var accepts atomic.Int32
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				n := accepts.Add(1)
-				go func(c net.Conn, n int32) {
-					defer c.Close()
-					if gate != nil {
-						gate(n, c)
-					}
-					sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-					if err != nil {
-						return
-					}
-					defer sc.Close()
-					go ssh.DiscardRequests(reqs)
-					for nc := range chans {
-						_ = nc.Reject(ssh.UnknownChannelType, "")
-					}
-				}(c, n)
-			}
-		}()
-		return ln.Addr().String(), &accepts
-	}
-
 	t.Run("cancels_stale_inflight_and_retries", func(t *testing.T) {
 		t.Parallel()
 		firstAccepted := make(chan struct{})
 		releaseFirst := make(chan struct{})
 		t.Cleanup(func() { close(releaseFirst) })
 
-		addr, accepts := startGatedRelay(t, func(n int32, _ net.Conn) {
-			if n == 1 {
-				close(firstAccepted)
-				<-releaseFirst
-			}
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			preHandshake: func(n int32, _ net.Conn) {
+				if n == 1 {
+					close(firstAccepted)
+					<-releaseFirst
+				}
+			},
 		})
+		addr, accepts := srv.addr, &srv.connNum
 
 		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		var clockNs atomic.Int64
@@ -2754,18 +2725,24 @@ func TestRelayPoolRetireStaleInflight(t *testing.T) {
 		doRelease := func() { releaseOnce.Do(func() { close(release) }) }
 		defer doRelease()
 
-		addr1, accepts1 := startGatedRelay(t, func(n int32, _ net.Conn) {
-			if n == 1 {
-				close(k1Accepted)
-				<-release
-			}
+		srv1 := startTestSSHRelay(t, testSSHRelayOpts{
+			preHandshake: func(n int32, _ net.Conn) {
+				if n == 1 {
+					close(k1Accepted)
+					<-release
+				}
+			},
 		})
-		addr2, accepts2 := startGatedRelay(t, func(n int32, _ net.Conn) {
-			if n == 1 {
-				close(k2Accepted)
-				<-release
-			}
+		srv2 := startTestSSHRelay(t, testSSHRelayOpts{
+			preHandshake: func(n int32, _ net.Conn) {
+				if n == 1 {
+					close(k2Accepted)
+					<-release
+				}
+			},
 		})
+		addr1, accepts1 := srv1.addr, &srv1.connNum
+		addr2, accepts2 := srv2.addr, &srv2.connNum
 
 		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		var clockNs atomic.Int64
@@ -2836,12 +2813,15 @@ func TestRelayPoolRetireStaleInflight(t *testing.T) {
 		t.Parallel()
 		accepted := make(chan struct{})
 		proceed := make(chan struct{})
-		addr, _ := startGatedRelay(t, func(n int32, _ net.Conn) {
-			if n == 1 {
-				close(accepted)
-				<-proceed
-			}
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			preHandshake: func(n int32, _ net.Conn) {
+				if n == 1 {
+					close(accepted)
+					<-proceed
+				}
+			},
 		})
+		addr := srv.addr
 
 		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		var clockNs atomic.Int64

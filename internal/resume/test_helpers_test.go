@@ -548,16 +548,21 @@ func (c *delayedPipeConn) SetReadDeadline(t time.Time) error {
 func (c *delayedPipeConn) SetWriteDeadline(time.Time) error { return nil }
 
 type synctestHarness struct {
-	t       *testing.T
-	m       *Manager
-	cl      *Client
-	sc      net.Conn
-	ctx     context.Context
-	cancel  context.CancelFunc
-	runDone chan error
-	serveWG sync.WaitGroup
-	mu      sync.Mutex
-	conns   []net.Conn
+	t           *testing.T
+	m           *Manager
+	cl          *Client
+	sc          net.Conn
+	ctx         context.Context
+	cancel      context.CancelFunc
+	runDone     chan error
+	serveWG     sync.WaitGroup
+	release     chan struct{}
+	releaseOnce sync.Once
+	dials       atomic.Int64
+	mu          sync.Mutex
+	conns       []net.Conn
+	lastClient  *cuttableConn
+	lastServer  *stallConn
 }
 
 func newSynctestHarness(t *testing.T) *synctestHarness {
@@ -569,6 +574,39 @@ func newSynctestHarness(t *testing.T) *synctestHarness {
 		ctx:     ctx,
 		cancel:  cancel,
 		runDone: make(chan error, 1),
+		release: make(chan struct{}),
+	}
+}
+
+func (h *synctestHarness) dial() (net.Conn, error) {
+	h.dials.Add(1)
+	cc, sc := net.Pipe()
+	client := &cuttableConn{Conn: cc}
+	server := &stallConn{Conn: sc, release: h.release}
+	h.mu.Lock()
+	h.lastClient = client
+	h.lastServer = server
+	h.mu.Unlock()
+	h.track(client)
+	h.serve(server)
+	return client, nil
+}
+
+func (h *synctestHarness) cut() {
+	h.mu.Lock()
+	c := h.lastClient
+	h.mu.Unlock()
+	if c != nil {
+		c.cut()
+	}
+}
+
+func (h *synctestHarness) stall() {
+	h.mu.Lock()
+	s := h.lastServer
+	h.mu.Unlock()
+	if s != nil {
+		s.stall()
 	}
 }
 
@@ -654,6 +692,7 @@ func (h *synctestHarness) close() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	h.releaseOnce.Do(func() { close(h.release) })
 	h.serveWG.Wait()
 	_ = h.m.Close()
 }

@@ -225,164 +225,135 @@ func TestSwapTransportOldCloseDuringHandshakeNoDetach(t *testing.T) {
 
 	t.Run("swap-succeeds-zero-down-events", func(t *testing.T) {
 		t.Parallel()
-		m := NewManager(ServerDefaults())
-		defer m.Close()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			c1, s1 := net.Pipe()
+			h.track(c1)
+			h.serve(s1)
+			h.start(oneShotDial(c1), ClientDefaults())
+			h.confirmOpen()
 
-		c1, s1 := net.Pipe()
-		go func() { _ = m.Serve(s1) }()
+			var downs atomic.Int32
+			h.cl.OnTransport(func(up bool) {
+				if !up {
+					downs.Add(1)
+				}
+			})
 
-		var dialed atomic.Bool
-		cl, err := NewClient(func() (net.Conn, error) {
-			if dialed.Swap(true) {
-				return nil, errors.New("unexpected redial")
+			// Delay server frameOK on s2 so server's setReattach closes s1 (causing
+			// client readLoop(gen1) to hit EOF) BEFORE client receives frameOK on c2.
+			c2, s2 := net.Pipe()
+			h.track(c2)
+			h.serve(&delayOKConn{Conn: s2, delay: 40 * time.Millisecond})
+
+			sctx, scancel := context.WithTimeout(h.ctx, 5*time.Second)
+			defer scancel()
+			if _, err := h.cl.SwapTransportIf(sctx, c2, nil, nil); err != nil {
+				t.Fatalf("SwapTransportIf: %v", err)
 			}
-			return c1, nil
-		}, ClientDefaults())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go func() { _ = cl.Run(ctx) }()
-		select {
-		case <-cl.Ready():
-		case <-time.After(5 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
-		defer sc.Close()
-
-		var downs atomic.Int32
-		cl.OnTransport(func(up bool) {
-			if !up {
-				downs.Add(1)
+			if d := downs.Load(); d != 0 {
+				t.Fatalf("observed %d OnTransport(false) events during swap, want 0", d)
 			}
+			if !h.cl.Connected() {
+				t.Fatal("client not connected after swap")
+			}
+			if _, err := h.cl.Conn().Write([]byte("post-swap")); err != nil {
+				t.Fatalf("write after swap: %v", err)
+			}
+			if got := string(readN(t, h.sc, len("post-swap"))); got != "post-swap" {
+				t.Fatalf("read after swap = %q, want post-swap", got)
+			}
+			h.cl.OnTransport(nil)
+			h.close()
 		})
-		defer cl.OnTransport(nil)
-
-		// Delay server frameOK on s2 so server's setReattach closes s1 (causing
-		// client readLoop(gen1) to hit EOF) BEFORE client receives frameOK on c2.
-		c2, s2 := net.Pipe()
-		go func() { _ = m.Serve(&delayOKConn{Conn: s2, delay: 40 * time.Millisecond}) }()
-
-		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
-		defer scancel()
-		if _, err := cl.SwapTransportIf(sctx, c2, nil, nil); err != nil {
-			t.Fatalf("SwapTransportIf: %v", err)
-		}
-		if d := downs.Load(); d != 0 {
-			t.Fatalf("observed %d OnTransport(false) events during swap, want 0", d)
-		}
-		if !cl.Connected() {
-			t.Fatal("client not connected after swap")
-		}
-		if _, err := cl.Conn().Write([]byte("post-swap")); err != nil {
-			t.Fatalf("write after swap: %v", err)
-		}
-		if got := string(readN(t, sc, len("post-swap"))); got != "post-swap" {
-			t.Fatalf("read after swap = %q, want post-swap", got)
-		}
 	})
 
 	t.Run("swap-failed-after-old-died-detaches", func(t *testing.T) {
 		t.Parallel()
-		m := NewManager(ServerDefaults())
-		defer m.Close()
-
-		c1, s1 := net.Pipe()
-		redialed := make(chan struct{}, 1)
-		var dialN atomic.Int32
-		cl, err := NewClient(func() (net.Conn, error) {
-			if dialN.Add(1) == 1 {
-				go func() { _ = m.Serve(s1) }()
-				return c1, nil
-			}
-			select {
-			case redialed <- struct{}{}:
-			default:
-			}
-			c3, s3 := net.Pipe()
-			go func() { _ = m.Serve(s3) }()
-			return c3, nil
-		}, ClientDefaults())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go func() { _ = cl.Run(ctx) }()
-		select {
-		case <-cl.Ready():
-		case <-time.After(5 * time.Second):
-			t.Fatal("client never became ready")
-		}
-		sc, err := m.Accept()
-		if err != nil {
-			t.Fatalf("m.Accept: %v", err)
-		}
-		defer sc.Close()
-
-		downCh := make(chan struct{}, 4)
-		cl.OnTransport(func(up bool) {
-			if !up {
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			c1, s1 := net.Pipe()
+			h.track(c1)
+			redialed := make(chan struct{}, 1)
+			var dialN atomic.Int32
+			h.start(func() (net.Conn, error) {
+				if dialN.Add(1) == 1 {
+					h.serve(s1)
+					return c1, nil
+				}
 				select {
-				case downCh <- struct{}{}:
+				case redialed <- struct{}{}:
 				default:
 				}
-			}
-		})
-		defer cl.OnTransport(nil)
+				c3, s3 := net.Pipe()
+				h.track(c3)
+				h.serve(s3)
+				return c3, nil
+			}, ClientDefaults())
+			h.confirmOpen()
 
-		// Fake server peer on s2: answer the pre-lock probeRTT PING with PONG,
-		// then read the client's REATTACH (at which point the client has frozen
-		// the old transport), kill c1 and wait for the deferred detach to be
-		// recorded, then close s2 to fail the swap.
-		c2, s2 := net.Pipe()
-		go func() {
-			defer s2.Close()
-			br := bufio.NewReader(s2)
-			if err := readMagic(br); err != nil {
-				return
+			downCh := make(chan struct{}, 4)
+			h.cl.OnTransport(func(up bool) {
+				if !up {
+					select {
+					case downCh <- struct{}{}:
+					default:
+					}
+				}
+			})
+
+			// Fake server peer on s2: answer the pre-lock probeRTT PING with PONG,
+			// then read the client's REATTACH (at which point the client has frozen
+			// the old transport), kill c1 and wait for the deferred detach to be
+			// recorded, then close s2 to fail the swap.
+			c2, s2 := net.Pipe()
+			h.track(c2, s2)
+			peerDone := make(chan struct{})
+			go func() {
+				defer close(peerDone)
+				defer s2.Close()
+				br := bufio.NewReader(s2)
+				if err := readMagic(br); err != nil {
+					return
+				}
+				typ, _, err := readFrame(br)
+				if err != nil || typ != framePing {
+					return
+				}
+				if err := writeFrame(s2, framePong, nil); err != nil {
+					return
+				}
+				if _, _, err := readFrame(br); err != nil {
+					return
+				}
+				_ = c1.Close()
+				if !waitFor(3*time.Second, func() bool {
+					h.cl.s.mu.Lock()
+					defer h.cl.s.mu.Unlock()
+					return h.cl.s.detachPendingGen != 0
+				}) {
+					t.Error("session did not record deferred detach while frozen")
+				}
+			}()
+			sctx, scancel := context.WithTimeout(h.ctx, 5*time.Second)
+			defer scancel()
+			if _, err := h.cl.SwapTransportIf(sctx, c2, nil, nil); err == nil {
+				t.Fatal("SwapTransportIf unexpectedly succeeded after peer closed s2")
 			}
-			typ, _, err := readFrame(br)
-			if err != nil || typ != framePing {
-				return
+			select {
+			case <-downCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("expected deferred OnTransport(false) after failed swap with dead old transport")
 			}
-			if err := writeFrame(s2, framePong, nil); err != nil {
-				return
+			select {
+			case <-redialed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("client did not redial after deferred detach")
 			}
-			if _, _, err := readFrame(br); err != nil {
-				return
-			}
-			_ = c1.Close()
-			if !waitFor(3*time.Second, func() bool {
-				cl.s.mu.Lock()
-				defer cl.s.mu.Unlock()
-				return cl.s.detachPendingGen != 0
-			}) {
-				t.Error("session did not record deferred detach while frozen")
-			}
-		}()
-		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
-		defer scancel()
-		if _, err = cl.SwapTransportIf(sctx, c2, nil, nil); err == nil {
-			t.Fatal("SwapTransportIf unexpectedly succeeded after peer closed s2")
-		}
-		select {
-		case <-downCh:
-		case <-time.After(3 * time.Second):
-			t.Fatal("expected deferred OnTransport(false) after failed swap with dead old transport")
-		}
-		select {
-		case <-redialed:
-		case <-time.After(3 * time.Second):
-			t.Fatal("client did not redial after deferred detach")
-		}
+			<-peerDone
+			h.cl.OnTransport(nil)
+			h.close()
+		})
 	})
 }
 

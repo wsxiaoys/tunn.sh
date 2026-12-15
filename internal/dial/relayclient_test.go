@@ -654,7 +654,8 @@ func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 // running until its pin releases, while the next call dials a fresh connection.
 func TestSetupTimeoutRetiresSharedConnection(t *testing.T) {
 	t.Parallel()
-	pool := newTestPool(t)
+	pool := &RelayPool{setupTimeout: 80 * time.Millisecond}
+	t.Cleanup(func() { _ = pool.Close() })
 	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
 	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
 	rc, err := c.connect(context.Background())

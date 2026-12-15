@@ -850,14 +850,6 @@ func TestIfaceFingerprintIncludesCGNAT(t *testing.T) {
 	}
 }
 
-type errRelayTransport struct{ err error }
-
-func (e errRelayTransport) StartPunch(context.Context) (RelayPunch, error) { return nil, e.err }
-func (e errRelayTransport) DialRelay(context.Context) (duplex, error)      { return nil, e.err }
-func (e errRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{}, e.err
-}
-
 // TestLearnPeerOptsCancelsStunOnEarlyReturn verifies that when learnPeerOpts
 // exits early (e.g. StartPunch error or warm-LAN win), the context passed to
 // gatherStunDual is canceled immediately so no orphan STUN gather lingers.
@@ -865,7 +857,12 @@ func TestLearnPeerOptsCancelsStunOnEarlyReturn(t *testing.T) {
 	t.Parallel()
 	silent := startSilentStun(t, 0)
 	r := newCacheRunner(t, "", silent.addr.String(), silent.addr.String())
-	r.transport = errRelayTransport{err: errors.New("punch failed")}
+	punchErr := errors.New("punch failed")
+	r.transport = &stubRelayTransport{
+		startPunch: func(context.Context) (RelayPunch, error) { return nil, punchErr },
+		dialRelay:  func(context.Context) (duplex, error) { return nil, punchErr },
+		relay:      func(context.Context, proto.RelayReq) (proto.RelayResp, error) { return proto.RelayResp{}, punchErr },
+	}
 
 	stunCtxCh := make(chan context.Context, 1)
 	r.onStunGather = func(ctx context.Context) {

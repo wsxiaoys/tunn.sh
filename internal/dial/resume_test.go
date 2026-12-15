@@ -24,66 +24,6 @@ import (
 	"tunn.sh/internal/resume"
 )
 
-// bufWriter is a mutex-guarded sink the test can wait on for expected output
-// without racing the copy goroutine.
-type bufWriter struct {
-	mu     sync.Mutex
-	buf    bytes.Buffer
-	notify chan struct{}
-}
-
-func (w *bufWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	n, err := w.buf.Write(p)
-	ch := w.notify
-	w.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-	return n, err
-}
-
-func (w *bufWriter) String() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.String()
-}
-
-func (w *bufWriter) len() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Len()
-}
-
-// waitFor blocks until at least n bytes have arrived or d elapses.
-func (w *bufWriter) waitFor(n int, d time.Duration) bool {
-	w.mu.Lock()
-	if w.buf.Len() >= n {
-		w.mu.Unlock()
-		return true
-	}
-	if w.notify == nil {
-		w.notify = make(chan struct{}, 1)
-	}
-	ch := w.notify
-	w.mu.Unlock()
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	for {
-		if w.len() >= n {
-			return true
-		}
-		select {
-		case <-ch:
-		case <-timer.C:
-			return w.len() >= n
-		}
-	}
-}
-
 // softClose wraps a transport so Close half-closes the stream (FIN) instead of
 // resetting the whole connection — the node's real quicStreamConn.Close shape.
 type softClose struct{ net.Conn }

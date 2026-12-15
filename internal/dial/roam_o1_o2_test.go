@@ -3,10 +3,8 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
-	"io"
 	"net"
 	"net/netip"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,7 +12,6 @@ import (
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/resume"
 )
 
 type dummyAddr string
@@ -105,107 +102,44 @@ func TestRemoteAddrReachableForMigrate(t *testing.T) {
 // sockets bound), sets rebindNeeded, and immediately triggers ProbeNow().
 func TestPreflightSkipUnreachableLANMigrate(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		_ = mgr.Serve(c)
-	})
-
-	var (
-		mu      sync.Mutex
-		sockets []*trackingPacketConn
-	)
-	newSocket := func() (net.PacketConn, error) {
-		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return nil, err
-		}
-		tc := newTrackingPacketConn(pc, false)
-		mu.Lock()
-		sockets = append(sockets, tc)
-		mu.Unlock()
-		return tc, nil
-	}
-	sockCount := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(sockets)
-	}
-
-	var fp atomic.Value
-	fp.Store("wifi-lan")
-	subscribed := make(chan struct{})
-	var subOnce sync.Once
-	roamHandled := make(chan struct{}, 4)
-	migrateCalled := atomic.Int32{}
+	var migrateCalled atomic.Int32
 	hedgeStarted := make(chan struct{}, 4)
-	netChanges := make(chan netmon.Change)
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:            3 * time.Second,
-			ActiveMigrateTimeout: 5 * time.Second,
-			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
-				subOnce.Do(func() { close(subscribed) })
-				return netChanges, func() {}
-			},
-			snapshotFn:         func() string { return fp.Load().(string) },
-			localAddrsFn:       func() []netiface.Addr { return []netiface.Addr{makeLocalAddr("10.0.0.5/24")} },
-			directRemoteAddrFn: func() net.Addr { return &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 443} },
-			newSocket:          newSocket,
-			learnPeer:          resumePeerSeam(key, node.port, true),
-			startRelayFn: func(_ context.Context, ch chan<- *winner) {
+	h := startRoamRun(t, roamRunOpts{
+		initialFP: "wifi-lan",
+		subscribe: true,
+		customize: func(cfg *Config, h *roamRunHarness) {
+			cfg.ActiveMigrateTimeout = 5 * time.Second
+			cfg.localAddrsFn = func() []netiface.Addr { return []netiface.Addr{makeLocalAddr("10.0.0.5/24")} }
+			cfg.directRemoteAddrFn = func() net.Addr { return &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 443} }
+			cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
 				select {
 				case hedgeStarted <- struct{}{}:
 				default:
 				}
 				c, s := net.Pipe()
-				go func() { _ = mgr.Serve(s) }()
+				go func() { _ = h.mgr.Serve(s) }()
 				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
-			},
-			onActiveMigrate: func(bool) { migrateCalled.Add(1) },
-			onRoamHandled:   func() { roamHandled <- struct{}{} },
-		})
-	}()
+			}
+			cfg.onActiveMigrate = func(bool) { migrateCalled.Add(1) }
+		},
+	})
 
-	if _, err := pw.Write([]byte("init\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
-	}
-	select {
-	case <-subscribed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
-	}
+	h.writeAndWait(t, "init\n", 6*time.Second)
+	h.waitSubscribed(t)
 
 	// Blackhole the initial direct socket so ProbeNow's PING gets no PONG and
 	// triggers hedged relay recovery immediately.
-	mu.Lock()
-	if len(sockets) != 1 {
-		mu.Unlock()
-		t.Fatalf("initial sockCount = %d, want 1", len(sockets))
+	if got := h.sockCount(); got != 1 {
+		t.Fatalf("initial sockCount = %d, want 1", got)
 	}
-	sockets[0].blackhole.Store(true)
-	mu.Unlock()
+	h.socket(0).blackhole.Store(true)
 
 	start := time.Now()
-	fp.Store("cell-10")
-	netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "cell-10"}
+	h.fp.Store("cell-10")
+	h.netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "cell-10"}
 
 	select {
-	case <-roamHandled:
+	case <-h.roamHandled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for roamHandled")
 	}
@@ -215,7 +149,7 @@ func TestPreflightSkipUnreachableLANMigrate(t *testing.T) {
 	if got := migrateCalled.Load(); got != 0 {
 		t.Fatalf("onActiveMigrate called %d times, want 0 (pre-flight skip)", got)
 	}
-	if got := sockCount(); got != 1 {
+	if got := h.sockCount(); got != 1 {
 		t.Fatalf("sockCount = %d after pre-flight skip, want 1 (0 extra sockets bound)", got)
 	}
 
@@ -226,15 +160,8 @@ func TestPreflightSkipUnreachableLANMigrate(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("ProbeNow did not trigger hedged relay immediately after pre-flight skip")
 	}
-	if _, err := pw.Write([]byte("after\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\nafter\n"), 2*time.Second) {
-		t.Fatalf("session did not recover via hedged relay; got %q", out.String())
-	}
-
-	cancel()
-	<-done
+	h.writeAndWait(t, "after\n", 2*time.Second)
+	h.stop()
 }
 
 // TestNonBlockingPreemptibleActiveMigrate verifies that epoch 1's active
@@ -244,62 +171,21 @@ func TestPreflightSkipUnreachableLANMigrate(t *testing.T) {
 // poison epoch 2's cooldown or rebindNeeded state.
 func TestNonBlockingPreemptibleActiveMigrate(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
-	node := startTestNode(t, key, "tok-preempt", func(c net.Conn) {
-		_ = mgr.Serve(c)
-	})
 	cl, _ := loopbackResumeClient(t)
 
-	var (
-		mu      sync.Mutex
-		sockets []*trackingPacketConn
-		nextBH  atomic.Bool
-	)
-	newSocket := func() (net.PacketConn, error) {
+	var nextBH atomic.Bool
+	migrateResults := make(chan bool, 4)
+	r, _, ctx := newDirectQUICRunner(t, Config{
+		ActiveMigrateTimeout: 5 * time.Second,
+		onActiveMigrate:      func(ok bool) { migrateResults <- ok },
+	}, "tok-preempt", func() (net.PacketConn, error) {
 		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			return nil, err
 		}
-		tc := newTrackingPacketConn(pc, nextBH.Load())
-		mu.Lock()
-		sockets = append(sockets, tc)
-		mu.Unlock()
-		return tc, nil
-	}
-
-	migrateResults := make(chan bool, 4)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
-	r := newPeerRelayRunner(t, Config{
-		Target:               "x",
-		ActiveMigrateTimeout: 5 * time.Second,
-		newSocket:            newSocket,
-		onActiveMigrate:      func(ok bool) { migrateResults <- ok },
-	}, tr)
-	r.udpTransport.newSocket = newSocket
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := r.initUDP(ctx, &r.waiter); err != nil {
-		t.Fatalf("initUDP: %v", err)
-	}
-	defer r.shutdownUDP()
+		return newTrackingPacketConn(pc, nextBH.Load()), nil
+	})
 	defer r.cancelActiveMigrate()
-
-	dctx, dcancel := context.WithTimeout(ctx, 3*time.Second)
-	defer dcancel()
-	qconn, err := r.dialQUIC(dctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}, pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-preempt", 0), quicConfig(), false)
-	if err != nil {
-		t.Fatalf("dialQUIC: %v", err)
-	}
-	defer qconn.CloseWithError(0, "done")
-	<-qconn.HandshakeComplete()
-	qp := &quicPipe{conn: qconn}
-	r.setPathTier(pathDirect)
-	r.setActiveDirect(&winner{kind: "direct", rw: qp, rtt: 10 * time.Millisecond})
 	r.pathCtrl.initFP("wifi-1")
 
 	t0 := time.Now()
@@ -365,90 +251,32 @@ func TestNonBlockingPreemptibleActiveMigrate(t *testing.T) {
 // ActiveMigrateTimeout.
 func TestNonBlockingProbeNowOnUDPBlackhole(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		_ = mgr.Serve(c)
+	h := startRoamRun(t, roamRunOpts{
+		initialFP: "wifi-1",
+		subscribe: true,
+		customize: func(cfg *Config, h *roamRunHarness) {
+			cfg.ActiveMigrateTimeout = 3 * time.Second
+			cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+				c, s := net.Pipe()
+				go func() { _ = h.mgr.Serve(s) }()
+				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+			}
+		},
 	})
 
-	var (
-		mu      sync.Mutex
-		sockets []*trackingPacketConn
-		nextBH  atomic.Bool
-	)
-	newSocket := func() (net.PacketConn, error) {
-		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return nil, err
-		}
-		tc := newTrackingPacketConn(pc, nextBH.Load())
-		mu.Lock()
-		sockets = append(sockets, tc)
-		mu.Unlock()
-		return tc, nil
-	}
-
-	var fp atomic.Value
-	fp.Store("wifi-1")
-	subscribed := make(chan struct{})
-	var subOnce sync.Once
-	roamHandled := make(chan struct{}, 4)
-	netChanges := make(chan netmon.Change)
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:            3 * time.Second,
-			ActiveMigrateTimeout: 3 * time.Second,
-			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
-				subOnce.Do(func() { close(subscribed) })
-				return netChanges, func() {}
-			},
-			snapshotFn: func() string { return fp.Load().(string) },
-			newSocket:  newSocket,
-			learnPeer:  resumePeerSeam(key, node.port, true),
-			startRelayFn: func(_ context.Context, ch chan<- *winner) {
-				c, s := net.Pipe()
-				go func() { _ = mgr.Serve(s) }()
-				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
-			},
-			onRoamHandled: func() { roamHandled <- struct{}{} },
-		})
-	}()
-
-	if _, err := pw.Write([]byte("init\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
-	}
-	select {
-	case <-subscribed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for subscribe")
-	}
+	h.writeAndWait(t, "init\n", 6*time.Second)
+	h.waitSubscribed(t)
 
 	// Blackhole both the existing socket and the upcoming migration socket.
-	mu.Lock()
-	sockets[0].blackhole.Store(true)
-	mu.Unlock()
-	nextBH.Store(true)
+	h.socket(0).blackhole.Store(true)
+	h.nextBH.Store(true)
 
 	start := time.Now()
-	fp.Store("udp-blackhole")
-	netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "udp-blackhole"}
+	h.fp.Store("udp-blackhole")
+	h.netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "udp-blackhole"}
 
 	select {
-	case <-roamHandled:
+	case <-h.roamHandled:
 	case <-time.After(1 * time.Second):
 		t.Fatal("handleRoamEvent blocked on ActiveMigrateTimeout")
 	}
@@ -457,18 +285,12 @@ func TestNonBlockingProbeNowOnUDPBlackhole(t *testing.T) {
 	}
 
 	// Session must recover via hedged relay well before the 3s ActiveMigrateTimeout.
-	if _, err := pw.Write([]byte("hedged\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\nhedged\n"), 2*time.Second) {
-		t.Fatalf("session did not recover via hedged relay before 3s ActiveMigrateTimeout; got %q", out.String())
-	}
+	h.writeAndWait(t, "hedged\n", 2*time.Second)
 	if elapsed := time.Since(start); elapsed >= 2500*time.Millisecond {
 		t.Fatalf("hedged recovery took %s, expected well under 3s ActiveMigrateTimeout", elapsed)
 	}
 
-	cancel()
-	<-done
+	h.stop()
 }
 
 // TestCancelStaleRedialOnNewRoamEpoch verifies O2: when redialWithReason is
@@ -483,121 +305,61 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 	for _, stuckIn := range []string{"learn", "raceRedial"} {
 		t.Run(stuckIn, func(t *testing.T) {
 			t.Parallel()
-			key := testHostKey(t)
-			mgr := resume.NewManager(resume.ServerDefaults())
-			defer mgr.Close()
-			echoAndOwn(mgr, "")
-
 			var (
-				nodeMu    sync.Mutex
-				nodeConns []net.Conn
-			)
-			node := startTestNode(t, key, "", func(c net.Conn) {
-				nodeMu.Lock()
-				nodeConns = append(nodeConns, c)
-				nodeMu.Unlock()
-				_ = mgr.Serve(c)
-			})
-
-			var sockCount atomic.Int32
-			newSocket := func() (net.PacketConn, error) {
-				sockCount.Add(1)
-				return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			}
-
-			var (
-				fp           atomic.Value
 				learnCalls   atomic.Int32
 				stuckCancel  atomic.Bool
 				enteredStuck = make(chan struct{}, 2)
 				allowGood    atomic.Bool
 			)
-			fp.Store("wifi-1")
 
-			subscribed := make(chan struct{})
-			var subOnce sync.Once
-			roamHandled := make(chan struct{}, 8)
-			netChanges := make(chan netmon.Change)
-
-			baseLearn := resumePeerSeam(key, node.port, true)
-			learnPeer := func(ctx context.Context) (peer, error) {
-				n := learnCalls.Add(1)
-				if n == 1 || allowGood.Load() {
-					return baseLearn(ctx)
-				}
-				if stuckIn == "learn" {
-					select {
-					case enteredStuck <- struct{}{}:
-					default:
+			h := startRoamRun(t, roamRunOpts{
+				initialFP: "wifi-1",
+				subscribe: true,
+				customize: func(cfg *Config, h *roamRunHarness) {
+					cfg.HeadStart = 50 * time.Millisecond
+					baseLearn := resumePeerSeam(h.key, h.node.port, true)
+					cfg.learnPeer = func(ctx context.Context) (peer, error) {
+						n := learnCalls.Add(1)
+						if n == 1 || allowGood.Load() {
+							return baseLearn(ctx)
+						}
+						if stuckIn == "learn" {
+							select {
+							case enteredStuck <- struct{}{}:
+							default:
+							}
+							<-ctx.Done()
+							stuckCancel.Store(true)
+							return peer{}, ctx.Err()
+						}
+						// stuckIn == "raceRedial": return an unreachable candidate so
+						// raceRedial enters startRelayFn and blocks there until dctx is cancelled.
+						return peer{
+							cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 1}},
+							hostPub: h.key.Public().(ed25519.PublicKey),
+							resume:  true,
+						}, nil
 					}
-					<-ctx.Done()
-					stuckCancel.Store(true)
-					return peer{}, ctx.Err()
-				}
-				// stuckIn == "raceRedial": return an unreachable candidate so
-				// raceRedial enters startRelayFn and blocks there until dctx is cancelled.
-				return peer{
-					cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 1}},
-					hostPub: key.Public().(ed25519.PublicKey),
-					resume:  true,
-				}, nil
-			}
-
-			startRelayFn := func(ctx context.Context, ch chan<- *winner) {
-				if stuckIn == "raceRedial" && !allowGood.Load() {
-					select {
-					case enteredStuck <- struct{}{}:
-					default:
+					cfg.startRelayFn = func(ctx context.Context, _ chan<- *winner) {
+						if stuckIn == "raceRedial" && !allowGood.Load() {
+							select {
+							case enteredStuck <- struct{}{}:
+							default:
+							}
+							<-ctx.Done()
+							stuckCancel.Store(true)
+							return
+						}
 					}
-					<-ctx.Done()
-					stuckCancel.Store(true)
-					return
-				}
-				// Keep relay idle on initial connect and good redial so direct wins.
-			}
+				},
+			})
 
-			pr, pw := io.Pipe()
-			out := &bufWriter{}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() {
-				done <- Run(ctx, Config{
-					Relay: "relay", Target: "gpu.tunn", Port: "22",
-					CacheDir: t.TempDir(), StunPrimary: "off",
-					Stdin: pr, Stdout: out, Log: io.Discard,
-					HeadStart: 50 * time.Millisecond,
-					Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
-						subOnce.Do(func() { close(subscribed) })
-						return netChanges, func() {}
-					},
-					snapshotFn:    func() string { return fp.Load().(string) },
-					newSocket:     newSocket,
-					learnPeer:     learnPeer,
-					startRelayFn:  startRelayFn,
-					onRoamHandled: func() { roamHandled <- struct{}{} },
-				})
-			}()
-
-			if _, err := pw.Write([]byte("init\n")); err != nil {
-				t.Fatal(err)
-			}
-			if !out.waitFor(len("init\n"), 6*time.Second) {
-				t.Fatalf("no initial echo; got %q", out.String())
-			}
-			select {
-			case <-subscribed:
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for subscribe")
-			}
+			h.writeAndWait(t, "init\n", 6*time.Second)
+			h.waitSubscribed(t)
 
 			// Drop the live direct connection so resume.Client enters redialWithReason
 			// and blocks on the dead network.
-			nodeMu.Lock()
-			for _, c := range nodeConns {
-				_ = c.Close()
-			}
-			nodeMu.Unlock()
+			h.closeNodeConns()
 
 			select {
 			case <-enteredStuck:
@@ -605,13 +367,13 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 				t.Fatalf("timed out waiting for redialWithReason to enter stuck %s", stuckIn)
 			}
 
-			socksBeforeRoam := sockCount.Load()
+			socksBeforeRoam := h.sockNum.Load()
 
 			// Offline transition (fp == "") must NOT cancel the in-flight redial.
-			fp.Store("")
-			netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: ""}
+			h.fp.Store("")
+			h.netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: ""}
 			select {
-			case <-roamHandled:
+			case <-h.roamHandled:
 			case <-time.After(2 * time.Second):
 				t.Fatal("timed out waiting for offline roamHandled")
 			}
@@ -624,32 +386,26 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 			// wake resume.Client without backoff, rebind a fresh UDP socket, and recover.
 			allowGood.Store(true)
 			startRecover := time.Now()
-			fp.Store("cell-1")
-			netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "cell-1"}
+			h.fp.Store("cell-1")
+			h.netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "cell-1"}
 			select {
-			case <-roamHandled:
+			case <-h.roamHandled:
 			case <-time.After(2 * time.Second):
 				t.Fatal("timed out waiting for online roamHandled")
 			}
 
-			if _, err := pw.Write([]byte("recovered\n")); err != nil {
-				t.Fatal(err)
-			}
-			if !out.waitFor(len("init\nrecovered\n"), 4*time.Second) {
-				t.Fatalf("session did not recover after new roamEpoch; got %q", out.String())
-			}
+			h.writeAndWait(t, "recovered\n", 4*time.Second)
 			if !stuckCancel.Load() {
 				t.Fatalf("stale redial in %s was not cancelled by new roamEpoch", stuckIn)
 			}
-			if got := sockCount.Load(); got <= socksBeforeRoam {
+			if got := h.sockNum.Load(); got <= socksBeforeRoam {
 				t.Fatalf("sockCount = %d after new roamEpoch, want > %d (fresh UDP socket)", got, socksBeforeRoam)
 			}
 			if elapsed := time.Since(startRecover); elapsed > 2*time.Second {
 				t.Fatalf("recovery after new roamEpoch took %s (expected immediate wakeup without backoff)", elapsed)
 			}
 
-			cancel()
-			<-done
+			h.stop()
 		})
 	}
 }
@@ -662,18 +418,15 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 // setting lastDirectAt/migrateCooldown on pathRelay, and reports ok=false.
 func TestActiveMigrateAbortsWhenHedgeFallbackCommitsMidProbe(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-	node := startTestNode(t, key, "tok-hedge-race", func(c net.Conn) {
-		_ = mgr.Serve(c)
-	})
-
 	gate := make(chan struct{})
 	probeSent := make(chan struct{}, 1)
 	var sockNum atomic.Int32
-	newSocket := func() (net.PacketConn, error) {
+	migrateDone := make(chan bool, 2)
+	r, _, ctx := newDirectQUICRunner(t, Config{
+		ActiveMigrateTimeout:  3 * time.Second,
+		ActiveMigrateCooldown: 5 * time.Second,
+		onActiveMigrate:       func(ok bool) { migrateDone <- ok },
+	}, "tok-hedge-race", func() (net.PacketConn, error) {
 		n := sockNum.Add(1)
 		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -683,38 +436,7 @@ func TestActiveMigrateAbortsWhenHedgeFallbackCommitsMidProbe(t *testing.T) {
 			return &gatedPacketConn{PacketConn: pc, gate: gate, onWrite: probeSent}, nil
 		}
 		return pc, nil
-	}
-
-	migrateDone := make(chan bool, 2)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
-	r := newPeerRelayRunner(t, Config{
-		Target:                "x",
-		ActiveMigrateTimeout:  3 * time.Second,
-		ActiveMigrateCooldown: 5 * time.Second,
-		newSocket:             newSocket,
-		onActiveMigrate:       func(ok bool) { migrateDone <- ok },
-	}, tr)
-	r.udpTransport.newSocket = newSocket
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := r.initUDP(ctx, &r.waiter); err != nil {
-		t.Fatalf("initUDP: %v", err)
-	}
-	defer r.shutdownUDP()
-
-	dctx, dcancel := context.WithTimeout(ctx, 3*time.Second)
-	defer dcancel()
-	qconn, err := r.dialQUIC(dctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}, pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-hedge-race", 0), quicConfig(), false)
-	if err != nil {
-		t.Fatalf("dialQUIC: %v", err)
-	}
-	defer qconn.CloseWithError(0, "done")
-	<-qconn.HandshakeComplete()
-
-	qp := &quicPipe{conn: qconn}
-	r.setPathTier(pathDirect)
-	r.setActiveDirect(&winner{kind: "direct", rw: qp, rtt: 10 * time.Millisecond})
+	})
 	r.pathCtrl.initFP("wifi-1")
 
 	cl, _ := loopbackResumeClient(t)

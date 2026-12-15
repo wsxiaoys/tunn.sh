@@ -343,3 +343,199 @@ func TestPathControllerFallbackAndRedialClearStaleDwell(t *testing.T) {
 		t.Fatalf("dwellRemaining after commitRedial(direct) = %s, want 4s", rem)
 	}
 }
+
+// TestB2PortHopVsRoamConcurrency verifies that port-hop outcomes never pollute
+// roam migrateCooldown/lastDirectAt/lastPathActionEpoch, and that migrate
+// success advances udpBoundEpoch only to bindEpoch (never past a concurrent
+// roamEpoch).
+func TestB2PortHopVsRoamConcurrency(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+
+	var pc pathController
+	pc.initFP("wifi-1")
+	pc.setPathTier(pathDirect)
+
+	// Port-hop failure and rejection must NOT activate migrateCooldown or mark
+	// lastPathActionValid.
+	pc.recordMigrateResult(0, 0, true, outcomeProbeFailed, t0, cfg.migrateCooldown)
+	pc.recordMigrateResult(0, 0, true, outcomeRejected, t0.Add(100*time.Millisecond), cfg.migrateCooldown)
+	if pc.inActiveMigrateCooldown(t0.Add(200*time.Millisecond), cfg.migrateCooldown) {
+		t.Fatal("port-hop failure/rejection polluted migrateCooldown")
+	}
+	if !pc.directSince().IsZero() {
+		t.Fatalf("port-hop modified lastDirectAt = %v, want zero", pc.directSince())
+	}
+
+	// Simulate roamEpoch advancing from 1 -> 2 while a port-hop bound at
+	// bindEpoch=1 succeeds: udpBoundEpoch must advance only to 1 (NOT 2),
+	// and migrateCooldown/lastDirectAt must stay untouched.
+	pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "wifi-2", at: t0.Add(1 * time.Second)}, cfg)
+	bindEp := pc.currentRoamEpoch() // 1
+	pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "cell-1", at: t0.Add(2 * time.Second)}, cfg)
+	if pc.currentRoamEpoch() != 2 {
+		t.Fatalf("roamEpoch = %d, want 2", pc.currentRoamEpoch())
+	}
+
+	pc.recordMigrateResult(0, bindEp, true, outcomeSuccess, t0.Add(2500*time.Millisecond), cfg.migrateCooldown)
+	pc.mu.Lock()
+	gotBound := pc.udpBoundEpoch
+	pc.mu.Unlock()
+	if gotBound != 1 {
+		t.Fatalf("udpBoundEpoch after port-hop bound at epoch 1 = %d, want 1 (must not jump to roamEpoch=2)", gotBound)
+	}
+	if pc.inActiveMigrateCooldown(t0.Add(2600*time.Millisecond), cfg.migrateCooldown) {
+		t.Fatal("port-hop success polluted migrateCooldown")
+	}
+
+	// Stale non-port-hop migrate from epoch 1 completing after roamEpoch moved
+	// to 2 must be ignored so it cannot poison epoch 2's cooldown or action state.
+	pc.recordMigrateResult(1, bindEp, false, outcomeSuccess, t0.Add(3*time.Second), cfg.migrateCooldown)
+	if pc.inActiveMigrateCooldown(t0.Add(3100*time.Millisecond), cfg.migrateCooldown) {
+		t.Fatal("stale epoch 1 migrate result poisoned epoch 2 migrateCooldown")
+	}
+
+	// Current-epoch (epoch 2) non-port-hop migrate bound at epoch 1 completing:
+	// udpBoundEpoch stays 1, while cooldown IS set.
+	pc.recordMigrateResult(2, bindEp, false, outcomeSuccess, t0.Add(3*time.Second), cfg.migrateCooldown)
+	pc.mu.Lock()
+	gotBound = pc.udpBoundEpoch
+	pc.mu.Unlock()
+	if gotBound != 1 {
+		t.Fatalf("udpBoundEpoch after roam migrate bound at epoch 1 = %d, want 1", gotBound)
+	}
+	if !pc.inActiveMigrateCooldown(t0.Add(4*time.Second), cfg.migrateCooldown) {
+		t.Fatal("expected migrateCooldown active after non-port-hop migrate success")
+	}
+}
+
+// TestB4EmptyFingerprintOfflineTransition verifies that ev.fp == "" is treated
+// as an offline transition that retires the pool and marks rebindNeeded while
+// suppressing tryMigrate/kickUpgrade/rearmHold/probeNow, and that returning to
+// a non-empty fingerprint triggers normal roam recovery.
+func TestB4EmptyFingerprintOfflineTransition(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+
+	for _, tier := range []pathTier{pathDirect, pathPeerRelay, pathRelay} {
+		var pc pathController
+		pc.initFP("wifi-1")
+		pc.setPathTier(tier)
+		pc.markDirectDegraded(directDegradeInfo{rtt: 500 * time.Millisecond}, t0)
+
+		// Online -> offline ("").
+		decOff := pc.onRoamEvent(roamEvent{
+			source: roamSourceNetmon,
+			kind:   netmon.ReasonIface,
+			fp:     "",
+			at:     t0.Add(time.Second),
+		}, cfg)
+		if !decOff.newEpoch || decOff.epoch != 1 || !decOff.retirePool || !decOff.rebindNeeded {
+			t.Fatalf("tier %s offline transition = %+v, want newEpoch=true epoch=1 retirePool=true rebindNeeded=true", tier, decOff)
+		}
+		if decOff.tryMigrate || decOff.kickUpgrade || decOff.rearmHold || decOff.probeNow {
+			t.Fatalf("tier %s offline transition = %+v, want tryMigrate/kickUpgrade/rearmHold/probeNow all false", tier, decOff)
+		}
+		if _, deg := pc.directDegradedState(); deg {
+			t.Fatalf("tier %s: offline transition did not clear stale directDegraded", tier)
+		}
+
+		// Repeated offline event ("") -> suppressed.
+		decStillOff := pc.onRoamEvent(roamEvent{
+			source: roamSourceProbe,
+			fp:     "",
+			at:     t0.Add(5 * time.Second),
+		}, cfg)
+		if decStillOff.newEpoch || decStillOff.retirePool || decStillOff.rebindNeeded || decStillOff.tryMigrate || decStillOff.kickUpgrade || decStillOff.probeNow {
+			t.Fatalf("tier %s repeated offline = %+v, want all actions suppressed", tier, decStillOff)
+		}
+
+		// Offline ("") -> back online ("cell-1") -> normal roam recovery.
+		decBack := pc.onRoamEvent(roamEvent{
+			source: roamSourceNetmon,
+			kind:   netmon.ReasonIface,
+			fp:     "cell-1",
+			at:     t0.Add(10 * time.Second),
+		}, cfg)
+		if !decBack.newEpoch || decBack.epoch != 2 || !decBack.retirePool || !decBack.probeNow {
+			t.Fatalf("tier %s recovery = %+v, want newEpoch=true epoch=2 retirePool=true probeNow=true", tier, decBack)
+		}
+		if tier == pathDirect && !decBack.tryMigrate {
+			t.Fatalf("tier direct recovery = %+v, want tryMigrate=true", decBack)
+		}
+		if tier != pathDirect && (!decBack.kickUpgrade || !decBack.rebindNeeded) {
+			t.Fatalf("tier %s recovery = %+v, want kickUpgrade=true rebindNeeded=true", tier, decBack)
+		}
+	}
+}
+
+// TestB17RemHoldSetsLastPathActionEpoch verifies that when a newEpoch roam on
+// a non-direct tier is held by remHold > 0 (including rearmHold), pathController
+// records lastPathActionEpoch/Valid so subsequent same-epoch Wake/Probe events
+// do not bypass hold/backoff or re-trigger rebindNeeded/kickUpgrade.
+func TestB17RemHoldSetsLastPathActionEpoch(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+	holdFn := func(streak int) time.Duration {
+		return DefaultUpgradeCooldown // 30s
+	}
+
+	var pc pathController
+	pc.initFP("net-0")
+
+	// Arm a 30s hedge hold (streak 2) on pathRelay.
+	pc.setPathTier(pathDirect)
+	pc.setDirectSince(t0)
+	pc.commitHedgeFallback(&winner{kind: "relay"}, t0.Add(2*time.Second), cfg.upgradeCooldown, holdFn)
+	pc.setPathTier(pathDirect)
+	pc.setDirectSince(t0.Add(2 * time.Second))
+	_, hold := pc.commitHedgeFallback(&winner{kind: "relay"}, t0.Add(4*time.Second), cfg.upgradeCooldown, holdFn)
+	if hold != 30*time.Second {
+		t.Fatalf("hedge hold = %s, want 30s", hold)
+	}
+
+	// Roam at +10s: remHold decays to 15s (rearmHold=true, kickUpgrade=false).
+	decRoam := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonIface,
+		fp:     "net-1",
+		at:     t0.Add(14 * time.Second),
+	}, cfg)
+	if !decRoam.newEpoch || decRoam.kickUpgrade || !decRoam.rearmHold {
+		t.Fatalf("decRoam = %+v, want newEpoch=true kickUpgrade=false rearmHold=true", decRoam)
+	}
+
+	// Same-epoch Wake 1s later while remHold > 0: must NOT set rebindNeeded or kickUpgrade.
+	decWake1 := pc.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonWake,
+		fp:     "net-1",
+		at:     t0.Add(15 * time.Second),
+	}, cfg)
+	if decWake1.rebindNeeded || decWake1.kickUpgrade || !decWake1.probeNow {
+		t.Fatalf("decWake1 (during hold) = %+v, want rebindNeeded=false kickUpgrade=false probeNow=true", decWake1)
+	}
+
+	// Same-epoch Probe after the 15s hold expires: STILL must NOT re-trigger
+	// rebindNeeded/kickUpgrade in the same epoch.
+	decWake2 := pc.onRoamEvent(roamEvent{
+		source: roamSourceProbe,
+		fp:     "net-1",
+		at:     t0.Add(35 * time.Second),
+	}, cfg)
+	if decWake2.rebindNeeded || decWake2.kickUpgrade || !decWake2.probeNow {
+		t.Fatalf("decWake2 (after hold) = %+v, want rebindNeeded=false kickUpgrade=false probeNow=true", decWake2)
+	}
+}

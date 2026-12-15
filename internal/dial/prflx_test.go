@@ -72,13 +72,28 @@ func sendPingAndWaitPong(t *testing.T, sim *nodeSim, target *net.UDPAddr, token 
 	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
 	for i := 0; i < 5; i++ {
 		if _, err := sim.tr.WriteTo(pkt, target); err != nil {
-			// Best-effort stimulus: this helper is also called from a test
-			// goroutine that may outlive the test body, so a send onto a
-			// closing socket must stop, not FailNow (which panics when it
-			// fires after the test has completed).
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// sendPingUntilCancel sends periodic PunchPing probes until ctx is canceled
+// (stopping on socket close), mirroring a real node's periodic punch
+// retransmits so heavy -race parallel load cannot miss a short fixed burst.
+func sendPingUntilCancel(ctx context.Context, sim *nodeSim, target *net.UDPAddr, token string) {
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := sim.tr.WriteTo(pkt, target); err != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -128,10 +143,7 @@ func TestRaceModePrflxAndPunchPong(t *testing.T) {
 	// Send PunchPing from a separate probe observer? No, node.sim's own socket
 	// is the QUIC server, so sending PunchPing from node.sim.tr advertises
 	// node.sim's real port as the prflx source address.
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		sendPingAndWaitPong(t, node.sim, pingTarget, tok)
-	}()
+	go sendPingUntilCancel(ctx, node.sim, pingTarget, tok)
 
 	w, err := r.raceMode(ctx, p, false, false, false)
 	if err != nil {
@@ -276,10 +288,7 @@ func TestRelayFirstRacePrflxWithoutWan(t *testing.T) {
 
 	callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
 	pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		sendPingAndWaitPong(t, node.sim, pingTarget, tok)
-	}()
+	go sendPingUntilCancel(ctx, node.sim, pingTarget, tok)
 
 	w, carry, err := r.relayFirstRace(ctx, p)
 	if err != nil {

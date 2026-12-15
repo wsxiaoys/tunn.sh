@@ -2,7 +2,6 @@ package resume
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"net"
@@ -384,22 +383,29 @@ func TestInbufReleasesOversizedBackingArray(t *testing.T) {
 // reports "down", and the reattach reports "up" again.
 func TestVirtualConnOnTransport(t *testing.T) {
 	t.Parallel()
-	h, _, vc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+		h.start(h.dial, ClientDefaults())
+		h.confirmOpen()
 
-	events := make(chan bool, 16)
-	vc.OnTransport(func(up bool) { events <- up })
+		vc := h.sc.(*VirtualConn)
+		events := make(chan bool, 16)
+		vc.OnTransport(func(up bool) { events <- up })
 
-	if got := nextTransportEvent(t, events); !got {
-		t.Fatalf("registration event = %v, want true (a live transport is reported at once)", got)
-	}
+		if got := nextTransportEvent(t, events); !got {
+			t.Fatalf("registration event = %v, want true (a live transport is reported at once)", got)
+		}
 
-	h.cut()
-	if got := nextTransportEvent(t, events); got {
-		t.Fatalf("event after cut = %v, want false (detached)", got)
-	}
-	if got := nextTransportEvent(t, events); !got {
-		t.Fatalf("event after reattach = %v, want true (back up)", got)
-	}
+		h.cut()
+		if got := nextTransportEvent(t, events); got {
+			t.Fatalf("event after cut = %v, want false (detached)", got)
+		}
+		if got := nextTransportEvent(t, events); !got {
+			t.Fatalf("event after reattach = %v, want true (back up)", got)
+		}
+		vc.OnTransport(nil)
+		h.close()
+	})
 }
 
 // TestOnTransportSerializedOrderingAndUnregisterFence proves onConnMu
@@ -603,80 +609,69 @@ func TestOnTransportSerializedOrderingAndUnregisterFence(t *testing.T) {
 // once the session reattaches.
 func TestClientLastDropErr(t *testing.T) {
 	t.Parallel()
-	m := NewManager(ServerDefaults())
-	defer m.Close()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
 
-	c1, s1 := net.Pipe()
-	c2, s2 := net.Pipe()
-	go func() { _ = m.Serve(s1) }()
+		c1, s1 := net.Pipe()
+		c2, s2 := net.Pipe()
+		h.track(c1, s1, c2, s2)
 
-	var (
-		cl          *Client
-		dialNum     atomic.Int32
-		redialErrCh = make(chan error, 1)
-		reattached  = make(chan struct{})
-	)
-	var err error
-	cl, err = NewClient(func() (net.Conn, error) {
-		n := dialNum.Add(1)
-		if n == 1 {
-			return c1, nil
+		var (
+			dialNum     atomic.Int32
+			redialErrCh = make(chan error, 1)
+			reattached  = make(chan struct{})
+		)
+		h.start(func() (net.Conn, error) {
+			switch dialNum.Add(1) {
+			case 1:
+				h.serve(s1)
+				return c1, nil
+			case 2:
+				redialErrCh <- h.cl.LastDropErr()
+				h.serve(s2)
+				return c2, nil
+			default:
+				return nil, errors.New("unexpected third dial")
+			}
+		}, ClientDefaults())
+		h.confirmOpen()
+
+		if got := h.cl.LastDropErr(); got != nil {
+			t.Fatalf("initial LastDropErr() = %v, want nil", got)
 		}
-		if n == 2 {
-			redialErrCh <- cl.LastDropErr()
-			go func() { _ = m.Serve(s2) }()
-			return c2, nil
+
+		var sawUpAfterDrop atomic.Bool
+		h.cl.OnTransport(func(up bool) {
+			if up && dialNum.Load() >= 2 && sawUpAfterDrop.CompareAndSwap(false, true) {
+				close(reattached)
+			}
+		})
+
+		// Sever the first transport; the second dial must observe the drop reason.
+		_ = s1.Close()
+
+		select {
+		case dropErr := <-redialErrCh:
+			if dropErr == nil {
+				t.Fatal("LastDropErr() during redial = nil, want non-nil drop reason")
+			}
+			if !errors.Is(dropErr, io.EOF) && !errors.Is(dropErr, io.ErrClosedPipe) {
+				t.Fatalf("LastDropErr() = %v, want EOF or ErrClosedPipe", dropErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for redial after transport drop")
 		}
-		return nil, errors.New("unexpected third dial")
-	}, ClientDefaults())
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = cl.Run(ctx) }()
-
-	select {
-	case <-cl.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("client never became ready")
-	}
-
-	if got := cl.LastDropErr(); got != nil {
-		t.Fatalf("initial LastDropErr() = %v, want nil", got)
-	}
-
-	var sawUpAfterDrop atomic.Bool
-	cl.OnTransport(func(up bool) {
-		if up && dialNum.Load() >= 2 && sawUpAfterDrop.CompareAndSwap(false, true) {
-			close(reattached)
+		select {
+		case <-reattached:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for reattach")
 		}
+
+		if got := h.cl.LastDropErr(); got != nil {
+			t.Fatalf("LastDropErr() after reattach = %v, want nil", got)
+		}
+		h.cl.OnTransport(nil)
+		h.close()
 	})
-	defer cl.OnTransport(nil)
-
-	// Sever the first transport; the second dial must observe the drop reason.
-	_ = s1.Close()
-
-	select {
-	case dropErr := <-redialErrCh:
-		if dropErr == nil {
-			t.Fatal("LastDropErr() during redial = nil, want non-nil drop reason")
-		}
-		if !errors.Is(dropErr, io.EOF) && !errors.Is(dropErr, io.ErrClosedPipe) {
-			t.Fatalf("LastDropErr() = %v, want EOF or ErrClosedPipe", dropErr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for redial after transport drop")
-	}
-
-	select {
-	case <-reattached:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for reattach")
-	}
-
-	if got := cl.LastDropErr(); got != nil {
-		t.Fatalf("LastDropErr() after reattach = %v, want nil", got)
-	}
 }

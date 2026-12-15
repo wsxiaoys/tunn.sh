@@ -229,128 +229,88 @@ func TestRelayFirstAndPeerRelaySkipUnreachableIPv6(t *testing.T) {
 	})
 }
 
-// TestCanRouteCandidateSkipsULAWithoutLocalULA verifies that when the local
-// host has global unicast IPv6 (e.g. cellular/WiFi) but no local ULA (fc00::/7),
-// remote ULA candidates are skipped while global IPv6 and IPv4 candidates are
-// still routed.
-func TestCanRouteCandidateSkipsULAWithoutLocalULA(t *testing.T) {
+// TestCanRouteCandidateIPv6PlatformInterfaces verifies canRouteCandidate's
+// platform-interface checks: ULA requires a local ULA on the same subnet, and
+// public unicast IPv6 requires public IPv6 on the default interface.
+func TestCanRouteCandidateIPv6PlatformInterfaces(t *testing.T) {
 	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
 
-	// Local host has IPv4 + global IPv6, but NO ULA.
-	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+	cases := []struct {
+		name   string
+		ifaces []netiface.PlatformInterface
+		checks []struct {
+			host string
+			want bool
+		}
+	}{
 		{
-			Name:      "en0",
-			IsDefault: true,
-			IsUp:      true,
-			Addrs: []netip.Prefix{
-				netip.MustParsePrefix("192.168.1.20/24"),
-				netip.MustParsePrefix("2001:db8::20/64"),
+			name: "global-v6-without-local-ULA",
+			ifaces: []netiface.PlatformInterface{{
+				Name: "en0", IsDefault: true, IsUp: true,
+				Addrs: []netip.Prefix{
+					netip.MustParsePrefix("192.168.1.20/24"),
+					netip.MustParsePrefix("2001:db8::20/64"),
+				},
+			}},
+			checks: []struct {
+				host string
+				want bool
+			}{
+				{"2001:db8::99", true},
+				{"fd00:db8::1", false},
+				{"fc00::1", false},
 			},
 		},
-	})
+		{
+			name: "local-ULA-admits-same-subnet-skips-foreign",
+			ifaces: []netiface.PlatformInterface{{
+				Name: "en0", IsDefault: true, IsUp: true,
+				Addrs: []netip.Prefix{
+					netip.MustParsePrefix("192.168.1.20/24"),
+					netip.MustParsePrefix("2001:db8::20/64"),
+					netip.MustParsePrefix("fd00:1::20/64"),
+				},
+			}},
+			checks: []struct {
+				host string
+				want bool
+			}{
+				{"fd00:1::99", true},
+				{"fd00:2::1", false},
+			},
+		},
+		{
+			name: "public-v6-only-on-non-default-interface-filtered",
+			ifaces: []netiface.PlatformInterface{
+				{
+					Name: "en0", IsDefault: true, IsUp: true,
+					Addrs: []netip.Prefix{netip.MustParsePrefix("192.168.1.20/24")},
+				},
+				{
+					Name: "en1", IsDefault: false, IsUp: true,
+					Addrs: []netip.Prefix{netip.MustParsePrefix("2001:db8::20/64")},
+				},
+			},
+			checks: []struct {
+				host string
+				want bool
+			}{
+				{"2001:db8::99", false},
+			},
+		},
+	}
 
 	var u udpTransport
-	if !u.canRouteCandidate(proto.Candidate{Type: "host", Host: "2001:db8::99", Port: 4433}) {
-		t.Error("expected global IPv6 candidate to be routable")
-	}
-	if u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:db8::1", Port: 4433}) {
-		t.Error("expected remote ULA candidate to be skipped when local host has no ULA")
-	}
-	if u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fc00::1", Port: 4433}) {
-		t.Error("expected remote fc00::/7 ULA candidate to be skipped when local host has no ULA")
-	}
-
-	// Once the local host gains a ULA address covering the candidate's subnet,
-	// that remote ULA candidate becomes routable.
-	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
-		{
-			Name:      "en0",
-			IsDefault: true,
-			IsUp:      true,
-			Addrs: []netip.Prefix{
-				netip.MustParsePrefix("192.168.1.20/24"),
-				netip.MustParsePrefix("2001:db8::20/64"),
-				netip.MustParsePrefix("fd00:db8::20/64"),
-			},
-		},
-	})
-	if !u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:db8::1", Port: 4433}) {
-		t.Error("expected remote ULA candidate to be routable when local host has a ULA")
-	}
-}
-
-// TestCanRouteCandidateULAUsesSameSubnet verifies that a ULA candidate is only
-// admitted when it falls within a subnet the local host is actually on, and a
-// ULA candidate on a foreign subnet is filtered even when the host has another ULA.
-func TestCanRouteCandidateULAUsesSameSubnet(t *testing.T) {
-	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
-
-	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
-		{
-			Name:      "en0",
-			IsDefault: true,
-			IsUp:      true,
-			Addrs: []netip.Prefix{
-				netip.MustParsePrefix("192.168.1.20/24"),
-				netip.MustParsePrefix("fd00:1::20/64"),
-			},
-		},
-	})
-
-	var u udpTransport
-	if u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:2::1", Port: 4433}) {
-		t.Error("expected ULA candidate on foreign subnet fd00:2::1 to be filtered")
-	}
-	if !u.canRouteCandidate(proto.Candidate{Type: "host", Host: "fd00:1::99", Port: 4433}) {
-		t.Error("expected ULA candidate on local subnet fd00:1::99 to be admitted")
-	}
-}
-
-// TestCanRouteCandidatePublicIPv6RequiresDefaultRoute verifies that a public
-// unicast IPv6 candidate is filtered when the default interface carries only
-// IPv4 and only a non-default interface has public IPv6, and is admitted once
-// the default interface carries public IPv6.
-func TestCanRouteCandidatePublicIPv6RequiresDefaultRoute(t *testing.T) {
-	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
-
-	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
-		{
-			Name:      "en0",
-			IsDefault: true,
-			IsUp:      true,
-			Addrs: []netip.Prefix{
-				netip.MustParsePrefix("192.168.1.20/24"),
-			},
-		},
-		{
-			Name:      "en1",
-			IsDefault: false,
-			IsUp:      true,
-			Addrs: []netip.Prefix{
-				netip.MustParsePrefix("2001:db8::20/64"),
-			},
-		},
-	})
-
-	var u udpTransport
-	cand := proto.Candidate{Type: "host", Host: "2001:db8::99", Port: 4433}
-	if u.canRouteCandidate(cand) {
-		t.Error("expected public IPv6 candidate to be filtered when default interface is IPv4-only")
-	}
-
-	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
-		{
-			Name:      "en0",
-			IsDefault: true,
-			IsUp:      true,
-			Addrs: []netip.Prefix{
-				netip.MustParsePrefix("192.168.1.20/24"),
-				netip.MustParsePrefix("2001:db8::20/64"),
-			},
-		},
-	})
-	if !u.canRouteCandidate(cand) {
-		t.Error("expected public IPv6 candidate to be admitted when default interface carries public IPv6")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			netiface.SetPlatformInterfaces(tc.ifaces)
+			for _, chk := range tc.checks {
+				got := u.canRouteCandidate(proto.Candidate{Type: "host", Host: chk.host, Port: 4433})
+				if got != chk.want {
+					t.Errorf("canRouteCandidate(%s) = %v, want %v", chk.host, got, chk.want)
+				}
+			}
+		})
 	}
 }
 
@@ -421,158 +381,209 @@ func newRecordingTestPinger(t *testing.T, tr RelayTransport, hasPublicV6, hasLoc
 func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 	t.Parallel()
 
-	t.Run("routeLAN_only_ULA_skipped", func(t *testing.T) {
-		t.Parallel()
-		tr := &fakePingTransport{}
-		p, rec := newRecordingTestPinger(t, tr, false, false, nil)
-		info := proto.ResolveInfo{
-			HostKey:    tr.hostKey,
-			Candidates: []proto.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 4433}},
-		}
-		a := p.routeLAN(context.Background(), info)
-		if a.live != nil {
-			_ = a.live.close()
-			t.Fatal("routeLAN connected to unroutable ULA")
-		}
-		if a.res.Status != StatusSkipped || a.res.Detail != "no host candidates" {
-			t.Fatalf("routeLAN = %+v; want skipped (no host candidates)", a.res)
-		}
-		if tr.punchCalls.Load() != 0 {
-			t.Fatalf("expected 0 punch calls, got %d", tr.punchCalls.Load())
-		}
-		if got := rec.seen(); len(got) != 0 {
-			t.Fatalf("expected no dialed addresses, got %v", got)
-		}
-	})
+	// Fast-skip / fail-fast cases where no UDP packet should be sent at all.
+	noDialCases := []struct {
+		name           string
+		tr             func(t *testing.T) *fakePingTransport
+		run            func(p *pinger, tr *fakePingTransport) routeAttempt
+		wantStatus     string
+		wantDetail     string
+		wantZeroPunch  bool
+	}{
+		{
+			name: "routeLAN_only_ULA_skipped",
+			tr:   func(*testing.T) *fakePingTransport { return &fakePingTransport{} },
+			run: func(p *pinger, tr *fakePingTransport) routeAttempt {
+				return p.routeLAN(context.Background(), proto.ResolveInfo{
+					HostKey:    tr.hostKey,
+					Candidates: []proto.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 4433}},
+				})
+			},
+			wantStatus:    StatusSkipped,
+			wantDetail:    "no host candidates",
+			wantZeroPunch: true,
+		},
+		{
+			name: "routeLAN_classic_fallback_only_ULA_skipped",
+			tr: func(*testing.T) *fakePingTransport {
+				return &fakePingTransport{punchCands: []proto.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 4433}}}
+			},
+			run: func(p *pinger, _ *fakePingTransport) routeAttempt {
+				return p.routeLAN(context.Background(), proto.ResolveInfo{})
+			},
+			wantStatus: StatusSkipped,
+			wantDetail: "no host candidates",
+		},
+		{
+			name: "routeWAN_no_caller_srflx_skips_unroutable_global_v6",
+			tr: func(*testing.T) *fakePingTransport {
+				return &fakePingTransport{punchCands: []proto.Candidate{
+					{Type: "srflx", Host: "198.51.100.1", Port: 4433},
+					{Type: "host", Host: "2001:db8::1", Port: 4433},
+					{Type: "srflx", Host: "2001:db8::2", Port: 4433},
+				}}
+			},
+			run: func(p *pinger, tr *fakePingTransport) routeAttempt {
+				return p.routeWAN(context.Background(), nil, stun.NATUnknown, proto.ResolveInfo{
+					NAT: stun.NATCone, HostKey: tr.hostKey, Candidates: tr.punchCands,
+				})
+			},
+			wantStatus:    StatusSkipped,
+			wantDetail:    "no caller srflx",
+			wantZeroPunch: true,
+		},
+		{
+			name: "routeWAN_symmetric_node_skips_unroutable_global_v6",
+			tr: func(*testing.T) *fakePingTransport {
+				return &fakePingTransport{punchCands: []proto.Candidate{
+					{Type: "srflx", Host: "198.51.100.1", Port: 4433},
+					{Type: "host", Host: "2001:db8::1", Port: 4433},
+				}}
+			},
+			run: func(p *pinger, tr *fakePingTransport) routeAttempt {
+				return p.routeWAN(context.Background(), nil, stun.NATUnknown, proto.ResolveInfo{
+					NAT: stun.NATSymmetric, HostKey: tr.hostKey, Candidates: tr.punchCands,
+				})
+			},
+			wantStatus: StatusSkipped,
+			wantDetail: "node symmetric NAT",
+		},
+		{
+			name: "routePeer_only_unroutable_v6_fails_fast",
+			tr: func(t *testing.T) *fakePingTransport {
+				return &fakePingTransport{relays: proto.RelayResp{
+					OK: true,
+					Relays: []proto.RelayOffer{{
+						Name: "r-v6-only", VNI: 78, Token: "bind-tok",
+						TargetHostKey: testHostKeyLine(t), PunchToken: "punch-tok",
+						Candidates: []proto.Candidate{
+							{Type: "host", Host: "fd00:db8::1", Port: 4433},
+							{Type: "host", Host: "2001:db8::1", Port: 4433},
+						},
+					}},
+				}}
+			},
+			run: func(p *pinger, _ *fakePingTransport) routeAttempt {
+				return p.routePeer(context.Background(), nil)
+			},
+			wantStatus: StatusFailed,
+		},
+	}
 
-	t.Run("routeLAN_classic_fallback_only_ULA_skipped", func(t *testing.T) {
-		t.Parallel()
-		tr := &fakePingTransport{
-			punchCands: []proto.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 4433}},
-		}
-		p, rec := newRecordingTestPinger(t, tr, false, false, nil)
-		a := p.routeLAN(context.Background(), proto.ResolveInfo{})
-		if a.live != nil {
-			_ = a.live.close()
-			t.Fatal("routeLAN connected to unroutable ULA")
-		}
-		if a.res.Status != StatusSkipped || a.res.Detail != "no host candidates" {
-			t.Fatalf("routeLAN = %+v; want skipped (no host candidates)", a.res)
-		}
-		if got := rec.seen(); len(got) != 0 {
-			t.Fatalf("expected no dialed addresses, got %v", got)
-		}
-	})
-
-	t.Run("routeLAN_mixed_ULA_and_IPv4_dials_only_IPv4", func(t *testing.T) {
-		t.Parallel()
-		node, _ := diagNodeKey(t, "")
-		cands := []proto.Candidate{
-			{Type: "host", Host: "fd00:db8::1", Port: 4433},
-			{Type: "host", Host: "127.0.0.1", Port: node.port},
-		}
-		tr := &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}
-		p, rec := newRecordingTestPinger(t, tr, false, false, nil)
-
-		a := p.routeLAN(context.Background(), proto.ResolveInfo{HostKey: node.hostKeyLine, Candidates: cands})
-		if a.live == nil {
-			t.Fatalf("routeLAN = %+v; want connected IPv4 session", a.res)
-		}
-		got := p.measure(a)
-		if got.Status != StatusOK || got.Count != 1 {
-			t.Fatalf("measure(direct-lan) = %+v; want status=%s count=1", got, StatusOK)
-		}
-		seen := rec.seen()
-		if !seen["127.0.0.1"] {
-			t.Errorf("expected 127.0.0.1 to be dialed, got %v", seen)
-		}
-		if seen["fd00:db8::1"] {
-			t.Errorf("expected unroutable ULA fd00:db8::1 to be skipped, got %v", seen)
-		}
-	})
-
-	t.Run("routeWAN_no_caller_srflx_skips_unroutable_global_v6", func(t *testing.T) {
-		t.Parallel()
-		cands := []proto.Candidate{
-			{Type: "srflx", Host: "198.51.100.1", Port: 4433},
-			{Type: "host", Host: "2001:db8::1", Port: 4433},
-			{Type: "srflx", Host: "2001:db8::2", Port: 4433},
-		}
-		tr := &fakePingTransport{punchCands: cands}
-		p, rec := newRecordingTestPinger(t, tr, false, false, nil)
-		info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: tr.hostKey, Candidates: cands}
-
-		a := p.routeWAN(context.Background(), nil, stun.NATUnknown, info)
-		if a.live != nil {
-			_ = a.live.close()
-			t.Fatal("routeWAN connected unexpectedly")
-		}
-		if a.res.Status != StatusSkipped || a.res.Detail != "no caller srflx" {
-			t.Fatalf("routeWAN = %+v; want skipped (no caller srflx)", a.res)
-		}
-		if tr.punchCalls.Load() != 0 {
-			t.Fatalf("expected 0 punch calls, got %d", tr.punchCalls.Load())
-		}
-		if got := rec.seen(); len(got) != 0 {
-			t.Fatalf("expected no dialed addresses, got %v", got)
-		}
-	})
-
-	t.Run("routeWAN_symmetric_node_skips_unroutable_global_v6", func(t *testing.T) {
-		t.Parallel()
-		cands := []proto.Candidate{
-			{Type: "srflx", Host: "198.51.100.1", Port: 4433},
-			{Type: "host", Host: "2001:db8::1", Port: 4433},
-		}
-		tr := &fakePingTransport{punchCands: cands}
-		p, rec := newRecordingTestPinger(t, tr, false, false, nil)
-		info := proto.ResolveInfo{NAT: stun.NATSymmetric, HostKey: tr.hostKey, Candidates: cands}
-
-		a := p.routeWAN(context.Background(), nil, stun.NATUnknown, info)
-		if a.live != nil {
-			_ = a.live.close()
-			t.Fatal("routeWAN connected unexpectedly")
-		}
-		if a.res.Status != StatusSkipped || a.res.Detail != "node symmetric NAT" {
-			t.Fatalf("routeWAN = %+v; want skipped (node symmetric NAT)", a.res)
-		}
-		if got := rec.seen(); len(got) != 0 {
-			t.Fatalf("expected no dialed addresses, got %v", got)
-		}
-	})
-
-	t.Run("routeWAN_ipv4_punch_usable_dials_only_ipv4_srflx", func(t *testing.T) {
-		t.Parallel()
-		node, _ := diagNodeKey(t, "")
-		cands := []proto.Candidate{
-			{Type: "srflx", Host: "127.0.0.1", Port: node.port},
-			{Type: "host", Host: "2001:db8::1", Port: 4433},
-			{Type: "srflx", Host: "2001:db8::2", Port: 4433},
-		}
-		tr := &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}
-		p, rec := newRecordingTestPinger(t, tr, false, false, nil)
-		callerSrflx := &proto.Candidate{Type: "srflx", Host: "198.51.100.99", Port: 50000}
-
-		a := p.routeWAN(context.Background(), callerSrflx, stun.NATCone, proto.ResolveInfo{
-			NAT:        stun.NATCone,
-			HostKey:    node.hostKeyLine,
-			Candidates: cands,
+	for _, tc := range noDialCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr := tc.tr(t)
+			p, rec := newRecordingTestPinger(t, tr, false, false, nil)
+			a := tc.run(p, tr)
+			if a.live != nil {
+				_ = a.live.close()
+				t.Fatalf("%s connected unexpectedly", tc.name)
+			}
+			if a.res.Status != tc.wantStatus || (tc.wantDetail != "" && a.res.Detail != tc.wantDetail) {
+				t.Fatalf("%s = %+v; want status=%s detail=%q", tc.name, a.res, tc.wantStatus, tc.wantDetail)
+			}
+			if tc.wantZeroPunch && tr.punchCalls.Load() != 0 {
+				t.Fatalf("expected 0 punch calls, got %d", tr.punchCalls.Load())
+			}
+			if got := rec.seen(); len(got) != 0 {
+				t.Fatalf("expected no dialed addresses, got %v", got)
+			}
 		})
-		if a.live == nil {
-			t.Fatalf("routeWAN = %+v; want connected IPv4 session", a.res)
-		}
-		got := p.measure(a)
-		if got.Status != StatusOK || got.Count != 1 {
-			t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
-		}
-		seen := rec.seen()
-		if !seen["127.0.0.1"] {
-			t.Errorf("expected 127.0.0.1 to be dialed, got %v", seen)
-		}
-		if seen["2001:db8::1"] || seen["2001:db8::2"] {
-			t.Errorf("expected unroutable global IPv6 candidates to be skipped, got %v", seen)
-		}
-	})
+	}
+
+	// Mixed IPv4 + unroutable IPv6 cases that must connect on IPv4 only.
+	ipv4OnlyCases := []struct {
+		name      string
+		setup     func(t *testing.T) (*fakePingTransport, func(p *pinger) routeAttempt)
+		wantSkips []string
+	}{
+		{
+			name: "routeLAN_mixed_ULA_and_IPv4_dials_only_IPv4",
+			setup: func(t *testing.T) (*fakePingTransport, func(p *pinger) routeAttempt) {
+				node, _ := diagNodeKey(t, "")
+				cands := []proto.Candidate{
+					{Type: "host", Host: "fd00:db8::1", Port: 4433},
+					{Type: "host", Host: "127.0.0.1", Port: node.port},
+				}
+				return &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}, func(p *pinger) routeAttempt {
+					return p.routeLAN(context.Background(), proto.ResolveInfo{HostKey: node.hostKeyLine, Candidates: cands})
+				}
+			},
+			wantSkips: []string{"fd00:db8::1"},
+		},
+		{
+			name: "routeWAN_ipv4_punch_usable_dials_only_ipv4_srflx",
+			setup: func(t *testing.T) (*fakePingTransport, func(p *pinger) routeAttempt) {
+				node, _ := diagNodeKey(t, "")
+				cands := []proto.Candidate{
+					{Type: "srflx", Host: "127.0.0.1", Port: node.port},
+					{Type: "host", Host: "2001:db8::1", Port: 4433},
+					{Type: "srflx", Host: "2001:db8::2", Port: 4433},
+				}
+				callerSrflx := &proto.Candidate{Type: "srflx", Host: "198.51.100.99", Port: 50000}
+				return &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}, func(p *pinger) routeAttempt {
+					return p.routeWAN(context.Background(), callerSrflx, stun.NATCone, proto.ResolveInfo{
+						NAT: stun.NATCone, HostKey: node.hostKeyLine, Candidates: cands,
+					})
+				}
+			},
+			wantSkips: []string{"2001:db8::1", "2001:db8::2"},
+		},
+		{
+			name: "routePeer_skips_unroutable_v6_keeps_ipv4",
+			setup: func(t *testing.T) (*fakePingTransport, func(p *pinger) routeAttempt) {
+				key := testHostKey(t)
+				sshPub, err := ssh.NewPublicKey(key.Public())
+				if err != nil {
+					t.Fatal(err)
+				}
+				hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+				relayPort := startFakeGeneveRelay(t, key, false, func(st *quic.Stream, _ *quic.Conn) {
+					_ = diag.Serve(st)
+				})
+				off := proto.RelayOffer{
+					Name: "r1", VNI: 77, Token: "bind-tok",
+					TargetHostKey: hostKeyLine, PunchToken: "punch-tok",
+					Candidates: []proto.Candidate{
+						{Type: "host", Host: "fd00:db8::1", Port: 4433},
+						{Type: "host", Host: "2001:db8::1", Port: 4433},
+						{Type: "srflx", Host: "2001:db8::2", Port: 4433},
+						{Type: "host", Host: "127.0.0.1", Port: relayPort},
+					},
+				}
+				return &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}, func(p *pinger) routeAttempt {
+					return p.routePeer(context.Background(), nil)
+				}
+			},
+			wantSkips: []string{"fd00:db8::1", "2001:db8::1", "2001:db8::2"},
+		},
+	}
+
+	for _, tc := range ipv4OnlyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr, run := tc.setup(t)
+			p, rec := newRecordingTestPinger(t, tr, false, false, nil)
+			a := run(p)
+			if a.live == nil {
+				t.Fatalf("%s = %+v; want connected IPv4 session", tc.name, a.res)
+			}
+			got := p.measure(a)
+			if got.Status != StatusOK || got.Count != 1 {
+				t.Fatalf("measure = %+v; want status=%s count=1", got, StatusOK)
+			}
+			seen := rec.seen()
+			if !seen["127.0.0.1"] {
+				t.Errorf("expected 127.0.0.1 to be dialed, got %v", seen)
+			}
+			for _, h := range tc.wantSkips {
+				if seen[h] {
+					t.Errorf("expected unroutable IPv6 %s to be skipped, got %v", h, seen)
+				}
+			}
+		})
+	}
 
 	t.Run("routeWAN_with_public_v6_dials_global_v6", func(t *testing.T) {
 		t.Parallel()
@@ -599,81 +610,6 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 		}
 		if seen["198.51.100.1"] {
 			t.Errorf("expected IPv4 srflx 198.51.100.1 not to be dialed without caller srflx, got %v", seen)
-		}
-	})
-
-	t.Run("routePeer_skips_unroutable_v6_keeps_ipv4", func(t *testing.T) {
-		t.Parallel()
-		key := testHostKey(t)
-		sshPub, err := ssh.NewPublicKey(key.Public())
-		if err != nil {
-			t.Fatal(err)
-		}
-		hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
-		relayPort := startFakeGeneveRelay(t, key, false, func(st *quic.Stream, _ *quic.Conn) {
-			_ = diag.Serve(st)
-		})
-		off := proto.RelayOffer{
-			Name:          "r1",
-			VNI:           77,
-			Token:         "bind-tok",
-			TargetHostKey: hostKeyLine,
-			PunchToken:    "punch-tok",
-			Candidates: []proto.Candidate{
-				{Type: "host", Host: "fd00:db8::1", Port: 4433},
-				{Type: "host", Host: "2001:db8::1", Port: 4433},
-				{Type: "srflx", Host: "2001:db8::2", Port: 4433},
-				{Type: "host", Host: "127.0.0.1", Port: relayPort},
-			},
-		}
-		tr := &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
-		p, rec := newRecordingTestPinger(t, tr, false, false, nil)
-
-		a := p.routePeer(context.Background(), nil)
-		if a.live == nil {
-			t.Fatalf("routePeer = %+v; want connected IPv4 peer-relay session", a.res)
-		}
-		got := p.measure(a)
-		if got.Status != StatusOK || got.Count != 1 {
-			t.Fatalf("measure(peer-relay) = %+v; want status=%s count=1", got, StatusOK)
-		}
-		seen := rec.seen()
-		if !seen["127.0.0.1"] {
-			t.Errorf("expected 127.0.0.1 to be dialed, got %v", seen)
-		}
-		for _, h := range []string{"fd00:db8::1", "2001:db8::1", "2001:db8::2"} {
-			if seen[h] {
-				t.Errorf("expected unroutable IPv6 %s to be skipped, got %v", h, seen)
-			}
-		}
-	})
-
-	t.Run("routePeer_only_unroutable_v6_fails_fast", func(t *testing.T) {
-		t.Parallel()
-		off := proto.RelayOffer{
-			Name:          "r-v6-only",
-			VNI:           78,
-			Token:         "bind-tok",
-			TargetHostKey: testHostKeyLine(t),
-			PunchToken:    "punch-tok",
-			Candidates: []proto.Candidate{
-				{Type: "host", Host: "fd00:db8::1", Port: 4433},
-				{Type: "host", Host: "2001:db8::1", Port: 4433},
-			},
-		}
-		tr := &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
-		p, rec := newRecordingTestPinger(t, tr, false, false, nil)
-
-		a := p.routePeer(context.Background(), nil)
-		if a.live != nil {
-			_ = a.live.close()
-			t.Fatal("routePeer connected to unroutable IPv6")
-		}
-		if a.res.Status != StatusFailed {
-			t.Fatalf("routePeer = %+v; want status=%s", a.res, StatusFailed)
-		}
-		if got := rec.seen(); len(got) != 0 {
-			t.Fatalf("expected no dialed addresses, got %v", got)
 		}
 	})
 
