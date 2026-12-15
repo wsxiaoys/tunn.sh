@@ -383,12 +383,12 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 
 	// Fast-skip / fail-fast cases where no UDP packet should be sent at all.
 	noDialCases := []struct {
-		name           string
-		tr             func(t *testing.T) *fakePingTransport
-		run            func(p *pinger, tr *fakePingTransport) routeAttempt
-		wantStatus     string
-		wantDetail     string
-		wantZeroPunch  bool
+		name          string
+		tr            func(t *testing.T) *fakePingTransport
+		run           func(p *pinger, tr *fakePingTransport) routeAttempt
+		wantStatus    string
+		wantDetail    string
+		wantZeroPunch bool
 	}{
 		{
 			name: "routeLAN_only_ULA_skipped",
