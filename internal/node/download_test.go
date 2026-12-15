@@ -21,6 +21,7 @@ import (
 	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/selfupdate"
 )
 
 // stageDownload writes a payload and a stand-in `ssh` that cats it to stdout,
@@ -68,6 +69,9 @@ func assertNoTempLeft(t *testing.T, dir string) {
 // rejected before the rename, leaving the existing $cache/tunn untouched. A
 // working binary passes.
 func TestDownloadSelfPreflight(t *testing.T) {
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ""
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
 	// Keep sequential: selfupdate.Download writes and directly execs a fresh
 	// temp binary, which can hit Linux ETXTBSY (golang/go#22315) if a sibling
 	// parallel test forks concurrently while the file is open for writing.
@@ -107,6 +111,10 @@ func TestDownloadSelfPreflight(t *testing.T) {
 // TestDownloadSelfPassesFallbackProxyCommand verifies that downloadSelf passes
 // the :443 ProxyCommand option when cfg.sshFallback is set (or TUNN_SSH_443=always).
 func TestDownloadSelfPassesFallbackProxyCommand(t *testing.T) {
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ""
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+
 	t.Setenv(ssh443Env, "auto")
 	t.Setenv(ssh443URLEnv, "")
 
@@ -402,6 +410,10 @@ func TestDownloadSelfHTTP(t *testing.T) {
 		_, _ = w.Write([]byte(body))
 	}))
 	defer ts.Close()
+
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ts.URL + "/"
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
 
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")

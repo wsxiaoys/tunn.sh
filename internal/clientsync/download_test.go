@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"tunn.sh/internal/selfupdate"
 )
 
 // stageBinary writes a payload and a stand-in `ssh` that cats it, returning the
@@ -49,6 +51,9 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX #!/bin/sh scripts; Windows preflight is exercised via selfupdate")
 	}
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ""
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
 	// Keep sequential: downloadBinary writes and directly execs a temp binary,
 	// which can hit Linux ETXTBSY (golang/go#22315) under concurrent forks.
 	platform := runtime.GOOS + "/" + runtime.GOARCH
@@ -94,6 +99,10 @@ func TestDownloadBinaryHTTP(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer ts.Close()
+
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ts.URL + "/"
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
 
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")

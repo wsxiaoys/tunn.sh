@@ -171,9 +171,6 @@ type Msg struct {
 	// Build (e.g. a GitHub Release asset). "" when the server serves binaries
 	// over SSH download instead (local dev/tests).
 	DownloadURL string `json:"download_url,omitempty"`
-	// Skill is the room's agent skill (markdown), which the node installs on
-	// every connect (M12). The server is its single source of truth.
-	Skill string `json:"skill,omitempty"`
 
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.

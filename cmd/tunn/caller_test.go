@@ -63,15 +63,15 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	cfg := filepath.Join(home, ".ssh", "config")
 	skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchSkill, warmSignal
+	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
+		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
 	})
 
 	warmed := ""
 	warmSignal = func(relay string) error { warmed = relay; return nil }
-	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
-		return "# test skill\n", nil
+	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+		return "hazy-gecko-59", nil
 	}
 
 	// First run: all enabled.
@@ -107,8 +107,12 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 			t.Errorf("config missing %q:\n%s", want, string(b))
 		}
 	}
-	if _, err := os.Stat(skillFile); err != nil {
+	skillBytes, err := os.ReadFile(skillFile)
+	if err != nil {
 		t.Fatalf("skill not installed: %v", err)
+	}
+	if !strings.Contains(string(skillBytes), "(hazy-gecko-59)") {
+		t.Errorf("installed skill missing room ID:\n%s", string(skillBytes))
 	}
 	saved, err := prefs.Load(dataDir)
 	if err != nil || !reflect.DeepEqual(saved, prefs.Default()) {
@@ -170,16 +174,16 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 	dataDir := filepath.Join(home, "data")
 	cfg := filepath.Join(home, ".ssh", "config")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchSkill, warmSignal
+	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
+		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
 	})
 
 	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, true, true, nil
 	}
-	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
-		t.Error("fetchSkill must not be called when cancelled")
+	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+		t.Error("fetchRoom must not be called when cancelled")
 		return "", nil
 	}
 	warmSignal = func(string) error {
@@ -204,15 +208,15 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 
 func TestInstallCmdSkillFetchWarningIsNonFatal(t *testing.T) {
 	statusEnv(t)
-	origChoose, origFetch, origWarm := chooseSetup, fetchSkill, warmSignal
+	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
+		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
 	})
 
 	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
 	}
-	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
+	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "", errors.New("not in a room")
 	}
 	warmSignal = func(string) error { return nil }
@@ -233,16 +237,16 @@ func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
 	home, _ := statusEnv(t)
 	dataDir := filepath.Join(home, "data")
 
-	origChoose, origFetch, origWarm := chooseSetup, fetchSkill, warmSignal
+	origChoose, origFetch, origWarm := chooseSetup, fetchRoom, warmSignal
 	t.Cleanup(func() {
-		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
+		chooseSetup, fetchRoom, warmSignal = origChoose, origFetch, origWarm
 	})
 
 	chooseSetup = func(initial prefs.Prefs, _ setupContext) (prefs.Prefs, bool, bool, error) {
 		return initial, false, false, nil
 	}
-	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
-		return "# test skill\n", nil
+	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
+		return "hazy-gecko-59", nil
 	}
 	warmSignal = func(string) error { return nil }
 

@@ -34,7 +34,7 @@ type setupContext struct {
 // Test seams for runInstall and runConnect.
 var (
 	chooseSetup = ChooseSetup
-	fetchSkill  = fetchRoomSkill
+	fetchRoom   = fetchRoomID
 	warmSignal  = dialcli.WarmSignal
 )
 
@@ -109,13 +109,13 @@ func runInstall(args []string, stderr io.Writer) int {
 			sshCmd = []string{"ssh"}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		md, err := fetchSkill(ctx, sshCmd, *relay)
+		room, err := fetchRoom(ctx, sshCmd, *relay)
 		cancel()
 		if err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: warning: could not fetch agent skill: %v\n", err)
 			skillStatus = "skipped (unavailable)"
-		} else if md != "" {
-			if err := skill.Install(md); err != nil {
+		} else if room != "" {
+			if err := skill.InstallRoom(room); err != nil {
 				fmt.Fprintf(stderr, "tunn.sh: warning: could not install agent skill: %v\n", err)
 				skillStatus = "skipped (install failed)"
 			} else {
@@ -188,7 +188,7 @@ func splitRelayHostPort(relay string) (host, port string) {
 	return relay, ""
 }
 
-func fetchRoomSkill(ctx context.Context, sshCmd []string, relay string) (string, error) {
+func fetchRoomID(ctx context.Context, sshCmd []string, relay string) (string, error) {
 	host, port := splitRelayHostPort(relay)
 	args := []string{
 		"-T",
@@ -211,10 +211,10 @@ func fetchRoomSkill(ctx context.Context, sshCmd []string, relay string) (string,
 		return "", err
 	}
 	var resp struct {
-		Skill string `json:"skill"`
+		Room string `json:"room"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
 		return "", err
 	}
-	return resp.Skill, nil
+	return resp.Room, nil
 }

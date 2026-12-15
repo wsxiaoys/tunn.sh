@@ -209,11 +209,19 @@ func TestReplaceFileFallbackAndRestore(t *testing.T) {
 	})
 }
 
+func withAllowedURLPrefix(t *testing.T, prefix string) {
+	t.Helper()
+	old := AllowedURLPrefix
+	AllowedURLPrefix = prefix
+	t.Cleanup(func() { AllowedURLPrefix = old })
+}
+
 func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
 	// Keep sequential: Download writes and directly execs a temp binary (ETXTBSY).
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
+	withAllowedURLPrefix(t, "")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
@@ -248,6 +256,7 @@ func TestDownloadSuccessAndMismatch(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
+	withAllowedURLPrefix(t, "")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
@@ -329,6 +338,7 @@ func TestDownloadCleansStaleOld(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
+	withAllowedURLPrefix(t, "")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, BinaryName())
 	bak := bin + ".old"
@@ -375,6 +385,7 @@ func TestDownloadHTTP(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX #!/bin/sh preflight payload")
 	}
+	withAllowedURLPrefix(t, "")
 	payload := []byte("#!/bin/sh\nexit 0\n")
 	wantSHA := shaOf(payload)
 
@@ -535,4 +546,157 @@ func TestDownloadHTTP(t *testing.T) {
 		}
 		assertNoTempLeft(t, dir)
 	})
+}
+
+func TestDefaultAllowedURLPrefix(t *testing.T) {
+	if AllowedURLPrefix != DefaultAllowedURLPrefix {
+		t.Fatalf("AllowedURLPrefix = %q, want %q", AllowedURLPrefix, DefaultAllowedURLPrefix)
+	}
+	if DefaultAllowedURLPrefix != "https://github.com/wsxiaoys/tunn.sh/releases/download/" {
+		t.Fatalf("DefaultAllowedURLPrefix = %q, unexpected value", DefaultAllowedURLPrefix)
+	}
+}
+
+func TestValidateDownloadURL(t *testing.T) {
+	t.Parallel()
+	prefix := DefaultAllowedURLPrefix
+
+	valid := []string{
+		prefix + "v1.2.3/tunn-linux-amd64",
+		prefix + "prod/tunn-darwin-arm64",
+		prefix + "v0.1.0-rc1/tunn-windows-amd64.exe",
+		"HTTPS://GITHUB.COM/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64",
+	}
+	for _, u := range valid {
+		if err := ValidateDownloadURL(u, prefix); err != nil {
+			t.Errorf("ValidateDownloadURL(%q) = %v, want nil", u, err)
+		}
+	}
+
+	invalid := []struct {
+		name string
+		url  string
+	}{
+		{"empty", ""},
+		{"file_scheme", "file:///etc/passwd"},
+		{"http_downgrade", "http://github.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"},
+		{"untrusted_host", "https://evil.example.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"},
+		{"spoofed_host", "https://github.com.evil.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"},
+		{"other_github_repo", "https://github.com/evil/tunn.sh/releases/download/prod/tunn-linux-amd64"},
+		{"userinfo", "https://user@github.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"},
+		{"userinfo_host_trick", "https://github.com@evil.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"},
+		{"query_string", prefix + "prod/tunn-linux-amd64?foo=bar"},
+		{"empty_query", prefix + "prod/tunn-linux-amd64?"},
+		{"fragment", prefix + "prod/tunn-linux-amd64#frag"},
+		{"prefix_only", prefix},
+		{"prefix_without_trailing_slash", strings.TrimSuffix(prefix, "/")},
+		{"dotdot_traversal", prefix + "../../../evil/repo/releases/download/v1/tunn"},
+		{"dotdot_trailing", prefix + "prod/.."},
+		{"encoded_dotdot_lower", prefix + "%2e%2e/evil/tunn"},
+		{"encoded_dotdot_upper", prefix + "%2E%2E/evil/tunn"},
+		{"encoded_slash_lower", prefix + "prod%2fevil"},
+		{"encoded_slash_upper", prefix + "prod%2Fevil"},
+		{"encoded_backslash_lower", prefix + "prod%5cevil"},
+		{"encoded_backslash_upper", prefix + "prod%5Cevil"},
+		{"raw_backslash", prefix + `prod\evil`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateDownloadURL(tc.url, prefix); err == nil {
+				t.Errorf("ValidateDownloadURL(%q) = nil, want error", tc.url)
+			}
+		})
+	}
+}
+
+func TestDownloadRefusesUntrustedAndFallbackWhenPinned(t *testing.T) {
+	// Ensure AllowedURLPrefix is at its pinned default.
+	if AllowedURLPrefix != DefaultAllowedURLPrefix {
+		t.Fatalf("AllowedURLPrefix = %q, want %q", AllowedURLPrefix, DefaultAllowedURLPrefix)
+	}
+
+	var httpHits int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits++
+		_, _ = w.Write([]byte("evil"))
+	}))
+	defer ts.Close()
+
+	var preflightCalls int
+	preflight := func(context.Context, string) error {
+		preflightCalls++
+		return nil
+	}
+
+	cases := []struct {
+		name string
+		cfg  DownloadConfig
+	}{
+		{
+			name: "untrusted_http_server",
+			cfg: DownloadConfig{
+				URL:       ts.URL + "/tunn-linux-amd64",
+				WantSHA:   shaOf([]byte("evil")),
+				Preflight: preflight,
+			},
+		},
+		{
+			name: "spoofed_host",
+			cfg: DownloadConfig{
+				URL:       "https://github.com.evil.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64",
+				WantSHA:   shaOf([]byte("evil")),
+				Preflight: preflight,
+			},
+		},
+		{
+			name: "other_github_repo",
+			cfg: DownloadConfig{
+				URL:       "https://github.com/evil/tunn.sh/releases/download/prod/tunn-linux-amd64",
+				WantSHA:   shaOf([]byte("evil")),
+				Preflight: preflight,
+			},
+		},
+		{
+			name: "http_downgrade",
+			cfg: DownloadConfig{
+				URL:       "http://github.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64",
+				WantSHA:   shaOf([]byte("evil")),
+				Preflight: preflight,
+			},
+		},
+		{
+			name: "path_traversal",
+			cfg: DownloadConfig{
+				URL:       DefaultAllowedURLPrefix + "../../../evil/tunn.sh/releases/download/v1/tunn",
+				WantSHA:   shaOf([]byte("evil")),
+				Preflight: preflight,
+			},
+		},
+		{
+			name: "command_fallback_refused",
+			cfg: DownloadConfig{
+				Command:   []string{"/bin/echo", "should-not-run"},
+				WantSHA:   shaOf([]byte("should-not-run\n")),
+				Preflight: preflight,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := tc.cfg
+			cfg.CacheDir = dir
+			if err := Download(context.Background(), cfg); err == nil {
+				t.Fatalf("Download(%s) = nil, want error", tc.name)
+			}
+			assertNoTempLeft(t, dir)
+		})
+	}
+	if httpHits != 0 {
+		t.Errorf("untrusted HTTP server received %d requests, want 0", httpHits)
+	}
+	if preflightCalls != 0 {
+		t.Errorf("Preflight ran %d times on rejected downloads, want 0", preflightCalls)
+	}
 }

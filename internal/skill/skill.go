@@ -1,13 +1,16 @@
 // Package skill is the agent skill tunn.sh installs: the markdown a coding
-// agent reads to reach the machines in a room. The server embeds it and
-// serves it to any room member (`ssh tunn.sh skill | sh`); a node receives
-// the same content in its welcome, so this package is the one source of
-// truth. It is the skill counterpart of internal/sshconfig.
+// agent reads to reach the machines in a room. Both the server (for the manual
+// `ssh tunn.sh skill | sh` installer) and the `tunn` client embed the template,
+// so this package is the one source of truth. Connected nodes and caller sync
+// render the embedded SKILL.md locally from the validated room ID instead of
+// accepting raw markdown from the server. It is the skill counterpart of
+// internal/sshconfig.
 package skill
 
 import (
 	_ "embed"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,19 +19,51 @@ import (
 //go:embed SKILL.md
 var markdown string
 
+// ValidRoom reports whether room is a safe, well-formed room ID: non-empty,
+// at most 64 bytes, containing only ASCII lowercase letters a-z, digits 0-9,
+// and '-', and starting and ending with [a-z0-9].
+func ValidRoom(room string) bool {
+	if len(room) == 0 || len(room) > 64 {
+		return false
+	}
+	isAlnum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	if !isAlnum(room[0]) || !isAlnum(room[len(room)-1]) {
+		return false
+	}
+	for i := 0; i < len(room); i++ {
+		b := room[i]
+		if !isAlnum(b) && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // Markdown returns the agent skill for a room.
 func Markdown(room string) string {
 	return strings.ReplaceAll(markdown, "{{room}}", room)
 }
 
+// InstallRoom validates room with ValidRoom and installs the locally embedded
+// SKILL.md rendered for that room. Clients use this so the server never supplies
+// raw markdown to be written into the user's coding-agent skill directory.
+func InstallRoom(room string) error {
+	if !ValidRoom(room) {
+		return fmt.Errorf("skill: invalid room ID %q", room)
+	}
+	return Install(Markdown(room))
+}
+
 // Install writes the room's agent skill to the shared cross-agent location
 // (~/.agents/skills/tunn/SKILL.md) and refreshes per-agent links where those
-// agents are installed. The content comes from the server (the welcome on a
-// node, or the `sync` endpoint on a caller), so the package no longer embeds
-// it. The main file is written through a unique temp file in the target
-// directory and renamed into place, so a reader never sees a half-written
-// skill and concurrent installs cannot clash. It is idempotent and runs on
-// every connect/sync.
+// agents are installed. Clients should call InstallRoom so the embedded
+// SKILL.md is rendered locally from a validated room ID rather than accepting
+// raw markdown from the server. The main file is written through a unique temp
+// file in the target directory and renamed into place, so a reader never sees a
+// half-written skill and concurrent installs cannot clash. It is idempotent and
+// runs on every connect/sync.
 func Install(content string) error {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

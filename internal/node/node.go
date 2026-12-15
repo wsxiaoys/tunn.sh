@@ -777,10 +777,11 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 			Since:      time.Now(),
 		})
 	}
-	// The agent skill comes from the server in the welcome and is refreshed
-	// on every connect when enabled in prefs, so it always matches the room (M12).
-	if p, _ := prefs.Load(cfg.DataDir); p.Skill {
-		if err := installSkill(w.Skill); err != nil {
+	// The agent skill is rendered locally from the embedded template using the
+	// validated room ID from the welcome, refreshed on every connect when
+	// enabled in prefs.
+	if p, _ := prefs.Load(cfg.DataDir); p.Skill && w.Room != "" {
+		if err := installSkill(w.Room); err != nil {
 			fmt.Fprintf(cfg.Log, "tunn.sh: skill: %v\n", err)
 		}
 	}

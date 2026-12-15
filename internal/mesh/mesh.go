@@ -29,7 +29,6 @@ import (
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
-	"tunn.sh/internal/skill"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/stun"
 )
@@ -350,7 +349,6 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Room: room.ID, Name: nd.Name,
 		Build:          build,
 		DownloadURL:    downloadURL,
-		Skill:          skill.Markdown(room.ID),
 		AuthorizedKeys: CallerKeys(room, nd),
 		LiveCounts:     m.HasLiveSubscriber(room.ID),
 	}); err != nil {
