@@ -579,9 +579,12 @@ class TerminalSessionController extends ChangeNotifier {
 
   Future<void> connect() => _transport.connect();
 
-  Future<void> disconnect() {
+  Future<void> disconnect({
+    bool quiet = false,
+    String reason = 'user_disconnect',
+  }) {
     localEcho.clear(resetMute: true);
-    return _transport.disconnect();
+    return _transport.disconnect(quiet: quiet, reason: reason);
   }
 
   /// Triggers an immediate liveness probe (or wakes a detached reconnect
@@ -725,7 +728,7 @@ class TerminalSessionController extends ChangeNotifier {
     _reconnect.onUserDisconnect();
     _notifyStatus();
     if (_status == TerminalConnectionStatus.connected) {
-      unawaited(disconnect());
+      unawaited(disconnect(quiet: true, reason: 'last_tab_closed'));
     }
   }
 

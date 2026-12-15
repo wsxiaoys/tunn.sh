@@ -312,6 +312,98 @@ void main() {
         expect(controller.isConnected, isTrue);
       },
     );
+
+    test(
+      'rapidly closing 2 tabs in sequence sets lastTabClosed cleanly on empty final reply',
+      () {
+        fakeAsync((fake) {
+          final session = ControllableAuxSession(
+            holdTabActions: true,
+            applyTabActionOnRelease: true,
+            state: const TermState(
+              cwd: '/home/dev',
+              muxer: 'herdr',
+              tabs: [
+                TerminalTab(id: 't1', title: 'one', active: true),
+                TerminalTab(id: 't2', title: 'two'),
+              ],
+            ),
+          );
+          final repo = FakeTerminalRepository.counting((_) => session);
+          final controller = TerminalSessionController(
+            host: buildHost('node-a'),
+            repository: repo,
+            reconnectInitialDelay: const Duration(milliseconds: 100),
+          );
+          addTearDown(controller.dispose);
+
+          unawaited(controller.connect());
+          fake.flushMicrotasks();
+          expect(controller.tabs, hasLength(2));
+
+          bool? firstResult;
+          bool? secondResult;
+          unawaited(controller.closeTab('t1').then((v) => firstResult = v));
+          unawaited(controller.closeTab('t2').then((v) => secondResult = v));
+          fake.flushMicrotasks();
+
+          // Release first reply (still 1 tab left on server), then second (0 tabs).
+          session.releaseNextTabAction();
+          fake.flushMicrotasks();
+          expect(firstResult, isTrue);
+          expect(controller.lastTabClosed, isFalse);
+
+          session.releaseNextTabAction();
+          fake.flushMicrotasks();
+          expect(secondResult, isTrue);
+          expect(controller.lastTabClosed, isTrue);
+          expect(controller.status, TerminalConnectionStatus.disconnected);
+          expect(controller.isReconnecting, isFalse);
+
+          fake.elapse(const Duration(seconds: 5));
+          expect(repo.connectCount, 1);
+        });
+      },
+    );
+
+    test(
+      'closing last tab with latched Ctrl modifier and immediate workspace.close while session.close is pending does not throw',
+      () async {
+        final closeGate = Completer<void>();
+        final session = ControllableAuxSession(
+          closeGate: closeGate,
+          state: const TermState(
+            cwd: '/home/dev',
+            muxer: 'herdr',
+            tabs: [TerminalTab(id: 't1', title: 'only', active: true)],
+          ),
+        );
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(session),
+        );
+        addTearDown(workspace.dispose);
+
+        final host = buildHost('node-a');
+        final controller = workspace.open(host);
+        await controller.connect();
+        controller.keyboard.ctrl = true;
+        expect(controller.keyboard.ctrl, isTrue);
+
+        // Defer automatic close slightly, then close last tab and immediately
+        // trigger workspace.close while session.close() is still pending.
+        workspace.deferCloseUntil(controller, Completer<void>().future);
+        await controller.closeTab('t1');
+        expect(controller.lastTabClosed, isTrue);
+
+        final closeFuture = workspace.close(controller);
+        // Release the underlying SSH close gate after disposal starts.
+        await Future<void>.delayed(Duration.zero);
+        closeGate.complete();
+        await closeFuture;
+
+        expect(workspace.sessions, isEmpty);
+      },
+    );
   });
 
   group('TerminalOverlayState', () {
@@ -368,9 +460,12 @@ void main() {
           unawaited(first.connect());
           fake.flushMicrotasks();
 
+          // Keep `first` in workspace as if a popping route deferred its close.
+          workspace.deferCloseUntil(first, Completer<void>().future);
           unawaited(first.closeTab('t1'));
           fake.flushMicrotasks();
           expect(first.lastTabClosed, isTrue);
+          expect(workspace.sessions, [first]);
 
           final reopened = workspace.open(host);
           fake.flushMicrotasks();
@@ -626,6 +721,83 @@ void main() {
         await settleAppShell(tester, frames: 15);
         expect(find.byType(TerminalPage), findsOneWidget);
         expect(connectCalls, 2);
+      },
+    );
+
+    testWidgets(
+      'popping TerminalPage manually while closeTab is in flight still removes and disposes the session when closeTab succeeds',
+      (tester) async {
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+
+        final session = ControllableAuxSession(
+          holdTabActions: true,
+          applyTabActionOnRelease: true,
+          state: const TermState(
+            cwd: '/home/dev',
+            muxer: 'herdr',
+            tabs: [TerminalTab(id: 't1', title: 'only', active: true)],
+          ),
+        );
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(session),
+        );
+        addTearDown(workspace.dispose);
+
+        final host = buildHost('node-a');
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    key: const Key('open-terminal'),
+                    onPressed: () {
+                      workspace.open(host);
+                      unawaited(
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => TerminalPage(
+                              workspace: workspace,
+                              themeController: theme,
+                              sftpRepository: NoNetworkSftpRepository(),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Rooms Home'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open-terminal')));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(workspace.sessions, hasLength(1));
+
+        final activeController = workspace.activeSession!;
+        unawaited(activeController.closeTab('t1'));
+        await tester.pump();
+
+        // Manually pop TerminalPage before the closeTab reply arrives.
+        final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+        navigator.pop();
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(workspace.sessions, hasLength(1));
+
+        // Now the in-flight closeTab completes with empty tabs: workspace must
+        // automatically remove and dispose the session without leaking it.
+        session.releaseNextTabAction();
+        await tester.pumpAndSettle();
+
+        expect(activeController.lastTabClosed, isTrue);
+        expect(workspace.sessions, isEmpty);
       },
     );
   });

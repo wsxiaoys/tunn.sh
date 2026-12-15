@@ -168,7 +168,6 @@ class TerminalSessionTransport {
             _ctrl.clearStatus();
             unawaited(resetFilesCache());
             _onLastTabClosed();
-            _notifyStatus();
             return;
           }
           _setStatus(
@@ -227,7 +226,10 @@ class TerminalSessionTransport {
     }
   }
 
-  Future<void> disconnect() async {
+  Future<void> disconnect({
+    bool quiet = false,
+    String reason = 'user_disconnect',
+  }) async {
     final reconnect = _getReconnect();
     reconnect.onUserDisconnect();
     _io.disarmSilentReconnectReset();
@@ -239,13 +241,14 @@ class TerminalSessionTransport {
       return;
     }
     _disconnecting = true;
-    await closeSession(reason: 'user_disconnect');
+    await closeSession(reason: reason);
+    if (_isDisposed()) {
+      _disconnecting = false;
+      return;
+    }
     keyboard.clearModifiers();
-    _setStatus(
-      TerminalConnectionStatus.disconnected,
-      reason: 'user_disconnect',
-    );
-    if (!reconnect.isSilentReconnect && !_isDisposed()) {
+    _setStatus(TerminalConnectionStatus.disconnected, reason: reason);
+    if (!quiet && !reconnect.isSilentReconnect && !_isDisposed()) {
       _io.writeTerminal('\r\nDisconnected.\r\n');
       _notifyStatus();
     }
@@ -370,7 +373,6 @@ class TerminalSessionTransport {
         reason: 'last_tab_closed',
       );
       _onLastTabClosed();
-      _notifyStatus();
       return;
     }
     _setStatus(TerminalConnectionStatus.failed, reason: 'stream_error');
