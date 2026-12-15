@@ -986,3 +986,173 @@ func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {
 		t.Fatalf("spawnFn called %d times after context deadline, want 0", spawned)
 	}
 }
+
+// TestSignalMuxTouchAndArmIdleAfterStop verifies that calling touch() or
+// armIdle() after stop() does not re-arm the idle timer.
+func TestSignalMuxTouchAndArmIdleAfterStop(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+
+		p := &signalMux{
+			ln:      ln,
+			up:      upLocal,
+			idle:    100 * time.Millisecond,
+			conns:   map[*signalClientConn]struct{}{},
+			pending: map[uint64]pendingSignal{},
+			done:    make(chan struct{}),
+		}
+		p.armIdle()
+		p.stop(errors.New("stopped"))
+
+		p.touch()
+		p.armIdle()
+
+		p.mu.Lock()
+		stopped := p.stopped
+		timer := p.idleTimer
+		p.mu.Unlock()
+		if !stopped {
+			t.Fatal("p.stopped = false after stop")
+		}
+		if timer != nil {
+			t.Fatal("p.idleTimer != nil after touch/armIdle post-stop")
+		}
+
+		// Advance past the idle interval: no timer should remain armed.
+		time.Sleep(250 * time.Millisecond)
+	})
+}
+
+// raceAcceptListener delivers a single accepted connection only after release
+// is closed, reproducing the window where stop() runs between ln.Accept()
+// returning and acceptLoop() locking p.mu.
+type raceAcceptListener struct {
+	entered chan struct{}
+	release chan struct{}
+	conn    net.Conn
+	once    sync.Once
+}
+
+func (l *raceAcceptListener) Accept() (net.Conn, error) {
+	var c net.Conn
+	l.once.Do(func() {
+		close(l.entered)
+		<-l.release
+		c = l.conn
+	})
+	if c != nil {
+		return c, nil
+	}
+	return nil, net.ErrClosed
+}
+
+func (l *raceAcceptListener) Close() error   { return nil }
+func (l *raceAcceptListener) Addr() net.Addr { return pipeAddr{} }
+
+// TestSignalMuxAcceptAfterStopDoesNotLeakConn verifies that a connection
+// returned by ln.Accept() concurrently with or right after stop() is closed
+// immediately and is not inserted into p.conns.
+func TestSignalMuxAcceptAfterStopDoesNotLeakConn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+
+		ln := &raceAcceptListener{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			conn:    server,
+		}
+		p := &signalMux{
+			ln:      ln,
+			up:      upLocal,
+			idle:    time.Minute,
+			conns:   map[*signalClientConn]struct{}{},
+			pending: map[uint64]pendingSignal{},
+			done:    make(chan struct{}),
+		}
+
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			p.acceptLoop()
+		}()
+
+		<-ln.entered
+		p.stop(errors.New("stopped"))
+		close(ln.release)
+
+		<-loopDone
+
+		p.mu.Lock()
+		nConns := len(p.conns)
+		p.mu.Unlock()
+		if nConns != 0 {
+			t.Fatalf("len(p.conns) = %d after stop, want 0", nConns)
+		}
+
+		// The server side must have been closed by acceptLoop.
+		var buf [1]byte
+		if _, err := client.Read(buf[:]); err == nil {
+			t.Fatal("client.Read succeeded; expected closed connection")
+		}
+	})
+}
+
+// TestSignalMuxServeConnAfterStopDoesNotInsertPending verifies that a request
+// read by serveConn after stop() receives SignalUnavailable and is not inserted
+// into p.pending.
+func TestSignalMuxServeConnAfterStopDoesNotInsertPending(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+
+		p := &signalMux{
+			ln:      ln,
+			up:      upLocal,
+			idle:    time.Minute,
+			conns:   map[*signalClientConn]struct{}{},
+			pending: map[uint64]pendingSignal{},
+			done:    make(chan struct{}),
+		}
+		p.stop(errors.New("stopped"))
+
+		client, server := net.Pipe()
+		defer client.Close()
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			p.serveConn(&signalClientConn{Conn: server})
+		}()
+
+		if err := proto.WriteSignalReq(client, proto.SignalReq{ID: 42, Op: proto.SignalOpResolve}); err != nil {
+			t.Fatalf("WriteSignalReq: %v", err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(client, &resp); err != nil {
+			t.Fatalf("ReadSignalResp: %v", err)
+		}
+		if resp.ID != 42 || resp.Error != proto.SignalUnavailable {
+			t.Fatalf("resp = %+v, want id 42 with SignalUnavailable", resp)
+		}
+
+		<-serveDone
+
+		p.mu.Lock()
+		nPending := len(p.pending)
+		nConns := len(p.conns)
+		p.mu.Unlock()
+		if nPending != 0 || nConns != 0 {
+			t.Fatalf("after serveConn exit: pending=%d conns=%d, want 0/0", nPending, nConns)
+		}
+	})
+}
