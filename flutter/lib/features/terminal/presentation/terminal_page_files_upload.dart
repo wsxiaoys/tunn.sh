@@ -51,12 +51,12 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
     );
   }
 
-  Future<List<SftpUploadFile>?> _pickUploadFiles() {
+  Future<List<SftpUploadFile>?> _pickUploadFiles(TerminalUploadSource source) {
     final custom = widget.deps.uploadFilePicker;
     if (custom != null) {
-      return custom();
+      return custom(source);
     }
-    return pickDefaultTerminalUploadFiles();
+    return pickDefaultTerminalUploadFiles(source: source);
   }
 
   void _insertQuotedPaths(
@@ -257,7 +257,7 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
   Future<void> _handleUploadTap(TerminalSessionController session) async {
     final recent = _recentScreenshotBytes;
     if (recent == null) {
-      await _openUploadFlow(session);
+      await _openUploadFlow(session, source: TerminalUploadSource.image);
       return;
     }
     _clearRecentScreenshot();
@@ -273,7 +273,7 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
       return;
     }
     if (result.pickOtherRequested) {
-      await _openUploadFlow(session);
+      await _openUploadFlow(session, source: TerminalUploadSource.image);
       return;
     }
     final pngBytes = result.pngBytes;
@@ -341,13 +341,14 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
 
   Future<void> _openUploadFlow(
     TerminalSessionController session, {
+    required TerminalUploadSource source,
     ValueChanged<String>? onInsert,
     bool focusTerminalAfter = true,
   }) async {
     _tapResolutionGeneration += 1;
     final List<SftpUploadFile>? files;
     try {
-      files = await _pickUploadFiles();
+      files = await _pickUploadFiles(source);
     } catch (error) {
       if (mounted) {
         showTunnToast(context, 'Could not read the selected files.');

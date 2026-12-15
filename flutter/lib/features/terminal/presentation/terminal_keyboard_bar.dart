@@ -82,8 +82,8 @@ class TerminalKeyboardBar extends StatefulWidget {
   /// Whether a fresh in-app screenshot is ready to mark up & upload on tap.
   final bool hasRecentScreenshot;
 
-  /// Optional long-press action on the upload keycap (used to fall back to the
-  /// photo/file picker while [hasRecentScreenshot] is true).
+  /// Optional long-press action on the upload keycap (opens the local file
+  /// picker).
   final VoidCallback? onUploadLongPress;
 
   @override
@@ -571,38 +571,45 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   Widget _buildUploadKey() {
     final enabled = onUpload != null;
     final screenshotReady = enabled && hasRecentScreenshot;
+    final canLongPress = enabled && onUploadLongPress != null;
     final keycapBg = terminalKeycapColor(palette, brightness);
     final accent = palette.accentFor(brightness);
     final iconColor = enabled
         ? palette.foregroundFor(brightness)
         : palette.mutedForegroundFor(brightness);
+    final tooltip = screenshotReady
+        ? (canLongPress
+              ? 'Markup & upload recent screenshot · Hold for files'
+              : 'Markup & upload recent screenshot')
+        : (canLongPress ? 'Upload photo · Hold for files' : 'Upload photo');
     return Tooltip(
-      message: screenshotReady
-          ? 'Markup & upload recent screenshot'
-          : 'Upload image',
+      message: tooltip,
       child: TerminalKeyboardKeySurface(
         key: screenshotReady
             ? const ValueKey('terminal-upload-screenshot-ready')
             : null,
         color: keycapBg,
         onPressed: enabled ? () => onUpload!() : null,
-        onLongPress: screenshotReady ? onUploadLongPress : null,
+        onLongPress: canLongPress ? onUploadLongPress : null,
         child: Container(
           height: terminalKeyboardKeyHeight,
           constraints: const BoxConstraints(
             minWidth: terminalKeyboardIconKeyMinWidth,
           ),
-          alignment: Alignment.center,
           decoration: terminalKeycapDecoration(palette, brightness),
           child: Stack(
             clipBehavior: Clip.none,
             alignment: Alignment.center,
             children: [
-              Icon(Icons.upload_file_rounded, color: iconColor, size: 20),
+              Icon(
+                Icons.add_photo_alternate_rounded,
+                color: iconColor,
+                size: 20,
+              ),
               if (screenshotReady)
                 Positioned(
-                  top: -3,
-                  right: -4,
+                  top: 4,
+                  right: 4,
                   child: Container(
                     width: 8,
                     height: 8,
@@ -610,6 +617,20 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                       color: accent,
                       shape: BoxShape.circle,
                       border: Border.all(color: keycapBg, width: 1.5),
+                    ),
+                  ),
+                ),
+              if (canLongPress)
+                Positioned(
+                  bottom: 3,
+                  right: 3,
+                  child: CustomPaint(
+                    key: const ValueKey('terminal-upload-long-press-indicator'),
+                    size: const Size(5, 5),
+                    painter: _CornerTrianglePainter(
+                      color: palette
+                          .mutedForegroundFor(brightness)
+                          .withValues(alpha: 0.75),
                     ),
                   ),
                 ),
@@ -695,4 +716,24 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       focusNode.requestFocus();
     }
   }
+}
+
+class _CornerTrianglePainter extends CustomPainter {
+  const _CornerTrianglePainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..moveTo(size.width, 0)
+      ..lineTo(size.width, size.height)
+      ..lineTo(0, size.height)
+      ..close();
+    canvas.drawPath(path, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(_CornerTrianglePainter oldDelegate) =>
+      oldDelegate.color != color;
 }

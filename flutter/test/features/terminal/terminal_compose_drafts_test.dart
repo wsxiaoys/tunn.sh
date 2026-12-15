@@ -209,7 +209,7 @@ void main() {
     required ComposeDraftStore draftStore,
     ThemeController? themeController,
     SftpRepository? sftpRepository,
-    Future<List<SftpUploadFile>> Function()? uploadFilePicker,
+    TerminalUploadFilePicker? uploadFilePicker,
     Duration? settle = const Duration(milliseconds: 100),
   }) async {
     final theme =
@@ -814,7 +814,7 @@ void main() {
         workspace: workspace,
         draftStore: drafts.store,
         sftpRepository: FakeSftpRepository(sftpSession),
-        uploadFilePicker: () async => [
+        uploadFilePicker: (_) async => [
           SftpUploadFile(
             source: () => Stream.value(Uint8List.fromList([1, 2, 3])),
             name: 'notes.txt',
@@ -824,7 +824,7 @@ void main() {
       );
 
       await tester.scrollUntilVisible(
-        find.byIcon(Icons.upload_file_rounded),
+        find.byIcon(Icons.add_photo_alternate_rounded),
         80,
         scrollable: find
             .descendant(
@@ -833,7 +833,7 @@ void main() {
             )
             .first,
       );
-      await tester.tap(find.byIcon(Icons.upload_file_rounded));
+      await tester.tap(find.byIcon(Icons.add_photo_alternate_rounded));
       await tester.pump();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));

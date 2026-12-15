@@ -9,6 +9,8 @@ import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart'
+    show TerminalUploadSource;
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
@@ -235,13 +237,19 @@ Future<void> handleTerminalFilePathTap({
 
 /// Default file picker for the terminal's attach flow.
 ///
-/// Web mobile opens an image picker (`<input type="file" accept="image/*"
-/// multiple>`); match it so screenshots and photos are one tap away. On iOS
-/// this is PHPicker (no photo permission needed); arbitrary documents are
-/// still reachable from the Files panel's own upload.
-Future<List<SftpUploadFile>?> pickDefaultTerminalUploadFiles() async {
+/// Tapping the upload keycap requests [TerminalUploadSource.image]
+/// (`FileType.image` — PHPicker on iOS, no photo permission needed) so
+/// screenshots and photos are one tap away. Long-pressing requests
+/// [TerminalUploadSource.file] (`FileType.any` — local document picker)
+/// so arbitrary files can be uploaded without leaving the terminal.
+Future<List<SftpUploadFile>?> pickDefaultTerminalUploadFiles({
+  TerminalUploadSource source = TerminalUploadSource.image,
+}) async {
   final List<PlatformFile> picked = await FilePicker.pickFiles(
-    type: FileType.image,
+    type: switch (source) {
+      TerminalUploadSource.image => FileType.image,
+      TerminalUploadSource.file => FileType.any,
+    },
   );
   if (picked.isEmpty) {
     return null;

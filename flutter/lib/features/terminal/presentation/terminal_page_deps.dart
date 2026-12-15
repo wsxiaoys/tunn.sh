@@ -7,9 +7,19 @@ import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 
+/// Which native picker the terminal's upload action should open.
+enum TerminalUploadSource {
+  /// Photo library / images (default single tap on the upload keycap).
+  image,
+
+  /// Arbitrary local files / documents (long-press on the upload keycap).
+  file,
+}
+
 /// Picks local files for upload; injectable so tests can avoid the native
 /// file picker. Returns null when the user cancels.
-typedef TerminalUploadFilePicker = Future<List<SftpUploadFile>?> Function();
+typedef TerminalUploadFilePicker =
+    Future<List<SftpUploadFile>?> Function(TerminalUploadSource source);
 
 /// Optional dependencies and configuration for `TerminalPage`.
 class TerminalPageDeps {

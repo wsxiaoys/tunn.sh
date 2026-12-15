@@ -900,8 +900,12 @@ class _TerminalPageState extends State<TerminalPage>
                                     _handleShowBlockedKeyboard,
                                 onUpload: () =>
                                     unawaited(_handleUploadTap(activeSession)),
-                                onUploadLongPress: () =>
-                                    unawaited(_openUploadFlow(activeSession)),
+                                onUploadLongPress: () => unawaited(
+                                  _openUploadFlow(
+                                    activeSession,
+                                    source: TerminalUploadSource.file,
+                                  ),
+                                ),
                                 onComposeImageInserted:
                                     (bytes, mimeType, uri) => unawaited(
                                       _handleComposeImageInserted(

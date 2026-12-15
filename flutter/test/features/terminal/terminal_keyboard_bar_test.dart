@@ -25,6 +25,8 @@ void main() {
     VoidCallback? onDismissKeyboard,
     VoidCallback? onOpenTabs,
     VoidCallback? onUpload,
+    bool hasRecentScreenshot = false,
+    VoidCallback? onUploadLongPress,
   }) {
     final bar = TerminalKeyboardBar(
       controller: controller,
@@ -37,6 +39,8 @@ void main() {
       onDismissKeyboard: onDismissKeyboard,
       onOpenTabs: onOpenTabs,
       onUpload: onUpload,
+      hasRecentScreenshot: hasRecentScreenshot,
+      onUploadLongPress: onUploadLongPress,
     );
     return MaterialApp(
       home: Scaffold(
@@ -72,6 +76,8 @@ void main() {
     VoidCallback? onDismissKeyboard,
     VoidCallback? onOpenTabs,
     VoidCallback? onUpload,
+    bool hasRecentScreenshot = false,
+    VoidCallback? onUploadLongPress,
   }) async {
     tester.view.physicalSize = viewport;
     tester.view.devicePixelRatio = 1.0;
@@ -102,6 +108,8 @@ void main() {
         onDismissKeyboard: onDismissKeyboard,
         onOpenTabs: onOpenTabs,
         onUpload: onUpload,
+        hasRecentScreenshot: hasRecentScreenshot,
+        onUploadLongPress: onUploadLongPress,
       ),
     );
     return (
@@ -148,7 +156,7 @@ void main() {
       final order = <Finder>[
         find.text('Esc'),
         find.text('Tab'),
-        find.byIcon(Icons.upload_file_rounded),
+        find.byIcon(Icons.add_photo_alternate_rounded),
         find.byIcon(Icons.keyboard_return_rounded),
         find.byIcon(Icons.content_paste_rounded),
         find.text('Ctrl'),
@@ -180,7 +188,7 @@ void main() {
     );
 
     final tab = find.byKey(keyboardBarTabKey);
-    final upload = find.byIcon(Icons.upload_file_rounded);
+    final upload = find.byIcon(Icons.add_photo_alternate_rounded);
     final enter = find.byKey(keyboardBarEnterKey);
     expect(tab, findsOneWidget);
     expect(upload, findsOneWidget);
@@ -215,11 +223,106 @@ void main() {
 
     // The bar drops the Upload key entirely, and the strip still runs
     // ^C → Up / Down.
-    expect(find.byIcon(Icons.upload_file_rounded), findsNothing);
+    expect(find.byIcon(Icons.add_photo_alternate_rounded), findsNothing);
     expect(find.text('^C'), findsOneWidget);
     expect(find.byIcon(Icons.keyboard_arrow_up_rounded), findsOneWidget);
     expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
   });
+
+  testWidgets(
+    'Upload keycap fires onUploadLongPress even without recent screenshot and shows long-press affordance',
+    (tester) async {
+      var taps = 0;
+      var longPresses = 0;
+      await pumpBar(
+        tester,
+        hostName: 'ovis-upload-longpress',
+        onUpload: () => taps += 1,
+        onUploadLongPress: () => longPresses += 1,
+      );
+
+      final upload = find.byIcon(Icons.add_photo_alternate_rounded);
+      expect(upload, findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('terminal-upload-long-press-indicator')),
+        findsOneWidget,
+      );
+      expect(
+        find.byTooltip('Upload photo · Hold for files'),
+        findsOneWidget,
+      );
+
+      final gesture = await tester.startGesture(tester.getCenter(upload));
+      await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
+      await gesture.up();
+      await tester.pump();
+
+      expect(longPresses, 1);
+      expect(taps, 0);
+    },
+  );
+
+  testWidgets(
+    'Upload keycap omits long-press indicator when onUploadLongPress is null and updates tooltip when screenshot-ready',
+    (tester) async {
+      final (session: _, :controller, :focusNode) = await pumpBar(
+        tester,
+        hostName: 'ovis-upload-tooltips',
+        onUpload: () {},
+      );
+
+      expect(
+        find.byKey(const ValueKey('terminal-upload-long-press-indicator')),
+        findsNothing,
+      );
+      expect(find.byTooltip('Upload photo'), findsOneWidget);
+
+      await tester.pumpWidget(
+        buildBar(
+          controller,
+          focusNode,
+          onUpload: () {},
+          hasRecentScreenshot: true,
+        ),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('terminal-upload-screenshot-ready')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('terminal-upload-long-press-indicator')),
+        findsNothing,
+      );
+      expect(
+        find.byTooltip('Markup & upload recent screenshot'),
+        findsOneWidget,
+      );
+
+      await tester.pumpWidget(
+        buildBar(
+          controller,
+          focusNode,
+          onUpload: () {},
+          hasRecentScreenshot: true,
+          onUploadLongPress: () {},
+        ),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('terminal-upload-screenshot-ready')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('terminal-upload-long-press-indicator')),
+        findsOneWidget,
+      );
+      expect(
+        find.byTooltip('Markup & upload recent screenshot · Hold for files'),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets('a longer custom layout scrolls in the collapsed strip', (
     tester,
