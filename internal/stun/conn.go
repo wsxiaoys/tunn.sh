@@ -40,7 +40,64 @@ const (
 	// ReadFrom, so it can observe the stop flag between polls even on a
 	// PacketConn that ignores a past read deadline.
 	readPollInterval = 25 * time.Millisecond
+	// defaultServeRate and defaultServeBurst bound the global UDP packet rate
+	// Serve processes (packets per second and burst capacity). A single global
+	// bucket avoids per-IP state that spoofed UDP source addresses could exhaust.
+	defaultServeRate  = 500
+	defaultServeBurst = 1000
 )
+
+// serveConfig is the rate-limit and clock policy Serve uses; the unexported
+// type lets tests inject a smaller budget and a deterministic clock.
+type serveConfig struct {
+	rate  float64
+	burst int
+	now   func() time.Time
+}
+
+var defaultServeConfig = serveConfig{
+	rate:  defaultServeRate,
+	burst: defaultServeBurst,
+}
+
+// tokenBucket is a minimal single-goroutine token bucket with zero heap
+// allocations on allow. It is not safe for concurrent use.
+type tokenBucket struct {
+	rate   float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newTokenBucket(rate float64, burst int, now time.Time) tokenBucket {
+	b := float64(burst)
+	if b < 0 {
+		b = 0
+	}
+	return tokenBucket{
+		rate:   rate,
+		burst:  b,
+		tokens: b,
+		last:   now,
+	}
+}
+
+func (b *tokenBucket) allow(now time.Time) bool {
+	if elapsed := now.Sub(b.last); elapsed > 0 {
+		if b.rate > 0 {
+			b.tokens += elapsed.Seconds() * b.rate
+			if b.tokens > b.burst {
+				b.tokens = b.burst
+			}
+		}
+		b.last = now
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
 
 // defaultClient is the timeout/retry policy Bind and DetectSymmetric use; the
 // unexported client type lets tests drive a shorter one without a race on a
@@ -61,8 +118,10 @@ func ListenAndServe(ctx context.Context, addr string) error {
 
 // Serve answers Binding Requests arriving on pc with a Binding Success Response
 // carrying XOR-MAPPED-ADDRESS, the peer address the request came from, until
-// ctx is canceled (then it returns nil) or the socket fails. It never panics on
-// hostile input: any datagram that is not a well-formed Binding Request —
+// ctx is canceled (then it returns nil) or the socket fails. It enforces a
+// global UDP rate limit (500 packets/sec, burst 1000) across all incoming
+// datagrams before decoding and silently drops excess packets. It never panics
+// on hostile input: any datagram that is not a well-formed Binding Request —
 // malformed, truncated, wrong cookie, another STUN type, or TURN data sharing
 // the socket (see IsPacket) — is ignored, and a write failure on one datagram
 // does not stop the server.
@@ -70,6 +129,15 @@ func ListenAndServe(ctx context.Context, addr string) error {
 // Callers that want the socket closed on shutdown should cancel ctx and/or
 // close pc; Serve returns nil once the read unblocks.
 func Serve(ctx context.Context, pc PacketConn) error {
+	return serve(ctx, pc, defaultServeConfig)
+}
+
+func serve(ctx context.Context, pc PacketConn, cfg serveConfig) error {
+	nowFn := cfg.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
 	// A blocking ReadFrom does not observe ctx, so a watcher nudges the
 	// deadline to unblock it on cancellation. stop ends the watcher when Serve
 	// returns for another reason (a socket error) so it does not linger.
@@ -83,6 +151,7 @@ func Serve(ctx context.Context, pc PacketConn) error {
 		}
 	}()
 
+	limiter := newTokenBucket(cfg.rate, cfg.burst, nowFn())
 	buf := make([]byte, maxDatagram)
 	for {
 		n, from, err := pc.ReadFrom(buf)
@@ -98,6 +167,9 @@ func Serve(ctx context.Context, pc PacketConn) error {
 				return nil // the caller closed the socket: shutdown
 			}
 			return err
+		}
+		if !limiter.allow(nowFn()) {
+			continue
 		}
 		resp := answer(buf[:n], from)
 		if resp == nil {
