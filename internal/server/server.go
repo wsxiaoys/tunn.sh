@@ -120,9 +120,12 @@ type Server struct {
 	sweepStop func()
 	stopOnce  sync.Once
 
-	clients *clientSet
-	callers *callerSessions // the live ssh -J sessions this edge granted
-	tea     ssh.Handler
+	clients           *clientSet
+	callers           *callerSessions // the live ssh -J sessions this edge granted
+	tea               ssh.Handler
+	proxyProtocol     bool
+	sshLimiter        *sshConnLimiter
+	roomCreateLimiter *roomCreateLimiter
 }
 
 // live is where a server keeps its rooms and its live mesh: the mesh (on
@@ -293,19 +296,22 @@ func New(cfg Config) (*Server, error) {
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
 	s = &Server{
-		Mesh:            lv.mesh,
-		Pair:            lv.pair,
-		InterEdge:       lv.interEdge,
-		Peers:           lv.peers,
-		EdgeAddr:        lv.edgeAddr,
-		Live:            lv.desc,
-		Public:          ParsePublic(cfg.Public),
-		AppURL:          cfg.AppURL,
-		DownloadBaseURL: dlBaseURL,
-		relayURL:        cfg.RelayURL,
-		meshStop:        lv.stopMesh,
-		clients:         clients,
-		callers:         newCallerSessions(lv.mesh.Store),
+		Mesh:              lv.mesh,
+		Pair:              lv.pair,
+		InterEdge:         lv.interEdge,
+		Peers:             lv.peers,
+		EdgeAddr:          lv.edgeAddr,
+		Live:              lv.desc,
+		Public:            ParsePublic(cfg.Public),
+		AppURL:            cfg.AppURL,
+		DownloadBaseURL:   dlBaseURL,
+		relayURL:          cfg.RelayURL,
+		meshStop:          lv.stopMesh,
+		clients:           clients,
+		callers:           newCallerSessions(lv.mesh.Store),
+		proxyProtocol:     cfg.SSHProxyProtocol,
+		sshLimiter:        defaultSSHConnLimiter(),
+		roomCreateLimiter: defaultRoomCreateLimiter(),
 	}
 	s.Mesh.OnRoomChanged(s.callers.recheck)
 	s.sweepStop = s.callers.sweep(callerSweepInterval)
@@ -425,6 +431,8 @@ func New(cfg Config) (*Server, error) {
 	}
 	srv.LocalPortForwardingCallback = nil
 	srv.ReversePortForwardingCallback = nil
+	srv.HandshakeTimeout = defaultSSHHandshakeTimeout
+	srv.ConnCallback = s.sshConnCallback
 	s.SSH = srv
 	if cfg.WebAddr != "" {
 		origins := cfg.WebOrigins
@@ -474,6 +482,57 @@ func New(cfg Config) (*Server, error) {
 	}
 	ok = true
 	return s, nil
+}
+
+// WrapSSHListener wraps a raw TCP listener with the SSH pre-handshake
+// concurrency and rate limiter. When Config.SSHProxyProtocol is enabled, it
+// enforces the global connection cap inside Accept() and wraps the listener in
+// a PROXY protocol listener so per-IP limits run in ConnCallback on the real
+// client IP before the SSH handshake.
+func (s *Server) WrapSSHListener(ln net.Listener) net.Listener {
+	if s.proxyProtocol {
+		limitLn := &sshLimitListener{
+			Listener:   ln,
+			limiter:    s.sshLimiter,
+			deferredIP: true,
+		}
+		return &proxyproto.Listener{
+			Listener:          limitLn,
+			ReadHeaderTimeout: defaultProxyHeaderTimeout,
+			Policy: func(net.Addr) (proxyproto.Policy, error) {
+				return proxyproto.USE, nil
+			},
+		}
+	}
+	return &sshLimitListener{
+		Listener: ln,
+		limiter:  s.sshLimiter,
+	}
+}
+
+// ListenAndServeSSH listens on Config.Addr and serves SSH through
+// WrapSSHListener.
+func (s *Server) ListenAndServeSSH() error {
+	addr := s.SSH.Addr
+	if addr == "" {
+		addr = ":22"
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return s.SSH.Serve(s.WrapSSHListener(ln))
+}
+
+func (s *Server) sshConnCallback(_ ssh.Context, conn net.Conn) net.Conn {
+	tc := unwrapTrackedConn(conn)
+	if tc == nil || !tc.needsDeferredIP() {
+		return conn
+	}
+	if !tc.admitDeferredIP(conn.RemoteAddr()) {
+		return nil
+	}
+	return conn
 }
 
 // HandleConn serves an SSH connection directly (e.g. from edgehttp's :443
@@ -617,6 +676,12 @@ func (s *Server) shell(sess ssh.Session) {
 		if !isPty {
 			s.writeHelp(sess)
 			_ = sess.Exit(0)
+			return
+		}
+		if allowed, scope := s.roomCreateLimiter.allow(sess.RemoteAddr()); !allowed {
+			slog.Warn("room creation rate limited", "scope", scope, "ip", clientIP(sess.RemoteAddr()), "fp", fingerprint(sess.PublicKey()))
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: too many rooms created recently; please try again later\r\n")
+			_ = sess.Exit(1)
 			return
 		}
 		room, err := s.Mesh.Store.CreateRoom(key)

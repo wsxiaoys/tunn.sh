@@ -284,7 +284,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	served := make(chan error, 1)
-	go func() { served <- srv.SSH.ListenAndServe() }()
+	go func() { served <- srv.ListenAndServeSSH() }()
 	select {
 	case err := <-served:
 		slog.Error("ssh server failed", "err", err)
