@@ -1,14 +1,17 @@
 package dialcli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -579,4 +582,114 @@ func TestRetireStalePoolResetsControlMasterEvenWhenModeUnchanged(t *testing.T) {
 			t.Errorf("invocation %d = %q, want %q", i, lines[i], op)
 		}
 	}
+}
+
+// noDeadlineReader wraps an io.PipeReader and returns os.ErrNoDeadline from
+// SetReadDeadline, mimicking os.Pipe on Windows.
+type noDeadlineReader struct {
+	*io.PipeReader
+	closed atomic.Bool
+}
+
+func (r *noDeadlineReader) SetReadDeadline(time.Time) error { return os.ErrNoDeadline }
+func (r *noDeadlineReader) Close() error {
+	r.closed.Store(true)
+	return r.PipeReader.Close()
+}
+
+type nopWriteCloser struct{}
+
+func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (nopWriteCloser) Close() error                { return nil }
+
+// TestRelayPipeSetReadDeadlineFallback verifies B9: when p.rd.SetReadDeadline
+// returns os.ErrNoDeadline, relayPipe falls back to a timer that unblocks Read
+// with os.ErrDeadlineExceeded (satisfying net.Error.Timeout()), cancels cleanly
+// on SetReadDeadline(time.Time{}), and stops cleanly on Close().
+func TestRelayPipeSetReadDeadlineFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("timeout_unblocks_and_returns_deadline_exceeded", func(t *testing.T) {
+		t.Parallel()
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		rd := &noDeadlineReader{PipeReader: pr}
+		rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
+		defer rp.Close()
+
+		if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+
+		readDone := make(chan error, 1)
+		go func() {
+			var buf [16]byte
+			_, err := rp.Read(buf[:])
+			readDone <- err
+		}()
+
+		select {
+		case err := <-readDone:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
+			}
+			var ne net.Error
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				t.Fatalf("Read err = %v, want net.Error with Timeout()==true", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Read did not unblock after fallback deadline")
+		}
+		if !rd.closed.Load() {
+			t.Fatal("rd was not closed when fallback deadline expired")
+		}
+	})
+
+	t.Run("clear_deadline_cancels_timer", func(t *testing.T) {
+		t.Parallel()
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		rd := &noDeadlineReader{PipeReader: pr}
+		rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
+		defer rp.Close()
+
+		if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		if err := rp.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatalf("clear SetReadDeadline: %v", err)
+		}
+
+		time.Sleep(80 * time.Millisecond)
+		if rd.closed.Load() {
+			t.Fatal("rd was closed despite clearing deadline")
+		}
+
+		go func() { _, _ = pw.Write([]byte("ok")) }()
+		var buf [8]byte
+		n, err := rp.Read(buf[:])
+		if err != nil || string(buf[:n]) != "ok" {
+			t.Fatalf("Read = (%q, %v), want (%q, nil)", string(buf[:n]), err, "ok")
+		}
+	})
+
+	t.Run("close_cancels_pending_timer", func(t *testing.T) {
+		t.Parallel()
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		rd := &noDeadlineReader{PipeReader: pr}
+		rp := &relayPipe{br: bufio.NewReader(rd), w: nopWriteCloser{}, rd: rd}
+
+		if err := rp.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		if err := rp.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		time.Sleep(80 * time.Millisecond)
+		if rp.readTimedOut.Load() {
+			t.Fatal("fallback timer fired after Close()")
+		}
+	})
 }

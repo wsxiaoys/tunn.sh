@@ -214,10 +214,14 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	key := r.peerCacheKey()
 
 	// Gather the caller's own NAT mappings (IPv4 + optional IPv6) up front so
-	// they overlap the warm race and the relay punch below.
+	// they overlap the warm race and the relay punch below. Cancel it when
+	// learnPeerOpts exits early (e.g. warm-LAN hit or error) so no orphan STUN
+	// gather lingers or races with a subsequent rebind/retry.
+	stunCtx, stunCancel := context.WithCancel(ctx)
+	defer stunCancel()
 	natCh := make(chan natRes, 1)
 	go func() {
-		s4, s6, sym := r.gatherStunDual(ctx)
+		s4, s6, sym := r.gatherStunDual(stunCtx)
 		natCh <- natRes{srflx: s4, srflx6: s6, symmetric: sym}
 	}()
 
@@ -811,6 +815,9 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 // natcache.go): a repeat dial on the same network skips the dual-STUN wait that
 // a blocked or throttled secondary server would otherwise cost every time.
 func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.Candidate, bool) {
+	if r.onStunGather != nil {
+		r.onStunGather(ctx)
+	}
 	relayHost, _ := splitRelay(r.cfg.Relay)
 	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
 		Primary:   r.cfg.StunPrimary,
@@ -848,6 +855,7 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 	probeSecondaries := secondaries
 	r.noHairpin.Store(false)
 	if hit {
+		r.noHairpin.Store(cached.NoHairpin)
 		switch cached.Class {
 		case natCacheSymmetric:
 			// Keep probing all STUN servers: a symmetric caller's port-stride
@@ -867,13 +875,9 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 			// Keep probing all servers so a split-tunnel routing-rule change is
 			// noticed, while retaining the primary mapping and never treating
 			// the NAT as symmetric.
-		case natCacheHairpin:
-			// Same primary-only fast path as "cone", plus remember that this
-			// NAT does not hairpin so same-public-IPv4 WAN punches are skipped.
-			probeSecondaries = nil
-			r.noHairpin.Store(true)
 		default:
 			// An unknown class (never served by get) is treated as a miss.
+			r.noHairpin.Store(false)
 			hit = false
 		}
 	}
@@ -892,8 +896,8 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 		}
 		// On a fresh (non-hairpin) IPv4 srflx mapping, asynchronously test
 		// whether the NAT supports hairpinning. Best-effort and never blocks
-		// the dial; a non-reply caches natCacheHairpin for subsequent dials.
-		if srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || cached.Class != natCacheHairpin) {
+		// the dial; a non-reply records NoHairpin for subsequent dials.
+		if srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || !cached.NoHairpin) {
 			probeCtx := r.udpContext()
 			if probeCtx == nil {
 				probeCtx = ctx
@@ -908,23 +912,25 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 // It never overwrites a "cone" entry with the weaker "primary_only" one while
 // the primary is still answering: a primary-only hit re-probes with the same
 // single-server shape and comes back NATUnknown, which must not erase the fact
-// that the mapping was proven endpoint-independent.
+// that the mapping was proven endpoint-independent. It also preserves NoHairpin
+// when refreshing a valid entry for the same key.
 func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEntry) {
+	noHairpin := hit && cached.NoHairpin
 	switch class {
 	case stun.NATCone:
-		cache.put(key, natCacheCone)
+		cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})
 	case stun.NATSplitExit:
-		cache.put(key, natCacheSplit)
+		cache.putEntry(key, natCacheEntry{Class: natCacheSplit, NoHairpin: noHairpin})
 	case stun.NATSymmetric:
-		cache.put(key, natCacheSymmetric)
+		cache.putEntry(key, natCacheEntry{Class: natCacheSymmetric, NoHairpin: noHairpin})
 	case stun.NATUDPBlocked, stun.NATStunTimeout:
-		cache.put(key, natCacheBlocked)
+		cache.putEntry(key, natCacheEntry{Class: natCacheBlocked, NoHairpin: noHairpin})
 	case stun.NATUnknown:
-		if hit && (cached.Class == natCacheCone || cached.Class == natCacheHairpin) {
-			cache.put(key, cached.Class)
+		if hit && cached.Class == natCacheCone {
+			cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})
 			return
 		}
-		cache.put(key, natCachePrimaryOnly)
+		cache.putEntry(key, natCacheEntry{Class: natCachePrimaryOnly, NoHairpin: noHairpin})
 	}
 }
 

@@ -41,29 +41,30 @@ const natCacheTTL = 60 * time.Second
 //   - "symmetric": a repeat dial still queries both STUN servers, because a
 //     symmetric caller's port-stride pair (p1, p2) is per-socket and must be
 //     re-learned for the node to predict the caller's next NAT port.
-//   - "hairpin": the NAT does not hairpin UDP sent to our own srflx (e.g.
-//     public Wi-Fi with AP isolation). A repeat dial still queries the primary
-//     STUN server only (like "cone") to obtain a fresh srflx for off-LAN peers,
-//     while skipping futile WAN punches to peers sharing our own public IPv4.
+//
+// Hairpinning failure is tracked orthogonally via natCacheEntry.NoHairpin so
+// recording a non-hairpinning NAT never clobbers the underlying NAT class
+// (e.g. "split" keeps probing secondaries while skipping same-public-IPv4 WAN
+// punches).
 const (
 	natCacheCone        = "cone"
 	natCachePrimaryOnly = "primary_only"
 	natCacheSplit       = "split"
 	natCacheSymmetric   = "symmetric"
 	natCacheBlocked     = "blocked"
-	natCacheHairpin     = "hairpin"
 )
 
 // hairpinProbeTimeout bounds the non-blocking UDP hairpinning self-probe. A
 // hairpinning router reflects the packet in a few milliseconds; silence past
-// this window records natCacheHairpin for the network key.
+// this window records NoHairpin on the network key's cache entry.
 const hairpinProbeTimeout = 300 * time.Millisecond
 
-// natCacheEntry is one cached classification: the class and when it was written
-// (Unix nanoseconds), so a stale entry is ignored and overwritten on the next
-// probe.
+// natCacheEntry is one cached classification: the class, whether the NAT failed
+// the hairpinning self-probe, and when it was written (Unix nanoseconds), so a
+// stale entry is ignored and overwritten on the next probe.
 type natCacheEntry struct {
 	Class     string `json:"class"`
+	NoHairpin bool   `json:"no_hairpin,omitempty"`
 	UpdatedAt int64  `json:"updated_at"`
 }
 
@@ -130,35 +131,62 @@ func (c *natCache) get(key string, now time.Time) (natCacheEntry, bool) {
 // every supported platform) with 0600 perms. Any error is swallowed: the cache
 // is an optimization, never a dependency.
 func (c *natCache) put(key, class string) {
+	c.putEntry(key, natCacheEntry{Class: class})
+}
+
+// putEntry records e for key with a fresh UpdatedAt timestamp, preserving the
+// file's other entries.
+func (c *natCache) putEntry(key string, e natCacheEntry) {
 	withCacheLock(c.path, func() {
 		f := c.load()
 		if f.Entries == nil {
 			f.Entries = map[string]natCacheEntry{}
 		}
-		f.Entries[key] = natCacheEntry{Class: class, UpdatedAt: time.Now().UnixNano()}
-		b, err := json.Marshal(f)
-		if err != nil {
-			return
-		}
-		tmp, err := os.CreateTemp(filepath.Dir(c.path), "nat-*.tmp")
-		if err != nil {
-			return
-		}
-		name := tmp.Name()
-		if _, err := tmp.Write(b); err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(name)
-			return
-		}
-		if err := tmp.Close(); err != nil {
-			_ = os.Remove(name)
-			return
-		}
-		_ = os.Chmod(name, 0o600)
-		if err := os.Rename(name, c.path); err != nil {
-			_ = os.Remove(name)
-		}
+		e.UpdatedAt = time.Now().UnixNano()
+		f.Entries[key] = e
+		c.writeLocked(f)
 	})
+}
+
+// markNoHairpin sets NoHairpin=true on key's existing valid cache entry without
+// overwriting its NAT Class. If no valid entry exists for key, it is a no-op.
+func (c *natCache) markNoHairpin(key string) {
+	withCacheLock(c.path, func() {
+		f := c.load()
+		e, ok := f.Entries[key]
+		if !ok || !validNatCacheClass(e.Class) {
+			return
+		}
+		e.NoHairpin = true
+		e.UpdatedAt = time.Now().UnixNano()
+		f.Entries[key] = e
+		c.writeLocked(f)
+	})
+}
+
+func (c *natCache) writeLocked(f natCacheFile) {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(c.path), "nat-*.tmp")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return
+	}
+	_ = os.Chmod(name, 0o600)
+	if err := os.Rename(name, c.path); err != nil {
+		_ = os.Remove(name)
+	}
 }
 
 // load reads the cache file, returning an empty cache when it is missing,
@@ -181,20 +209,20 @@ func (c *natCache) load() natCacheFile {
 // validNatCacheClass reports whether s is a class the cache may serve.
 func validNatCacheClass(s string) bool {
 	switch s {
-	case natCacheCone, natCachePrimaryOnly, natCacheSplit, natCacheSymmetric, natCacheBlocked, natCacheHairpin:
+	case natCacheCone, natCachePrimaryOnly, natCacheSplit, natCacheSymmetric, natCacheBlocked:
 		return true
 	}
 	return false
 }
 
 // ifaceFingerprint is a canonical, order-independent digest of the host's
-// usable local addresses: the sorted "ip/prefix" set (see netiface.List, which
-// already reports exactly the addresses a peer could dial). Switching Wi-Fi ↔
+// local unicast addresses: the sorted "ip/prefix" set (see netiface.ListMonitor,
+// which retains CGNAT 100.64.0.0/10 cellular/VPN interfaces). Switching Wi-Fi ↔
 // 5G or bringing up a VPN changes it, so the NAT cache key changes with it and
 // a repeat dial probes fresh rather than trusting a classification learned on
 // another link.
 func ifaceFingerprint() string {
-	addrs := netiface.List()
+	addrs := netiface.ListMonitor()
 	parts := make([]string, 0, len(addrs))
 	for _, a := range addrs {
 		parts = append(parts, a.IP.String()+"/"+a.Prefix.String())
@@ -211,9 +239,9 @@ func natCacheKey(fp, primary, secondary string) string {
 }
 
 // probeAndCacheHairpin runs a bounded, best-effort hairpinning self-probe from
-// the main UDP transport against our own IPv4 srflx and records natCacheHairpin
-// under key when no reply arrives. A canceled context or socket error is simply
-// a miss and never blocks or breaks `tunn dial`.
+// the main UDP transport against our own IPv4 srflx and marks NoHairpin on
+// key's cache entry when no reply arrives. A canceled context or socket error
+// is simply a miss and never blocks or breaks `tunn dial`.
 func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key string, srflx *proto.Candidate) {
 	if cache == nil || srflx == nil || srflx.Host == "" || srflx.Port <= 0 || isIPv6Candidate(*srflx) {
 		return
@@ -245,7 +273,7 @@ func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key 
 		// Our own Ping looped back: the NAT hairpins. Do NOT cache.
 	case <-timer.C:
 		// Silence: the NAT does not hairpin; skip same-public-IP WAN punches.
-		cache.put(key, natCacheHairpin)
+		cache.markNoHairpin(key)
 	case <-ctx.Done():
 	}
 }

@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -112,7 +113,11 @@ func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() 
 		var zero T
 		return zero, err
 	}
-	sctx, cancel := context.WithTimeout(ctx, relaySetupTimeout)
+	timeout := relaySetupTimeout
+	if c != nil && c.cfg.Pool != nil {
+		timeout = c.cfg.Pool.effectiveSetupTimeout()
+	}
+	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	type outcome struct {
 		v   T
@@ -139,11 +144,15 @@ func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() 
 		// The caller's context ending means this request was abandoned, not
 		// that the connection stalled: keep the shared client (see this
 		// function's comment).
-		if ctx.Err() == nil && rc != nil && c != nil && c.cfg.Pool != nil {
-			// Retire (activeRefs-aware), not drop: the connection is shared
-			// with the live fallback stream, so a slow setup step must not tear
-			// it down under a sibling. Matches the pooled watch path.
-			c.cfg.Pool.retire(rc)
+		if ctx.Err() == nil {
+			if rc != nil && c != nil && c.cfg.Pool != nil {
+				// Retire (activeRefs-aware), not drop: the connection is shared
+				// with the live fallback stream, so a slow setup step must not tear
+				// it down under a sibling. Matches the pooled watch path.
+				c.cfg.Pool.retire(rc)
+			}
+			var zero T
+			return zero, fmt.Errorf("%w: %w", errRelayConnStalled, sctx.Err())
 		}
 		var zero T
 		return zero, sctx.Err()

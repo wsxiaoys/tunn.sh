@@ -524,13 +524,34 @@ type relayPipe struct {
 	rd     io.ReadCloser
 	proc   *process
 	waited <-chan struct{}
+
+	// Fallback read-deadline timer for platforms where p.rd.SetReadDeadline
+	// returns os.ErrNoDeadline (e.g. Windows os.Pipe).
+	rdMu         sync.Mutex
+	rdTimer      *time.Timer
+	readTimedOut atomic.Bool
 }
 
-func (p *relayPipe) Read(b []byte) (int, error)  { return p.br.Read(b) }
+func (p *relayPipe) Read(b []byte) (int, error) {
+	n, err := p.br.Read(b)
+	if n == 0 && err != nil && p.readTimedOut.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return n, err
+}
 func (p *relayPipe) Write(b []byte) (int, error) { return p.w.Write(b) }
 func (p *relayPipe) CloseWrite() error           { return p.w.Close() }
 func (p *relayPipe) Close() error {
-	err := p.w.Close()
+	p.rdMu.Lock()
+	if p.rdTimer != nil {
+		p.rdTimer.Stop()
+		p.rdTimer = nil
+	}
+	p.rdMu.Unlock()
+	var err error
+	if p.w != nil {
+		err = p.w.Close()
+	}
 	if p.proc != nil {
 		p.proc.Kill()
 	}
@@ -549,9 +570,54 @@ func (p *relayPipe) SetDeadline(t time.Time) error {
 }
 
 func (p *relayPipe) SetReadDeadline(t time.Time) error {
-	if d, ok := p.rd.(interface{ SetReadDeadline(time.Time) error }); ok {
-		return d.SetReadDeadline(t)
+	d, ok := p.rd.(interface{ SetReadDeadline(time.Time) error })
+	if !ok {
+		return nil
 	}
+	err := d.SetReadDeadline(t)
+	if !errors.Is(err, os.ErrNoDeadline) {
+		return err
+	}
+	// Fallback when p.rd does not support SetReadDeadline (e.g. os.Pipe on
+	// Windows): arm a timer that kills the child and closes the read end when
+	// the deadline expires so a blocked Read unblocks with os.ErrDeadlineExceeded.
+	p.rdMu.Lock()
+	if p.rdTimer != nil {
+		p.rdTimer.Stop()
+		p.rdTimer = nil
+	}
+	if t.IsZero() {
+		p.rdMu.Unlock()
+		return nil
+	}
+	fire := func() {
+		p.readTimedOut.Store(true)
+		if p.proc != nil {
+			p.proc.Kill()
+		}
+		if p.rd != nil {
+			_ = p.rd.Close()
+		}
+	}
+	dur := time.Until(t)
+	if dur <= 0 {
+		p.rdMu.Unlock()
+		fire()
+		return nil
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(dur, func() {
+		p.rdMu.Lock()
+		if p.rdTimer != timer {
+			p.rdMu.Unlock()
+			return
+		}
+		p.rdTimer = nil
+		p.rdMu.Unlock()
+		fire()
+	})
+	p.rdTimer = timer
+	p.rdMu.Unlock()
 	return nil
 }
 

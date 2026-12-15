@@ -460,6 +460,10 @@ func (cfg SignalProxyConfig) socketPath() string {
 	return filepath.Join(cfg.dir(), "signal-"+signalKey(cfg.Relay)+".sock")
 }
 
+func (cfg SignalProxyConfig) lockPath() string {
+	return filepath.Join(cfg.dir(), "signal-"+signalKey(cfg.Relay)+".lock")
+}
+
 func (cfg SignalProxyConfig) effectiveReconnectDelay() time.Duration {
 	if cfg.reconnectDelay > 0 {
 		return cfg.reconnectDelay
@@ -518,7 +522,25 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(cfg.Sock)
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	sockInfo, _ := os.Stat(cfg.Sock)
+	defer func() {
+		release, ok := tryLock(cfg.lockPath())
+		if !ok {
+			// Another spawner holds the lock and is replacing the socket.
+			return
+		}
+		defer release()
+		if sockInfo != nil {
+			curInfo, err := os.Stat(cfg.Sock)
+			if err != nil || !os.SameFile(sockInfo, curInfo) {
+				return
+			}
+		}
+		_ = os.Remove(cfg.Sock)
+	}()
 	if err := os.Chmod(cfg.Sock, 0o600); err != nil {
 		ln.Close()
 		return err

@@ -11,11 +11,12 @@ import (
 // concurrent callers for the same key share one handshake without holding
 // RelayPool.mu across the network.
 type dialCall struct {
-	done   chan struct{}
-	cancel context.CancelFunc
-	reset  atomic.Bool
-	rc     *relayConn
-	err    error
+	done      chan struct{}
+	cancel    context.CancelFunc
+	startedAt time.Time
+	reset     atomic.Bool
+	rc        *relayConn
+	err       error
 }
 
 var (
@@ -113,8 +114,9 @@ func (p *RelayPool) get(ctx context.Context, cfg RelayClientConfig, key string) 
 		if call == nil {
 			dialCtx, dialCancel := context.WithCancel(context.Background())
 			call = &dialCall{
-				done:   make(chan struct{}),
-				cancel: dialCancel,
+				done:      make(chan struct{}),
+				cancel:    dialCancel,
+				startedAt: p.clockNow(),
 			}
 			p.inflight[key] = call
 			gen := p.gen
@@ -152,10 +154,10 @@ func (p *RelayPool) runDial(ctx context.Context, cfg RelayClientConfig, key stri
 	if err == nil {
 		p.mu.Lock()
 		closed := p.closed
-		stale := closed || p.gen != gen
+		stale := closed || p.gen != gen || call.reset.Load()
 		if !stale {
 			now := p.clockNow()
-			rc = &relayConn{pool: p, key: key, client: client, hostKey: hostKey, createdAt: now, lastUsed: now}
+			rc = &relayConn{pool: p, key: key, client: client, hostKey: hostKey, createdAt: call.startedAt, lastUsed: now}
 			p.conns()[key] = rc
 		}
 		if p.inflight[key] == call {
@@ -202,6 +204,7 @@ func (p *RelayPool) dialUnpooled(ctx context.Context, cfg RelayClientConfig) (*r
 			return nil, errRelayPoolClosed
 		}
 	}
+	startedAt := p.clockNow()
 	client, hostKey, err := dialRelayClient(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -211,7 +214,7 @@ func (p *RelayPool) dialUnpooled(ctx context.Context, cfg RelayClientConfig) (*r
 		pool:      p,
 		client:    client,
 		hostKey:   hostKey,
-		createdAt: now,
+		createdAt: startedAt,
 		lastUsed:  now,
 	}, nil
 }
@@ -254,9 +257,9 @@ func (p *RelayPool) retire(rc *relayConn) {
 	rc.retire()
 }
 
-// retireStale retires the cached connection for key if it was created before
-// before (or unconditionally when before is zero). Unlike Reset, it is scoped
-// to one key and never cancels in-flight dials or bumps p.gen, so concurrent
+// retireStale retires the cached connection and cancels any in-flight dial for
+// key that started before before (or unconditionally when before is zero).
+// Unlike Reset, it is scoped to one key and never bumps p.gen, so concurrent
 // sessions reconnecting after a network switch coalesce onto one fresh dial,
 // repeated backoff retries against an offline node keep reusing a freshly
 // dialed relay connection, and other pool keys stay untouched.
@@ -268,7 +271,17 @@ func (p *RelayPool) retireStale(key string, before time.Time) {
 	} else {
 		rc = nil
 	}
+	call := p.inflight[key]
+	if call != nil && (before.IsZero() || call.startedAt.Before(before)) {
+		delete(p.inflight, key)
+		call.reset.Store(true)
+	} else {
+		call = nil
+	}
 	p.mu.Unlock()
+	if call != nil {
+		call.cancel()
+	}
 	if rc != nil {
 		rc.retire()
 	}

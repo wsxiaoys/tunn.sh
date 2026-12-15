@@ -51,6 +51,7 @@ type RelayPool struct {
 	// Test seams (zero values fall back to production defaults).
 	idleTimeout       time.Duration
 	sweepInterval     time.Duration
+	setupTimeout      time.Duration
 	watchSetupTimeout time.Duration
 	muxSetupTimeout   time.Duration
 	now               func() time.Time
@@ -70,6 +71,13 @@ func (p *RelayPool) effectiveSweepInterval() time.Duration {
 		return p.sweepInterval
 	}
 	return relayPoolSweep
+}
+
+func (p *RelayPool) effectiveSetupTimeout() time.Duration {
+	if p != nil && p.setupTimeout > 0 {
+		return p.setupTimeout
+	}
+	return relaySetupTimeout
 }
 
 func (p *RelayPool) effectiveWatchSetupTimeout() time.Duration {
