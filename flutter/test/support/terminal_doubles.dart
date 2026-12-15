@@ -391,15 +391,10 @@ class ControllableAuxSession
   >
   tabActionCalls = [];
   final List<(TermState?, Completer<TermState?>)> pendingStates = [];
-  final List<Completer<TermState?>> pendingTabActions = <Completer<TermState?>>[];
+  final List<Completer<TermState?>> pendingTabActions =
+      <Completer<TermState?>>[];
   final List<
-    (
-      TerminalTabAction,
-      String?,
-      String?,
-      String?,
-      Completer<TermState?>,
-    )
+    (TerminalTabAction, String?, String?, String?, Completer<TermState?>)
   >
   pendingTabRequests = [];
   final List<List<int>> sent = <List<int>>[];
@@ -421,6 +416,12 @@ class ControllableAuxSession
   void emitStdout(String text) {
     if (!_stdout.isClosed) {
       _stdout.add(Uint8List.fromList(utf8.encode(text)));
+    }
+  }
+
+  void emitStdoutError(Object error) {
+    if (!_stdout.isClosed) {
+      _stdout.addError(error);
     }
   }
 

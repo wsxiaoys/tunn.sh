@@ -32,6 +32,7 @@ class TerminalCtrlCoordinator {
     this._onCtrlDegraded,
     this._onTabCloseStarted,
     this._onTabCloseRolledBack,
+    this._onLastTabClosed,
     bool Function()? isSynchronizedOutputActive,
     this.optimisticUnblockTtl = const Duration(seconds: 3),
     this.optimisticUnblockReconcileDelay = const Duration(milliseconds: 400),
@@ -89,6 +90,7 @@ class TerminalCtrlCoordinator {
           emitEvent: _emitEvent,
           onTabCloseStarted: _onTabCloseStarted,
           onTabCloseRolledBack: _onTabCloseRolledBack,
+          onLastTabClosed: _onLastTabClosed,
         ),
       ),
     );
@@ -114,6 +116,7 @@ class TerminalCtrlCoordinator {
   final VoidCallback? _onCtrlDegraded;
   final void Function(String tabId)? _onTabCloseStarted;
   final void Function(String tabId)? _onTabCloseRolledBack;
+  final VoidCallback? _onLastTabClosed;
 
   late final TerminalOptimisticCwdTracker _cwdTracker;
   late final TerminalTabSwitchTracker _switchTracker;
@@ -208,7 +211,9 @@ class TerminalCtrlCoordinator {
         );
       }
     }
-    return projected == null ? _tabs : List<TerminalTab>.unmodifiable(projected);
+    return projected == null
+        ? _tabs
+        : List<TerminalTab>.unmodifiable(projected);
   }
 
   List<TermHarness> get availableHarnesses => _harnesses;
@@ -216,7 +221,9 @@ class TerminalCtrlCoordinator {
   TerminalTab? get activeTab => activeTabIn(tabs);
 
   bool get hasMuxer =>
-      muxer.isNotEmpty || isUsingSnapshotTabs || _optimisticSnapshotTabs != null;
+      muxer.isNotEmpty ||
+      isUsingSnapshotTabs ||
+      _optimisticSnapshotTabs != null;
 
   /// Whether this session is known to be backed by a multiplexer, preserved
   /// across disconnect/reconnect cycles. Prefers the latest live [TermState]
@@ -244,6 +251,8 @@ class TerminalCtrlCoordinator {
   bool get isSwitchingTab => _switchTracker.isSwitchingTab;
 
   bool get hasInFlightTabActions => _tabActions.inFlightCount > 0;
+
+  bool get isClosingLastTab => _tabActions.isClosingLastTab;
 
   bool get isCreatingTab => _switchTracker.isCreatingTab;
 

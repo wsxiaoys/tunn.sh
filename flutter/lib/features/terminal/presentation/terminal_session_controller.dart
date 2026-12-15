@@ -58,21 +58,19 @@ class TerminalSessionController extends ChangeNotifier {
     void Function(String tabId)? onTabCloseRolledBack,
     this.eventSink,
     this.latencyTracker,
-  }) : terminal = VtTerminal(
-         cols: autoResize ? 80 : defaultLockedTerminalColumns,
-         rows: 24,
-       )
-         ..scrollbackMaxBytes = null
-         ..scrollbackMaxLines = 10000 {
+  }) : terminal =
+           VtTerminal(
+               cols: autoResize ? 80 : defaultLockedTerminalColumns,
+               rows: 24,
+             )
+             ..scrollbackMaxBytes = null
+             ..scrollbackMaxLines = 10000 {
     viewport = VtViewport(terminal: terminal);
     imageLayer = TerminalImageLayer(
       pixelResolver: viewport.imagePixels,
       onImageReady: notifyTerminalChanged,
     );
-    localEcho = LocalEchoEngine(
-      clock: clock,
-      onChanged: notifyTerminalChanged,
-    );
+    localEcho = LocalEchoEngine(clock: clock, onChanged: notifyTerminalChanged);
     vtKeyboard = VtKeyboard(terminal);
     keyboard = TerminalKeyboardController(vtKeyboard);
     _branchResolver = RemoteGitBranchResolver(onBranchChanged: _notifyStatus);
@@ -96,6 +94,7 @@ class TerminalSessionController extends ChangeNotifier {
       },
       onTabCloseStarted: onTabCloseStarted,
       onTabCloseRolledBack: onTabCloseRolledBack,
+      onLastTabClosed: _handleLastTabClosed,
       isSynchronizedOutputActive: () =>
           !terminal.isDisposed &&
           terminal.isModeEnabled(TerminalMode.synchronizedOutput),
@@ -155,6 +154,7 @@ class TerminalSessionController extends ChangeNotifier {
       notifyStatus: _notifyStatus,
       onFail: _fail,
       getLatencyTab: () => effectiveActiveTabId ?? _ctrl.switchingTabId,
+      onLastTabClosed: _handleLastTabClosed,
     );
     _reconnect = TerminalReconnectCoordinator(
       initialDelay: reconnectInitialDelay,
@@ -273,10 +273,12 @@ class TerminalSessionController extends ChangeNotifier {
   late final TerminalReconnectCoordinator _reconnect;
 
   TerminalConnectionStatus _status = TerminalConnectionStatus.idle;
+  bool _lastTabClosed = false;
   bool _disposed = false;
   int _snapToBottomRevision = 0;
 
   TerminalConnectionStatus get status => _status;
+  bool get lastTabClosed => _lastTabClosed;
   String get title => host.name;
 
   /// The live tunnel route for the active session, when the embedded dial
@@ -569,6 +571,7 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   bool get shouldConnect =>
+      !_lastTabClosed &&
       !_transport.isDisconnecting &&
       (_status == TerminalConnectionStatus.idle ||
           _status == TerminalConnectionStatus.disconnected ||
@@ -714,6 +717,18 @@ class TerminalSessionController extends ChangeNotifier {
     );
   }
 
+  void _handleLastTabClosed() {
+    if (_lastTabClosed || _disposed) {
+      return;
+    }
+    _lastTabClosed = true;
+    _reconnect.onUserDisconnect();
+    _notifyStatus();
+    if (_status == TerminalConnectionStatus.connected) {
+      unawaited(disconnect());
+    }
+  }
+
   void _notifyStatus() {
     if (_disposed) {
       return;
@@ -726,11 +741,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (sink == null) return;
     try {
       sink(
-        TerminalEvent(
-          timestamp: DateTime.now(),
-          kind: kind,
-          fields: fields,
-        ),
+        TerminalEvent(timestamp: DateTime.now(), kind: kind, fields: fields),
       );
     } catch (_) {}
   }
@@ -745,11 +756,7 @@ class TerminalSessionController extends ChangeNotifier {
       localEcho.clear(resetMute: true);
     }
     _routeTracker.syncNotice();
-    _emit('status', {
-      'from': prev.name,
-      'to': next.name,
-      'reason': reason,
-    });
+    _emit('status', {'from': prev.name, 'to': next.name, 'reason': reason});
   }
 
   void _fail(String message) {

@@ -65,6 +65,7 @@ class TerminalTabActionHooks {
     required this.emitEvent,
     this.onTabCloseStarted,
     this.onTabCloseRolledBack,
+    this.onLastTabClosed,
   });
 
   final void Function(TermState state, {required bool applyTabs}) applyState;
@@ -74,6 +75,7 @@ class TerminalTabActionHooks {
   final void Function(String kind, Map<String, Object?> fields) emitEvent;
   final void Function(String tabId)? onTabCloseStarted;
   final void Function(String tabId)? onTabCloseRolledBack;
+  final VoidCallback? onLastTabClosed;
 }
 
 /// Carries the reads, writes, and callbacks that `TerminalTabActionRunner`

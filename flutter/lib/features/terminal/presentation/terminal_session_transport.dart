@@ -42,6 +42,7 @@ class TerminalSessionTransport {
     required this._notifyStatus,
     required this._onFail,
     required this._getLatencyTab,
+    required this._onLastTabClosed,
   });
 
   final RoomTarget host;
@@ -64,6 +65,7 @@ class TerminalSessionTransport {
   final VoidCallback _notifyStatus;
   final void Function(String message) _onFail;
   final String? Function() _getLatencyTab;
+  final VoidCallback _onLastTabClosed;
 
   SshTerminalSession? _session;
   StreamSubscription<String>? _stdoutSubscription;
@@ -128,7 +130,9 @@ class TerminalSessionTransport {
         initialTabId: requestedInitialTab,
         keepSize: !_io.autoResize,
       );
-      if (_isDisposed() || generation != _connectionGeneration || _disconnecting) {
+      if (_isDisposed() ||
+          generation != _connectionGeneration ||
+          _disconnecting) {
         unawaited(session.close());
         return;
       }
@@ -151,8 +155,22 @@ class TerminalSessionTransport {
         if (_getStatus() == TerminalConnectionStatus.connected &&
             !reconnect.userDisconnected &&
             !_disconnecting) {
+          final closingLastTab = _ctrl.isClosingLastTab;
           _io.releaseResizeHold();
           _io.disarmSilentReconnectReset();
+          if (closingLastTab) {
+            reconnect.onUserDisconnect();
+            _setStatus(
+              TerminalConnectionStatus.disconnected,
+              reason: 'last_tab_closed',
+            );
+            _ctrl.stopPolling();
+            _ctrl.clearStatus();
+            unawaited(resetFilesCache());
+            _onLastTabClosed();
+            _notifyStatus();
+            return;
+          }
           _setStatus(
             TerminalConnectionStatus.disconnected,
             reason: 'stream_closed',
@@ -336,6 +354,7 @@ class TerminalSessionTransport {
     if (_isDisposed() || _getStatus() != TerminalConnectionStatus.connected) {
       return;
     }
+    final closingLastTab = _ctrl.isClosingLastTab;
     final reconnect = _getReconnect();
     _io.releaseResizeHold();
     _io.disarmSilentReconnectReset();
@@ -344,6 +363,16 @@ class TerminalSessionTransport {
     _firstStdoutRecordedForConnection = false;
     _sinceConnectedStopwatch = null;
     unawaited(resetFilesCache());
+    if (closingLastTab) {
+      reconnect.onUserDisconnect();
+      _setStatus(
+        TerminalConnectionStatus.disconnected,
+        reason: 'last_tab_closed',
+      );
+      _onLastTabClosed();
+      _notifyStatus();
+      return;
+    }
     _setStatus(TerminalConnectionStatus.failed, reason: 'stream_error');
     if (reconnect.userDisconnected) {
       _io.writeTerminal('\r\n$error\r\n');
