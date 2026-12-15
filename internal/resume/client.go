@@ -39,14 +39,10 @@ type Client struct {
 	// probeMu guards the network-change liveness probe state (see ProbeNow): at
 	// most one probe is in flight per transport generation. Lock order is
 	// strictly probeMu -> s.mu (never s.mu -> probeMu).
-	probeMu      sync.Mutex
-	probing      bool
-	probeGen     uint64
-	probeSeq     uint64
-	probeRecvSeq uint64
-	probeStart   time.Time
-	hedgedGen    uint64
-	hedgedDone   chan struct{}
+	probeMu     sync.Mutex
+	activeProbe *probeFlight
+	hedgedGen   uint64
+	hedgedDone  chan struct{}
 
 	// hedgedCh hands a speculatively dialed transport from ProbeNow's hedged
 	// dial to Run() if the old transport detaches before SwapTransport runs.

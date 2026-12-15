@@ -18,6 +18,15 @@ type hedgedResult struct {
 	commit   func()
 }
 
+// probeFlight tracks one in-flight liveness probe on a transport generation and
+// any callbacks waiting for confirmation that the probed transport answered.
+type probeFlight struct {
+	gen     uint64
+	recvSeq uint64
+	start   time.Time
+	onAlive []func()
+}
+
 // ProbeNow asks the active transport to prove it is alive right now. It is
 // called when the caller notices a userspace network change or a wake from
 // sleep (internal/netmon): it sends a PING and, if no frame is received within
@@ -27,6 +36,16 @@ type hedgedResult struct {
 // no-op when the session has no live transport, or while a probe for the same
 // transport generation is already in flight.
 func (c *Client) ProbeNow() {
+	c.ProbeNowWithAlive(nil)
+}
+
+// ProbeNowWithAlive is ProbeNow with an optional callback invoked once if and
+// only if the probed transport generation proves alive by receiving a peer
+// frame before timeout, detach, close, or supersession. If a probe is already
+// in flight on the same generation, onAlive joins it. If the session is already
+// detached or closed, onAlive is not called (and wakeRetry is still signaled
+// when detached).
+func (c *Client) ProbeNowWithAlive(onAlive func()) {
 	if c.cfg.OnProbe != nil {
 		c.cfg.OnProbe()
 	}
@@ -42,24 +61,37 @@ func (c *Client) ProbeNow() {
 	}
 	start := c.s.clockNow()
 	c.probeMu.Lock()
-	if c.probing && c.probeGen == gen && !c.s.receivedSince(c.probeStart, c.probeRecvSeq) {
+	if ap := c.activeProbe; ap != nil && ap.gen == gen && !c.s.receivedSince(ap.start, ap.recvSeq) {
+		if onAlive != nil {
+			ap.onAlive = append(ap.onAlive, onAlive)
+		}
 		c.probeMu.Unlock()
 		return
 	}
-	c.probeSeq++
-	seq := c.probeSeq
-	c.probing = true
-	c.probeGen = gen
-	c.probeRecvSeq = recvSeq
-	c.probeStart = start
+	ap := &probeFlight{
+		gen:     gen,
+		recvSeq: recvSeq,
+		start:   start,
+	}
+	if onAlive != nil {
+		ap.onAlive = []func(){onAlive}
+	}
+	c.activeProbe = ap
 	c.probeMu.Unlock()
 
-	clearProbing := func() {
+	finishProbe := func(alive bool) {
 		c.probeMu.Lock()
-		if c.probeSeq == seq {
-			c.probing = false
+		if c.activeProbe == ap {
+			c.activeProbe = nil
 		}
+		cbs := ap.onAlive
+		ap.onAlive = nil
 		c.probeMu.Unlock()
+		if alive {
+			for _, cb := range cbs {
+				cb()
+			}
+		}
 	}
 
 	timeout := c.s.effectiveProbeTimeout()
@@ -76,7 +108,7 @@ func (c *Client) ProbeNow() {
 		c.s.queuePing()
 	}
 	go func() {
-		defer clearProbing()
+		defer finishProbe(false)
 		t := time.NewTimer(timeout)
 		defer t.Stop()
 
@@ -91,14 +123,20 @@ func (c *Client) ProbeNow() {
 		}
 
 		for {
-			resolved, recvWake := c.s.probeStatus(gen, start, recvSeq)
-			if resolved {
+			st, recvWake := c.s.probeStatus(gen, start, recvSeq)
+			switch st {
+			case probeAlive:
+				finishProbe(true)
+				return
+			case probeEnded:
+				finishProbe(false)
 				return
 			}
 			select {
 			case <-recvWake:
 				continue
 			case <-c.s.done:
+				finishProbe(false)
 				return
 			case <-hedgeC:
 				if rem := hedgeDeadline.Sub(c.s.clockNow()); rem > 0 {
@@ -112,7 +150,11 @@ func (c *Client) ProbeNow() {
 					t.Reset(rem)
 					continue
 				}
-				clearProbing()
+				if st, _ := c.s.probeStatus(gen, start, recvSeq); st == probeAlive {
+					finishProbe(true)
+					return
+				}
+				finishProbe(false)
 				// Nothing arrived in the probe window: if the transport is
 				// still connected, un-answered, unfrozen, and not backpressured,
 				// sever it so Run immediately enters redial.

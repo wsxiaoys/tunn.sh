@@ -817,16 +817,28 @@ func (s *session) receivedSince(t time.Time, seq uint64) bool {
 	return s.recvSeq > seq || s.lastRecv.After(t)
 }
 
+type probeOutcome int
+
+const (
+	probePending probeOutcome = iota
+	probeAlive
+	probeEnded
+)
+
 // probeStatus checks whether a probe started at (since, sinceSeq) on generation
-// gen is already resolved (any frame received since, or generation no longer
-// active). When unresolved it returns the current recvWake channel to select on.
-func (s *session) probeStatus(gen uint64, since time.Time, sinceSeq uint64) (resolved bool, recvWake <-chan struct{}) {
+// gen is still pending, resolved alive (any frame received on gen since), or
+// ended (session closed, detached, or generation superseded). When pending it
+// returns the current recvWake channel to select on.
+func (s *session) probeStatus(gen uint64, since time.Time, sinceSeq uint64) (probeOutcome, <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || !s.connected || s.gen != gen || s.recvSeq > sinceSeq || s.lastRecv.After(since) {
-		return true, nil
+	if s.closed || !s.connected || s.gen != gen {
+		return probeEnded, nil
 	}
-	return false, s.recvWake
+	if s.recvSeq > sinceSeq || s.lastRecv.After(since) {
+		return probeAlive, nil
+	}
+	return probePending, s.recvWake
 }
 
 // backpressuredLocked reports whether the incoming byte queue is at its cap.

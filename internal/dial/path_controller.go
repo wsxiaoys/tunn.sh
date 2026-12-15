@@ -50,14 +50,15 @@ type roamPolicyCfg struct {
 }
 
 type roamDecision struct {
-	epoch        uint64
-	newEpoch     bool
-	retirePool   bool
-	tryMigrate   bool
-	probeNow     bool
-	kickUpgrade  bool
-	rearmHold    bool
-	rebindNeeded bool
+	epoch              uint64
+	newEpoch           bool
+	retirePool         bool
+	tryMigrate         bool
+	probeNow           bool
+	kickUpgrade        bool
+	kickUpgradeOnAlive bool
+	rearmHold          bool
+	rebindNeeded       bool
 }
 
 // pathController owns the runner's active path tier, strategic cooldown ledger,
@@ -72,10 +73,11 @@ type pathController struct {
 	mu sync.Mutex
 
 	// Active path state.
-	tier          pathTier
-	routeKind     string
-	tierChangedAt time.Time
-	lastDirectAt  time.Time
+	tier            pathTier
+	routeKind       string
+	activePeerRelay string
+	tierChangedAt   time.Time
+	lastDirectAt    time.Time
 
 	// Single route publication exit state.
 	linkDown    bool
@@ -100,6 +102,8 @@ type pathController struct {
 	lastPathActionEpoch uint64
 	lastPathActionValid bool
 	lastProbeAt         time.Time
+	pendingUpgrade      bool
+	pendingUpgradeEpoch uint64
 
 	// Strategic cooldown ledger.
 	directCooldown    tierCooldown
@@ -255,6 +259,8 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 	dec.newEpoch = newEpoch
 
 	if newEpoch {
+		pc.pendingUpgrade = false
+		pc.pendingUpgradeEpoch = 0
 		prevHold := pc.directHoldRemainingLocked(cfg.upgradeCooldown, now)
 		pc.haveFP = true
 		pc.lastFP = ev.fp
@@ -293,7 +299,9 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 			pc.lastPathActionEpoch = dec.epoch
 			pc.lastPathActionValid = true
 			if remHold <= 0 {
-				dec.kickUpgrade = true
+				pc.pendingUpgrade = true
+				pc.pendingUpgradeEpoch = dec.epoch
+				dec.kickUpgradeOnAlive = true
 			} else if remHold < prevHold {
 				dec.rearmHold = true
 			}
@@ -396,7 +404,39 @@ func (pc *pathController) directSince() time.Time {
 func (pc *pathController) setPathTier(t pathTier) {
 	pc.mu.Lock()
 	pc.tier = t
+	if t != pathPeerRelay {
+		pc.activePeerRelay = ""
+	}
 	pc.mu.Unlock()
+}
+
+func (pc *pathController) setActivePeerRelay(name string) {
+	pc.mu.Lock()
+	pc.activePeerRelay = name
+	pc.mu.Unlock()
+}
+
+func (pc *pathController) activePeerRelayName() string {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if pc.tier != pathPeerRelay {
+		return ""
+	}
+	return pc.activePeerRelay
+}
+
+func (pc *pathController) consumePendingUpgrade(epoch uint64, cooldown time.Duration, now time.Time) bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if !pc.pendingUpgrade || pc.pendingUpgradeEpoch != epoch || pc.roamEpoch != epoch || pc.linkDown || pc.tier == pathDirect {
+		return false
+	}
+	if pc.directHoldRemainingLocked(cooldown, now) > 0 {
+		return false
+	}
+	pc.pendingUpgrade = false
+	pc.pendingUpgradeEpoch = 0
+	return true
 }
 
 func (pc *pathController) currentTier() pathTier {
@@ -497,6 +537,8 @@ func (pc *pathController) onLinkDown() {
 	pc.mu.Lock()
 	pc.linkDown = true
 	pc.parkedRoute = nil
+	pc.pendingUpgrade = false
+	pc.pendingUpgradeEpoch = 0
 	pc.mu.Unlock()
 }
 
@@ -675,6 +717,13 @@ func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	pc.tier = newTier
 	pc.tierChangedAt = now
 	pc.routeKind = w.kind
+	if newTier == pathPeerRelay {
+		pc.activePeerRelay = w.relayName
+	} else {
+		pc.activePeerRelay = ""
+	}
+	pc.pendingUpgrade = false
+	pc.pendingUpgradeEpoch = 0
 	pc.upgradeFailStreak = 0
 	pc.clearTierCooldownLocked(newTier)
 	if newTier == pathDirect {
@@ -703,6 +752,13 @@ func (pc *pathController) commitDowngrade(w *winner, info directDegradeInfo, now
 	pc.tier = newTier
 	pc.tierChangedAt = now
 	pc.routeKind = w.kind
+	if newTier == pathPeerRelay {
+		pc.activePeerRelay = w.relayName
+	} else {
+		pc.activePeerRelay = ""
+	}
+	pc.pendingUpgrade = false
+	pc.pendingUpgradeEpoch = 0
 	pc.directDegraded = true
 	pc.degradedAt = now
 	pc.degradedRTT = info.rtt
@@ -725,6 +781,9 @@ func (pc *pathController) commitHedgeFallback(w *winner, now time.Time, cooldown
 	wasDirect := pc.tier == pathDirect
 	directSince := pc.lastDirectAt
 	pc.tier = pathRelay
+	pc.activePeerRelay = ""
+	pc.pendingUpgrade = false
+	pc.pendingUpgradeEpoch = 0
 	pc.lastDirectAt = time.Time{}
 	pc.upgradeFailStreak = 0
 	if w != nil {
@@ -759,6 +818,13 @@ func (pc *pathController) commitRedial(w *winner, park bool, now time.Time) {
 	newTier := tierForKind(w.kind)
 	pc.tier = newTier
 	pc.routeKind = w.kind
+	if newTier == pathPeerRelay {
+		pc.activePeerRelay = w.relayName
+	} else {
+		pc.activePeerRelay = ""
+	}
+	pc.pendingUpgrade = false
+	pc.pendingUpgradeEpoch = 0
 	if park {
 		pc.parkedRoute = w
 	}

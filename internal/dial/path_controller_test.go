@@ -171,15 +171,18 @@ func TestPathControllerRapidNewEpochHedgeHoldPreservation(t *testing.T) {
 	}
 
 	// Genuine roam well past DefaultUpgradeCooldown (e.g. +35s from last hedge)
-	// clears the expired hedge hold cleanly and kicks upgrade.
+	// clears the expired hedge hold cleanly and defers upgrade kick until probe alive.
 	decLate := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
 		kind:   netmon.ReasonIface,
 		fp:     "net-2",
 		at:     t0.Add(40 * time.Second),
 	}, cfg)
-	if !decLate.newEpoch || !decLate.kickUpgrade {
-		t.Fatalf("late newEpoch after cooldown = %+v, want newEpoch=true kickUpgrade=true", decLate)
+	if !decLate.newEpoch || decLate.kickUpgrade || !decLate.kickUpgradeOnAlive {
+		t.Fatalf("late newEpoch after cooldown = %+v, want newEpoch=true kickUpgrade=false kickUpgradeOnAlive=true", decLate)
+	}
+	if !pc.consumePendingUpgrade(decLate.epoch, cfg.upgradeCooldown, t0.Add(40*time.Second)) {
+		t.Fatal("consumePendingUpgrade = false after late roam, want true")
 	}
 	if rem := pc.hedgeHoldRemaining(t0.Add(40 * time.Second)); rem != 0 {
 		t.Fatalf("hedgeHoldRemaining after late roam = %s, want 0", rem)
@@ -471,8 +474,13 @@ func TestB4EmptyFingerprintOfflineTransition(t *testing.T) {
 		if tier == pathDirect && !decBack.tryMigrate {
 			t.Fatalf("tier direct recovery = %+v, want tryMigrate=true", decBack)
 		}
-		if tier != pathDirect && (!decBack.kickUpgrade || !decBack.rebindNeeded) {
-			t.Fatalf("tier %s recovery = %+v, want kickUpgrade=true rebindNeeded=true", tier, decBack)
+		if tier != pathDirect {
+			if decBack.kickUpgrade || !decBack.kickUpgradeOnAlive || !decBack.rebindNeeded {
+				t.Fatalf("tier %s recovery = %+v, want kickUpgrade=false kickUpgradeOnAlive=true rebindNeeded=true", tier, decBack)
+			}
+			if !pc.consumePendingUpgrade(decBack.epoch, cfg.upgradeCooldown, t0.Add(10*time.Second)) {
+				t.Fatalf("tier %s consumePendingUpgrade = false, want true", tier)
+			}
 		}
 	}
 }
@@ -537,5 +545,138 @@ func TestB17RemHoldSetsLastPathActionEpoch(t *testing.T) {
 	}, cfg)
 	if decWake2.rebindNeeded || decWake2.kickUpgrade || !decWake2.probeNow {
 		t.Fatalf("decWake2 (after hold) = %+v, want rebindNeeded=false kickUpgrade=false probeNow=true", decWake2)
+	}
+}
+
+func TestPathControllerActivePeerRelayTracking(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0)
+	var pc pathController
+
+	if got := pc.activePeerRelayName(); got != "" {
+		t.Fatalf("initial activePeerRelayName = %q, want empty", got)
+	}
+
+	// commitSwap to pathPeerRelay sets activePeerRelayName.
+	pc.commitSwap(&winner{kind: "peer-relay", relayName: "r1"}, now)
+	if got := pc.activePeerRelayName(); got != "r1" {
+		t.Fatalf("after commitSwap(r1): activePeerRelayName = %q, want r1", got)
+	}
+
+	// Lateral swap to another peer relay updates activePeerRelayName.
+	pc.commitSwap(&winner{kind: "peer-relay", relayName: "r2"}, now.Add(time.Second))
+	if got := pc.activePeerRelayName(); got != "r2" {
+		t.Fatalf("after lateral commitSwap(r2): activePeerRelayName = %q, want r2", got)
+	}
+
+	// Transition to pathDirect clears activePeerRelayName.
+	pc.commitSwap(&winner{kind: "direct-wan"}, now.Add(2*time.Second))
+	if got := pc.activePeerRelayName(); got != "" {
+		t.Fatalf("after commitSwap(direct-wan): activePeerRelayName = %q, want empty", got)
+	}
+
+	// commitDowngrade to pathPeerRelay records relayName.
+	pc.commitDowngrade(&winner{kind: "peer-relay", relayName: "r3"}, directDegradeInfo{rtt: 400 * time.Millisecond}, now.Add(3*time.Second))
+	if got := pc.activePeerRelayName(); got != "r3" {
+		t.Fatalf("after commitDowngrade(r3): activePeerRelayName = %q, want r3", got)
+	}
+
+	// commitHedgeFallback transitions to pathRelay and clears activePeerRelayName.
+	pc.commitHedgeFallback(&winner{kind: "relay"}, now.Add(4*time.Second), DefaultUpgradeCooldown, func(int) time.Duration { return 0 })
+	if got := pc.activePeerRelayName(); got != "" {
+		t.Fatalf("after commitHedgeFallback: activePeerRelayName = %q, want empty", got)
+	}
+
+	// commitRedial to pathPeerRelay records relayName; commitRedial to relay clears it.
+	pc.commitRedial(&winner{kind: "peer-relay", relayName: "r4"}, true, now.Add(5*time.Second))
+	if got := pc.activePeerRelayName(); got != "r4" {
+		t.Fatalf("after commitRedial(r4): activePeerRelayName = %q, want r4", got)
+	}
+	pc.commitRedial(&winner{kind: "relay"}, true, now.Add(6*time.Second))
+	if got := pc.activePeerRelayName(); got != "" {
+		t.Fatalf("after commitRedial(relay): activePeerRelayName = %q, want empty", got)
+	}
+
+	// setActivePeerRelay only returns non-empty when tier == pathPeerRelay, and setPathTier clears on non-peer-relay.
+	pc.setPathTier(pathPeerRelay)
+	pc.setActivePeerRelay("r5")
+	if got := pc.activePeerRelayName(); got != "r5" {
+		t.Fatalf("after setActivePeerRelay(r5): activePeerRelayName = %q, want r5", got)
+	}
+	pc.setPathTier(pathDirect)
+	if got := pc.activePeerRelayName(); got != "" {
+		t.Fatalf("after setPathTier(pathDirect): activePeerRelayName = %q, want empty", got)
+	}
+}
+
+func TestPathControllerConsumePendingUpgrade(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+
+	// 1. Happy path: newEpoch on non-direct arms pendingUpgrade, consume succeeds once.
+	var pc pathController
+	pc.initFP("net-0")
+	pc.setPathTier(pathRelay)
+	dec := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-1", at: t0}, cfg)
+	if !dec.kickUpgradeOnAlive || dec.kickUpgrade {
+		t.Fatalf("dec = %+v, want kickUpgradeOnAlive=true kickUpgrade=false", dec)
+	}
+	// Wrong epoch must return false and preserve pending.
+	if pc.consumePendingUpgrade(dec.epoch+1, cfg.upgradeCooldown, t0) {
+		t.Fatal("consumePendingUpgrade succeeded with mismatched epoch")
+	}
+	if !pc.consumePendingUpgrade(dec.epoch, cfg.upgradeCooldown, t0) {
+		t.Fatal("consumePendingUpgrade = false on matching epoch, want true")
+	}
+	// Second consume must return false.
+	if pc.consumePendingUpgrade(dec.epoch, cfg.upgradeCooldown, t0) {
+		t.Fatal("second consumePendingUpgrade = true, want false")
+	}
+
+	// 2. Epoch superseded by another newEpoch invalidates old epoch's pending upgrade.
+	dec1 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-2", at: t0.Add(time.Second)}, cfg)
+	dec2 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-3", at: t0.Add(2 * time.Second)}, cfg)
+	if pc.consumePendingUpgrade(dec1.epoch, cfg.upgradeCooldown, t0.Add(2*time.Second)) {
+		t.Fatal("consumePendingUpgrade succeeded for superseded epoch")
+	}
+	if !pc.consumePendingUpgrade(dec2.epoch, cfg.upgradeCooldown, t0.Add(2*time.Second)) {
+		t.Fatal("consumePendingUpgrade failed for latest epoch")
+	}
+
+	// 3. onLinkDown clears pendingUpgrade.
+	dec3 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-4", at: t0.Add(3 * time.Second)}, cfg)
+	pc.onLinkDown()
+	if pc.consumePendingUpgrade(dec3.epoch, cfg.upgradeCooldown, t0.Add(3*time.Second)) {
+		t.Fatal("consumePendingUpgrade succeeded after onLinkDown")
+	}
+	pc.onLinkUp()
+	if pc.consumePendingUpgrade(dec3.epoch, cfg.upgradeCooldown, t0.Add(3*time.Second)) {
+		t.Fatal("consumePendingUpgrade succeeded after onLinkDown+onLinkUp (must stay cleared)")
+	}
+
+	// 4. Tier changed to pathDirect clears/rejects pendingUpgrade.
+	dec4 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-5", at: t0.Add(4 * time.Second)}, cfg)
+	pc.commitSwap(&winner{kind: "direct-wan"}, t0.Add(4*time.Second))
+	if pc.consumePendingUpgrade(dec4.epoch, cfg.upgradeCooldown, t0.Add(4*time.Second)) {
+		t.Fatal("consumePendingUpgrade succeeded after commitSwap(direct)")
+	}
+
+	// 5. commitHedgeFallback clears pendingUpgrade.
+	pc.setPathTier(pathPeerRelay)
+	dec5 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-6", at: t0.Add(5 * time.Second)}, cfg)
+	pc.commitHedgeFallback(&winner{kind: "relay"}, t0.Add(5*time.Second), cfg.upgradeCooldown, func(int) time.Duration { return 0 })
+	if pc.consumePendingUpgrade(dec5.epoch, cfg.upgradeCooldown, t0.Add(5*time.Second)) {
+		t.Fatal("consumePendingUpgrade succeeded after commitHedgeFallback")
+	}
+
+	// 6. commitRedial clears pendingUpgrade.
+	dec6 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-7", at: t0.Add(6 * time.Second)}, cfg)
+	pc.commitRedial(&winner{kind: "relay"}, false, t0.Add(6*time.Second))
+	if pc.consumePendingUpgrade(dec6.epoch, cfg.upgradeCooldown, t0.Add(6*time.Second)) {
+		t.Fatal("consumePendingUpgrade succeeded after commitRedial")
 	}
 }

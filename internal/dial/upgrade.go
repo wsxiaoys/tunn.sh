@@ -731,11 +731,16 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 	}
 	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
 	defer cancel()
+	var skipPeerRelay string
+	if tier == pathPeerRelay {
+		skipPeerRelay = r.pathCtrl.activePeerRelayName()
+	}
 	w, _, err := r.runRace(rctx, p, raceOpts{
 		allowRelay:     false,
 		allowPeerRelay: allowPeerRelay,
 		eagerPeerRelay: tier == pathRelay,
 		acceptDirect:   acceptDirect,
+		skipPeerRelay:  skipPeerRelay,
 	})
 	return w, err
 }
@@ -825,6 +830,7 @@ func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRe
 		allowPeerRelay: allowPeerRelay,
 		eagerPeerRelay: false,
 		acceptDirect:   acceptDirect,
+		skipPeerRelay:  r.pathCtrl.activePeerRelayName(),
 	})
 	if err != nil || w == nil {
 		pr.shutdownUDP()
