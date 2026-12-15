@@ -47,10 +47,12 @@ const (
 )
 
 type pendingChallenge struct {
-	addr      netip.AddrPort
-	side      relaySide
-	nonce     [proto.GeneveNonceLen]byte
-	expiresAt time.Time
+	addr        netip.AddrPort
+	side        relaySide
+	nonce       [proto.GeneveNonceLen]byte
+	expiresAt   time.Time
+	sideBindSeq uint64
+	sideDataSeq uint64
 }
 
 // relaySlot is one Geneve VNI forwarding slot armed on relay node R.
@@ -70,6 +72,8 @@ type relaySlot struct {
 	createdAt           time.Time
 
 	lastActivity atomic.Int64 // unix nanos; updated lock-free on the hot path
+	dataSeqA     atomic.Uint64
+	dataSeqB     atomic.Uint64
 
 	mu            sync.RWMutex
 	addrA         netip.AddrPort
@@ -78,6 +82,8 @@ type relaySlot struct {
 	udpB          *net.UDPAddr
 	boundA        bool
 	boundB        bool
+	bindSeqA      uint64
+	bindSeqB      uint64
 	lastNonceA    [proto.GeneveNonceLen]byte
 	hasLastNonceA bool
 	lastNonceB    [proto.GeneveNonceLen]byte
@@ -300,11 +306,21 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 		if len(kept) >= relayMaxPendingChallenges {
 			kept = kept[1:]
 		}
+		var bindSeq, dataSeq uint64
+		if side == sideA {
+			bindSeq = slot.bindSeqA
+			dataSeq = slot.dataSeqA.Load()
+		} else {
+			bindSeq = slot.bindSeqB
+			dataSeq = slot.dataSeqB.Load()
+		}
 		slot.pending = append(kept, pendingChallenge{
-			addr:      fromAP,
-			side:      side,
-			nonce:     nonce,
-			expiresAt: now.Add(relayChallengeTTL),
+			addr:        fromAP,
+			side:        side,
+			nonce:       nonce,
+			expiresAt:   now.Add(relayChallengeTTL),
+			sideBindSeq: bindSeq,
+			sideDataSeq: dataSeq,
 		})
 		slot.mu.Unlock()
 		slot.lastActivity.Store(now.UnixNano())
@@ -319,9 +335,9 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 			return true
 		}
 		var (
-			matched bool
-			resend  bool
-			side    relaySide
+			matched   bool
+			resend    bool
+			matchedPC pendingChallenge
 		)
 		slot.mu.Lock()
 		for i, pc := range slot.pending {
@@ -330,25 +346,45 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 			}
 			if pc.addr == fromAP && subtle.ConstantTimeCompare(pc.nonce[:], nonce[:]) == 1 {
 				matched = true
-				side = pc.side
+				matchedPC = pc
 				// Remove consumed challenge.
 				slot.pending = append(slot.pending[:i], slot.pending[i+1:]...)
 				break
 			}
 		}
 		if matched {
-			if side == sideA {
+			if matchedPC.side == sideA {
+				if slot.boundA && fromAP != slot.addrA &&
+					(matchedPC.sideBindSeq != slot.bindSeqA || matchedPC.sideDataSeq != slot.dataSeqA.Load()) {
+					slot.mu.Unlock()
+					return true
+				}
+				wasBound := slot.boundA
+				oldAddr := slot.addrA
 				slot.addrA = fromAP
 				slot.udpA = net.UDPAddrFromAddrPort(fromAP)
 				slot.boundA = true
 				slot.lastNonceA = nonce
 				slot.hasLastNonceA = true
+				if !wasBound || oldAddr != fromAP {
+					slot.bindSeqA++
+				}
 			} else {
+				if slot.boundB && fromAP != slot.addrB &&
+					(matchedPC.sideBindSeq != slot.bindSeqB || matchedPC.sideDataSeq != slot.dataSeqB.Load()) {
+					slot.mu.Unlock()
+					return true
+				}
+				wasBound := slot.boundB
+				oldAddr := slot.addrB
 				slot.addrB = fromAP
 				slot.udpB = net.UDPAddrFromAddrPort(fromAP)
 				slot.boundB = true
 				slot.lastNonceB = nonce
 				slot.hasLastNonceB = true
+				if !wasBound || oldAddr != fromAP {
+					slot.bindSeqB++
+				}
 			}
 		} else {
 			// If our previous BindAck was dropped in transit, the peer retries
@@ -395,10 +431,12 @@ func (t *relayTable) forward(vni uint32, from net.Addr, rawPkt []byte, writeTo f
 	slot.mu.RLock()
 	switch {
 	case slot.boundA && fromAP == slot.addrA:
+		slot.dataSeqA.Add(1)
 		if slot.boundB {
 			dst = slot.udpB
 		}
 	case slot.boundB && fromAP == slot.addrB:
+		slot.dataSeqB.Add(1)
 		if slot.boundA {
 			dst = slot.udpA
 		}

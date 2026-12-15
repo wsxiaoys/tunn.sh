@@ -383,9 +383,13 @@ func (p *pinger) dialCandidateTarget(ctx context.Context, tg dialTarget, detail 
 		if !ok {
 			return nil, errors.New("invalid relay address")
 		}
-		if err := p.bindGeneve(dctx, addr, tg.vni, tg.bindToken); err != nil {
+		cancelBind, err := p.bindGeneve(dctx, addr, tg.vni, tg.bindToken)
+		if err != nil {
 			return nil, wrapDialError(ctx, dctx, phaseConnect, true, detail, err)
 		}
+		defer cancelBind()
+		stopBindCancel := context.AfterFunc(dctx, cancelBind)
+		defer stopBindCancel()
 		qconn, err = p.dialRelayQUIC(dctx, geneve.NewAddr(ap, tg.vni), tg.tlsx, relayQUICConfig(), tg.allow0RTT)
 		if err != nil {
 			return nil, wrapDialError(ctx, dctx, phasePair, true, detail, err)

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -96,6 +97,11 @@ type innerServer struct {
 	// Run once the daemon lock is held (nil in a bare unit-test server, so
 	// handshake simply records nothing).
 	status *statusWriter
+
+	// everConnected records whether this server has completed at least one
+	// relay handshake, so subsequent handshakes log "reconnected to" even when
+	// Run passes a fresh per-attempt connected flag.
+	everConnected atomic.Bool
 
 	mu   sync.RWMutex
 	keys map[string]bool // ssh wire-format public keys

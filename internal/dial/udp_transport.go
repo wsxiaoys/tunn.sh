@@ -696,12 +696,12 @@ func (u *udpTransport) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Co
 // bindGeneve completes the caller's 3-way anti-amplification Geneve Bind
 // against relayAddr for (vni, token), returning as soon as BindAnswer is sent
 // so the caller can pipeline its QUIC ClientHello immediately behind it.
-func (u *udpTransport) bindGeneve(ctx context.Context, relayAddr *net.UDPAddr, vni uint32, token string) error {
+func (u *udpTransport) bindGeneve(ctx context.Context, relayAddr *net.UDPAddr, vni uint32, token string) (func(), error) {
 	b := u.geneveBindClient()
 	if b == nil {
-		return errors.New("no geneve binder")
+		return nil, errors.New("no geneve binder")
 	}
-	return b.Bind(ctx, relayAddr, vni, token, false)
+	return b.BindCancel(ctx, relayAddr, vni, token, false)
 }
 
 // dialRelayQUIC opens one end-to-end QUIC connection to target B over the
