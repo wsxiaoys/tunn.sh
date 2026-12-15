@@ -170,6 +170,9 @@ class _TerminalPageState extends State<TerminalPage>
   int _tapResolutionGeneration = 0;
   bool _showNextBlockedPill = false;
   Timer? _nextBlockedPillTimer;
+  Timer? _composeEnterTimer;
+  TerminalSessionController? _composeEnterSession;
+  String? _composeEnterScopeKey;
   String? _dismissedWhileBlockedScopeKey;
   bool _lastKeyboardUp = false;
   bool _isSyncingDraft = false;
@@ -320,6 +323,7 @@ class _TerminalPageState extends State<TerminalPage>
     unawaited(WakelockPlus.disable());
     _nextBlockedPillTimer?.cancel();
     _nextBlockedPillTimer = null;
+    _cancelPendingComposeEnter();
     _focusNode.removeListener(_handleFocusNodeChanged);
     _composeController.removeListener(_handleComposeControllerChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
@@ -442,6 +446,7 @@ class _TerminalPageState extends State<TerminalPage>
   void _syncWorkspace({bool notifyComments = true}) {
     final active = widget.workspace.activeSession;
     if (active == null) {
+      _cancelPendingComposeEnter();
       _exitingForLastTabClosed = false;
       _allowInputLineWhileBlocked = false;
       _blockedScopeKey = null;
@@ -510,6 +515,7 @@ class _TerminalPageState extends State<TerminalPage>
     final wasBlocked = _wasActiveTabBlocked;
     _lastScopeKey = scopeKey;
     if (scopeChanged || active != _focusedSession) {
+      _cancelPendingComposeEnter();
       _tapResolutionGeneration += 1;
       _tuiCommentsController.dismissTransientUi(
         clearCommentInput: true,

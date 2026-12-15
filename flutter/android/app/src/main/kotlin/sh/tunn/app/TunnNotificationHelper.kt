@@ -30,16 +30,17 @@ object TunnNotificationHelper {
     const val EXTRA_OPEN_INBOX = "sh.tunn.app.EXTRA_OPEN_INBOX"
     private const val LIVE_SUMMARY_END_TIMEOUT_MS = 90_000L
 
-    private const val EXTRA_FROM_NOTIFICATION = "sh.tunn.app.EXTRA_FROM_NOTIFICATION"
-    private const val EXTRA_TARGET_ID = "sh.tunn.app.EXTRA_TARGET_ID"
-    private const val EXTRA_TARGET_NODE = "sh.tunn.app.EXTRA_TARGET_NODE"
-    private const val EXTRA_TARGET_TAB = "sh.tunn.app.EXTRA_TARGET_TAB"
-    private const val EXTRA_TARGET_STATE = "sh.tunn.app.EXTRA_TARGET_STATE"
-    private const val EXTRA_TARGET_SINCE = "sh.tunn.app.EXTRA_TARGET_SINCE"
-    private const val EXTRA_TARGET_SNIPPET = "sh.tunn.app.EXTRA_TARGET_SNIPPET"
-    private const val EXTRA_FALLBACK_ROOM = "sh.tunn.app.EXTRA_FALLBACK_ROOM"
-    private const val EXTRA_FALLBACK_NODE = "sh.tunn.app.EXTRA_FALLBACK_NODE"
-    private const val EXTRA_FALLBACK_ID = "sh.tunn.app.EXTRA_FALLBACK_ID"
+    internal const val EXTRA_FROM_NOTIFICATION = "sh.tunn.app.EXTRA_FROM_NOTIFICATION"
+    internal const val EXTRA_TARGET_ID = "sh.tunn.app.EXTRA_TARGET_ID"
+    internal const val EXTRA_TARGET_ROOM = "sh.tunn.app.EXTRA_TARGET_ROOM"
+    internal const val EXTRA_TARGET_NODE = "sh.tunn.app.EXTRA_TARGET_NODE"
+    internal const val EXTRA_TARGET_TAB = "sh.tunn.app.EXTRA_TARGET_TAB"
+    internal const val EXTRA_TARGET_STATE = "sh.tunn.app.EXTRA_TARGET_STATE"
+    internal const val EXTRA_TARGET_SINCE = "sh.tunn.app.EXTRA_TARGET_SINCE"
+    internal const val EXTRA_TARGET_SNIPPET = "sh.tunn.app.EXTRA_TARGET_SNIPPET"
+    internal const val EXTRA_FALLBACK_ROOM = "sh.tunn.app.EXTRA_FALLBACK_ROOM"
+    internal const val EXTRA_FALLBACK_NODE = "sh.tunn.app.EXTRA_FALLBACK_NODE"
+    internal const val EXTRA_FALLBACK_ID = "sh.tunn.app.EXTRA_FALLBACK_ID"
 
     private const val NOTIF_EXTRA_ID = "tunn_id"
     private const val NOTIF_EXTRA_ROOM = "tunn_room"
@@ -145,6 +146,31 @@ object TunnNotificationHelper {
     private fun isLiveSummaryNotification(tag: String?, id: Int): Boolean =
         tag == LIVE_SUMMARY_TAG && id == LIVE_SUMMARY_NOTIFICATION_ID
 
+    internal fun populateAlertLaunchIntent(
+        intent: Intent,
+        envelope: PushAlertEnvelope,
+        presentation: PushAlertPresentation?,
+    ): Intent = intent.apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_FROM_NOTIFICATION, true)
+        if (presentation != null) {
+            putExtra(EXTRA_TARGET_ID, presentation.target["id"] ?: envelope.id)
+            putExtra(EXTRA_TARGET_ROOM, presentation.target["room"] ?: envelope.room)
+            putExtra(EXTRA_TARGET_NODE, presentation.target["node"] ?: envelope.node)
+            putExtra(EXTRA_TARGET_TAB, presentation.target["tab"] ?: presentation.agent.tab)
+            putExtra(EXTRA_TARGET_STATE, presentation.target["state"] ?: presentation.agent.state)
+            putExtra(EXTRA_TARGET_SINCE, presentation.target["since"] ?: "")
+            val snippet = presentation.target["snippet"] ?: presentation.snippet
+            if (!snippet.isNullOrEmpty()) {
+                putExtra(EXTRA_TARGET_SNIPPET, snippet)
+            }
+        } else {
+            putExtra(EXTRA_FALLBACK_ROOM, envelope.room)
+            putExtra(EXTRA_FALLBACK_NODE, envelope.node)
+            putExtra(EXTRA_FALLBACK_ID, envelope.id)
+        }
+    }
+
     fun showAlertNotification(
         context: Context,
         envelope: PushAlertEnvelope,
@@ -152,25 +178,11 @@ object TunnNotificationHelper {
     ) {
         ensureChannel(context)
 
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_FROM_NOTIFICATION, true)
-            if (presentation != null) {
-                putExtra(EXTRA_TARGET_ID, presentation.target["id"] ?: envelope.id)
-                putExtra(EXTRA_TARGET_NODE, presentation.target["node"] ?: envelope.node)
-                putExtra(EXTRA_TARGET_TAB, presentation.target["tab"] ?: presentation.agent.tab)
-                putExtra(EXTRA_TARGET_STATE, presentation.target["state"] ?: presentation.agent.state)
-                putExtra(EXTRA_TARGET_SINCE, presentation.target["since"] ?: "")
-                val snippet = presentation.target["snippet"] ?: presentation.snippet
-                if (!snippet.isNullOrEmpty()) {
-                    putExtra(EXTRA_TARGET_SNIPPET, snippet)
-                }
-            } else {
-                putExtra(EXTRA_FALLBACK_ROOM, envelope.room)
-                putExtra(EXTRA_FALLBACK_NODE, envelope.node)
-                putExtra(EXTRA_FALLBACK_ID, envelope.id)
-            }
-        }
+        val launchIntent = populateAlertLaunchIntent(
+            intent = Intent(context, MainActivity::class.java),
+            envelope = envelope,
+            presentation = presentation,
+        )
 
         val notificationId = envelope.id.hashCode()
         val pendingIntent = PendingIntent.getActivity(
@@ -338,7 +350,7 @@ object TunnNotificationHelper {
                 state = intent.getStringExtra(EXTRA_TARGET_STATE)?.takeIf { it.isNotEmpty() },
                 since = intent.getStringExtra(EXTRA_TARGET_SINCE) ?: "",
                 snippet = intent.getStringExtra(EXTRA_TARGET_SNIPPET)?.takeIf { it.isNotEmpty() },
-                room = null,
+                room = intent.getStringExtra(EXTRA_TARGET_ROOM)?.takeIf { it.isNotEmpty() },
                 id = intent.getStringExtra(EXTRA_TARGET_ID)?.takeIf { it.isNotEmpty() },
             )
         }
@@ -364,6 +376,7 @@ object TunnNotificationHelper {
         if (intent == null) return
         intent.removeExtra(EXTRA_FROM_NOTIFICATION)
         intent.removeExtra(EXTRA_TARGET_ID)
+        intent.removeExtra(EXTRA_TARGET_ROOM)
         intent.removeExtra(EXTRA_TARGET_NODE)
         intent.removeExtra(EXTRA_TARGET_TAB)
         intent.removeExtra(EXTRA_TARGET_STATE)
@@ -374,6 +387,14 @@ object TunnNotificationHelper {
         intent.removeExtra(EXTRA_FALLBACK_ID)
     }
 
+    private fun isNetworkDiagnosticDeepLink(uri: Uri?): Boolean {
+        if (uri == null) return false
+        val path = uri.path
+        return uri.scheme.equals("tunn", ignoreCase = true) &&
+            uri.host.equals("network-diagnostic", ignoreCase = true) &&
+            (path.isNullOrEmpty() || path == "/")
+    }
+
     private fun isPairingAppLink(uri: Uri?): Boolean =
         uri != null &&
             uri.scheme.equals("https", ignoreCase = true) &&
@@ -382,9 +403,10 @@ object TunnNotificationHelper {
 
     /**
      * Extracts a `tunn://inbox` deep link from a Live Status notification tap
-     * ([EXTRA_OPEN_INBOX]) or a `tunn://inbox` URI launch intent, or an
-     * `https://tunn.sh/app` pairing App Link URI (verbatim, preserving the
-     * `#fragment`).
+     * ([EXTRA_OPEN_INBOX]) or a `tunn://inbox` URI launch intent, a
+     * `tunn://network-diagnostic` URI launch intent (verbatim, preserving query
+     * parameters), or an `https://tunn.sh/app` pairing App Link URI (verbatim,
+     * preserving the `#fragment`).
      */
     fun extractDeepLink(intent: Intent?): String? {
         if (intent == null) return null
@@ -397,6 +419,9 @@ object TunnNotificationHelper {
             uri.host.equals("inbox", ignoreCase = true)
         ) {
             return "tunn://inbox"
+        }
+        if (isNetworkDiagnosticDeepLink(uri)) {
+            return uri?.toString()
         }
         if (isPairingAppLink(uri)) {
             return uri?.toString()
@@ -411,6 +436,7 @@ object TunnNotificationHelper {
         if ((uri != null &&
                 uri.scheme.equals("tunn", ignoreCase = true) &&
                 uri.host.equals("inbox", ignoreCase = true)) ||
+            isNetworkDiagnosticDeepLink(uri) ||
             isPairingAppLink(uri)
         ) {
             intent.data = null

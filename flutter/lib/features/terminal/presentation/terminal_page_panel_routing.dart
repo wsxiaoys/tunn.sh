@@ -364,17 +364,48 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
     _focusTerminalIfDirect();
   }
 
+  void _cancelPendingComposeEnter() {
+    _composeEnterTimer?.cancel();
+    _composeEnterTimer = null;
+    _composeEnterSession = null;
+    _composeEnterScopeKey = null;
+  }
+
+  void _flushPendingComposeEnterIfMatching(
+    TerminalSessionController session,
+    String scopeKey,
+  ) {
+    final wasActive = _composeEnterTimer?.isActive ?? false;
+    final pendingSession = _composeEnterSession;
+    final pendingScopeKey = _composeEnterScopeKey;
+    _cancelPendingComposeEnter();
+    if (!wasActive) {
+      return;
+    }
+    if (mounted &&
+        identical(pendingSession, session) &&
+        pendingScopeKey == scopeKey &&
+        identical(widget.workspace.activeSession, session) &&
+        TerminalComposeDraftBinder.scopeKeyOf(session) == scopeKey &&
+        session.isConnected) {
+      session.sendKey(VtKey.enter);
+    }
+  }
+
   void _handleComposeSend(
     TerminalSessionController session,
     String line, {
     bool clearDraft = true,
     bool bracketedMultiline = false,
   }) {
+    final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(session);
     if (clearDraft) {
-      _draftBinder.deleteCurrentImmediately(
-        TerminalComposeDraftBinder.scopeKeyOf(session),
-      );
+      _draftBinder.deleteCurrentImmediately(scopeKey);
     }
+    // If a previous send on this same session/tab still has a pending Enter,
+    // flush it before sending the next line so rapid back-to-back sends never
+    // concatenate onto a single line.
+    _flushPendingComposeEnterIfMatching(session, scopeKey);
     _snapTerminalToBottom();
     // Send the line, then deliver Enter as a SEPARATE write a short moment
     // later. Some remote TUIs (e.g. Claude Code and other Ink/readline apps)
@@ -389,7 +420,16 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
     } else {
       session.sendText(line);
     }
-    Future.delayed(const Duration(milliseconds: 120), () {
+    _composeEnterSession = session;
+    _composeEnterScopeKey = scopeKey;
+    _composeEnterTimer = Timer(const Duration(milliseconds: 120), () {
+      _composeEnterTimer = null;
+      _composeEnterSession = null;
+      _composeEnterScopeKey = null;
+      if (!mounted) return;
+      if (!identical(widget.workspace.activeSession, session)) return;
+      if (TerminalComposeDraftBinder.scopeKeyOf(session) != scopeKey) return;
+      if (!session.isConnected) return;
       session.sendKey(VtKey.enter);
     });
     if (wasBlocked) {
