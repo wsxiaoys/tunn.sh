@@ -38,6 +38,15 @@ var (
 // --json) it prints the initial JSON line and then a new line whenever the
 // room's nodes or their agents change, until the session closes.
 func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
+	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		return 1
+	}
+	return s.cmdInfoWithLookup(sess, args, res, ok)
+}
+
+func (s *Server) cmdInfoWithLookup(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {
 	jsonOut := false
 	watch := false
 	for _, a := range args {
@@ -53,14 +62,8 @@ func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
 			return 2
 		}
 	}
-	key := sessionKey(sess)
 	if watch {
-		return s.watchInfo(sess, key)
-	}
-	res, ok, err := s.Mesh.Store.Lookup(key)
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
-		return 1
+		return s.watchInfo(sess, sessionKey(sess))
 	}
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")

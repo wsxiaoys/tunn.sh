@@ -18,6 +18,15 @@ import (
 // the skill can name it; a key that is in no room is refused: there is no room
 // for the skill to describe.
 func (s *Server) cmdSkill(sess ssh.Session, args []string) int {
+	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		return 1
+	}
+	return s.cmdSkillWithLookup(sess, args, res, ok)
+}
+
+func (s *Server) cmdSkillWithLookup(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {
 	fs := flag.NewFlagSet("skill", flag.ContinueOnError)
 	fs.SetOutput(sess.Stderr())
 	fs.Usage = func() {
@@ -30,11 +39,6 @@ func (s *Server) cmdSkill(sess ssh.Session, args []string) int {
 	if fs.NArg() != 0 {
 		fs.Usage()
 		return 2
-	}
-	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
-		return 1
 	}
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")

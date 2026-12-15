@@ -1,0 +1,212 @@
+package server
+
+import (
+	"fmt"
+	"strings"
+)
+
+// psq single-quotes s for PowerShell.
+func psq(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+// ps1PathSetup idempotently adds $cache to the Windows User PATH and the
+// current PowerShell session PATH when $bin exists.
+const ps1PathSetup = `if (Test-Path -LiteralPath $bin) {
+  $normCache = $cache.TrimEnd('\', '/')
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $userEntries = if ($userPath) { @($userPath -split ';' | Where-Object { $_ -ne '' }) } else { @() }
+  $inUserPath = $false
+  foreach ($e in $userEntries) {
+    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inUserPath = $true; break }
+  }
+  if (-not $inUserPath) {
+    $newUserPath = if ($userEntries.Count -gt 0) { ($userEntries -join ';') + ';' + $cache } else { $cache }
+    [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+  }
+  $sessEntries = if ($env:Path) { @($env:Path -split ';' | Where-Object { $_ -ne '' }) } else { @() }
+  $inSessPath = $false
+  foreach ($e in $sessEntries) {
+    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inSessPath = $true; break }
+  }
+  if (-not $inSessPath) {
+    $env:Path = if ($env:Path) { $env:Path.TrimEnd(';') + ';' + $cache } else { $cache }
+  }
+}
+`
+
+const ps1DetectAndSha256 = `$rawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$rawArchUpper = if ($rawArch) { $rawArch.ToUpperInvariant() } else { '' }
+$arch = switch ($rawArchUpper) {
+  'AMD64' { 'amd64' }
+  'ARM64' { 'arm64' }
+  default { '' }
+}
+$platform = if ($arch) { "windows/$arch" } else { '' }
+$cache = if ($env:TUNN_CACHE) { $env:TUNN_CACHE } else { Join-Path $env:USERPROFILE '.cache\tunn.sh' }
+$cache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cache)
+$bin = Join-Path $cache 'tunn.exe'
+function Get-TunnSha256([string]$Path) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $s = [IO.File]::OpenRead($Path)
+    try {
+      return ([BitConverter]::ToString($sha.ComputeHash($s)) -replace '-', '').ToLowerInvariant()
+    } finally {
+      $s.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
+  }
+}
+`
+
+func ps1PlatformSums(clients *clientSet) string {
+	var sums strings.Builder
+	if clients == nil {
+		return ""
+	}
+	for _, platform := range clients.platforms {
+		if !strings.HasPrefix(platform, "windows/") {
+			continue
+		}
+		sum := clients.byPlatform[platform].sum()
+		if sum == "" {
+			continue
+		}
+		fmt.Fprintf(&sums, "  %s = %s\n", psq(platform), psq(sum))
+	}
+	return sums.String()
+}
+
+// ps1VerifyAndInstall returns the PowerShell SHA-256 verification and atomic
+// install block (with .old swap fallback for locked binaries), indented by ind.
+func ps1VerifyAndInstall(ind string) string {
+	return ind + `$got = Get-TunnSha256 $tmp` + "\n" +
+		ind + `if ($got -eq $sum) {` + "\n" +
+		ind + `  try {` + "\n" +
+		ind + `    Move-Item -LiteralPath $tmp -Destination $bin -Force` + "\n" +
+		ind + `  } catch {` + "\n" +
+		ind + `    $bak = "$bin.old"` + "\n" +
+		ind + `    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }` + "\n" +
+		ind + `    Move-Item -LiteralPath $bin -Destination $bak -Force` + "\n" +
+		ind + `    try {` + "\n" +
+		ind + `      Move-Item -LiteralPath $tmp -Destination $bin -Force` + "\n" +
+		ind + `    } catch {` + "\n" +
+		ind + `      try { Move-Item -LiteralPath $bak -Destination $bin -Force } catch {}` + "\n" +
+		ind + `      throw` + "\n" +
+		ind + `    }` + "\n" +
+		ind + `    Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue` + "\n" +
+		ind + `  }` + "\n" +
+		ind + `} else {` + "\n" +
+		ind + `  [Console]::Error.WriteLine("tunn.sh: checksum mismatch for tunn client; $fallbackMsg")` + "\n" +
+		ind + `}` + "\n"
+}
+
+func ps1BuildInstallScript(clients *clientSet, sshExtraInit, fetchBody string) string {
+	return ps1DetectAndSha256 + `$sums = @{
+` + ps1PlatformSums(clients) + `}
+$sum = if ($platform -and $sums.ContainsKey($platform)) { $sums[$platform] } else { '' }
+$sshSpec = if ($env:TUNN_SSH -and $env:TUNN_SSH.Trim()) { $env:TUNN_SSH.Trim() } else { 'ssh' }
+` + sshExtraInit + `$fallbackMsg = if (Test-Path -LiteralPath $bin) { 'keeping existing tunn.exe' } else { 'falling back to ProxyJump' }
+if (-not $sum) {
+  [Console]::Error.WriteLine("tunn.sh: no tunn client for $platform; $fallbackMsg")
+} else {
+  $need = $true
+  if (Test-Path -LiteralPath $bin) {
+    try {
+      $cur = Get-TunnSha256 $bin
+      if ($cur -eq $sum) { $need = $false }
+    } catch {}
+  }
+  if ($need) {
+    if (-not (Test-Path -LiteralPath $cache)) {
+      New-Item -ItemType Directory -Path $cache -Force | Out-Null
+    }
+    $tmp = "$bin.tmp.$PID.exe"
+` + fetchBody + `  }
+}
+` + ps1PathSetup
+}
+
+// clientInstallScriptPS1 builds the Windows PowerShell (5.1 and 7+) bootstrap
+// preamble that detects windows/amd64 or windows/arm64, fetches tunn.exe (over
+// HTTPS when dlBaseURL is configured, else over SSH download for local dev/tests),
+// verifies its SHA-256 digest, installs it at $cache\tunn.exe (moving a locked
+// binary aside to .old), and idempotently adds $cache to the User PATH and
+// current session PATH.
+func clientInstallScriptPS1(pub Public, clients *clientSet, dlBaseURL string) string {
+	if dlBaseURL != "" {
+		return clientInstallScriptHTTPPS1(clients, dlBaseURL, "")
+	}
+	sshArgs := pub.Host
+	if pub.Port != "22" && pub.Port != "" {
+		sshArgs = "-p " + pub.Port + " " + pub.Host
+	}
+	sshExtraInit := `$sshParts = [regex]::Split($sshSpec, '\s+')
+$sshExe = $sshParts[0]
+$sshExtra = if ($sshParts.Length -gt 1) { ($sshParts[1..($sshParts.Length - 1)] -join ' ') + ' ' } else { '' }
+`
+	fetchBody := `    $proc = $null
+    [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
+    try {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $sshExe
+      $psi.Arguments = "${sshExtra}` + sshArgs + ` download $platform"
+      $psi.UseShellExecute = $false
+      $psi.RedirectStandardOutput = $true
+      $psi.RedirectStandardError = $true
+      $psi.RedirectStandardInput = $true
+      $psi.CreateNoWindow = $true
+      $proc = [System.Diagnostics.Process]::Start($psi)
+      $proc.StandardInput.Close()
+      $errTask = $proc.StandardError.ReadToEndAsync()
+      $fs = [IO.File]::Create($tmp)
+      try {
+        $proc.StandardOutput.BaseStream.CopyTo($fs)
+      } finally {
+        $fs.Dispose()
+      }
+      $proc.WaitForExit()
+      $null = $errTask.GetAwaiter().GetResult()
+      if ($proc.ExitCode -eq 0) {
+` + ps1VerifyAndInstall("        ") + `      } else {
+        [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client; $fallbackMsg")
+      }
+    } catch {
+      [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); $fallbackMsg")
+    } finally {
+      if ($null -ne $proc) { $proc.Dispose() }
+      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+`
+	return ps1BuildInstallScript(clients, sshExtraInit, fetchBody)
+}
+
+// clientInstallScriptHTTPPS1 builds the Windows PowerShell (5.1 and 7+) HTTPS
+// fetch preamble for `GET /install.ps1` (and `ssh tunn.sh install --ps1` when
+// dlBaseURL is configured): detects windows/amd64 or windows/arm64, downloads
+// `<dlBaseURL>/tunn-windows-$arch.exe` (or `<reqBaseURL>/dl/windows/$arch`
+// when dlBaseURL is empty) via Invoke-WebRequest -UseBasicParsing, verifies
+// SHA-256, installs at $cache\tunn.exe (moving a locked binary aside to .old),
+// and idempotently adds $cache to User PATH and session PATH.
+func clientInstallScriptHTTPPS1(clients *clientSet, dlBaseURL, reqBaseURL string) string {
+	dlBaseURL = strings.TrimRight(dlBaseURL, "/")
+	reqBaseURL = strings.TrimRight(reqBaseURL, "/")
+	urlExpr := psq(reqBaseURL) + ` + "/dl/windows/$arch"`
+	if dlBaseURL != "" {
+		urlExpr = psq(dlBaseURL) + ` + "/tunn-windows-$arch.exe"`
+	}
+	fetchBody := `    $url = ` + urlExpr + `
+    [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
+    try {
+      try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+      } catch {}
+      Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp
+` + ps1VerifyAndInstall("      ") + `    } catch {
+      [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); $fallbackMsg")
+    } finally {
+      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+`
+	return ps1BuildInstallScript(clients, "", fetchBody)
+}

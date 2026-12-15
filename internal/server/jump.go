@@ -1,0 +1,112 @@
+package server
+
+import (
+	"errors"
+	"log/slog"
+	"strings"
+
+	"charm.land/ssh"
+	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
+)
+
+// ── ProxyJump (direct-tcpip) ───────────────────────────────────────────────
+
+type forwardData struct {
+	DestAddr   string
+	DestPort   uint32
+	OriginAddr string
+	OriginPort uint32
+}
+
+func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
+	var d forwardData
+	if err := gossh.Unmarshal(nc.ExtraData(), &d); err != nil {
+		s.metrics.IncRelayStreamRejected("error")
+		_ = nc.Reject(gossh.ConnectionFailed, "bad forward request")
+		return
+	}
+	key := contextKey(ctx)
+	if _, _, err := s.Mesh.Store.Lookup(key); err != nil {
+		s.metrics.IncRelayStreamRejected("unavailable")
+		slog.Warn("ssh -J lookup failed", "err", err)
+		_ = nc.Reject(gossh.ConnectionFailed, store.ErrUnavailable.Error())
+		return
+	}
+	// A paired device reaches every node of its room, as through the relay:
+	// openTarget's Mesh.Resolve applies mesh.Allowed.
+	// Resolve, then open and confirm the stream before accepting the
+	// channel: a node held by another edge is reached
+	// through the splice, and every failure is a reject with the same
+	// codes as on one edge. The dest may carry the resume marker, which
+	// selects the StreamSSHResume node stream so a resumed session is routed
+	// explicitly (no node-side preface sniff) — the resume magic still stays
+	// end to end.
+	dest, kind := d.DestAddr, proto.StreamSSH
+	if h, ok := strings.CutPrefix(dest, proto.ResumeTargetPrefix); ok {
+		dest, kind = h, proto.StreamSSHResume
+	}
+	t, stream, err := s.openTarget(key, dest, kind)
+	if err != nil {
+		s.metrics.IncRelayStreamRejected(relayStreamRejectReason(err))
+		reason := gossh.ConnectionFailed
+		if errors.Is(err, mesh.ErrDenied) {
+			reason = gossh.Prohibited
+		}
+		_ = nc.Reject(reason, err.Error())
+		return
+	}
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		stream.Close()
+		return
+	}
+	go gossh.DiscardRequests(reqs)
+	// This edge granted the session, so it ends it when a room change
+	// revokes the grant.
+	pk, _ := ctx.Value(ssh.ContextKeyPublicKey).(ssh.PublicKey)
+	sess := &callerSession{
+		caller: key, node: t.NodeKey(), fingerprint: fingerprint(pk),
+		// Off the notifying goroutine: a slow caller connection must not
+		// stall the admin's action or the event subscription.
+		close: func() { go func() { _ = ch.Close(); stream.Close() }() },
+	}
+	remove := s.callers.add(t.Room(), sess)
+	defer remove()
+	stream.Relay(ch, ch.CloseWrite)
+	// The session has ended. If the node closed it — the node enforces the
+	// caller keys too, and its close tears the caller's splice down — before
+	// this edge's re-check ran, the re-check found nothing to end and logged
+	// nothing; record the revocation here so it is never lost.
+	s.callers.closed(t.Room(), sess)
+}
+
+// openTarget resolves host for key and opens a stream of kind to it.
+func (s *Server) openTarget(key, host, kind string) (*mesh.Target, *mesh.Stream, error) {
+	t, err := s.Mesh.Resolve(key, host)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := s.Mesh.Open(t, kind)
+	return t, st, err
+}
+
+func relayStreamRejectReason(err error) string {
+	switch {
+	case errors.Is(err, mesh.ErrTooManyStreams):
+		return "stream_cap"
+	case errors.Is(err, mesh.ErrOffline):
+		return "node_offline"
+	case errors.Is(err, mesh.ErrDenied):
+		return "unauthorized"
+	case errors.Is(err, mesh.ErrUnsupported):
+		return "unsupported"
+	case errors.Is(err, store.ErrUnavailable):
+		return "unavailable"
+	default:
+		return "error"
+	}
+}
