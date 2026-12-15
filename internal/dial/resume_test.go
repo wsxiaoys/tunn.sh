@@ -952,7 +952,11 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 	otherRC := &relayConn{pool: pool, key: "other-key", createdAt: staleCreated}
 	inflightCtx, inflightCancel := context.WithCancel(context.Background())
 	defer inflightCancel()
-	inflightCall := &dialCall{done: make(chan struct{}), cancel: inflightCancel}
+	inflightCall := &dialCall{
+		done:      make(chan struct{}),
+		cancel:    inflightCancel,
+		startedAt: time.Now().Add(time.Second),
+	}
 	pool.mu.Lock()
 	pool.conns()[staleRC.key] = staleRC
 	pool.conns()[otherRC.key] = otherRC
@@ -1031,9 +1035,10 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 		t.Fatalf("other key pooled conn state: retired=%v closed=%v, want false/false", otherRetired, otherClosed)
 	}
 
-	// Concurrent in-flight dial must NOT be cancelled.
+	// Fresh concurrent in-flight dial (started after the detach cutoff) must
+	// NOT be cancelled.
 	if err := inflightCtx.Err(); err != nil {
-		t.Fatalf("redial cancelled concurrent in-flight relay dial: %v", err)
+		t.Fatalf("redial cancelled fresh concurrent in-flight relay dial: %v", err)
 	}
 
 	// A freshly dialed conn created after the detach cutoff must survive

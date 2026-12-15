@@ -2623,3 +2623,384 @@ func TestRelayPoolGetNoRetryOnCancelOrClose(t *testing.T) {
 		}
 	})
 }
+
+// TestRelayPoolRetireStaleInflight verifies B15:
+//  1. retireStale cancels and evicts an in-flight dialCall started before
+//     `before`, so waiting callers retry cleanly and post-roam callers start a
+//     fresh dial instead of coalescing onto the stale in-flight dial.
+//  2. retireStale does NOT cancel an in-flight dialCall started at/after
+//     `before`, and does NOT affect other keys.
+//  3. A dialCall started before `before` that finishes after `before` records
+//     startedAt as createdAt and is still retired by a subsequent retireStale.
+func TestRelayPoolRetireStaleInflight(t *testing.T) {
+	startGatedRelay := func(t *testing.T, gate func(connNum int32, c net.Conn)) (string, *atomic.Int32) {
+		t.Helper()
+		hostSigner := testSigner(t)
+		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+		srvCfg.AddHostKey(hostSigner)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		var accepts atomic.Int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				n := accepts.Add(1)
+				go func(c net.Conn, n int32) {
+					defer c.Close()
+					if gate != nil {
+						gate(n, c)
+					}
+					sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+					if err != nil {
+						return
+					}
+					defer sc.Close()
+					go ssh.DiscardRequests(reqs)
+					for nc := range chans {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+					}
+				}(c, n)
+			}
+		}()
+		return ln.Addr().String(), &accepts
+	}
+
+	t.Run("cancels_stale_inflight_and_retries", func(t *testing.T) {
+		t.Parallel()
+		firstAccepted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		t.Cleanup(func() { close(releaseFirst) })
+
+		addr, accepts := startGatedRelay(t, func(n int32, _ net.Conn) {
+			if n == 1 {
+				close(firstAccepted)
+				<-releaseFirst
+			}
+		})
+
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var clockNs atomic.Int64
+		clockNs.Store(base.UnixNano())
+		pool := &RelayPool{now: func() time.Time { return time.Unix(0, clockNs.Load()) }}
+		t.Cleanup(func() { _ = pool.Close() })
+
+		cfg := RelayClientConfig{
+			Relay:  addr,
+			User:   "tunn",
+			Target: "gpu.tunn",
+			Signer: testSigner(t),
+			Pool:   pool,
+		}
+		key := relayPoolKey(cfg)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		type res struct {
+			rc  *relayConn
+			err error
+		}
+		waiterCh := make(chan res, 1)
+		go func() {
+			rc, err := pool.get(ctx, cfg, key)
+			waiterCh <- res{rc, err}
+		}()
+
+		select {
+		case <-firstAccepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first dial was not accepted")
+		}
+
+		// Roam happens after the first dial started.
+		roamAt := base.Add(10 * time.Millisecond)
+		clockNs.Store(roamAt.UnixNano())
+		pool.retireStale(key, roamAt)
+
+		// A post-roam caller must dial fresh (or coalesce onto the fresh retry)
+		// and succeed without waiting on the stalled first dial.
+		postRC, err := pool.get(ctx, cfg, key)
+		if err != nil {
+			t.Fatalf("post-roam get: %v", err)
+		}
+		select {
+		case r := <-waiterCh:
+			if r.err != nil {
+				t.Fatalf("waiting caller get after retireStale: %v", r.err)
+			}
+			if r.rc != postRC {
+				t.Fatalf("waiting caller got %p, post-roam caller got %p; want shared fresh conn", r.rc, postRC)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiting caller did not retry and complete after retireStale")
+		}
+		if got := accepts.Load(); got < 2 {
+			t.Fatalf("accepts = %d, want >= 2 (fresh dial after stale inflight canceled)", got)
+		}
+	})
+
+	t.Run("preserves_fresh_inflight_and_other_keys", func(t *testing.T) {
+		t.Parallel()
+		k1Accepted := make(chan struct{})
+		k2Accepted := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		doRelease := func() { releaseOnce.Do(func() { close(release) }) }
+		defer doRelease()
+
+		addr1, accepts1 := startGatedRelay(t, func(n int32, _ net.Conn) {
+			if n == 1 {
+				close(k1Accepted)
+				<-release
+			}
+		})
+		addr2, accepts2 := startGatedRelay(t, func(n int32, _ net.Conn) {
+			if n == 1 {
+				close(k2Accepted)
+				<-release
+			}
+		})
+
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var clockNs atomic.Int64
+		clockNs.Store(base.UnixNano())
+		pool := &RelayPool{now: func() time.Time { return time.Unix(0, clockNs.Load()) }}
+		t.Cleanup(func() { _ = pool.Close() })
+
+		signer := testSigner(t)
+		cfg1 := RelayClientConfig{Relay: addr1, User: "tunn", Target: "a.tunn", Signer: signer, Pool: pool}
+		cfg2 := RelayClientConfig{Relay: addr2, User: "tunn", Target: "b.tunn", Signer: signer, Pool: pool}
+		key1, key2 := relayPoolKey(cfg1), relayPoolKey(cfg2)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Start key2 at t0 (before roamAt).
+		err2Ch := make(chan error, 1)
+		go func() {
+			_, err := pool.get(ctx, cfg2, key2)
+			err2Ch <- err
+		}()
+		select {
+		case <-k2Accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("key2 dial was not accepted")
+		}
+
+		// Advance clock to t1 = roamAt and start key1 at t1.
+		roamAt := base.Add(10 * time.Millisecond)
+		clockNs.Store(roamAt.UnixNano())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, err := pool.get(ctx, cfg1, key1)
+			err1Ch <- err
+		}()
+		select {
+		case <-k1Accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("key1 dial was not accepted")
+		}
+
+		// retireStale(key1, roamAt) must NOT cancel key1 (startedAt == roamAt)
+		// and must NOT touch key2 (different key).
+		pool.retireStale(key1, roamAt)
+
+		// Unblock both handshakes: both must complete on their original dial.
+		doRelease()
+
+		for name, ch := range map[string]chan error{"key1": err1Ch, "key2": err2Ch} {
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatalf("%s get failed: %v", name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s get did not complete", name)
+			}
+		}
+		if got := accepts1.Load(); got != 1 {
+			t.Fatalf("key1 accepts = %d, want 1 (fresh inflight preserved)", got)
+		}
+		if got := accepts2.Load(); got != 1 {
+			t.Fatalf("key2 accepts = %d, want 1 (other key untouched)", got)
+		}
+	})
+
+	t.Run("started_before_finished_after_is_still_retired", func(t *testing.T) {
+		t.Parallel()
+		accepted := make(chan struct{})
+		proceed := make(chan struct{})
+		addr, _ := startGatedRelay(t, func(n int32, _ net.Conn) {
+			if n == 1 {
+				close(accepted)
+				<-proceed
+			}
+		})
+
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var clockNs atomic.Int64
+		clockNs.Store(base.UnixNano())
+		pool := &RelayPool{now: func() time.Time { return time.Unix(0, clockNs.Load()) }}
+		t.Cleanup(func() { _ = pool.Close() })
+
+		cfg := RelayClientConfig{
+			Relay:  addr,
+			User:   "tunn",
+			Target: "gpu.tunn",
+			Signer: testSigner(t),
+			Pool:   pool,
+		}
+		key := relayPoolKey(cfg)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		doneCh := make(chan *relayConn, 1)
+		go func() {
+			rc, err := pool.get(ctx, cfg, key)
+			if err != nil {
+				t.Errorf("get: %v", err)
+			}
+			doneCh <- rc
+		}()
+
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("dial was not accepted")
+		}
+
+		// Advance clock past roamAt BEFORE the handshake completes.
+		roamAt := base.Add(5 * time.Millisecond)
+		clockNs.Store(base.Add(20 * time.Millisecond).UnixNano())
+		close(proceed)
+
+		rc := <-doneCh
+		if rc == nil {
+			t.Fatal("expected non-nil relayConn")
+		}
+		if !rc.createdAt.Equal(base) {
+			t.Fatalf("rc.createdAt = %v, want startedAt %v", rc.createdAt, base)
+		}
+
+		// Subsequent retireStale(key, roamAt) must retire rc because it started
+		// before roamAt even though it finished after roamAt.
+		pool.retireStale(key, roamAt)
+		if got := pool.cached(key); got != nil {
+			t.Fatalf("pool.cached(key) = %p after retireStale, want nil", got)
+		}
+	})
+}
+
+// TestRelayClientSetupTimeoutRetiresInsteadOfDrop verifies B25: when setup()
+// times out on a pooled connection carrying an active pinned stream
+// (activeRefs > 0), setup wraps the error with errRelayConnStalled so withRelay
+// retires (instead of dropping) the connection and retries on a fresh dial
+// without killing the sibling live stream.
+func TestRelayClientSetupTimeoutRetiresInsteadOfDrop(t *testing.T) {
+	t.Parallel()
+	unblockStall := make(chan struct{})
+	t.Cleanup(func() { close(unblockStall) })
+
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		echoDirectTCPIP: true,
+		onSession: func(connNum int32, nc ssh.NewChannel) bool {
+			if connNum == 1 {
+				// Stall session open on conn 1 so setup() hits setupTimeout.
+				<-unblockStall
+				_ = nc.Reject(ssh.Prohibited, "stalled")
+				return true
+			}
+			return false
+		},
+		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+			if r.WantReply {
+				_ = r.Reply(true, nil)
+			}
+			_, _ = io.WriteString(ch, "diag-ok:"+cmd+"\n")
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+		},
+	})
+
+	pool := &RelayPool{setupTimeout: 80 * time.Millisecond}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	client := NewRelayClient(RelayClientConfig{
+		Relay:  srv.addr,
+		User:   "tunn",
+		Target: "gpu.tunn",
+		Port:   "22",
+		Signer: testSigner(t),
+		Pool:   pool,
+	})
+	client.SetResumeFallback(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Open a pinned DialRelay stream on conn 1 (activeRefs == 1).
+	liveStream, err := client.DialRelay(ctx)
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer liveStream.Close()
+
+	if _, err := liveStream.Write([]byte("ping1\n")); err != nil {
+		t.Fatalf("liveStream.Write(ping1): %v", err)
+	}
+	br := bufio.NewReader(liveStream)
+	line, err := br.ReadString('\n')
+	if err != nil || line != "ping1\n" {
+		t.Fatalf("liveStream read1 = (%q, %v), want (%q, nil)", line, err, "ping1\n")
+	}
+
+	// 2. Directly verify setup() returns an error matching both
+	// errRelayConnStalled and context.DeadlineExceeded, and relayConnDead is true.
+	_, directErr := setup(client, ctx, nil, func() (struct{}, error) {
+		<-unblockStall
+		return struct{}{}, nil
+	})
+	if !errors.Is(directErr, errRelayConnStalled) {
+		t.Fatalf("setup timeout err = %v, want errors.Is(_, errRelayConnStalled)", directErr)
+	}
+	if !errors.Is(directErr, context.DeadlineExceeded) {
+		t.Fatalf("setup timeout err = %v, want errors.Is(_, context.DeadlineExceeded)", directErr)
+	}
+	if !relayConnDead(directErr) {
+		t.Fatalf("relayConnDead(%v) = false, want true", directErr)
+	}
+
+	// 3. Call DialDiag on the same pooled RelayClient: setup(NewSession) times
+	// out on conn 1, withRelay must retire conn 1 (preserving liveStream) and
+	// retry on a fresh conn 2.
+	ds, err := client.DialDiag(ctx)
+	if err != nil {
+		t.Fatalf("DialDiag: %v", err)
+	}
+	diagOut, err := io.ReadAll(ds)
+	_ = ds.Close()
+	if err != nil {
+		t.Fatalf("ReadAll(DialDiag): %v", err)
+	}
+	if !strings.Contains(string(diagOut), "diag-ok:") {
+		t.Fatalf("DialDiag output = %q, want diag-ok:", string(diagOut))
+	}
+	if got := srv.connNum.Load(); got < 2 {
+		t.Fatalf("server conn count = %d, want >= 2 (fresh retry after retire)", got)
+	}
+
+	// 4. Verify the sibling live DialRelay stream on conn 1 was NOT dropped!
+	if _, err := liveStream.Write([]byte("ping2\n")); err != nil {
+		t.Fatalf("liveStream.Write(ping2) after sibling setup timeout: %v (conn 1 was dropped!)", err)
+	}
+	line, err = br.ReadString('\n')
+	if err != nil || line != "ping2\n" {
+		t.Fatalf("liveStream read2 = (%q, %v), want (%q, nil)", line, err, "ping2\n")
+	}
+}

@@ -508,6 +508,93 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 	}
 }
 
+// TestRunSignalProxyDoesNotDeleteReplacedSocket verifies B24: if cfg.Sock is
+// replaced by a new socket (new inode) before the old RunSignalProxy finishes
+// cleanup, the old proxy does NOT delete the new socket (both when the spawn
+// lock is released and checked via os.SameFile, and when the spawn lock is
+// currently held).
+func TestRunSignalProxyDoesNotDeleteReplacedSocket(t *testing.T) {
+	t.Parallel()
+	for _, holdLock := range []bool{false, true} {
+		name := "samefile_guard"
+		if holdLock {
+			name = "trylock_guard"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rtDir := shortTempDir(t, "sigrep")
+			fw := newFakeSignalNetWatch()
+			cfg := SignalProxyConfig{
+				Relay:           "replace-" + name + ".example",
+				SSH:             []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
+				runtimeDir:      rtDir,
+				subscribeNetmon: fw.subscribe,
+				disableSSH443:   true,
+			}
+			sock := cfg.socketPath()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- RunSignalProxy(ctx, cfg)
+			}()
+
+			if err := waitForSignal(ctx, sock); err != nil {
+				t.Fatalf("proxy never came up: %v", err)
+			}
+
+			// Simulate a concurrent spawner replacing sock with a fresh listener
+			// (new inode) before the old proxy's defer cleanup runs.
+			release, ok := tryLock(cfg.lockPath())
+			if !ok {
+				t.Fatal("failed to acquire spawn lock")
+			}
+			if err := os.Remove(sock); err != nil {
+				release()
+				t.Fatalf("remove old sock: %v", err)
+			}
+			newLn, err := net.Listen("unix", sock)
+			if err != nil {
+				release()
+				t.Fatalf("listen replacement sock: %v", err)
+			}
+			defer newLn.Close()
+			newInfo, err := os.Stat(sock)
+			if err != nil {
+				release()
+				t.Fatalf("stat replacement sock: %v", err)
+			}
+			if !holdLock {
+				release()
+			} else {
+				defer release()
+			}
+
+			// Trigger teardown of the old proxy.
+			fw.fire(netmon.ReasonWake)
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrSignalNetChanged) {
+					t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("RunSignalProxy did not exit after net change")
+			}
+
+			curInfo, err := os.Stat(sock)
+			if err != nil {
+				t.Fatalf("replacement socket was deleted by old proxy: %v", err)
+			}
+			if !os.SameFile(newInfo, curInfo) {
+				t.Fatal("socket inode changed unexpectedly")
+			}
+			if !signalDialable(sock) {
+				t.Fatal("replacement socket is no longer dialable")
+			}
+		})
+	}
+}
+
 // TestSignalRequestRespawns proves the caller half: after the upstream dies and
 // the proxy is gone, the next request transparently respawns a fresh proxy and
 // succeeds.

@@ -387,11 +387,12 @@ type runner struct {
 	// so a test can inject a slow handshake and pin the RTT measurement window
 	// to the preface exchange that follows it.
 	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
-	// now, newTimer, and snapshotFn are optional test seams (default time.Now,
-	// time.NewTimer, netmon.Fingerprint).
-	now        func() time.Time
-	newTimer   func(time.Duration) (<-chan time.Time, func() bool)
-	snapshotFn func() string
+	// now, newTimer, snapshotFn, and onStunGather are optional test seams
+	// (default time.Now, time.NewTimer, netmon.Fingerprint, nil).
+	now          func() time.Time
+	newTimer     func(time.Duration) (<-chan time.Time, func() bool)
+	snapshotFn   func() string
+	onStunGather func(context.Context)
 
 	// curRun is the active raceRun, replaced whenever a race (or early-winner
 	// adoption) starts. Late goroutines from an earlier race keep their own
@@ -448,9 +449,9 @@ type runner struct {
 	// can offer them to the node / R for bidirectional punch spray.
 	srflx  *proto.Candidate
 	srflx6 *proto.Candidate
-	// noHairpin is true when natCache reported natCacheHairpin for this
-	// network, meaning same-public-IPv4 WAN punches cannot loop back through
-	// the NAT and should be skipped.
+	// noHairpin is true when natCache reported NoHairpin for this network,
+	// meaning same-public-IPv4 WAN punches cannot loop back through the NAT
+	// and should be skipped.
 	noHairpin atomic.Bool
 }
 

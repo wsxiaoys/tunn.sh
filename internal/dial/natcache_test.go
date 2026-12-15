@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -597,9 +599,9 @@ func TestNatCacheEnvBoolSpellings(t *testing.T) {
 // TestNATCacheHairpinProbe pins the main-transport hairpinning detection
 // contract through a real quic.Transport and readNonQUIC loop:
 //   - when the probe sent from the main socket loops back, readNonQUIC signals
-//     the watcher and natCacheHairpin is NOT recorded;
-//   - when the probe goes to a silent blackhole and times out, natCacheHairpin
-//     IS recorded under the network key.
+//     the watcher and NoHairpin is NOT recorded;
+//   - when the probe goes to a silent blackhole and times out, NoHairpin IS
+//     recorded under the network key without clobbering the underlying Class.
 func TestNATCacheHairpinProbe(t *testing.T) {
 	const key = "fp\x00primary\x00secondary"
 
@@ -632,12 +634,12 @@ func TestNATCacheHairpinProbe(t *testing.T) {
 		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
 
 		e, ok := cache.get(key, time.Now())
-		if !ok || e.Class != natCacheCone {
-			t.Fatalf("cache.get after hairpinned probe = (%+v, %v), want preserved class %q", e, ok, natCacheCone)
+		if !ok || e.Class != natCacheCone || e.NoHairpin {
+			t.Fatalf("cache.get after hairpinned probe = (%+v, %v), want preserved class %q with NoHairpin=false", e, ok, natCacheCone)
 		}
 	})
 
-	t.Run("no hairpin records hairpin", func(t *testing.T) {
+	t.Run("no hairpin records NoHairpin without clobbering Class", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "nat.json")
 		cache := &natCache{path: path}
 		cache.put(key, natCacheCone)
@@ -656,16 +658,17 @@ func TestNATCacheHairpinProbe(t *testing.T) {
 		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
 
 		e, ok := cache.get(key, time.Now())
-		if !ok || e.Class != natCacheHairpin {
-			t.Fatalf("cache.get after no-hairpin probe = (%+v, %v), want class %q", e, ok, natCacheHairpin)
+		if !ok || e.Class != natCacheCone || !e.NoHairpin {
+			t.Fatalf("cache.get after no-hairpin probe = (%+v, %v), want class %q with NoHairpin=true", e, ok, natCacheCone)
 		}
 	})
 }
 
-// TestNATCacheHairpinHitAndFilter verifies that a cached natCacheHairpin entry
-// queries primary STUN only, sets r.noHairpin, preserves the hairpin class on
-// re-probe, and filterHairpinCandidates drops same-public-IPv4 srflx candidates
-// while keeping different-public-IPv4 srflx, IPv6 srflx, and LAN host candidates.
+// TestNATCacheHairpinHitAndFilter verifies that a cached cone+NoHairpin entry
+// queries primary STUN only, sets r.noHairpin, preserves both Class and
+// NoHairpin on re-probe, and filterHairpinCandidates drops same-public-IPv4
+// srflx candidates while keeping different-public-IPv4 srflx, IPv6 srflx, and
+// LAN host candidates.
 func TestNATCacheHairpinHitAndFilter(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "nat.json")
@@ -673,25 +676,25 @@ func TestNATCacheHairpinHitAndFilter(t *testing.T) {
 	secondary := startCountingStun(t, 0)
 	key := natKey(t, primary.addr.String(), secondary.addr.String())
 	seedNatCache(t, path, map[string]natCacheEntry{
-		key: {Class: natCacheHairpin, UpdatedAt: time.Now().UnixNano()},
+		key: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().UnixNano()},
 	})
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
 	srflx, symmetric := gatherNow(t, r)
 	if symmetric || srflx == nil {
-		t.Fatalf("gatherStun = (%+v, %v); want fresh srflx on hairpin cache hit", srflx, symmetric)
+		t.Fatalf("gatherStun = (%+v, %v); want fresh srflx on cone+noHairpin cache hit", srflx, symmetric)
 	}
 	if primary.reqs.Load() == 0 {
-		t.Fatal("primary was not queried on hairpin cache hit")
+		t.Fatal("primary was not queried on cone+noHairpin cache hit")
 	}
 	if n := secondary.reqs.Load(); n != 0 {
-		t.Fatalf("secondary STUN requests = %d; want 0 (hairpin hit skips secondary)", n)
+		t.Fatalf("secondary STUN requests = %d; want 0 (cone hit skips secondary)", n)
 	}
 	if !r.noHairpin.Load() {
-		t.Fatal("r.noHairpin = false; want true after hairpin cache hit")
+		t.Fatal("r.noHairpin = false; want true after NoHairpin cache hit")
 	}
-	if e, ok := (&natCache{path: path}).get(key, time.Now()); !ok || e.Class != natCacheHairpin {
-		t.Fatalf("re-probe overwrote hairpin class: got (%+v, %v)", e, ok)
+	if e, ok := (&natCache{path: path}).get(key, time.Now()); !ok || e.Class != natCacheCone || !e.NoHairpin {
+		t.Fatalf("re-probe overwrote cone+NoHairpin entry: got (%+v, %v)", e, ok)
 	}
 
 	mySrflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
@@ -755,5 +758,147 @@ func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
 	key := natKey(t, primary.addr.String(), secList)
 	if e, ok := (&natCache{path: path}).get(key, time.Now()); ok && e.Class == natCacheCone {
 		t.Fatalf("NAT cache stored unusable %q entry for silent primary: %+v", natCacheCone, e)
+	}
+}
+
+// TestNATCacheSplitPreservedWithNoHairpin verifies that recording NoHairpin on
+// a split-exit network does not overwrite natCacheSplit: subsequent dials still
+// probe secondaries AND set r.noHairpin = true, and cacheClass preserves
+// NoHairpin when refreshing the split entry.
+func TestNATCacheSplitPreservedWithNoHairpin(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
+	path := filepath.Join(t.TempDir(), "nat.json")
+	cache := &natCache{path: path}
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	key := natKey(t, primary.addr.String(), secondary.addr.String())
+
+	// Seed a split-exit entry and run probeAndCacheHairpin against a silent
+	// blackhole: NoHairpin must be recorded while Class stays natCacheSplit.
+	cache.put(key, natCacheSplit)
+	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+
+	bh, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	t.Cleanup(func() { _ = bh.Close() })
+	ba := bh.LocalAddr().(*net.UDPAddr)
+	r.probeAndCacheHairpin(context.Background(), cache, key, &proto.Candidate{
+		Type: "srflx", Host: ba.IP.String(), Port: ba.Port,
+	})
+
+	e, ok := cache.get(key, time.Now())
+	if !ok || e.Class != natCacheSplit || !e.NoHairpin {
+		t.Fatalf("after hairpin probe on split entry: got (%+v, %v), want Class=%q NoHairpin=true", e, ok, natCacheSplit)
+	}
+
+	// Next dial on the same network must probe BOTH primary and secondary (not
+	// downgrade to primary-only) AND set r.noHairpin = true.
+	srflx, sym := gatherNow(t, r)
+	if sym || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want (non-nil, false)", srflx, sym)
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("primary STUN was not queried on split+NoHairpin hit")
+	}
+	if secondary.reqs.Load() == 0 {
+		t.Fatal("secondary STUN was skipped on split+NoHairpin hit; want secondary probed")
+	}
+	if !r.noHairpin.Load() {
+		t.Fatal("r.noHairpin = false; want true after split+NoHairpin cache hit")
+	}
+
+	// Refreshing via cacheClass with stun.NATSplitExit must preserve NoHairpin.
+	cacheClass(cache, key, stun.NATSplitExit, true, e)
+	refreshed, ok := cache.get(key, time.Now())
+	if !ok || refreshed.Class != natCacheSplit || !refreshed.NoHairpin {
+		t.Fatalf("cacheClass(NATSplitExit) = (%+v, %v), want Class=%q NoHairpin=true", refreshed, ok, natCacheSplit)
+	}
+}
+
+// TestIfaceFingerprintIncludesCGNAT verifies that ifaceFingerprint uses
+// netiface.ListMonitor so CGNAT (100.64.0.0/10) cellular/VPN interface switches
+// invalidate the NAT cache key.
+func TestIfaceFingerprintIncludesCGNAT(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "pdp_ip0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("100.64.1.2/10")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	fp1 := ifaceFingerprint()
+	if !strings.Contains(fp1, "100.64.1.2/") {
+		t.Fatalf("ifaceFingerprint() = %q, want CGNAT address 100.64.1.2 included", fp1)
+	}
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "pdp_ip0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("100.64.2.3/10")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	fp2 := ifaceFingerprint()
+	if fp1 == fp2 {
+		t.Fatalf("ifaceFingerprint did not change across CGNAT switch: both %q", fp1)
+	}
+}
+
+type errRelayTransport struct{ err error }
+
+func (e errRelayTransport) StartPunch(context.Context) (RelayPunch, error) { return nil, e.err }
+func (e errRelayTransport) DialRelay(context.Context) (duplex, error)      { return nil, e.err }
+func (e errRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{}, e.err
+}
+
+// TestLearnPeerOptsCancelsStunOnEarlyReturn verifies that when learnPeerOpts
+// exits early (e.g. StartPunch error or warm-LAN win), the context passed to
+// gatherStunDual is canceled immediately so no orphan STUN gather lingers.
+func TestLearnPeerOptsCancelsStunOnEarlyReturn(t *testing.T) {
+	t.Parallel()
+	silent := startSilentStun(t, 0)
+	r := newCacheRunner(t, "", silent.addr.String(), silent.addr.String())
+	r.transport = errRelayTransport{err: errors.New("punch failed")}
+
+	stunCtxCh := make(chan context.Context, 1)
+	r.onStunGather = func(ctx context.Context) {
+		select {
+		case stunCtxCh <- ctx:
+		default:
+		}
+	}
+
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer parentCancel()
+
+	_, err := r.learnPeerOpts(parentCtx, false)
+	if err == nil {
+		t.Fatal("learnPeerOpts unexpectedly succeeded")
+	}
+
+	var stunCtx context.Context
+	select {
+	case stunCtx = <-stunCtxCh:
+	case <-time.After(time.Second):
+		t.Fatal("gatherStunDual was never invoked")
+	}
+
+	select {
+	case <-stunCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("stunCtx was not canceled when learnPeerOpts returned early")
+	}
+	if !errors.Is(stunCtx.Err(), context.Canceled) {
+		t.Fatalf("stunCtx.Err() = %v, want context.Canceled", stunCtx.Err())
+	}
+	if parentCtx.Err() != nil {
+		t.Fatalf("parentCtx was unexpectedly canceled: %v", parentCtx.Err())
 	}
 }
