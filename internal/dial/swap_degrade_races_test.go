@@ -405,6 +405,28 @@ func TestB11DirectDegradeAbortsOnConcurrentRoamOrMigration(t *testing.T) {
 	})
 }
 
+// warmEarlyTicket starts an earlySim with ticket key tk and one-way delay d,
+// performs a 1-RTT warm dial to populate r's ticket cache for key, and returns
+// (runner, cache, sim). Callers that need to rotate keys can call sim.close().
+func warmEarlyTicket(t *testing.T, key ed25519.PrivateKey, tk [32]byte, d time.Duration, tok string) (*runner, *ticketCache, *earlySim) {
+	t.Helper()
+	pub := key.Public().(ed25519.PublicKey)
+	sim := startEarlySim(t, key, tk, true, d, echoBackend)
+	r := earlyRunner(t, d, filepath.Join(t.TempDir(), "ticket.json"))
+	cache := r.ticketCacheFor(pub)
+	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	wWarm, _, err := echoTrip(t, r, cand, tok, pinTLSDirectCached(pub, tok, 0, cache))
+	if err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	if sim.awaitUsed(t) {
+		t.Fatal("warm dial unexpectedly used 0-RTT")
+	}
+	waitTicket(t, cache)
+	_ = wWarm.rw.Close()
+	return r, cache, sim
+}
+
 // ── B12: Unadopted / superseded 0-RTT winners never overwrite active route ───
 
 func TestB12UnadoptedAndSuperseded0RTTNeverOverwritesRoute(t *testing.T) {
@@ -414,23 +436,8 @@ func TestB12UnadoptedAndSuperseded0RTTNeverOverwritesRoute(t *testing.T) {
 	pub := key.Public().(ed25519.PublicKey)
 	var tk [32]byte
 	tk[0] = 12
-	sim := startEarlySim(t, key, tk, true, d, echoBackend)
-
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
-	r := earlyRunner(t, d, cachePath)
-	cache := r.ticketCacheFor(pub)
+	r, cache, sim := warmEarlyTicket(t, key, tk, d, "tok-b12-warm")
 	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-
-	// Warm the ticket cache with a 1-RTT dial.
-	wWarm, _, err := echoTrip(t, r, cand, "tok-b12-warm", pinTLSDirectCached(pub, "tok-b12-warm", 0, cache))
-	if err != nil {
-		t.Fatalf("warm dial: %v", err)
-	}
-	if sim.awaitUsed(t) {
-		t.Fatal("warm dial unexpectedly used 0-RTT")
-	}
-	waitTicket(t, cache)
-	_ = wWarm.rw.Close()
 
 	routes := make(chan Route, 8)
 	r.cfg.OnRoute = func(rt Route) { routes <- rt }
@@ -531,33 +538,71 @@ func TestB13CarryoverSwapAborts(t *testing.T) {
 		return r
 	}
 
-	t.Run("aborts-on-roamEpoch-change", func(t *testing.T) {
-		t.Parallel()
-		cl, _ := loopbackResumeClient(t)
-		r := newCarryRunner(-1)
-		r.pathCtrl.onRoamEvent(roamEvent{
-			source: roamSourceNetmon,
-			kind:   netmon.ReasonIface,
-			fp:     "cell-1",
-			at:     time.Now(),
-		}, roamPolicyCfg{})
+	immediateCases := []struct {
+		name     string
+		setup    func(r *runner)
+		wantTier pathTier
+		wantKind string
+	}{
+		{
+			name: "aborts-on-roamEpoch-change",
+			setup: func(r *runner) {
+				r.pathCtrl.onRoamEvent(roamEvent{
+					source: roamSourceNetmon,
+					kind:   netmon.ReasonIface,
+					fp:     "cell-1",
+					at:     time.Now(),
+				}, roamPolicyCfg{})
+			},
+			wantTier: pathRelay,
+		},
+		{
+			name: "aborts-when-already-pathDirect",
+			setup: func(r *runner) {
+				r.setPathTier(pathDirect)
+				r.setRouteKind("direct")
+			},
+			wantTier: pathDirect,
+			wantKind: "direct",
+		},
+		{
+			name: "aborts-during-directHoldRemaining",
+			setup: func(r *runner) {
+				r.markDirectDegraded(directDegradeInfo{rtt: 600 * time.Millisecond})
+			},
+			wantTier: pathRelay,
+		},
+	}
 
-		c1, s1 := net.Pipe()
-		defer s1.Close()
-		td := &trackedDuplex{Conn: c1}
-		carry := make(chan *winner, 1)
-		carry <- &winner{kind: "direct-wan", rw: td, rtt: 5 * time.Millisecond}
-		close(carry)
+	for _, tc := range immediateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cl, _ := loopbackResumeClient(t)
+			r := newCarryRunner(-1)
+			tc.setup(r)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		r.carryoverSwap(ctx, cl, carry)
+			c1, s1 := net.Pipe()
+			defer s1.Close()
+			td := &trackedDuplex{Conn: c1}
+			carry := make(chan *winner, 1)
+			carry <- &winner{kind: "direct-wan", rw: td, rtt: 5 * time.Millisecond}
+			close(carry)
 
-		eventually(t, 2*time.Second, "carryover winner closed", td.closed.Load)
-		if got := r.currentTier(); got != pathRelay {
-			t.Fatalf("tier = %v, want pathRelay", got)
-		}
-	})
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			r.carryoverSwap(ctx, cl, carry)
+
+			eventually(t, 2*time.Second, "carryover winner closed", td.closed.Load)
+			if got := r.currentTier(); got != tc.wantTier {
+				t.Fatalf("tier = %v, want %v", got, tc.wantTier)
+			}
+			if tc.wantKind != "" {
+				if got := r.currentRouteKind(); got != tc.wantKind {
+					t.Fatalf("routeKind = %q, want %q", got, tc.wantKind)
+				}
+			}
+		})
+	}
 
 	t.Run("aborts-on-upgradeKick-and-requeues", func(t *testing.T) {
 		t.Parallel()
@@ -596,53 +641,6 @@ func TestB13CarryoverSwapAborts(t *testing.T) {
 		default:
 			t.Fatal("upgradeKick was not re-queued for upgradeLoop")
 		}
-		if got := r.currentTier(); got != pathRelay {
-			t.Fatalf("tier = %v, want pathRelay", got)
-		}
-	})
-
-	t.Run("aborts-when-already-pathDirect", func(t *testing.T) {
-		t.Parallel()
-		cl, _ := loopbackResumeClient(t)
-		r := newCarryRunner(-1)
-		r.setPathTier(pathDirect)
-		r.setRouteKind("direct")
-
-		c1, s1 := net.Pipe()
-		defer s1.Close()
-		td := &trackedDuplex{Conn: c1}
-		carry := make(chan *winner, 1)
-		carry <- &winner{kind: "direct-wan", rw: td, rtt: 5 * time.Millisecond}
-		close(carry)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		r.carryoverSwap(ctx, cl, carry)
-
-		eventually(t, 2*time.Second, "carryover winner closed", td.closed.Load)
-		if got := r.currentRouteKind(); got != "direct" {
-			t.Fatalf("routeKind = %q, want direct", got)
-		}
-	})
-
-	t.Run("aborts-during-directHoldRemaining", func(t *testing.T) {
-		t.Parallel()
-		cl, _ := loopbackResumeClient(t)
-		r := newCarryRunner(-1)
-		r.markDirectDegraded(directDegradeInfo{rtt: 600 * time.Millisecond})
-
-		c1, s1 := net.Pipe()
-		defer s1.Close()
-		td := &trackedDuplex{Conn: c1}
-		carry := make(chan *winner, 1)
-		carry <- &winner{kind: "direct-wan", rw: td, rtt: 5 * time.Millisecond}
-		close(carry)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		r.carryoverSwap(ctx, cl, carry)
-
-		eventually(t, 2*time.Second, "carryover winner closed", td.closed.Load)
 		if got := r.currentTier(); got != pathRelay {
 			t.Fatalf("tier = %v, want pathRelay", got)
 		}
@@ -700,17 +698,7 @@ func TestB16EarlyLinkCloseDuringRecoveryAndConcurrentIO(t *testing.T) {
 		tk2[0] = 22
 
 		// Warm ticket against simA.
-		simA := startEarlySim(t, key, tk1, true, 0, echoBackend)
-		cachePath := filepath.Join(t.TempDir(), "ticket.json")
-		r := earlyRunner(t, 0, cachePath)
-		cache := r.ticketCacheFor(pub)
-		wWarm, _, err := echoTrip(t, r, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simA.port}, "tok-b16-a", pinTLSDirectCached(pub, "tok-b16-a", 0, cache))
-		if err != nil {
-			t.Fatalf("warm dial: %v", err)
-		}
-		_ = simA.awaitUsed(t)
-		waitTicket(t, cache)
-		_ = wWarm.rw.Close()
+		r, cache, simA := warmEarlyTicket(t, key, tk1, 0, "tok-b16-a")
 		simA.close()
 
 		// Start simB with a rotated ticket key AND MaxIncomingStreams = -1 so
@@ -799,17 +787,7 @@ func TestB16EarlyLinkCloseDuringRecoveryAndConcurrentIO(t *testing.T) {
 		tk1[0] = 23
 		tk2[0] = 24
 
-		simA := startEarlySim(t, key, tk1, true, d, echoBackend)
-		cachePath := filepath.Join(t.TempDir(), "ticket.json")
-		r := earlyRunner(t, d, cachePath)
-		cache := r.ticketCacheFor(pub)
-		wWarm, _, err := echoTrip(t, r, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simA.port}, "tok-b16-c", pinTLSDirectCached(pub, "tok-b16-c", 0, cache))
-		if err != nil {
-			t.Fatalf("warm dial: %v", err)
-		}
-		_ = simA.awaitUsed(t)
-		waitTicket(t, cache)
-		_ = wWarm.rw.Close()
+		r, cache, simA := warmEarlyTicket(t, key, tk1, d, "tok-b16-c")
 		simA.close()
 
 		simB := startEarlySim(t, key, tk2, true, d, echoBackend)

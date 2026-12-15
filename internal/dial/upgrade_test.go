@@ -19,6 +19,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/natlab"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 )
@@ -925,23 +926,6 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 //   - when the peer relay is still faster end-to-end than the live relay,
 //     the swap MUST report the real end-to-end RTT (including R ↔ target),
 //     not the ~1ms caller ↔ R DirectAck time.
-type syncLogBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncLogBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncLogBuf) Contains(sub string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return strings.Contains(b.buf.String(), sub)
-}
-
 func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 	t.Run("rejects-near-relay-with-slow-target-hop", func(t *testing.T) {
 		t.Setenv("TUNN_DEBUG", "1")
@@ -953,7 +937,7 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 		})
 		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{peerRelayOffer("near-r-slow-b", "tok", prNode)}}}
 		routes := make(chan Route, 8)
-		var logBuf syncLogBuf
+		var logBuf bufWriter
 		r := newPeerRelayRunner(t, Config{
 			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
 			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
@@ -1780,30 +1764,15 @@ func TestProbeDowngradePeerRelayUsesUpgradeWindowAfterSignaling(t *testing.T) {
 	}
 }
 
-type lockedLogBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedLogBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedLogBuf) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // TestUpgradeLoopPlainDirectRTTGate verifies that the plain direct arm of
 // upgradeLoop passes a live 1-RTT accept gate to SwapTransportIf so a direct
 // candidate that is handshake-fast but REATTACH-slow is rejected on both the
 // ratio rule and the DirectDegradeHardRTT ceiling, while a genuinely fast
 // direct candidate still upgrades and re-arms at DegradeCheckInterval.
 func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
-	t.Setenv("TUNN_DEBUG", "1")
+	prev := DebugEnabled()
+	SetDebug(true)
+	t.Cleanup(func() { SetDebug(prev) })
 
 	cases := []struct {
 		name       string
@@ -1838,6 +1807,7 @@ func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cl, mgr := loopbackResumeClientDelayed(t, tc.relayDelay)
 
 			key := testHostKey(t)
@@ -1848,7 +1818,7 @@ func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
 				_ = mgr.Serve(c)
 			})
 
-			var logBuf lockedLogBuf
+			var logBuf bufWriter
 			routes := make(chan Route, 8)
 			clock := newFakeClock(time.Unix(1_700_000_000, 0))
 			tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
@@ -1923,4 +1893,249 @@ func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
 			clock.WaitForDuration(t, degradeCheckInterval)
 		})
 	}
+}
+
+// TestH2aPromoteRetiredDirectUDPAndCleanup verifies retiredUDP lifecycle on
+// both rejection/close (closes udpClosed, cancels udpCancel, closes sockets)
+// and promotion via promoteRetiredDirectUDP (promotes (pc, tr), closes temp
+// udpClosed/relayTr/genevePC, retires old bundle tied to qconn, and prevents
+// ru.close() from closing the promoted transport).
+func TestH2aPromoteRetiredDirectUDPAndCleanup(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	node := startTestNode(t, key, "tok-h2a", func(c net.Conn) {
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c)
+	})
+
+	dialLoopbackQUIC := func(t *testing.T, u *udpTransport) *quic.Conn {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}
+		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-h2a", 0)
+		qconn, err := u.dialQUIC(ctx, addr, tlsx, quicConfig(), false)
+		if err != nil {
+			t.Fatalf("dialQUIC: %v", err)
+		}
+		return qconn
+	}
+
+	// Case 1: Retired bundle whose qconn closes (simulating swap rejected/failed)
+	// closes udpClosed, cancels udpCancel, and closes the underlying socket.
+	var u1 udpTransport
+	u1.newSocket = func() (net.PacketConn, error) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		return newTrackingPacketConn(pc, false), nil
+	}
+	ctx := context.Background()
+	if err := u1.initUDP(ctx, nil); err != nil {
+		t.Fatalf("u1.initUDP: %v", err)
+	}
+	defer u1.shutdownUDP()
+
+	var temp1 udpTransport
+	temp1.newSocket = func() (net.PacketConn, error) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		return newTrackingPacketConn(pc, false), nil
+	}
+	if err := temp1.initUDP(ctx, nil); err != nil {
+		t.Fatalf("temp1.initUDP: %v", err)
+	}
+	qconn1 := dialLoopbackQUIC(t, &temp1)
+	temp1.udpMu.Lock()
+	t1Closed := temp1.udpClosed
+	t1Ctx := temp1.udpCtx
+	ru1 := u1.retireUDPBundle(qconn1, temp1.tr, temp1.relayTr, temp1.genevePC, temp1.pc, temp1.udpClosed, temp1.udpCancel)
+	temp1.tr, temp1.relayTr, temp1.genevePC, temp1.pc, temp1.udpClosed, temp1.udpCancel = nil, nil, nil, nil, nil, nil
+	temp1.udpMu.Unlock()
+	if ru1 == nil {
+		t.Fatal("retireUDPBundle returned nil")
+	}
+
+	_ = qconn1.CloseWithError(0, "swap rejected")
+	select {
+	case <-t1Closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("temp1 udpClosed was not closed after qconn closed")
+	}
+	select {
+	case <-t1Ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("temp1 udpCancel was not cancelled after qconn closed")
+	}
+	if u1.promoteRetiredDirectUDP(ctx, qconn1, ru1, nil) {
+		t.Fatal("promoteRetiredDirectUDP succeeded on closed qconn")
+	}
+
+	// Case 2: Live qconn promoted via promoteRetiredDirectUDP.
+	var oldSock *trackingPacketConn
+	var u2 udpTransport
+	u2.newSocket = func() (net.PacketConn, error) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		oldSock = newTrackingPacketConn(pc, false)
+		return oldSock, nil
+	}
+	if err := u2.initUDP(ctx, nil); err != nil {
+		t.Fatalf("u2.initUDP: %v", err)
+	}
+	defer u2.shutdownUDP()
+
+	var temp2 udpTransport
+	var temp2Sock *trackingPacketConn
+	temp2.newSocket = func() (net.PacketConn, error) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		temp2Sock = newTrackingPacketConn(pc, false)
+		return temp2Sock, nil
+	}
+	if err := temp2.initUDP(ctx, nil); err != nil {
+		t.Fatalf("temp2.initUDP: %v", err)
+	}
+	qconn2 := dialLoopbackQUIC(t, &temp2)
+	defer qconn2.CloseWithError(0, "done")
+
+	temp2.udpMu.Lock()
+	t2Closed := temp2.udpClosed
+	t2Ctx := temp2.udpCtx
+	t2TR := temp2.tr
+	ru2 := u2.retireUDPBundle(qconn2, temp2.tr, temp2.relayTr, temp2.genevePC, temp2.pc, temp2.udpClosed, temp2.udpCancel)
+	temp2.tr, temp2.relayTr, temp2.genevePC, temp2.pc, temp2.udpClosed, temp2.udpCancel = nil, nil, nil, nil, nil, nil
+	temp2.udpMu.Unlock()
+
+	if !u2.promoteRetiredDirectUDP(ctx, qconn2, ru2, nil) {
+		t.Fatal("promoteRetiredDirectUDP returned false on live qconn")
+	}
+	select {
+	case <-t2Closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("temp2 udpClosed was not closed on promotion")
+	}
+	select {
+	case <-t2Ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("temp2 udpCancel was not cancelled on promotion")
+	}
+	if u2.quicTransport() != t2TR {
+		t.Fatal("u2.tr was not promoted to temp2.tr")
+	}
+	if u2.packetConn() != temp2Sock {
+		t.Fatal("u2.pc was not promoted to temp2Sock")
+	}
+	// Calling ru2.close() after promotion must NOT close the promoted socket.
+	ru2.close()
+	if temp2Sock.isClosed() {
+		t.Fatal("ru2.close() closed promoted socket")
+	}
+	if oldSock.isClosed() {
+		t.Fatal("oldSock closed prematurely while qconn2 is still live")
+	}
+	// Closing qconn2 retires and closes oldSock.
+	_ = qconn2.CloseWithError(0, "done")
+	eventually(t, 2*time.Second, "oldSock closed after qconn2 closed", oldSock.isClosed)
+}
+
+// TestH2aUpgradeLoopPromotesTempDirectSocketAndAdvancesBoundEpoch verifies
+// end-to-end that when upgradeLoop upgrades pathPeerRelay -> pathDirect via
+// probeUpgradeOnTempSocket, a successful SwapTransportIf promotes the temp
+// socket into r.udpTransport and advances udpBoundEpoch to tempBindEpoch.
+func TestH2aUpgradeLoopPromotesTempDirectSocketAndAdvancesBoundEpoch(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	cl, mgr := loopbackResumeClientDelayed(t, 50*time.Millisecond)
+
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		_ = mgr.Serve(c)
+	})
+
+	newSocket := func() (net.PacketConn, error) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		return newTrackingPacketConn(pc, false), nil
+	}
+
+	var tempProbes atomic.Int32
+	upgraded := make(chan string, 4)
+	r := newPeerRelayRunner(t, Config{
+		Target:            "x",
+		HeadStart:         500 * time.Millisecond,
+		UpgradeDelay:      10 * time.Millisecond,
+		UpgradeWindow:     2 * time.Second,
+		UpgradeCooldown:   30 * time.Second,
+		newSocket:         newSocket,
+		learnPeer:         resumePeerSeam(key, node.port, true),
+		onTempSocketProbe: func() { tempProbes.Add(1) },
+		OnRoute: func(rt Route) {
+			select {
+			case upgraded <- rt.Kind:
+			default:
+			}
+		},
+	}, &stubRelayTransport{})
+	r.resumeMode = true
+	r.udpTransport.newSocket = newSocket
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Bind initial socket at epoch 0, set tier to pathPeerRelay, then bump
+	// roamEpoch to 1 so upgradeLoop uses probeUpgradeOnTempSocket.
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+	defer r.shutdownUDP()
+	initialPC := r.packetConn()
+	r.pathCtrl.initFP("wifi-1")
+	r.pathCtrl.syncUDPBoundEpoch()
+	r.setPathTier(pathPeerRelay)
+	r.pathCtrl.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonIface,
+		fp:     "cell-1",
+		at:     time.Now(),
+	}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.upgradeLoop(ctx, cl)
+	}()
+
+	select {
+	case kind := <-upgraded:
+		if kind != "direct" {
+			t.Fatalf("upgraded to %q, want direct", kind)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for temp-socket direct upgrade")
+	}
+
+	if got := tempProbes.Load(); got != 1 {
+		t.Fatalf("tempSocketProbes = %d, want 1", got)
+	}
+	if r.packetConn() == initialPC {
+		t.Fatal("r.packetConn() was not promoted from the temp socket after direct swap")
+	}
+	r.pathCtrl.mu.Lock()
+	boundEp := r.pathCtrl.udpBoundEpoch
+	r.pathCtrl.mu.Unlock()
+	if boundEp != 1 {
+		t.Fatalf("udpBoundEpoch = %d, want 1", boundEp)
+	}
+
+	cancel()
+	<-done
 }

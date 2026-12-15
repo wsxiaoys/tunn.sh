@@ -19,24 +19,28 @@ import (
 // session reconnects.
 func TestHeartbeatDeadLink(t *testing.T) {
 	t.Parallel()
-	ccfg := ClientDefaults()
-	ccfg.PingInterval = 40 * time.Millisecond
-	ccfg.DeadTimeout = 120 * time.Millisecond
-	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
-	cc := cl.Conn()
+	synctest.Test(t, func(t *testing.T) {
+		ccfg := ClientDefaults()
+		ccfg.PingInterval = 40 * time.Millisecond
+		ccfg.DeadTimeout = 120 * time.Millisecond
+		h := newSynctestHarness(t)
+		h.start(h.dial, ccfg)
+		h.confirmOpen()
 
-	h.stall()
+		h.stall()
 
-	// This byte is queued while the link is silently dead.
-	msg := []byte("after the blip")
-	if _, err := cc.Write(msg); err != nil {
-		t.Fatal(err)
-	}
-	// The client's watchdog must sever the dead link and reattach; the byte then
-	// arrives on the (same) server-side session.
-	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
-		t.Fatalf("got %q after heartbeat reconnect", got)
-	}
+		// This byte is queued while the link is silently dead.
+		msg := []byte("after the blip")
+		if _, err := h.cl.Conn().Write(msg); err != nil {
+			t.Fatal(err)
+		}
+		// The client's watchdog must sever the dead link and reattach; the byte then
+		// arrives on the (same) server-side session.
+		if got := readN(t, h.sc, len(msg)); !bytes.Equal(got, msg) {
+			t.Fatalf("got %q after heartbeat reconnect", got)
+		}
+		h.close()
+	})
 }
 
 // TestProbeNowSeverDeadLink proves a network change/wake probe reconnects a
@@ -45,33 +49,37 @@ func TestHeartbeatDeadLink(t *testing.T) {
 // dropped, the sockets stay open) and only ProbeNow may sever it.
 func TestProbeNowSeverDeadLink(t *testing.T) {
 	t.Parallel()
-	ccfg := ClientDefaults()
-	ccfg.PingInterval = time.Hour // no periodic ping: only the probe acts
-	ccfg.DeadTimeout = time.Hour  // the watchdog must not be what severs it
-	ccfg.ProbeTimeout = 150 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		ccfg := ClientDefaults()
+		ccfg.PingInterval = time.Hour // no periodic ping: only the probe acts
+		ccfg.DeadTimeout = time.Hour  // the watchdog must not be what severs it
+		ccfg.ProbeTimeout = 150 * time.Millisecond
 
-	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
-	cc := cl.Conn()
+		h := newSynctestHarness(t)
+		h.start(h.dial, ccfg)
+		h.confirmOpen()
 
-	h.stall()
+		h.stall()
 
-	// A byte queued while the link is silently dead.
-	msg := []byte("after the roam")
-	if _, err := cc.Write(msg); err != nil {
-		t.Fatal(err)
-	}
+		// A byte queued while the link is silently dead.
+		msg := []byte("after the roam")
+		if _, err := h.cl.Conn().Write(msg); err != nil {
+			t.Fatal(err)
+		}
 
-	start := time.Now()
-	cl.ProbeNow()
+		start := time.Now()
+		h.cl.ProbeNow()
 
-	// The probe severs the dead transport, Run reattaches, and the queued byte
-	// arrives on the (same) server-side session — far under DeadTimeout.
-	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
-		t.Fatalf("got %q after probe reconnect", got)
-	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("probe reconnect took %v, want a couple of probe windows", d)
-	}
+		// The probe severs the dead transport, Run reattaches, and the queued byte
+		// arrives on the (same) server-side session — far under DeadTimeout.
+		if got := readN(t, h.sc, len(msg)); !bytes.Equal(got, msg) {
+			t.Fatalf("got %q after probe reconnect", got)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Fatalf("probe reconnect took %v, want a couple of probe windows", d)
+		}
+		h.close()
+	})
 }
 
 // TestProbeNowHealthyNoDisrupt proves a probe on a live transport is a no-op:
@@ -316,77 +324,71 @@ func (c *frameCountConn) observe(b []byte) {
 	}
 }
 
-// delayedConn wraps a net.Conn and delays every Write by oneWay before
-// forwarding it, simulating a high-latency link with RTT ~= 2*oneWay.
-type delayedConn struct {
-	net.Conn
-	oneWay time.Duration
-}
-
-func (c *delayedConn) Write(p []byte) (int, error) {
-	time.Sleep(c.oneWay)
-	return c.Conn.Write(p)
-}
-
 // TestWriteTriggeredProbeSilentBlackhole verifies that writing data over a
 // silently stalled transport triggers an active liveness probe after
 // WriteProbeDelay and recovers rapidly without calling ProbeNow() or waiting
 // for DeadTimeout, with zero byte loss and zero duplication.
 func TestWriteTriggeredProbeSilentBlackhole(t *testing.T) {
 	t.Parallel()
-	ccfg := ClientDefaults()
-	ccfg.PingInterval = time.Hour
-	ccfg.DeadTimeout = time.Hour
-	ccfg.WriteProbeDelay = 80 * time.Millisecond
-	ccfg.ProbeTimeout = 100 * time.Millisecond
-	ccfg.Backoff = []time.Duration{10 * time.Millisecond}
+	synctest.Test(t, func(t *testing.T) {
+		ccfg := ClientDefaults()
+		ccfg.PingInterval = time.Hour
+		ccfg.DeadTimeout = time.Hour
+		ccfg.WriteProbeDelay = 80 * time.Millisecond
+		ccfg.ProbeTimeout = 100 * time.Millisecond
+		ccfg.Backoff = []time.Duration{10 * time.Millisecond}
 
-	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
-	cc := cl.Conn()
+		h := newSynctestHarness(t)
+		h.start(h.dial, ccfg)
+		h.confirmOpen()
+		cc := h.cl.Conn()
+		sc := h.sc
 
-	// Baseline bidirectional traffic.
-	if _, err := cc.Write([]byte("before-")); err != nil {
-		t.Fatalf("baseline write: %v", err)
-	}
-	if got := string(readN(t, sc, len("before-"))); got != "before-" {
-		t.Fatalf("baseline read = %q, want %q", got, "before-")
-	}
-	if _, err := sc.Write([]byte("ok-")); err != nil {
-		t.Fatalf("baseline server write: %v", err)
-	}
-	if got := string(readN(t, cc, len("ok-"))); got != "ok-" {
-		t.Fatalf("baseline client read = %q, want %q", got, "ok-")
-	}
+		// Baseline bidirectional traffic.
+		if _, err := cc.Write([]byte("before-")); err != nil {
+			t.Fatalf("baseline write: %v", err)
+		}
+		if got := string(readN(t, sc, len("before-"))); got != "before-" {
+			t.Fatalf("baseline read = %q, want %q", got, "before-")
+		}
+		if _, err := sc.Write([]byte("ok-")); err != nil {
+			t.Fatalf("baseline server write: %v", err)
+		}
+		if got := string(readN(t, cc, len("ok-"))); got != "ok-" {
+			t.Fatalf("baseline client read = %q, want %q", got, "ok-")
+		}
 
-	// Silently blackhole the transport without calling ProbeNow().
-	h.stall()
-	start := time.Now()
-	if _, err := cc.Write([]byte("after-stall")); err != nil {
-		t.Fatalf("write during stall: %v", err)
-	}
+		// Silently blackhole the transport without calling ProbeNow().
+		h.stall()
+		start := time.Now()
+		if _, err := cc.Write([]byte("after-stall")); err != nil {
+			t.Fatalf("write during stall: %v", err)
+		}
 
-	got := string(readN(t, sc, len("after-stall")))
-	elapsed := time.Since(start)
-	if got != "after-stall" {
-		t.Fatalf("post-stall server read = %q, want %q", got, "after-stall")
-	}
-	if elapsed >= 2*time.Second {
-		t.Fatalf("recovery took %v, want < 2s (PingInterval/DeadTimeout are 1h)", elapsed)
-	}
-	if d := h.dials.Load(); d < 2 {
-		t.Fatalf("dials = %d, want >= 2 (reattach after silent stall)", d)
-	}
-	if n := h.m.SessionCount(); n != 1 {
-		t.Fatalf("server session count = %d, want 1", n)
-	}
+		got := string(readN(t, sc, len("after-stall")))
+		elapsed := time.Since(start)
+		if got != "after-stall" {
+			t.Fatalf("post-stall server read = %q, want %q", got, "after-stall")
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("recovery took %v, want < 2s (PingInterval/DeadTimeout are 1h)", elapsed)
+		}
+		if d := h.dials.Load(); d < 2 {
+			t.Fatalf("dials = %d, want >= 2 (reattach after silent stall)", d)
+		}
+		if n := h.m.SessionCount(); n != 1 {
+			t.Fatalf("server session count = %d, want 1", n)
+		}
 
-	// Verify return direction also works cleanly with zero corruption.
-	if _, err := sc.Write([]byte("recovered")); err != nil {
-		t.Fatalf("post-recovery server write: %v", err)
-	}
-	if got := string(readN(t, cc, len("recovered"))); got != "recovered" {
-		t.Fatalf("post-recovery client read = %q, want %q", got, "recovered")
-	}
+		// Verify return direction also works cleanly with zero corruption.
+		if _, err := sc.Write([]byte("recovered")); err != nil {
+			t.Fatalf("post-recovery server write: %v", err)
+		}
+		if got := string(readN(t, cc, len("recovered"))); got != "recovered" {
+			t.Fatalf("post-recovery client read = %q, want %q", got, "recovered")
+		}
+		h.close()
+	})
 }
 
 // TestWriteTriggeredProbeCancelledByPeerFrame proves that on a healthy link
@@ -497,117 +499,88 @@ func TestWriteTriggeredProbeCancelledByPeerFrame(t *testing.T) {
 // spamming PINGs or disconnecting.
 func TestWriteTriggeredProbeBulkWriteThrottle(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t, ServerDefaults())
-	var pings atomic.Int64
-	dial := func() (net.Conn, error) {
-		c, err := h.dial()
-		if err != nil {
-			return nil, err
-		}
-		return newFrameCountConn(c, &pings), nil
-	}
-	clock := newFakeClock(time.Now())
-	ccfg := ClientDefaults()
-	ccfg.PingInterval = time.Hour
-	ccfg.DeadTimeout = time.Hour
-	ccfg.WriteProbeDelay = 40 * time.Millisecond
-	ccfg.ProbeTimeout = 100 * time.Millisecond
-	ccfg.WriteProbeCooldown = 160 * time.Millisecond
-	ccfg.now = clock.Now
-
-	cl, err := NewClient(dial, ccfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- cl.Run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		_ = cl.Close()
-		<-done
-	})
-	select {
-	case <-cl.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("client never became ready")
-	}
-	sc := h.serverConn(t, 5*time.Second)
-	cc := cl.Conn()
-	gen0 := cl.s.genOf()
-
-	const (
-		numChunks = 512
-		chunkSize = 2048 // 1 MiB total
-	)
-	totalBytes := numChunks * chunkSize
-	recvDone := make(chan []byte, 1)
-	go func() {
-		buf := make([]byte, totalBytes)
-		if _, err := io.ReadFull(sc, buf); err != nil {
-			t.Errorf("server ReadFull: %v", err)
-			recvDone <- nil
-			return
-		}
-		recvDone <- buf
-	}()
-
-	chunk := bytes.Repeat([]byte("A"), chunkSize)
-	start := clock.Now()
-	for i := 0; i < numChunks; i++ {
-		if _, err := cc.Write(chunk); err != nil {
-			t.Fatalf("chunk %d write: %v", i, err)
-		}
-		// Spread 512 writes across 32 steps of 15ms (= 480ms on the injected
-		// clock) so several WriteProbeDelay (40ms) and WriteProbeCooldown
-		// (160ms) windows elapse. Wait for writeLoop to flush every chunk
-		// written so far, advance the clock, and drive the probe decision
-		// directly so coalesced channel pokes cannot mask a broken cooldown.
-		if i%16 == 0 {
-			wantSent := uint64((i + 1) * chunkSize)
-			if !waitFor(3*time.Second, func() bool {
-				cl.s.mu.Lock()
-				defer cl.s.mu.Unlock()
-				return cl.s.sentOffset >= wantSent
-			}) {
-				t.Fatalf("writeLoop never flushed chunk %d (sentOffset < %d)", i, wantSent)
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+		var pings atomic.Int64
+		dial := func() (net.Conn, error) {
+			c, err := h.dial()
+			if err != nil {
+				return nil, err
 			}
-			clock.Advance(15 * time.Millisecond)
-			if due, _ := cl.s.writeProbeDue(gen0); due {
-				cl.s.mu.Lock()
-				seqBefore := cl.s.recvSeq
-				cl.s.mu.Unlock()
-				cl.ProbeNow()
+			return newFrameCountConn(c, &pings), nil
+		}
+		ccfg := ClientDefaults()
+		ccfg.PingInterval = time.Hour
+		ccfg.DeadTimeout = time.Hour
+		ccfg.WriteProbeDelay = 40 * time.Millisecond
+		ccfg.ProbeTimeout = 100 * time.Millisecond
+		ccfg.WriteProbeCooldown = 160 * time.Millisecond
+
+		h.start(dial, ccfg)
+		h.confirmOpen()
+		sc := h.sc
+		cc := h.cl.Conn()
+		gen0 := h.cl.s.genOf()
+
+		const (
+			numChunks = 512
+			chunkSize = 2048 // 1 MiB total
+		)
+		totalBytes := numChunks * chunkSize
+		recvDone := make(chan []byte, 1)
+		go func() {
+			buf := make([]byte, totalBytes)
+			if _, err := io.ReadFull(sc, buf); err != nil {
+				t.Errorf("server ReadFull: %v", err)
+				recvDone <- nil
+				return
+			}
+			recvDone <- buf
+		}()
+
+		chunk := bytes.Repeat([]byte("A"), chunkSize)
+		start := time.Now()
+		for i := 0; i < numChunks; i++ {
+			if _, err := cc.Write(chunk); err != nil {
+				t.Fatalf("chunk %d write: %v", i, err)
+			}
+			// Spread 512 writes across 32 steps of 15ms (= 480ms virtual time)
+			// so several WriteProbeDelay (40ms) and WriteProbeCooldown (160ms)
+			// windows elapse and the real write-probe timer fires naturally.
+			if i%16 == 0 {
+				wantSent := uint64((i + 1) * chunkSize)
 				if !waitFor(3*time.Second, func() bool {
-					cl.s.mu.Lock()
-					defer cl.s.mu.Unlock()
-					return cl.s.recvSeq > seqBefore
+					h.cl.s.mu.Lock()
+					defer h.cl.s.mu.Unlock()
+					return h.cl.s.sentOffset >= wantSent
 				}) {
-					t.Fatalf("write-triggered probe at step %d (t=%v) was not answered", i, clock.Now().Sub(start))
+					t.Fatalf("writeLoop never flushed chunk %d (sentOffset < %d)", i, wantSent)
 				}
+				time.Sleep(15 * time.Millisecond)
 			}
 		}
-	}
 
-	got := <-recvDone
-	elapsed := clock.Now().Sub(start)
-	if len(got) != totalBytes {
-		t.Fatalf("server received %d bytes, want %d", len(got), totalBytes)
-	}
-	if d := h.dials.Load(); d != 1 {
-		t.Fatalf("dials = %d, want 1 (must not disconnect on healthy one-way stream)", d)
-	}
-	if g := cl.s.genOf(); g != gen0 {
-		t.Fatalf("gen changed from %d to %d", gen0, g)
-	}
-	// Maximum allowed PINGs over 480ms with 160ms cooldown is 480/160 + 2 = 5.
-	maxPings := int64(elapsed/ccfg.WriteProbeCooldown) + 2
-	gotPings := pings.Load()
-	t.Logf("PING count = %d over %v (cooldown %v, max %d)", gotPings, elapsed, ccfg.WriteProbeCooldown, maxPings)
-	if gotPings < 1 || gotPings > maxPings {
-		t.Fatalf("PING count = %d over %v (cooldown %v), want in [1, %d] (not proportional to %d writes)",
-			gotPings, elapsed, ccfg.WriteProbeCooldown, maxPings, numChunks)
-	}
+		got := <-recvDone
+		elapsed := time.Since(start)
+		if len(got) != totalBytes {
+			t.Fatalf("server received %d bytes, want %d", len(got), totalBytes)
+		}
+		if d := h.dials.Load(); d != 1 {
+			t.Fatalf("dials = %d, want 1 (must not disconnect on healthy one-way stream)", d)
+		}
+		if g := h.cl.s.genOf(); g != gen0 {
+			t.Fatalf("gen changed from %d to %d", gen0, g)
+		}
+		// Maximum allowed PINGs over 480ms with 160ms cooldown is 480/160 + 2 = 5.
+		maxPings := int64(elapsed/ccfg.WriteProbeCooldown) + 2
+		gotPings := pings.Load()
+		t.Logf("PING count = %d over %v (cooldown %v, max %d)", gotPings, elapsed, ccfg.WriteProbeCooldown, maxPings)
+		if gotPings < 1 || gotPings > maxPings {
+			t.Fatalf("PING count = %d over %v (cooldown %v), want in [1, %d] (not proportional to %d writes)",
+				gotPings, elapsed, ccfg.WriteProbeCooldown, maxPings, numChunks)
+		}
+		h.close()
+	})
 }
 
 // TestWriteTriggeredProbeHighLatencyNoFalseSever proves that when a healthy
@@ -615,65 +588,54 @@ func TestWriteTriggeredProbeBulkWriteThrottle(t *testing.T) {
 // both timeouts upward so writes complete with zero reconnects.
 func TestWriteTriggeredProbeHighLatencyNoFalseSever(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t, ServerDefaults())
-	const oneWay = 110 * time.Millisecond // ~220ms RTT
-	dial := func() (net.Conn, error) {
-		h.dials.Add(1)
-		cc, sc := net.Pipe()
-		go h.m.Serve(&delayedConn{Conn: sc, oneWay: oneWay})
-		return &delayedConn{Conn: cc, oneWay: oneWay}, nil
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+		const oneWay = 110 * time.Millisecond // ~220ms RTT
+		dial := func() (net.Conn, error) {
+			h.dials.Add(1)
+			cc, sc := newDelayedPipe(oneWay)
+			h.track(cc)
+			h.serve(sc)
+			return cc, nil
+		}
 
-	ccfg := ClientDefaults()
-	ccfg.PingInterval = time.Hour
-	ccfg.DeadTimeout = 5 * time.Second
-	ccfg.WriteProbeDelay = 60 * time.Millisecond // deliberately < 220ms RTT
-	ccfg.ProbeTimeout = 80 * time.Millisecond    // deliberately < 220ms RTT
+		ccfg := ClientDefaults()
+		ccfg.PingInterval = time.Hour
+		ccfg.DeadTimeout = 5 * time.Second
+		ccfg.WriteProbeDelay = 60 * time.Millisecond // deliberately < 220ms RTT
+		ccfg.ProbeTimeout = 80 * time.Millisecond    // deliberately < 220ms RTT
 
-	cl, err := NewClient(dial, ccfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- cl.Run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		_ = cl.Close()
-		<-done
+		h.start(dial, ccfg)
+		h.confirmOpen()
+		sc := h.sc
+		cc := h.cl.Conn()
+		gen0 := h.cl.s.genOf()
+
+		// Send several interactive writes and echo them back over the ~220ms RTT link.
+		for i := 0; i < 3; i++ {
+			msg := []byte("high-rtt-msg")
+			if _, err := cc.Write(msg); err != nil {
+				t.Fatalf("iter %d write: %v", i, err)
+			}
+			if got := string(readN(t, sc, len(msg))); got != "high-rtt-msg" {
+				t.Fatalf("iter %d server read = %q", i, got)
+			}
+			if _, err := sc.Write(msg); err != nil {
+				t.Fatalf("iter %d server write: %v", i, err)
+			}
+			if got := string(readN(t, cc, len(msg))); got != "high-rtt-msg" {
+				t.Fatalf("iter %d client read = %q", i, got)
+			}
+		}
+
+		if d := h.dials.Load(); d != 1 {
+			t.Fatalf("dials = %d, want 1 (high-latency healthy link must not be severed)", d)
+		}
+		if g := h.cl.s.genOf(); g != gen0 {
+			t.Fatalf("gen changed from %d to %d", gen0, g)
+		}
+		h.close()
 	})
-	select {
-	case <-cl.Ready():
-	case <-time.After(5 * time.Second):
-		t.Fatal("client never became ready")
-	}
-	sc := h.serverConn(t, 5*time.Second)
-	cc := cl.Conn()
-	gen0 := cl.s.genOf()
-
-	// Send several interactive writes and echo them back over the ~220ms RTT link.
-	for i := 0; i < 3; i++ {
-		msg := []byte("high-rtt-msg")
-		if _, err := cc.Write(msg); err != nil {
-			t.Fatalf("iter %d write: %v", i, err)
-		}
-		if got := string(readN(t, sc, len(msg))); got != "high-rtt-msg" {
-			t.Fatalf("iter %d server read = %q", i, got)
-		}
-		if _, err := sc.Write(msg); err != nil {
-			t.Fatalf("iter %d server write: %v", i, err)
-		}
-		if got := string(readN(t, cc, len(msg))); got != "high-rtt-msg" {
-			t.Fatalf("iter %d client read = %q", i, got)
-		}
-	}
-
-	if d := h.dials.Load(); d != 1 {
-		t.Fatalf("dials = %d, want 1 (high-latency healthy link must not be severed)", d)
-	}
-	if g := cl.s.genOf(); g != gen0 {
-		t.Fatalf("gen changed from %d to %d", gen0, g)
-	}
 }
 
 // TestWriteTriggeredProbeBackpressureNoFalseSever proves that when the client's
@@ -821,17 +783,12 @@ func TestOverlappingPingsFIFORTT(t *testing.T) {
 	}()
 
 	// Let PING #2 flush out of writeLoop while PONG #1 is still gated.
-	for deadline := time.Now().Add(2 * time.Second); ; {
+	if !waitFor(2*time.Second, func() bool {
 		cl.s.mu.Lock()
-		n := len(cl.s.pingSent)
-		cl.s.mu.Unlock()
-		if n >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for 2 overlapping PINGs in pingSent")
-		}
-		time.Sleep(5 * time.Millisecond)
+		defer cl.s.mu.Unlock()
+		return len(cl.s.pingSent) >= 2
+	}) {
+		t.Fatal("timed out waiting for 2 overlapping PINGs in pingSent")
 	}
 	clock.Advance(30 * time.Millisecond)
 	close(gp.release)

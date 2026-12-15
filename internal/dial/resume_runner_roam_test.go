@@ -3,16 +3,12 @@ package dial
 import (
 	"context"
 	"fmt"
-	"io"
-	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
-	"tunn.sh/internal/resume"
 )
 
 // TestReasonIfaceRoamBeatsMigrateCooldown verifies that a genuine interface
@@ -21,114 +17,35 @@ import (
 // cooldown window.
 func TestReasonIfaceRoamBeatsMigrateCooldown(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
+	h := startRoamRun(t, roamRunOpts{useFakeClock: true, subscribe: true})
 
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		_ = mgr.Serve(c)
-	})
-
-	var (
-		mu      sync.Mutex
-		sockets []*trackingPacketConn
-	)
-	newSocket := func() (net.PacketConn, error) {
-		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return nil, err
-		}
-		tc := newTrackingPacketConn(pc, false)
-		mu.Lock()
-		sockets = append(sockets, tc)
-		mu.Unlock()
-		return tc, nil
-	}
-	sockCount := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(sockets)
-	}
-
-	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-	var fp atomic.Value
-	fp.Store("pre-roam")
-	subscribed := make(chan struct{})
-	var subOnce sync.Once
-	migrateDone := make(chan bool, 4)
-	probeCh := make(chan struct{})
-	netChanges := make(chan netmon.Change)
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:            3 * time.Second,
-			ActiveMigrateTimeout: 2 * time.Second,
-			Probe:                probeCh,
-			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
-				subOnce.Do(func() { close(subscribed) })
-				return netChanges, func() {}
-			},
-			now:             clock.Now,
-			newTimer:        clock.NewTimer,
-			snapshotFn:      func() string { return fp.Load().(string) },
-			newSocket:       newSocket,
-			learnPeer:       resumePeerSeam(key, node.port, true),
-			startRelayFn:    func(context.Context, chan<- *winner) {},
-			onActiveMigrate: func(ok bool) { migrateDone <- ok },
-		})
-	}()
-
-	if _, err := pw.Write([]byte("init\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
-	}
-	select {
-	case <-subscribed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
-	}
+	h.writeAndWait(t, "init\n", 6*time.Second)
+	h.waitSubscribed(t)
 
 	// Well within DefaultActiveMigrateCooldown (5s): a genuine ReasonIface roam
 	// must still reach tryActiveMigrate and migrate onto a fresh UDP socket.
-	clock.Advance(1 * time.Second)
-	fp.Store("post-roam")
+	h.clock.Advance(1 * time.Second)
+	h.fp.Store("post-roam")
 	select {
-	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
+	case h.netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonIface change")
 	}
 
 	select {
-	case ok := <-migrateDone:
+	case ok := <-h.migrateDone:
 		if !ok {
 			t.Fatal("active migrate on ReasonIface returned ok=false, want true")
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("timed out waiting for active migrate on ReasonIface during cooldown")
 	}
-	if got := sockCount(); got != 2 {
+	if got := h.sockCount(); got != 2 {
 		t.Fatalf("socket count = %d after ReasonIface migrate, want 2", got)
 	}
 
-	if _, err := pw.Write([]byte("after\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\nafter\n"), 6*time.Second) {
-		t.Fatalf("no echo after ReasonIface migrate; got %q", out.String())
-	}
-
-	cancel()
-	<-done
+	h.writeAndWait(t, "after\n", 6*time.Second)
+	h.stop()
 }
 
 // TestRoamOnBothSourcesMigratesOnce verifies that when netmon delivers a
@@ -138,103 +55,33 @@ func TestReasonIfaceRoamBeatsMigrateCooldown(t *testing.T) {
 // duplication).
 func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		_ = mgr.Serve(c)
+	h := startRoamRun(t, roamRunOpts{
+		useFakeClock: true,
+		subscribe:    true,
+		customize: func(cfg *Config, h *roamRunHarness) {
+			cfg.ActiveMigrateCooldown = -1
+			cfg.onActiveMigrate = func(ok bool) {
+				// A handling pass outlives activeChangeCoalesceWindow: advancing
+				// the clock here verifies the coalesce window is measured from
+				// completion rather than start of handling.
+				h.clock.Advance(200 * time.Millisecond)
+				h.migrateDone <- ok
+			}
+		},
 	})
 
-	var (
-		mu      sync.Mutex
-		sockets []*trackingPacketConn
-	)
-	newSocket := func() (net.PacketConn, error) {
-		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return nil, err
-		}
-		tc := newTrackingPacketConn(pc, false)
-		mu.Lock()
-		sockets = append(sockets, tc)
-		mu.Unlock()
-		return tc, nil
-	}
-	sockCount := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(sockets)
-	}
+	h.writeAndWait(t, "init\n", 6*time.Second)
+	h.waitSubscribed(t)
 
-	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-	var fp atomic.Value
-	fp.Store("pre-roam")
-	subscribed := make(chan struct{})
-	var subOnce sync.Once
-	migrateDone := make(chan bool, 4)
-	probeCh := make(chan struct{})
-	netChanges := make(chan netmon.Change)
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:             3 * time.Second,
-			ActiveMigrateTimeout:  2 * time.Second,
-			ActiveMigrateCooldown: -1,
-			Probe:                 probeCh,
-			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
-				subOnce.Do(func() { close(subscribed) })
-				return netChanges, func() {}
-			},
-			now:          clock.Now,
-			newTimer:     clock.NewTimer,
-			snapshotFn:   func() string { return fp.Load().(string) },
-			newSocket:    newSocket,
-			learnPeer:    resumePeerSeam(key, node.port, true),
-			startRelayFn: func(context.Context, chan<- *winner) {},
-			onActiveMigrate: func(ok bool) {
-				// A handling pass outlives activeChangeCoalesceWindow: handleChange
-				// blocks this single goroutine inside tryActiveMigrate for up to
-				// ActiveMigrateTimeout, so the paired Probe is still queued when
-				// the handling returns. Advancing the clock here is what the fake
-				// clock previously could not express. With the window measured
-				// from the START of handling (the defect) the queued Probe then
-				// falls outside the window and the roam is handled twice.
-				clock.Advance(200 * time.Millisecond)
-				migrateDone <- ok
-			},
-		})
-	}()
-
-	if _, err := pw.Write([]byte("init\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
-	}
+	h.clock.Advance(1 * time.Second)
+	h.fp.Store("post-roam")
 	select {
-	case <-subscribed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
-	}
-
-	clock.Advance(1 * time.Second)
-	fp.Store("post-roam")
-	select {
-	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
+	case h.netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonIface change")
 	}
 	select {
-	case ok := <-migrateDone:
+	case ok := <-h.migrateDone:
 		if !ok {
 			t.Fatal("first active migrate returned ok=false, want true")
 		}
@@ -247,33 +94,26 @@ func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 	// paired Probe must still be coalesced. Send a second Probe on the
 	// unbuffered channel to prove the first Probe was consumed and returned
 	// from handle before we assert.
-	clock.Advance(2 * time.Millisecond)
+	h.clock.Advance(2 * time.Millisecond)
 	for i := 0; i < 2; i++ {
 		select {
-		case probeCh <- struct{}{}:
+		case h.probeCh <- struct{}{}:
 		case <-time.After(2 * time.Second):
 			t.Fatalf("timed out sending coalesced probe %d", i+1)
 		}
 	}
 
 	select {
-	case ok := <-migrateDone:
+	case ok := <-h.migrateDone:
 		t.Fatalf("unexpected second active migrate from coalesced Probe (ok=%v)", ok)
 	default:
 	}
-	if got := sockCount(); got != 2 {
+	if got := h.sockCount(); got != 2 {
 		t.Fatalf("socket count = %d, want 2 (exactly one migration)", got)
 	}
 
-	if _, err := pw.Write([]byte("after\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\nafter\n"), 6*time.Second) {
-		t.Fatalf("no echo after coalesced roam; got %q", out.String())
-	}
-
-	cancel()
-	<-done
+	h.writeAndWait(t, "after\n", 6*time.Second)
+	h.stop()
 }
 
 // TestReasonIfaceRoamClearsHedgeHoldAcrossRoams verifies that a genuine
@@ -289,7 +129,6 @@ func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
 	netProbe := make(chan struct{})
 	subscribed := make(chan struct{})
 	var subOnce sync.Once
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x",
 		Probe:  netProbe,
@@ -300,7 +139,7 @@ func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
 		startRelayFn: func(_ context.Context, ch chan<- *winner) {
 			ch <- &winner{kind: "relay", rw: nopDuplex{}}
 		},
-	}, tr)
+	}, &stubRelayTransport{})
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
 	var curFP atomic.Value
@@ -349,4 +188,117 @@ func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
 	if rem := r.hedgeHoldRemaining(); rem != 0 {
 		t.Fatalf("hedgeHoldRemaining after second roam fallback = %s, want 0", rem)
 	}
+}
+
+// TestB6InvalidateNAT64OnNewEpoch verifies that handleRoamEvent calls
+// netiface.InvalidateNAT64 on dec.newEpoch == true and does NOT call it on
+// same-epoch events.
+func TestB6InvalidateNAT64OnNewEpoch(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	cl, _ := loopbackResumeClient(t)
+
+	var invalidations atomic.Int32
+	r := newPeerRelayRunner(t, Config{Target: "x"}, &stubRelayTransport{})
+	r.invalidateNAT64 = func() { invalidations.Add(1) }
+	r.setPathTier(pathRelay)
+	r.pathCtrl.initFP("wifi-1")
+
+	ctx := context.Background()
+	// Same-epoch event: must NOT invalidate NAT64.
+	r.handleRoamEvent(ctx, cl, roamEvent{
+		source: roamSourceProbe,
+		fp:     "wifi-1",
+		at:     t0,
+	})
+	if got := invalidations.Load(); got != 0 {
+		t.Fatalf("NAT64 invalidations on same-epoch = %d, want 0", got)
+	}
+
+	// New-epoch roam: MUST invalidate NAT64.
+	r.handleRoamEvent(ctx, cl, roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonIface,
+		fp:     "cell-1",
+		at:     t0.Add(time.Second),
+	})
+	if got := invalidations.Load(); got != 1 {
+		t.Fatalf("NAT64 invalidations on new-epoch = %d, want 1", got)
+	}
+}
+
+// TestB7ColdStartWindowRoamDetection verifies that initFP detects a fingerprint
+// change occurring between startup (before initUDP) and probeOnNetworkChange,
+// and that probeOnNetworkChange immediately dispatches a roamEvent after
+// subscribing to netmon.
+func TestB7ColdStartWindowRoamDetection(t *testing.T) {
+	t.Parallel()
+
+	// Unit check on pathController.initFP.
+	var pc pathController
+	if pc.initFP("wifi-1") {
+		t.Fatal("first initFP returned true, want false")
+	}
+	if pc.initFP("wifi-1") {
+		t.Fatal("same-FP initFP returned true, want false")
+	}
+	if !pc.initFP("cell-1") {
+		t.Fatal("changed-FP initFP returned false, want true")
+	}
+
+	// Runner-level check: seed baseline FP as run() does, roam before
+	// probeOnNetworkChange starts, and verify subscribe runs BEFORE
+	// handleRoamEvent fires for the cold-start roam.
+	cl, _ := loopbackResumeClient(t)
+	tr := &stubRelayTransport{}
+	var fp atomic.Value
+	fp.Store("wifi-1")
+
+	var subscribed atomic.Bool
+	handled := make(chan bool, 2)
+	r := newPeerRelayRunner(t, Config{
+		Target: "x",
+		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+			subscribed.Store(true)
+			return make(chan netmon.Change), func() {}
+		},
+		onRoamHandled: func() {
+			handled <- subscribed.Load()
+		},
+	}, tr)
+	r.snapshotFn = func() string { return fp.Load().(string) }
+	r.setPathTier(pathRelay)
+
+	// Cold-start baseline seeded before initUDP.
+	if r.pathCtrl.initFP(r.snapshotFP()) {
+		t.Fatal("initial initFP unexpectedly reported change")
+	}
+	// Roam occurs during cold start before probeOnNetworkChange starts.
+	fp.Store("cell-1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.probeOnNetworkChange(ctx, cl)
+	}()
+
+	select {
+	case wasSubscribed := <-handled:
+		if !wasSubscribed {
+			t.Fatal("handleRoamEvent fired before netmon Subscribe")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("probeOnNetworkChange did not detect cold-start roam")
+	}
+	if got := tr.retires.Load(); got != 1 {
+		t.Fatalf("stalePoolRetires = %d, want 1", got)
+	}
+	if ep := r.pathCtrl.currentRoamEpoch(); ep != 1 {
+		t.Fatalf("roamEpoch = %d, want 1", ep)
+	}
+
+	cancel()
+	<-done
 }

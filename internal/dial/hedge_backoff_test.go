@@ -79,10 +79,11 @@ func TestHedgeFallbackDefaultBackoffSchedule(t *testing.T) {
 	}
 }
 
-// TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff verifies that a first
-// hedged fallback from pathDirect kicks upgrade immediately (one-time roam),
-// consecutive short-lived direct cycles hold and escalate (1x -> 2x cooldown),
-// and a stable direct period (>= 2*UpgradeCooldown) resets the streak to 1.
+// TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff verifies that
+// upgradeLoop honors the hedge-fallback hold: streak 1 probes immediately,
+// while streak 2 holds for 1x UpgradeCooldown, ignores kicks during the hold,
+// and probes once the hold expires. (The full 1x/2x/cap/reset schedule is
+// verified by TestHedgeFallbackDefaultBackoffSchedule.)
 func TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff(t *testing.T) {
 	t.Parallel()
 	cl, _ := loopbackResumeClient(t)
@@ -90,7 +91,6 @@ func TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	var probes atomic.Int32
 	probeCh := make(chan struct{}, 8)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target:               "x",
 		HeadStart:            10 * time.Millisecond,
@@ -102,7 +102,7 @@ func TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff(t *testing.T) {
 		startRelayFn: func(_ context.Context, ch chan<- *winner) {
 			ch <- &winner{kind: "relay", rw: nopDuplex{}}
 		},
-	}, tr)
+	}, &stubRelayTransport{})
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
@@ -178,51 +178,6 @@ func TestHedgeFallbackFromDirectHoldsAndEscalatesBackoff(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("upgradeLoop did not probe after hedge hold 2 expired")
 	}
-
-	// Streak 3: land back on direct and hedge again after 10ms.
-	// Hold must escalate to 2x UpgradeCooldown (200ms).
-	r.setPathTier(pathDirect)
-	r.pathCtrl.setDirectSince(clock.Now())
-	clock.Advance(10 * time.Millisecond)
-
-	conn3, commit3, err := r.hedgeDial(ctx)
-	if err != nil {
-		t.Fatalf("hedgeDial 3: %v", err)
-	}
-	defer conn3.Close()
-	commit3()
-
-	if rem := r.hedgeHoldRemaining(); rem != 200*time.Millisecond {
-		t.Fatalf("hedgeHoldRemaining 3 = %s, want 200ms", rem)
-	}
-	clock.Advance(150 * time.Millisecond)
-	r.kickUpgrade()
-	clock.WaitForDuration(t, 50*time.Millisecond)
-	if n := probes.Load(); n != 2 {
-		t.Fatalf("probed %d time(s) during escalated hedge hold 3, want 2", n)
-	}
-	clock.Advance(50 * time.Millisecond)
-	select {
-	case <-probeCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("upgradeLoop did not probe after escalated hedge hold 3 expired")
-	}
-
-	// Stable direct path (>= 2*UpgradeCooldown = 200ms): streak resets to 1 (0 hold).
-	r.setPathTier(pathDirect)
-	r.pathCtrl.setDirectSince(clock.Now())
-	clock.Advance(200 * time.Millisecond)
-
-	conn4, commit4, err := r.hedgeDial(ctx)
-	if err != nil {
-		t.Fatalf("hedgeDial 4: %v", err)
-	}
-	defer conn4.Close()
-	commit4()
-
-	if rem := r.hedgeHoldRemaining(); rem != 0 {
-		t.Fatalf("hedgeHoldRemaining 4 after stable direct = %s, want 0", rem)
-	}
 }
 
 // TestHedgeFallbackFromNonDirectKicksUpgrade verifies that a hedged fallback
@@ -286,201 +241,144 @@ func TestHedgeFallbackFromNonDirectKicksUpgrade(t *testing.T) {
 func TestProbeOnNetworkChangeRespectsUpgradeBackoff(t *testing.T) {
 	t.Parallel()
 
-	t.Run("hedge-hold-preserved", func(t *testing.T) {
-		t.Parallel()
-		cl, _ := loopbackResumeClient(t)
-
-		clock := newFakeClock(time.Unix(1_700_000_000, 0))
-		probeCh := make(chan struct{}, 4)
-		netProbe := make(chan struct{})
-		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
-		r := newPeerRelayRunner(t, Config{
-			Target:          "x",
-			UpgradeDelay:    10 * time.Millisecond,
-			UpgradeWindow:   200 * time.Millisecond,
-			UpgradeCooldown: 30 * time.Second,
-			Probe:           netProbe,
-			startRelayFn: func(_ context.Context, ch chan<- *winner) {
-				ch <- &winner{kind: "relay", rw: nopDuplex{}}
+	const wantRem = 30*time.Second - 10*time.Millisecond
+	cases := []struct {
+		name         string
+		upgradeDelay time.Duration
+		setupHold    func(t *testing.T, r *runner, clock *fakeClock)
+		holdRem      func(r *runner) time.Duration
+		expectProbe  bool
+		probeAfter   time.Duration
+	}{
+		{
+			name:         "hedge-hold-preserved",
+			upgradeDelay: 10 * time.Millisecond,
+			setupHold: func(t *testing.T, r *runner, clock *fakeClock) {
+				for i := 0; i < 2; i++ {
+					r.setPathTier(pathDirect)
+					r.pathCtrl.setDirectSince(clock.Now())
+					clock.Advance(2 * time.Second)
+					conn, commit, err := r.hedgeDial(context.Background())
+					if err != nil {
+						t.Fatalf("hedgeDial %d: %v", i+1, err)
+					}
+					t.Cleanup(func() { _ = conn.Close() })
+					commit()
+				}
+				if rem := r.hedgeHoldRemaining(); rem != 30*time.Second {
+					t.Fatalf("hedgeHoldRemaining = %s, want 30s", rem)
+				}
+				select {
+				case <-r.upgradeKick:
+				default:
+				}
 			},
-		}, tr)
-		r.now = clock.Now
-		r.newTimer = clock.NewTimer
-		r.cfg.learnPeer = func(context.Context) (peer, error) {
+			holdRem:    func(r *runner) time.Duration { return r.hedgeHoldRemaining() },
+			probeAfter: wantRem,
+		},
+		{
+			name:         "direct-degrade-hold-preserved",
+			upgradeDelay: 10 * time.Millisecond,
+			setupHold: func(_ *testing.T, r *runner, _ *fakeClock) {
+				r.setPathTier(pathPeerRelay)
+				r.markDirectDegraded(directDegradeInfo{rtt: 600 * time.Millisecond})
+			},
+			holdRem: func(r *runner) time.Duration { return r.directDegradeHoldRemaining(30 * time.Second) },
+		},
+		{
+			name:         "no-hold-kicks-upgrade",
+			upgradeDelay: 10 * time.Second,
+			setupHold: func(_ *testing.T, r *runner, _ *fakeClock) {
+				r.setPathTier(pathRelay)
+			},
+			expectProbe: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cl, _ := loopbackResumeClient(t)
+
+			clock := newFakeClock(time.Unix(1_700_000_000, 0))
+			probeCh := make(chan struct{}, 4)
+			netProbe := make(chan struct{})
+			r := newPeerRelayRunner(t, Config{
+				Target:          "x",
+				UpgradeDelay:    tc.upgradeDelay,
+				UpgradeWindow:   200 * time.Millisecond,
+				UpgradeCooldown: 30 * time.Second,
+				Probe:           netProbe,
+				startRelayFn: func(_ context.Context, ch chan<- *winner) {
+					ch <- &winner{kind: "relay", rw: nopDuplex{}}
+				},
+			}, &stubRelayTransport{})
+			r.now = clock.Now
+			r.newTimer = clock.NewTimer
+			r.cfg.learnPeer = func(context.Context) (peer, error) {
+				select {
+				case probeCh <- struct{}{}:
+				default:
+				}
+				return peer{}, errors.New("no direct")
+			}
+			tc.setupHold(t, r, clock)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go r.upgradeLoop(ctx, cl)
+			go r.probeOnNetworkChange(ctx, cl)
+
+			clock.WaitForDuration(t, tc.upgradeDelay)
+			if tc.expectProbe {
+				select {
+				case netProbe <- struct{}{}:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out sending probe")
+				}
+				select {
+				case <-probeCh:
+				case <-time.After(3 * time.Second):
+					t.Fatal("upgradeLoop did not probe promptly on network change when no hold is active")
+				}
+				return
+			}
+
+			clock.Advance(tc.upgradeDelay)
+			clock.WaitForDuration(t, wantRem)
+
+			// Send two Probe signals on the unbuffered channel so the first is
+			// guaranteed to have completed handleChange before we assert.
+			for i := 0; i < 2; i++ {
+				select {
+				case netProbe <- struct{}{}:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out sending probe %d", i+1)
+				}
+			}
+			if rem := tc.holdRem(r); rem != wantRem {
+				t.Fatalf("hold remaining after network change = %s, want %s", rem, wantRem)
+			}
 			select {
-			case probeCh <- struct{}{}:
+			case <-r.upgradeKick:
+				t.Fatal("upgradeKick was signaled during active hold")
 			default:
 			}
-			return peer{}, errors.New("no direct")
-		}
-
-		// Put runner into streak-2 hedge-held relay state (30s hold).
-		for i := 0; i < 2; i++ {
-			r.setPathTier(pathDirect)
-			r.pathCtrl.setDirectSince(clock.Now())
-			clock.Advance(2 * time.Second)
-			conn, commit, err := r.hedgeDial(context.Background())
-			if err != nil {
-				t.Fatalf("hedgeDial %d: %v", i+1, err)
-			}
-			defer conn.Close()
-			commit()
-		}
-		if rem := r.hedgeHoldRemaining(); rem != 30*time.Second {
-			t.Fatalf("hedgeHoldRemaining = %s, want 30s", rem)
-		}
-		// Drain any kick from streak-1 before starting upgradeLoop.
-		select {
-		case <-r.upgradeKick:
-		default:
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go r.upgradeLoop(ctx, cl)
-		go r.probeOnNetworkChange(ctx, cl)
-
-		// Wait for upgradeLoop to arm its initial UpgradeDelay, advance past it so
-		// it parks on the 30s hedge hold.
-		clock.WaitForDuration(t, 10*time.Millisecond)
-		clock.Advance(10 * time.Millisecond)
-		wantRem := 30*time.Second - 10*time.Millisecond
-		clock.WaitForDuration(t, wantRem)
-
-		// Send two Probe signals on the unbuffered channel so the first is
-		// guaranteed to have completed handleChange before we assert.
-		for i := 0; i < 2; i++ {
 			select {
-			case netProbe <- struct{}{}:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out sending probe %d", i+1)
-			}
-		}
-
-		if rem := r.hedgeHoldRemaining(); rem != wantRem {
-			t.Fatalf("hedgeHoldRemaining after network change = %s, want %s", rem, wantRem)
-		}
-		select {
-		case <-r.upgradeKick:
-			t.Fatal("upgradeKick was signaled during active hedge hold")
-		default:
-		}
-		select {
-		case <-probeCh:
-			t.Fatal("upgradeLoop probed during active hedge hold")
-		default:
-		}
-
-		// Once the hold expires naturally, upgradeLoop probes as scheduled.
-		clock.Advance(wantRem)
-		select {
-		case <-probeCh:
-		case <-time.After(3 * time.Second):
-			t.Fatal("upgradeLoop did not probe after hedge hold expired")
-		}
-	})
-
-	t.Run("direct-degrade-hold-preserved", func(t *testing.T) {
-		t.Parallel()
-		cl, _ := loopbackResumeClient(t)
-
-		clock := newFakeClock(time.Unix(1_700_000_000, 0))
-		probeCh := make(chan struct{}, 4)
-		netProbe := make(chan struct{})
-		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
-		r := newPeerRelayRunner(t, Config{
-			Target:          "x",
-			UpgradeDelay:    10 * time.Millisecond,
-			UpgradeWindow:   200 * time.Millisecond,
-			UpgradeCooldown: 30 * time.Second,
-			Probe:           netProbe,
-		}, tr)
-		r.now = clock.Now
-		r.newTimer = clock.NewTimer
-		r.cfg.learnPeer = func(context.Context) (peer, error) {
-			select {
-			case probeCh <- struct{}{}:
+			case <-probeCh:
+				t.Fatal("upgradeLoop probed during active hold")
 			default:
 			}
-			return peer{}, errors.New("no direct")
-		}
-
-		r.setPathTier(pathPeerRelay)
-		r.markDirectDegraded(directDegradeInfo{rtt: 600 * time.Millisecond})
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go r.upgradeLoop(ctx, cl)
-		go r.probeOnNetworkChange(ctx, cl)
-
-		clock.WaitForDuration(t, 10*time.Millisecond)
-		clock.Advance(10 * time.Millisecond)
-		wantRem := 30*time.Second - 10*time.Millisecond
-		clock.WaitForDuration(t, wantRem)
-
-		for i := 0; i < 2; i++ {
-			select {
-			case netProbe <- struct{}{}:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out sending probe %d", i+1)
+			if tc.probeAfter > 0 {
+				clock.Advance(tc.probeAfter)
+				select {
+				case <-probeCh:
+				case <-time.After(3 * time.Second):
+					t.Fatal("upgradeLoop did not probe after hold expired")
+				}
 			}
-		}
-
-		if rem := r.directDegradeHoldRemaining(30 * time.Second); rem != wantRem {
-			t.Fatalf("directDegradeHoldRemaining = %s, want %s", rem, wantRem)
-		}
-		select {
-		case <-r.upgradeKick:
-			t.Fatal("upgradeKick was signaled during direct-degrade cooldown")
-		default:
-		}
-		select {
-		case <-probeCh:
-			t.Fatal("upgradeLoop probed during direct-degrade cooldown")
-		default:
-		}
-	})
-
-	t.Run("no-hold-kicks-upgrade", func(t *testing.T) {
-		t.Parallel()
-		cl, _ := loopbackResumeClient(t)
-
-		clock := newFakeClock(time.Unix(1_700_000_000, 0))
-		probeCh := make(chan struct{}, 4)
-		netProbe := make(chan struct{}, 1)
-		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
-		r := newPeerRelayRunner(t, Config{
-			Target:          "x",
-			UpgradeDelay:    10 * time.Second,
-			UpgradeWindow:   200 * time.Millisecond,
-			UpgradeCooldown: 30 * time.Second,
-			Probe:           netProbe,
-		}, tr)
-		r.now = clock.Now
-		r.newTimer = clock.NewTimer
-		r.cfg.learnPeer = func(context.Context) (peer, error) {
-			select {
-			case probeCh <- struct{}{}:
-			default:
-			}
-			return peer{}, errors.New("no direct")
-		}
-		r.setPathTier(pathRelay)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go r.upgradeLoop(ctx, cl)
-		go r.probeOnNetworkChange(ctx, cl)
-
-		clock.WaitForDuration(t, 10*time.Second)
-
-		netProbe <- struct{}{}
-		select {
-		case <-probeCh:
-		case <-time.After(3 * time.Second):
-			t.Fatal("upgradeLoop did not probe promptly on network change when no hold is active")
-		}
-	})
+		})
+	}
 }
 
 // TestProbeUpgradeRebindKeepsUDPCtxAlive verifies that when probeUpgrade

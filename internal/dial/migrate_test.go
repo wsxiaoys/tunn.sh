@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 )
@@ -80,87 +81,28 @@ func (c *trackingPacketConn) isClosed() bool {
 // UDP socket once the connection closes.
 func TestActiveMigrateDirectSuccess(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
-	var (
-		mu        sync.Mutex
-		nodeConns []net.Conn
-		sockets   []*trackingPacketConn
-		learns    atomic.Int32
-	)
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		mu.Lock()
-		nodeConns = append(nodeConns, c)
-		mu.Unlock()
-		_ = mgr.Serve(c)
+	h := startRoamRun(t, roamRunOpts{
+		customize: func(cfg *Config, _ *roamRunHarness) {
+			cfg.ActiveMigrateCooldown = -1
+		},
 	})
 
-	newSocket := func() (net.PacketConn, error) {
-		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return nil, err
-		}
-		tc := newTrackingPacketConn(pc, false)
-		mu.Lock()
-		sockets = append(sockets, tc)
-		mu.Unlock()
-		return tc, nil
-	}
-	learnPeer := func(ctx context.Context) (peer, error) {
-		learns.Add(1)
-		return resumePeerSeam(key, node.port, true)(ctx)
-	}
-
-	probeCh := make(chan struct{})
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:             3 * time.Second,
-			ActiveMigrateTimeout:  2 * time.Second,
-			ActiveMigrateCooldown: -1,
-			Probe:                 probeCh,
-			newSocket:             newSocket,
-			learnPeer:             learnPeer,
-			startRelayFn:          func(context.Context, chan<- *winner) {},
-		})
-	}()
-
-	if _, err := pw.Write([]byte("before-migrate\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("before-migrate\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
-	}
+	h.writeAndWait(t, "before-migrate\n", 6*time.Second)
 
 	// Trigger active migration on Probe.
 	select {
-	case probeCh <- struct{}{}:
+	case h.probeCh <- struct{}{}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending probe signal")
 	}
 
 	// Wait until socket #2 is bound and carries QUIC traffic.
 	eventually(t, 4*time.Second, "second UDP socket bound and active", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(sockets) >= 2 && sockets[1].writes.Load() > 0 && sockets[1].reads.Load() > 0
+		return h.sockCount() >= 2 && h.socket(1).writes.Load() > 0 && h.socket(1).reads.Load() > 0
 	})
 
-	mu.Lock()
-	sock1 := sockets[0]
-	sock2 := sockets[1]
-	connCount := len(nodeConns)
-	mu.Unlock()
+	sock1 := h.socket(0)
+	sock2 := h.socket(1)
 
 	if sock1.LocalAddr().String() == sock2.LocalAddr().String() {
 		t.Fatalf("migrated socket has identical address %s", sock1.LocalAddr())
@@ -171,27 +113,21 @@ func TestActiveMigrateDirectSuccess(t *testing.T) {
 	}
 
 	// Verify data continues flowing seamlessly on the migrated connection.
-	if _, err := pw.Write([]byte("after-migrate\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("before-migrate\nafter-migrate\n"), 6*time.Second) {
-		t.Fatalf("no post-migrate echo; got %q", out.String())
-	}
+	h.writeAndWait(t, "after-migrate\n", 6*time.Second)
 
 	// Zero redials and zero extra server connections.
-	if got := learns.Load(); got != 1 {
+	if got := h.learns.Load(); got != 1 {
 		t.Fatalf("learnPeer called %d times, want 1 (zero redials)", got)
 	}
-	if connCount != 1 {
+	if connCount := h.nodeConnCount(); connCount != 1 {
 		t.Fatalf("node accepted %d connections, want 1 (migrated in place)", connCount)
 	}
-	if n := mgr.SessionCount(); n != 1 {
+	if n := h.mgr.SessionCount(); n != 1 {
 		t.Fatalf("node holds %d sessions, want 1", n)
 	}
 
 	// Shut down session; both old (retired) and new UDP sockets must close.
-	cancel()
-	<-done
+	h.stop()
 	eventually(t, 2*time.Second, "retired socket closed on teardown", sock1.isClosed)
 	eventually(t, 2*time.Second, "active socket closed on teardown", sock2.isClosed)
 }
@@ -202,94 +138,36 @@ func TestActiveMigrateDirectSuccess(t *testing.T) {
 // subsequent transport drop rebinds a fresh working socket and recovers.
 func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-
-	var (
-		mu        sync.Mutex
-		nodeConns []net.Conn
-		sockets   []*trackingPacketConn
-		sockNum   atomic.Int32
-		learns    atomic.Int32
-	)
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		mu.Lock()
-		nodeConns = append(nodeConns, c)
-		mu.Unlock()
-		_ = mgr.Serve(c)
+	h := startRoamRun(t, roamRunOpts{
+		useFakeClock: true,
+		// Socket #2 (migration attempt) is a blackhole; sockets #1 and #3 work.
+		blackholeSocket: func(n int32) bool { return n == 2 },
+		customize: func(cfg *Config, _ *roamRunHarness) {
+			cfg.ActiveMigrateTimeout = 150 * time.Millisecond
+			cfg.ActiveMigrateCooldown = -1
+		},
 	})
 
-	newSocket := func() (net.PacketConn, error) {
-		n := sockNum.Add(1)
-		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return nil, err
-		}
-		// Socket #2 (migration attempt) is a blackhole; sockets #1 and #3 work.
-		tc := newTrackingPacketConn(pc, n == 2)
-		mu.Lock()
-		sockets = append(sockets, tc)
-		mu.Unlock()
-		return tc, nil
-	}
-	learnPeer := func(ctx context.Context) (peer, error) {
-		learns.Add(1)
-		return resumePeerSeam(key, node.port, true)(ctx)
-	}
-
-	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-	migrateDone := make(chan bool, 1)
-	probeCh := make(chan struct{})
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:             3 * time.Second,
-			ActiveMigrateTimeout:  150 * time.Millisecond,
-			ActiveMigrateCooldown: -1,
-			Probe:                 probeCh,
-			newSocket:             newSocket,
-			learnPeer:             learnPeer,
-			startRelayFn:          func(context.Context, chan<- *winner) {},
-			now:                   clock.Now,
-			newTimer:              clock.NewTimer,
-			onActiveMigrate:       func(ok bool) { migrateDone <- ok },
-		})
-	}()
-
-	if _, err := pw.Write([]byte("one\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("one\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
-	}
+	h.writeAndWait(t, "one\n", 6*time.Second)
 
 	// Trigger active migration onto blackholed socket #2.
-	probeCh <- struct{}{}
+	h.probeCh <- struct{}{}
 	eventually(t, 2*time.Second, "blackholed migration socket bound", func() bool {
-		return sockNum.Load() >= 2
+		return h.sockNum.Load() >= 2
 	})
 	// Wait for tryActiveMigrateGate to arm ActiveMigrateTimeout (150ms),
 	// verify it has not timed out 1ms before the boundary, then advance past
 	// it so Probe times out and defers socket #2 retirement.
-	clock.WaitForDuration(t, 150*time.Millisecond)
-	clock.Advance(149 * time.Millisecond)
+	h.clock.WaitForDuration(t, 150*time.Millisecond)
+	h.clock.Advance(149 * time.Millisecond)
 	select {
-	case ok := <-migrateDone:
+	case ok := <-h.migrateDone:
 		t.Fatalf("active migrate finished before ActiveMigrateTimeout elapsed (ok=%v)", ok)
 	default:
 	}
-	clock.Advance(1 * time.Millisecond)
+	h.clock.Advance(1 * time.Millisecond)
 	select {
-	case ok := <-migrateDone:
+	case ok := <-h.migrateDone:
 		if ok {
 			t.Fatal("active migrate unexpectedly succeeded on blackholed socket")
 		}
@@ -299,44 +177,26 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 
 	// Healthy qconn on socket #1 must STILL be alive (not destroyed by retiring
 	// socket #2) with zero redials.
-	if _, err := pw.Write([]byte("still-alive\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("one\nstill-alive\n"), 4*time.Second) {
-		t.Fatalf("healthy connection broke after failed migration probe; got %q", out.String())
-	}
-	if got := learns.Load(); got != 1 {
+	h.writeAndWait(t, "still-alive\n", 4*time.Second)
+	if got := h.learns.Load(); got != 1 {
 		t.Fatalf("learnPeer called %d times, want 1 (healthy conn should survive probe timeout)", got)
 	}
 
 	// Now sever the live transport; because Probe failure set rebindNeeded,
 	// redial must rebind socket #3 and recover the same resume session.
-	mu.Lock()
-	first := nodeConns[0]
-	mu.Unlock()
-	_ = first.Close()
+	h.closeNodeConns()
 
-	if _, err := pw.Write([]byte("recovered\n")); err != nil {
-		t.Fatal(err)
+	h.writeAndWait(t, "recovered\n", 6*time.Second)
+	if h.sockNum.Load() < 3 {
+		t.Fatalf("expected rebind on redial (sockNum=%d, want >= 3)", h.sockNum.Load())
 	}
-	if !out.waitFor(len("one\nstill-alive\nrecovered\n"), 6*time.Second) {
-		t.Fatalf("did not recover after severing old path; got %q", out.String())
-	}
-	if sockNum.Load() < 3 {
-		t.Fatalf("expected rebind on redial (sockNum=%d, want >= 3)", sockNum.Load())
-	}
-	if n := mgr.SessionCount(); n != 1 {
+	if n := h.mgr.SessionCount(); n != 1 {
 		t.Fatalf("node holds %d sessions, want 1", n)
 	}
 
-	cancel()
-	<-done
-	mu.Lock()
-	allSocks := append([]*trackingPacketConn(nil), sockets...)
-	mu.Unlock()
-	for i, s := range allSocks {
+	h.stop()
+	for _, s := range h.allSockets() {
 		eventually(t, 2*time.Second, "socket closed on shutdown", s.isClosed)
-		_ = i
 	}
 }
 
@@ -519,135 +379,70 @@ func TestActiveMigrateGateRejectReturnsMeasuredProbeRTT(t *testing.T) {
 // unaffected by the cooldown.
 func TestActiveMigrateCooldown(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
+	h := startRoamRun(t, roamRunOpts{useFakeClock: true})
 
-	node := startTestNode(t, key, "", func(c net.Conn) {
-		_ = mgr.Serve(c)
-	})
-
-	var (
-		mu      sync.Mutex
-		sockets []*trackingPacketConn
-	)
-	newSocket := func() (net.PacketConn, error) {
-		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return nil, err
-		}
-		tc := newTrackingPacketConn(pc, false)
-		mu.Lock()
-		sockets = append(sockets, tc)
-		mu.Unlock()
-		return tc, nil
-	}
-	sockCount := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(sockets)
-	}
-
-	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-	migrateDone := make(chan bool, 4)
-	probeCh := make(chan struct{})
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- Run(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
-			HeadStart:            3 * time.Second,
-			ActiveMigrateTimeout: 2 * time.Second,
-			Probe:                probeCh,
-			now:                  clock.Now,
-			newTimer:             clock.NewTimer,
-			newSocket:            newSocket,
-			learnPeer:            resumePeerSeam(key, node.port, true),
-			startRelayFn:         func(context.Context, chan<- *winner) {},
-			onActiveMigrate:      func(ok bool) { migrateDone <- ok },
-		})
-	}()
-
-	if _, err := pw.Write([]byte("init\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\n"), 6*time.Second) {
-		t.Fatalf("no initial echo; got %q", out.String())
-	}
+	h.writeAndWait(t, "init\n", 6*time.Second)
 
 	// Send two Probe signals well within DefaultActiveMigrateCooldown (5s);
 	// sending the second proves the first has already been handled.
-	clock.Advance(1 * time.Second)
+	h.clock.Advance(1 * time.Second)
 	for i := 0; i < 2; i++ {
 		select {
-		case probeCh <- struct{}{}:
+		case h.probeCh <- struct{}{}:
 		case <-time.After(2 * time.Second):
 			t.Fatalf("timed out sending probe %d during cooldown", i+1)
 		}
 	}
 	select {
-	case ok := <-migrateDone:
+	case ok := <-h.migrateDone:
 		t.Fatalf("unexpected active migrate during initial cooldown (ok=%v)", ok)
 	default:
 	}
-	if got := sockCount(); got != 1 {
+	if got := h.sockCount(); got != 1 {
 		t.Fatalf("socket count = %d during cooldown, want 1", got)
 	}
 
 	// Advance past DefaultActiveMigrateCooldown; Probe must now migrate.
-	clock.Advance(DefaultActiveMigrateCooldown)
+	h.clock.Advance(DefaultActiveMigrateCooldown)
 	select {
-	case probeCh <- struct{}{}:
+	case h.probeCh <- struct{}{}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending probe after cooldown")
 	}
 	select {
-	case ok := <-migrateDone:
+	case ok := <-h.migrateDone:
 		if !ok {
 			t.Fatal("active migrate after cooldown returned ok=false, want true")
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("timed out waiting for active migrate after cooldown")
 	}
-	if got := sockCount(); got != 2 {
+	if got := h.sockCount(); got != 2 {
 		t.Fatalf("socket count = %d after post-cooldown migrate, want 2", got)
 	}
 
 	// Immediately after a successful migration, another Probe within cooldown
 	// must again be suppressed.
-	clock.Advance(1 * time.Second)
+	h.clock.Advance(1 * time.Second)
 	for i := 0; i < 2; i++ {
 		select {
-		case probeCh <- struct{}{}:
+		case h.probeCh <- struct{}{}:
 		case <-time.After(2 * time.Second):
 			t.Fatalf("timed out sending post-migrate probe %d during cooldown", i+1)
 		}
 	}
 	select {
-	case ok := <-migrateDone:
+	case ok := <-h.migrateDone:
 		t.Fatalf("unexpected second active migrate during post-migrate cooldown (ok=%v)", ok)
 	default:
 	}
-	if got := sockCount(); got != 2 {
+	if got := h.sockCount(); got != 2 {
 		t.Fatalf("socket count = %d during post-migrate cooldown, want 2", got)
 	}
 
 	// Data still flows cleanly.
-	if _, err := pw.Write([]byte("after\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("init\nafter\n"), 6*time.Second) {
-		t.Fatalf("no echo after cooldown probes; got %q", out.String())
-	}
-
-	cancel()
-	<-done
+	h.writeAndWait(t, "after\n", 6*time.Second)
+	h.stop()
 }
 
 // TestActiveMigrateTimeoutRTTAware verifies that activeMigrateTimeout scales
@@ -702,4 +497,115 @@ func TestActiveMigrateTimeoutRTTAware(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestB3RaceMuContentionReleasesPathAction verifies that when tryActiveMigrate
+// cannot acquire raceMu (TryLock contention), handleRoamEvent releases the
+// epoch's path action budget so a subsequent same-epoch trigger retries and
+// migrates once raceMu is free.
+func TestB3RaceMuContentionReleasesPathAction(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_000_000, 0)
+	cfg := roamPolicyCfg{
+		migrateCooldown: DefaultActiveMigrateCooldown,
+		upgradeCooldown: DefaultUpgradeCooldown,
+	}
+
+	// Unit check on releasePathAction: clears only matching epoch.
+	var pc pathController
+	pc.initFP("wifi-1")
+	pc.setPathTier(pathDirect)
+	dec1 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "wifi-2", at: t0}, cfg)
+	if !dec1.tryMigrate || dec1.epoch != 1 {
+		t.Fatalf("dec1 = %+v, want tryMigrate=true epoch=1", dec1)
+	}
+	pc.releasePathAction(99) // wrong epoch: no-op
+	decBlocked := pc.onRoamEvent(roamEvent{source: roamSourceProbe, fp: "wifi-2", at: t0.Add(time.Second)}, cfg)
+	if decBlocked.tryMigrate {
+		t.Fatal("releasePathAction with wrong epoch cleared action")
+	}
+	pc.releasePathAction(1) // matching epoch
+	decRetry := pc.onRoamEvent(roamEvent{source: roamSourceProbe, fp: "wifi-2", at: t0.Add(2 * time.Second)}, cfg)
+	if !decRetry.tryMigrate {
+		t.Fatalf("same-epoch retry after releasePathAction(1) = %+v, want tryMigrate=true", decRetry)
+	}
+
+	// End-to-end check on runner with real loopback QUIC connection.
+	cl, _ := loopbackResumeClient(t)
+	var sockCount atomic.Int32
+	r, _, ctx := newDirectQUICRunner(t, Config{}, "tok-b3", func() (net.PacketConn, error) {
+		sockCount.Add(1)
+		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	})
+	r.pathCtrl.initFP("wifi-1")
+
+	// Hold raceMu during the initial roam so TryLock contends.
+	r.raceMu.Lock()
+	r.handleRoamEvent(ctx, cl, roamEvent{
+		source: roamSourceNetmon,
+		kind:   netmon.ReasonIface,
+		fp:     "cell-1",
+		at:     t0,
+	})
+	r.raceMu.Unlock()
+
+	if got := sockCount.Load(); got != 1 {
+		t.Fatalf("sockCount during contention = %d, want 1", got)
+	}
+
+	// Same-epoch Probe after raceMu is released must now retry and migrate.
+	r.handleRoamEvent(ctx, cl, roamEvent{
+		source: roamSourceProbe,
+		fp:     "cell-1",
+		at:     t0.Add(time.Second),
+	})
+	if got := sockCount.Load(); got != 2 {
+		t.Fatalf("sockCount after contention cleared = %d, want 2 (retry succeeded)", got)
+	}
+}
+
+// TestB5AndH1ActiveMigrateResetsPortHopsAndSeedsProbeRTT verifies that a
+// successful 1-RTT active migration seeds resetDirectHealth with probeRTT (H1)
+// and resets r.portHops on non-port-hop migration while preserving r.portHops
+// on port-hop migration (B5).
+func TestB5AndH1ActiveMigrateResetsPortHopsAndSeedsProbeRTT(t *testing.T) {
+	t.Parallel()
+
+	t.Run("roam-migrate", func(t *testing.T) {
+		t.Parallel()
+		r, _, ctx := newDirectQUICRunner(t, Config{}, "tok-b5h1-roam", nil)
+		r.portHops.Store(maxPortHops)
+		if !r.tryActiveMigrate(ctx) {
+			t.Fatal("tryActiveMigrate returned false, want true")
+		}
+		if got := r.portHops.Load(); got != 0 {
+			t.Fatalf("portHops after roam active migrate = %d, want 0", got)
+		}
+		r.health.mu.Lock()
+		baseRTT := r.health.baseRTT
+		lastRTT := r.health.lastRTT
+		r.health.mu.Unlock()
+		if baseRTT <= 0 || lastRTT <= 0 {
+			t.Fatalf("health RTT after migrate = (base=%s, last=%s), want both > 0", baseRTT, lastRTT)
+		}
+	})
+
+	t.Run("port-hop", func(t *testing.T) {
+		t.Parallel()
+		r, _, ctx := newDirectQUICRunner(t, Config{}, "tok-b5h1-hop", nil)
+		r.portHops.Store(2)
+		hopRTT, ok := r.tryActiveMigrateGate(ctx, func(time.Duration) bool { return true })
+		if !ok || hopRTT <= 0 {
+			t.Fatalf("tryActiveMigrateGate = (%s, %v), want (>0, true)", hopRTT, ok)
+		}
+		if got := r.portHops.Load(); got != 2 {
+			t.Fatalf("portHops after port-hop migrate = %d, want 2 (unchanged)", got)
+		}
+		r.health.mu.Lock()
+		hopBase := r.health.baseRTT
+		r.health.mu.Unlock()
+		if hopBase != hopRTT {
+			t.Fatalf("health.baseRTT after port-hop = %s, want %s", hopBase, hopRTT)
+		}
+	})
 }

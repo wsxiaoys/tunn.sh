@@ -116,13 +116,7 @@ func TestRelayClientAutoFallsBackWhen22Blackholed(t *testing.T) {
 		t.Fatal("the relay saw no session")
 	}
 	// Verify the losing :22 dial context was cancelled promptly.
-	deadline := time.Now().Add(time.Second)
-	for !tcpCancelled.Load() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !tcpCancelled.Load() {
-		t.Fatal("losing :22 dial context was not cancelled after :443 won")
-	}
+	eventually(t, time.Second, "losing :22 dial context cancelled after :443 won", tcpCancelled.Load)
 }
 
 // TestRelayClientAutoPrefers22WhenPrompt verifies that in auto mode, when TCP
