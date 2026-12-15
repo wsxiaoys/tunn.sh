@@ -2,22 +2,16 @@ package server
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
-	"tunn.sh/internal/store"
 )
 
 // TestSSH443PreservesClientIP verifies end-to-end through server.Server
@@ -27,40 +21,18 @@ import (
 func TestSSH443PreservesClientIP(t *testing.T) {
 	t.Parallel()
 
-	s, err := New(Config{
+	s := newSSHTestServer(t, Config{
 		Addr:        "127.0.0.1:0",
-		HostKeyPath: filepath.Join(t.TempDir(), "host_key"),
 		WebAddr:     "127.0.0.1:0",
 		WebIPHeader: "X-Real-IP",
-		Public:      "tunn.sh",
 	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
 
-	_, adminPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminSigner, err := gossh.NewSignerFromKey(adminPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminKey := store.KeyString(adminSigner.PublicKey())
+	adminKey := testKey(t)
 	room, err := s.Mesh.Store.CreateRoom(adminKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, nodePriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeSigner, err := gossh.NewSignerFromKey(nodePriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wsNodeKey := store.KeyString(nodeSigner.PublicKey())
+	nodeSigner, wsNodeKey := mintSigner(t)
 	remoteNodeKey := testKey(t)
 	targetNodeKey := testKey(t)
 	for _, n := range []struct{ key, name string }{
@@ -112,32 +84,7 @@ func TestSSH443PreservesClientIP(t *testing.T) {
 	cl := gossh.NewClient(cc, chans, reqs)
 	t.Cleanup(func() { _ = cl.Close() })
 
-	ch, chReqs, err := cl.OpenChannel("session", nil)
-	if err != nil {
-		t.Fatalf("OpenChannel: %v", err)
-	}
-	go gossh.DiscardRequests(chReqs)
-	ok, err := ch.SendRequest("subsystem", true, gossh.Marshal(struct{ Name string }{proto.Subsystem}))
-	if err != nil || !ok {
-		t.Fatalf("subsystem request = (%v, %v), want (true, nil)", ok, err)
-	}
-
-	ycfg := yamux.DefaultConfig()
-	ycfg.LogOutput = io.Discard
-	ysess, err := yamux.Client(ch, ycfg)
-	if err != nil {
-		t.Fatalf("yamux.Client: %v", err)
-	}
-	t.Cleanup(func() { _ = ysess.Close() })
-
-	ctrlStream, err := ysess.OpenStream()
-	if err != nil {
-		t.Fatalf("OpenStream: %v", err)
-	}
-	ctrl := proto.NewConn(ctrlStream)
-	if err := ctrl.Send(proto.Msg{
-		Type:     proto.TypeHello,
-		Version:  proto.Version,
+	connectSSHNodeTunnel(t, cl, proto.Msg{
 		Platform: "linux/amd64",
 		Streams:  []string{proto.StreamSSH, proto.StreamRelay},
 		// Give ws-node a direct public candidate at a different IP so it is an
@@ -147,12 +94,7 @@ func TestSSH443PreservesClientIP(t *testing.T) {
 			{Type: "host", Host: "198.51.100.55", Port: 40000},
 			{Type: "srflx", Host: "198.51.100.55", Port: 40000},
 		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
-		t.Fatalf("welcome = (%+v, %v)", w, err)
-	}
+	})
 
 	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
 

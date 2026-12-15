@@ -4,88 +4,12 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"tunn.sh/internal/muxer"
+	"tunn.sh/internal/muxer/muxertest"
 )
-
-func findHCBinary(t *testing.T) string {
-	t.Helper()
-	if p, err := exec.LookPath("hc"); err == nil {
-		return p
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		cand := filepath.Join(home, ".local", "bin", "hc")
-		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-			return cand
-		}
-	}
-	t.Skip("hc binary not found in PATH or ~/.local/bin/hc")
-	return ""
-}
-
-func startDisposableHCServer(t *testing.T) (hcBin string, hcEnv []string) {
-	t.Helper()
-	hcBin = findHCBinary(t)
-
-	tmpDir, err := os.MkdirTemp("/tmp", "hc-live-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	runDir := filepath.Join(tmpDir, "run")
-	stateDir := filepath.Join(tmpDir, "state")
-	cfgDir := filepath.Join(tmpDir, "cfg")
-	for _, d := range []string{runDir, stateDir, cfgDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			t.Fatalf("MkdirAll(%s): %v", d, err)
-		}
-	}
-	sockPath := filepath.Join(tmpDir, "s.sock")
-	sessName := "tunn-live-" + filepath.Base(tmpDir)
-
-	var baseEnv []string
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "HC_") || k == "XDG_RUNTIME_DIR" || k == "XDG_STATE_HOME" || k == "XDG_CONFIG_HOME" {
-			continue
-		}
-		baseEnv = append(baseEnv, kv)
-	}
-	hcEnv = append(baseEnv,
-		"HC_SESSION="+sessName,
-		"HC_SOCKET="+sockPath,
-		"XDG_RUNTIME_DIR="+runDir,
-		"XDG_STATE_HOME="+stateDir,
-		"XDG_CONFIG_HOME="+cfgDir,
-	)
-
-	startCmd := exec.Command(hcBin, "server", "start")
-	startCmd.Env = hcEnv
-	if out, err := startCmd.CombinedOutput(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		t.Fatalf("hc server start failed: %v\n%s", err, string(out))
-	}
-
-	t.Cleanup(func() {
-		muxer.Close()
-		stopCmd := exec.Command(hcBin, "server", "stop")
-		stopCmd.Env = hcEnv
-		_ = stopCmd.Run()
-		_ = os.RemoveAll(tmpDir)
-	})
-
-	eventually(t, 5*time.Second, "hc server socket "+sockPath+" to appear", func() bool {
-		info, err := os.Stat(sockPath)
-		return err == nil && info.Mode()&os.ModeSocket != 0
-	})
-
-	withEnviron(t, hcEnv)
-	return hcBin, hcEnv
-}
 
 func hcLiveRunTerminalCLI(t *testing.T, hcBin string, hcEnv []string, cwd string, argv []string) string {
 	t.Helper()
@@ -113,7 +37,9 @@ func TestHCLiveStreamAndRunProto(t *testing.T) {
 	if os.Getenv("TUNN_HC_LIVE") != "1" {
 		t.Skip("set TUNN_HC_LIVE=1 to run live hc integration tests")
 	}
-	hcBin, hcEnv := startDisposableHCServer(t)
+	hcBin, _, hcEnv := muxertest.StartDisposableHCServer(t)
+	t.Cleanup(muxer.Close)
+	withEnviron(t, hcEnv)
 	workDir := t.TempDir()
 
 	t1 := hcLiveRunTerminalCLI(t, hcBin, hcEnv, workDir, []string{

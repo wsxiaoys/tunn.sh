@@ -164,7 +164,9 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 	if _, err := other.WriteToUDP(proto.EncodePunchProbe(proto.PunchKindPing, "prflx-1"), nodeAddr); err != nil {
 		t.Fatal(err)
 	}
-	waitSprayGone(t, dl, "prflx-1", time.Second)
+	eventually(t, time.Second, "spray for token prflx-1 to deregister", func() bool {
+		return !sprayRegistered(dl, "prflx-1")
+	})
 	got2, _ := readPrflx("prflx-1")
 	if got2 != got {
 		t.Fatalf("second probe overwrote prflx: got %+v, want %+v", got2, got)

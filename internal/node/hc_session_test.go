@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"errors"
-	"io"
 	"testing"
 	"time"
 
@@ -136,22 +135,6 @@ func TestShellAttachBoundedContext(t *testing.T) {
 	}
 }
 
-// discardSSHChannel is a minimal ssh.Channel stub for unit tests that only need
-// session.launch to run off-goroutine without a real SSH transport.
-type discardSSHChannel struct{}
-
-func (discardSSHChannel) Read([]byte) (int, error)                       { return 0, io.EOF }
-func (discardSSHChannel) Write(p []byte) (int, error)                    { return len(p), nil }
-func (discardSSHChannel) Close() error                                   { return nil }
-func (discardSSHChannel) CloseWrite() error                              { return nil }
-func (discardSSHChannel) SendRequest(string, bool, []byte) (bool, error) { return true, nil }
-func (discardSSHChannel) Stderr() io.ReadWriter                          { return discardRW{} }
-
-type discardRW struct{}
-
-func (discardRW) Read([]byte) (int, error)    { return 0, io.EOF }
-func (discardRW) Write(p []byte) (int, error) { return len(p), nil }
-
 // TestLaunchDoesNotBlockOnEnsure verifies that session.launch returns
 // immediately instead of running hc's attach-time ensure on the serve(reqs)
 // goroutine.
@@ -178,7 +161,7 @@ func TestLaunchDoesNotBlockOnEnsure(t *testing.T) {
 
 	s := &session{
 		srv:  &innerServer{shell: "hc attach"},
-		ch:   discardSSHChannel{},
+		ch:   &fakeSSHChannel{},
 		kind: "shell",
 		pty:  &ptyRequest{Cols: 80, Rows: 24},
 		done: make(chan struct{}),

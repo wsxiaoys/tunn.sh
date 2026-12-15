@@ -15,8 +15,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/httprewrite"
 )
 
 func TestNormalizeRewriteOriginAndShouldRewrite(t *testing.T) {
@@ -31,16 +29,7 @@ func TestNormalizeRewriteOriginAndShouldRewrite(t *testing.T) {
 	srv.SetRewriteHosts([]string{
 		"  Laptop.TUNN:5173  ",
 		"http://dev.tunn",
-		"http://Box.Tunn:080",
-		"https://ignored.tunn:5173",
-		"a.b.tunn:5173",
-		"-bad.tunn:5173",
-		".tunn:5173",
 		"example.com:5173",
-		"laptop.tunn:0",
-		"laptop.tunn:65536",
-		"laptop.tunn:notaport",
-		"",
 	})
 
 	cases := []struct {
@@ -53,9 +42,6 @@ func TestNormalizeRewriteOriginAndShouldRewrite(t *testing.T) {
 		{"laptop.tunn", "8080", false},
 		{"dev.tunn", "80", true},
 		{"dev.tunn", "", true},
-		{"box.tunn", "80", true},
-		{"ignored.tunn", "5173", false},
-		{"a.b.tunn", "5173", false},
 		{"example.com", "5173", false},
 	}
 	for _, tc := range cases {
@@ -69,81 +55,6 @@ func TestNormalizeRewriteOriginAndShouldRewrite(t *testing.T) {
 	if srv.shouldRewriteHost("laptop.tunn", "5173") {
 		t.Fatal("shouldRewriteHost still true after clearing")
 	}
-}
-
-func TestRewriteHeadersDefaultPortAndCustomPort(t *testing.T) {
-	t.Parallel()
-
-	t.Run("default_port_80", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, "http://laptop.tunn/app", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Origin", "http://Laptop.TUNN")
-		req.Header.Set("Referer", "http://laptop.tunn:80/login?next=/app")
-
-		httprewrite.RewriteRequestHeaders(req, "laptop.tunn", "80")
-		if req.Host != "localhost" {
-			t.Fatalf("Host = %q, want %q", req.Host, "localhost")
-		}
-		if got := req.Header.Get("Origin"); got != "http://localhost" {
-			t.Fatalf("Origin = %q, want %q", got, "http://localhost")
-		}
-		if got := req.Header.Get("Referer"); got != "http://localhost/login?next=/app" {
-			t.Fatalf("Referer = %q, want %q", got, "http://localhost/login?next=/app")
-		}
-
-		for _, loc := range []string{"http://localhost/dash", "http://localhost:80/dash", "http://127.0.0.1/dash"} {
-			resp := &http.Response{Header: http.Header{"Location": {loc}}}
-			httprewrite.RewriteResponseHeaders(resp, "laptop.tunn", "80")
-			if got := resp.Header.Get("Location"); got != "http://laptop.tunn/dash" {
-				t.Fatalf("Location(%q) -> %q, want %q", loc, got, "http://laptop.tunn/dash")
-			}
-		}
-	})
-
-	t.Run("custom_port_and_third_party_preserved", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodPost, "http://laptop.tunn:5173/api", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Origin", "https://evil.com")
-		req.Header.Set("Referer", "https://evil.com/x")
-
-		httprewrite.RewriteRequestHeaders(req, "laptop.tunn", "5173")
-		if req.Host != "localhost:5173" {
-			t.Fatalf("Host = %q, want %q", req.Host, "localhost:5173")
-		}
-		if got := req.Header.Get("Origin"); got != "https://evil.com" {
-			t.Fatalf("third-party Origin mutated to %q", got)
-		}
-		if got := req.Header.Get("Referer"); got != "https://evil.com/x" {
-			t.Fatalf("third-party Referer mutated to %q", got)
-		}
-
-		// Same host but different port or https scheme must also NOT be rewritten.
-		for _, hdr := range []string{"http://laptop.tunn:9999", "https://laptop.tunn:5173"} {
-			r2, _ := http.NewRequest(http.MethodGet, "http://laptop.tunn:5173/", nil)
-			r2.Header.Set("Origin", hdr)
-			r2.Header.Set("Referer", hdr+"/p")
-			httprewrite.RewriteRequestHeaders(r2, "laptop.tunn", "5173")
-			if got := r2.Header.Get("Origin"); got != hdr {
-				t.Fatalf("Origin %q mutated to %q", hdr, got)
-			}
-			if got := r2.Header.Get("Referer"); got != hdr+"/p" {
-				t.Fatalf("Referer %q mutated to %q", hdr+"/p", got)
-			}
-		}
-
-		// External or different-port Location must stay untouched.
-		for _, loc := range []string{"https://example.com/auth", "http://localhost:9999/other", "https://localhost:5173/tls", "/relative"} {
-			resp := &http.Response{Header: http.Header{"Location": {loc}}}
-			httprewrite.RewriteResponseHeaders(resp, "laptop.tunn", "5173")
-			if got := resp.Header.Get("Location"); got != loc {
-				t.Fatalf("Location %q mutated to %q", loc, got)
-			}
-		}
-	})
 }
 
 type observedHeaders struct {

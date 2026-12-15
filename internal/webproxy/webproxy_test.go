@@ -214,10 +214,7 @@ func serveSocksConn(c net.Conn) {
 	if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(target, c); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(c, target); done <- struct{}{} }()
-	<-done
+	httprewrite.Splice(c, nil, target, 0)
 }
 
 // --- harness ----------------------------------------------------------------
@@ -237,11 +234,12 @@ func newTestServer(t *testing.T, opts fakeOpts, idle time.Duration) (*Server, *f
 	return s, fs
 }
 
-func proxyClient(s *Server) *http.Client {
-	u, _ := url.Parse("http://" + s.Addr())
+func proxyClient(addr string) *http.Client {
 	return &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(u)},
-		Timeout:   5 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: addr}),
+		},
+		Timeout: 5 * time.Second,
 	}
 }
 
@@ -288,9 +286,9 @@ func (s *Server) poolNodeCount() int {
 	return len(s.handler.pool.nodes)
 }
 
-func rawStatusLine(t *testing.T, s *Server, request string) string {
+func rawStatusLine(t *testing.T, addr, request string) string {
 	t.Helper()
-	c, err := net.Dial("tcp", s.Addr())
+	c, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatalf("dial proxy: %v", err)
 	}
@@ -342,7 +340,7 @@ func TestPACFile(t *testing.T) {
 func TestForbiddenTargets(t *testing.T) {
 	t.Parallel()
 	s, fs := newTestServer(t, fakeOpts{}, time.Minute)
-	client := proxyClient(s)
+	client := proxyClient(s.Addr())
 
 	for _, host := range []string{"example.com", "a.b.tunn", ".tunn", "1.2.3.4.tunn"} {
 		resp, err := client.Get("http://" + host + ":8080/")
@@ -355,7 +353,7 @@ func TestForbiddenTargets(t *testing.T) {
 		}
 	}
 	for _, host := range []string{"example.com", "a.b.tunn", ".tunn"} {
-		line := rawStatusLine(t, s, fmt.Sprintf("CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host))
+		line := rawStatusLine(t, s.Addr(), fmt.Sprintf("CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host))
 		if !strings.Contains(line, "403") {
 			t.Errorf("CONNECT %s status = %q, want 403", host, strings.TrimSpace(line))
 		}
@@ -374,7 +372,7 @@ func TestPlainHTTPThroughProxy(t *testing.T) {
 	port := portOf(t, backend.URL)
 
 	s, fs := newTestServer(t, fakeOpts{}, time.Minute)
-	resp, err := proxyClient(s).Get(fmt.Sprintf("http://laptop.tunn:%d/deep/path?q=1", port))
+	resp, err := proxyClient(s.Addr()).Get(fmt.Sprintf("http://laptop.tunn:%d/deep/path?q=1", port))
 	if err != nil {
 		t.Fatalf("GET through proxy: %v", err)
 	}
@@ -499,7 +497,7 @@ func TestConcurrentColdStartSharesBackend(t *testing.T) {
 	port := portOf(t, backend.URL)
 
 	s, fs := newTestServer(t, fakeOpts{delay: 150 * time.Millisecond}, time.Minute)
-	client := proxyClient(s)
+	client := proxyClient(s.Addr())
 	target := fmt.Sprintf("http://laptop.tunn:%d/", port)
 
 	var wg sync.WaitGroup
@@ -531,7 +529,7 @@ func TestIdleReapAndRespawn(t *testing.T) {
 	port := portOf(t, backend.URL)
 
 	s, fs := newTestServer(t, fakeOpts{}, 80*time.Millisecond)
-	client := proxyClient(s)
+	client := proxyClient(s.Addr())
 	target := fmt.Sprintf("http://laptop.tunn:%d/", port)
 
 	resp, err := client.Get(target)
@@ -566,7 +564,7 @@ func TestBackendCrashClearsSlotAndRespawns(t *testing.T) {
 	port := portOf(t, backend.URL)
 
 	s, fs := newTestServer(t, fakeOpts{}, time.Minute)
-	client := proxyClient(s)
+	client := proxyClient(s.Addr())
 	target := fmt.Sprintf("http://laptop.tunn:%d/", port)
 
 	resp, err := client.Get(target)
@@ -598,7 +596,7 @@ func TestBackendCrashClearsSlotAndRespawns(t *testing.T) {
 func TestBadGatewayHostKey(t *testing.T) {
 	t.Parallel()
 	s, _ := newTestServer(t, fakeOpts{dieEarly: true, stderr: "Host key verification failed.\r\n"}, time.Minute)
-	resp, err := proxyClient(s).Get("http://laptop.tunn:9000/")
+	resp, err := proxyClient(s.Addr()).Get("http://laptop.tunn:9000/")
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
@@ -619,7 +617,7 @@ func TestBadGatewayHostKey(t *testing.T) {
 func TestBadGatewayNodeUnreachable(t *testing.T) {
 	t.Parallel()
 	s, _ := newTestServer(t, fakeOpts{dieEarly: true, stderr: "ssh: connect to host tunn.sh port 22: Connection timed out\r\n"}, time.Minute)
-	resp, err := proxyClient(s).Get("http://laptop.tunn:9000/")
+	resp, err := proxyClient(s.Addr()).Get("http://laptop.tunn:9000/")
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
@@ -644,7 +642,7 @@ func TestBadGatewayPortRefused(t *testing.T) {
 	l.Close()
 
 	s, fs := newTestServer(t, fakeOpts{}, time.Minute)
-	resp, err := proxyClient(s).Get(fmt.Sprintf("http://laptop.tunn:%d/", closedPort))
+	resp, err := proxyClient(s.Addr()).Get(fmt.Sprintf("http://laptop.tunn:%d/", closedPort))
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
@@ -928,7 +926,7 @@ func TestNetmonFlushEvictsIdleBackendsOnly(t *testing.T) {
 	s, _ := newTestServer(t, fakeOpts{}, time.Minute)
 
 	// One idle backend for "laptop", left idle by a plain HTTP request.
-	resp, err := proxyClient(s).Get(fmt.Sprintf("http://laptop.tunn:%d/", httpPort))
+	resp, err := proxyClient(s.Addr()).Get(fmt.Sprintf("http://laptop.tunn:%d/", httpPort))
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
@@ -981,7 +979,7 @@ func TestDialEvictsDeadBackendAndRetriesOnce(t *testing.T) {
 
 	s, sp := newTestServer(t, fakeOpts{closeFirst: true}, time.Minute)
 
-	resp, err := proxyClient(s).Get(fmt.Sprintf("http://laptop.tunn:%d/", port))
+	resp, err := proxyClient(s.Addr()).Get(fmt.Sprintf("http://laptop.tunn:%d/", port))
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
@@ -1024,32 +1022,6 @@ func mountHandler(t *testing.T, opts fakeOpts, next http.Handler) (addr string, 
 		_ = h.Close()
 	})
 	return addr, h, fs, srv
-}
-
-func proxyClientForAddr(addr string) *http.Client {
-	u, _ := url.Parse("http://" + addr)
-	return &http.Client{
-		Transport: &http.Transport{Proxy: http.ProxyURL(u)},
-		Timeout:   5 * time.Second,
-	}
-}
-
-func rawStatusLineAddr(t *testing.T, addr, request string) string {
-	t.Helper()
-	c, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("dial proxy: %v", err)
-	}
-	defer c.Close()
-	if _, err := io.WriteString(c, request); err != nil {
-		t.Fatalf("write request: %v", err)
-	}
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	line, err := bufio.NewReader(c).ReadString('\n')
-	if err != nil {
-		t.Fatalf("read status: %v", err)
-	}
-	return line
 }
 
 func TestMountedHandlerRouting(t *testing.T) {
@@ -1115,7 +1087,7 @@ func TestMountedHandlerRouting(t *testing.T) {
 	}
 
 	// 3. Non-*.tunn absolute-URI proxy request still answers 403 (not routed to fallback).
-	pclient := proxyClientForAddr(addr)
+	pclient := proxyClient(addr)
 	forbResp, err := pclient.Get("http://example.com:8080/v1/echo")
 	if err != nil {
 		t.Fatalf("GET example.com: %v", err)
@@ -1161,7 +1133,7 @@ func TestHandlerSetEnabledToggle(t *testing.T) {
 		t.Fatal("fresh Handler.Enabled() = false, want true")
 	}
 
-	pclient := proxyClientForAddr(addr)
+	pclient := proxyClient(addr)
 	targetURL := fmt.Sprintf("http://laptop.tunn:%d/", backendPort)
 
 	// Warm up one pooled child.
@@ -1195,7 +1167,7 @@ func TestHandlerSetEnabledToggle(t *testing.T) {
 	if disResp.StatusCode != http.StatusForbidden {
 		t.Errorf("disabled HTTP status = %d, want 403", disResp.StatusCode)
 	}
-	connLine := rawStatusLineAddr(t, addr, fmt.Sprintf("CONNECT laptop.tunn:%d HTTP/1.1\r\nHost: laptop.tunn:%d\r\n\r\n", backendPort, backendPort))
+	connLine := rawStatusLine(t, addr, fmt.Sprintf("CONNECT laptop.tunn:%d HTTP/1.1\r\nHost: laptop.tunn:%d\r\n\r\n", backendPort, backendPort))
 	if !strings.Contains(connLine, "403") {
 		t.Errorf("disabled CONNECT status = %q, want 403", strings.TrimSpace(connLine))
 	}
@@ -1257,7 +1229,7 @@ func TestMountedHandlerCloseLeavesListenerServingFallback(t *testing.T) {
 
 	addr, h, fs, _ := mountHandler(t, fakeOpts{}, fallback)
 
-	resp, err := proxyClientForAddr(addr).Get(fmt.Sprintf("http://laptop.tunn:%d/", backendPort))
+	resp, err := proxyClient(addr).Get(fmt.Sprintf("http://laptop.tunn:%d/", backendPort))
 	if err != nil {
 		t.Fatalf("GET *.tunn: %v", err)
 	}
@@ -1334,69 +1306,34 @@ func TestPoolConnHalfCloseAndBoundedSplice(t *testing.T) {
 		t.Parallel()
 		deadline := time.Now().Add(5 * time.Second)
 
-		peerErr := make(chan error, 1)
-		spawn := func(node string, socksPort int) (process, error) {
-			ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
-			if err != nil {
-				return nil, err
-			}
-			p := &fakeProcess{ln: ln, exit: make(chan struct{})}
-			go func() {
-				for {
-					c, err := ln.Accept()
-					if err != nil {
-						return
-					}
-					go func(c net.Conn) {
-						defer c.Close()
-						_ = c.SetDeadline(deadline)
-						// Complete the RFC 1928 handshake (skipping waitForAccept's probe).
-						var greet [2]byte
-						if _, err := io.ReadFull(c, greet[:]); err != nil || greet[0] != 5 {
-							return
-						}
-						if _, err := io.ReadFull(c, make([]byte, int(greet[1]))); err != nil {
-							return
-						}
-						if _, err := c.Write([]byte{5, 0}); err != nil {
-							return
-						}
-						var req [4]byte
-						if _, err := io.ReadFull(c, req[:]); err != nil {
-							return
-						}
-						if req[3] == 3 {
-							var l [1]byte
-							if _, err := io.ReadFull(c, l[:]); err != nil {
-								return
-							}
-							if _, err := io.ReadFull(c, make([]byte, int(l[0])+2)); err != nil {
-								return
-							}
-						}
-						if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
-							return
-						}
-
-						// Read until EOF (requires poolConn.CloseWrite to send a TCP FIN),
-						// then reply on the same conn (requires poolConn NOT to hard-close).
-						data, err := io.ReadAll(c)
-						if err != nil {
-							peerErr <- err
-							return
-						}
-						_, err = c.Write([]byte("echo:" + string(data)))
-						peerErr <- err
-					}(c)
-				}
-			}()
-			return p, nil
+		targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen target: %v", err)
 		}
+		t.Cleanup(func() { _ = targetLn.Close() })
+		peerErr := make(chan error, 1)
+		go func() {
+			c, err := targetLn.Accept()
+			if err != nil {
+				peerErr <- err
+				return
+			}
+			defer c.Close()
+			_ = c.SetDeadline(deadline)
+			// Read until EOF (requires poolConn.CloseWrite to send a TCP FIN),
+			// then reply on the same conn (requires poolConn NOT to hard-close).
+			data, err := io.ReadAll(c)
+			if err != nil {
+				peerErr <- err
+				return
+			}
+			_, err = c.Write([]byte("echo:" + string(data)))
+			peerErr <- err
+		}()
+		targetPort := targetLn.Addr().(*net.TCPAddr).Port
 
-		p := newPool(time.Minute, spawn, func(string, ...any) {})
-		t.Cleanup(p.close)
-
-		remote, err := p.dial(context.Background(), "laptop", 8080)
+		s, _ := newTestServer(t, fakeOpts{}, time.Minute)
+		remote, err := s.handler.pool.dial(context.Background(), "laptop", targetPort)
 		if err != nil {
 			t.Fatalf("pool.dial: %v", err)
 		}

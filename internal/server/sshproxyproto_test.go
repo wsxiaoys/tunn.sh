@@ -1,14 +1,10 @@
 package server
 
 import (
-	"io"
-	"net"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"charm.land/ssh"
-	"github.com/hashicorp/yamux"
 	proxyproto "github.com/pires/go-proxyproto"
 	gossh "golang.org/x/crypto/ssh"
 
@@ -21,61 +17,14 @@ func startSSHProxyTestServer(t *testing.T, proxyProto bool) (*Server, string, <-
 		prev := proxyproto.DefaultPolicy
 		t.Cleanup(func() { proxyproto.DefaultPolicy = prev })
 	}
-	s, err := New(Config{
-		HostKeyPath:      filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:           "tunn.sh",
-		SSHProxyProtocol: proxyProto,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
+	s := newSSHTestServer(t, Config{SSHProxyProtocol: proxyProto})
 	seenIPs := make(chan string, 8)
 	orig := s.SSH.Handler
 	s.SSH.Handler = func(sess ssh.Session) {
 		seenIPs <- clientIP(sess.RemoteAddr())
 		orig(sess)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		_ = s.Close()
-		t.Fatalf("net.Listen: %v", err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.Close() })
-	return s, ln.Addr().String(), seenIPs
-}
-
-func dialSSHWithPrefix(t *testing.T, addr, prefix string, signer gossh.Signer) (*gossh.Client, error) {
-	t.Helper()
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if prefix != "" {
-		if _, err := io.WriteString(conn, prefix); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-	}
-	cc, chans, reqs, err := gossh.NewClientConn(conn, addr, &gossh.ClientConfig{
-		User:            "tunn",
-		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	})
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		_ = cc.Close()
-		return nil, err
-	}
-	return gossh.NewClient(cc, chans, reqs), nil
+	return s, listenSSHTest(t, s, false).Addr().String(), seenIPs
 }
 
 func runInfoSession(t *testing.T, cl *gossh.Client) {
@@ -149,32 +98,7 @@ func TestSSHProxyProtocolPreservesClientIP(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = nodeCl.Close() })
 
-	ch, chReqs, err := nodeCl.OpenChannel("session", nil)
-	if err != nil {
-		t.Fatalf("OpenChannel: %v", err)
-	}
-	go gossh.DiscardRequests(chReqs)
-	ok, err := ch.SendRequest("subsystem", true, gossh.Marshal(struct{ Name string }{proto.Subsystem}))
-	if err != nil || !ok {
-		t.Fatalf("subsystem request = (%v, %v), want (true, nil)", ok, err)
-	}
-
-	ycfg := yamux.DefaultConfig()
-	ycfg.LogOutput = io.Discard
-	ysess, err := yamux.Client(ch, ycfg)
-	if err != nil {
-		t.Fatalf("yamux.Client: %v", err)
-	}
-	t.Cleanup(func() { _ = ysess.Close() })
-
-	ctrlStream, err := ysess.OpenStream()
-	if err != nil {
-		t.Fatalf("OpenStream: %v", err)
-	}
-	ctrl := proto.NewConn(ctrlStream)
-	if err := ctrl.Send(proto.Msg{
-		Type:     proto.TypeHello,
-		Version:  proto.Version,
+	connectSSHNodeTunnel(t, nodeCl, proto.Msg{
 		Platform: "linux/amd64",
 		Streams:  []string{proto.StreamSSH, proto.StreamRelay},
 		// Give proxy-node a direct public candidate at a different IP so it is
@@ -184,12 +108,7 @@ func TestSSHProxyProtocolPreservesClientIP(t *testing.T) {
 			{Type: "host", Host: "198.51.100.55", Port: 40000},
 			{Type: "srflx", Host: "198.51.100.55", Port: 40000},
 		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
-		t.Fatalf("welcome = (%+v, %v)", w, err)
-	}
+	})
 
 	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
 

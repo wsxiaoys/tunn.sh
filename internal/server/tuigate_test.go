@@ -2,15 +2,9 @@ package server
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
-	"errors"
 	"io"
-	"net"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"charm.land/ssh"
 	gossh "golang.org/x/crypto/ssh"
@@ -18,112 +12,12 @@ import (
 	"tunn.sh/internal/store"
 )
 
-// mintSigner returns an ed25519 ssh signer and its authorized-keys line.
-func mintSigner(t *testing.T) (gossh.Signer, string) {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := gossh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pk, err := gossh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return signer, store.KeyString(pk)
-}
-
-// openTUIShell dials the front door as signer and opens a shell (no pty),
-// returning stdout, stderr and the exit code.
-func openTUIShell(t *testing.T, addr string, signer gossh.Signer) (string, string, int) {
-	t.Helper()
-	c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
-		User:            "tunn",
-		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	sess, err := c.NewSession()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
-	var out, errb bytes.Buffer
-	sess.Stdout, sess.Stderr = &out, &errb
-	if err := sess.Shell(); err != nil {
-		t.Fatal(err)
-	}
-	code := 0
-	if err := sess.Wait(); err != nil {
-		var ee *gossh.ExitError
-		if !errors.As(err, &ee) {
-			t.Fatal(err)
-		}
-		code = ee.ExitStatus()
-	}
-	return out.String(), errb.String(), code
-}
-
-// openTUIShellWithPTY dials the front door as signer, requests a PTY, and opens
-// a shell, returning stdout, stderr and the exit code.
-func openTUIShellWithPTY(t *testing.T, addr string, signer gossh.Signer) (string, string, int) {
-	t.Helper()
-	c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
-		User:            "tunn",
-		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	sess, err := c.NewSession()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
-	if err := sess.RequestPty("xterm-256color", 24, 80, gossh.TerminalModes{}); err != nil {
-		t.Fatal(err)
-	}
-	var out, errb bytes.Buffer
-	sess.Stdout, sess.Stderr = &out, &errb
-	if err := sess.Shell(); err != nil {
-		t.Fatal(err)
-	}
-	code := 0
-	if err := sess.Wait(); err != nil {
-		var ee *gossh.ExitError
-		if !errors.As(err, &ee) {
-			t.Fatal(err)
-		}
-		code = ee.ExitStatus()
-	}
-	return out.String(), errb.String(), code
-}
-
 // Only an ssh device (kind "ssh", including a key that is also a node) may open
 // the room TUI. Paired apps (kind "app") are access-only and node-only keys may
 // not open the TUI either.
 func TestTUIEntryGate(t *testing.T) {
 	t.Parallel()
-	s, err := New(Config{HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.SSH.Close() })
+	s, addr := startSSHTestServer(t)
 
 	sshSigner, sshKey := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(sshKey) // the creator is an ssh device
@@ -157,7 +51,7 @@ func TestTUIEntryGate(t *testing.T) {
 		{"ssh device that is also a node", bothSigner, true, ""},
 		{"node-only key", nodeSigner, false, "not a device"},
 	} {
-		out, stderr, code := openTUIShell(t, ln.Addr().String(), c.signer)
+		out, stderr, code := openTUIShell(t, addr, c.signer)
 		if c.open && (code != 0 || !strings.Contains(out, "tunn.sh")) {
 			t.Errorf("%s TUI = %d, %q, stderr %q; want the TUI", c.name, code, out, stderr)
 		}
@@ -167,7 +61,7 @@ func TestTUIEntryGate(t *testing.T) {
 	}
 
 	// Paired app is also refused when requesting a PTY (interactive TUI).
-	out, stderr, code := openTUIShellWithPTY(t, ln.Addr().String(), appSigner)
+	out, stderr, code := openTUIShellWithPTY(t, addr, appSigner)
 	if code != 1 || out != "" || !strings.Contains(stderr, "access-only") || !strings.Contains(stderr, "cannot open the room TUI") {
 		t.Errorf("app PTY TUI = %d, %q, stderr %q; want exit 1 with access-only refusal", code, out, stderr)
 	}
@@ -192,10 +86,7 @@ func (s *shellTestSession) Exit(code int) error                     { s.code = c
 // KindApp is rejected with exit 1 and a clear access-only message.
 func TestShellRejectsKindAppDirectly(t *testing.T) {
 	t.Parallel()
-	s, err := New(Config{HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newSSHTestServer(t, Config{})
 	_, sshKey := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(sshKey)
 	if err != nil {

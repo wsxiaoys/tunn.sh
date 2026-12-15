@@ -2,14 +2,12 @@ package server
 
 import (
 	"encoding/json"
-	"io"
 	"net"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
@@ -47,37 +45,6 @@ func newRedisServerIn(t *testing.T, mr *miniredis.Miniredis, edgeAddr, region st
 		}
 	})
 	return s
-}
-
-// fakeNodeHostKey is the host key a fake node announces in its hello.
-const fakeNodeHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeNodeHostKey"
-
-// connectFakeNode runs a node tunnel for key on s's mesh over an in-memory
-// pipe and waits for the welcome. It returns the node's tunnel session.
-func connectFakeNode(t *testing.T, s *Server, key string) *yamux.Session {
-	t.Helper()
-	a, b := net.Pipe()
-	go s.Mesh.Serve(a, key, "")
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	sess, err := yamux.Client(b, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { sess.Close() })
-	st, err := sess.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctrl := proto.NewConn(st)
-	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", HostKey: fakeNodeHostKey,
-		Streams: []string{proto.StreamSSH}}); err != nil {
-		t.Fatal(err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type == proto.TypeError {
-		t.Fatalf("welcome: %+v, %v", w, err)
-	}
-	return sess
 }
 
 // leaseIn reads node key's lease JSON from mr, waiting until it exists.

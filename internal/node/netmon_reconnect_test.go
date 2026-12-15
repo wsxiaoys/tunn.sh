@@ -46,12 +46,6 @@ func (f *netmonFake) fire(r netmon.Reason) {
 	}
 }
 
-// await polls cond until it holds or the deadline passes.
-func await(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	eventually(t, 5*time.Second, what, cond)
-}
-
 // TestJitterBackoffBounds: the reconnect delay stays within ±20% of its base
 // (never zero, never wildly longer) and varies across samples — the whole point
 // is that a herd of nodes does not retry in lockstep when an edge restarts.
@@ -107,13 +101,13 @@ func TestRunBackoffWakesOnNetworkChange(t *testing.T) {
 
 	// Wait until Run is sleeping in the 10s initial-retry backoff: only the
 	// netmon event below can get us out of it in under 200ms.
-	await(t, "Run to enter its retry backoff", func() bool {
+	eventually(t, 5*time.Second, "Run to enter its retry backoff", func() bool {
 		return atomic.LoadInt32(&attempts) >= 1 && strings.Contains(log.String(), "retrying in")
 	})
 
 	start := time.Now()
 	fw.fire(netmon.ReasonWake)
-	await(t, "Run to retry after the netmon change", func() bool {
+	eventually(t, 5*time.Second, "Run to retry after the netmon change", func() bool {
 		return atomic.LoadInt32(&attempts) >= 2
 	})
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
@@ -160,13 +154,13 @@ func TestRunPostDisconnectBackoffWakesOnNetworkChange(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, cfg) }()
 
-	await(t, "Run to enter its post-disconnect backoff", func() bool {
+	eventually(t, 5*time.Second, "Run to enter its post-disconnect backoff", func() bool {
 		return atomic.LoadInt32(&attempts) >= 1 && strings.Contains(log.String(), "disconnected")
 	})
 
 	start := time.Now()
 	fw.fire(netmon.ReasonIface)
-	await(t, "Run to retry after the netmon change", func() bool {
+	eventually(t, 5*time.Second, "Run to retry after the netmon change", func() bool {
 		return atomic.LoadInt32(&attempts) >= 2
 	})
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
@@ -352,7 +346,7 @@ func TestRunReconnectsImmediatelyAfterTunnelTeardown(t *testing.T) {
 
 	start := time.Now()
 	fw.fire(netmon.ReasonWake)
-	await(t, "Run to reconnect after the tunnel teardown", func() bool {
+	eventually(t, 5*time.Second, "Run to reconnect after the tunnel teardown", func() bool {
 		return atomic.LoadInt32(&attempts) >= 2
 	})
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {

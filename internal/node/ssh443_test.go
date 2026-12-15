@@ -257,7 +257,7 @@ func TestRunSSH443FallbackAfterRoamToBlocked22(t *testing.T) {
 
 			if tc.dropErr != errTunnelNetChanged {
 				// Wake Run out of its post-disconnect backoff via netmon.
-				await(t, "Run to enter post-disconnect backoff", func() bool {
+				eventually(t, 5*time.Second, "Run to enter post-disconnect backoff", func() bool {
 					return strings.Contains(log.String(), tc.wantDropLog)
 				})
 				fw.fire(netmon.ReasonIface)
@@ -352,7 +352,7 @@ func TestRunSSH443Recovers22AfterRoamToOpenNetwork(t *testing.T) {
 			go func() { done <- Run(ctx, cfg) }()
 
 			if tc.dropErr != errTunnelNetChanged {
-				await(t, "Run to enter post-disconnect backoff", func() bool {
+				eventually(t, 5*time.Second, "Run to enter post-disconnect backoff", func() bool {
 					return strings.Contains(log.String(), "disconnected")
 				})
 				fw.fire(netmon.ReasonIface)

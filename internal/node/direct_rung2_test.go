@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -299,7 +300,9 @@ func TestStartSprayEarlySignalStops(t *testing.T) {
 	// Signal immediately: a buffered seen channel plus synchronous
 	// registration means the wake-up cannot be lost to goroutine scheduling.
 	dl.signalPunch("early")
-	waitSprayGone(t, dl, "early", time.Second)
+	eventually(t, time.Second, "spray for token early to deregister", func() bool {
+		return !sprayRegistered(dl, "early")
+	})
 	stop() // idempotent: safe after the spray already stopped
 }
 
@@ -327,7 +330,9 @@ func TestServePunchWriteErrorCancelsSpray(t *testing.T) {
 	// Never read the answer; close so the node's WritePunchLine fails.
 	_ = caller.Close()
 	<-done
-	waitSprayGone(t, dl, "werr", 750*time.Millisecond)
+	eventually(t, 750*time.Millisecond, "spray for token werr to deregister", func() bool {
+		return !sprayRegistered(dl, "werr")
+	})
 }
 
 // The first spray retry follows at ~25ms rather than the old fixed 100ms: three
@@ -372,15 +377,6 @@ func sprayRegistered(d *directLink, token string) bool {
 	defer d.punchMu.Unlock()
 	_, ok := d.punchSeen[token]
 	return ok
-}
-
-// waitSprayGone polls until the token's spray has deregistered its seen
-// channel, failing if it is still registered after within.
-func waitSprayGone(t *testing.T, d *directLink, token string, within time.Duration) {
-	t.Helper()
-	eventually(t, within, "spray for token "+token+" to deregister", func() bool {
-		return !sprayRegistered(d, token)
-	})
 }
 
 // An empty token gets an explicit refusal rather than a link.
@@ -658,39 +654,42 @@ func TestKeepaliveLoopDisabledStunNeverRefreshes(t *testing.T) {
 // The punch token table admits a token once, expires it, and stays bounded.
 func TestTokenTable(t *testing.T) {
 	t.Parallel()
-	tt := newTokenTable(80*time.Millisecond, 2)
-	tt.add("a")
-	if !tt.valid("a") {
-		t.Fatal("a recorded token should be valid")
-	}
-	if !tt.use("a") {
-		t.Fatal("first use should succeed")
-	}
-	if tt.use("a") {
-		t.Fatal("a token is one-time")
-	}
-	if tt.valid("") {
-		t.Fatal("the empty token is never valid")
-	}
-	tt.add("b")
-	tt.add("c")
-	tt.add("d") // over the cap: evicts one
-	live := 0
-	for _, tok := range []string{"a", "b", "c", "d"} {
-		if tt.valid(tok) {
-			live++
+	synctest.Test(t, func(t *testing.T) {
+		tt := newTokenTable(80*time.Millisecond, 2)
+		tt.add("a")
+		if !tt.valid("a") {
+			t.Fatal("a recorded token should be valid")
 		}
-	}
-	if live > 2 {
-		t.Fatalf("token table holds %d live tokens, want <= 2", live)
-	}
+		if !tt.use("a") {
+			t.Fatal("first use should succeed")
+		}
+		if tt.use("a") {
+			t.Fatal("a token is one-time")
+		}
+		if tt.valid("") {
+			t.Fatal("the empty token is never valid")
+		}
+		tt.add("b")
+		tt.add("c")
+		tt.add("d") // over the cap: evicts one
+		live := 0
+		for _, tok := range []string{"a", "b", "c", "d"} {
+			if tt.valid(tok) {
+				live++
+			}
+		}
+		if live > 2 {
+			t.Fatalf("token table holds %d live tokens, want <= 2", live)
+		}
 
-	tt.add("exp")
-	if !tt.valid("exp") {
-		t.Fatal("freshly added token should be valid")
-	}
-	eventually(t, 2*time.Second, "token to expire", func() bool {
-		return !tt.valid("exp")
+		tt.add("exp")
+		if !tt.valid("exp") {
+			t.Fatal("freshly added token should be valid")
+		}
+		time.Sleep(81 * time.Millisecond)
+		if tt.valid("exp") {
+			t.Fatal("token did not expire after TTL")
+		}
 	})
 }
 

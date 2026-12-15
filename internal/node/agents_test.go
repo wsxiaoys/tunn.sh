@@ -681,11 +681,7 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 
 	// Verify agentObserver logs the seal error and does NOT mark haveSent/lastSent,
 	// so a later tick retries the same unchanged snapshot once recipients fit.
-	var (
-		logMu  sync.Mutex
-		logBuf bytes.Buffer
-	)
-	logW := &lockedWriter{mu: &logMu, buf: &logBuf}
+	logW := &lockedBuf{}
 
 	obs := newAgentObserver("herdr", hostPriv, logW)
 	obs.setRoom(roomID, "test-node")
@@ -710,9 +706,7 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 		case m := <-received:
 			t.Fatalf("unexpected TypeAgents sent when blob exceeded cap: %+v", m)
 		case <-time.After(20 * time.Millisecond):
-			logMu.Lock()
-			logged = logBuf.String()
-			logMu.Unlock()
+			logged = logW.String()
 		case <-deadline:
 			t.Fatalf("expected seal error in observer log, got %q", logged)
 		}
@@ -737,17 +731,6 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
 		t.Fatalf("retried agents = %+v", agents)
 	}
-}
-
-type lockedWriter struct {
-	mu  *sync.Mutex
-	buf *bytes.Buffer
-}
-
-func (w *lockedWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Write(p)
 }
 
 func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {

@@ -1,77 +1,21 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
 	"tunn.sh/internal/store"
 )
-
-func newTestSigner(t *testing.T) gossh.Signer {
-	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := gossh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return signer
-}
-
-func dialSSH(t *testing.T, addr string, signer gossh.Signer) *gossh.Client {
-	t.Helper()
-	c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
-		User:            "tunn",
-		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
-	return c
-}
-
-func runSSH(t *testing.T, c *gossh.Client, cmd string) (string, string, int) {
-	t.Helper()
-	sess, err := c.NewSession()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
-	var out, errb bytes.Buffer
-	sess.Stdout, sess.Stderr = &out, &errb
-	err = sess.Run(cmd)
-	code := 0
-	if err != nil {
-		var ee *gossh.ExitError
-		if !errors.As(err, &ee) {
-			t.Fatalf("%q: %v", cmd, err)
-		}
-		code = ee.ExitStatus()
-	}
-	return out.String(), errb.String(), code
-}
 
 type recordedLiveEvent struct {
 	ep      push.Endpoint
@@ -124,15 +68,7 @@ type pushSSHHarness struct {
 func newPushSSHHarness(t *testing.T, withLive bool) *pushSSHHarness {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	s, err := New(Config{
-		RedisURL:    "redis://" + mr.Addr(),
-		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:      "tunn.sh",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
+	s := newSSHTestServer(t, Config{RedisURL: "redis://" + mr.Addr()})
 
 	var prov *fakeLivePushProvider
 	var liveObs *observingLiveObserver
@@ -151,15 +87,10 @@ func newPushSSHHarness(t *testing.T, withLive bool) *pushSSHHarness {
 		s.Mesh.SetLiveObserver(liveObs)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.SSH.Close() })
+	ln := listenSSHTest(t, s, false)
 
-	adminSigner := newTestSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
+	adminSigner, adminKey := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(adminKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,8 +161,8 @@ func (h *pushSSHHarness) adminClient() *gossh.Client {
 
 func (h *pushSSHHarness) addApp(name string) (gossh.Signer, store.Device, *gossh.Client) {
 	h.t.Helper()
-	signer := newTestSigner(h.t)
-	dev, err := h.s.Mesh.AddDevice(h.room.ID, string(gossh.MarshalAuthorizedKey(signer.PublicKey())), name, store.KindApp)
+	signer, key := mintSigner(h.t)
+	dev, err := h.s.Mesh.AddDevice(h.room.ID, key, name, store.KindApp)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -240,35 +171,16 @@ func (h *pushSSHHarness) addApp(name string) (gossh.Signer, store.Device, *gossh
 
 func (h *pushSSHHarness) connectNode(name string) func(fp string, counts *proto.AgentCounts) {
 	h.t.Helper()
-	nodeSigner := newTestSigner(h.t)
-	nodeKey := store.KeyString(nodeSigner.PublicKey())
+	nodeKey := testKey(h.t)
 	if _, err := h.s.Mesh.AddNode(h.room.ID, nodeKey, name); err != nil {
 		h.t.Fatal(err)
 	}
-	c1, c2 := net.Pipe()
-	go func() { _ = h.s.Mesh.Serve(c2, nodeKey, "") }()
-	ys, err := yamux.Client(c1, nil)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	h.t.Cleanup(func() { _ = ys.Close() })
-	st, err := ys.OpenStream()
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	ctrl := proto.NewConn(st)
-	if err := ctrl.Send(proto.Msg{
-		Type:     proto.TypeHello,
+	_, ctrl := connectNodeTunnel(h.t, h.s, nodeKey, proto.Msg{
 		Version:  proto.Version,
 		HostKey:  "ssh-ed25519 AAAA",
 		Platform: "linux/amd64",
 		Streams:  []string{proto.StreamSSH},
-	}); err != nil {
-		h.t.Fatal(err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
-		h.t.Fatalf("welcome = (%+v, %v)", w, err)
-	}
+	})
 	var seq uint64
 	return func(fp string, counts *proto.AgentCounts) {
 		h.t.Helper()

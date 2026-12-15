@@ -1,7 +1,6 @@
 package server
 
 import (
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,26 +29,14 @@ func newConnectHarness(t *testing.T) *connectHarness {
 	if err := os.WriteFile(clientBin, []byte("fake-tunn-client"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(Config{
+	s := newSSHTestServer(t, Config{
 		HostKeyPath: filepath.Join(dir, "host_ed25519"),
 		RoomsDir:    filepath.Join(dir, "rooms"),
 		ClientPath:  clientBin,
-		Public:      "tunn.sh",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
+	ln := listenSSHTest(t, s, false)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.SSH.Close() })
-
-	adminSigner := newTestSigner(t)
-	adminKey := store.KeyString(adminSigner.PublicKey())
+	adminSigner, adminKey := mintSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(adminKey)
 	if err != nil {
 		t.Fatal(err)
@@ -100,8 +87,7 @@ func TestConnectUnknownKeyWithoutCode(t *testing.T) {
 	t.Parallel()
 	h := newConnectHarness(t)
 
-	unknown := newTestSigner(t)
-	unknownKey := store.KeyString(unknown.PublicKey())
+	unknown, unknownKey := mintSigner(t)
 	c := dialSSH(t, h.addr, unknown)
 	out, _, code := runSSH(t, c, "connect")
 	if code != 0 {
@@ -124,8 +110,7 @@ func TestConnectPairedAppRefused(t *testing.T) {
 	t.Parallel()
 	h := newConnectHarness(t)
 
-	appSigner := newTestSigner(t)
-	appKey := string(gossh.MarshalAuthorizedKey(appSigner.PublicKey()))
+	appSigner, appKey := mintSigner(t)
 	if _, err := h.s.Mesh.AddDevice(h.room.ID, appKey, "app-ios", store.KindApp); err != nil {
 		t.Fatal(err)
 	}
@@ -200,13 +185,11 @@ func TestConnectAlreadyNodeWithCodeRefused(t *testing.T) {
 	h := newConnectHarness(t)
 
 	// Room B with its own admin and an enrolled node-only key.
-	adminB := newTestSigner(t)
-	roomB, err := h.s.Mesh.Store.CreateRoom(store.KeyString(adminB.PublicKey()))
+	roomB, err := h.s.Mesh.Store.CreateRoom(testKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodeSigner := newTestSigner(t)
-	nodeKey := store.KeyString(nodeSigner.PublicKey())
+	nodeSigner, nodeKey := mintSigner(t)
 	nodeMem, err := h.s.Mesh.Enroll(roomB.ID, nodeKey)
 	if err != nil {
 		t.Fatal(err)
@@ -262,8 +245,7 @@ func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 	h := newConnectHarness(t)
 
 	// Room B whose admin ssh device is also enrolled as a node.
-	adminB := newTestSigner(t)
-	adminBKey := store.KeyString(adminB.PublicKey())
+	adminB, adminBKey := mintSigner(t)
 	roomB, err := h.s.Mesh.Store.CreateRoom(adminBKey)
 	if err != nil {
 		t.Fatal(err)

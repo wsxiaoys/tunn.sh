@@ -301,26 +301,6 @@ func readCtrlUntil(r io.Reader, marker string, timeout time.Duration) (string, e
 	}
 }
 
-type fakeFocusStream struct {
-	*fakeProtoStream
-	focusCount int
-	blurCount  int
-}
-
-func (f *fakeFocusStream) Focus() error {
-	f.mu.Lock()
-	f.focusCount++
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeFocusStream) Blur() error {
-	f.mu.Lock()
-	f.blurCount++
-	f.mu.Unlock()
-	return nil
-}
-
 // TestCtrlFocusAndBlur verifies {"op":"focus"} and {"op":"blur"} return {} as a
 // no-op when no shell or protoFocuser is active, and invoke Focus/Blur when a
 // protoFocuser stream is active.
@@ -336,7 +316,7 @@ func TestCtrlFocusAndBlur(t *testing.T) {
 	}
 
 	// Active protoFocuser stream wired through connState -> serveCtrl.
-	st := &fakeFocusStream{fakeProtoStream: newFakeProtoStream("block:1")}
+	st := newFakeProtoStream("block:1")
 	defer st.Close()
 	sess := &session{proto: st}
 	cs := &connState{}
@@ -353,29 +333,10 @@ func TestCtrlFocusAndBlur(t *testing.T) {
 	if got := client.send(t, `{"op":"blur"}`); got != `{}` {
 		t.Fatalf("blur reply = %q, want {}", got)
 	}
-	st.mu.Lock()
-	fc, bc := st.focusCount, st.blurCount
-	st.mu.Unlock()
+	_, fc, bc := st.snapshotEvents()
 	if fc != 1 || bc != 1 {
 		t.Fatalf("focus/blur counts = (%d, %d), want (1, 1)", fc, bc)
 	}
-}
-
-type blockingContextFocusStream struct {
-	*fakeProtoStream
-}
-
-func (b *blockingContextFocusStream) Focus() error { return nil }
-func (b *blockingContextFocusStream) Blur() error  { return nil }
-
-func (b *blockingContextFocusStream) FocusContext(ctx context.Context) error {
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func (b *blockingContextFocusStream) BlurContext(ctx context.Context) error {
-	<-ctx.Done()
-	return ctx.Err()
 }
 
 // TestCtrlFocusAndBlurTimeout verifies that a hung muxer Focus/Blur RPC is
@@ -385,7 +346,13 @@ func TestCtrlFocusAndBlurTimeout(t *testing.T) {
 	ctrlFocusTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { ctrlFocusTimeout = origTimeout })
 
-	st := &blockingContextFocusStream{fakeProtoStream: newFakeProtoStream("block:1")}
+	blockCtx := func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	st := newFakeProtoStream("block:1")
+	st.onFocusContext = blockCtx
+	st.onBlurContext = blockCtx
 	defer st.Close()
 	sess := &session{srv: newInnerServer(hostKey(t), ""), proto: st}
 	cs := &connState{}
@@ -572,11 +539,8 @@ func TestCtrlReleaseSizeAndStateGeometry(t *testing.T) {
 	}
 
 	// Active stream implementing ProtoSizeReleaser + ProtoSizer.
-	st := &keepSizeFakeStream{
-		fakeProtoStream: newFakeProtoStream("block:1"),
-		curCols:         180,
-		curRows:         48,
-	}
+	st := newFakeProtoStream("block:1")
+	st.curCols, st.curRows = 180, 48
 	defer st.Close()
 	sess := &session{srv: newInnerServer(hostKey(t), ""), proto: st}
 	cs := &connState{}
@@ -596,9 +560,9 @@ func TestCtrlReleaseSizeAndStateGeometry(t *testing.T) {
 	if !ks {
 		t.Fatal("session.keepSize not set after ctrl release_size")
 	}
-	st.sMu.Lock()
+	st.mu.Lock()
 	rc := st.releaseCount
-	st.sMu.Unlock()
+	st.mu.Unlock()
 	if rc != 1 {
 		t.Fatalf("ReleaseSize count = %d, want 1", rc)
 	}

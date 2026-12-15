@@ -6,95 +6,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"tunn.sh/internal/muxer/muxertest"
 )
 
-// startDisposableRexServer starts an isolated `rex server run --listen
-// unix://<tmp>/s.sock --exit-empty` instance for live integration tests and
-// cleans up both the server process and the cached rexHub on test exit.
 func startDisposableRexServer(t *testing.T) (sockPath string, rexCLI func(args ...string) []byte) {
 	t.Helper()
-	if _, err := exec.LookPath("rex"); err != nil {
-		t.Skip("rex binary not in PATH")
-	}
-
-	// Keep the Unix socket path short (<104 bytes) by placing it under /tmp.
-	sockDir, err := os.MkdirTemp("/tmp", "rex-live-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath = filepath.Join(sockDir, "s.sock")
-
-	serverCmd := exec.Command("rex", "server", "run", "--listen", "unix://"+sockPath, "--exit-empty")
-	if err := serverCmd.Start(); err != nil {
-		t.Fatalf("start rex server: %v", err)
-	}
-	t.Cleanup(func() {
-		closeRexHub(sockPath)
-		_ = serverCmd.Process.Kill()
-		_ = serverCmd.Wait()
-	})
-
-	eventually(t, 5*time.Second, fmt.Sprintf("rex server socket %s to appear", sockPath), func() bool {
-		info, err := os.Stat(sockPath)
-		return err == nil && info.Mode()&os.ModeSocket != 0
-	})
-
-	rexCLI = func(args ...string) []byte {
-		t.Helper()
-		cmd := exec.Command("rex", args...)
-		cmd.Env = append(os.Environ(), "REX_SERVER=unix://"+sockPath)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("rex %v failed: %v\n%s", args, err, string(out))
-		}
-		return out
-	}
+	sockPath, rexCLI = muxertest.StartDisposableRexServer(t)
+	t.Cleanup(func() { closeRexHub(sockPath) })
 	return sockPath, rexCLI
-}
-
-func rexNewSessionCLI(t *testing.T, rexCLI func(...string) []byte, command ...string) (sid, bid string) {
-	t.Helper()
-	args := []string{"new", "--json"}
-	if len(command) > 0 {
-		args = append(args, "--")
-		args = append(args, command...)
-	}
-	out := rexCLI(args...)
-	var created struct {
-		SessionID      string `json:"session_id"`
-		InitialWindows []struct {
-			BlockIDs []string `json:"block_ids"`
-		} `json:"initial_windows"`
-	}
-	if err := json.Unmarshal(out, &created); err != nil || created.SessionID == "" || len(created.InitialWindows) == 0 || len(created.InitialWindows[0].BlockIDs) == 0 {
-		t.Fatalf("parse rex new output: %v\n%s", err, string(out))
-	}
-	return created.SessionID, created.InitialWindows[0].BlockIDs[0]
-}
-
-func rexNewWindowCLI(t *testing.T, rexCLI func(...string) []byte, sid string, command ...string) string {
-	t.Helper()
-	args := []string{"window", "new", "-s", sid, "--json", "--focus=false"}
-	if len(command) > 0 {
-		args = append(args, "--")
-		args = append(args, command...)
-	}
-	out := rexCLI(args...)
-	var created struct {
-		BlockIDs []string `json:"block_ids"`
-	}
-	if err := json.Unmarshal(out, &created); err != nil || len(created.BlockIDs) == 0 {
-		t.Fatalf("parse rex window new output: %v\n%s", err, string(out))
-	}
-	return created.BlockIDs[0]
 }
 
 // resolveRexCaptureDir resolves the output directory for TestRexLiveCapture:
@@ -158,7 +84,7 @@ func TestRexLiveCapture(t *testing.T) {
 		t.Skip("set TUNN_REX_CAPTURE=1 to capture fixtures from live rex server")
 	}
 	sockPath, rexCLI := startDisposableRexServer(t)
-	sid, bid := rexNewSessionCLI(t, rexCLI, "/bin/sh")
+	sid, bid := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -249,7 +175,7 @@ func TestRexLiveInteractive(t *testing.T) {
 		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
 	}
 	sockPath, rexCLI := startDisposableRexServer(t)
-	sid, bid := rexNewSessionCLI(t, rexCLI, "/bin/sh")
+	sid, bid := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -337,7 +263,7 @@ func TestRexLiveLargeScrollbackReplay(t *testing.T) {
 
 	// Emit ~140 KiB of scrollback (2000 lines x ~70 bytes) followed by an interactive shell.
 	script := `i=0; while [ "$i" -lt 2000 ]; do printf 'LINE-%04d-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnop\r\n' "$i"; i=$((i+1)); done; printf 'SCROLLBACK_DONE\r\n'; exec /bin/sh`
-	sid, bid := rexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", script)
+	sid, bid := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -419,7 +345,7 @@ func TestRexLiveDynamicOwnership(t *testing.T) {
 		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
 	}
 	sockPath, rexCLI := startDisposableRexServer(t)
-	sid, bid := rexNewSessionCLI(t, rexCLI, "/bin/sh")
+	sid, bid := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -543,7 +469,7 @@ func TestRexLiveLargePasteChunking(t *testing.T) {
 	outFile := filepath.Join(t.TempDir(), "pasted.bin")
 	// Disable TTY echo/canonical processing so raw pasted bytes go straight to file.
 	script := fmt.Sprintf(`stty raw -echo; head -c 220000 > %q; printf 'PASTE_OK:%%s\r\n' "$(wc -c < %q)"; sleep 10`, outFile, outFile)
-	sid, bid := rexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", script)
+	sid, bid := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh", "-c", script)
 	time.Sleep(250 * time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -617,7 +543,7 @@ func TestRexLiveHubEventDriven(t *testing.T) {
 		return nil, fmt.Errorf("unexpected subprocess")
 	})
 
-	sid, bid1 := rexNewSessionCLI(t, rexCLI, "/bin/sh")
+	sid, bid1 := muxertest.RexNewSessionCLI(t, rexCLI, "/bin/sh")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 

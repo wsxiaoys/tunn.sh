@@ -79,18 +79,15 @@ func TestMDNSTwoNodesZeroRelayLANDirect(t *testing.T) {
 	defer cancel()
 
 	waitSvc := func(d *directLink) *mdns.Service {
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) {
+		t.Helper()
+		var svc *mdns.Service
+		eventually(t, time.Second, "directLink to start mDNS service", func() bool {
 			d.mu.Lock()
-			s := d.mdnsSvc
+			svc = d.mdnsSvc
 			d.mu.Unlock()
-			if s != nil {
-				return s
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatal("directLink did not start mDNS service")
-		return nil
+			return svc != nil
+		})
+		return svc
 	}
 
 	svcA := waitSvc(nodeA)
@@ -267,17 +264,12 @@ func TestDirectMDNSReloadOnNetworkChange(t *testing.T) {
 	room := "reload-netmon-room"
 	d, _ := testDirectNode(t, hub, room, "node-r")
 
-	// Wait until mdnsSvc is started.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "mdnsSvc to start", func() bool {
 		d.mu.Lock()
 		svc := d.mdnsSvc
 		d.mu.Unlock()
-		if svc != nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return svc != nil
+	})
 
 	// Trigger networkChanged (which calls reloadMDNS -> svc.Reload() + refreshMDNS())
 	// and verify it completes cleanly under -race and keeps advertising.
