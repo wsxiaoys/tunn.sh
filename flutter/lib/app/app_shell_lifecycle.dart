@@ -21,6 +21,7 @@ extension _AppShellLifecycle on _AppShellState {
           widget.roomController.markTabClosedOptimistically(nodeName, tabId),
       onRolledBack: (nodeName, tabId) =>
           widget.roomController.rollbackClosedTab(nodeName, tabId),
+      onLastTabCloseRolledBack: _handleLastTabCloseRolledBack,
     );
   }
 

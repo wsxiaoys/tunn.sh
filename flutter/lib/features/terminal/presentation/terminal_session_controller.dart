@@ -56,6 +56,7 @@ class TerminalSessionController extends ChangeNotifier {
     List<RoomAgent> snapshotAgents = const [],
     void Function(String tabId)? onTabCloseStarted,
     void Function(String tabId)? onTabCloseRolledBack,
+    this.onLastTabCloseRolledBack,
     this.eventSink,
     this.latencyTracker,
   }) : terminal =
@@ -94,6 +95,8 @@ class TerminalSessionController extends ChangeNotifier {
       },
       onTabCloseStarted: onTabCloseStarted,
       onTabCloseRolledBack: onTabCloseRolledBack,
+      onLastTabCloseStarted: _handleLastTabCloseStarted,
+      onLastTabCloseRolledBack: _handleLastTabCloseRolledBack,
       onLastTabClosed: _handleLastTabClosed,
       isSynchronizedOutputActive: () =>
           !terminal.isDisposed &&
@@ -187,6 +190,7 @@ class TerminalSessionController extends ChangeNotifier {
   final SshTerminalRepository repository;
   final TerminalEventSink? eventSink;
   final ResumeLatencyTracker? latencyTracker;
+  final VoidCallback? onLastTabCloseRolledBack;
 
   /// How often the terminal's state (cwd, node stats, muxer tabs) is refreshed
   /// over `tunn.ctrl:0` while connected — one request carries all three.
@@ -274,11 +278,13 @@ class TerminalSessionController extends ChangeNotifier {
 
   TerminalConnectionStatus _status = TerminalConnectionStatus.idle;
   bool _lastTabClosed = false;
+  bool _lastTabCloseConfirmed = false;
   bool _disposed = false;
   int _snapToBottomRevision = 0;
 
   TerminalConnectionStatus get status => _status;
   bool get lastTabClosed => _lastTabClosed;
+  bool get isLastTabCloseConfirmed => _lastTabCloseConfirmed;
   String get title => host.name;
 
   /// The live tunnel route for the active session, when the embedded dial
@@ -720,10 +726,32 @@ class TerminalSessionController extends ChangeNotifier {
     );
   }
 
-  void _handleLastTabClosed() {
-    if (_lastTabClosed || _disposed) {
+  void _handleLastTabCloseStarted() {
+    if (_lastTabClosed || _lastTabCloseConfirmed || _disposed) {
       return;
     }
+    _lastTabClosed = true;
+    _reconnect.onUserDisconnect();
+    _notifyStatus();
+  }
+
+  void _handleLastTabCloseRolledBack() {
+    if (_disposed || _lastTabCloseConfirmed) {
+      return;
+    }
+    if (_lastTabClosed) {
+      _lastTabClosed = false;
+      _reconnect.clearUserDisconnect();
+      _notifyStatus();
+    }
+    onLastTabCloseRolledBack?.call();
+  }
+
+  void _handleLastTabClosed() {
+    if (_lastTabCloseConfirmed || _disposed) {
+      return;
+    }
+    _lastTabCloseConfirmed = true;
     _lastTabClosed = true;
     _reconnect.onUserDisconnect();
     _notifyStatus();

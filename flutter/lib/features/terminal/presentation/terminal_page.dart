@@ -596,10 +596,10 @@ class _TerminalPageState extends State<TerminalPage>
         widget.workspace.deferCloseUntil(session, terminalRoute.completed);
       }
       navigator.pop();
-      if (terminalRoute == null) {
+      if (terminalRoute == null && session.isLastTabCloseConfirmed) {
         unawaited(widget.workspace.close(session));
       }
-    } else {
+    } else if (session.isLastTabCloseConfirmed) {
       unawaited(widget.workspace.close(session));
     }
   }

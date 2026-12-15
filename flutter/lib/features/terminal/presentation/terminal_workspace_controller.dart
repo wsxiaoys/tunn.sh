@@ -38,6 +38,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
   bool _disposed = false;
   void Function(String nodeName, String tabId)? _onTabCloseStarted;
   void Function(String nodeName, String tabId)? _onTabCloseRolledBack;
+  void Function(TerminalSessionController session)? _onLastTabCloseRolledBack;
 
   List<TerminalSessionController> get sessions => List.unmodifiable(_sessions);
 
@@ -76,13 +77,16 @@ class TerminalWorkspaceController extends ChangeNotifier {
 
   /// Registers callbacks invoked whenever any session starts or rolls back an
   /// optimistic tab close, so callers (e.g. `AppShell`) can arm or clear
-  /// room-level closed-tab tombstones.
+  /// room-level closed-tab tombstones and restore the terminal route if an
+  /// optimistic last-tab close is refused.
   void setTabCloseHooks({
     void Function(String nodeName, String tabId)? onStarted,
     void Function(String nodeName, String tabId)? onRolledBack,
+    void Function(TerminalSessionController session)? onLastTabCloseRolledBack,
   }) {
     _onTabCloseStarted = onStarted;
     _onTabCloseRolledBack = onRolledBack;
+    _onLastTabCloseRolledBack = onLastTabCloseRolledBack;
   }
 
   /// Syncs the room's already-decrypted [RoomNode.agents] snapshots into open
@@ -191,7 +195,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     TerminalSessionController? removedExisting;
     if (existingIndex != -1) {
       final existing = _sessions[existingIndex];
-      if (existing.lastTabClosed) {
+      if (existing.isLastTabCloseConfirmed) {
         removedExisting = existing;
         _pendingRouteClose.remove(existing);
         existing.notifyBlur();
@@ -218,7 +222,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
       }
     }
 
-    final session = TerminalSessionController(
+    late final TerminalSessionController session;
+    session = TerminalSessionController(
       host: host,
       repository: _repository,
       enterSequence: _enterSequence,
@@ -227,6 +232,11 @@ class TerminalWorkspaceController extends ChangeNotifier {
       onTabCloseStarted: (tabId) => _onTabCloseStarted?.call(host.name, tabId),
       onTabCloseRolledBack: (tabId) =>
           _onTabCloseRolledBack?.call(host.name, tabId),
+      onLastTabCloseRolledBack: () {
+        if (!_disposed && _sessions.contains(session)) {
+          _onLastTabCloseRolledBack?.call(session);
+        }
+      },
       eventSink: _eventSink,
       latencyTracker: _latencyTracker,
     );
@@ -269,7 +279,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     unawaited(
       whenDone.whenComplete(() {
         _pendingRouteClose.remove(session);
-        if (!_disposed) {
+        if (!_disposed && session.isLastTabCloseConfirmed) {
           unawaited(close(session));
         }
       }),
@@ -282,7 +292,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
     notifyListeners();
     if (!_disposed &&
-        session.lastTabClosed &&
+        session.isLastTabCloseConfirmed &&
         !_pendingRouteClose.contains(session) &&
         _sessions.contains(session)) {
       unawaited(close(session));
@@ -358,6 +368,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _disposed = true;
     _onTabCloseStarted = null;
     _onTabCloseRolledBack = null;
+    _onLastTabCloseRolledBack = null;
     _pendingRouteClose.clear();
     for (final cancelGate in List<VoidCallback>.of(_cancelResumeGates)) {
       cancelGate();

@@ -32,6 +32,8 @@ class TerminalCtrlCoordinator {
     this._onCtrlDegraded,
     this._onTabCloseStarted,
     this._onTabCloseRolledBack,
+    this._onLastTabCloseStarted,
+    this._onLastTabCloseRolledBack,
     this._onLastTabClosed,
     bool Function()? isSynchronizedOutputActive,
     this.optimisticUnblockTtl = const Duration(seconds: 3),
@@ -90,6 +92,8 @@ class TerminalCtrlCoordinator {
           emitEvent: _emitEvent,
           onTabCloseStarted: _onTabCloseStarted,
           onTabCloseRolledBack: _onTabCloseRolledBack,
+          onLastTabCloseStarted: _onLastTabCloseStarted,
+          onLastTabCloseRolledBack: _onLastTabCloseRolledBack,
           onLastTabClosed: _onLastTabClosed,
         ),
       ),
@@ -116,6 +120,8 @@ class TerminalCtrlCoordinator {
   final VoidCallback? _onCtrlDegraded;
   final void Function(String tabId)? _onTabCloseStarted;
   final void Function(String tabId)? _onTabCloseRolledBack;
+  final VoidCallback? _onLastTabCloseStarted;
+  final VoidCallback? _onLastTabCloseRolledBack;
   final VoidCallback? _onLastTabClosed;
 
   late final TerminalOptimisticCwdTracker _cwdTracker;

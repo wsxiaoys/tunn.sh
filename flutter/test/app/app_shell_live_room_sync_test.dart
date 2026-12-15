@@ -259,11 +259,12 @@ void main() {
       // Immediately: RoomController has no agents on laptop.
       expect(shell.roomController.room!.nodes.single.agents, isEmpty);
 
-      // Navigate back to RoomPage while closeTab is still in flight.
-      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 500));
+      // The optimistic last-tab close already returned to RoomPage while the
+      // closeTab RPC is still in flight.
+      await tester.pumpAndSettle();
       expect(find.byType(TerminalPage), findsNothing);
+      expect(session.lastTabClosed, isTrue);
+      expect(session.isConnected, isTrue);
 
       // approve-pr is already gone from RoomPage and Inbox badge is hidden (0).
       expect(find.text('approve-pr'), findsNothing);
@@ -285,12 +286,21 @@ void main() {
         isFalse,
       );
 
-      // Now refuse the closeTab RPC so it rolls back.
+      // Now refuse the closeTab RPC so it rolls back. The user lands back in
+      // the terminal with the restored tab and the failure toast.
       shell.auxSession.releaseNextTabAction(refuse: true);
       expect(await closeFuture, isFalse);
       await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(session.lastTabClosed, isFalse);
+      expect(session.isConnected, isTrue);
+      expect(session.isReconnecting, isFalse);
+      expect(find.text('approve-pr'), findsOneWidget);
 
-      // Agent is restored on RoomPage and Inbox badge returns to 1.
+      // Returning to RoomPage again shows the restored agent and Inbox badge.
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalPage), findsNothing);
       expect(find.text('approve-pr'), findsOneWidget);
       expect(
         tester

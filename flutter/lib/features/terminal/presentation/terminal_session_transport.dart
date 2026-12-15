@@ -153,9 +153,11 @@ class TerminalSessionTransport {
           .listen(_io.writeTerminalOutput, onError: handleStreamError);
       _doneSubscription = session.done.asStream().listen((_) {
         if (_getStatus() == TerminalConnectionStatus.connected &&
-            !reconnect.userDisconnected &&
             !_disconnecting) {
           final closingLastTab = _ctrl.isClosingLastTab;
+          if (!closingLastTab && reconnect.userDisconnected) {
+            return;
+          }
           _io.releaseResizeHold();
           _io.disarmSilentReconnectReset();
           if (closingLastTab) {
