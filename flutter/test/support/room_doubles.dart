@@ -7,6 +7,10 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/room_agents_codec.dart'
     as agents_codec;
+import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
+import 'package:tunn_app/features/room/domain/netcheck_result.dart';
+import 'package:tunn_app/features/room/domain/ping_probe.dart';
+import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -313,4 +317,112 @@ class ScriptedPairingSocket implements PairingSocket {
     'type': 'challenge',
     'nonce': base64.encode(List<int>.filled(32, 7)),
   });
+}
+
+/// Configurable [NetcheckProbe] test double.
+///
+/// By default returns [result] immediately. Use [FakeNetcheckProbe.manual] to
+/// hold every call open in [calls] until the test completes it (or leave it
+/// uncompleted to simulate a hanging probe).
+class FakeNetcheckProbe implements NetcheckProbe {
+  FakeNetcheckProbe({
+    this.result = const NetcheckResult(
+      nat: 'cone',
+      external: '203.0.113.42:54321',
+      relayRtt: Duration(milliseconds: 18),
+      relayRegion: 'sjc',
+    ),
+    this.manual = false,
+  });
+
+  FakeNetcheckProbe.manual() : result = null, manual = true;
+
+  final NetcheckResult? result;
+  final bool manual;
+  final List<String> relays = <String>[];
+  final List<Completer<NetcheckResult>> calls = <Completer<NetcheckResult>>[];
+
+  @override
+  Future<NetcheckResult> run(String relay) {
+    relays.add(relay);
+    if (manual) {
+      final completer = Completer<NetcheckResult>();
+      calls.add(completer);
+      return completer.future;
+    }
+    return Future<NetcheckResult>.value(result!);
+  }
+}
+
+class FakePingCall {
+  FakePingCall({
+    required this.target,
+    required this.relay,
+    required this.user,
+    required this.keyPem,
+    required this.hostKey,
+  });
+
+  final String target;
+  final String relay;
+  final String user;
+  final String keyPem;
+  final String hostKey;
+  final Completer<PingResult> completer = Completer<PingResult>();
+}
+
+/// Configurable [PingProbe] test double.
+///
+/// By default resolves immediately via [onRun] or an empty [PingResult]. Use
+/// [FakePingProbe.manual] to hold every call open in [calls] until the test
+/// completes `call.completer` (or leave it uncompleted to simulate a hanging
+/// probe).
+class FakePingProbe implements PingProbe {
+  FakePingProbe({this.onRun, this.manual = false});
+
+  FakePingProbe.manual() : onRun = null, manual = true;
+
+  final PingResult Function(String target)? onRun;
+  final bool manual;
+  final List<FakePingCall> calls = <FakePingCall>[];
+  int inFlight = 0;
+  int maxInFlight = 0;
+
+  List<String> get targets => [for (final c in calls) c.target];
+  List<String> get relayHostKeys => [for (final c in calls) c.hostKey];
+
+  /// The latest call for [target].
+  FakePingCall call(String target) => calls.lastWhere((c) => c.target == target);
+
+  @override
+  Future<PingResult> run({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) async {
+    final recorded = FakePingCall(
+      target: target,
+      relay: relay,
+      user: user,
+      keyPem: keyPem,
+      hostKey: relayHostKey,
+    );
+    calls.add(recorded);
+    inFlight += 1;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    try {
+      if (manual) {
+        return await recorded.completer.future;
+      }
+      final result =
+          onRun?.call(target) ??
+          PingResult(target: target, routes: const [], verdict: 'ok');
+      recorded.completer.complete(result);
+      return result;
+    } finally {
+      inFlight -= 1;
+    }
+  }
 }

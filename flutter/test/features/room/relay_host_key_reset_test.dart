@@ -2,10 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
-import 'package:tunn_app/features/room/domain/netcheck_result.dart';
-import 'package:tunn_app/features/room/domain/ping_probe.dart';
-import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
@@ -16,31 +12,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
-
-class _StubNetcheckProbe implements NetcheckProbe {
-  @override
-  Future<NetcheckResult> run(String relay) async => const NetcheckResult(
-    nat: 'cone',
-    external: '203.0.113.1:1234',
-    relayRtt: Duration(milliseconds: 12),
-    relayRegion: 'sjc',
-  );
-}
-
-class _StubPingProbe implements PingProbe {
-  @override
-  Future<PingResult> run({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) async => const PingResult(
-    target: 'laptop',
-    routes: [],
-    verdict: 'ok',
-  );
-}
 
 void main() {
   const pinnedKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayKey123';
@@ -71,8 +42,8 @@ void main() {
             home: RoomInfoPage(
               roomController: controller,
               palette: AppPalette.catppuccin,
-              netcheckProbe: _StubNetcheckProbe(),
-              pingProbe: _StubPingProbe(),
+              netcheckProbe: FakeNetcheckProbe(),
+              pingProbe: FakePingProbe(),
             ),
           ),
         );
@@ -138,8 +109,8 @@ void main() {
           home: RoomInfoPage(
             roomController: controller,
             palette: AppPalette.catppuccin,
-            netcheckProbe: _StubNetcheckProbe(),
-            pingProbe: _StubPingProbe(),
+            netcheckProbe: FakeNetcheckProbe(),
+            pingProbe: FakePingProbe(),
           ),
         ),
       );

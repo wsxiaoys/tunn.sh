@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -15,15 +14,12 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_bl
 
 import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
-import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
+import 'app_shell_test_support.dart';
 
 void main() {
-  Future<void> settle(WidgetTester tester) async {
-    for (var i = 0; i < 15; i++) {
-      await tester.pump(const Duration(milliseconds: 25));
-    }
-  }
+  Future<void> settle(WidgetTester tester) =>
+      settleAppShell(tester, frames: 15, step: const Duration(milliseconds: 25));
 
   testWidgets(
     'AppShell wires RoomController + InboxCoordinator into TerminalPage '
@@ -152,23 +148,19 @@ void main() {
 
       final inboxRepo = KvInboxRepository(MemoryKvStore());
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: roomController,
-            terminalRepository: terminalRepo,
-            workspaceController: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            deps: AppShellDeps(
-              inboxRepository: inboxRepo,
-              clock: () => DateTime.utc(2026, 12, 10, 10, 5),
-            ),
-          ),
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: terminalRepo,
+        workspaceController: workspace,
+        themeController: themeController,
+        deps: AppShellDeps(
+          inboxRepository: inboxRepo,
+          clock: () => DateTime.utc(2026, 12, 10, 10, 5),
         ),
+        frames: 15,
+        step: const Duration(milliseconds: 25),
       );
-      await settle(tester);
 
       // Inbox shows all 3 blocked agents and 1-tap opens the first one directly.
       expect(find.text('approve-pr'), findsOneWidget);

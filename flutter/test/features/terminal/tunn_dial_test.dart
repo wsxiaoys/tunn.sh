@@ -20,47 +20,6 @@ import '../../support/native_test_helpers.dart';
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
-class FakeTunnDial implements TunnDial {
-  FakeTunnDial({this.fail = false});
-
-  final bool fail;
-  TunnDialTarget? lastTarget;
-  String? lastKeyPem;
-
-  final FakeSocket socket = FakeSocket();
-
-  @override
-  Future<SSHSocket> connect(
-    TunnDialTarget target, {
-    required String keyPem,
-    required Duration timeout,
-  }) async {
-    lastTarget = target;
-    lastKeyPem = keyPem;
-    if (fail) {
-      throw const AppFailure('no direct link');
-    }
-    return socket;
-  }
-}
-
-class FakeSocket implements SSHSocket {
-  @override
-  Stream<Uint8List> get stream => const Stream.empty();
-
-  @override
-  StreamSink<List<int>> get sink => StreamController<List<int>>().sink;
-
-  @override
-  Future<void> get done => Future.value();
-
-  @override
-  Future<void> close() async {}
-
-  @override
-  void destroy() {}
-}
-
 Future<TunnelRoute?> waitForRouteUpdate(
   ValueListenable<TunnelRoute?> route, {
   Duration timeout = const Duration(seconds: 2),

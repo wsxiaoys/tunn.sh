@@ -11,10 +11,6 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
-import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
-import 'package:tunn_app/features/room/domain/netcheck_result.dart';
-import 'package:tunn_app/features/room/domain/ping_probe.dart';
-import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
@@ -28,23 +24,6 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
-
-class _HangingNetcheckProbe implements NetcheckProbe {
-  @override
-  Future<NetcheckResult> run(String relayHost) =>
-      Completer<NetcheckResult>().future;
-}
-
-class _HangingPingProbe implements PingProbe {
-  @override
-  Future<PingResult> run({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) => Completer<PingResult>().future;
-}
 
 class _HangingRoomRepository extends InMemoryRoomRepository {
   @override
@@ -211,8 +190,8 @@ void main() {
             home: RoomInfoPage(
               roomController: controller,
               palette: AppPalette.tunn,
-              netcheckProbe: _HangingNetcheckProbe(),
-              pingProbe: _HangingPingProbe(),
+              netcheckProbe: FakeNetcheckProbe.manual(),
+              pingProbe: FakePingProbe.manual(),
               maxConcurrentPings: 1,
             ),
           ),

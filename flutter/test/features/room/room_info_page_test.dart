@@ -1,74 +1,13 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/netcheck_result.dart';
-import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 
 import '../../support/room_doubles.dart';
-
-/// A netcheck held open until the test settles it.
-class _NetcheckProbe implements NetcheckProbe {
-  final relays = <String>[];
-  final calls = <Completer<NetcheckResult>>[];
-
-  @override
-  Future<NetcheckResult> run(String relay) {
-    relays.add(relay);
-    final completer = Completer<NetcheckResult>();
-    calls.add(completer);
-    return completer.future;
-  }
-}
-
-class _PingCall {
-  _PingCall(this.target, this.relay, this.user, this.keyPem, this.hostKey);
-
-  final String target;
-  final String relay;
-  final String user;
-  final String keyPem;
-  final String hostKey;
-  final completer = Completer<PingResult>();
-}
-
-/// A ping probe whose every call is held open until the test settles it, and
-/// which records the peak number of calls in flight at once.
-class _PingProbe implements PingProbe {
-  final calls = <_PingCall>[];
-  int inFlight = 0;
-  int maxInFlight = 0;
-
-  List<String> get targets => [for (final c in calls) c.target];
-
-  /// The latest call for [target].
-  _PingCall call(String target) => calls.lastWhere((c) => c.target == target);
-
-  @override
-  Future<PingResult> run({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) async {
-    final call = _PingCall(target, relay, user, keyPem, relayHostKey);
-    calls.add(call);
-    inFlight += 1;
-    if (inFlight > maxInFlight) maxInFlight = inFlight;
-    try {
-      return await call.completer.future;
-    } finally {
-      inFlight -= 1;
-    }
-  }
-}
 
 PingResult _result(String target, {double lanMs = 0.4, double relayMs = 41}) {
   return PingResult(
@@ -135,8 +74,8 @@ void main() {
 
   Widget page(
     RoomController controller, {
-    required _NetcheckProbe netcheck,
-    required _PingProbe ping,
+    required FakeNetcheckProbe netcheck,
+    required FakePingProbe ping,
     String relayHostKey = '',
   }) {
     return MaterialApp(
@@ -171,8 +110,8 @@ void main() {
       RoomNode(name: 'gpu', online: false),
       RoomNode(name: 'nas', online: true),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(
       page(
@@ -263,8 +202,8 @@ void main() {
       RoomNode(name: 'laptop', online: true),
       RoomNode(name: 'nas', online: true),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(
       page(
@@ -314,8 +253,8 @@ void main() {
     final controller = await readyController([
       for (final n in names) RoomNode(name: n, online: true),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
@@ -366,8 +305,8 @@ void main() {
         RoomNode(name: 'beta', online: true),
         RoomNode(name: 'gamma', online: true),
       ]);
-      final netcheck = _NetcheckProbe();
-      final ping = _PingProbe();
+      final netcheck = FakeNetcheckProbe.manual();
+      final ping = FakePingProbe.manual();
 
       await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
       await tester.pump();
@@ -433,8 +372,8 @@ void main() {
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
@@ -492,8 +431,8 @@ void main() {
       RoomNode(name: 'laptop', online: true),
       RoomNode(name: 'nas', online: true),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
@@ -540,8 +479,8 @@ void main() {
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
@@ -569,8 +508,8 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const []);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
     final card = find.byKey(const ValueKey('room-info-netcheck'));
     final warning = find.byKey(const ValueKey('room-info-netcheck-warning'));
     final notesToggle = find.byKey(
@@ -627,8 +566,8 @@ void main() {
   testWidgets('the netcheck card keeps one height from checking to the '
       'reading', (tester) async {
     final controller = await readyController(const []);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
     final card = find.byKey(const ValueKey('room-info-netcheck'));
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
@@ -660,8 +599,8 @@ void main() {
   testWidgets('the netcheck card draws its three rows at one height and one '
       'spacing', (tester) async {
     final controller = await readyController(const []);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
     final nat = find.byKey(const ValueKey('room-info-netcheck-row-nat'));
     final relay = find.byKey(const ValueKey('room-info-netcheck-row-relay'));
     final external = find.byKey(
@@ -719,8 +658,8 @@ void main() {
     'with per-leg STUN notes',
     (tester) async {
       final controller = await readyController(const []);
-      final netcheck = _NetcheckProbe();
-      final ping = _PingProbe();
+      final netcheck = FakeNetcheckProbe.manual();
+      final ping = FakePingProbe.manual();
       final card = find.byKey(const ValueKey('room-info-netcheck'));
       final reload = find.byKey(const ValueKey('room-info-netcheck-reload'));
       final warning = find.byKey(const ValueKey('room-info-netcheck-warning'));
@@ -825,8 +764,8 @@ void main() {
     'failures',
     (tester) async {
       final controller = await readyController(const []);
-      final netcheck = _NetcheckProbe();
-      final ping = _PingProbe();
+      final netcheck = FakeNetcheckProbe.manual();
+      final ping = FakePingProbe.manual();
       final card = find.byKey(const ValueKey('room-info-netcheck'));
       final reload = find.byKey(const ValueKey('room-info-netcheck-reload'));
       final warning = find.byKey(const ValueKey('room-info-netcheck-warning'));
@@ -906,8 +845,8 @@ void main() {
     final controller = await readyController(const [
       RoomNode(name: 'gpu', online: false),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
@@ -935,8 +874,8 @@ void main() {
     final controller = await readyController([
       for (final n in names) RoomNode(name: n, online: true),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
@@ -972,8 +911,8 @@ void main() {
       RoomNode(name: longName, online: true),
       RoomNode(name: 'nas', online: true),
     ]);
-    final netcheck = _NetcheckProbe();
-    final ping = _PingProbe();
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();

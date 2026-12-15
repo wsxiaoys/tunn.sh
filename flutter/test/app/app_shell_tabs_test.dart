@@ -8,8 +8,6 @@ import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
@@ -18,49 +16,30 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../features/push/push_controller_test.dart';
-import '../support/core_doubles.dart';
 import '../support/push_doubles.dart';
 import '../support/room_doubles.dart';
-import '../support/sftp_doubles.dart';
-import '../support/terminal_doubles.dart';
+import 'app_shell_test_support.dart';
 
 void main() {
-  Future<void> settle(WidgetTester tester) async {
-    for (var i = 0; i < 15; i++) {
-      await tester.pump(const Duration(milliseconds: 20));
-    }
-  }
+  Future<void> settle(WidgetTester tester) =>
+      settleAppShell(tester, frames: 15);
 
-  Future<Widget> buildShell({
+  Widget buildShell({
     required RoomController controller,
     required InboxRepository inboxRepo,
     RoomWatchSource? roomWatch,
     LiveActivityController? liveActivityController,
-  }) async {
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.noNetwork(),
-    );
-    addTearDown(workspace.dispose);
-    return MaterialApp(
-      home: AppShell(
-        roomController: controller,
-        terminalRepository: FakeTerminalRepository.noNetwork(),
-        workspaceController: workspace,
-        themeController: ThemeController(InMemoryThemePreferences()),
-        sftpRepository: NoNetworkSftpRepository(),
-        browserStorage: BrowserStorageRepository(MemoryKvStore()),
-        deps: AppShellDeps(
-          inboxRepository: inboxRepo,
-          roomWatch: roomWatch,
-          liveActivityController: liveActivityController,
-          clock: () => DateTime.utc(2026, 12, 5, 12),
-        ),
-      ),
-    );
-  }
+  }) => buildAppShell(
+    roomController: controller,
+    deps: AppShellDeps(
+      inboxRepository: inboxRepo,
+      roomWatch: roomWatch,
+      liveActivityController: liveActivityController,
+      clock: () => DateTime.utc(2026, 12, 5, 12),
+    ),
+  );
 
   testWidgets(
     'switches between Inbox, Room, and Browser tabs, shows exact badge count, and keeps a single watch stream alive',
@@ -111,7 +90,7 @@ void main() {
       );
 
       await tester.pumpWidget(
-        await buildShell(
+        buildShell(
           controller: controller,
           inboxRepo: inboxRepo,
           roomWatch: watchSource,
@@ -211,7 +190,7 @@ void main() {
       );
 
       await tester.pumpWidget(
-        await buildShell(controller: controller, inboxRepo: inboxRepo),
+        buildShell(controller: controller, inboxRepo: inboxRepo),
       );
       await settle(tester);
 
@@ -329,7 +308,7 @@ void main() {
       );
 
       await tester.pumpWidget(
-        await buildShell(controller: controller, inboxRepo: inboxRepo),
+        buildShell(controller: controller, inboxRepo: inboxRepo),
       );
       await settle(tester);
 
@@ -440,7 +419,7 @@ void main() {
       );
 
       await tester.pumpWidget(
-        await buildShell(controller: controller, inboxRepo: inboxRepo),
+        buildShell(controller: controller, inboxRepo: inboxRepo),
       );
       await settle(tester);
 
@@ -519,7 +498,7 @@ void main() {
       );
       await controllerB.init();
 
-      final appA = await buildShell(
+      final appA = buildShell(
         controller: controllerA,
         inboxRepo: inboxRepo,
       );
@@ -527,7 +506,7 @@ void main() {
       await settle(tester);
       expect(find.text('alpha-task'), findsOneWidget);
 
-      final appB = await buildShell(
+      final appB = buildShell(
         controller: controllerB,
         inboxRepo: inboxRepo,
       );
@@ -548,11 +527,6 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.noNetwork(),
-      );
-      addTearDown(workspace.dispose);
-
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         FakeRoomClient(
@@ -568,23 +542,15 @@ void main() {
         palette: AppPalette.tunn,
       );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: theme,
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: FakeTerminalRepository.noNetwork(),
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            deps: AppShellDeps(
-              inboxRepository: KvInboxRepository(MemoryKvStore()),
-            ),
-          ),
+      await mountAppShell(
+        tester,
+        roomController: controller,
+        theme: theme,
+        deps: AppShellDeps(
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
         ),
+        frames: 15,
       );
-      await settle(tester);
 
       final navBarFinder = find.byKey(const ValueKey('room-shell-nav-bar'));
       expect(navBarFinder, findsOneWidget);
@@ -635,7 +601,7 @@ void main() {
       addTearDown(controller.dispose);
 
       await tester.pumpWidget(
-        await buildShell(
+        buildShell(
           controller: controller,
           inboxRepo: KvInboxRepository(MemoryKvStore()),
         ),
@@ -875,7 +841,7 @@ void main() {
         addTearDown(liveActivityController.dispose);
 
         await tester.pumpWidget(
-          await buildShell(
+          buildShell(
             controller: seeded.controller,
             inboxRepo: seeded.inboxRepo,
             liveActivityController: liveActivityController,
@@ -989,24 +955,7 @@ void main() {
         FakeRoomClient(info: room),
       );
       addTearDown(controller.dispose);
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.noNetwork(),
-      );
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: FakeTerminalRepository.noNetwork(),
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          ),
-        ),
-      );
-      await settle(tester);
+      await mountAppShell(tester, roomController: controller, frames: 15);
 
       expect(find.text('clock-check'), findsOneWidget);
       expect(find.text('3h'), findsOneWidget);
