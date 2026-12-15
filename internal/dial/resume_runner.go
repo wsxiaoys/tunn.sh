@@ -15,7 +15,6 @@ import (
 // (mobile foreground wake / OS connectivity callbacks), normalising both
 // sources into roamEvents for r.handleRoamEvent.
 func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
-	r.pathCtrl.initFP(r.snapshotFP())
 	subscribe := r.cfg.Subscribe
 	if subscribe == nil {
 		subscribe = netmon.Subscribe
@@ -23,6 +22,13 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	changes, unsub := subscribe(ctx)
 	if unsub != nil {
 		defer unsub()
+	}
+	if fp := r.snapshotFP(); r.pathCtrl.initFP(fp) {
+		r.handleRoamEvent(ctx, cl, roamEvent{
+			source: roamSourceProbe,
+			fp:     fp,
+			at:     r.clockNow(),
+		})
 	}
 	probe := r.cfg.Probe
 	for {

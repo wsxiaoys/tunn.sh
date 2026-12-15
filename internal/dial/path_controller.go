@@ -93,14 +93,13 @@ type pathController struct {
 	lastHedgeAt    time.Time
 
 	// Roam & epoch deduplication state.
-	haveFP               bool
-	lastFP               string
-	roamEpoch            uint64
-	udpBoundEpoch        uint64
-	peerRelayProbedEpoch uint64
-	lastPathActionEpoch  uint64
-	lastPathActionValid  bool
-	lastProbeAt          time.Time
+	haveFP              bool
+	lastFP              string
+	roamEpoch           uint64
+	udpBoundEpoch       uint64
+	lastPathActionEpoch uint64
+	lastPathActionValid bool
+	lastProbeAt         time.Time
 
 	// Strategic cooldown ledger.
 	directCooldown    tierCooldown
@@ -110,14 +109,25 @@ type pathController struct {
 }
 
 // initFP seeds the baseline interface fingerprint once at startup so a
-// same-network Probe or ReasonWake is not misclassified as a roam.
-func (pc *pathController) initFP(fp string) {
+// same-network Probe or ReasonWake is not misclassified as a roam. If a
+// baseline was already seeded (e.g. before initUDP at cold start), it reports
+// whether fp differs from the seeded fingerprint.
+func (pc *pathController) initFP(fp string) bool {
 	pc.mu.Lock()
+	defer pc.mu.Unlock()
 	if !pc.haveFP {
 		pc.lastFP = fp
 		pc.haveFP = true
+		return false
 	}
+	return fp != pc.lastFP
+}
+
+func (pc *pathController) currentRoamEpoch() uint64 {
+	pc.mu.Lock()
+	ep := pc.roamEpoch
 	pc.mu.Unlock()
+	return ep
 }
 
 func (pc *pathController) syncUDPBoundEpoch() {
@@ -126,19 +136,27 @@ func (pc *pathController) syncUDPBoundEpoch() {
 	pc.mu.Unlock()
 }
 
+func (pc *pathController) advanceUDPBoundEpoch(epoch uint64) {
+	pc.mu.Lock()
+	if epoch > pc.udpBoundEpoch {
+		pc.udpBoundEpoch = epoch
+	}
+	pc.mu.Unlock()
+}
+
 func (pc *pathController) shouldProbeTempSocketForPeerRelay() (uint64, bool) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	if pc.tier == pathPeerRelay && pc.roamEpoch > pc.udpBoundEpoch && pc.roamEpoch > pc.peerRelayProbedEpoch {
+	if pc.tier == pathPeerRelay && pc.roamEpoch > pc.udpBoundEpoch {
 		return pc.roamEpoch, true
 	}
 	return 0, false
 }
 
-func (pc *pathController) markPeerRelayProbedEpoch(epoch uint64) {
+func (pc *pathController) releasePathAction(epoch uint64) {
 	pc.mu.Lock()
-	if epoch > pc.peerRelayProbedEpoch {
-		pc.peerRelayProbedEpoch = epoch
+	if pc.lastPathActionValid && pc.lastPathActionEpoch == epoch {
+		pc.lastPathActionValid = false
 	}
 	pc.mu.Unlock()
 }
@@ -231,6 +249,7 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 	defer pc.mu.Unlock()
 
 	now := ev.at
+	offline := ev.fp == ""
 	newEpoch := !pc.haveFP || ev.fp != pc.lastFP
 	var dec roamDecision
 	dec.newEpoch = newEpoch
@@ -256,6 +275,11 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 
 		pc.decayHedgeOnRoamLocked(now, cfg.upgradeCooldown)
 
+		if offline {
+			dec.rebindNeeded = true
+			return dec
+		}
+
 		dec.probeNow = true
 		pc.lastProbeAt = now
 
@@ -266,10 +290,10 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 		} else {
 			dec.rebindNeeded = true
 			remHold := pc.directHoldRemainingLocked(cfg.upgradeCooldown, now)
+			pc.lastPathActionEpoch = dec.epoch
+			pc.lastPathActionValid = true
 			if remHold <= 0 {
 				dec.kickUpgrade = true
-				pc.lastPathActionEpoch = dec.epoch
-				pc.lastPathActionValid = true
 			} else if remHold < prevHold {
 				dec.rearmHold = true
 			}
@@ -278,6 +302,9 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 	}
 
 	dec.epoch = pc.roamEpoch
+	if offline {
+		return dec
+	}
 	actionAlreadyDone := pc.lastPathActionValid && pc.lastPathActionEpoch == dec.epoch
 
 	if pc.lastProbeAt.IsZero() || now.Sub(pc.lastProbeAt) >= probeDebounceWindow {
@@ -309,9 +336,18 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 
 // recordMigrateResult updates migrateCooldown, epoch completion, and (on
 // success) lastDirectAt + udpBoundEpoch across success, rejection, and failure.
-func (pc *pathController) recordMigrateResult(epoch uint64, outcome pathOutcome, now time.Time, cd time.Duration) {
+// Port-hop attempts (isPortHop == true) never modify migrateCooldown,
+// lastDirectAt, or lastPathActionEpoch/Valid, and only advance udpBoundEpoch up
+// to bindEpoch on success.
+func (pc *pathController) recordMigrateResult(epoch, bindEpoch uint64, isPortHop bool, outcome pathOutcome, now time.Time, cd time.Duration) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+	if isPortHop {
+		if outcome == outcomeSuccess && bindEpoch > pc.udpBoundEpoch {
+			pc.udpBoundEpoch = bindEpoch
+		}
+		return
+	}
 	if epoch > 0 {
 		pc.lastPathActionEpoch = epoch
 		pc.lastPathActionValid = true
@@ -326,8 +362,8 @@ func (pc *pathController) recordMigrateResult(epoch uint64, outcome pathOutcome,
 			pc.migrateCooldown.until = time.Time{}
 		}
 		pc.lastDirectAt = now
-		if pc.roamEpoch > pc.udpBoundEpoch {
-			pc.udpBoundEpoch = pc.roamEpoch
+		if bindEpoch > pc.udpBoundEpoch {
+			pc.udpBoundEpoch = bindEpoch
 		}
 	case outcomeProbeFailed, outcomeRejected:
 		pc.migrateCooldown.failStreak++

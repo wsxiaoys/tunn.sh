@@ -492,6 +492,15 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			candRTT = w.rtt
 		}
 		w.rtt = candRTT
+		if w.tempRetired != nil && candTier == pathDirect {
+			var promoteConn *quic.Conn
+			if qp, isQP := w.rw.(*quicPipe); isQP {
+				promoteConn = qp.activeConn()
+			}
+			if promoteConn != nil && r.promoteRetiredDirectUDP(ctx, promoteConn, w.tempRetired, &r.waiter) {
+				r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
+			}
+		}
 		// The swap has landed, so the live path really is w.kind now: commit
 		// into pathController (clearing directDegraded when direct, updating
 		// tier/routeKind/lastDirectAt) and emit the route outside pc.mu.
@@ -565,13 +574,13 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		r.rebind(ctx)
 	}
 	if tier == pathPeerRelay {
-		if curEpoch, ok := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); ok {
+		if _, ok := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); ok {
 			// On pathPeerRelay the live session rides r.tr, so we must NOT rebind
-			// r.udpTransport in place. Instead, after a new roam epoch, run the
-			// probe over a freshly bound temporary UDP socket: if it produces a
-			// winner, retire the temporary bundle tied to that winner's QUIC conn
-			// lifetime; otherwise tear it down at once.
-			r.pathCtrl.markPeerRelayProbedEpoch(curEpoch)
+			// r.udpTransport in place. Instead, while roamEpoch > udpBoundEpoch,
+			// run the probe over a freshly bound temporary UDP socket: if it
+			// produces a winner, retire the temporary bundle tied to that
+			// winner's QUIC conn lifetime (and promote it into r.udpTransport on
+			// a successful direct swap); otherwise tear it down at once.
 			return r.probeUpgradeOnTempSocket(ctx, pctx, allowPeerRelay, acceptDirect)
 		}
 	}
@@ -667,6 +676,7 @@ func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRe
 	pr.no0RTT.Store(r.no0RTT.Load())
 	pr.noHairpin.Store(r.noHairpin.Load())
 
+	bindEpoch := r.pathCtrl.currentRoamEpoch()
 	if err := pr.initUDP(ctx, &pr.waiter); err != nil {
 		if !errors.Is(err, errUDPShutdown) {
 			r.dbg("upgrade: temp UDP bind failed (%v)", err)
@@ -722,18 +732,19 @@ func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRe
 	relayTr := pr.relayTr
 	genevePC := pr.genevePC
 	pc := pr.pc
+	udpClosed := pr.udpClosed
 	udpCancel := pr.udpCancel
 	pr.tr = nil
 	pr.relayTr = nil
 	pr.genevePC = nil
 	pr.pc = nil
+	pr.udpClosed = nil
 	pr.udpCancel = nil
 	pr.udpMu.Unlock()
 
-	if udpCancel != nil {
-		context.AfterFunc(qconn.Context(), udpCancel)
-	}
-	r.retireUDP(qconn, tr, relayTr, genevePC, pc)
+	ru := r.retireUDPBundle(qconn, tr, relayTr, genevePC, pc, udpClosed, udpCancel)
+	w.tempRetired = ru
+	w.tempBindEpoch = bindEpoch
 	return w, nil
 }
 

@@ -15,6 +15,7 @@ import (
 )
 
 func (r *runner) run(ctx context.Context) error {
+	r.pathCtrl.initFP(r.snapshotFP())
 	if err := r.initUDP(ctx, &r.waiter); err != nil {
 		// No local UDP socket: the relay is the only path.
 		_, rerr := r.race(ctx, peer{})

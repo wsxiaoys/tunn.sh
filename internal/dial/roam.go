@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 
+	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/resume"
 )
@@ -38,6 +39,14 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 		upgradeCooldown: r.upgradeCooldown(),
 	})
 
+	if dec.newEpoch {
+		if r.invalidateNAT64 != nil {
+			r.invalidateNAT64()
+		} else {
+			netiface.InvalidateNAT64()
+		}
+	}
+
 	if dec.retirePool {
 		// A roam can leave the cached relay pool connection half-open: an
 		// OpenChannel on it does not fail fast, it blocks to the relay setup
@@ -55,11 +64,15 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 		r.rebindNeeded.Store(true)
 	}
 	if dec.tryMigrate {
-		if r.tryActiveMigrateEpoch(ctx, dec.epoch) {
+		ok, contended := r.tryActiveMigrateEpoch(ctx, dec.epoch)
+		if ok {
 			if dec.probeNow {
 				cl.ProbeNow()
 			}
 			return
+		}
+		if contended {
+			r.pathCtrl.releasePathAction(dec.epoch)
 		}
 		r.rebindNeeded.Store(true)
 	}

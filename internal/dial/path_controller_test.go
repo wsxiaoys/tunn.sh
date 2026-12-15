@@ -82,7 +82,7 @@ func TestPathControllerMigrateFailureCooldownAccounting(t *testing.T) {
 	}
 
 	// Simulate an initial migrate probe timeout/failure before any roam epoch.
-	pc.recordMigrateResult(0, outcomeProbeFailed, t0, cfg.migrateCooldown)
+	pc.recordMigrateResult(0, 0, false, outcomeProbeFailed, t0, cfg.migrateCooldown)
 	if !pc.inActiveMigrateCooldown(t0.Add(100*time.Millisecond), cfg.migrateCooldown) {
 		t.Fatal("expected migrateCooldown active immediately after probe failure")
 	}
@@ -99,14 +99,14 @@ func TestPathControllerMigrateFailureCooldownAccounting(t *testing.T) {
 	}
 
 	// Success records lastDirectAt and activates migrate cooldown too.
-	pc.recordMigrateResult(1, outcomeSuccess, t0.Add(2*time.Second), cfg.migrateCooldown)
+	pc.recordMigrateResult(1, 1, false, outcomeSuccess, t0.Add(2*time.Second), cfg.migrateCooldown)
 	if !pc.inActiveMigrateCooldown(t0.Add(4*time.Second), cfg.migrateCooldown) {
 		t.Fatal("expected migrateCooldown active 2s after migrate success")
 	}
 
 	// Gate rejection escalates failure streak cooldown cleanly, and a genuine
 	// newEpoch overrides stale cooldown so the new network migrates immediately.
-	pc.recordMigrateResult(1, outcomeRejected, t0.Add(6*time.Second), cfg.migrateCooldown)
+	pc.recordMigrateResult(1, 1, false, outcomeRejected, t0.Add(6*time.Second), cfg.migrateCooldown)
 	if !pc.inActiveMigrateCooldown(t0.Add(9*time.Second), cfg.migrateCooldown) {
 		t.Fatal("expected migrateCooldown active after gate rejection")
 	}
@@ -261,7 +261,7 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 						at:     now,
 					}, cfg)
 					if dec.tryMigrate {
-						pc.recordMigrateResult(dec.epoch, outcomeSuccess, now, cfg.migrateCooldown)
+						pc.recordMigrateResult(dec.epoch, dec.epoch, false, outcomeSuccess, now, cfg.migrateCooldown)
 					}
 					// Confirm mu is unlocked when caller acts on dec.
 					_ = pc.currentTier()
@@ -281,7 +281,7 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 					pc.syncUDPBoundEpoch()
 				case 5:
 					if ep, ok := pc.shouldProbeTempSocketForPeerRelay(); ok {
-						pc.markPeerRelayProbedEpoch(ep)
+						pc.advanceUDPBoundEpoch(ep)
 					}
 					_, _ = pc.liveRouteState()
 					_ = pc.dwellRemaining(DefaultMinDwell, now)
