@@ -546,7 +546,7 @@ func (r *runner) trySwapDowngrade(ctx context.Context, cl *resume.Client, w *win
 			Kind: w.kind,
 			RTT:  rtt,
 		}, r.minDwell(), r.clockNow())
-	})
+	}, nil)
 	if swapErr != nil {
 		r.dbg("downgrade: %s swap failed/rejected (cand=%s vs direct=%s): %v", w.kind, candRTT, info.rtt, swapErr)
 		return false

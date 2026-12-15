@@ -153,7 +153,7 @@ func TestSwapTransportIfGate(t *testing.T) {
 	gotRTT, err := cl.SwapTransportIf(ctx, c1, func(rtt time.Duration) bool {
 		sawRTT = rtt
 		return false
-	})
+	}, nil)
 	if !errors.Is(err, ErrSwapRejected) {
 		t.Fatalf("SwapTransportIf(reject) err = %v, want ErrSwapRejected", err)
 	}
@@ -176,7 +176,7 @@ func TestSwapTransportIfGate(t *testing.T) {
 	go func() { _ = h.m.Serve(s2) }()
 	swapRTT, err := cl.SwapTransportIf(ctx, c2, func(rtt time.Duration) bool {
 		return rtt > 0
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("SwapTransportIf(accept): %v", err)
 	}
@@ -271,7 +271,7 @@ func TestSwapTransportOldCloseDuringHandshakeNoDetach(t *testing.T) {
 
 		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 		defer scancel()
-		if _, err := cl.SwapTransportIf(sctx, c2, nil); err != nil {
+		if _, err := cl.SwapTransportIf(sctx, c2, nil, nil); err != nil {
 			t.Fatalf("SwapTransportIf: %v", err)
 		}
 		if d := downs.Load(); d != 0 {
@@ -338,14 +338,22 @@ func TestSwapTransportOldCloseDuringHandshakeNoDetach(t *testing.T) {
 		})
 		defer cl.OnTransport(nil)
 
-		// Fake server peer on s2: read the client's REATTACH (at which point
-		// the client has frozen the old transport), kill c1 and wait for the
-		// deferred detach to be recorded, then close s2 to fail the swap.
+		// Fake server peer on s2: answer the pre-lock probeRTT PING with PONG,
+		// then read the client's REATTACH (at which point the client has frozen
+		// the old transport), kill c1 and wait for the deferred detach to be
+		// recorded, then close s2 to fail the swap.
 		c2, s2 := net.Pipe()
 		go func() {
 			defer s2.Close()
 			br := bufio.NewReader(s2)
 			if err := readMagic(br); err != nil {
+				return
+			}
+			typ, _, err := readFrame(br)
+			if err != nil || typ != framePing {
+				return
+			}
+			if err := writeFrame(s2, framePong, nil); err != nil {
 				return
 			}
 			if _, _, err := readFrame(br); err != nil {
@@ -362,7 +370,7 @@ func TestSwapTransportOldCloseDuringHandshakeNoDetach(t *testing.T) {
 		}()
 		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 		defer scancel()
-		if _, err = cl.SwapTransportIf(sctx, c2, nil); err == nil {
+		if _, err = cl.SwapTransportIf(sctx, c2, nil, nil); err == nil {
 			t.Fatal("SwapTransportIf unexpectedly succeeded after peer closed s2")
 		}
 		select {
@@ -455,7 +463,7 @@ func TestSwapTransportIfRejectedDoesNotFreezeOldTransport(t *testing.T) {
 		sctx, scancel := context.WithTimeout(h.ctx, 5*time.Second)
 		_, swapErr := h.cl.SwapTransportIf(sctx, slowC, func(rtt time.Duration) bool {
 			return false
-		})
+		}, nil)
 		scancel()
 
 		// Let a couple more frames flow after rejection so any stall is captured.
@@ -547,6 +555,409 @@ func TestSwapTransportBackToBackBeforeDrainNoDeadlock(t *testing.T) {
 		}
 		if got := string(readN(t, h.sc, len(msg))); got != msg {
 			t.Fatalf("server read = %q, want %q", got, msg)
+		}
+
+		h.close()
+	})
+}
+
+// noDeadlineConn wraps a net.Conn and makes SetDeadline / SetReadDeadline /
+// SetWriteDeadline no-ops, modeling transports like Windows os.Pipe where
+// closing the conn (via the cancel watcher) is the only way to abort blocked I/O.
+type noDeadlineConn struct {
+	net.Conn
+}
+
+func (c *noDeadlineConn) SetDeadline(time.Time) error      { return nil }
+func (c *noDeadlineConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *noDeadlineConn) SetWriteDeadline(time.Time) error { return nil }
+
+// TestSwapTransportRapidConcurrentGenerations (B8) proves that serveTransport
+// uses swapConn.gen (not c.s.genOf()) across rapid/back-to-back swaps so an
+// older superseded transport closing never detaches a newer generation, and
+// bidirectional streaming delivers every byte exactly once with zero down events.
+func TestSwapTransportRapidConcurrentGenerations(t *testing.T) {
+	t.Parallel()
+	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	cc := cl.Conn()
+
+	var downs atomic.Int32
+	cl.OnTransport(func(up bool) {
+		if !up {
+			downs.Add(1)
+		}
+	})
+	defer cl.OnTransport(nil)
+
+	cData := pattern(100, 200000)
+	sData := pattern(200, 200000)
+	gotC := make(chan []byte, 1)
+	gotS := make(chan []byte, 1)
+	go func() { x, _ := readNErr(sc, len(cData)); gotC <- x }()
+	go func() { x, _ := readNErr(cc, len(sData)); gotS <- x }()
+
+	var writeWG sync.WaitGroup
+	writeWG.Add(2)
+	go func() { defer writeWG.Done(); _, _ = cc.Write(cData) }()
+	go func() { defer writeWG.Done(); _, _ = sc.Write(sData) }()
+
+	// Fire 8 concurrent swaps to stress swapConn.gen handoff vs serveTransport.
+	var swapWG sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		swapWG.Add(1)
+		go func() {
+			defer swapWG.Done()
+			c, s := net.Pipe()
+			go func() { _ = h.m.Serve(s) }()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := cl.SwapTransport(ctx, c); err != nil {
+				t.Errorf("SwapTransport: %v", err)
+			}
+		}()
+	}
+	swapWG.Wait()
+	writeWG.Wait()
+
+	select {
+	case x := <-gotC:
+		if !bytes.Equal(x, cData) {
+			t.Fatal("client->server bytes corrupted across rapid concurrent swaps")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out reading client->server bytes")
+	}
+	select {
+	case x := <-gotS:
+		if !bytes.Equal(x, sData) {
+			t.Fatal("server->client bytes corrupted across rapid concurrent swaps")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out reading server->client bytes")
+	}
+	if d := downs.Load(); d != 0 {
+		t.Fatalf("observed %d OnTransport(false) events during rapid swaps, want 0", d)
+	}
+	if !cl.Connected() {
+		t.Fatal("client detached after rapid swaps")
+	}
+}
+
+// TestSwapTransportCtxCancelDuringProbeAndReattach (B9) proves that cancelling
+// ctx during either pre-lock probeRTT or locked reattachLockedHook aborts
+// promptly and closes newTr even on a transport without deadline support,
+// leaving the live session unfrozen and healthy.
+func TestSwapTransportCtxCancelDuringProbeAndReattach(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancel-during-probeRTT", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			c1, s1 := net.Pipe()
+			h.track(c1)
+			h.serve(s1)
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.HandshakeTimeout = 10 * time.Second
+			cfg.ProbeTimeout = 5 * time.Second
+			h.start(oneShotDial(c1), cfg)
+			h.confirmOpen()
+
+			// Peer reads the PING and then stalls forever without replying.
+			c2Raw, s2 := net.Pipe()
+			c2Closed := make(chan struct{})
+			c2 := &noDeadlineConn{Conn: &closeNotifyConn{Conn: c2Raw, closed: c2Closed}}
+			h.track(c2Raw, s2)
+			pingRead := make(chan struct{})
+			go func() {
+				br := bufio.NewReader(s2)
+				if err := readMagic(br); err != nil {
+					return
+				}
+				if _, _, err := readFrame(br); err != nil {
+					return
+				}
+				close(pingRead)
+				<-h.ctx.Done()
+			}()
+
+			sctx, scancel := context.WithCancel(h.ctx)
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := h.cl.SwapTransportIf(sctx, c2, nil, nil)
+				errCh <- err
+			}()
+
+			<-pingRead
+			scancel()
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("SwapTransportIf err = %v, want context.Canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("SwapTransportIf did not unblock on ctx cancel during probeRTT")
+			}
+			select {
+			case <-c2Closed:
+			case <-time.After(time.Second):
+				t.Fatal("newTr was not closed on ctx cancel during probeRTT")
+			}
+
+			// Live session must remain healthy and unfrozen.
+			if _, err := h.cl.Conn().Write([]byte("alive1")); err != nil {
+				t.Fatalf("write after cancelled probe: %v", err)
+			}
+			if got := string(readN(t, h.sc, 6)); got != "alive1" {
+				t.Fatalf("read = %q, want alive1", got)
+			}
+			h.close()
+		})
+	})
+
+	t.Run("cancel-during-reattach", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			c1, s1 := net.Pipe()
+			h.track(c1)
+			h.serve(s1)
+			cfg := ClientDefaults()
+			cfg.PingInterval = time.Hour
+			cfg.DeadTimeout = time.Hour
+			cfg.HandshakeTimeout = 10 * time.Second
+			h.start(oneShotDial(c1), cfg)
+			h.confirmOpen()
+
+			// Peer answers PING with PONG, reads REATTACH, then stalls forever.
+			c2Raw, s2 := net.Pipe()
+			c2Closed := make(chan struct{})
+			c2 := &noDeadlineConn{Conn: &closeNotifyConn{Conn: c2Raw, closed: c2Closed}}
+			h.track(c2Raw, s2)
+			reattachRead := make(chan struct{})
+			go func() {
+				br := bufio.NewReader(s2)
+				if err := readMagic(br); err != nil {
+					return
+				}
+				typ, _, err := readFrame(br)
+				if err != nil || typ != framePing {
+					return
+				}
+				if err := writeFrame(s2, framePong, nil); err != nil {
+					return
+				}
+				if _, _, err := readFrame(br); err != nil {
+					return
+				}
+				close(reattachRead)
+				<-h.ctx.Done()
+			}()
+
+			sctx, scancel := context.WithCancel(h.ctx)
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := h.cl.SwapTransportIf(sctx, c2, nil, nil)
+				errCh <- err
+			}()
+
+			<-reattachRead
+			scancel()
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("SwapTransportIf err = %v, want context.Canceled", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("SwapTransportIf did not unblock on ctx cancel during reattach")
+			}
+			select {
+			case <-c2Closed:
+			case <-time.After(time.Second):
+				t.Fatal("newTr was not closed on ctx cancel during reattach")
+			}
+
+			// Live session must be unfrozen and still pass bytes.
+			if _, err := h.cl.Conn().Write([]byte("alive2")); err != nil {
+				t.Fatalf("write after cancelled reattach: %v", err)
+			}
+			if got := string(readN(t, h.sc, 6)); got != "alive2" {
+				t.Fatalf("read = %q, want alive2", got)
+			}
+			h.close()
+		})
+	})
+}
+
+// TestFreezePreservesLastRecvAndHeartbeatSkipsFrozen (B9) proves that freezing
+// a session does not overwrite s.lastRecv (even if a DATA frame arrives and
+// parks while frozen), and that heartbeat skips DeadTimeout while frozen.
+func TestFreezePreservesLastRecvAndHeartbeatSkipsFrozen(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+		c1, s1 := net.Pipe()
+		h.track(c1)
+		h.serve(s1)
+
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = 5 * time.Second
+		h.start(oneShotDial(c1), cfg)
+		h.confirmOpen()
+
+		h.cl.s.mu.Lock()
+		gen := h.cl.s.gen
+		lastRecvBefore := h.cl.s.lastRecv
+		recvSeqBefore := h.cl.s.recvSeq
+		h.cl.s.mu.Unlock()
+
+		// Advance past DeadTimeout so a non-frozen heartbeat would sever.
+		time.Sleep(cfg.DeadTimeout + time.Second)
+
+		if !h.cl.s.freeze(gen) {
+			t.Fatal("freeze returned false")
+		}
+		if got := h.cl.s.lastRecvTime(); !got.Equal(lastRecvBefore) {
+			t.Fatalf("freeze mutated lastRecv: got %v, want %v", got, lastRecvBefore)
+		}
+		if h.cl.s.receivedSince(lastRecvBefore, recvSeqBefore) {
+			t.Fatal("receivedSince reported true after freeze with no frame received")
+		}
+
+		// Send a DATA frame from server while frozen so readLoop parks in
+		// parkLocked due to s.frozen (not backpressure); lastRecv must stay unchanged.
+		if _, err := h.sc.Write([]byte("parked")); err != nil {
+			t.Fatalf("server write while frozen: %v", err)
+		}
+		synctest.Wait()
+		if got := h.cl.s.lastRecvTime(); !got.Equal(lastRecvBefore) {
+			t.Fatalf("parkLocked while frozen mutated lastRecv: got %v, want %v", got, lastRecvBefore)
+		}
+
+		// Heartbeat while frozen past DeadTimeout must NOT sever the transport.
+		if !h.cl.heartbeat(c1, gen) {
+			t.Fatal("heartbeat returned false while frozen")
+		}
+		if !h.cl.Connected() {
+			t.Fatal("heartbeat severed frozen transport")
+		}
+
+		// Unfreeze and confirm the parked DATA frame is delivered cleanly.
+		h.cl.s.unfreeze()
+		if got := string(readN(t, h.cl.Conn(), len("parked"))); got != "parked" {
+			t.Fatalf("read after unfreeze = %q, want parked", got)
+		}
+		h.close()
+	})
+}
+
+// TestSwapTransportIfBeforeAttach (B10 prep) proves SwapTransportIf invokes
+// beforeAttach while swapMu is held and strictly before OnTransport(true), and
+// never invokes it when accept rejects or reattach fails.
+func TestSwapTransportIfBeforeAttach(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+		c1, s1 := net.Pipe()
+		h.track(c1)
+		h.serve(s1)
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		h.start(oneShotDial(c1), cfg)
+		h.confirmOpen()
+
+		var (
+			mu     sync.Mutex
+			events []string
+		)
+		h.cl.OnTransport(func(up bool) {
+			mu.Lock()
+			if up {
+				events = append(events, "onTransport:true")
+			} else {
+				events = append(events, "onTransport:false")
+			}
+			mu.Unlock()
+		})
+		defer h.cl.OnTransport(nil)
+
+		// Clear the initial synchronous OnTransport(true) registration event.
+		mu.Lock()
+		events = nil
+		mu.Unlock()
+
+		// 1. Rejected by accept: beforeAttach must NOT be called.
+		cRej, sRej := net.Pipe()
+		h.track(cRej)
+		h.serve(sRej)
+		var rejHookCalled atomic.Bool
+		_, err := h.cl.SwapTransportIf(h.ctx, cRej, func(time.Duration) bool { return false }, func() {
+			rejHookCalled.Store(true)
+		})
+		if !errors.Is(err, ErrSwapRejected) {
+			t.Fatalf("reject swap err = %v, want ErrSwapRejected", err)
+		}
+		if rejHookCalled.Load() {
+			t.Fatal("beforeAttach was called when accept rejected")
+		}
+
+		// 2. Reattach fails after probeRTT: beforeAttach must NOT be called.
+		cFail, sFail := net.Pipe()
+		h.track(cFail, sFail)
+		go func() {
+			defer sFail.Close()
+			br := bufio.NewReader(sFail)
+			if err := readMagic(br); err != nil {
+				return
+			}
+			if typ, _, err := readFrame(br); err != nil || typ != framePing {
+				return
+			}
+			_ = writeFrame(sFail, framePong, nil)
+			_, _, _ = readFrame(br) // read REATTACH then close without OK
+		}()
+		var failHookCalled atomic.Bool
+		if _, err := h.cl.SwapTransportIf(h.ctx, cFail, nil, func() {
+			failHookCalled.Store(true)
+		}); err == nil {
+			t.Fatal("expected reattach failure")
+		}
+		if failHookCalled.Load() {
+			t.Fatal("beforeAttach was called when reattach failed")
+		}
+
+		// 3. Accepted swap: beforeAttach runs with swapMu held and strictly
+		// before OnTransport(true).
+		cOK, sOK := net.Pipe()
+		h.track(cOK)
+		h.serve(sOK)
+		var swapMuHeld atomic.Bool
+		if _, err := h.cl.SwapTransportIf(h.ctx, cOK, nil, func() {
+			if h.cl.swapMu.TryLock() {
+				h.cl.swapMu.Unlock()
+			} else {
+				swapMuHeld.Store(true)
+			}
+			mu.Lock()
+			events = append(events, "beforeAttach")
+			mu.Unlock()
+		}); err != nil {
+			t.Fatalf("SwapTransportIf(accept): %v", err)
+		}
+		if !swapMuHeld.Load() {
+			t.Fatal("swapMu was not held during beforeAttach")
+		}
+		mu.Lock()
+		got := append([]string(nil), events...)
+		mu.Unlock()
+		if len(got) != 2 || got[0] != "beforeAttach" || got[1] != "onTransport:true" {
+			t.Fatalf("event order = %v, want [beforeAttach onTransport:true]", got)
 		}
 
 		h.close()

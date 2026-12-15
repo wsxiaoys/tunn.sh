@@ -473,7 +473,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				RTT:     reattachRTT,
 				LossDeg: hasLoss,
 			}, curRTT, ok, r.minDwell(), r.clockNow())
-		})
+		}, nil)
 		if errors.Is(swapErr, resume.ErrSwapRejected) {
 			if isDeg && candTier == pathDirect {
 				r.dbg("upgrade: rejected %s recovery (cand=%s vs current=%s)", w.kind, candRTT, curRTT)

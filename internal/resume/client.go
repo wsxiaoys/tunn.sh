@@ -1,6 +1,7 @@
 package resume
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
@@ -148,6 +149,8 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		var (
 			tr     net.Conn
+			preBr  *bufio.Reader
+			preRTT time.Duration
 			commit func()
 			derr   error
 		)
@@ -163,7 +166,7 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		select {
 		case hr := <-c.hedgedCh:
-			tr, commit = hr.tr, hr.commit
+			tr, preBr, preRTT, commit = hr.tr, hr.br, hr.probeRTT, hr.commit
 		default:
 			tr, derr = c.dial()
 		}
@@ -176,13 +179,15 @@ func (c *Client) Run(ctx context.Context) error {
 				})
 			}
 			c.swapMu.Lock()
-			br, openStart, rtt, herr := c.handshake(tr, commit == nil, commit)
+			br, gen, openStart, rtt, herr := c.handshake(ctx, tr, preBr, preRTT, commit == nil, commit)
+			if herr == nil {
+				c.drainHedged()
+			}
 			c.swapMu.Unlock()
 			if herr == nil {
 				if commit != nil && c.cfg.OnRTT != nil && openStart.IsZero() {
 					c.cfg.OnRTT(rtt)
 				}
-				c.drainHedged()
 				if reattaching {
 					attempt = 0
 					graceStart = time.Time{}
@@ -190,7 +195,7 @@ func (c *Client) Run(ctx context.Context) error {
 					emitReconnect(ReconnectState{})
 				}
 				c.readyOnce.Do(func() { close(c.ready) })
-				openConfirmed, openErr := c.serveTransport(tr, br, openStart)
+				openConfirmed, openErr := c.serveTransport(tr, br, gen, openStart)
 				if c.s.isClosed() {
 					return c.s.closeErrOf()
 				}
