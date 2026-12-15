@@ -1068,7 +1068,7 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 // stunRunnerOn wires a runner's STUN client onto a natlab endpoint, so
-// gatherStun runs stun.DetectSymmetric over the virtual WAN.
+// gatherStun runs stun.DetectNAT over the virtual WAN.
 func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) *runner {
 	t.Helper()
 	closed := make(chan struct{})

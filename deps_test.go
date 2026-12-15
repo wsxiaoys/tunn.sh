@@ -75,10 +75,13 @@ func TestClientDeps(t *testing.T) {
 		"tunn.sh/internal/store",
 		"tunn.sh/internal/server",
 		"tunn.sh/internal/edgehttp",
+		"tunn.sh/internal/interedge",
+		"tunn.sh/internal/metrics",
 		"tunn.sh/internal/tui",
 		"tunn.sh/internal/pair",
 		"tunn.sh/internal/push",
 		"github.com/redis/go-redis",
+		"github.com/prometheus/client_golang",
 	}
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, b := range bad {
@@ -120,6 +123,8 @@ func TestLibtunnDeps(t *testing.T) {
 		"tunn.sh/internal/store",
 		"tunn.sh/internal/server",
 		"tunn.sh/internal/edgehttp",
+		"tunn.sh/internal/interedge",
+		"tunn.sh/internal/metrics",
 		"tunn.sh/internal/tui",
 		"tunn.sh/internal/pair",
 		"tunn.sh/internal/push",
@@ -129,6 +134,7 @@ func TestLibtunnDeps(t *testing.T) {
 		"tunn.sh/internal/skill",
 		"tunn.sh/internal/clientsync",
 		"github.com/redis/go-redis",
+		"github.com/prometheus/client_golang",
 		"charm.land/",
 		"github.com/charmbracelet/",
 		"github.com/coder/websocket",
@@ -163,12 +169,12 @@ func TestDialDeps(t *testing.T) {
 	}
 }
 
-// buildinfo, relayproto, resume, diag, usersvc, and naming are dependency-free
-// (standard library only). netmon is stdlib-only except for the one OS-specific
-// job it does (see modAllowed below), and additionally uses netiface (stdlib-only
-// on Unix, golang.org/x/sys/windows on Windows for IP Helper route lookup).
-// proto is stdlib-only except for the sealed room-agent snapshot (see
-// modAllowed below).
+// buildinfo, relayproto, resume, diag, usersvc, naming, env, skill, and
+// redisretry are dependency-free (standard library only). netmon is stdlib-only
+// except for the one OS-specific job it does (see modAllowed below), and
+// additionally uses netiface (stdlib-only on Unix, golang.org/x/sys/windows on
+// Windows for IP Helper route lookup). proto is stdlib-only except for the
+// sealed room-agent snapshot (see modAllowed below).
 func TestProtoStdlibOnly(t *testing.T) {
 	t.Parallel()
 	pkgs := []string{
@@ -180,6 +186,9 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"./internal/netmon",
 		"./internal/usersvc",
 		"./internal/naming",
+		"./internal/env",
+		"./internal/skill",
+		"./internal/redisretry",
 	}
 	allowed := []string{
 		"tunn.sh/internal/buildinfo",
@@ -191,6 +200,9 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"tunn.sh/internal/netiface",
 		"tunn.sh/internal/usersvc",
 		"tunn.sh/internal/naming",
+		"tunn.sh/internal/env",
+		"tunn.sh/internal/skill",
+		"tunn.sh/internal/redisretry",
 	}
 	// netmon is the one package in this set whose job is OS-specific: it waits
 	// on a route socket (AF_NETLINK on Linux, PF_ROUTE on Darwin), which the
@@ -226,9 +238,10 @@ func TestProtoStdlibOnly(t *testing.T) {
 	}
 }
 
-// Server-side subsystems keep clean layering: internal/push does not depend on
-// mesh, server, edgehttp, TUI, node, muxer, or dial; internal/mesh does not
-// depend on server, edgehttp, TUI, node, muxer, or dial.
+// Server-side subsystems keep clean layering: lower layers (store, interedge,
+// push, mesh) do not pull in higher server/presentation layers or client-side
+// packages (node, muxer, dial), and edgehttp/tui stay decoupled from server
+// and from each other.
 func TestServerBoundaryDeps(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -236,11 +249,41 @@ func TestServerBoundaryDeps(t *testing.T) {
 		bad []string
 	}{
 		{
+			pkg: "./internal/store",
+			bad: []string{
+				"tunn.sh/internal/server",
+				"tunn.sh/internal/mesh",
+				"tunn.sh/internal/edgehttp",
+				"tunn.sh/internal/interedge",
+				"tunn.sh/internal/tui",
+				"tunn.sh/internal/push",
+				"tunn.sh/internal/node",
+				"tunn.sh/internal/muxer",
+				"tunn.sh/internal/dial",
+			},
+		},
+		{
+			pkg: "./internal/interedge",
+			bad: []string{
+				"tunn.sh/internal/server",
+				"tunn.sh/internal/mesh",
+				"tunn.sh/internal/store",
+				"tunn.sh/internal/edgehttp",
+				"tunn.sh/internal/tui",
+				"tunn.sh/internal/push",
+				"tunn.sh/internal/node",
+				"tunn.sh/internal/muxer",
+				"tunn.sh/internal/dial",
+				"github.com/redis/go-redis",
+			},
+		},
+		{
 			pkg: "./internal/push",
 			bad: []string{
 				"tunn.sh/internal/mesh",
 				"tunn.sh/internal/server",
 				"tunn.sh/internal/edgehttp",
+				"tunn.sh/internal/interedge",
 				"tunn.sh/internal/tui",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
@@ -253,6 +296,26 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/server",
 				"tunn.sh/internal/edgehttp",
 				"tunn.sh/internal/tui",
+				"tunn.sh/internal/node",
+				"tunn.sh/internal/muxer",
+				"tunn.sh/internal/dial",
+			},
+		},
+		{
+			pkg: "./internal/edgehttp",
+			bad: []string{
+				"tunn.sh/internal/server",
+				"tunn.sh/internal/tui",
+				"tunn.sh/internal/node",
+				"tunn.sh/internal/muxer",
+				"tunn.sh/internal/dial",
+			},
+		},
+		{
+			pkg: "./internal/tui",
+			bad: []string{
+				"tunn.sh/internal/server",
+				"tunn.sh/internal/edgehttp",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
 				"tunn.sh/internal/dial",
@@ -281,10 +344,13 @@ func TestWindowsClientDeps(t *testing.T) {
 		"tunn.sh/internal/store",
 		"tunn.sh/internal/server",
 		"tunn.sh/internal/edgehttp",
+		"tunn.sh/internal/interedge",
+		"tunn.sh/internal/metrics",
 		"tunn.sh/internal/tui",
 		"tunn.sh/internal/pair",
 		"tunn.sh/internal/push",
 		"github.com/redis/go-redis",
+		"github.com/prometheus/client_golang",
 		"charm.land/",
 		"github.com/charmbracelet/",
 		"testing",

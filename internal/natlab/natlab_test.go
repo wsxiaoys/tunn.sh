@@ -78,8 +78,7 @@ func TestDetectNATSymmetric(t *testing.T) {
 // TestDetectNATSplitExit models a dev machine behind a rule-based split-tunnel
 // VPN where one STUN server exits DIRECT and the other exits via a PROXY with a
 // different public IP. The classifier must report split-exit (not symmetric)
-// and DetectSymmetric must report symmetric == false so the srflx candidate is
-// retained.
+// and retain the direct primary srflx mapping.
 func TestDetectNATSplitExit(t *testing.T) {
 	t.Parallel()
 	w := natlab.New(1)
@@ -107,16 +106,6 @@ func TestDetectNATSplitExit(t *testing.T) {
 	}
 	if !res.Mapped2.IsValid() || res.Mapped2.Addr() == res.Mapped.Addr() {
 		t.Fatalf("mapped2 = %v, want a distinct proxy external IP from %v", res.Mapped2, res.Mapped)
-	}
-	mapped, symmetric, err := stun.DetectSymmetric(ctx, ep, legs)
-	if err != nil {
-		t.Fatalf("DetectSymmetric: %v", err)
-	}
-	if symmetric {
-		t.Fatalf("DetectSymmetric reported symmetric=true for split-exit (mapped=%v)", mapped)
-	}
-	if mapped != ep.PublicAddr() {
-		t.Fatalf("DetectSymmetric mapped = %v, want %v", mapped, ep.PublicAddr())
 	}
 }
 
