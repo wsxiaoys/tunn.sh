@@ -241,3 +241,63 @@ func TestBinderBindCancelStopsBackgroundRetry(t *testing.T) {
 		t.Fatalf("BindAnswer retries continued after cancelBind: before=%d after=%d", afterCancel, got)
 	}
 }
+
+func TestBinderWaitAckRefreshesChallengeAfterRejection(t *testing.T) {
+	t.Parallel()
+	const vni = uint32(0x646464)
+	const tok = "0123456789abcdef0123456789abcdef"
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9002}
+	var nonce1, nonce2 [proto.GeneveNonceLen]byte
+	for i := range nonce1 {
+		nonce1[i] = byte(i + 1)
+		nonce2[i] = byte(i + 101)
+	}
+
+	var (
+		binder   *Binder
+		reqCount atomic.Int32
+		closedCh = make(chan struct{})
+	)
+	defer close(closedCh)
+
+	writeTo := func(p []byte, _ net.Addr) (int, error) {
+		et, gotVNI, ok := proto.ParseGeneveHeader(p)
+		if !ok || et != proto.GeneveProtoControl || gotVNI != vni {
+			return len(p), nil
+		}
+		payload := p[proto.GeneveHeaderLen:]
+		switch payload[0] {
+		case proto.GeneveBindReq:
+			n := reqCount.Add(1)
+			nonce := nonce1
+			if n >= 2 {
+				nonce = nonce2
+			}
+			chal := proto.EncodeGeneveBindChallenge(vni, nonce)
+			go binder.HandleControl(vni, relayAddr, chal[proto.GeneveHeaderLen:])
+		case proto.GeneveBindAnswer:
+			gotNonce, ok := proto.DecodeGeneveBindAnswer(payload)
+			if !ok {
+				return len(p), nil
+			}
+			// Simulate R consuming and rejecting nonce1 (e.g. stale dataSeq
+			// during roam), then accepting the refreshed nonce2.
+			if gotNonce == nonce2 {
+				ack := proto.EncodeGeneveBindAck(vni)
+				go binder.HandleControl(vni, relayAddr, ack[proto.GeneveHeaderLen:])
+			}
+		}
+		return len(p), nil
+	}
+
+	binder = NewBinder(writeTo, closedCh)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := binder.Bind(ctx, relayAddr, vni, tok, true); err != nil {
+		t.Fatalf("Bind(waitAck=true) did not recover after rejected challenge: %v", err)
+	}
+	if got := reqCount.Load(); got < 2 {
+		t.Fatalf("reqCount = %d; want >= 2 (Phase 2 must refresh BindReq)", got)
+	}
+}
