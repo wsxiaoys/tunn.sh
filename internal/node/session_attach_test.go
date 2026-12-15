@@ -2,7 +2,6 @@ package node
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -161,7 +160,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 			switchCh := make(chan string, 1)
 			s := &session{
 				srv:            &innerServer{shell: "tuios attach work"},
-				ch:             discardSSHChannel{},
+				ch:             &fakeSSHChannel{},
 				cmd:            cmd,
 				done:           make(chan struct{}),
 				attachSwitch:   switchCh,
@@ -204,7 +203,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 		switchCh := make(chan string, 1)
 		s := &session{
 			srv:            &innerServer{shell: "tuios attach work"},
-			ch:             discardSSHChannel{},
+			ch:             &fakeSSHChannel{},
 			cmd:            cmd,
 			done:           make(chan struct{}),
 			attachSwitch:   switchCh,
@@ -234,7 +233,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 		cmd, exited := startAttachHelperChild(t)
 		s := &session{
 			srv:  &innerServer{shell: "tuios attach work"},
-			ch:   discardSSHChannel{},
+			ch:   &fakeSSHChannel{},
 			cmd:  cmd,
 			done: make(chan struct{}),
 		}
@@ -258,7 +257,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 		var s *session
 		s = &session{
 			srv:          &innerServer{shell: "tuios attach work"},
-			ch:           discardSSHChannel{},
+			ch:           &fakeSSHChannel{},
 			done:         make(chan struct{}),
 			attachSwitch: switchCh,
 			attachRetarget: stubAttachRetargeter{fn: func(context.Context, muxer.Query) string {
@@ -287,7 +286,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 		switchCh <- "tuios -s work pane-view -w win-next"
 		s := &session{
 			srv:            &innerServer{shell: "tuios attach work"},
-			ch:             discardSSHChannel{},
+			ch:             &fakeSSHChannel{},
 			done:           make(chan struct{}),
 			attachSwitch:   switchCh,
 			attachRetarget: tuiosRetargeter(t),
@@ -299,65 +298,6 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 			t.Fatal("child process did not exit after recordCmd observed queued attachSwitch")
 		}
 	})
-}
-
-// recordingSSHChannel is an ssh.Channel stub that records writes and delivers
-// scripted input from inCh on Read until closed, for testing runAttach on a
-// real PTY without a full SSH transport.
-type recordingSSHChannel struct {
-	mu      sync.Mutex
-	buf     bytes.Buffer
-	inCh    chan []byte
-	closed  chan struct{}
-	once    sync.Once
-	wroteCh chan struct{}
-}
-
-func newRecordingSSHChannel() *recordingSSHChannel {
-	return &recordingSSHChannel{
-		inCh:    make(chan []byte, 4),
-		closed:  make(chan struct{}),
-		wroteCh: make(chan struct{}, 1),
-	}
-}
-
-func (c *recordingSSHChannel) feedInput(s string) {
-	c.inCh <- []byte(s)
-}
-
-func (c *recordingSSHChannel) Read(p []byte) (int, error) {
-	select {
-	case data := <-c.inCh:
-		return copy(p, data), nil
-	case <-c.closed:
-		return 0, io.EOF
-	}
-}
-
-func (c *recordingSSHChannel) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	n, err := c.buf.Write(p)
-	c.mu.Unlock()
-	select {
-	case c.wroteCh <- struct{}{}:
-	default:
-	}
-	return n, err
-}
-
-func (c *recordingSSHChannel) Close() error {
-	c.once.Do(func() { close(c.closed) })
-	return nil
-}
-
-func (c *recordingSSHChannel) CloseWrite() error                              { return nil }
-func (c *recordingSSHChannel) SendRequest(string, bool, []byte) (bool, error) { return true, nil }
-func (c *recordingSSHChannel) Stderr() io.ReadWriter                          { return discardRW{} }
-
-func (c *recordingSSHChannel) output() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.String()
 }
 
 // TestSessionRunAttachRestartsOnSelect exercises the full runShellAttach ->
@@ -392,7 +332,7 @@ func TestSessionRunAttachRestartsOnSelect(t *testing.T) {
 		return nil, nil
 	})
 
-	ch := newRecordingSSHChannel()
+	ch := newFakeSSHChannel()
 	shellCmd := fakeTuios + " attach"
 	s := &session{
 		srv:  &innerServer{shell: shellCmd},
@@ -549,7 +489,7 @@ func TestSessionTabActionSkipsNoOpAttachRestart(t *testing.T) {
 			switchCh := make(chan string, 1)
 			s := &session{
 				srv:            &innerServer{shell: "tuios attach work"},
-				ch:             discardSSHChannel{},
+				ch:             &fakeSSHChannel{},
 				cmd:            cmd,
 				done:           make(chan struct{}),
 				attachSwitch:   switchCh,
@@ -588,7 +528,7 @@ func TestSessionTabActionSkipsNoOpAttachRestart(t *testing.T) {
 		switchCh <- "tuios -s work pane-view -w win-2"
 		s := &session{
 			srv:            &innerServer{shell: "tuios attach work"},
-			ch:             discardSSHChannel{},
+			ch:             &fakeSSHChannel{},
 			done:           make(chan struct{}),
 			attachSwitch:   switchCh,
 			attachRetarget: tuiosRetargeter(t),

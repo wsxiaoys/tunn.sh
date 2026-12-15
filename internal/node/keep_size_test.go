@@ -1,15 +1,11 @@
 package node
 
 import (
-	"context"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/muxer"
 )
 
 func TestParseKeepSize(t *testing.T) {
@@ -126,58 +122,11 @@ func TestSessionKeepSizeEnvHandling(t *testing.T) {
 	})
 }
 
-type keepSizeFakeStream struct {
-	*fakeProtoStream
-	sMu          sync.Mutex
-	resizes      [][2]uint16
-	releaseCount int
-	curCols      uint16
-	curRows      uint16
-}
-
-func (f *keepSizeFakeStream) Resize(cols, rows uint16) error {
-	f.sMu.Lock()
-	f.resizes = append(f.resizes, [2]uint16{cols, rows})
-	f.curCols, f.curRows = cols, rows
-	f.sMu.Unlock()
-	return f.fakeProtoStream.Resize(cols, rows)
-}
-
-func (f *keepSizeFakeStream) ReleaseSize() error {
-	f.sMu.Lock()
-	f.releaseCount++
-	f.sMu.Unlock()
-	return nil
-}
-
-func (f *keepSizeFakeStream) CurrentSize() (uint16, uint16) {
-	f.sMu.Lock()
-	defer f.sMu.Unlock()
-	return f.curCols, f.curRows
-}
-
-type keepSizeFakeSource struct {
-	mu      sync.Mutex
-	queries []muxer.Query
-	stream  *keepSizeFakeStream
-}
-
-func (s *keepSizeFakeSource) Source(_ context.Context, q muxer.Query, _ string) (muxer.ProtoStream, error) {
-	s.mu.Lock()
-	s.queries = append(s.queries, q)
-	st := s.stream
-	s.mu.Unlock()
-	return st, nil
-}
-
 func TestRunProtoKeepSizeSkipsInitialResizeAndResumesOnWindowChange(t *testing.T) {
 	t.Parallel()
-	st := &keepSizeFakeStream{
-		fakeProtoStream: newFakeProtoStream("unit-1"),
-		curCols:         180,
-		curRows:         48,
-	}
-	src := &keepSizeFakeSource{stream: st}
+	st := newFakeProtoStream("unit-1")
+	st.curCols, st.curRows = 180, 48
+	src := &fakeProtoSource{fixedStream: st}
 
 	ch := newFakeSSHChannel()
 	defer ch.Close()
@@ -190,17 +139,12 @@ func TestRunProtoKeepSizeSkipsInitialResizeAndResumesOnWindowChange(t *testing.T
 	}
 	go sess.runProto(src)
 
-	// Wait for stream to be attached to session.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "stream to be attached to session", func() bool {
 		sess.mu.Lock()
 		attached := sess.proto == st
 		sess.mu.Unlock()
-		if attached {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return attached
+	})
 
 	src.mu.Lock()
 	if len(src.queries) != 1 || !src.queries[0].KeepSize {
@@ -210,12 +154,12 @@ func TestRunProtoKeepSizeSkipsInitialResizeAndResumesOnWindowChange(t *testing.T
 	src.mu.Unlock()
 
 	// Initial attach must NOT have called Resize on the stream.
-	st.sMu.Lock()
-	if len(st.resizes) != 0 {
-		st.sMu.Unlock()
-		t.Fatalf("unexpected initial Resize in keepSize mode: %+v", st.resizes)
+	st.mu.Lock()
+	if len(st.sizes) != 0 {
+		st.mu.Unlock()
+		t.Fatalf("unexpected initial Resize in keepSize mode: %+v", st.sizes)
 	}
-	st.sMu.Unlock()
+	st.mu.Unlock()
 
 	// session.state() must report Cols/Rows from ProtoSizer.
 	state := sess.state()
@@ -231,12 +175,12 @@ func TestRunProtoKeepSizeSkipsInitialResizeAndResumesOnWindowChange(t *testing.T
 	if ks {
 		t.Fatal("keepSize still true after explicit window-change")
 	}
-	st.sMu.Lock()
-	if len(st.resizes) != 1 || st.resizes[0] != [2]uint16{90, 30} {
-		st.sMu.Unlock()
-		t.Fatalf("resizes after window-change = %+v, want [[90 30]]", st.resizes)
+	st.mu.Lock()
+	if len(st.sizes) != 1 || st.sizes[0] != [2]uint16{90, 30} {
+		st.mu.Unlock()
+		t.Fatalf("resizes after window-change = %+v, want [[90 30]]", st.sizes)
 	}
-	st.sMu.Unlock()
+	st.mu.Unlock()
 
 	// releaseSize re-enables keepSize and calls ProtoSizeReleaser.ReleaseSize.
 	if err := sess.releaseSize(); err != nil {
@@ -248,9 +192,9 @@ func TestRunProtoKeepSizeSkipsInitialResizeAndResumesOnWindowChange(t *testing.T
 	if !ks {
 		t.Fatal("keepSize false after releaseSize")
 	}
-	st.sMu.Lock()
+	st.mu.Lock()
 	rc := st.releaseCount
-	st.sMu.Unlock()
+	st.mu.Unlock()
 	if rc != 1 {
 		t.Fatalf("releaseCount = %d, want 1", rc)
 	}

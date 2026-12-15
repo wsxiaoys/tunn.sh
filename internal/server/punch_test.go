@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -18,35 +17,6 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
-
-// connectNodeTunnel runs a node tunnel for key on s's mesh with the given
-// hello and returns its yamux session and control connection, the welcome
-// already read. The node registers a moment after the welcome.
-func connectNodeTunnel(t *testing.T, s *Server, key string, hello proto.Msg) (*yamux.Session, *proto.Conn) {
-	t.Helper()
-	hello.Type = proto.TypeHello
-	a, b := net.Pipe()
-	go s.Mesh.Serve(a, key, "")
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	sess, err := yamux.Client(b, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { sess.Close() })
-	st, err := sess.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctrl := proto.NewConn(st)
-	if err := ctrl.Send(hello); err != nil {
-		t.Fatal(err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type == proto.TypeError {
-		t.Fatalf("welcome: %+v, %v", w, err)
-	}
-	return sess, ctrl
-}
 
 // servePunchNode answers each punch stream with resp and reports the PunchReq
 // it read on reqs (dropped when the test does not read).

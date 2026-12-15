@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,13 +73,7 @@ func (l *stubListener) Addr() net.Addr { return stubAddr("127.0.0.1:22") }
 func TestSSHHandshakeTimeout(t *testing.T) {
 	t.Parallel()
 
-	s, err := New(Config{
-		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:      "tunn.sh",
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
+	s := newSSHTestServer(t, Config{})
 	if s.SSH.HandshakeTimeout != 15*time.Second {
 		t.Fatalf("default HandshakeTimeout = %v, want 15s", s.SSH.HandshakeTimeout)
 	}
@@ -88,13 +81,7 @@ func TestSSHHandshakeTimeout(t *testing.T) {
 	// Shorten for a fast unit test.
 	s.SSH.HandshakeTimeout = 80 * time.Millisecond
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		_ = s.Close()
-		t.Fatalf("net.Listen: %v", err)
-	}
-	go func() { _ = s.SSH.Serve(s.WrapSSHListener(ln)) }()
-	t.Cleanup(func() { _ = s.Close() })
+	ln := listenSSHTest(t, s, true)
 
 	// Connect raw TCP and never send an SSH banner.
 	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
@@ -546,14 +533,7 @@ func TestSSHProxyProtocolWithLimiter(t *testing.T) {
 	prev := proxyproto.DefaultPolicy
 	t.Cleanup(func() { proxyproto.DefaultPolicy = prev })
 
-	s, err := New(Config{
-		HostKeyPath:      filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:           "tunn.sh",
-		SSHProxyProtocol: true,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
+	s := newSSHTestServer(t, Config{SSHProxyProtocol: true})
 
 	// Tight per-IP limit (2 concurrent, burst 2) with loopback exempted:
 	// the proxy peer is 127.0.0.1, so enforcement proves we rate-limit on the
@@ -579,15 +559,7 @@ func TestSSHProxyProtocolWithLimiter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		_ = s.Close()
-		t.Fatalf("net.Listen: %v", err)
-	}
-	go func() { _ = s.SSH.Serve(s.WrapSSHListener(ln)) }()
-	t.Cleanup(func() { _ = s.Close() })
-
-	addr := ln.Addr().String()
+	addr := listenSSHTest(t, s, true).Addr().String()
 	hdrA := "PROXY TCP4 203.0.113.50 198.51.100.9 51000 2222\r\n"
 	hdrB := "PROXY TCP4 203.0.113.51 198.51.100.9 51001 2222\r\n"
 
@@ -745,26 +717,12 @@ func TestRoomCreateLimiterLRUEviction(t *testing.T) {
 func TestShellCreateRoomRateLimit(t *testing.T) {
 	t.Parallel()
 
-	s, err := New(Config{
-		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:      "tunn.sh",
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
+	s := newSSHTestServer(t, Config{})
 	// Replace the interactive TUI with an immediate clean exit so each PTY
 	// shell finishes deterministically right after shell() admits/creates.
 	s.tea = func(sess ssh.Session) { _ = sess.Exit(0) }
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		_ = s.Close()
-		t.Fatalf("net.Listen: %v", err)
-	}
-	go func() { _ = s.SSH.Serve(s.WrapSSHListener(ln)) }()
-	t.Cleanup(func() { _ = s.Close() })
-
-	addr := ln.Addr().String()
+	addr := listenSSHTest(t, s, true).Addr().String()
 
 	// Pre-create one existing key/room.
 	existingSigner, existingKey := mintSigner(t)

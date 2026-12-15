@@ -2,45 +2,13 @@ package server
 
 import (
 	"encoding/json"
-	"io"
-	"net"
 	"strings"
 	"testing"
-
-	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
-
-// connectNodeHello runs a node tunnel for key on s's mesh with the given hello
-// and waits for the welcome. The node registers a moment after the welcome, so
-// a caller that needs it online waits on Mesh.Online.
-func connectNodeHello(t *testing.T, s *Server, key string, hello proto.Msg) {
-	t.Helper()
-	hello.Type = proto.TypeHello
-	a, b := net.Pipe()
-	go s.Mesh.Serve(a, key, "")
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	sess, err := yamux.Client(b, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { sess.Close() })
-	st, err := sess.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctrl := proto.NewConn(st)
-	if err := ctrl.Send(hello); err != nil {
-		t.Fatal(err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type == proto.TypeError {
-		t.Fatalf("welcome: %+v, %v", w, err)
-	}
-}
 
 // TestCmdResolve verifies `resolve`: authorized candidate resolution (bare and
 // `.tunn` suffix, empty candidate list, legacy plus-form rejection), access

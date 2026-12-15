@@ -167,13 +167,9 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	c1 := quicDial(t, dl, key, tok1, proto.DirectFlagDiag)
 	c2 := quicDial(t, dl, key, tok2, proto.DirectFlagDiag)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for dl.unauthHandshakes.Load() != 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := dl.unauthHandshakes.Load(); got != 2 {
-		t.Fatalf("unauthHandshakes = %d, want 2", got)
-	}
+	eventually(t, 2*time.Second, "unauthHandshakes == 2", func() bool {
+		return dl.unauthHandshakes.Load() == 2
+	})
 
 	// A 3rd concurrent unauthenticated handshake must be rejected by ConnContext.
 	pc3, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -203,13 +199,9 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 		t.Fatalf("st1.Write: %v", err)
 	}
 
-	deadline = time.Now().Add(2 * time.Second)
-	for dl.unauthHandshakes.Load() != 1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := dl.unauthHandshakes.Load(); got != 1 {
-		t.Fatalf("unauthHandshakes after c1 auth = %d, want 1", got)
-	}
+	eventually(t, 2*time.Second, "unauthHandshakes == 1 after c1 auth", func() bool {
+		return dl.unauthHandshakes.Load() == 1
+	})
 
 	// Now a 3rd connection must be admitted because c1 released its slot.
 	c3 := quicDial(t, dl, key, tok3, proto.DirectFlagDiag)
@@ -220,11 +212,7 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	_ = c3.CloseWithError(0, "")
 	_ = c1.CloseWithError(0, "")
 
-	deadline = time.Now().Add(2 * time.Second)
-	for dl.unauthHandshakes.Load() != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := dl.unauthHandshakes.Load(); got != 0 {
-		t.Fatalf("unauthHandshakes after closing all conns = %d, want 0", got)
-	}
+	eventually(t, 2*time.Second, "unauthHandshakes == 0 after closing all conns", func() bool {
+		return dl.unauthHandshakes.Load() == 0
+	})
 }

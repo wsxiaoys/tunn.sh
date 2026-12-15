@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tunn.sh/internal/muxer/muxertest"
@@ -724,113 +725,124 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 
 	t.Run("single-chunk burst wraps after quiet gap", func(t *testing.T) {
 		t.Parallel()
-		s := newTestHCStreamForSync(20*time.Millisecond, 200*time.Millisecond)
-		defer s.setReadErr(io.EOF)
+		synctest.Test(t, func(t *testing.T) {
+			s := newTestHCStreamForSync(20*time.Millisecond, 200*time.Millisecond)
+			defer s.setReadErr(io.EOF)
 
-		s.handleFrame(hcFrameData, []byte("history line 1\r\n"))
-		got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
-		want := syncOutputBegin + "history line 1\r\n" + syncOutputEnd
-		if got != want {
-			t.Fatalf("got %q, want %q", got, want)
-		}
+			s.handleFrame(hcFrameData, []byte("history line 1\r\n"))
+			got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
+			want := syncOutputBegin + "history line 1\r\n" + syncOutputEnd
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
 
-		// Subsequent live data passes through unwrapped (including its own ?2026 toggles).
-		live := "\x1b[?2026hlive\x1b[?2026l"
-		s.handleFrame(hcFrameData, []byte(live))
-		gotLive := readStreamUntil(t, s, live, 2*time.Second)
-		if gotLive != live {
-			t.Fatalf("post-burst live = %q, want %q", gotLive, live)
-		}
+			// Subsequent live data passes through unwrapped (including its own ?2026 toggles).
+			live := "\x1b[?2026hlive\x1b[?2026l"
+			s.handleFrame(hcFrameData, []byte(live))
+			gotLive := readStreamUntil(t, s, live, 2*time.Second)
+			if gotLive != live {
+				t.Fatalf("post-burst live = %q, want %q", gotLive, live)
+			}
+		})
 	})
 
 	t.Run("multi-chunk burst uses single outer sync bracket", func(t *testing.T) {
 		t.Parallel()
-		s := newTestHCStreamForSync(30*time.Millisecond, 300*time.Millisecond)
-		defer s.setReadErr(io.EOF)
+		synctest.Test(t, func(t *testing.T) {
+			s := newTestHCStreamForSync(30*time.Millisecond, 300*time.Millisecond)
+			defer s.setReadErr(io.EOF)
 
-		s.handleFrame(hcFrameData, []byte("chunk1-"))
-		time.Sleep(10 * time.Millisecond)
-		s.handleFrame(hcFrameData, []byte("chunk2-"))
-		time.Sleep(10 * time.Millisecond)
-		s.handleFrame(hcFrameData, []byte("chunk3"))
+			s.handleFrame(hcFrameData, []byte("chunk1-"))
+			time.Sleep(10 * time.Millisecond)
+			s.handleFrame(hcFrameData, []byte("chunk2-"))
+			time.Sleep(10 * time.Millisecond)
+			s.handleFrame(hcFrameData, []byte("chunk3"))
 
-		got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
-		want := syncOutputBegin + "chunk1-chunk2-chunk3" + syncOutputEnd
-		if got != want {
-			t.Fatalf("got %q, want %q", got, want)
-		}
+			got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
+			want := syncOutputBegin + "chunk1-chunk2-chunk3" + syncOutputEnd
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
 	})
 
 	t.Run("embedded 2026 toggles stripped across chunk boundaries", func(t *testing.T) {
 		t.Parallel()
-		s := newTestHCStreamForSync(25*time.Millisecond, 300*time.Millisecond)
-		defer s.setReadErr(io.EOF)
+		synctest.Test(t, func(t *testing.T) {
+			s := newTestHCStreamForSync(25*time.Millisecond, 300*time.Millisecond)
+			defer s.setReadErr(io.EOF)
 
-		s.handleFrame(hcFrameData, []byte("a\x1b[?202"))
-		s.handleFrame(hcFrameData, []byte("6lb\x1b[?25;2026lc\x1b[?2026hd"))
+			s.handleFrame(hcFrameData, []byte("a\x1b[?202"))
+			s.handleFrame(hcFrameData, []byte("6lb\x1b[?25;2026lc\x1b[?2026hd"))
 
-		got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
-		want := syncOutputBegin + "ab\x1b[?25lcd" + syncOutputEnd
-		if got != want {
-			t.Fatalf("got %q, want %q", got, want)
-		}
+			got := readStreamUntil(t, s, syncOutputEnd, 2*time.Second)
+			want := syncOutputBegin + "ab\x1b[?25lcd" + syncOutputEnd
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
 	})
 
 	t.Run("hard cap closes bracket under continuous output", func(t *testing.T) {
 		t.Parallel()
-		s := newTestHCStreamForSync(40*time.Millisecond, 70*time.Millisecond)
-		defer s.setReadErr(io.EOF)
+		synctest.Test(t, func(t *testing.T) {
+			s := newTestHCStreamForSync(40*time.Millisecond, 70*time.Millisecond)
+			defer s.setReadErr(io.EOF)
 
-		stop := make(chan struct{})
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			tick := time.NewTicker(10 * time.Millisecond)
-			defer tick.Stop()
-			for {
-				select {
-				case <-stop:
-					return
-				case <-tick.C:
-					s.handleFrame(hcFrameData, []byte("x"))
+			stop := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tick := time.NewTicker(10 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-stop:
+						return
+					case <-tick.C:
+						s.handleFrame(hcFrameData, []byte("x"))
+					}
 				}
+			}()
+
+			got := readStreamUntilContains(t, s, syncOutputEnd, 2*time.Second)
+			close(stop)
+			<-done
+
+			endIdx := strings.Index(got, syncOutputEnd)
+			if !strings.HasPrefix(got, syncOutputBegin) || endIdx <= len(syncOutputBegin) {
+				t.Fatalf("hard-cap output = %q, want outer sync markers around payload", got)
 			}
-		}()
-
-		got := readStreamUntilContains(t, s, syncOutputEnd, 2*time.Second)
-		close(stop)
-		<-done
-
-		endIdx := strings.Index(got, syncOutputEnd)
-		if !strings.HasPrefix(got, syncOutputBegin) || endIdx <= len(syncOutputBegin) {
-			t.Fatalf("hard-cap output = %q, want outer sync markers around payload", got)
-		}
+		})
 	})
 
 	t.Run("idle empty pane emits nothing and close cleans up timers", func(t *testing.T) {
 		t.Parallel()
-		s := newTestHCStreamForSync(20*time.Millisecond, 100*time.Millisecond)
-		time.Sleep(40 * time.Millisecond)
-		s.bufMu.Lock()
-		n := len(s.liveBuf)
-		s.bufMu.Unlock()
-		if n != 0 {
-			t.Fatalf("idle stream buffered %d bytes, want 0", n)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			s := newTestHCStreamForSync(20*time.Millisecond, 100*time.Millisecond)
+			time.Sleep(40 * time.Millisecond)
+			synctest.Wait()
+			s.bufMu.Lock()
+			n := len(s.liveBuf)
+			s.bufMu.Unlock()
+			if n != 0 {
+				t.Fatalf("idle stream buffered %d bytes, want 0", n)
+			}
 
-		// Close mid-burst closes the bracket cleanly before EOF and stops timers.
-		s.handleFrame(hcFrameData, []byte("partial"))
-		s.handleFrame(hcFrameClose, nil)
-		got := readStreamUntil(t, s, "", 2*time.Second)
-		want := syncOutputBegin + "partial" + syncOutputEnd
-		if got != want {
-			t.Fatalf("mid-burst close got %q, want %q", got, want)
-		}
-		s.bufMu.Lock()
-		hasTimers := s.initSyncQuietTimer != nil || s.initSyncCapTimer != nil
-		s.bufMu.Unlock()
-		if hasTimers {
-			t.Fatal("timers still active after stream close")
-		}
+			// Close mid-burst closes the bracket cleanly before EOF and stops timers.
+			s.handleFrame(hcFrameData, []byte("partial"))
+			s.handleFrame(hcFrameClose, nil)
+			got := readStreamUntil(t, s, "", 2*time.Second)
+			want := syncOutputBegin + "partial" + syncOutputEnd
+			if got != want {
+				t.Fatalf("mid-burst close got %q, want %q", got, want)
+			}
+			s.bufMu.Lock()
+			hasTimers := s.initSyncQuietTimer != nil || s.initSyncCapTimer != nil
+			s.bufMu.Unlock()
+			if hasTimers {
+				t.Fatal("timers still active after stream close")
+			}
+		})
 	})
 }

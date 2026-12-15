@@ -80,6 +80,7 @@ type upDaemonConfig struct {
 	LogPath    string       // file path to tee logs to (default $TUNN_STATE/up.log)
 	Foreground bool         // true when started via `tunn up -f`
 	OnReady    func(string) // optional callback invoked with the bound host:port once listening
+	OnShutdown func()       // optional callback invoked when http.Server.Shutdown starts
 }
 
 // upState is the runtime port-discovery file stored in $TUNN_STATE/up.json.
@@ -399,6 +400,9 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		Handler:           proxyHandler,
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          log.New(logWriter, "", 0),
+	}
+	if cfg.OnShutdown != nil {
+		httpSrv.RegisterOnShutdown(cfg.OnShutdown)
 	}
 	srvErr := make(chan error, 1)
 	go func() {

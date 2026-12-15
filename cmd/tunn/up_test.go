@@ -41,53 +41,26 @@ func saveUpSeams(t *testing.T) {
 	t.Cleanup(func() { applyUpSeams(snap) })
 }
 
-func stubUpLinux(t *testing.T) *[][]string {
+func stubUpOS(t *testing.T, goos string) *[][]string {
 	t.Helper()
 	saveUpSeams(t)
 	calls := &[][]string{}
-	upGOOS = "linux"
-	upSystemdReachable = func() bool { return true }
-	upLaunchdReachable = func() bool { return true }
-	upExecutable = func() (string, error) { return "/opt/tunn", nil }
-	upRunService = func(name string, args ...string) ([]byte, error) {
-		*calls = append(*calls, append([]string{name}, args...))
-		return nil, nil
+	upGOOS = goos
+	switch goos {
+	case "linux":
+		upSystemdReachable = func() bool { return true }
+		upLaunchdReachable = func() bool { return true }
+		upExecutable = func() (string, error) { return "/opt/tunn", nil }
+	case "darwin":
+		upLaunchdReachable = func() bool { return true }
+		upExecutable = func() (string, error) { return "/usr/local/bin/tunn", nil }
+	case "windows":
+		upSchtasksReachable = func() bool { return true }
+		upCurrentUserID = func() (string, error) { return "S-1-5-21-100-200-300-1001", nil }
+		upExecutable = func() (string, error) { return `C:\Users\u\.cache\tunn.sh\tunn.exe`, nil }
+	default:
+		t.Fatalf("stubUpOS: unsupported goos %q", goos)
 	}
-	upWaitReady = func(string, time.Duration) error { return nil }
-	upProbe = func(string) bool { return false }
-	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
-	upIsHeadless = func() bool { return true }
-	upOpenBrowser = func(string) error { return nil }
-	return calls
-}
-
-func stubUpDarwin(t *testing.T) *[][]string {
-	t.Helper()
-	saveUpSeams(t)
-	calls := &[][]string{}
-	upGOOS = "darwin"
-	upLaunchdReachable = func() bool { return true }
-	upExecutable = func() (string, error) { return "/usr/local/bin/tunn", nil }
-	upRunService = func(name string, args ...string) ([]byte, error) {
-		*calls = append(*calls, append([]string{name}, args...))
-		return nil, nil
-	}
-	upWaitReady = func(string, time.Duration) error { return nil }
-	upProbe = func(string) bool { return false }
-	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
-	upIsHeadless = func() bool { return true }
-	upOpenBrowser = func(string) error { return nil }
-	return calls
-}
-
-func stubUpWindows(t *testing.T) *[][]string {
-	t.Helper()
-	saveUpSeams(t)
-	calls := &[][]string{}
-	upGOOS = "windows"
-	upSchtasksReachable = func() bool { return true }
-	upCurrentUserID = func() (string, error) { return "S-1-5-21-100-200-300-1001", nil }
-	upExecutable = func() (string, error) { return `C:\Users\u\.cache\tunn.sh\tunn.exe`, nil }
 	upRunService = func(name string, args ...string) ([]byte, error) {
 		*calls = append(*calls, append([]string{name}, args...))
 		return nil, nil
@@ -140,7 +113,7 @@ func TestUsageListsUpDown(t *testing.T) {
 // Clean break: removed verbs exit 2 (usage), and invalid `up`/`down` args exit 2.
 func TestUpDownDispatchUsage(t *testing.T) {
 	statusEnv(t)
-	stubUpLinux(t)
+	stubUpOS(t, "linux")
 	cases := [][]string{
 		{"web"},
 		{"web", "on"},
@@ -185,7 +158,7 @@ func TestUpServiceEnvOmitsSSHAuthSock(t *testing.T) {
 // and opens the browser only when not headless and not --no-open.
 func TestUpInstallsSystemdAndRemovesLegacy(t *testing.T) {
 	home, _ := statusEnv(t)
-	calls := stubUpLinux(t)
+	calls := stubUpOS(t, "linux")
 
 	// Plant a leftover pre-rename unit to verify opportunistic cleanup.
 	legacyUnit := strings.Join([]string{"tunn", "web"}, "-")
@@ -252,7 +225,7 @@ func TestUpInstallsSystemdAndRemovesLegacy(t *testing.T) {
 
 func TestUpInstallsLaunchd(t *testing.T) {
 	home, _ := statusEnv(t)
-	calls := stubUpDarwin(t)
+	calls := stubUpOS(t, "darwin")
 
 	var out, errb strings.Builder
 	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
@@ -291,7 +264,7 @@ func decodeUTF16LEBOM(t *testing.T, b []byte) string {
 
 func TestUpInstallsSchtasksWindows(t *testing.T) {
 	_, state := statusEnv(t)
-	calls := stubUpWindows(t)
+	calls := stubUpOS(t, "windows")
 
 	var out, errb strings.Builder
 	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
@@ -328,7 +301,7 @@ func TestUpInstallsSchtasksWindows(t *testing.T) {
 // `tunn down` restores the PAC (using web-pac.json) and removes `tunn-up`.
 func TestDownRestoresPACAndUninstallsLinux(t *testing.T) {
 	home, _ := statusEnv(t)
-	calls := stubUpLinux(t)
+	calls := stubUpOS(t, "linux")
 	unit := usersvc.UnitPath(home, upUnitName)
 	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
 		t.Fatal(err)
@@ -369,7 +342,7 @@ func TestDownRestoresPACAndUninstallsLinux(t *testing.T) {
 
 func TestDownDarwin(t *testing.T) {
 	home, _ := statusEnv(t)
-	calls := stubUpDarwin(t)
+	calls := stubUpOS(t, "darwin")
 	plistPath := usersvc.PlistPath(home, upLaunchLabel)
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		t.Fatal(err)
@@ -408,7 +381,7 @@ func TestDownDarwin(t *testing.T) {
 
 func TestDownWindows(t *testing.T) {
 	_, state := statusEnv(t)
-	calls := stubUpWindows(t)
+	calls := stubUpOS(t, "windows")
 	taskXML := usersvc.TaskXMLPath(state, upUnitName)
 	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
 		t.Fatal(err)
@@ -440,7 +413,7 @@ func TestDownWindows(t *testing.T) {
 
 func TestDownIdempotent(t *testing.T) {
 	statusEnv(t)
-	stubUpLinux(t)
+	stubUpOS(t, "linux")
 	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
 	var errb strings.Builder
 	if code := runDown(nil, &errb); code != 0 {
@@ -453,13 +426,18 @@ func TestDownIdempotent(t *testing.T) {
 
 // startTestUpServer starts serveUp on 127.0.0.1:0 with stubbed signal & PAC
 // seams and returns the bound host:port, a cancel func, and the exit code chan.
-func startTestUpServer(t *testing.T, foreground bool) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
+func startTestUpServer(t *testing.T, foreground bool, onShutdown ...func()) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
 	t.Helper()
 	signalStarts = &atomic.Int32{}
 	upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
 		signalStarts.Add(1)
 		<-ctx.Done()
 		return ctx.Err()
+	}
+
+	var shutdownFn func()
+	if len(onShutdown) > 0 {
+		shutdownFn = onShutdown[0]
 	}
 
 	ctx, cancelFn := context.WithCancel(context.Background())
@@ -474,6 +452,7 @@ func startTestUpServer(t *testing.T, foreground bool) (addr string, cancel conte
 			LogPath:    upLogPath(),
 			Foreground: foreground,
 			OnReady:    func(bound string) { readyCh <- bound },
+			OnShutdown: shutdownFn,
 		}, &strings.Builder{})
 	}()
 
@@ -834,7 +813,8 @@ func TestUpTeardownDrainsInFlightWebToggleBeforeRestorePAC(t *testing.T) {
 		return []string{"Wi-Fi"}, nil, nil
 	}
 
-	addr, cancel, done, _ := startTestUpServer(t, true)
+	shutdownEntered := make(chan struct{})
+	addr, cancel, done, _ := startTestUpServer(t, true, func() { close(shutdownEntered) })
 	baseURL := "http://" + addr
 
 	toggleDone := make(chan error, 1)
@@ -856,8 +836,11 @@ func TestUpTeardownDrainsInFlightWebToggleBeforeRestorePAC(t *testing.T) {
 
 	// Trigger shutdown while POST /v1/web is still inside upApplyPAC.
 	cancel()
-	// Give serveUp a moment to enter Shutdown; restore must not run yet.
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-shutdownEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for serveUp to enter Shutdown")
+	}
 	mu.Lock()
 	earlyEvents := append([]string(nil), events...)
 	mu.Unlock()

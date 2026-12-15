@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +16,6 @@ import (
 	"time"
 
 	"charm.land/ssh"
-	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
@@ -584,26 +582,11 @@ func TestCmdInfoWatch(t *testing.T) {
 	}
 
 	// Connect a fake node keeping its control stream so we can send TypeAgents.
-	a, b := net.Pipe()
-	go s.Mesh.Serve(a, gpuKey, "")
-	ycfg := yamux.DefaultConfig()
-	ycfg.LogOutput = io.Discard
-	ysess, err := yamux.Client(b, ycfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ysess.Close() })
-	ctrlStream, err := ysess.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctrl := proto.NewConn(ctrlStream)
-	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH}}); err != nil {
-		t.Fatal(err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
-		t.Fatalf("welcome: %+v, %v", w, err)
-	}
+	_, ctrl := connectNodeTunnel(t, s, gpuKey, proto.Msg{
+		Platform: "linux/amd64",
+		HostKey:  fakeNodeHostKey,
+		Streams:  []string{proto.StreamSSH},
+	})
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
 
 	pr, pw := io.Pipe()

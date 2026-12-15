@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -110,7 +109,7 @@ func TestSessionInitialTabEnvHandling(t *testing.T) {
 		// before start, and is rejected once started.
 		s := &session{
 			srv:  newInnerServer(hostKey(t), ""),
-			ch:   discardSSHChannel{},
+			ch:   &fakeSSHChannel{},
 			done: make(chan struct{}),
 		}
 		reqs := make(chan *ssh.Request, 4)
@@ -194,44 +193,15 @@ func TestSessionInitialTabEnvHandling(t *testing.T) {
 	})
 }
 
-type failingInitialTabProtoSource struct {
-	mu          sync.Mutex
-	failID      string
-	openedOrder []string
-	streams     map[string]*fakeProtoStream
-}
-
-func (s *failingInitialTabProtoSource) Source(_ context.Context, _ muxer.Query, id string) (muxer.ProtoStream, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.openedOrder = append(s.openedOrder, id)
-	if id != "" && id == s.failID {
-		return nil, errors.New("unit not found: " + id)
-	}
-	resolved := id
-	if resolved == "" {
-		resolved = "block:default"
-	}
-	st := newFakeProtoStream(resolved)
-	if s.streams == nil {
-		s.streams = map[string]*fakeProtoStream{}
-	}
-	s.streams[resolved] = st
-	return &unitProtoStream{
-		replayingProtoStream: &replayingProtoStream{
-			fakeProtoStream: st,
-			replayFunc: func(context.Context) ([]byte, error) {
-				return []byte("REPLAY[" + resolved + "]"), nil
-			},
-		},
-	}, nil
+func replayLabel(_ context.Context, st *fakeProtoStream) ([]byte, error) {
+	return []byte("REPLAY[" + st.id + "]"), nil
 }
 
 func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 	t.Parallel()
 	t.Run("attaches_directly_to_selectedUnit", func(t *testing.T) {
 		t.Parallel()
-		src := &failingInitialTabProtoSource{}
+		src := &fakeProtoSource{defaultID: "block:default", onReplay: replayLabel}
 		srv := newInnerServer(hostKey(t), "rex attach")
 		ch := newFakeSSHChannel()
 		sess := &session{
@@ -245,24 +215,26 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 		go sess.runProto(src)
 		waitOutput(t, ch, protoAttachReset+"REPLAY[block:7]")
 
-		src.mu.Lock()
-		order := append([]string(nil), src.openedOrder...)
-		src.mu.Unlock()
+		order := src.openedOrder()
 		if len(order) != 1 || order[0] != "block:7" {
 			t.Fatalf("openedOrder = %v, want [block:7]", order)
 		}
 
-		sess.hangup()
-		select {
-		case <-sess.done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("session did not finish after hangup")
-		}
+		hangupAndWait(t, sess)
 	})
 
 	t.Run("stale_initial_tab_falls_back_to_default_unit", func(t *testing.T) {
 		t.Parallel()
-		src := &failingInitialTabProtoSource{failID: "block:stale"}
+		src := &fakeProtoSource{
+			defaultID: "block:default",
+			onSource: func(_ context.Context, _ muxer.Query, id string) error {
+				if id == "block:stale" {
+					return errors.New("unit not found: " + id)
+				}
+				return nil
+			},
+			onReplay: replayLabel,
+		}
 		srv := newInnerServer(hostKey(t), "rex attach")
 		ch := newFakeSSHChannel()
 		sess := &session{
@@ -276,17 +248,12 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 		go sess.runProto(src)
 		waitOutput(t, ch, protoAttachReset+"REPLAY[block:default]")
 
-		src.mu.Lock()
-		order := append([]string(nil), src.openedOrder...)
-		src.mu.Unlock()
+		order := src.openedOrder()
 		if len(order) != 2 || order[0] != "block:stale" || order[1] != "" {
 			t.Fatalf("openedOrder = %v, want [block:stale \"\"]", order)
 		}
 
-		sess.mu.Lock()
-		selected := sess.selectedUnit
-		sess.mu.Unlock()
-		if selected != "block:default" {
+		if selected := sessionSelectedUnit(sess); selected != "block:default" {
 			t.Fatalf("selectedUnit after fallback = %q, want %q", selected, "block:default")
 		}
 
@@ -294,22 +261,26 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 		ch.feedInput("ok")
 		waitOutput(t, ch, "[block:default]ok")
 
-		sess.hangup()
-		select {
-		case <-sess.done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("session did not finish after hangup")
-		}
+		hangupAndWait(t, sess)
 	})
 
 	t.Run("does_not_fallback_after_explicit_switchCh_retarget_fails", func(t *testing.T) {
 		t.Parallel()
 		enteredInitial := make(chan struct{})
 		releaseInitial := make(chan struct{})
-		src := &retargetRaceProtoSource{
-			enteredInitial: enteredInitial,
-			releaseInitial: releaseInitial,
-			failID:         "block:bad-retarget",
+		src := &fakeProtoSource{
+			onSource: func(_ context.Context, _ muxer.Query, id string) error {
+				if id == "block:init" {
+					close(enteredInitial)
+					<-releaseInitial
+					return errors.New("stale initial")
+				}
+				if id == "block:bad-retarget" {
+					return errors.New("retarget failed: " + id)
+				}
+				return nil
+			},
+			onReplay: replayLabel,
 		}
 		srv := newInnerServer(hostKey(t), "rex attach")
 		ch := newFakeSSHChannel()
@@ -343,9 +314,7 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 			t.Fatal("session did not finish after explicit retarget failed")
 		}
 
-		src.mu.Lock()
-		order := append([]string(nil), src.openedOrder...)
-		src.mu.Unlock()
+		order := src.openedOrder()
 		if len(order) != 2 || order[0] != "block:init" || order[1] != "block:bad-retarget" {
 			t.Fatalf("openedOrder = %v, want [block:init block:bad-retarget] (no default fallback)", order)
 		}
@@ -355,9 +324,16 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 		t.Parallel()
 		enteredInitial := make(chan struct{})
 		releaseInitial := make(chan struct{})
-		src := &retargetRaceProtoSource{
-			enteredInitial: enteredInitial,
-			releaseInitial: releaseInitial,
+		src := &fakeProtoSource{
+			onSource: func(_ context.Context, _ muxer.Query, id string) error {
+				if id == "block:init" {
+					close(enteredInitial)
+					<-releaseInitial
+					return errors.New("stale initial")
+				}
+				return nil
+			},
+			onReplay: replayLabel,
 		}
 		srv := newInnerServer(hostKey(t), "rex attach")
 		ch := newFakeSSHChannel()
@@ -387,44 +363,8 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 			t.Fatalf("first stream write after early retarget must use protoAttachReset, not protoSwitchReset: %q", ch.output())
 		}
 
-		sess.hangup()
-		select {
-		case <-sess.done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("session did not finish after hangup")
-		}
+		hangupAndWait(t, sess)
 	})
-}
-
-type retargetRaceProtoSource struct {
-	mu             sync.Mutex
-	enteredInitial chan struct{}
-	releaseInitial chan struct{}
-	failID         string
-	openedOrder    []string
-}
-
-func (s *retargetRaceProtoSource) Source(_ context.Context, _ muxer.Query, id string) (muxer.ProtoStream, error) {
-	s.mu.Lock()
-	s.openedOrder = append(s.openedOrder, id)
-	s.mu.Unlock()
-	if id == "block:init" {
-		close(s.enteredInitial)
-		<-s.releaseInitial
-		return nil, errors.New("stale initial")
-	}
-	if s.failID != "" && id == s.failID {
-		return nil, errors.New("retarget failed: " + id)
-	}
-	st := newFakeProtoStream(id)
-	return &unitProtoStream{
-		replayingProtoStream: &replayingProtoStream{
-			fakeProtoStream: st,
-			replayFunc: func(context.Context) ([]byte, error) {
-				return []byte("REPLAY[" + id + "]"), nil
-			},
-		},
-	}, nil
 }
 
 func TestShellAttachInitialTabAndFallback(t *testing.T) {
@@ -448,7 +388,7 @@ func TestShellAttachInitialTabAndFallback(t *testing.T) {
 
 		s := &session{
 			srv:          &innerServer{shell: "tuios attach work"},
-			ch:           discardSSHChannel{},
+			ch:           &fakeSSHChannel{},
 			selectedUnit: "win-2",
 			done:         make(chan struct{}),
 		}
@@ -484,7 +424,7 @@ func TestShellAttachInitialTabAndFallback(t *testing.T) {
 
 		s := &session{
 			srv:          &innerServer{shell: "zellij attach work"},
-			ch:           discardSSHChannel{},
+			ch:           &fakeSSHChannel{},
 			selectedUnit: "2",
 			done:         make(chan struct{}),
 		}
@@ -526,7 +466,7 @@ func TestShellAttachInitialTabAndFallback(t *testing.T) {
 
 		s := &session{
 			srv:          &innerServer{shell: "tuios attach work"},
-			ch:           discardSSHChannel{},
+			ch:           &fakeSSHChannel{},
 			selectedUnit: "win-2",
 			done:         make(chan struct{}),
 		}
@@ -566,7 +506,7 @@ func TestShellAttachInitialTabAndFallback(t *testing.T) {
 	t.Run("no_active_muxer_clears_selectedUnit", func(t *testing.T) {
 		s := &session{
 			srv:          &innerServer{shell: "/bin/sh"},
-			ch:           discardSSHChannel{},
+			ch:           &fakeSSHChannel{},
 			selectedUnit: "orphan-tab",
 			done:         make(chan struct{}),
 		}
@@ -601,7 +541,7 @@ func TestShellAttachInitialTabAndFallback(t *testing.T) {
 
 		s := &session{
 			srv:          &innerServer{shell: "tuios attach work"},
-			ch:           discardSSHChannel{},
+			ch:           &fakeSSHChannel{},
 			selectedUnit: "win-stale",
 			done:         make(chan struct{}),
 		}

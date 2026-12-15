@@ -8,23 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 )
-
-func rewriteProxyClient(proxyAddr string) *http.Client {
-	return &http.Client{
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: proxyAddr}),
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
 
 func TestRewriteHTTPAndPolicyPrecedence(t *testing.T) {
 	t.Parallel()
@@ -60,7 +48,10 @@ func TestRewriteHTTPAndPolicyPrecedence(t *testing.T) {
 	}
 	defer srv.Close()
 
-	client := rewriteProxyClient(srv.Addr())
+	client := proxyClient(srv.Addr())
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	origin := "laptop.tunn:" + portStr
 
 	doEcho := func(t *testing.T, targetHost, hdrOrigin, hdrReferer string) (seen, http.Header) {
@@ -372,7 +363,7 @@ func TestHostRejectionRefreshPrompt(t *testing.T) {
 	}
 	defer srv.Close()
 
-	client := rewriteProxyClient(srv.Addr())
+	client := proxyClient(srv.Addr())
 	origin := "laptop.tunn:" + portStr
 
 	setResp := func(st int, cType, cEnc, b string) {

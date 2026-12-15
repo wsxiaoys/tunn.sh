@@ -3,10 +3,7 @@ package server
 import (
 	"bytes"
 	"io"
-	"net"
-	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	gossh "golang.org/x/crypto/ssh"
@@ -49,35 +46,6 @@ func TestCrossEdgeInfoShowsRegion(t *testing.T) {
 	}
 }
 
-func startSSHTestServer(t *testing.T) (*Server, string) {
-	t.Helper()
-	s, err := New(Config{HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.Close() })
-	return s, ln.Addr().String()
-}
-
-func dialSSHTest(t *testing.T, addr string, signer gossh.Signer) *gossh.Client {
-	t.Helper()
-	c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
-		User:            "tunn",
-		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return c
-}
-
 // Unknown SSH public keys may authenticate (for onboarding or command denial),
 // but must not be recorded in Mesh's SSHSeen presence table.
 func TestSSHSeenIgnoresUnknownKeys(t *testing.T) {
@@ -85,7 +53,7 @@ func TestSSHSeenIgnoresUnknownKeys(t *testing.T) {
 	s, addr := startSSHTestServer(t)
 
 	unknownSigner, unknownKey := mintSigner(t)
-	c := dialSSHTest(t, addr, unknownSigner)
+	c := dialSSH(t, addr, unknownSigner)
 
 	// Run a session (non-PTY shell prints help and exits 0) while connected.
 	sess, err := c.NewSession()
@@ -124,7 +92,7 @@ func TestSSHSeenTracksKnownMember(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := dialSSHTest(t, addr, memberSigner)
+	c := dialSSH(t, addr, memberSigner)
 	waitFor(t, "known member connected", func() bool {
 		on, last := s.Mesh.SSHSeen(memberKey)
 		return on && !last.IsZero()
@@ -144,7 +112,7 @@ func TestSSHSeenTracksNewRoomCreator(t *testing.T) {
 	s, addr := startSSHTestServer(t)
 
 	newSigner, newKey := mintSigner(t)
-	c := dialSSHTest(t, addr, newSigner)
+	c := dialSSH(t, addr, newSigner)
 	defer c.Close()
 
 	// Before opening the PTY shell, the unknown key has not created a room yet.
@@ -215,15 +183,10 @@ func TestSSHSeenIgnoresUnverifiedPublicKeyProbe(t *testing.T) {
 	}
 	wrongSigner, _ := mintSigner(t)
 
-	c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
-		User: "tunn",
-		Auth: []gossh.AuthMethod{gossh.PublicKeys(spoofSigner{
-			pub:         memberSigner.PublicKey(),
-			wrongSigner: wrongSigner,
-		})},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	})
+	c, err := gossh.Dial("tcp", addr, sshClientConfig(spoofSigner{
+		pub:         memberSigner.PublicKey(),
+		wrongSigner: wrongSigner,
+	}))
 	if err == nil {
 		_ = c.Close()
 		t.Fatal("expected SSH dial with spoofed signature to fail")

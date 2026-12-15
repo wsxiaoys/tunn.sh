@@ -13,15 +13,6 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// waitGone polls until path no longer exists, failing if it lingers.
-func waitGone(t *testing.T, path string) {
-	t.Helper()
-	eventually(t, 5*time.Second, path+" to be removed after session closed", func() bool {
-		_, err := os.Stat(path)
-		return os.IsNotExist(err)
-	})
-}
-
 // serveEchoAgent answers every auth-agent@openssh.com channel the node opens
 // by echoing the bytes it receives, standing in for the caller's ssh-agent.
 func serveEchoAgent(cl *ssh.Client) {
@@ -132,7 +123,10 @@ func TestAgentForwarding(t *testing.T) {
 	// Closing the session removes the socket and its temp dir.
 	_ = stdin.Close()
 	_ = sess.Close()
-	waitGone(t, dir)
+	eventually(t, 5*time.Second, dir+" to be removed after session closed", func() bool {
+		_, err := os.Stat(dir)
+		return os.IsNotExist(err)
+	})
 }
 
 // auth-agent-req is refused once the session has started, like OpenSSH.

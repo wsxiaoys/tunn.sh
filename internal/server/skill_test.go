@@ -2,14 +2,11 @@ package server
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	"io"
 	"strings"
 	"testing"
 
 	"charm.land/ssh"
-	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/skill"
@@ -30,20 +27,6 @@ type keyedSession struct {
 func (f *keyedSession) Write(p []byte) (int, error) { return f.out.Write(p) }
 func (f *keyedSession) Stderr() io.ReadWriter       { return &f.err }
 func (f *keyedSession) PublicKey() ssh.PublicKey    { return f.pk }
-
-// sessionKeyPair returns a fresh key and its store form.
-func sessionKeyPair(t *testing.T) (ssh.PublicKey, string) {
-	t.Helper()
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pk, err := gossh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pk, store.KeyString(pk)
-}
 
 // A room member that is not a node gets the room's skill: `ssh tunn.sh skill |
 // sh` works on an admin machine with no tunn binary (M12).

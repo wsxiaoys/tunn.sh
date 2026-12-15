@@ -1,14 +1,9 @@
 package server
 
 import (
-	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,16 +27,7 @@ type deviceServer struct {
 
 func newDeviceServer(t *testing.T) *deviceServer {
 	t.Helper()
-	s, err := New(Config{HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.SSH.Close() })
+	s, addr := startSSHTestServer(t)
 
 	room, err := s.Mesh.Store.CreateRoom(testKey(t))
 	if err != nil {
@@ -54,15 +40,8 @@ func newDeviceServer(t *testing.T) *deviceServer {
 	echoNode(connectFakeNode(t, s, gpu))
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
 
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := gossh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := &deviceServer{s: s, addr: ln.Addr().String(), room: room.ID, device: signer}
+	signer, _ := mintSigner(t)
+	d := &deviceServer{s: s, addr: addr, room: room.ID, device: signer}
 	d.pair(t)
 	return d
 }
@@ -100,47 +79,12 @@ func echoNode(sess *yamux.Session) {
 
 func (d *deviceServer) client(t *testing.T) *gossh.Client {
 	t.Helper()
-	c, err := gossh.Dial("tcp", d.addr, &gossh.ClientConfig{
-		User:            "tunn",
-		Auth:            []gossh.AuthMethod{gossh.PublicKeys(d.device)},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
-	return c
+	return dialSSH(t, d.addr, d.device)
 }
 
-// run runs cmd ("" = a shell) as the device and returns stdout, stderr and the
-// exit code.
 func (d *deviceServer) run(t *testing.T, c *gossh.Client, cmd string) (string, string, int) {
 	t.Helper()
-	sess, err := c.NewSession()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
-	var out, errb bytes.Buffer
-	sess.Stdout, sess.Stderr = &out, &errb
-	if cmd == "" {
-		err = sess.Shell()
-		if err == nil {
-			err = sess.Wait()
-		}
-	} else {
-		err = sess.Run(cmd)
-	}
-	code := 0
-	if err != nil {
-		var ee *gossh.ExitError
-		if !errors.As(err, &ee) {
-			t.Fatalf("%q: %v", cmd, err)
-		}
-		code = ee.ExitStatus()
-	}
-	return out.String(), errb.String(), code
+	return runSSH(t, c, cmd)
 }
 
 // A paired app is access-only: it may use the client surface of the SSH front

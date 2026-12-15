@@ -389,16 +389,11 @@ func disarm(t *testing.T, srv *innerServer) {
 	srv.mu.Lock()
 	srv.pendingBuild, srv.pendingCfg = "", Config{}
 	srv.mu.Unlock()
-	waitFor(t, func() bool {
+	eventually(t, 5*time.Second, "the quiet watch did not stop after the build cleared", func() bool {
 		srv.mu.RLock()
 		defer srv.mu.RUnlock()
 		return !srv.quietWatch
-	}, "the quiet watch did not stop after the build cleared")
-}
-
-func waitFor(t *testing.T, cond func() bool, msg string) {
-	t.Helper()
-	eventually(t, 5*time.Second, msg, cond)
+	})
 }
 
 // A welcome that advertises a newer build while a session is live must not
@@ -441,7 +436,7 @@ func TestDeferredUpgradeFiresWhenLastSessionEnds(t *testing.T) {
 	srv.upgradeOnWelcome(p.config(t), "bbbb")
 	srv.untrackConn(sc)
 
-	waitFor(t, func() bool { return p.execCount() == 1 }, "the deferred upgrade did not re-exec after the last session ended")
+	eventually(t, 5*time.Second, "the deferred upgrade did not re-exec after the last session ended", func() bool { return p.execCount() == 1 })
 	if got := p.downloaded(); !slices.Equal(got, []string{"bbbb"}) {
 		t.Errorf("downloaded %v, want [bbbb]", got)
 	}
@@ -479,11 +474,11 @@ func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
 	sc2 := trackBusy(srv)
 	close(release)
 
-	waitFor(t, func() bool {
+	eventually(t, 5*time.Second, "the aborted upgrade never finished", func() bool {
 		srv.mu.RLock()
 		defer srv.mu.RUnlock()
 		return !srv.upgrading
-	}, "the aborted upgrade never finished")
+	})
 	if n := p.execCount(); n != 0 {
 		t.Errorf("exec ran %d times with a session live; want 0", n)
 	}
@@ -493,7 +488,7 @@ func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
 
 	// That session ends → the upgrade is retried and completes.
 	srv.untrackConn(sc2)
-	waitFor(t, func() bool { return p.execCount() == 1 }, "the retried upgrade did not re-exec")
+	eventually(t, 5*time.Second, "the retried upgrade did not re-exec", func() bool { return p.execCount() == 1 })
 }
 
 // The pre-existing behaviour must survive: an idle node still upgrades at once,
@@ -818,8 +813,7 @@ func TestDeferredUpgradeFiresWhenSessionFallsQuiet(t *testing.T) {
 		t.Fatalf("exec ran %d times while the session was active; want 0", n)
 	}
 	// No teardown, no new welcome: only the quiet window lapsing and the ticker.
-	waitFor(t, func() bool { return p.execCount() == 1 },
-		"the deferred upgrade did not fire once the session fell quiet")
+	eventually(t, 5*time.Second, "the deferred upgrade did not fire once the session fell quiet", func() bool { return p.execCount() == 1 })
 	if got := pending(srv); got != "" {
 		t.Errorf("pendingBuild = %q after the upgrade fired, want cleared", got)
 	}
@@ -874,12 +868,10 @@ func TestDeferredUpgradeFiresWithOnlyDetachedResumeSession(t *testing.T) {
 	// Detach: the transport is cut and cannot reattach.
 	d.setOffline(true)
 	d.cut()
-	waitFor(t, func() bool { return srv.idle() },
-		"the detached resume session is still counted busy")
+	eventually(t, 5*time.Second, "the detached resume session is still counted busy", func() bool { return srv.idle() })
 
 	srv.upgradeOnWelcome(p.config(t), "bbbb")
-	waitFor(t, func() bool { return p.execCount() == 1 },
-		"the upgrade did not fire with only a detached resume session")
+	eventually(t, 5*time.Second, "the upgrade did not fire with only a detached resume session", func() bool { return p.execCount() == 1 })
 	// Clear the armed build so closeResume's teardown does not start a second
 	// upgrade against the restored test seams.
 	disarm(t, srv)
@@ -918,10 +910,8 @@ func TestDeferredUpgradeFiresWhenConnectedResumeSessionFallsQuiet(t *testing.T) 
 
 	// No teardown, no new welcome, and PINGs arrive every 40ms (< 400ms quietWindow):
 	// the session must still become quiet and the ticker must fire the upgrade.
-	waitFor(t, func() bool { return srv.idle() },
-		"connected resumed session with periodic PINGs never became quiet")
-	waitFor(t, func() bool { return p.execCount() == 1 },
-		"the deferred upgrade did not fire once the connected resumed session fell quiet")
+	eventually(t, 5*time.Second, "connected resumed session with periodic PINGs never became quiet", func() bool { return srv.idle() })
+	eventually(t, 5*time.Second, "the deferred upgrade did not fire once the connected resumed session fell quiet", func() bool { return p.execCount() == 1 })
 	if got := pending(srv); got != "" {
 		t.Errorf("pendingBuild = %q after the upgrade fired, want cleared", got)
 	}
@@ -956,8 +946,7 @@ func TestWelcomeUpgradeAbortedMidDownloadStartsQuietWatch(t *testing.T) {
 
 	// No teardown: once the session that aborted the download falls quiet,
 	// the quiet-watch ticker started on errUpgradeAborted must fire the upgrade.
-	waitFor(t, func() bool { return p.execCount() == 1 },
-		"welcome-path aborted upgrade did not fire once the session fell quiet")
+	eventually(t, 5*time.Second, "welcome-path aborted upgrade did not fire once the session fell quiet", func() bool { return p.execCount() == 1 })
 	if got := pending(srv); got != "" {
 		t.Errorf("pendingBuild = %q after the upgrade fired, want cleared", got)
 	}
@@ -990,11 +979,11 @@ func TestStartQuietWatchStopsOnContextCancel(t *testing.T) {
 
 	cancel()
 
-	waitFor(t, func() bool {
+	eventually(t, 5*time.Second, "srv.quietWatch remained true after ctx cancel", func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
 		return !srv.quietWatch
-	}, "srv.quietWatch remained true after ctx cancel")
+	})
 
 	if got := pending(srv); got != "bbbb" {
 		t.Fatalf("pendingBuild = %q after ctx cancel, want %q still armed", got, "bbbb")

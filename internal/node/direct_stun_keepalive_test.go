@@ -115,10 +115,9 @@ func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
 	}()
 
 	// Wait for at least 3 lightweight keepalive ticks.
-	deadline := time.Now().Add(3 * time.Second)
-	for dl.stunKeepaliveCount.Load() < 3 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 3*time.Second, "3 lightweight keepalive ticks", func() bool {
+		return dl.stunKeepaliveCount.Load() >= 3
+	})
 	cancel()
 	<-loopDone
 
@@ -267,18 +266,16 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 	}()
 
 	// Wait for initial refreshStun.
-	deadline := time.Now().Add(2 * time.Second)
-	for dl.stunRefreshCount.Load() < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "initial refreshStun", func() bool {
+		return dl.stunRefreshCount.Load() >= 1
+	})
 
 	// Trigger a netmon change -> must run full refreshStun.
 	changes <- netmon.Change{Reason: netmon.ReasonIface}
 
-	deadline = time.Now().Add(2 * time.Second)
-	for dl.stunRefreshCount.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "netmon full refreshStun", func() bool {
+		return dl.stunRefreshCount.Load() >= 2
+	})
 	cancel()
 	<-loopDone
 
@@ -465,10 +462,9 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	}()
 
 	// Wait for initial gather.
-	deadline := time.Now().Add(2 * time.Second)
-	for dl.stunRefreshCount.Load() < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "initial gather", func() bool {
+		return dl.stunRefreshCount.Load() >= 1
+	})
 
 	// Blackhole STUN while firing several rapid network changes, then switch to
 	// mappedNew on the final change.

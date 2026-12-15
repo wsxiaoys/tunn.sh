@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -259,48 +260,51 @@ func TestRelayTableAntiAmplificationForwardAndRebind(t *testing.T) {
 // SteadyStateLifetime of idle inactivity.
 func TestRelaySlotLifetimes(t *testing.T) {
 	t.Parallel()
-	tt := newRelayTable(80*time.Millisecond, 150*time.Millisecond, 8)
-	defer tt.Close()
+	synctest.Test(t, func(t *testing.T) {
+		tt := newRelayTable(80*time.Millisecond, 150*time.Millisecond, 8)
+		defer tt.Close()
 
-	// 1. Unbound slot expires after BindLifetime.
-	if _, ok := tt.install(1, "expA", "expB", nil, nil, 0, 0); !ok {
-		t.Fatal("install unbound slot")
-	}
-	if got := tt.activeCount(); got != 1 {
-		t.Fatalf("activeCount = %d; want 1", got)
-	}
-	eventually(t, 2*time.Second, "unbound slot to expire", func() bool {
-		return tt.activeCount() == 0
-	})
-
-	// 2. Bound slot survives past BindLifetime and expires after SteadyStateLifetime.
-	if _, ok := tt.install(2, "stA", "stB", nil, nil, 60*time.Millisecond, 160*time.Millisecond); !ok {
-		t.Fatal("install bound slot")
-	}
-	noopWrite := func(p []byte, _ net.Addr) (int, error) { return len(p), nil }
-	bindFast := func(addr *net.UDPAddr, tok string) {
-		var chal []byte
-		capWrite := func(p []byte, _ net.Addr) (int, error) {
-			chal = append([]byte(nil), p...)
-			return len(p), nil
+		// 1. Unbound slot expires after BindLifetime.
+		if _, ok := tt.install(1, "expA", "expB", nil, nil, 0, 0); !ok {
+			t.Fatal("install unbound slot")
 		}
-		req := proto.EncodeGeneveBindReq(2, tok)
-		tt.handleControl(2, addr, req[proto.GeneveHeaderLen:], capWrite)
-		nonce, _ := proto.DecodeGeneveBindChallenge(chal[proto.GeneveHeaderLen:])
-		ans := proto.EncodeGeneveBindAnswer(2, nonce)
-		tt.handleControl(2, addr, ans[proto.GeneveHeaderLen:], noopWrite)
-	}
-	bindFast(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10001}, "stA")
-	bindFast(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10002}, "stB")
+		if got := tt.activeCount(); got != 1 {
+			t.Fatalf("activeCount = %d; want 1", got)
+		}
+		eventually(t, 2*time.Second, "unbound slot to expire", func() bool {
+			return tt.activeCount() == 0
+		})
 
-	// After BindLifetime (60ms), the bound slot must still be live.
-	time.Sleep(90 * time.Millisecond)
-	if got := tt.activeCount(); got != 1 {
-		t.Fatalf("bound slot expired at BindLifetime: activeCount = %d", got)
-	}
-	// After SteadyStateLifetime (160ms total idle), it must be reclaimed.
-	eventually(t, 2*time.Second, "idle bound slot to expire", func() bool {
-		return tt.activeCount() == 0
+		// 2. Bound slot survives past BindLifetime and expires after SteadyStateLifetime.
+		if _, ok := tt.install(2, "stA", "stB", nil, nil, 60*time.Millisecond, 160*time.Millisecond); !ok {
+			t.Fatal("install bound slot")
+		}
+		noopWrite := func(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+		bindFast := func(addr *net.UDPAddr, tok string) {
+			var chal []byte
+			capWrite := func(p []byte, _ net.Addr) (int, error) {
+				chal = append([]byte(nil), p...)
+				return len(p), nil
+			}
+			req := proto.EncodeGeneveBindReq(2, tok)
+			tt.handleControl(2, addr, req[proto.GeneveHeaderLen:], capWrite)
+			nonce, _ := proto.DecodeGeneveBindChallenge(chal[proto.GeneveHeaderLen:])
+			ans := proto.EncodeGeneveBindAnswer(2, nonce)
+			tt.handleControl(2, addr, ans[proto.GeneveHeaderLen:], noopWrite)
+		}
+		bindFast(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10001}, "stA")
+		bindFast(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10002}, "stB")
+
+		// After BindLifetime (60ms), the bound slot must still be live.
+		time.Sleep(90 * time.Millisecond)
+		synctest.Wait()
+		if got := tt.activeCount(); got != 1 {
+			t.Fatalf("bound slot expired at BindLifetime: activeCount = %d", got)
+		}
+		// After SteadyStateLifetime (160ms total idle), it must be reclaimed.
+		eventually(t, 2*time.Second, "idle bound slot to expire", func() bool {
+			return tt.activeCount() == 0
+		})
 	})
 }
 
