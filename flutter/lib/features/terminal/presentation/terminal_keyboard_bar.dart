@@ -602,7 +602,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
             alignment: Alignment.center,
             children: [
               Icon(
-                Icons.add_photo_alternate_rounded,
+                Icons.image_rounded,
                 color: iconColor,
                 size: 20,
               ),

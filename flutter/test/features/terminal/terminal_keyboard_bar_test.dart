@@ -156,7 +156,7 @@ void main() {
       final order = <Finder>[
         find.text('Esc'),
         find.text('Tab'),
-        find.byIcon(Icons.add_photo_alternate_rounded),
+        find.byIcon(Icons.image_rounded),
         find.byIcon(Icons.keyboard_return_rounded),
         find.byIcon(Icons.content_paste_rounded),
         find.text('Ctrl'),
@@ -188,7 +188,7 @@ void main() {
     );
 
     final tab = find.byKey(keyboardBarTabKey);
-    final upload = find.byIcon(Icons.add_photo_alternate_rounded);
+    final upload = find.byIcon(Icons.image_rounded);
     final enter = find.byKey(keyboardBarEnterKey);
     expect(tab, findsOneWidget);
     expect(upload, findsOneWidget);
@@ -223,7 +223,7 @@ void main() {
 
     // The bar drops the Upload key entirely, and the strip still runs
     // ^C → Up / Down.
-    expect(find.byIcon(Icons.add_photo_alternate_rounded), findsNothing);
+    expect(find.byIcon(Icons.image_rounded), findsNothing);
     expect(find.text('^C'), findsOneWidget);
     expect(find.byIcon(Icons.keyboard_arrow_up_rounded), findsOneWidget);
     expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
@@ -241,7 +241,7 @@ void main() {
         onUploadLongPress: () => longPresses += 1,
       );
 
-      final upload = find.byIcon(Icons.add_photo_alternate_rounded);
+      final upload = find.byIcon(Icons.image_rounded);
       expect(upload, findsOneWidget);
       expect(
         find.byKey(const ValueKey('terminal-upload-long-press-indicator')),

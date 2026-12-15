@@ -824,7 +824,7 @@ void main() {
       );
 
       await tester.scrollUntilVisible(
-        find.byIcon(Icons.add_photo_alternate_rounded),
+        find.byIcon(Icons.image_rounded),
         80,
         scrollable: find
             .descendant(
@@ -833,7 +833,7 @@ void main() {
             )
             .first,
       );
-      await tester.tap(find.byIcon(Icons.add_photo_alternate_rounded));
+      await tester.tap(find.byIcon(Icons.image_rounded));
       await tester.pump();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
