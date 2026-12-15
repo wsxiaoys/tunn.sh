@@ -104,6 +104,10 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 			return w, nil, nil
 		}
 		if r.awaitEarly0RTT(ctx, w) {
+			if w.rttPending && !w.dialStart.IsZero() {
+				w.rtt = clampRTT(time.Since(w.dialStart))
+				w.rttPending = false
+			}
 			r.dbg("%s link (early punch)", w.kind)
 			r.reportRoute(w)
 			return w, nil, nil

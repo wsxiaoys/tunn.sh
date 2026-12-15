@@ -477,6 +477,11 @@ type runner struct {
 	// meaning same-public-IPv4 WAN punches cannot loop back through the NAT
 	// and should be skipped.
 	noHairpin atomic.Bool
+	// carryoverEpoch captures the roamEpoch at the start of relayFirstRace so
+	// carryoverSwap can abort immediately if a network roam occurred before the
+	// carryover swap lands.
+	carryoverEpoch    atomic.Uint64
+	carryoverEpochSet atomic.Bool
 }
 
 // directFlags is the flags byte this caller writes in a direct-link hello:
@@ -545,8 +550,12 @@ type winner struct {
 	// dial returns before the handshake settles, so its elapsed time is not the
 	// path's RTT. The connect itself is done — the caller's first byte rode the
 	// 0-RTT flight — so reportRoute defers the route report until the handshake
-	// finishes and the real value is known (see dialWinner).
+	// finishes and the real value is known (see bind0RTTRouteReport).
 	rttPending bool
+	// dialStart records when the QUIC handshake started for an unsettled 0-RTT
+	// winner so bind0RTTRouteReport can compute the settled handshake RTT once
+	// the winner is actually adopted as the active direct transport.
+	dialStart time.Time
 	// handshakeDone and earlySettled are set on an unsettled 0-RTT winner so a
 	// caller can bound how long it waits for the peer's QUIC handshake (or a
 	// 0-RTT-rejected 1-RTT recovery) before closing the dead link and falling

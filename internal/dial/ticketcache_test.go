@@ -293,6 +293,8 @@ func TestDirect0RTTDefersRouteRTT(t *testing.T) {
 	if !w.rttPending {
 		t.Fatal("a 0-RTT winner was not marked pending: its RTT would be reported as ~0")
 	}
+	r.setPathTier(pathDirect)
+	r.setActiveDirect(w)
 	select {
 	case rt := <-routes:
 		if rt.RTT <= d {
@@ -348,6 +350,8 @@ func TestDirect0RTTParksRouteWhileLinkDown(t *testing.T) {
 	if !w.rttPending {
 		t.Fatal("a 0-RTT winner was not marked pending")
 	}
+	r.setPathTier(pathDirect)
+	r.setActiveDirect(w)
 
 	// 4. Wait for the handshake to settle, then verify OnRoute does not fire
 	// while the link is still down.

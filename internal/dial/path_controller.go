@@ -464,6 +464,27 @@ func (pc *pathController) reportOrPark(w *winner) *winner {
 	return pc.publishRoute(w)
 }
 
+// reportOrParkIfTier records routeKind and returns w (or parks it while
+// linkDown) only if the controller is currently on wantTier. Used by deferred
+// 0-RTT handshake-complete reporting so a superseded direct dial never
+// overwrites a relay/peer-relay route.
+func (pc *pathController) reportOrParkIfTier(w *winner, wantTier pathTier) *winner {
+	if w == nil {
+		return nil
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if pc.tier != wantTier {
+		return nil
+	}
+	pc.routeKind = w.kind
+	if pc.linkDown {
+		pc.parkedRoute = w
+		return nil
+	}
+	return w
+}
+
 func (pc *pathController) flushParkedRoute() *winner {
 	pc.mu.Lock()
 	p := pc.parkedRoute
