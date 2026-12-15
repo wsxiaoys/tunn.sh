@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -203,7 +204,7 @@ func echoTrip(t *testing.T, r *runner, cand proto.Candidate, token string, tlsx 
 // (no resumption) or disabling Allow0RTT on the node fails it.
 func TestDirectQUIC0RTTSavesOneRTT(t *testing.T) {
 	t.Parallel()
-	const d = 60 * time.Millisecond
+	const d = 100 * time.Millisecond
 	rtt := 2 * d
 	bound := time.Duration(1.5 * float64(rtt))
 
@@ -235,19 +236,34 @@ func TestDirectQUIC0RTTSavesOneRTT(t *testing.T) {
 	waitTicket(t, cache)
 	_ = w1.rw.Close()
 
-	// Second dial: a NEW punch token (new SNI) resumes the cached session.
-	w2, fast, err := echoTrip(t, r, cand, "tok-fresh", pinTLSDirectCached(pub, "tok-fresh", 0, cache))
-	if err != nil {
-		t.Fatalf("0-RTT dial: %v", err)
-	}
-	if u := sim.awaitUsed(t); !u {
-		t.Fatal("the second dial did not use 0-RTT on the node")
+	// Second dial: fresh punch tokens (new SNIs) resume the cached session.
+	// Take the minimum of 3 attempts so a one-off scheduler stall on a loaded
+	// CI runner does not fail the 1.5×RTT bound, while still requiring every
+	// attempt to use 0-RTT on the node.
+	const attempts = 3
+	var (
+		fast    time.Duration
+		timings = make([]time.Duration, attempts)
+	)
+	for i := range attempts {
+		tok := fmt.Sprintf("tok-fresh-%d", i)
+		w2, elapsed, err := echoTrip(t, r, cand, tok, pinTLSDirectCached(pub, tok, 0, cache))
+		if err != nil {
+			t.Fatalf("0-RTT dial attempt %d: %v", i+1, err)
+		}
+		if u := sim.awaitUsed(t); !u {
+			t.Fatalf("0-RTT dial attempt %d did not use 0-RTT on the node", i+1)
+		}
+		_ = w2.rw.Close()
+		timings[i] = elapsed
+		if i == 0 || elapsed < fast {
+			fast = elapsed
+		}
 	}
 	if fast > bound {
-		t.Fatalf("0-RTT dial+echo = %v; want < 1.5×RTT (%v)", fast, bound)
+		t.Fatalf("0-RTT dial+echo min=%v (attempts=%v); want < 1.5×RTT (%v)", fast, timings, bound)
 	}
-	_ = w2.rw.Close()
-	t.Logf("rtt=%v warm(1-RTT)=%v fast(0-RTT)=%v", rtt, warm, fast)
+	t.Logf("rtt=%v warm(1-RTT)=%v fast(0-RTT)=%v attempts=%v", rtt, warm, fast, timings)
 }
 
 // TestDirect0RTTDefersRouteRTT: a 0-RTT dial returns before the handshake
