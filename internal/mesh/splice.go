@@ -175,7 +175,8 @@ type Stream struct {
 // once if it now names another edge or a newer registration.
 //
 // The errors are those callers already map: ErrOffline, ErrDenied,
-// ErrUnsupported and store.ErrUnavailable. Close a Stream that is not relayed.
+// ErrUnsupported, ErrTooManyStreams, and store.ErrUnavailable. Close a Stream
+// that is not relayed.
 func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 	return m.OpenWithPayload(t, kind, nil)
 }
@@ -212,6 +213,8 @@ func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream,
 			return nil, errUnsupported(kind)
 		case interedge.ResultUnavailable:
 			return nil, store.ErrUnavailable
+		case interedge.ResultTooManyStreams:
+			return nil, ErrTooManyStreams
 		}
 		// Offline: the lease was stale. The node may have moved, here or
 		// to another edge; this edge never deletes a lease it does not hold,
@@ -248,29 +251,48 @@ func (m *Mesh) openLocal(t *Target, n *Node, kind string, payload []byte) (*Stre
 var errNodeGone = errors.New("node tunnel closed")
 
 // openNode opens a stream of kind on n's tunnel, writes its header, then
-// payload behind it when set. It is the one place a session's node stream is
-// opened (a local session, the holding edge of a splice, a browser terminal),
-// so it is where the stream is shaped to m.SessionRate, once per session: a
-// spliced session is shaped on the holding edge only.
+// payload behind it when set. It is the one place a node stream is opened (a
+// local session, the holding edge of a splice), so for data streams
+// (StreamSSH, StreamSSHResume) it enforces the per-node concurrent stream cap
+// (MaxNodeDataStreams) and shapes the stream against n's shared per-node rate
+// limiter (m.NodeRate), on the holding edge only. Signaling and diagnostic
+// streams are neither capped nor shaped.
 func (m *Mesh) openNode(n *Node, kind string, payload []byte) (io.ReadWriteCloser, error) {
 	if !n.Serves(kind) {
 		return nil, errUnsupported(kind)
 	}
+	data := isDataStream(kind)
+	if data && !n.acquireDataStream(MaxNodeDataStreams) {
+		return nil, ErrTooManyStreams
+	}
 	st, err := n.sess.OpenStream()
 	if err != nil {
+		if data {
+			n.releaseDataStream()
+		}
 		return nil, errNodeGone
 	}
 	if err := proto.WriteStreamHeader(st, kind); err != nil {
 		abort(st)
+		if data {
+			n.releaseDataStream()
+		}
 		return nil, errNodeGone
 	}
 	if len(payload) > 0 {
 		if _, err := st.Write(payload); err != nil {
 			abort(st)
+			if data {
+				n.releaseDataStream()
+			}
 			return nil, errNodeGone
 		}
 	}
-	return shape(st, m.SessionRate, m.SessionBurst), nil
+	if !data {
+		return st, nil
+	}
+	lim, slice := n.limiter(m.NodeRate, m.NodeBurst)
+	return &trackedStream{st: shapeWithLimiter(st, lim, slice), node: n}, nil
 }
 
 // splice opens a stream to the edge holding l's node and asks it for the
@@ -334,7 +356,11 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 	var ns io.ReadWriteCloser
 	if result == interedge.ResultOK {
 		if ns, err = m.openNode(n, open.Kind, nil); err != nil {
-			result = interedge.ResultOffline
+			if errors.Is(err, ErrTooManyStreams) {
+				result = interedge.ResultTooManyStreams
+			} else {
+				result = interedge.ResultOffline
+			}
 		}
 	}
 	slog.Info("inter-edge splice in", "peer", peer, "kind", open.Kind, "node", name, "result", result)
@@ -445,8 +471,13 @@ func add(n *atomic.Int64, c int64) {
 // Read blocked on the stream keeps waiting for the far side's FIN. A read
 // deadline in the past returns that Read now, so a torn-down splice never
 // waits on the other side; the FIN still tells the far side, which tears
-// its own half down the same way. A shaped stream's pending waits end too.
+// its own half down the same way. A tracked data stream's concurrency slot is
+// released and a shaped stream's pending waits end too.
 func abort(c io.Closer) {
+	if t, ok := c.(*trackedStream); ok {
+		t.release()
+		c = t.st
+	}
 	if s, ok := c.(*shapedStream); ok {
 		s.cancel()
 		c = s.st

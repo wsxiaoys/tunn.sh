@@ -77,8 +77,8 @@ func TestParseConfigValid(t *testing.T) {
 		if cfg.RelayURL != server.DefaultRelayURL {
 			t.Errorf("RelayURL = %q, want %q", cfg.RelayURL, server.DefaultRelayURL)
 		}
-		if cfg.SessionRate != mesh.DefaultSessionRate {
-			t.Errorf("SessionRate = %d, want %d", cfg.SessionRate, mesh.DefaultSessionRate)
+		if cfg.NodeRate != mesh.DefaultNodeRate {
+			t.Errorf("NodeRate = %d, want %d", cfg.NodeRate, mesh.DefaultNodeRate)
 		}
 	})
 
@@ -98,7 +98,7 @@ func TestParseConfigValid(t *testing.T) {
 				"--edge-addr", "auto",
 				"--edge-region", "sin",
 				"--stun-addr", "203.0.113.7:3478",
-				"--session-rate", "0",
+				"--node-rate", "0",
 			},
 			mapEnv(map[string]string{
 				"TUNN_REDIS_URL": "redis://localhost:6379/0",
@@ -137,8 +137,8 @@ func TestParseConfigValid(t *testing.T) {
 		if cfg.STUNAddr != "203.0.113.7:3478" {
 			t.Errorf("STUNAddr = %q", cfg.STUNAddr)
 		}
-		if cfg.SessionRate != 0 {
-			t.Errorf("SessionRate = %d, want 0", cfg.SessionRate)
+		if cfg.NodeRate != 0 {
+			t.Errorf("NodeRate = %d, want 0", cfg.NodeRate)
 		}
 	})
 

@@ -56,7 +56,7 @@ the pseudo-host `<name>.tunn`, and runs a nested SSH session on the relayed
 stream (the node's embedded SSH server is the far end). `--cmd` defaults to
 `cat`, so the payload is echoed and both directions carry traffic.
 
-The edge runs with `--session-rate 0`: the per-session rate limit is a policy
+The edge runs with `--node-rate 0`: the per-node rate limit is a policy
 knob, not the relay's cost, and it would cap the measurement at 1 Mbit/s.
 
 ## Running it
@@ -161,8 +161,8 @@ Redis is its own database (`--disable-eviction --no-replicas`, `nrt`).
 | sampler | the operator-local generator recipe's sampler, run **on the edge's Machine**, reading `/proc/<edge>/stat`, `status` and `io` once a second |
 
 The two Machines ping each other in 0.8 ms with 0 % loss. The edge ran the
-production server image, built from this tree with `--session-rate 0`: the
-per-session rate limit is policy, and this table is about the relay's cost. The
+production server image, built from this tree with `--node-rate 0`: the
+per-node rate limit is policy, and this table is about the relay's cost. The
 harness ran in its remote shape (`--redis <scratch> --relay
 tunn-load.internal:2222`), so the room lives in the scratch Redis, the nodes
 dial the edge over the private network, and the edge's CPU, RSS and syscalls

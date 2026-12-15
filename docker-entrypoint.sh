@@ -26,9 +26,9 @@
 #                 (rung 2) path, e.g. "203.0.113.7:3478"; on a host whose
 #                 ingress preserves the client source IP and port, bind that
 #                 address so the mapping survives; unset = off
-#   TUNN_SESSION_RATE bytes per second each session to a node (ssh -J,
-#                 browser terminal) may move, both directions together,
-#                 after its first chunk (default 125000; 0 = no limit)
+#   TUNN_NODE_RATE bytes per second a node's relayed data streams (ssh -J)
+#                 may move in aggregate, both directions together,
+#                 after its first burst (default 125000; 0 = no limit)
 #
 # tunn.sh (HTTP/WebSocket relay for the mobile app and :443 fallback):
 #   TUNN_WEB_ADDR       relay HTTP/WebSocket listen address (default :8080; empty = off)
@@ -88,7 +88,7 @@ case "$edge_region" in
 esac
 [ -n "$edge_region" ] && set -- --edge-region "$edge_region" "$@"
 [ -n "${TUNN_STUN_ADDR:-}" ] && set -- --stun-addr "$TUNN_STUN_ADDR" "$@"
-[ -n "${TUNN_SESSION_RATE:-}" ] && set -- --session-rate "$TUNN_SESSION_RATE" "$@"
+[ -n "${TUNN_NODE_RATE:-}" ] && set -- --node-rate "$TUNN_NODE_RATE" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
 # --key (which would be a second, conflicting source) must not be passed.

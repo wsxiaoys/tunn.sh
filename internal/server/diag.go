@@ -24,8 +24,9 @@ var diagTimeout = 30 * time.Second
 //
 // It authorizes the caller with the same Mesh.Resolve check `punch` and
 // `resolve` use, and opens the stream through Mesh.Open, which reuses the
-// inter-edge splice when the node is held by another edge, inherits the mesh's
-// per-session rate shaping (Mesh.SessionRate), and refuses a node whose client
+// inter-edge splice when the node is held by another edge, bypasses the
+// per-node data stream rate limit and concurrency cap (StreamDiag is a
+// diagnostic stream), and refuses a node whose client
 // does not serve StreamDiag (an old node) with a clean error. Every failure —
 // unknown, offline or denied target, or an old node — is an error on stderr and
 // a non-zero exit, so a caller learns immediately that diagnostics are

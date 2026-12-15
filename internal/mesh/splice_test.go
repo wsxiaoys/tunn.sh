@@ -711,3 +711,222 @@ func TestTargetMetadataLocalAndRemote(t *testing.T) {
 		t.Errorf("remote Streams = %s, want [ssh relay]", got)
 	}
 }
+
+// Per-node concurrent data stream cap (MaxNodeDataStreams = 16):
+//   - 16 concurrent StreamSSH / StreamSSHResume streams succeed; the 17th fails
+//     with ErrTooManyStreams.
+//   - Half-close (Close on the underlying stream) does not release the slot
+//     until abort tears the stream down.
+//   - Stream.Close() and Stream.Relay() teardown both release slots, with or
+//     without rate shaping enabled.
+//   - Signaling and diagnostic streams (StreamPunch, StreamRelay, StreamDiag)
+//     are neither capped nor rate-shaped even when all 16 data slots are full
+//     and the node's rate bucket is empty.
+func TestNodeDataStreamCapAndExemptions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		rate  int
+		burst int
+	}{
+		{name: "shaped", rate: 100_000, burst: 8_000},
+		{name: "unshaped", rate: 0, burst: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st, err := store.Open("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := New(st)
+			m.NodeRate, m.NodeBurst = tc.rate, tc.burst
+			admin, key := newKey(t), newKey(t)
+			room, err := st.CreateRoom(admin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.AddNode(room.ID, key, "gpu"); err != nil {
+				t.Fatal(err)
+			}
+			n := connectHello(t, m, key, proto.Msg{
+				Type:     proto.TypeHello,
+				Platform: "linux/amd64",
+				Streams:  []string{proto.StreamSSH, proto.StreamSSHResume, proto.StreamPunch, proto.StreamRelay, proto.StreamDiag},
+			})
+			nodeStreams(n, func(kind string, conn net.Conn) {
+				defer conn.Close()
+				if !isDataStream(kind) {
+					// Echo back everything until EOF.
+					_, _ = io.Copy(conn, conn)
+					return
+				}
+				_, _ = io.Copy(io.Discard, conn)
+			})
+
+			tg, err := m.Resolve(admin, "gpu.tunn")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Open MaxNodeDataStreams mixing StreamSSH and StreamSSHResume.
+			streams := make([]*Stream, MaxNodeDataStreams)
+			for i := range streams {
+				kind := proto.StreamSSH
+				if i%2 == 1 {
+					kind = proto.StreamSSHResume
+				}
+				s, err := m.Open(tg, kind)
+				if err != nil {
+					t.Fatalf("open data stream %d (%s): %v", i, kind, err)
+				}
+				streams[i] = s
+			}
+			defer func() {
+				for _, s := range streams {
+					if s != nil {
+						s.Close()
+					}
+				}
+			}()
+
+			// 17th data stream (both SSH and SSHResume) must fail with ErrTooManyStreams.
+			for _, kind := range []string{proto.StreamSSH, proto.StreamSSHResume} {
+				if _, err := m.Open(tg, kind); !errors.Is(err, ErrTooManyStreams) {
+					t.Fatalf("17th %s open: %v; want ErrTooManyStreams", kind, err)
+				}
+			}
+
+			// When shaped, empty the node's bucket on stream 0 so we prove
+			// non-data streams are unshaped even with an empty bucket.
+			if tc.rate > 0 {
+				if _, err := streams[0].Write(make([]byte, tc.burst)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Signaling and diagnostic streams still open and transfer unshaped
+			// while all 16 data stream slots are full and the bucket is empty.
+			const probeSize = 32_000 // > 4× burst; would take >300ms if shaped
+			for _, kind := range []string{proto.StreamPunch, proto.StreamRelay, proto.StreamDiag} {
+				start := time.Now()
+				s, err := m.Open(tg, kind)
+				if err != nil {
+					t.Fatalf("open %s at cap: %v; want success", kind, err)
+				}
+				go func() {
+					_, _ = s.Write(make([]byte, probeSize))
+					_ = s.st.Close() // FIN so node's echo finishes
+				}()
+				got, err := io.ReadAll(s)
+				s.Close()
+				if err != nil || len(got) != probeSize {
+					t.Fatalf("%s echo: got %d bytes, %v; want %d", kind, len(got), err, probeSize)
+				}
+				if d := time.Since(start); d > 200*time.Millisecond {
+					t.Fatalf("%s transfer of %d bytes took %s; want unshaped (<200ms)", kind, probeSize, d)
+				}
+			}
+
+			// Half-close (Close on the underlying trackedStream) does NOT release the slot.
+			if err := streams[0].st.Close(); err != nil {
+				t.Fatalf("half-close: %v", err)
+			}
+			if _, err := m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
+				t.Fatalf("open after half-close: %v; want ErrTooManyStreams", err)
+			}
+
+			// Stream.Close() calls abort and releases the slot exactly once:
+			// a second Close must not double-decrement dataStreams.
+			streams[0].Close()
+			streams[0].Close()
+			streams[0] = nil
+			replacement, err := m.Open(tg, proto.StreamSSH)
+			if err != nil {
+				t.Fatalf("open after Stream.Close: %v", err)
+			}
+			streams[0] = replacement
+			if _, err := m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
+				t.Fatalf("open after double Close + replacement: %v; want ErrTooManyStreams", err)
+			}
+
+			// Stream.Relay() teardown releases the slot.
+			caller, edge := tcpPair(t)
+			relayed := make(chan struct{})
+			toRelay := streams[1]
+			streams[1] = nil
+			go func() { toRelay.Relay(edge, edge.CloseWrite); close(relayed) }()
+			caller.Close()
+			select {
+			case <-relayed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("relay did not finish")
+			}
+			s, err := m.Open(tg, proto.StreamSSHResume)
+			if err != nil {
+				t.Fatalf("open after Stream.Relay teardown: %v", err)
+			}
+			streams[1] = s
+		})
+	}
+}
+
+// Cross-edge splice propagates ErrTooManyStreams from the holding edge without
+// forgetting or evicting the node's lease on the caller's edge.
+func TestSpliceTooManyStreamsPropagatesWithoutEvictingLease(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
+	key := newKey(t)
+	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	n := connectLeased(t, b.m, key)
+	nodeStreams(n, func(_ string, conn net.Conn) {
+		_, _ = io.Copy(io.Discard, conn)
+		conn.Close()
+	})
+
+	tg, err := a.m.Resolve(f.admin, "gpu.tunn")
+	if err != nil || tg.node != nil {
+		t.Fatalf("resolve on a: %+v, %v; want remote target", tg, err)
+	}
+
+	streams := make([]*Stream, MaxNodeDataStreams)
+	for i := range streams {
+		s, err := a.m.Open(tg, proto.StreamSSH)
+		if err != nil {
+			t.Fatalf("spliced open %d: %v", i, err)
+		}
+		streams[i] = s
+	}
+	defer func() {
+		for _, s := range streams {
+			if s != nil {
+				s.Close()
+			}
+		}
+	}()
+
+	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrTooManyStreams) {
+		t.Fatalf("17th spliced open: %v; want ErrTooManyStreams", err)
+	}
+	// The lease must still be known to edge a and intact in Redis.
+	if on := a.m.Online(f.room); len(on) != 1 || on[0].Name != "gpu" {
+		t.Fatalf("edge a online after ErrTooManyStreams = %+v; want gpu still present", on)
+	}
+	if _, ok := leaseOf(t, a.m, key); !ok {
+		t.Fatal("lease disappeared after ErrTooManyStreams")
+	}
+
+	// Closing one spliced stream frees a slot on b so a new open succeeds.
+	streams[0].Close()
+	streams[0] = nil
+	waitFor(t, "slot released on b", func() bool {
+		s, err := a.m.Open(tg, proto.StreamSSH)
+		if err != nil {
+			return false
+		}
+		streams[0] = s
+		return true
+	})
+}

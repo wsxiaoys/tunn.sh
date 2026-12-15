@@ -52,7 +52,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 
 		stunAddr = fs.String("stun-addr", "", `UDP address of the optional STUN server for the direct path, e.g. "203.0.113.7:3478" ("" = off)`)
 
-		sessionRate = fs.Int("session-rate", mesh.DefaultSessionRate, fmt.Sprintf("bytes per second each session to a node (ssh -J) may move, both directions together, after its first %d bytes (0 = no limit)", mesh.DefaultSessionBurst))
+		nodeRate    = fs.Int("node-rate", mesh.DefaultNodeRate, fmt.Sprintf("bytes per second a node's relayed data streams (ssh -J) may move in aggregate, both directions together, after a %d byte burst (0 = no limit)", mesh.DefaultNodeBurst))
 		showVersion = fs.Bool("version", false, "print build version and exit")
 	)
 	fs.Usage = func() {
@@ -136,7 +136,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		WebIPHeader: *webIP,
 		EdgeAddr:    *edgeAddr,
 		EdgeRegion:  *edgeRegion,
-		SessionRate: *sessionRate,
+		NodeRate:    *nodeRate,
 		STUNAddr:    *stunAddr,
 	}, nil
 }
