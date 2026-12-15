@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
@@ -1771,5 +1772,261 @@ func TestRedialFallsBackToLearnWhenCentralRelayFails(t *testing.T) {
 	}
 	if kind := r.currentRouteKind(); kind != "direct" {
 		t.Fatalf("currentRouteKind = %q, want %q", kind, "direct")
+	}
+}
+
+// TestRedialFailFastOnRelayTimeoutOrRefusal verifies that when fastRedial's
+// central relay fails with a setup timeout (context.DeadlineExceeded) or an
+// explicit relay-level refusal (*ssh.OpenChannelError / definitiveRefusal),
+// redialWithReason logs the failure and returns immediately to resume.Client
+// instead of stacking another 5s learn() against the same relay.
+func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
+	t.Setenv("TUNN_DEBUG", "1")
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "relay_timeout",
+			err:  fmt.Errorf("dial relay: %w", context.DeadlineExceeded),
+		},
+		{
+			name: "node_offline_open_channel_error",
+			err: &ssh.OpenChannelError{
+				Reason:  ssh.ConnectionFailed,
+				Message: "node-3.tunn: node is offline for 3s",
+			},
+		},
+		{
+			name: "definitive_refusal",
+			err:  proto.NewSignalError(proto.ErrCodeDenied, "access revoked"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var relayCalls atomic.Int32
+			var learnCalls atomic.Int32
+			var logBuf bytes.Buffer
+
+			tr := &stubRelayTransport{
+				dialRelay: func(ctx context.Context) (duplex, error) {
+					relayCalls.Add(1)
+					return nil, tc.err
+				},
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			r := &runner{
+				cfg: Config{
+					Target:    "fail-fast-target",
+					Log:       &logBuf,
+					HeadStart: 50 * time.Millisecond,
+					learnPeer: func(ctx context.Context) (peer, error) {
+						learnCalls.Add(1)
+						return peer{}, errors.New("learn should not be called")
+					},
+				},
+				transport:   tr,
+				upgradeKick: make(chan struct{}, 1),
+				resumeMode:  true,
+			}
+			defer r.shutdownUDP()
+
+			conn, err := r.redialWithReason(ctx, errors.New("probe timeout"))
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("expected nil conn on fail-fast error, got %v", conn)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("redialWithReason err = %v, want %v", err, tc.err)
+			}
+			if got := relayCalls.Load(); got != 1 {
+				t.Fatalf("relayCalls = %d, want 1", got)
+			}
+			if got := learnCalls.Load(); got != 0 {
+				t.Fatalf("learnCalls = %d, want 0 (should not fall through to learn)", got)
+			}
+			if !r.rebindNeeded.Load() {
+				t.Fatal("expected rebindNeeded to be set on fail-fast error")
+			}
+			if !strings.Contains(logBuf.String(), "resume: fast redial relay failed") {
+				t.Fatalf("expected debug log to contain fast redial failure, got:\n%s", logBuf.String())
+			}
+		})
+	}
+}
+
+// TestRedialFailFastRecoversViaLastPeerDirectWithoutLearn verifies that when
+// fastRedial's central relay fails with context.DeadlineExceeded or
+// *ssh.OpenChannelError (e.g. node offline on relay) and r.lastPeer already has
+// reachable direct candidates (even without a cached TLS ticket), redial recovers
+// directly via r.lastPeer without calling learn() against the failing relay.
+func TestRedialFailFastRecoversViaLastPeerDirectWithoutLearn(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "relay_timeout",
+			err:  fmt.Errorf("dial relay: %w", context.DeadlineExceeded),
+		},
+		{
+			name: "node_offline_open_channel_error",
+			err: &ssh.OpenChannelError{
+				Reason:  ssh.ConnectionFailed,
+				Message: "node-3.tunn: node is offline for 3s",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key := testHostKey(t)
+			pub := key.Public().(ed25519.PublicKey)
+			const tok = "known-direct-token"
+			node := startTestNode(t, key, tok, echoBackend)
+
+			var relayCalls atomic.Int32
+			var learnCalls atomic.Int32
+			tr := &stubRelayTransport{
+				dialRelay: func(ctx context.Context) (duplex, error) {
+					relayCalls.Add(1)
+					return nil, tc.err
+				},
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			r := &runner{
+				cfg: Config{
+					Target:    "direct-known-fallback",
+					Log:       io.Discard,
+					HeadStart: 50 * time.Millisecond,
+					learnPeer: func(ctx context.Context) (peer, error) {
+						learnCalls.Add(1)
+						return peer{}, errors.New("learn should not be called")
+					},
+				},
+				transport:   tr,
+				upgradeKick: make(chan struct{}, 1),
+				resumeMode:  true,
+				lastPeer: peer{
+					hostPub: pub,
+					token:   tok,
+					resume:  true,
+					cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+				},
+			}
+			if err := r.initUDP(ctx, &r.waiter); err != nil {
+				t.Fatalf("initUDP: %v", err)
+			}
+			defer r.shutdownUDP()
+
+			conn, err := r.redialWithReason(ctx, errors.New("probe timeout"))
+			if err != nil {
+				t.Fatalf("redialWithReason failed to recover via lastPeer direct: %v", err)
+			}
+			defer conn.Close()
+
+			if got := relayCalls.Load(); got != 1 {
+				t.Fatalf("relayCalls = %d, want 1", got)
+			}
+			if got := learnCalls.Load(); got != 0 {
+				t.Fatalf("learnCalls = %d, want 0 (should skip learn and try lastPeer direct)", got)
+			}
+			if kind := r.currentRouteKind(); kind != "direct" {
+				t.Fatalf("currentRouteKind = %q, want %q", kind, "direct")
+			}
+			r.pathCtrl.mu.Lock()
+			parked := r.pathCtrl.parkedRoute
+			r.pathCtrl.mu.Unlock()
+			if parked == nil || parked.kind != "direct" {
+				t.Fatalf("parkedRoute = %+v, want non-nil direct route for OnRoute flush", parked)
+			}
+		})
+	}
+}
+
+// TestRedialFailFastWithUnreachableLastPeerDoesNotDeadlock verifies that when
+// fastRedial's central relay fails fast and r.lastPeer has unreachable direct
+// candidates, redialKnownDirect is bounded by UpgradeWindow (never deadlocks
+// waiting on cnt.done) and returns the original relay error without calling learn.
+func TestRedialFailFastWithUnreachableLastPeerDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+
+	// Bind and keep open a silent UDP socket that never replies so QUIC
+	// handshakes time out rather than getting ICMP port unreachable.
+	silentPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen silent udp: %v", err)
+	}
+	defer silentPC.Close()
+	silentPort := silentPC.LocalAddr().(*net.UDPAddr).Port
+
+	relayErr := &ssh.OpenChannelError{
+		Reason:  ssh.ConnectionFailed,
+		Message: "node-3.tunn: node is offline for 3s",
+	}
+	var learnCalls atomic.Int32
+	tr := &stubRelayTransport{
+		dialRelay: func(ctx context.Context) (duplex, error) {
+			return nil, relayErr
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := &runner{
+		cfg: Config{
+			Target:        "unreachable-lastpeer",
+			Log:           io.Discard,
+			HeadStart:     30 * time.Millisecond,
+			UpgradeWindow: 150 * time.Millisecond,
+			learnPeer: func(ctx context.Context) (peer, error) {
+				learnCalls.Add(1)
+				return peer{}, errors.New("learn should not be called")
+			},
+		},
+		transport:   tr,
+		upgradeKick: make(chan struct{}, 1),
+		resumeMode:  true,
+		lastPeer: peer{
+			hostPub: pub,
+			token:   "stale-token",
+			resume:  true,
+			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: silentPort}},
+		},
+	}
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+	defer r.shutdownUDP()
+
+	start := time.Now()
+	conn, err := r.redialWithReason(ctx, errors.New("probe timeout"))
+	elapsed := time.Since(start)
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatalf("expected nil conn, got %v", conn)
+	}
+	if !errors.Is(err, relayErr) {
+		t.Fatalf("redialWithReason err = %v, want %v", err, relayErr)
+	}
+	if got := learnCalls.Load(); got != 0 {
+		t.Fatalf("learnCalls = %d, want 0", got)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("redialWithReason took %s, want prompt bounded exit (< 2s)", elapsed)
 	}
 }
