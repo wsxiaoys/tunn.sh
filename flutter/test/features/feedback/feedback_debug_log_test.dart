@@ -3,17 +3,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
-import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_sheet.dart';
 
-class _RecordingFeedbackService implements FeedbackService {
-  final List<FeedbackSubmission> submissions = <FeedbackSubmission>[];
-
-  @override
-  Future<void> submit(FeedbackSubmission submission) async {
-    submissions.add(submission);
-  }
-}
+import '../../support/feedback_doubles.dart';
 
 const _deviceInfo = DeviceFeedbackInfo(
   platform: 'ios',
@@ -32,7 +24,7 @@ const _sampleAttachment = DebugLogAttachment(
 );
 
 Widget _host(
-  _RecordingFeedbackService service, {
+  FakeFeedbackService service, {
   DebugLogAttachment? debugLogAttachment,
 }) {
   return MaterialApp(
@@ -57,7 +49,7 @@ void main() {
     testWidgets(
       'default checked, expands preview, and submits attachment',
       (tester) async {
-        final service = _RecordingFeedbackService();
+        final service = FakeFeedbackService();
         await tester.pumpWidget(
           _host(service, debugLogAttachment: _sampleAttachment),
         );
@@ -107,7 +99,7 @@ void main() {
     testWidgets('unchecking excludes debug log from submission', (
       tester,
     ) async {
-      final service = _RecordingFeedbackService();
+      final service = FakeFeedbackService();
       await tester.pumpWidget(
         _host(service, debugLogAttachment: _sampleAttachment),
       );
@@ -145,7 +137,7 @@ void main() {
     });
 
     testWidgets('hidden when debugLogAttachment is null', (tester) async {
-      final service = _RecordingFeedbackService();
+      final service = FakeFeedbackService();
       await tester.pumpWidget(_host(service));
       await tester.pumpAndSettle();
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/proto"
 )
@@ -100,19 +101,32 @@ func TestShapedStreamSliceBoundedByBurst(t *testing.T) {
 	}
 }
 
+// waitLimiterTokens polls until lim.Tokens() drops below threshold (proving
+// WaitN has reserved tokens and is blocked waiting for refill).
+func waitLimiterTokens(t *testing.T, lim *rate.Limiter, below float64) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for lim.Tokens() >= below {
+		if time.Now().After(deadline) {
+			t.Fatalf("limiter tokens = %.1f; did not drop below %.1f", lim.Tokens(), below)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // abort ends a write and a read waiting on an empty bucket at once.
 func TestShapedStreamAbortEndsWaits(t *testing.T) {
 	t.Parallel()
 	const bytesPerSec, burst = 1_000, 1_000
 	near, far := yamuxStreamPair(t)
-	s := shape(near, bytesPerSec, burst)
+	s := shape(near, bytesPerSec, burst).(*shapedStream)
 	go io.Copy(io.Discard, far)
 	go far.Write(make([]byte, 10_000))
 
 	wrote, read := make(chan error, 1), make(chan error, 1)
 	go func() { _, err := s.Write(make([]byte, 10_000)); wrote <- err }() // 10 s at this rate
 	go func() { _, err := io.ReadFull(s, make([]byte, 10_000)); read <- err }()
-	time.Sleep(100 * time.Millisecond)
+	waitLimiterTokens(t, s.lim, 0)
 	start := time.Now()
 	abort(s)
 	for name, ch := range map[string]chan error{"write": wrote, "read": read} {
@@ -230,7 +244,8 @@ func TestSharedLimiterAbortIsolatesStreams(t *testing.T) {
 	go func() { _, err := s1.Write(make([]byte, 200_000)); err1 <- err }() // 2s
 	go func() { _, err := s2.Write(make([]byte, 20_000)); err2 <- err }()  // 200ms
 
-	time.Sleep(30 * time.Millisecond)
+	// Wait until both streams have reserved a slice on the depleted bucket.
+	waitLimiterTokens(t, lim, -float64(slice))
 	start := time.Now()
 	abort(s1)
 

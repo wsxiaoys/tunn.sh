@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:async';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -17,6 +17,26 @@ String _countingLoader() {
 String? _countingNullLoader() {
   _isolateLoadCount++;
   return null;
+}
+
+Future<int> Function(String) _gatedIsolateIdTask(SendPort startedSendPort) {
+  return (String lib) async {
+    final releasePort = ReceivePort();
+    startedSendPort.send(releasePort.sendPort);
+    await releasePort.first;
+    releasePort.close();
+    return Isolate.current.hashCode;
+  };
+}
+
+Future<String> Function(String) _gatedCompletedTask(SendPort startedSendPort) {
+  return (String lib) async {
+    final releasePort = ReceivePort();
+    startedSendPort.send(releasePort.sendPort);
+    await releasePort.first;
+    releasePort.close();
+    return 'completed:$lib';
+  };
 }
 
 class _UnsendableError implements Exception {
@@ -125,27 +145,28 @@ void main() {
         addTearDown(pool.close);
 
         final completionOrder = <String>[];
-        final slowFuture = pool.run((lib) {
-          sleep(const Duration(milliseconds: 300));
-          return Isolate.current.hashCode;
-        }).then((id) {
+        final startedPort = ReceivePort();
+        addTearDown(startedPort.close);
+        final startedSendPort = startedPort.sendPort;
+
+        final slowFuture = pool.run(_gatedIsolateIdTask(startedSendPort)).then((
+          id,
+        ) {
           completionOrder.add('slow');
           return id;
         });
 
-        // Give the slow task a moment to claim worker 1.
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        // Wait deterministically until worker 1 has started the blocking task.
+        final releaseSendPort = await startedPort.first as SendPort;
 
-        final sw = Stopwatch()..start();
         final fastId = await pool.run((lib) => Isolate.current.hashCode);
-        sw.stop();
         completionOrder.add('fast');
 
+        releaseSendPort.send(null);
         final slowId = await slowFuture;
 
         expect(fastId, isNot(slowId));
         expect(completionOrder, ['fast', 'slow']);
-        expect(sw.elapsedMilliseconds, lessThan(250));
         expect(pool.workerCount, 2);
       },
     );
@@ -160,15 +181,38 @@ void main() {
         );
         addTearDown(pool.close);
 
-        final futures = List<Future<int>>.generate(4, (index) {
-          return pool.run((lib) {
-            sleep(const Duration(milliseconds: 80));
-            return Isolate.current.hashCode;
-          });
+        final startedPort = ReceivePort();
+        addTearDown(startedPort.close);
+        final startedSendPort = startedPort.sendPort;
+        final twoStarted = Completer<void>();
+        final heldPorts = <SendPort>[];
+        var released = false;
+
+        startedPort.listen((Object? message) {
+          final releasePort = message! as SendPort;
+          if (released) {
+            releasePort.send(null);
+            return;
+          }
+          heldPorts.add(releasePort);
+          if (heldPorts.length == 2 && !twoStarted.isCompleted) {
+            twoStarted.complete();
+          }
         });
 
-        expect(pool.workerCount, lessThanOrEqualTo(2));
-        expect(pool.queuedTaskCount, greaterThan(0));
+        final futures = List<Future<int>>.generate(
+          4,
+          (_) => pool.run(_gatedIsolateIdTask(startedSendPort)),
+        );
+
+        await twoStarted.future;
+        expect(pool.workerCount, 2);
+        expect(pool.queuedTaskCount, 2);
+
+        released = true;
+        for (final port in heldPorts) {
+          port.send(null);
+        }
 
         final isolateIds = await Future.wait(futures);
         expect(isolateIds, hasLength(4));
@@ -311,8 +355,7 @@ void main() {
 
         final failingFuture = pool.run<String>((lib) {
           Isolate.current.kill(priority: Isolate.immediate);
-          sleep(const Duration(seconds: 5));
-          return 'unreachable';
+          return Completer<String>().future;
         });
 
         // Queue a second task behind the dying worker.
@@ -336,13 +379,16 @@ void main() {
         // Warm worker so the in-flight task is actively running before close().
         await pool.run((lib) => lib);
 
-        final inFlight = pool.run((lib) {
-          sleep(const Duration(milliseconds: 120));
-          return 'completed:$lib';
-        });
+        final startedPort = ReceivePort();
+        addTearDown(startedPort.close);
+        final startedSendPort = startedPort.sendPort;
+
+        final inFlight = pool.run(_gatedCompletedTask(startedSendPort));
         final queued = pool.run((lib) => 'never-runs');
 
         expect(pool.queuedTaskCount, 1);
+
+        final releaseSendPort = await startedPort.first as SendPort;
 
         final closeFuture = pool.close();
         // Idempotent second call.
@@ -351,6 +397,8 @@ void main() {
 
         await expectLater(queued, throwsStateError);
         await expectLater(pool.run((lib) => 'rejected'), throwsStateError);
+
+        releaseSendPort.send(null);
         expect(await inFlight, 'completed:loaded-1');
 
         await Future.wait([closeFuture, closeFuture2]);

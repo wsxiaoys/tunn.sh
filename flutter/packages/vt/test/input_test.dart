@@ -1,5 +1,3 @@
-// ignore_for_file: avoid_print
-
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -7,25 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:vt/vt.dart';
 
 Uint8List _bytes(String s) => Uint8List.fromList(utf8.encode(s));
-
-String _hex(Uint8List bytes) => bytes.isEmpty
-    ? '<empty>'
-    : bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
-
-String _readable(Uint8List bytes) {
-  if (bytes.isEmpty) return '<empty>';
-  final buf = StringBuffer();
-  for (final b in bytes) {
-    if (b == 0x1b) {
-      buf.write('ESC');
-    } else if (b >= 0x20 && b <= 0x7e) {
-      buf.writeCharCode(b);
-    } else {
-      buf.write('\\x${b.toRadixString(16).padLeft(2, '0')}');
-    }
-  }
-  return buf.toString();
-}
 
 KeyDownEvent _down(
   PhysicalKeyboardKey physical,
@@ -84,9 +63,6 @@ void main() {
       final ctrlCBytes = keyboard.encode(ctrlC);
       final ctrlIBytes = keyboard.encode(ctrlI);
       final plainIBytes = keyboard.encode(plainI);
-      print('kitty OFF Ctrl+C:  ${_hex(ctrlCBytes)} (${_readable(ctrlCBytes)})');
-      print('kitty OFF Ctrl+I:  ${_hex(ctrlIBytes)} (${_readable(ctrlIBytes)})');
-      print('kitty OFF plain i: ${_hex(plainIBytes)} (${_readable(plainIBytes)})');
 
       expect(ctrlCBytes, Uint8List.fromList([0x03]));
       expect(plainIBytes, Uint8List.fromList([0x69]));
@@ -133,15 +109,6 @@ void main() {
         final ctrlC5u = keyboard.encode(ctrlC);
         final ctrlI5u = keyboard.encode(ctrlI);
         final plainI5u = keyboard.encode(plainI);
-        print(
-          'kitty ON (>5u + modifyOtherKeys) Ctrl+C:  ${_hex(ctrlC5u)} (${_readable(ctrlC5u)})',
-        );
-        print(
-          'kitty ON (>5u + modifyOtherKeys) Ctrl+I:  ${_hex(ctrlI5u)} (${_readable(ctrlI5u)})',
-        );
-        print(
-          'kitty ON (>5u + modifyOtherKeys) plain i: ${_hex(plainI5u)} (${_readable(plainI5u)})',
-        );
 
         expect(utf8.decode(ctrlC5u), '\x1b[99;5u');
         expect(utf8.decode(ctrlI5u), '\x1b[105;5u');
@@ -165,15 +132,6 @@ void main() {
         );
         final releaseBytes = keyboard.encode(
           ctrlI.copyWith(action: KeyAction.release),
-        );
-        print(
-          'kitty ON (>7u) Ctrl+I press:   ${_hex(pressBytes)} (${_readable(pressBytes)})',
-        );
-        print(
-          'kitty ON (>7u) Ctrl+I repeat:  ${_hex(repeatBytes)} (${_readable(repeatBytes)})',
-        );
-        print(
-          'kitty ON (>7u) Ctrl+I release: ${_hex(releaseBytes)} (${_readable(releaseBytes)})',
         );
 
         expect(pressBytes, isNotEmpty);
@@ -201,15 +159,6 @@ void main() {
         final plainIRelease15u = keyboard.encode(
           plainI.copyWith(action: KeyAction.release),
         );
-        print(
-          'kitty ON (>15u) plain i press:   ${_hex(plainIPress15u)} (${_readable(plainIPress15u)})',
-        );
-        print(
-          'kitty ON (>15u) plain i repeat:  ${_hex(plainIRepeat15u)} (${_readable(plainIRepeat15u)})',
-        );
-        print(
-          'kitty ON (>15u) plain i release: ${_hex(plainIRelease15u)} (${_readable(plainIRelease15u)})',
-        );
         expect(plainIPress15u, isNot(Uint8List.fromList([0x69])));
         expect(plainIPress15u, isNot(plainIRepeat15u));
         expect(plainIPress15u, isNot(plainIRelease15u));
@@ -233,20 +182,15 @@ void main() {
         );
 
         final legacyBytes = keyboard.encode(loneCtrl);
-        print('lone Ctrl legacy: ${_hex(legacyBytes)}');
         expect(legacyBytes, isEmpty);
 
         // Per Kitty keyboard protocol, modifier-only keys require reportAll (8).
         terminal.write(_bytes('\x1b[>2u'));
         final reportEventsOnly = keyboard.encode(loneCtrl);
-        print('lone Ctrl (>2u reportEvents): ${_hex(reportEventsOnly)}');
         expect(reportEventsOnly, isEmpty);
 
         terminal.write(_bytes('\x1b[>10u'));
         final reportAllAndEvents = keyboard.encode(loneCtrl);
-        print(
-          'lone Ctrl (>10u reportEvents|reportAll): ${_hex(reportAllAndEvents)} (${_readable(reportAllAndEvents)})',
-        );
         expect(reportAllAndEvents, isNotEmpty);
         expect(utf8.decode(reportAllAndEvents), '\x1b[57442;5u');
       } finally {
@@ -289,12 +233,6 @@ void main() {
 
       final bytesBoth = kbBoth.encode(eventBoth);
       final bytesNone = kbNone.encode(eventNone);
-      print(
-        'macOS Option+w (OptionAsAlt.both): ${_hex(bytesBoth)} (${_readable(bytesBoth)})',
-      );
-      print(
-        'macOS Option+w (OptionAsAlt.none): ${_hex(bytesNone)} (${_readable(bytesNone)})',
-      );
 
       expect(bytesBoth, Uint8List.fromList([0x1b, 0x77]));
       expect(bytesNone, Uint8List.fromList([0x77]));
@@ -314,27 +252,18 @@ void main() {
       final bareResult = keyboard.paste('hello');
       expect(bareResult, PasteResult.pasted);
       final bareBytes = captured.removeLast();
-      print(
-        'paste (2004 OFF):       ${_hex(bareBytes)} (${_readable(bareBytes)})',
-      );
       expect(utf8.decode(bareBytes), 'hello');
 
       terminal.write(_bytes('\x1b[?2004h'));
       final bracketedResult = keyboard.paste('hello');
       expect(bracketedResult, PasteResult.pasted);
       final bracketedBytes = captured.removeLast();
-      print(
-        'paste (2004 ON):        ${_hex(bracketedBytes)} (${_readable(bracketedBytes)})',
-      );
       expect(utf8.decode(bracketedBytes), '\x1b[200~hello\x1b[201~');
 
       terminal.write(_bytes('\x1b[?2004l'));
       final bareAgainResult = keyboard.paste('world');
       expect(bareAgainResult, PasteResult.pasted);
       final bareAgainBytes = captured.removeLast();
-      print(
-        'paste (2004 OFF again): ${_hex(bareAgainBytes)} (${_readable(bareAgainBytes)})',
-      );
       expect(utf8.decode(bareAgainBytes), 'world');
     } finally {
       keyboard.dispose();
@@ -363,12 +292,6 @@ void main() {
 
         final ctrlCBefore = keyboard.encode(ctrlC);
         final ctrlIRelBefore = keyboard.encode(ctrlIRelease);
-        print(
-          'flagsFollowTheTerminal before push Ctrl+C:         ${_hex(ctrlCBefore)} (${_readable(ctrlCBefore)})',
-        );
-        print(
-          'flagsFollowTheTerminal before push Ctrl+I release: ${_hex(ctrlIRelBefore)}',
-        );
         expect(ctrlCBefore, Uint8List.fromList([0x03]));
         expect(ctrlIRelBefore, isEmpty);
 
@@ -376,12 +299,6 @@ void main() {
         terminal.write(_bytes('\x1b[>7u'));
         final ctrlCAfterPush = keyboard.encode(ctrlC);
         final ctrlIRelAfterPush = keyboard.encode(ctrlIRelease);
-        print(
-          'flagsFollowTheTerminal after >7u Ctrl+C:           ${_hex(ctrlCAfterPush)} (${_readable(ctrlCAfterPush)})',
-        );
-        print(
-          'flagsFollowTheTerminal after >7u Ctrl+I release:   ${_hex(ctrlIRelAfterPush)} (${_readable(ctrlIRelAfterPush)})',
-        );
         expect(utf8.decode(ctrlCAfterPush), '\x1b[99;5u');
         expect(utf8.decode(ctrlIRelAfterPush), '\x1b[105;5:3u');
 
@@ -389,12 +306,6 @@ void main() {
         terminal.write(_bytes('\x1b[<u'));
         final ctrlCAfterPop = keyboard.encode(ctrlC);
         final ctrlIRelAfterPop = keyboard.encode(ctrlIRelease);
-        print(
-          'flagsFollowTheTerminal after <u Ctrl+C:            ${_hex(ctrlCAfterPop)} (${_readable(ctrlCAfterPop)})',
-        );
-        print(
-          'flagsFollowTheTerminal after <u Ctrl+I release:    ${_hex(ctrlIRelAfterPop)}',
-        );
         expect(ctrlCAfterPop, Uint8List.fromList([0x03]));
         expect(ctrlIRelAfterPop, isEmpty);
       } finally {

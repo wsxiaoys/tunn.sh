@@ -52,10 +52,11 @@ func (m *mesh) openTUI(id string) *adminTUI {
 		}
 	})
 	t := &adminTUI{t: m.t, pty: f, out: out}
-	t.wait("[1] nodes", 20*time.Second) // the splash auto-advances to the dashboard
-	// The dashboard is still fading in; a key press during the transition
-	// only skips ahead, so let it settle before the test presses i.
-	time.Sleep(700 * time.Millisecond)
+	t.wait("[1] nodes", 20*time.Second) // splash auto-advances into transition/dashboard
+	// If the dashboard is still in phaseTransition, a benign key ("1", which is
+	// a no-op on the already-active nodes tab in phaseMain) skips straight into
+	// phaseMain in-order ahead of subsequent test key presses.
+	t.send("1")
 	return t
 }
 

@@ -1,5 +1,3 @@
-// ignore_for_file: avoid_print
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -362,13 +360,6 @@ void main() {
       final afterRatio = _sharedCropMatchRatio(before, afterRepaint);
       expect(_bodyInkPixels(afterRepaint, background: _theme.background), greaterThan(500));
       expect(afterRatio, lessThan(0.95));
-
-      print(
-        'resize-hold healthy: beforeInk=$beforeInk '
-        'debounceMatch=${debounceRatio.toStringAsFixed(4)} '
-        'eraseMatch=${eraseRatio.toStringAsFixed(4)} '
-        'afterReleaseMatch=${afterRatio.toStringAsFixed(4)}',
-      );
     },
   );
 
@@ -406,7 +397,6 @@ void main() {
       final degradedInk = _bodyInkPixels(afterDegraded, background: _theme.background);
       expect(env.viewKey.currentState!.isHoldingResizeFrame, isFalse);
       expect(degradedInk, lessThan(1000));
-      print('resize-hold degraded 240ms: releasedInk=$degradedInk');
     },
   );
 
@@ -441,7 +431,6 @@ void main() {
       final capInk = _bodyInkPixels(afterCap, background: _theme.background);
       expect(env.viewKey.currentState!.isHoldingResizeFrame, isFalse);
       expect(capInk, lessThan(1000));
-      print('resize-hold 1000ms hard cap: releasedInk=$capInk');
     },
   );
 
