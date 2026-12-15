@@ -7,6 +7,7 @@
 package mesh
 
 import (
+	"container/list"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -197,19 +198,22 @@ type Mesh struct {
 	// a local (single-edge) mesh, which has no cross-edge events to apply.
 	reconcile *roomReconciler
 
-	mu   sync.Mutex
-	ssh  map[string]int       // member key → open SSH connections
-	seen map[string]time.Time // member key → last activity
+	mu      sync.Mutex
+	ssh     map[string]int           // member key → open SSH connections
+	seen    map[string]*list.Element // member key → *seenEntry in seenLRU
+	seenLRU *list.List               // most-recently-active at front
+	maxSeen int                      // cap on len(seen); <= 0 uses defaultMaxSeen
 }
 
 // New returns a Mesh backed by st.
 func New(st store.Store) *Mesh {
 	return &Mesh{
-		Store:  st,
-		nodes:  newLocalDirectory(),
-		events: &localBus{},
-		ssh:    map[string]int{},
-		seen:   map[string]time.Time{},
+		Store:   st,
+		nodes:   newLocalDirectory(),
+		events:  &localBus{},
+		ssh:     map[string]int{},
+		seen:    map[string]*list.Element{},
+		seenLRU: list.New(),
 	}
 }
 

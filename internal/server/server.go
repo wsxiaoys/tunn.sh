@@ -325,14 +325,10 @@ func New(cfg Config) (*Server, error) {
 		wish.WithVersion("tunn.sh"),
 		// Any key may authenticate: unknown keys get a fresh room on
 		// `ssh tunn.sh`; every action below checks the key's access.
-		// Presence for the TUI's devices tab: the connection's context is
-		// canceled when it closes, so this covers TUI sessions, `ssh -J`
-		// forwards and one-shot commands alike.
-		wish.WithPublicKeyAuth(func(ctx ssh.Context, pk ssh.PublicKey) bool {
-			if pk != nil {
-				detach := s.Mesh.AttachSSH(store.KeyString(pk))
-				go func() { <-ctx.Done(); detach() }()
-			}
+		// Keep this callback side-effect-free: it also runs on unauthenticated
+		// publickey query probes (isQuery). Presence is attached in
+		// VerifiedPublicKeyCallback below after signature verification.
+		wish.WithPublicKeyAuth(func(ssh.Context, ssh.PublicKey) bool {
 			return true
 		}),
 		wish.WithMiddleware(func(ssh.Handler) ssh.Handler { return s.handleSession }),
@@ -352,6 +348,25 @@ func New(cfg Config) (*Server, error) {
 	srv, err := wish.NewServer(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("build ssh server: %w", err)
+	}
+	// Presence for the TUI's devices tab: attach only after the client proves
+	// possession of a known room member's key (VerifiedPublicKeyCallback), not
+	// during PublicKeyCallback which also runs on unauthenticated key-query
+	// probes. The connection's context is canceled when it closes, covering TUI
+	// sessions, `ssh -J` forwards and one-shot commands alike.
+	srv.ServerConfigCallback = func(ctx ssh.Context) *gossh.ServerConfig {
+		return &gossh.ServerConfig{
+			VerifiedPublicKeyCallback: func(_ gossh.ConnMetadata, pk gossh.PublicKey, perms *gossh.Permissions, _ string) (*gossh.Permissions, error) {
+				if pk != nil {
+					key := store.KeyString(pk)
+					if _, ok, err := s.Mesh.Store.Lookup(key); err == nil && ok {
+						detach := s.Mesh.AttachSSH(key)
+						go func() { <-ctx.Done(); detach() }()
+					}
+				}
+				return perms, nil
+			},
+		}
 	}
 	// Only sessions (TUI, commands, node subsystem) and ProxyJump forwards.
 	srv.ChannelHandlers = map[string]ssh.ChannelHandler{
@@ -554,6 +569,8 @@ func (s *Server) shell(sess ssh.Session) {
 			_ = sess.Exit(1)
 			return
 		}
+		detach := s.Mesh.AttachSSH(key)
+		defer detach()
 		slog.Info("room created", "room", room.ID, "fp", fingerprint(sess.PublicKey()))
 		d := room.Devices[0]
 		res = store.LookupResult{Room: room, Device: &d}
