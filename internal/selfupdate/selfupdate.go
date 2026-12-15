@@ -26,10 +26,81 @@ import (
 // PreflightTimeout bounds the `tmp version` smoke check.
 const PreflightTimeout = 5 * time.Second
 
+// DefaultAllowedURLPrefix pins self-update downloads to official GitHub
+// Release assets so a compromised relay cannot redirect clients to an
+// attacker-controlled binary URL or force an ssh download fallback.
+const DefaultAllowedURLPrefix = "https://github.com/wsxiaoys/tunn.sh/releases/download/"
+
+// AllowedURLPrefix restricts self-update binary downloads to URLs under this
+// prefix and refuses ssh command fallback when non-empty. Self-hosted builds
+// can override it at link time via:
+//
+//	-ldflags "-X tunn.sh/internal/selfupdate.AllowedURLPrefix=https://releases.example.com/"
+//
+// Setting it to "" disables URL prefix pinning and allows ssh download fallback.
+var AllowedURLPrefix = DefaultAllowedURLPrefix
+
 // maxDownloadBytes caps HTTP(S) client binary downloads (test seam).
 var maxDownloadBytes int64 = 256 << 20
 
 const defaultDownloadTimeout = 5 * time.Minute
+
+// ValidateDownloadURL validates that rawURL is a well-formed http/https URL
+// with a non-empty host, and when allowedPrefix is non-empty, that rawURL
+// strictly stays beneath allowedPrefix without userinfo, query, fragment,
+// path traversal, or encoded separator tricks.
+func ValidateDownloadURL(rawURL, allowedPrefix string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.Host == "" {
+		return fmt.Errorf("selfupdate: invalid download URL %q", rawURL)
+	}
+	if allowedPrefix == "" {
+		return nil
+	}
+	p, err := url.Parse(allowedPrefix)
+	if err != nil || (!strings.EqualFold(p.Scheme, "http") && !strings.EqualFold(p.Scheme, "https")) || p.Host == "" {
+		return fmt.Errorf("selfupdate: invalid allowed URL prefix %q", allowedPrefix)
+	}
+	prefixPath := p.Path
+	if !strings.HasSuffix(prefixPath, "/") {
+		prefixPath += "/"
+	}
+	if !strings.EqualFold(u.Scheme, p.Scheme) {
+		return fmt.Errorf("selfupdate: download URL scheme %q does not match allowed prefix %q", u.Scheme, allowedPrefix)
+	}
+	if !strings.EqualFold(u.Host, p.Host) {
+		return fmt.Errorf("selfupdate: download URL host %q does not match allowed prefix %q", u.Host, allowedPrefix)
+	}
+	if u.User != nil {
+		return fmt.Errorf("selfupdate: download URL must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("selfupdate: download URL must not contain a query string")
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("selfupdate: download URL must not contain a fragment")
+	}
+	escaped := u.EscapedPath()
+	if strings.Contains(u.Path, `\`) || strings.Contains(escaped, `\`) {
+		return fmt.Errorf("selfupdate: download URL path must not contain backslashes")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." {
+			return fmt.Errorf("selfupdate: download URL path must not contain traversal segments")
+		}
+	}
+	lowerRaw := strings.ToLower(rawURL)
+	lowerEsc := strings.ToLower(escaped)
+	for _, enc := range []string{"%2e", "%2f", "%5c"} {
+		if strings.Contains(lowerRaw, enc) || strings.Contains(lowerEsc, enc) {
+			return fmt.Errorf("selfupdate: download URL path must not contain percent-encoded %s", enc)
+		}
+	}
+	if !strings.HasPrefix(u.Path, prefixPath) || len(u.Path) <= len(prefixPath) {
+		return fmt.Errorf("selfupdate: download URL %q is outside allowed prefix %q", rawURL, allowedPrefix)
+	}
+	return nil
+}
 
 // BinaryName returns the platform-appropriate tunn executable filename
 // ("tunn.exe" on Windows, "tunn" elsewhere).
@@ -240,9 +311,21 @@ func downloadHTTP(ctx context.Context, rawURL string, client *http.Client, dst *
 // equals cfg.WantSHA, chmods it 0755, runs the pre-flight check, and only then
 // replaces <CacheDir>/tunn. On any failure it removes the temp file and leaves
 // any existing binary untouched.
+//
+// When AllowedURLPrefix is non-empty, cfg.URL is required and must satisfy
+// ValidateDownloadURL before any temp file is created or HTTP request is made;
+// falling back to cfg.Command is refused.
 func Download(ctx context.Context, cfg DownloadConfig) error {
+	if AllowedURLPrefix != "" && cfg.URL == "" {
+		return fmt.Errorf("selfupdate: refusing download without URL under allowed prefix %q", AllowedURLPrefix)
+	}
 	if cfg.URL == "" && len(cfg.Command) == 0 {
 		return errors.New("selfupdate: empty download command")
+	}
+	if cfg.URL != "" {
+		if err := ValidateDownloadURL(cfg.URL, AllowedURLPrefix); err != nil {
+			return err
+		}
 	}
 	preflight := cfg.Preflight
 	if preflight == nil {

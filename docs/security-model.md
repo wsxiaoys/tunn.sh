@@ -203,6 +203,27 @@ content:
     key to already be verified in `~/.ssh/known_hosts` before proxying any
     browser traffic.
 
+### Client Self-Update & Local Agent Skill Rendering
+
+- **Pinned self-update download origin (`AllowedURLPrefix`):** Automatic binary
+  updates (node `TypeWelcome` and caller `tunn _sync`) pin the HTTPS download
+  URL to `DefaultAllowedURLPrefix`
+  (`https://github.com/wsxiaoys/tunn.sh/releases/download/`, overridable at
+  link time for self-hosted builds via `-ldflags`). `ValidateDownloadURL`
+  enforces exact case-insensitive scheme and host matching, requires a non-empty
+  asset path beneath the prefix, and rejects userinfo, query strings, fragments,
+  backslashes, `..` traversal segments, and percent-encoded `.`, `/`, or `\`
+  characters. When `AllowedURLPrefix` is non-empty, `selfupdate.Download` also
+  refuses empty-URL `ssh download` fallbacks—failing closed before creating temp
+  files, opening any HTTP connection, or executing `Preflight`.
+- **Locally rendered built-in `SKILL.md`:** Connected nodes and caller sync
+  never accept raw agent-skill markdown over the control plane. The server
+  supplies only the room ID (`TypeWelcome.Room` / `cmdSync` `room`), and the
+  client renders its embedded `SKILL.md` template locally via
+  `skill.InstallRoom` after `skill.ValidRoom` verifies the room ID is 1–64
+  ASCII lowercase `[a-z0-9-]` characters starting and ending with `[a-z0-9]`,
+  preventing prompt injection or path/markup tampering from a compromised relay.
+
 ---
 
 ## 4. Current Trust Assumptions & Known Limitations
@@ -236,6 +257,16 @@ We prefer to be explicit about where trust still exists today:
    intentionally shares room-level aggregate agent counts (`working`, `blocked`,
    `error`, `done`) with the relay and APNs/FCM. Leaving the feature disabled
    avoids sending these counts.
+5. **Self-update rollback & initial bootstrap scripts:** Pinning self-update
+   downloads to `DefaultAllowedURLPrefix` prevents a compromised relay from
+   serving an arbitrary binary, but a compromised relay could still advertise an
+   older official GitHub Release asset (rollback) until Ed25519 release signing
+   with a monotonic timestamp/version floor is added. Separately, the manual
+   zero-install shell helpers (`curl ... | sh`, `ssh tunn.sh connect | sh`,
+   `ssh tunn.sh install | sh`, `ssh tunn.sh skill | sh`) execute scripts fetched
+   from the relay at bootstrap time; users who prefer not to pipe remote scripts
+   to a shell can install the `tunn` binary directly from GitHub Releases and
+   run `tunn install` / `tunn connect`.
 
 ---
 
@@ -256,3 +287,5 @@ We prefer to be explicit about where trust still exists today:
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |
 | `tunn web` loopback binding, `*.tunn` scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
+| Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
+| Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |

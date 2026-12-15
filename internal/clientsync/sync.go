@@ -1,10 +1,10 @@
 // Package clientsync implements `tunn _sync`: the caller-side background
 // refresh that `tunn dial` spawns once a punch succeeds. Over the relay's warm
 // ControlMaster it asks `ssh <relay> sync <os>/<arch>` what the current client
-// build and room skill are, then refreshes the client binary at $cache/tunn,
-// the managed ~/.ssh/config block and the room's agent skill. It is entirely
-// best-effort and never blocks or writes to the caller; a non-blocking flock, a
-// cooldown stamp and a failure backoff keep it cheap.
+// build and room ID are, then refreshes the client binary at $cache/tunn,
+// the managed ~/.ssh/config block and the locally rendered agent skill. It is
+// entirely best-effort and never blocks or writes to the caller; a non-blocking
+// flock, a cooldown stamp and a failure backoff keep it cheap.
 package clientsync
 
 import (
@@ -116,14 +116,14 @@ func Run(ctx context.Context, cfg Config) error {
 	var resp struct {
 		Build       string `json:"build"`
 		DownloadURL string `json:"download_url"`
-		Skill       string `json:"skill"`
+		Room        string `json:"room"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
 		return fail(fmt.Errorf("sync: %w", err))
 	}
 
-	if p.Skill && resp.Skill != "" {
-		if err := skill.Install(resp.Skill); err != nil {
+	if p.Skill && resp.Room != "" {
+		if err := skill.InstallRoom(resp.Room); err != nil {
 			return fail(fmt.Errorf("sync: skill: %w", err))
 		}
 	}

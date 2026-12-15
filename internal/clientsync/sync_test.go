@@ -18,6 +18,7 @@ import (
 
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
+	"tunn.sh/internal/skill"
 )
 
 const syncTestHelperArg = "-tunn-sync-helper="
@@ -239,9 +240,13 @@ func TestRunCooldown(t *testing.T) {
 }
 
 // TestRunApplies is the integration path with a fake ssh: it returns a
-// build (whose sha matches a downloaded payload) and a skill. The binary at
-// <cache>/tunn is replaced and the skill installed.
+// build (whose sha matches a downloaded payload) and a room ID. The binary at
+// <cache>/tunn is replaced and the built-in skill is rendered and installed.
 func TestRunApplies(t *testing.T) {
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ""
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -260,8 +265,8 @@ func TestRunApplies(t *testing.T) {
 	reply := filepath.Join(dir, "reply.json")
 	resp, _ := json.Marshal(struct {
 		Build string `json:"build"`
-		Skill string `json:"skill"`
-	}{Build: shaOf(body), Skill: "SKILL-FOR-ROOM"})
+		Room  string `json:"room"`
+	}{Build: shaOf(body), Room: "hazy-gecko-59"})
 	if err := os.WriteFile(reply, resp, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -293,8 +298,8 @@ func TestRunApplies(t *testing.T) {
 		}
 	}
 	skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
-	if b, err := os.ReadFile(skillFile); err != nil || string(b) != "SKILL-FOR-ROOM" {
-		t.Errorf("skill = %q, %v; want the served skill", b, err)
+	if b, err := os.ReadFile(skillFile); err != nil || string(b) != skill.Markdown("hazy-gecko-59") {
+		t.Errorf("skill = %q, %v; want locally rendered skill for hazy-gecko-59", b, err)
 	}
 	if st := readStamp(filepath.Join(dir, "sync.stamp")); st.failures != 0 {
 		t.Errorf("stamp failures = %d, want 0", st.failures)
@@ -304,6 +309,10 @@ func TestRunApplies(t *testing.T) {
 // A build whose sha does not match the download leaves the existing binary
 // untouched and records a failure.
 func TestRunShaMismatch(t *testing.T) {
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ""
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -318,7 +327,7 @@ func TestRunShaMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	reply := filepath.Join(dir, "reply.json")
-	resp, _ := json.Marshal(map[string]string{"build": shaOf([]byte("expected")), "skill": "S"})
+	resp, _ := json.Marshal(map[string]string{"build": shaOf([]byte("expected")), "room": "hazy-gecko-59"})
 	if err := os.WriteFile(reply, resp, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +361,7 @@ func TestRunSkipsIneligibleBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The download command must never run; if it does, exit non-zero loudly.
-	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", `{"build":"deadbeef","skill":"S"}`, "--"}
+	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", `{"build":"deadbeef","room":"hazy-gecko-59"}`, "--"}
 
 	old := execPath
 	t.Cleanup(func() { execPath = old })
@@ -443,7 +452,7 @@ func TestRunRespectsIndividualPrefs(t *testing.T) {
 	execPath = func() (string, error) { return bin, nil }
 
 	// If download is called, fail loudly.
-	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", `{"build":"deadbeef","skill":"# should not install"}`, "--"}
+	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", `{"build":"deadbeef","room":"hazy-gecko-59"}`, "--"}
 
 	if err := Run(context.Background(), Config{
 		Relay:    "tunn.sh",
@@ -479,11 +488,15 @@ func TestRunAppliesWithDownloadURL(t *testing.T) {
 	}))
 	defer ts.Close()
 
+	oldPrefix := selfupdate.AllowedURLPrefix
+	selfupdate.AllowedURLPrefix = ts.URL + "/"
+	t.Cleanup(func() { selfupdate.AllowedURLPrefix = oldPrefix })
+
 	resp, _ := json.Marshal(struct {
 		Build       string `json:"build"`
 		DownloadURL string `json:"download_url"`
-		Skill       string `json:"skill"`
-	}{Build: shaOf(body), DownloadURL: ts.URL + "/tunn", Skill: "SKILL-HTTPS"})
+		Room        string `json:"room"`
+	}{Build: shaOf(body), DownloadURL: ts.URL + "/tunn", Room: "hazy-gecko-59"})
 
 	// sync-inline fails if ssh download is called, proving HTTPS download_url was used.
 	ssh := []string{testExe(t), syncTestHelperArg + "sync-inline", string(resp), "--"}

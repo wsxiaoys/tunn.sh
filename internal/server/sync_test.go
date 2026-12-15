@@ -8,19 +8,17 @@ import (
 	"testing"
 
 	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/skill"
 	"tunn.sh/internal/store"
 )
 
 type syncReply struct {
 	Build       string `json:"build"`
 	DownloadURL string `json:"download_url"`
-	Skill       string `json:"skill"`
+	Room        string `json:"room"`
 }
 
 // cmdSync returns, for a keyed room member, the client sha256 for the asked
-// platform and the room's agent skill — the payload the caller's background
-// sync applies.
+// platform and the room ID — the payload the caller's background sync applies.
 func TestCmdSync(t *testing.T) {
 	t.Parallel()
 	st, err := store.Open("")
@@ -52,11 +50,11 @@ func TestCmdSync(t *testing.T) {
 	if want := cs.byPlatform["linux/amd64"].sum(); got.Build != want || got.Build == "" {
 		t.Errorf("build = %q, want %q", got.Build, want)
 	}
-	if got.Skill != skill.Markdown(room.ID) {
-		t.Errorf("skill = %q, want the room skill", got.Skill)
+	if got.Room != room.ID {
+		t.Errorf("room = %q, want %q", got.Room, room.ID)
 	}
 
-	// A platform the server does not serve: empty build, the skill still comes.
+	// A platform the server does not serve: empty build, the room ID still comes.
 	fake = &keyedSession{pk: adminPK}
 	if code := s.cmdSync(fake, []string{"plan9/mips"}); code != 0 {
 		t.Fatalf("unknown platform: code = %d, want 0", code)
@@ -71,8 +69,8 @@ func TestCmdSync(t *testing.T) {
 	if got.DownloadURL != "" {
 		t.Errorf("unknown platform download_url = %q, want empty", got.DownloadURL)
 	}
-	if got.Skill != skill.Markdown(room.ID) {
-		t.Errorf("unknown platform skill = %q, want the room skill", got.Skill)
+	if got.Room != room.ID {
+		t.Errorf("unknown platform room = %q, want %q", got.Room, room.ID)
 	}
 
 	// With DownloadBaseURL configured, sync includes download_url.
