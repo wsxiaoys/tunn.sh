@@ -172,4 +172,44 @@ void main() {
       expect(viewState.isStickingToBottom, isTrue);
     },
   );
+
+  testWidgets(
+    'compose Send cancels pending delayed Enter when TerminalPage is disposed',
+    (tester) async {
+      final harness = await pumpTerminalPage(tester);
+
+      await tester.enterText(find.byType(TextField), 'before dispose');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Send'));
+      await tester.pump();
+
+      // Dispose TerminalPage before the 120 ms Enter timer fires.
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump(const Duration(milliseconds: 200));
+
+      final writes = sentStrings(harness.wireSession);
+      expect(writes, contains('before dispose'));
+      expect(writes, isNot(contains('\r')));
+    },
+  );
+
+  testWidgets(
+    'rapid consecutive compose Sends flush pending Enter before the second line',
+    (tester) async {
+      final harness = await pumpTerminalPage(tester);
+
+      await tester.enterText(find.byType(TextField), 'first line');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Send'));
+      await tester.pump(const Duration(milliseconds: 30));
+
+      await tester.enterText(find.byType(TextField), 'second line');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Send'));
+      await tester.pump(const Duration(milliseconds: 150));
+
+      final writes = sentStrings(harness.wireSession);
+      expect(writes, equals(['first line', '\r', 'second line', '\r']));
+    },
+  );
 }

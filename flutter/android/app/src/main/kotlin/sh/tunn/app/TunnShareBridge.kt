@@ -27,23 +27,54 @@ import java.util.concurrent.Executors
  * `<cacheDir>/shared_incoming/<batchId>/` so Flutter can read them safely after
  * the transient URI read permission expires.
  */
-class TunnShareBridge(activity: Activity) :
+class TunnShareBridge internal constructor(
+    private val appContext: Context,
+    private val mainHandler: Handler = Handler(Looper.getMainLooper()),
+    private val executorFactory: () -> ExecutorService = {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "tunn-share-io").apply { isDaemon = true }
+        }
+    },
+) :
     IncomingSharesStreamHandler(),
     TunnShareHostApi {
 
-    private val appContext: Context = activity.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "tunn-share-io").apply { isDaemon = true }
-    }
+    constructor(activity: Activity) : this(appContext = activity.applicationContext)
+
+    private val executorLock = Any()
+    private var ioExecutor: ExecutorService? = null
 
     private var binaryMessenger: BinaryMessenger? = null
     private var eventChannel: IncomingSharesEventChannel? = null
     private var eventSink: PigeonEventSink<BridgeSharePayload>? = null
     private var pendingPayload: BridgeSharePayload? = null
 
+    private fun submitIoTask(task: () -> Unit) = synchronized(executorLock) {
+        val existing = ioExecutor
+        val executor = if (existing != null && !existing.isShutdown) {
+            existing
+        } else {
+            executorFactory().also { ioExecutor = it }
+        }
+        executor.execute(task)
+    }
+
+    private fun shutdownIoExecutor() = synchronized(executorLock) {
+        val current = ioExecutor
+        ioExecutor = null
+        current?.shutdown()
+    }
+
+    private fun detachBindings() {
+        eventChannel?.setStreamHandler(null)
+        eventChannel = null
+        binaryMessenger?.let { TunnShareHostApi.setUp(it, null) }
+        binaryMessenger = null
+        eventSink = null
+    }
+
     fun register(flutterEngine: FlutterEngine) {
-        detach()
+        detachBindings()
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         binaryMessenger = messenger
         eventChannel = IncomingSharesStreamHandler.register(
@@ -54,11 +85,8 @@ class TunnShareBridge(activity: Activity) :
     }
 
     fun detach() {
-        eventChannel?.setStreamHandler(null)
-        eventChannel = null
-        binaryMessenger?.let { TunnShareHostApi.setUp(it, null) }
-        binaryMessenger = null
-        eventSink = null
+        detachBindings()
+        shutdownIoExecutor()
     }
 
     override fun onListen(p0: Any?, sink: PigeonEventSink<BridgeSharePayload>) {
@@ -79,7 +107,7 @@ class TunnShareBridge(activity: Activity) :
         if (!BATCH_ID_REGEX.matches(batchId)) {
             return
         }
-        ioExecutor.execute {
+        submitIoTask {
             runCatching {
                 val root = File(appContext.cacheDir, SHARED_INCOMING_DIR)
                 val target = File(root, batchId)
@@ -124,12 +152,12 @@ class TunnShareBridge(activity: Activity) :
             return
         }
 
-        ioExecutor.execute {
+        submitIoTask {
             val batchDir = File(File(appContext.cacheDir, SHARED_INCOMING_DIR), batchId)
             val attachments = copyUrisToBatch(uris, batchDir, intentMimeType)
             if (sharedText == null && sharedUrl == null && attachments.isEmpty()) {
                 runCatching { batchDir.deleteRecursively() }
-                return@execute
+                return@submitIoTask
             }
             deliverPayload(
                 BridgeSharePayload(
@@ -316,7 +344,7 @@ class TunnShareBridge(activity: Activity) :
     companion object {
         private const val SHARED_INCOMING_DIR = "shared_incoming"
         private const val EXTRA_SHARE_CONSUMED = "sh.tunn.app.SHARE_CONSUMED"
-        private const val MAX_ATTACHMENTS = 20
+        internal const val MAX_ATTACHMENTS = 10
         private val BATCH_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
         private val IMAGE_EXTENSIONS = setOf(
             "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "svg", "avif", "tif", "tiff",

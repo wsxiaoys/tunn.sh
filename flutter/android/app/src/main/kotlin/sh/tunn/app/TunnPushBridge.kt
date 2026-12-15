@@ -17,6 +17,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,9 +31,16 @@ import kotlinx.coroutines.suspendCancellableCoroutine
  * `TunnPushHostApi` / `TunnPushFlutterApi` contract, mirroring iOS
  * `TunnPushBridge` 1-to-1.
  */
-class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
-    private val appContext: Context = activity.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
+class TunnPushBridge internal constructor(
+    private val activity: Activity,
+    private val appContext: Context = activity.applicationContext,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val postToMain: (Runnable) -> Unit = { runnable ->
+        Handler(Looper.getMainLooper()).post(runnable)
+    },
+) : TunnPushHostApi {
+    constructor(activity: Activity) : this(activity = activity, appContext = activity.applicationContext)
+
     private val pushKeyStore = PushKeyStore(appContext)
     private val prefs by lazy {
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -53,7 +61,7 @@ class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         binaryMessenger = messenger
         bridgeScope?.cancel()
-        bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        bridgeScope = CoroutineScope(SupervisorJob() + mainDispatcher)
         TunnPushHostApi.setUp(messenger, this)
         flutterApi = TunnPushFlutterApi(messenger)
         activeBridge = this
@@ -475,9 +483,9 @@ class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
     }
 
     private fun emitToken(token: String) {
-        mainHandler.post {
-            val api = flutterApi ?: return@post
-            val scope = bridgeScope ?: return@post
+        postToMain(Runnable {
+            val api = flutterApi ?: return@Runnable
+            val scope = bridgeScope ?: return@Runnable
             val event = BridgePushTokenEvent(
                 token = token,
                 env = PUSH_ENV,
@@ -486,14 +494,25 @@ class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
             scope.launch {
                 runCatching { api.onToken(event) }
             }
-        }
+        })
+    }
+
+    fun emitDeliveredAlert() {
+        postToMain(Runnable {
+            if (!isAppForeground) return@Runnable
+            val api = flutterApi ?: return@Runnable
+            val scope = bridgeScope ?: return@Runnable
+            scope.launch {
+                runCatching { api.onDeliveredAlert() }
+            }
+        })
     }
 
     fun emitAlertDismiss(record: DismissedPushAlert) {
-        mainHandler.post {
-            if (!isAppForeground) return@post
-            val api = flutterApi ?: return@post
-            val scope = bridgeScope ?: return@post
+        postToMain(Runnable {
+            if (!isAppForeground) return@Runnable
+            val api = flutterApi ?: return@Runnable
+            val scope = bridgeScope ?: return@Runnable
             val event = BridgePushAlertDismissEvent(
                 id = record.id,
                 room = record.room,
@@ -510,7 +529,7 @@ class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
                     )
                 }
             }
-        }
+        })
     }
 
     companion object {
@@ -538,6 +557,10 @@ class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
             if (token.isEmpty()) return
             cachedToken = token
             activeBridge?.emitToken(token)
+        }
+
+        fun emitDeliveredAlert() {
+            activeBridge?.emitDeliveredAlert()
         }
 
         fun emitAlertDismiss(record: DismissedPushAlert) {

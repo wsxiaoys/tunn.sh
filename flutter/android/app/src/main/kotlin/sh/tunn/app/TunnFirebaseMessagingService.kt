@@ -73,7 +73,9 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
             if (!store.enqueueAlertIfNotDismissed(delivered)) {
                 return
             }
-            if (!TunnPushBridge.isAppForeground) {
+            if (TunnPushBridge.isAppForeground) {
+                TunnPushBridge.emitDeliveredAlert()
+            } else {
                 TunnNotificationHelper.showAlertNotification(
                     context = applicationContext,
                     envelope = envelope,
