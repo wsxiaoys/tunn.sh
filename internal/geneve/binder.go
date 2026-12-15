@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	bindInitialBackoff = 25 * time.Millisecond
-	bindMaxBackoff     = 400 * time.Millisecond
-	bgAnswerMaxRetries = 5
+	bindInitialBackoff    = 25 * time.Millisecond
+	bindMaxBackoff        = 400 * time.Millisecond
+	bgAnswerMaxRetries    = 5
+	phase2ReqRefreshEvery = 3
 )
 
 type bindKey struct {
@@ -114,6 +115,8 @@ func (b *Binder) HandleControl(vni uint32, from net.Addr, payload []byte) {
 		}
 		select {
 		case <-att.cancel:
+			return
+		case <-att.acked:
 			return
 		default:
 		}
@@ -227,7 +230,10 @@ phase1:
 		return cancelFn, nil
 	}
 
-	// Phase 2 (waitAck == true): wait for BindAck, retrying BindAnswer on backoff.
+	// Phase 2 (waitAck == true): wait for BindAck, retrying BindAnswer on
+	// backoff and periodically re-sending BindReq in case R expired, evicted,
+	// or rejected the previous challenge (for example, an in-flight packet from
+	// the old address bumped dataSeq during a roam re-bind).
 	defer cancelFn()
 	backoff = bindInitialBackoff
 	if !timer.Stop() {
@@ -238,6 +244,7 @@ phase1:
 	}
 	timer.Reset(backoff)
 
+	retries := 0
 	for {
 		select {
 		case <-att.acked:
@@ -247,7 +254,10 @@ phase1:
 		case <-b.closed:
 			return nil, net.ErrClosed
 		case <-timer.C:
-			if nonce, ok := att.getNonce(); ok {
+			retries++
+			if retries%phase2ReqRefreshEvery == 0 {
+				_, _ = b.writeTo(reqPkt, target)
+			} else if nonce, ok := att.getNonce(); ok {
 				if ans := proto.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
 					_, _ = b.writeTo(ans, target)
 				}
