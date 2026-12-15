@@ -23,6 +23,7 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	if unsub != nil {
 		defer unsub()
 	}
+	defer r.cancelActiveMigrate()
 	if fp := r.snapshotFP(); r.pathCtrl.initFP(fp) {
 		r.handleRoamEvent(ctx, cl, roamEvent{
 			source: roamSourceProbe,
@@ -83,8 +84,38 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	return r.redialWithReason(ctx, nil)
 }
 
+func (r *runner) beginRedial(ctx context.Context) (context.Context, func()) {
+	dctx, dcancel := context.WithCancel(ctx)
+	r.redialMu.Lock()
+	r.redialSeq++
+	seq := r.redialSeq
+	r.redialCancel = dcancel
+	r.redialMu.Unlock()
+	return dctx, func() {
+		r.redialMu.Lock()
+		if r.redialSeq == seq {
+			r.redialCancel = nil
+		}
+		r.redialMu.Unlock()
+		dcancel()
+	}
+}
+
+func (r *runner) cancelRedial() {
+	r.redialMu.Lock()
+	cancel := r.redialCancel
+	r.redialCancel = nil
+	r.redialMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn, error) {
+	dctx, cleanup := r.beginRedial(ctx)
+	defer cleanup()
 	r.cancelUpgradeProbe()
+	r.cancelActiveMigrate()
 	if dropErr != nil {
 		r.dbg("resume: transport dropped (%v); reconnecting", dropErr)
 	} else {
@@ -92,6 +123,9 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	}
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
+	if dctx.Err() != nil {
+		return nil, dctx.Err()
+	}
 	r.clearActiveDirect()
 	r.rebindNeeded.Store(false)
 	r.rebind(ctx)
@@ -103,8 +137,12 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	r.curRun.Store(nil)
 	r.pathCtrl.clearParkedRoute()
 	defer r.clearPendingPunch()
-	p, err := r.learn(ctx)
+	p, err := r.learn(dctx)
 	if err != nil {
+		if dctx.Err() != nil {
+			r.rebindNeeded.Store(true)
+			return nil, dctx.Err()
+		}
 		// A failed re-punch (a transient relay outage, or the caller having been
 		// revoked) must not strand an established session retrying the relay:
 		// fall back to the candidates already learned, so the reattach can still
@@ -127,6 +165,11 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	// A peer-cache hit may have reestablished the direct link from the node's
 	// PunchPing before the relay's PunchResp; use it and skip the race.
 	if w := r.takeEarlyWinner(); w != nil {
+		if dctx.Err() != nil {
+			_ = w.rw.Close()
+			r.rebindNeeded.Store(true)
+			return nil, dctx.Err()
+		}
 		r.dbg("resume: reattached over %s (early punch)", w.kind)
 		r.pathCtrl.commitRedial(w, true, r.clockNow())
 		r.setActiveDirect(w)
@@ -138,10 +181,15 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 		r.dbg("resume: UDP transport died during learn; rebinding before race")
 		r.rebind(ctx)
 	}
-	w, err := r.raceRedial(ctx, p)
+	w, err := r.raceRedial(dctx, p)
 	if err != nil {
 		r.rebindNeeded.Store(true)
 		return nil, err
+	}
+	if dctx.Err() != nil {
+		_ = w.rw.Close()
+		r.rebindNeeded.Store(true)
+		return nil, dctx.Err()
 	}
 	r.dbg("resume: reattached over %s", w.kind)
 	// Record the path the reconnect landed on and wake the upgrade loop at

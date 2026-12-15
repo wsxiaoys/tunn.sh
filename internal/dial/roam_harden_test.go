@@ -402,9 +402,16 @@ func TestB2PortHopVsRoamConcurrency(t *testing.T) {
 		t.Fatal("port-hop success polluted migrateCooldown")
 	}
 
-	// Same check for non-port-hop migrate bound at epoch 1 completing after
-	// roamEpoch moved to 2: udpBoundEpoch stays 1, while cooldown IS set.
+	// Stale non-port-hop migrate from epoch 1 completing after roamEpoch moved
+	// to 2 must be ignored so it cannot poison epoch 2's cooldown or action state.
 	pc.recordMigrateResult(1, bindEp, false, outcomeSuccess, t0.Add(3*time.Second), cfg.migrateCooldown)
+	if pc.inActiveMigrateCooldown(t0.Add(3100*time.Millisecond), cfg.migrateCooldown) {
+		t.Fatal("stale epoch 1 migrate result poisoned epoch 2 migrateCooldown")
+	}
+
+	// Current-epoch (epoch 2) non-port-hop migrate bound at epoch 1 completing:
+	// udpBoundEpoch stays 1, while cooldown IS set.
+	pc.recordMigrateResult(2, bindEp, false, outcomeSuccess, t0.Add(3*time.Second), cfg.migrateCooldown)
 	pc.mu.Lock()
 	gotBound = pc.udpBoundEpoch
 	pc.mu.Unlock()
