@@ -6,6 +6,8 @@ import (
 	"net"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/resume"
@@ -303,6 +305,35 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 				r.rebindNeeded.Store(true)
 				return nil, true, dctx.Err()
 			}
+			r.dbg("resume: fast redial relay failed (%v)", res.err)
+			if fastRedialShouldFailFast(res.err) {
+				// The central relay already timed out or explicitly refused the
+				// channel, so falling through to learn() would only hit the
+				// same relay again. Let any in-flight warm LAN dial finish
+				// first, then try known direct candidates from lastPeer without
+				// touching the relay, before returning the relay error to
+				// resume.Client's retry loop.
+				if warmCh != nil {
+					select {
+					case w := <-warmCh:
+						warmCh = nil
+						warmCancel()
+						if w != nil {
+							return r.finishFastRedial(ctx, dctx, w, newTransportConn(w.rw), true)
+						}
+					case <-dctx.Done():
+						warmCancel()
+						go drainEarlyWinner(warmCh)
+						r.rebindNeeded.Store(true)
+						return nil, true, dctx.Err()
+					}
+				}
+				if conn, ok, err := r.redialKnownDirect(ctx, dctx); ok {
+					return conn, true, err
+				}
+				r.rebindNeeded.Store(true)
+				return nil, true, res.err
+			}
 			// Central relay failed or is unavailable: check if warm LAN landed
 			// simultaneously, otherwise fall back to learn() + raceRedial().
 			if warmCh != nil {
@@ -351,6 +382,75 @@ func (r *runner) finishFastRedial(ctx, dctx context.Context, w *winner, conn net
 	return conn, true, nil
 }
 
+// fastRedialShouldFailFast reports whether a central-relay error during
+// fastRedial should return straight to resume.Client's retry loop instead of
+// falling through to learn() + raceRedial() against the exact same relay.
+//   - context.DeadlineExceeded: dialCentralRelay already spent relaySetupTimeout
+//     waiting on the relay; running learn() would stack a second 5s stall.
+//   - *ssh.OpenChannelError / definitiveRefusal: the relay is reachable and
+//     explicitly refused the channel (e.g. "node is offline"), so punch over
+//     the same relay would return the same refusal; any local LAN path with a
+//     cached ticket was already raced via startRedialWarmLAN.
+func fastRedialShouldFailFast(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || definitiveRefusal(err) {
+		return true
+	}
+	var oce *ssh.OpenChannelError
+	return errors.As(err, &oce)
+}
+
+// redialKnownDirect attempts a direct-only reconnect against r.lastPeer's
+// cached candidates without calling learn(), peer-relay signaling, or the
+// central relay. Used when fastRedial's central relay already timed out or
+// refused the channel so reachable LAN/direct peers (or revoked sessions that
+// need INVALID_SESSION from the node) still recover without stacking a second
+// relay round trip.
+func (r *runner) redialKnownDirect(ctx, dctx context.Context) (net.Conn, bool, error) {
+	p := r.lastPeer
+	if len(p.cands) == 0 {
+		return nil, false, nil
+	}
+	if p.token != "" {
+		r.token = p.token
+	}
+	if p.hostPub != nil {
+		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
+	}
+	if r.transportDead() {
+		r.dbg("resume: UDP transport died during fast redial; rebinding before direct retry")
+		r.rebind(ctx)
+	}
+	if r.quicTransport() == nil && r.dialFn == nil {
+		return nil, false, nil
+	}
+	rctx, rcancel := context.WithTimeout(dctx, r.upgradeWindow())
+	defer rcancel()
+	w, _, err := r.runRace(rctx, p, raceOpts{
+		allowRelay:     false,
+		allowPeerRelay: false,
+	})
+	if err != nil {
+		if dctx.Err() != nil {
+			r.rebindNeeded.Store(true)
+			return nil, true, dctx.Err()
+		}
+		return nil, false, nil
+	}
+	if dctx.Err() != nil {
+		_ = w.rw.Close()
+		r.rebindNeeded.Store(true)
+		return nil, true, dctx.Err()
+	}
+	r.dbg("resume: reattached over %s (known candidates)", w.kind)
+	r.pathCtrl.commitRedial(w, true, r.clockNow())
+	r.setActiveDirect(w)
+	r.kickUpgrade()
+	return newTransportConn(w.rw), true, nil
+}
+
 // startRedialWarmLAN launches a ticket-only 0-RTT direct dial against lastPeer's
 // local LAN host candidates when the caller is on the same link and has a
 // cached TLS session ticket.
@@ -367,7 +467,7 @@ func (r *runner) startRedialWarmLAN(ctx context.Context) (<-chan *winner, contex
 		return nil, nil
 	}
 	tlsx := pinTLSTicketCached(r.lastPeer.hostPub, r.directFlags(), tc)
-	wctx, wcancel := context.WithCancel(ctx)
+	wctx, wcancel := context.WithTimeout(ctx, lanDialTimeout)
 	ch := make(chan *winner, 1)
 	go func() { ch <- r.ticketDirectRace(wctx, host, tlsx) }()
 	return ch, wcancel
