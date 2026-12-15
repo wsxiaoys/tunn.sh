@@ -197,25 +197,53 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 	w := &winner{kind: kind, rw: pipe, rtt: rtt}
 	if !qconn.ConnectionState().TLS.HandshakeComplete {
 		// A 0-RTT dial returns as soon as early data can be sent, so elapsed
-		// time is not a latency sample. The connect is already done — the
-		// caller's first byte went out in 0-RTT — so report the route's real
-		// RTT once the handshake settles instead of an instantaneous 0.
+		// time is not a latency sample. Defer route RTT reporting until this
+		// winner is actually adopted as the active direct transport (see
+		// bind0RTTRouteReport), so a losing or superseded 0-RTT dial never
+		// overwrites the active route.
 		w.rttPending = true
+		w.dialStart = dialStart
 		w.handshakeDone = qconn.HandshakeComplete()
 		if pipe.early != nil {
 			w.earlySettled = pipe.early.settledCh()
 		}
-		go func() {
-			tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rttReportTimeout)
-			defer cancel()
-			select {
-			case <-qconn.HandshakeComplete():
-				r.reportOrPark(&winner{kind: kind, rtt: clampRTT(time.Since(dialStart))})
-			case <-tctx.Done():
-			}
-		}()
 	}
 	return w, nil
+}
+
+// bind0RTTRouteReport binds deferred 0-RTT handshake-complete route reporting
+// to an adopted active direct winner. Only if qp is still the active direct
+// pipe, qconn is still its active connection, and pathController is still on
+// pathDirect will the settled RTT be published or parked.
+func (r *runner) bind0RTTRouteReport(w *winner, qp *quicPipe) {
+	if w == nil || qp == nil || !w.rttPending || w.handshakeDone == nil {
+		return
+	}
+	qconn := qp.activeConn()
+	if qconn == nil {
+		return
+	}
+	kind := w.kind
+	dialStart := w.dialStart
+	done := w.handshakeDone
+	go func() {
+		t := time.NewTimer(rttReportTimeout)
+		defer t.Stop()
+		select {
+		case <-done:
+			if qconn.Context().Err() != nil {
+				return
+			}
+			if r.currentDirectPipe() != qp || qp.activeConn() != qconn {
+				return
+			}
+			if p := r.pathCtrl.reportOrParkIfTier(&winner{kind: kind, rtt: clampRTT(time.Since(dialStart))}, pathDirect); p != nil {
+				r.emitRoute(p)
+			}
+		case <-qconn.Context().Done():
+		case <-t.C:
+		}
+	}()
 }
 
 // openDirectRung3 opens the caller's first stream on a rung-3 direct

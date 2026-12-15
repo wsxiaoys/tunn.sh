@@ -133,6 +133,8 @@ func (d *directTracker) finish() {
 // node cannot be punched); every other attempt except the in-flight direct track
 // is torn down.
 func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *winner, error) {
+	r.carryoverEpoch.Store(r.pathCtrl.currentRoamEpoch())
+	r.carryoverEpochSet.Store(true)
 	return r.runRace(ctx, p, raceOpts{
 		allowRelay:     true,
 		allowPeerRelay: true,

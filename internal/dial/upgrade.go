@@ -228,28 +228,66 @@ func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, c
 // schedule. The session's live RTT is the relay's 1-RTT PING/PONG sample, the
 // same base the upgrade loop compares candidates against.
 func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
+	startEpoch := r.pathCtrl.currentRoamEpoch()
+	if r.carryoverEpochSet.Load() {
+		startEpoch = r.carryoverEpoch.Load()
+	}
+	aborted := func() bool {
+		return r.pathCtrl.currentRoamEpoch() != startEpoch ||
+			r.currentTier() == pathDirect ||
+			r.directHoldRemaining(r.upgradeCooldown()) > 0
+	}
+	closeWinner := func(dw *winner) {
+		if dw != nil && dw.rw != nil {
+			_ = dw.rw.Close()
+		}
+	}
+	drainCarry := func() {
+		go func() {
+			for dw := range carry {
+				closeWinner(dw)
+			}
+		}()
+	}
+
+	if aborted() {
+		drainCarry()
+		return
+	}
+
 	// Wait until the resume session has finished its initial OPEN/OK handshake
 	// on the relay; before Ready() there is no live transport to swap.
 	select {
 	case <-cl.Ready():
+	case <-r.upgradeKick:
+		r.kickUpgrade()
+		drainCarry()
+		return
 	case <-ctx.Done():
-		select {
-		case dw := <-carry:
-			if dw != nil {
-				_ = dw.rw.Close()
-			}
-		default:
-		}
+		drainCarry()
+		return
+	}
+	if aborted() {
+		drainCarry()
 		return
 	}
 	// Let initial SSH key exchange and auth finish uninterrupted on the relay
 	// before swapping in the already-connected direct-wan transport. Capture
 	// the ready deadline once so a direct-wan winner that arrived early waits
 	// out the remaining window rather than freezing mid-SSH-auth.
-	swapAt := time.Now().Add(r.carryoverSwapDelay())
+	swapAt := r.clockNow().Add(r.carryoverSwapDelay())
 	for {
+		if aborted() {
+			drainCarry()
+			return
+		}
 		select {
 		case <-ctx.Done():
+			drainCarry()
+			return
+		case <-r.upgradeKick:
+			r.kickUpgrade()
+			drainCarry()
 			return
 		case dw, ok := <-carry:
 			if !ok {
@@ -258,15 +296,33 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 			if dw == nil {
 				continue
 			}
-			if wait := time.Until(swapAt); wait > 0 {
-				t := time.NewTimer(wait)
+			if aborted() {
+				closeWinner(dw)
+				drainCarry()
+				return
+			}
+			if wait := swapAt.Sub(r.clockNow()); wait > 0 {
+				timerC, stop := r.clockTimer(wait)
 				select {
-				case <-t.C:
+				case <-timerC:
+					stop()
+				case <-r.upgradeKick:
+					stop()
+					r.kickUpgrade()
+					closeWinner(dw)
+					drainCarry()
+					return
 				case <-ctx.Done():
-					t.Stop()
-					_ = dw.rw.Close()
+					stop()
+					closeWinner(dw)
+					drainCarry()
 					return
 				}
+			}
+			if aborted() {
+				closeWinner(dw)
+				drainCarry()
+				return
 			}
 			// Compare against any live RTT sample already observed on the relay
 			// without issuing an extra blocking SampleRTT round-trip during
@@ -281,18 +337,71 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				RTT:  dw.rtt,
 			}, curRTT) {
 				r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, dw.rtt, curRTT)
-				_ = dw.rw.Close()
+				closeWinner(dw)
 				continue
 			}
-			if err := cl.SwapTransport(ctx, newTransportConn(dw.rw)); err != nil {
-				r.dbg("carryover: swap to %s failed: %v", dw.kind, err)
+			swapCtx, swapCancel := context.WithCancel(ctx)
+			var (
+				watchDone chan struct{}
+				kicked    bool
+			)
+			if r.upgradeKick != nil {
+				watchDone = make(chan struct{})
+				go func() {
+					defer close(watchDone)
+					select {
+					case <-r.upgradeKick:
+						kicked = true
+						r.kickUpgrade()
+						swapCancel()
+					case <-swapCtx.Done():
+					}
+				}()
+			}
+			var (
+				measuredRTT time.Duration
+				toPublish   *winner
+			)
+			candRTT, swapErr := cl.SwapTransportIf(swapCtx, newTransportConn(dw.rw), func(reattachRTT time.Duration) bool {
+				if aborted() {
+					return false
+				}
+				liveRTT, haveLive := cl.LastRTT()
+				if !haveLive {
+					liveRTT = curRTT
+				}
+				if !r.pathCtrl.canCarryoverTo(pathSnapshot{
+					Tier: tierForKind(dw.kind),
+					Kind: dw.kind,
+					RTT:  reattachRTT,
+				}, liveRTT) {
+					return false
+				}
+				measuredRTT = reattachRTT
+				return true
+			}, func() {
+				if measuredRTT > 0 {
+					dw.rtt = measuredRTT
+				}
+				toPublish = r.pathCtrl.commitSwap(dw, r.clockNow())
+				r.setActiveDirect(dw)
+			})
+			swapCancel()
+			if watchDone != nil {
+				<-watchDone
+			}
+			if swapErr != nil {
+				if errors.Is(swapErr, resume.ErrSwapRejected) {
+					r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, candRTT, curRTT)
+				} else {
+					r.dbg("carryover: swap to %s failed: %v", dw.kind, swapErr)
+				}
+				if kicked || aborted() {
+					drainCarry()
+					return
+				}
 				continue
 			}
-			if rtt, ok := cl.LastRTT(); ok && rtt > 0 {
-				dw.rtt = rtt
-			}
-			toPublish := r.pathCtrl.commitSwap(dw, r.clockNow())
-			r.setActiveDirect(dw)
 			r.dbg("resume: upgraded to direct-wan (carryover)")
 			r.emitRoute(toPublish)
 			return
@@ -465,15 +574,29 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				}
 			}
 		}
+		var (
+			measuredRTT time.Duration
+			toPublish   *winner
+		)
 		candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
 			hasLoss := isDeg && candTier == pathDirect && qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore
-			return r.pathCtrl.canSwitchTo(pathSnapshot{
+			if !r.pathCtrl.canSwitchTo(pathSnapshot{
 				Tier:    candTier,
 				Kind:    w.kind,
 				RTT:     reattachRTT,
 				LossDeg: hasLoss,
-			}, curRTT, ok, r.minDwell(), r.clockNow())
-		}, nil)
+			}, curRTT, ok, r.minDwell(), r.clockNow()) {
+				return false
+			}
+			measuredRTT = reattachRTT
+			return true
+		}, func() {
+			if measuredRTT > 0 {
+				w.rtt = measuredRTT
+			}
+			toPublish = r.pathCtrl.commitSwap(w, r.clockNow())
+			r.setActiveDirect(w)
+		})
 		if errors.Is(swapErr, resume.ErrSwapRejected) {
 			if isDeg && candTier == pathDirect {
 				r.dbg("upgrade: rejected %s recovery (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
@@ -488,10 +611,6 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = r.pathCtrl.recordUpgradeResult(candTier, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff)
 			continue
 		}
-		if candRTT <= 0 {
-			candRTT = w.rtt
-		}
-		w.rtt = candRTT
 		if w.tempRetired != nil && candTier == pathDirect {
 			var promoteConn *quic.Conn
 			if qp, isQP := w.rw.(*quicPipe); isQP {
@@ -501,15 +620,9 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
 			}
 		}
-		// The swap has landed, so the live path really is w.kind now: commit
-		// into pathController (clearing directDegraded when direct, updating
-		// tier/routeKind/lastDirectAt) and emit the route outside pc.mu.
-		toPublish := r.pathCtrl.commitSwap(w, r.clockNow())
-		r.setActiveDirect(w)
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
 		r.emitRoute(toPublish)
 		if candTier == pathDirect {
-			r.observeDirectRTT(candRTT)
 			delay = r.degradeCheckInterval()
 		} else {
 			delay = r.upgradeCooldown()

@@ -32,6 +32,7 @@ func (r *runner) setActiveDirect(w *winner) {
 	if qp != nil {
 		r.pathCtrl.setDirectSince(r.clockNow())
 		r.resetDirectHealth(qp.activeConn(), w.rtt, w.rttPending)
+		r.bind0RTTRouteReport(w, qp)
 	} else {
 		r.pathCtrl.setDirectSince(time.Time{})
 		r.resetDirectHealth(nil, 0, false)
