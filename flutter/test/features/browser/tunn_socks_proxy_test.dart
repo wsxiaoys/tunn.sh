@@ -5,66 +5,8 @@ import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/native/tunn_socks_library.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 
+import '../../support/core_doubles.dart';
 import '../../support/native_test_helpers.dart';
-
-class FakeTunnSocksBackend implements TunnSocksBackend {
-  FakeTunnSocksBackend(
-    this.startReply, {
-    this.updateReply = '{"ok":true}',
-    this.setRewriteHostsReply = '{"ok":true}',
-    this.resetReply = '{"ok":true}',
-  });
-
-  final String startReply;
-  String updateReply;
-  String setRewriteHostsReply;
-  String resetReply;
-
-  final starts = <Map<String, String>>[];
-  final updates = <Map<String, String>>[];
-  final rewriteHostUpdates = <Map<String, String>>[];
-  final resets = <String>[];
-  final stops = <String>[];
-
-  @override
-  String start({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String nodesJson,
-  }) {
-    starts.add({
-      'relay': relay,
-      'user': user,
-      'keyPem': keyPem,
-      'relayHostKey': relayHostKey,
-      'nodesJson': nodesJson,
-    });
-    return startReply;
-  }
-
-  @override
-  String updateNodes(String addr, String nodesJson) {
-    updates.add({'addr': addr, 'nodesJson': nodesJson});
-    return updateReply;
-  }
-
-  @override
-  String setRewriteHosts(String addr, String originsJson) {
-    rewriteHostUpdates.add({'addr': addr, 'originsJson': originsJson});
-    return setRewriteHostsReply;
-  }
-
-  @override
-  String reset(String addr) {
-    resets.add(addr);
-    return resetReply;
-  }
-
-  @override
-  void stop(String addr) => stops.add(addr);
-}
 
 const _endpointReply =
     '{"addr":"127.0.0.1:54321","user":"abcd","pass":"ef01"}';
@@ -176,7 +118,7 @@ void main() {
 
   group('TunnSocksProxy', () {
     test('starts the bridge and remembers the endpoint', () {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final proxy = TunnSocksProxy(backend);
 
       final endpoint = proxy.start(
@@ -198,7 +140,7 @@ void main() {
     });
 
     test('propagates a bridge start error and stays stopped', () {
-      final backend = FakeTunnSocksBackend('{"error":"no identity key"}');
+      final backend = FakeSocksBackend(startReply: '{"error":"no identity key"}');
       final proxy = TunnSocksProxy(backend);
 
       expect(
@@ -210,18 +152,18 @@ void main() {
     });
 
     test('updates the node list of the running proxy', () {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
 
       proxy.updateNodes(const [SocksNode(name: 'gpu', hostKey: 'ssh-ed25519 G')]);
 
-      expect(backend.updates.single['addr'], '127.0.0.1:54321');
-      expect(backend.updates.single['nodesJson'], '[{"name":"gpu","host_key":"ssh-ed25519 G"}]');
+      expect(backend.updateCalls.single['addr'], '127.0.0.1:54321');
+      expect(backend.updateCalls.single['nodesJson'], '[{"name":"gpu","host_key":"ssh-ed25519 G"}]');
     });
 
     test('surfaces an updateNodes bridge error', () {
-      final backend = FakeTunnSocksBackend(
-        _endpointReply,
+      final backend = FakeSocksBackend(
+        startReply: _endpointReply,
         updateReply: '{"error":"unknown socks proxy"}',
       );
       final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
@@ -233,34 +175,34 @@ void main() {
     });
 
     test('refuses updateNodes, setRewriteHosts, and reset while stopped', () {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final proxy = TunnSocksProxy(backend);
 
       expect(() => proxy.updateNodes(const []), throwsA(isA<AppFailure>()));
       expect(() => proxy.setRewriteHosts(const []), throwsA(isA<AppFailure>()));
       expect(proxy.reset, throwsA(isA<AppFailure>()));
-      expect(backend.updates, isEmpty);
-      expect(backend.rewriteHostUpdates, isEmpty);
+      expect(backend.updateCalls, isEmpty);
+      expect(backend.rewriteHostUpdateCalls, isEmpty);
       expect(backend.resets, isEmpty);
     });
 
     test('setRewriteHosts encodes JSON array and passes running addr', () {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final proxy = TunnSocksProxy(backend)
         ..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
 
       proxy.setRewriteHosts(const ['laptop.tunn:5173', 'dev.tunn:3000']);
 
-      expect(backend.rewriteHostUpdates.single['addr'], '127.0.0.1:54321');
+      expect(backend.rewriteHostUpdateCalls.single['addr'], '127.0.0.1:54321');
       expect(
-        backend.rewriteHostUpdates.single['originsJson'],
+        backend.rewriteHostUpdateCalls.single['originsJson'],
         '["laptop.tunn:5173","dev.tunn:3000"]',
       );
     });
 
     test('surfaces a setRewriteHosts bridge error', () {
-      final backend = FakeTunnSocksBackend(
-        _endpointReply,
+      final backend = FakeSocksBackend(
+        startReply: _endpointReply,
         setRewriteHostsReply: '{"error":"unknown socks proxy"}',
       );
       final proxy = TunnSocksProxy(backend)
@@ -273,7 +215,7 @@ void main() {
     });
 
     test('resets the proxy keeping its listener', () {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
 
       final endpoint = proxy.reset();
@@ -284,8 +226,8 @@ void main() {
     });
 
     test('a reset that re-bound a new port updates the endpoint', () {
-      final backend = FakeTunnSocksBackend(
-        _endpointReply,
+      final backend = FakeSocksBackend(
+        startReply: _endpointReply,
         resetReply: '{"ok":true,"addr":"127.0.0.1:60000"}',
       );
       final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
@@ -302,8 +244,8 @@ void main() {
     });
 
     test('a reset reply naming the same address keeps the same endpoint', () {
-      final backend = FakeTunnSocksBackend(
-        _endpointReply,
+      final backend = FakeSocksBackend(
+        startReply: _endpointReply,
         resetReply: '{"ok":true,"addr":"127.0.0.1:54321"}',
       );
       final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
@@ -316,8 +258,8 @@ void main() {
     });
 
     test('surfaces a reset bridge error', () {
-      final backend = FakeTunnSocksBackend(
-        _endpointReply,
+      final backend = FakeSocksBackend(
+        startReply: _endpointReply,
         resetReply: '{"error":"unknown socks proxy"}',
       );
       final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
@@ -326,7 +268,7 @@ void main() {
     });
 
     test('resetAsync awaits an injected resetInvoker and updates endpoint', () async {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final gate = Completer<String>();
       final calls = <String>[];
       final proxy = TunnSocksProxy(
@@ -348,7 +290,7 @@ void main() {
     });
 
     test('resetAsync does not resurrect endpoint if stopped while in flight', () async {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final gate = Completer<String>();
       final proxy = TunnSocksProxy(
         backend,
@@ -366,8 +308,8 @@ void main() {
     });
 
     test('resetAsync falls back to backend.reset for non-FFI backends', () async {
-      final backend = FakeTunnSocksBackend(
-        _endpointReply,
+      final backend = FakeSocksBackend(
+        startReply: _endpointReply,
         resetReply: '{"ok":true,"addr":"127.0.0.1:60123"}',
       );
       final proxy = TunnSocksProxy(backend)
@@ -380,26 +322,26 @@ void main() {
     });
 
     test('resetAsync refuses while stopped', () async {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final proxy = TunnSocksProxy(backend);
 
       await expectLater(proxy.resetAsync(), throwsA(isA<AppFailure>()));
     });
 
     test('stop is idempotent and a no-op before start', () {
-      final backend = FakeTunnSocksBackend(_endpointReply);
+      final backend = FakeSocksBackend(startReply: _endpointReply);
       final proxy = TunnSocksProxy(backend);
 
       proxy.stop();
-      expect(backend.stops, isEmpty);
+      expect(backend.stoppedAddrs, isEmpty);
 
       proxy.start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
       proxy.stop();
-      expect(backend.stops, ['127.0.0.1:54321']);
+      expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
       expect(proxy.isRunning, isFalse);
 
       proxy.stop();
-      expect(backend.stops, ['127.0.0.1:54321']);
+      expect(backend.stoppedAddrs, ['127.0.0.1:54321']);
     });
   });
 

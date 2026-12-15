@@ -5,8 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -15,17 +13,13 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
-import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
+import 'app_shell_test_support.dart';
 
 void main() {
-  Future<void> settle(WidgetTester tester) async {
-    for (var i = 0; i < 15; i++) {
-      await tester.pump(const Duration(milliseconds: 20));
-    }
-  }
+  Future<void> settle(WidgetTester tester) =>
+      settleAppShell(tester, frames: 15);
 
   test(
     'buildLiveNodeAgentsMap maps connected muxer sessions, skips pending/plain tabs, and keeps empty list when last tab closed',
@@ -110,7 +104,7 @@ void main() {
       });
 
       await Future.wait([s1.connect(), s2.connect(), s3.connect()]);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await pumpEventQueue();
 
       final map = buildLiveNodeAgentsMap([s1, s2, s3, disconnected]);
       expect(map.keys, unorderedEquals(['laptop', 'gpu']));
@@ -165,23 +159,17 @@ void main() {
     );
     addTearDown(roomController.dispose);
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: AppShell(
-          roomController: roomController,
-          terminalRepository: terminalRepo,
-          workspaceController: workspace,
-          themeController: ThemeController(InMemoryThemePreferences()),
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          deps: AppShellDeps(
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
-            clock: () => DateTime.utc(2026, 12, 11, 12),
-          ),
-        ),
+    await mountAppShell(
+      tester,
+      roomController: roomController,
+      terminalRepository: terminalRepo,
+      workspaceController: workspace,
+      deps: AppShellDeps(
+        inboxRepository: KvInboxRepository(MemoryKvStore()),
+        clock: () => DateTime.utc(2026, 12, 11, 12),
       ),
+      frames: 15,
     );
-    await settle(tester);
     beforeRoomTab?.call();
 
     await tester.tap(find.byKey(const ValueKey('nav-tab-room')));

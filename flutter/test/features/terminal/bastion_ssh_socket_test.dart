@@ -1,13 +1,11 @@
-import 'dart:async';
-import 'dart:typed_data';
-
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/ssh/bastion_ssh_socket.dart';
 
+import '../../support/core_doubles.dart';
+
 void main() {
   test('forwards traffic through the tunnel socket', () async {
-    final tunnel = _FakeSocket();
+    final tunnel = FakeSshSocket();
     final bastion = BastionSshSocket(tunnel: tunnel, closeBastion: () {});
 
     bastion.sink.add([1, 2, 3]);
@@ -25,7 +23,7 @@ void main() {
   });
 
   test('closing the tunnel also closes the bastion connection', () async {
-    final tunnel = _FakeSocket();
+    final tunnel = FakeSshSocket();
     var bastionClosed = false;
     final bastion = BastionSshSocket(
       tunnel: tunnel,
@@ -39,7 +37,7 @@ void main() {
   });
 
   test('destroying the tunnel also closes the bastion connection', () {
-    final tunnel = _FakeSocket();
+    final tunnel = FakeSshSocket();
     var bastionClosed = false;
     final bastion = BastionSshSocket(
       tunnel: tunnel,
@@ -53,7 +51,7 @@ void main() {
   });
 
   test('close times out and destroys a stuck tunnel', () async {
-    final tunnel = _FakeSocket()..completeClose = false;
+    final tunnel = FakeSshSocket()..completeClose = false;
     var bastionClosed = false;
     final bastion = BastionSshSocket(
       tunnel: tunnel,
@@ -68,7 +66,7 @@ void main() {
   });
 
   test('close and destroy are idempotent', () async {
-    final tunnel = _FakeSocket();
+    final tunnel = FakeSshSocket();
     var bastionCloseCount = 0;
     final bastion = BastionSshSocket(
       tunnel: tunnel,
@@ -81,51 +79,4 @@ void main() {
 
     expect(bastionCloseCount, 1);
   });
-}
-
-class _FakeSocket implements SSHSocket {
-  final _incoming = StreamController<Uint8List>.broadcast(sync: true);
-  final _sink = StreamController<List<int>>.broadcast(sync: true);
-  final _done = Completer<void>();
-  final written = <List<int>>[];
-
-  bool closed = false;
-  bool destroyed = false;
-  bool completeClose = true;
-
-  _FakeSocket() {
-    _sink.stream.listen(written.add);
-  }
-
-  void receive(List<int> bytes) => _incoming.add(Uint8List.fromList(bytes));
-
-  @override
-  Stream<Uint8List> get stream => _incoming.stream;
-
-  @override
-  StreamSink<List<int>> get sink => _sink.sink;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  Future<void> close() async {
-    closed = true;
-    if (!completeClose) {
-      return Completer<void>().future;
-    }
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-    await _incoming.close();
-    await _sink.close();
-  }
-
-  @override
-  void destroy() {
-    destroyed = true;
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-  }
 }

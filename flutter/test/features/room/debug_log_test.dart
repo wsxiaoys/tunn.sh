@@ -7,37 +7,12 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
-import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
-import 'package:tunn_app/features/room/domain/netcheck_result.dart';
-import 'package:tunn_app/features/room/domain/ping_probe.dart';
-import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/debug_log_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 
 import '../../support/room_doubles.dart';
-
-class _StubNetcheck implements NetcheckProbe {
-  @override
-  Future<NetcheckResult> run(String relay) async => const NetcheckResult(
-    nat: 'cone',
-    external: '203.0.113.44:54321',
-    relayRtt: Duration(milliseconds: 18),
-    relayRegion: 'sjc',
-  );
-}
-
-class _StubPing implements PingProbe {
-  @override
-  Future<PingResult> run({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) async => PingResult(target: target, routes: const [], verdict: '');
-}
 
 Future<void> _pumpDebugLogPage(
   WidgetTester tester,
@@ -121,8 +96,8 @@ void main() {
           home: RoomInfoPage(
             roomController: controller,
             palette: AppPalette.tunn,
-            netcheckProbe: _StubNetcheck(),
-            pingProbe: _StubPing(),
+            netcheckProbe: FakeNetcheckProbe(),
+            pingProbe: FakePingProbe(),
             debugLogStore: store,
           ),
         ),
@@ -344,9 +319,7 @@ void main() {
       await tester.runAsync(store.load);
 
       await _pumpDebugLogPage(tester, store, settle: false);
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
+      await tester.runAsync(pumpEventQueue);
       await tester.pumpAndSettle();
       expect(find.textContaining('1 lines'), findsOneWidget);
 
@@ -356,10 +329,12 @@ void main() {
       );
 
       await tester.tap(find.byKey(const ValueKey('debug-log-refresh')));
-      for (var i = 0; i < 10 && store.files.first.lines.length < 2; i++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 10)),
-        );
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (store.files.first.lines.length < 2) {
+        if (DateTime.now().isAfter(deadline)) {
+          fail('Timed out waiting for DebugLogStore refresh');
+        }
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
         await tester.pump();
       }
       await tester.pumpAndSettle();

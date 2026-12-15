@@ -1,10 +1,16 @@
+import 'dart:async';
 import 'dart:ffi';
+import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/native/tunn_socks_library.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
@@ -81,17 +87,24 @@ class FakeSocksBackend implements TunnSocksBackend {
   FakeSocksBackend({
     this.addr = '127.0.0.1:54321',
     this.startReply,
+    this.updateReply = '{"ok":true}',
+    this.setRewriteHostsReply = '{"ok":true}',
     this.resetReply = '{"ok":true}',
   });
 
   final String addr;
   String? startReply;
+  String updateReply;
+  String setRewriteHostsReply;
   String resetReply;
   final List<Map<String, String>> starts = <Map<String, String>>[];
   final List<String> resets = <String>[];
   final List<String> stoppedAddrs = <String>[];
   final List<String> updatedNodes = <String>[];
+  final List<Map<String, String>> updateCalls = <Map<String, String>>[];
   final List<String> rewriteHostUpdates = <String>[];
+  final List<Map<String, String>> rewriteHostUpdateCalls =
+      <Map<String, String>>[];
 
   @override
   String start({
@@ -114,13 +127,15 @@ class FakeSocksBackend implements TunnSocksBackend {
   @override
   String updateNodes(String addr, String nodesJson) {
     updatedNodes.add(nodesJson);
-    return '{"ok":true}';
+    updateCalls.add({'addr': addr, 'nodesJson': nodesJson});
+    return updateReply;
   }
 
   @override
   String setRewriteHosts(String addr, String originsJson) {
     rewriteHostUpdates.add(originsJson);
-    return '{"ok":true}';
+    rewriteHostUpdateCalls.add({'addr': addr, 'originsJson': originsJson});
+    return setRewriteHostsReply;
   }
 
   @override
@@ -354,4 +369,131 @@ VoidCallback installNoopWakelock() {
   final previous = WakelockPlusPlatformInterface.instance;
   WakelockPlusPlatformInterface.instance = NoopWakelock();
   return () => WakelockPlusPlatformInterface.instance = previous;
+}
+
+/// In-memory [SSHSocket] double supporting traffic recording, simulated reads,
+/// and optional stuck-close behavior.
+class FakeSshSocket implements SSHSocket {
+  FakeSshSocket() {
+    _sink.stream.listen(written.add);
+  }
+
+  final _incoming = StreamController<Uint8List>.broadcast(sync: true);
+  final _sink = StreamController<List<int>>.broadcast(sync: true);
+  final _done = Completer<void>();
+  final List<List<int>> written = <List<int>>[];
+
+  bool closed = false;
+  bool destroyed = false;
+  bool completeClose = true;
+
+  void receive(List<int> bytes) => _incoming.add(Uint8List.fromList(bytes));
+
+  @override
+  Stream<Uint8List> get stream => _incoming.stream;
+
+  @override
+  StreamSink<List<int>> get sink => _sink.sink;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    if (!completeClose) {
+      return Completer<void>().future;
+    }
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+    await _incoming.close();
+    await _sink.close();
+  }
+
+  @override
+  void destroy() {
+    destroyed = true;
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+}
+
+/// Recorded [TunnDialSocket] session created by [FakeTunnDial.sessions].
+class FakeTunnDialSession {
+  FakeTunnDialSession({
+    required this.target,
+    required this.socket,
+    required this.routeNotifier,
+    required this.receivePort,
+  });
+
+  final TunnDialTarget target;
+  final TunnDialSocket socket;
+  final ValueNotifier<TunnelRoute?> routeNotifier;
+  final ReceivePort receivePort;
+  bool stopped = false;
+  bool closed = false;
+}
+
+/// Configurable [TunnDial] double.
+///
+/// By default returns [socket] (a [FakeSshSocket]), or throws [AppFailure]
+/// when [fail] is `true`. Use [FakeTunnDial.withSessions] to vend real
+/// [TunnDialSocket] instances backed by a [ValueNotifier] route handle.
+class FakeTunnDial implements TunnDial {
+  FakeTunnDial({this.fail = false})
+    : _useSessions = false,
+      onSessionConnect = null;
+
+  FakeTunnDial.withSessions({this.onSessionConnect})
+    : fail = false,
+      _useSessions = true;
+
+  final bool fail;
+  final bool _useSessions;
+  final void Function(FakeTunnDialSession session)? onSessionConnect;
+
+  final List<TunnDialTarget> targets = <TunnDialTarget>[];
+  TunnDialTarget? get lastTarget => targets.isEmpty ? null : targets.last;
+  String? lastKeyPem;
+
+  final FakeSshSocket socket = FakeSshSocket();
+  final List<FakeTunnDialSession> sessions = <FakeTunnDialSession>[];
+
+  @override
+  Future<SSHSocket> connect(
+    TunnDialTarget target, {
+    required String keyPem,
+    required Duration timeout,
+  }) async {
+    targets.add(target);
+    lastKeyPem = keyPem;
+    if (fail) {
+      throw const AppFailure('no direct link');
+    }
+    if (_useSessions) {
+      final receivePort = ReceivePort();
+      final routeNotifier = ValueNotifier<TunnelRoute?>(null);
+      late final FakeTunnDialSession record;
+      final dialSocket = TunnDialSocket(
+        receivePort: receivePort,
+        write: (bytes) => bytes.length,
+        stop: () => record.stopped = true,
+        route: routeNotifier,
+        onClose: () => record.closed = true,
+      );
+      record = FakeTunnDialSession(
+        target: target,
+        socket: dialSocket,
+        routeNotifier: routeNotifier,
+        receivePort: receivePort,
+      );
+      sessions.add(record);
+      onSessionConnect?.call(record);
+      return dialSocket;
+    }
+    return socket;
+  }
 }

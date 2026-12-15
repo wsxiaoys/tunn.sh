@@ -2,43 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
-import '../support/sftp_doubles.dart';
-import '../support/terminal_doubles.dart';
+import 'app_shell_test_support.dart';
 
 void main() {
-  Widget shell(RoomController controller) {
-    return MaterialApp(
-      home: AppShell(
-        roomController: controller,
-        terminalRepository: FakeTerminalRepository.noNetwork(),
-        workspaceController: TerminalWorkspaceController(
-          FakeTerminalRepository.noNetwork(),
-        ),
-        themeController: ThemeController(InMemoryThemePreferences()),
-        sftpRepository: NoNetworkSftpRepository(),
-        browserStorage: BrowserStorageRepository(MemoryKvStore()),
-      ),
-    );
-  }
-
-  Future<void> settle(WidgetTester tester) async {
-    // The room header's NAT probe never settles in this harness; drive a
-    // bounded number of frames instead of pumpAndSettle.
-    for (var i = 0; i < 25; i++) {
-      await tester.pump(const Duration(milliseconds: 20));
-    }
-  }
 
   testWidgets(
     'a cold start renders the cached room while fetchRoom is pending',
@@ -61,12 +32,11 @@ void main() {
       )..gate = Completer<void>();
       final controller = RoomController(repository, client);
 
-      await tester.pumpWidget(shell(controller));
-      await settle(tester);
+      await mountAppShell(tester, roomController: controller);
 
       // Switch to the Room tab to inspect the cached node and inline spinner.
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-      await settle(tester);
+      await settleAppShell(tester);
 
       // The relay round-trip is still pending, yet the room page shows the
       // cached node with the unified AppBar refresh button spinner — not a
@@ -83,7 +53,7 @@ void main() {
       expect(appBarSpinner, findsOneWidget);
 
       client.gate!.complete();
-      await settle(tester);
+      await settleAppShell(tester);
 
       expect(controller.status, RoomStatus.ready);
       expect(find.text('fresh-gpu'), findsOneWidget);
@@ -100,17 +70,16 @@ void main() {
     final client = FakeRoomClient()..gate = Completer<void>();
     final controller = RoomController(repository, client);
 
-    await tester.pumpWidget(shell(controller));
-    await settle(tester);
+    await mountAppShell(tester, roomController: controller);
 
     expect(controller.status, RoomStatus.connecting);
     expect(find.byType(RoomPage), findsNothing);
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
 
     client.gate!.complete();
-    await settle(tester);
+    await settleAppShell(tester);
     await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-    await settle(tester);
+    await settleAppShell(tester);
     expect(find.byType(RoomPage), findsOneWidget);
   });
 }

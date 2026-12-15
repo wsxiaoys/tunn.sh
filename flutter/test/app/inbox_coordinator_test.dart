@@ -197,7 +197,7 @@ void main() {
         );
         final session = workspace.open(roomController.hostFor(room.nodes.first));
         await session.connect();
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
       } else {
         workspace = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
       }
@@ -261,7 +261,7 @@ void main() {
       final roomController = h.roomController;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(coordinator.entries, hasLength(3));
       expect(coordinator.badgeCount, 2);
@@ -394,8 +394,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(pushService.drainDeliveredAlertsCalls, 1);
       expect(coordinator.entries, hasLength(3));
@@ -433,8 +432,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(coordinator.entries, hasLength(2));
       expect(
@@ -472,7 +470,7 @@ void main() {
 
       coordinator.sync();
       delayedRepo.loadCompleter.complete(const <InboxEntry>[]);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       var notificationsDuringDrain = 0;
       var observedBadgeDuringDrain = 0;
@@ -486,9 +484,7 @@ void main() {
 
       // Release drain while viewing tab-viewed.
       drainGate.complete();
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(notificationsDuringDrain, 1);
       expect(observedBadgeDuringDrain, 0);
@@ -538,8 +534,7 @@ void main() {
         resolvedAt: DateTime.utc(2026, 12, 6, 11, 35),
       );
       delayedRepo.loadCompleter.complete([persistedUnread]);
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       // Load notified once, saved once, and never flashed a non-zero badge.
       expect(loadNotifications, 1);
@@ -553,9 +548,7 @@ void main() {
       // Now push drain finishes -> drained alert for tab-tapped is also marked
       // read atomically without flashing unread.
       drainGate.complete();
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(loadNotifications, 2);
       expect(delayedRepo.saved, hasLength(2));
@@ -580,8 +573,7 @@ void main() {
       // Initial load finishes with empty inbox and empty initial drain.
       coordinator.sync();
       delayedRepo.loadCompleter.complete(const <InboxEntry>[]);
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       // Warm resume: enqueue a new background alert, start drain (gated), and
       // call markTabRead while drain is in flight.
@@ -605,7 +597,7 @@ void main() {
       coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-warm');
       warmDrainGate.complete();
       await drainFuture;
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(notifications, 1);
       expect(maxBadge, 0);
@@ -633,20 +625,20 @@ void main() {
 
       coordinator.sync();
       delayedRepo.loadCompleter.complete(const <InboxEntry>[]);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       // Trigger a second write while the first save is still in flight.
       coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-1');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(delayedRepo.maxConcurrentSaves, 1);
 
       firstSaveGate.complete();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(delayedRepo.maxConcurrentSaves, 1);
       expect(delayedRepo.saved, hasLength(1));
 
       secondSaveGate.complete();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(delayedRepo.maxConcurrentSaves, 1);
       expect(delayedRepo.saved, hasLength(2));
       expect(
@@ -671,7 +663,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       // Foreground markTabRead records pending read (since pushController != null)
       // and marks tab-1 read.
@@ -711,7 +703,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       // Foreground markTabRead at T1.
       coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-skew');
@@ -745,7 +737,7 @@ void main() {
 
       // Initial sync + empty drain.
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       final callsBefore = pushService.drainDeliveredAlertsCalls;
 
       // Start Drain #1 (gated), returning alert1 for tab-1.
@@ -839,7 +831,7 @@ void main() {
         receivedAt: DateTime.utc(2026, 12, 6, 11),
       );
       delayedRepo.loadCompleter.complete([historical]);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(coordinator.entries, hasLength(2));
       expect(coordinator.entries.any((e) => e.tab == 'tab-0'), isTrue);
@@ -870,7 +862,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(coordinator.entries.map((e) => e.tab), ['tab-a']);
 
       // Direct switch from room-a to room-b without going through needsSetup.
@@ -880,7 +872,7 @@ void main() {
         repository: repo,
       );
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(coordinator.entries.map((e) => e.tab), ['tab-b']);
       expect((await repo.load('room-b')).map((e) => e.tab), ['tab-b']);
@@ -909,7 +901,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(coordinator.badgeCount, 2);
 
       // Unrelated room dismissal is ignored.
@@ -921,7 +913,7 @@ void main() {
           dismissedAt: baseNow,
         ),
       );
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(coordinator.badgeCount, 2);
 
       // Matching room dismissal marks old entry read+resolved without touching newer alert.
@@ -933,7 +925,7 @@ void main() {
           dismissedAt: baseNow,
         ),
       );
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       final byId = {for (final e in coordinator.entries) e.id: e};
       expect(
@@ -1010,7 +1002,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       // alert1 was suppressed before ingest; alert2 ingested; persisted tab-3 still unread.
       expect(coordinator.entries.any((e) => e.tab == 'tab-1'), isFalse);
@@ -1070,12 +1062,12 @@ void main() {
           dismissedAt: baseNow,
         ),
       );
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       delayedRepo.loadCompleter.complete([
         _entry(tab: 'tab-0', blockedKind: AgentBlockedKind.permission, since: since),
       ]);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(coordinator.entries, hasLength(1));
       expect(coordinator.entries.single.status, InboxItemStatus.read);
@@ -1105,8 +1097,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       // Live dismiss marks the entry read and records it in pending dismissed IDs.
       pushService.dismissController.add(
@@ -1117,7 +1108,7 @@ void main() {
           dismissedAt: baseNow,
         ),
       );
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(coordinator.entries.single.status, InboxItemStatus.read);
 
       // User manually marks the resolved entry unread again.
@@ -1165,7 +1156,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       // workstation-b's dismiss must NOT suppress or mark read workstation-a's alert.
       expect(coordinator.entries, hasLength(1));
@@ -1181,7 +1172,7 @@ void main() {
           dismissedAt: baseNow,
         ),
       );
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(coordinator.entries.single.status, InboxItemStatus.unread);
 
       // Live dismiss from workstation-a DOES mark it read + resolved.
@@ -1193,7 +1184,7 @@ void main() {
           dismissedAt: baseNow,
         ),
       );
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(coordinator.entries.single.status, InboxItemStatus.read);
     });
 
@@ -1230,7 +1221,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(coordinator.entries, isEmpty);
 
       // App goes to background / locks -> current RoomInfo is marked stale.
@@ -1373,7 +1364,7 @@ void main() {
       final coordinator = h.coordinator;
 
       coordinator.sync();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(coordinator.entries, hasLength(1));
       expect(coordinator.entries.single.snippet, isEmpty);
 
@@ -1393,8 +1384,7 @@ void main() {
       ];
       final drainsBefore = pushService.drainDeliveredAlertsCalls;
       pushService.deliveredAlertController.add(null);
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(pushService.drainDeliveredAlertsCalls, drainsBefore + 1);
       expect(coordinator.entries, hasLength(1));

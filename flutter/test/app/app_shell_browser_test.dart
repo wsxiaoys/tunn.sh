@@ -23,6 +23,7 @@ import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
 import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
+import 'app_shell_test_support.dart';
 
 void main() {
   late FakeSocksBackend backend;
@@ -47,14 +48,8 @@ void main() {
     );
   });
 
-  Future<RoomController> readyController() async {
-    final controller = RoomController(
-      InMemoryRoomRepository(paired: true),
-      client,
-    );
-    await controller.init();
-    return controller;
-  }
+  Future<RoomController> readyController() =>
+      readyRoomController(client: client);
 
   Widget shell(
     RoomController controller, {
@@ -62,37 +57,20 @@ void main() {
     BrowserWorkspaceController? browserWorkspace,
     SocksSyncCoordinator? socksSyncCoordinator,
     TerminalWorkspaceController? workspaceController,
-  }) {
-    return MaterialApp(
-      home: AppShell(
-        roomController: controller,
-        terminalRepository: FakeTerminalRepository.noNetwork(),
-        workspaceController:
-            workspaceController ??
-            TerminalWorkspaceController(FakeTerminalRepository.noNetwork()),
-        themeController: ThemeController(InMemoryThemePreferences()),
-        sftpRepository: NoNetworkSftpRepository(),
-        browserStorage:
-            browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
-        deps: AppShellDeps(
-          controllers: AppShellControllers(
-            browserWorkspace: browserWorkspace,
-            socksSyncCoordinator: socksSyncCoordinator,
-          ),
-          socksProxy: proxy,
-        ),
+  }) => buildAppShell(
+    roomController: controller,
+    workspaceController: workspaceController,
+    browserStorage: browserStorage,
+    deps: AppShellDeps(
+      controllers: AppShellControllers(
+        browserWorkspace: browserWorkspace,
+        socksSyncCoordinator: socksSyncCoordinator,
       ),
-    );
-  }
+      socksProxy: proxy,
+    ),
+  );
 
-  Future<void> settle(WidgetTester tester) async {
-    // The room header's NAT probe is a real isolate in this harness (AppShell
-    // does not inject a probe), so its spinner never settles; drive a bounded
-    // number of frames instead of pumpAndSettle.
-    for (var i = 0; i < 25; i++) {
-      await tester.pump(const Duration(milliseconds: 20));
-    }
-  }
+  Future<void> settle(WidgetTester tester) => settleAppShell(tester);
 
   Future<void> openRoomTab(WidgetTester tester) async {
     await tester.tap(find.byKey(const ValueKey('nav-tab-room')));

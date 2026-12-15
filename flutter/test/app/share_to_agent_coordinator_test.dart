@@ -39,12 +39,18 @@ final Uint8List _kOneByOnePng = Uint8List.fromList(const <int>[
 
 DateTime _fixedClock() => DateTime(2026, 12, 13, 10, 30);
 
-Future<void> _pumpRealIo(WidgetTester tester) async {
-  for (var i = 0; i < 6; i += 1) {
-    await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
+Future<void> _pumpUntil(
+  WidgetTester tester,
+  bool Function() predicate, {
+  Duration timeout = const Duration(seconds: 2),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!predicate()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out waiting for async I/O condition');
+    }
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
   }
   await tester.pumpAndSettle();
 }
@@ -338,13 +344,19 @@ void main() {
             ],
           ),
         );
-        await _pumpRealIo(tester);
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
 
         expect(find.byKey(shareToAgentSheetKey), findsOneWidget);
         expect(find.byKey(shareToAgentAttachmentKey('att-img')), findsOneWidget);
 
         await tester.tap(find.byKey(shareToAgentSubmitKey));
-        await _pumpRealIo(tester);
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
+        );
 
         expect(find.byKey(shareToAgentSheetKey), findsNothing);
         expect(sftpRepo.connectCalls, 1);
@@ -445,11 +457,17 @@ void main() {
             ],
           ),
         );
-        await _pumpRealIo(tester);
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
 
         // First submit fails SFTP upload -> sheet remains open with error banner.
         await tester.tap(find.byKey(shareToAgentSubmitKey));
-        await _pumpRealIo(tester);
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentErrorBannerKey).evaluate().isNotEmpty,
+        );
 
         expect(find.byKey(shareToAgentSheetKey), findsOneWidget);
         expect(find.byKey(shareToAgentErrorBannerKey), findsOneWidget);
@@ -461,7 +479,10 @@ void main() {
         // Recover SFTP and retry -> succeeds and cleans up batch.
         shouldFail = false;
         await tester.tap(find.byKey(shareToAgentSubmitKey));
-        await _pumpRealIo(tester);
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isEmpty,
+        );
 
         expect(find.byKey(shareToAgentSheetKey), findsNothing);
         expect(sftpRepo.connectCalls, 2);
@@ -529,12 +550,21 @@ void main() {
             ],
           ),
         );
-        await _pumpRealIo(tester);
+        await _pumpUntil(
+          tester,
+          () => find
+              .byKey(shareToAgentAttachmentAnnotateKey('att-photo'))
+              .evaluate()
+              .isNotEmpty,
+        );
 
         await tester.tap(
           find.byKey(shareToAgentAttachmentAnnotateKey('att-photo')),
         );
-        await _pumpRealIo(tester);
+        await _pumpUntil(
+          tester,
+          () => find.text('Marked up').evaluate().isNotEmpty,
+        );
 
         expect(find.text('Marked up'), findsOneWidget);
         expect(find.text('photo.png'), findsOneWidget);

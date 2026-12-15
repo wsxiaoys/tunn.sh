@@ -5,8 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
@@ -20,10 +18,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:vt/vt.dart';
 
-import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
-import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
+import 'app_shell_test_support.dart';
 
 RoomAgent _agent(
   String tab,
@@ -64,11 +61,8 @@ RoomInfo _buildRoom({
 );
 
 void main() {
-  Future<void> settle(WidgetTester tester) async {
-    for (var i = 0; i < 12; i++) {
-      await tester.pump(const Duration(milliseconds: 25));
-    }
-  }
+  Future<void> settle(WidgetTester tester) =>
+      settleAppShell(tester, frames: 12, step: const Duration(milliseconds: 25));
 
   Future<void> mountShell(
     WidgetTester tester, {
@@ -78,27 +72,20 @@ void main() {
     InboxRepository? inboxRepository,
     RoomWatchSource? roomWatch,
     Duration autoDismissAfter = const Duration(seconds: 5),
-  }) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        home: AppShell(
-          roomController: roomController,
-          terminalRepository: terminalRepository,
-          workspaceController: workspaceController,
-          themeController: ThemeController(InMemoryThemePreferences()),
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          deps: AppShellDeps(
-            inboxRepository: inboxRepository,
-            roomWatch: roomWatch,
-            alertAutoDismissAfter: autoDismissAfter,
-            clock: () => DateTime.utc(2026, 12, 6, 9, 10),
-          ),
-        ),
-      ),
-    );
-    await settle(tester);
-  }
+  }) => mountAppShell(
+    tester,
+    roomController: roomController,
+    terminalRepository: terminalRepository,
+    workspaceController: workspaceController,
+    deps: AppShellDeps(
+      inboxRepository: inboxRepository,
+      roomWatch: roomWatch,
+      alertAutoDismissAfter: autoDismissAfter,
+      clock: () => DateTime.utc(2026, 12, 6, 9, 10),
+    ),
+    frames: 12,
+    step: const Duration(milliseconds: 25),
+  );
 
   Finder alertCard() => find.byKey(const ValueKey('in-app-alert-card'));
 
@@ -1257,26 +1244,15 @@ void main() {
         FakeRoomClient(info: _buildRoom()),
       );
       addTearDown(controller.dispose);
-      final terminalRepo = FakeTerminalRepository.noNetwork();
-      final workspace = TerminalWorkspaceController(terminalRepo);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: controller,
-            terminalRepository: terminalRepo,
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            deps: AppShellDeps(
-              inboxRepository: KvInboxRepository(MemoryKvStore()),
-            ),
-          ),
+      await mountAppShell(
+        tester,
+        roomController: controller,
+        deps: AppShellDeps(
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
         ),
+        frames: 12,
+        step: const Duration(milliseconds: 25),
       );
-      await settle(tester);
 
       // Move off Inbox so the floating in-app alert banner is eligible to show.
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));

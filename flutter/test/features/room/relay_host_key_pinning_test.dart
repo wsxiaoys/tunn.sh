@@ -1,10 +1,8 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
@@ -18,10 +16,6 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
-import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
-import 'package:tunn_app/features/room/domain/netcheck_result.dart';
-import 'package:tunn_app/features/room/domain/ping_probe.dart';
-import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -31,77 +25,6 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
-
-class _FakeTunnDial implements TunnDial {
-  final List<TunnDialTarget> targets = <TunnDialTarget>[];
-
-  @override
-  Future<SSHSocket> connect(
-    TunnDialTarget target, {
-    required String keyPem,
-    required Duration timeout,
-  }) async {
-    targets.add(target);
-    return _StubSshSocket();
-  }
-}
-
-class _StubSshSocket implements SSHSocket {
-  final _done = Completer<void>();
-  final _in = StreamController<Uint8List>();
-  final _out = StreamController<List<int>>();
-
-  @override
-  Stream<Uint8List> get stream => _in.stream;
-
-  @override
-  StreamSink<List<int>> get sink => _out.sink;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  Future<void> close() async {
-    if (!_done.isCompleted) _done.complete();
-  }
-
-  @override
-  void destroy() {
-    if (!_done.isCompleted) _done.complete();
-  }
-}
-
-class _StubNetcheckProbe implements NetcheckProbe {
-  @override
-  Future<NetcheckResult> run(String relay) async => const NetcheckResult(
-    nat: 'cone',
-    external: '203.0.113.1:1234',
-    relayRtt: Duration(milliseconds: 10),
-    relayRegion: 'us',
-  );
-}
-
-class _RecordingPingProbe implements PingProbe {
-  final List<String> relayHostKeys = <String>[];
-
-  @override
-  Future<PingResult> run({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) async {
-    relayHostKeys.add(relayHostKey);
-    return const PingResult(
-      target: 'gpu',
-      callerNat: 'cone',
-      nodeNat: 'cone',
-      routes: [],
-      verdict: 'ok',
-    );
-  }
-}
 
 void main() {
   const pinnedRelayKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayKey123';
@@ -380,7 +303,7 @@ void main() {
     });
 
     test('SshClientFactory forwards relay.hostKey to TunnDialTarget', () async {
-      final fakeDial = _FakeTunnDial();
+      final fakeDial = FakeTunnDial();
       final factory = SshClientFactory(
         tunnDial: fakeDial,
         resolveBastionHost: (_) => const RoomTarget(
@@ -451,7 +374,7 @@ void main() {
         final watchSource = FakeRoomWatchSource();
         final socksBackend = FakeSocksBackend();
         final socksProxy = TunnSocksProxy(socksBackend);
-        final pingProbe = _RecordingPingProbe();
+        final pingProbe = FakePingProbe();
 
         final client = FakeRoomClient(
           info: const RoomInfo(
@@ -486,7 +409,7 @@ void main() {
               deps: AppShellDeps(
                 socksProxy: socksProxy,
                 roomWatch: watchSource,
-                netcheckProbe: _StubNetcheckProbe(),
+                netcheckProbe: FakeNetcheckProbe(),
                 pingProbe: pingProbe,
               ),
             ),

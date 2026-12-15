@@ -271,17 +271,13 @@ void main() {
           ],
         ),
       );
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
+      await tester.runAsync(pumpEventQueue);
       await tester.pump();
       await tester.pump();
       expect(find.text('claude-fix'), findsOneWidget);
 
       ports.first.sendPort.send('{"error":"unexpected EOF"}');
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
-      );
+      await tester.runAsync(pumpEventQueue);
       await tester.pump();
       await tester.pump();
 

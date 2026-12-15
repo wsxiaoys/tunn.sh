@@ -1,13 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/dial_recorder_feedback.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -16,9 +13,6 @@ import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/dial_recorder.dart';
-import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
-import 'package:tunn_app/features/room/domain/netcheck_result.dart';
-import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/dial_recorder_controller.dart';
@@ -26,123 +20,51 @@ import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 
+import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 
-class _FakeNetcheckProbe implements NetcheckProbe {
-  final relays = <String>[];
+const _singleOnlineNode = [
+  RoomNode(name: 'workstation-a', online: true, platform: 'linux/amd64'),
+];
 
-  @override
-  Future<NetcheckResult> run(String relay) async {
-    relays.add(relay);
-    return const NetcheckResult(
-      nat: 'cone',
-      external: '203.0.113.42:54321',
-      relayRtt: Duration(milliseconds: 18),
-      relayRegion: 'sjc',
-    );
-  }
-}
-
-class _FakePingProbe implements PingProbe {
-  final targets = <String>[];
-
-  @override
-  Future<PingResult> run({
-    required String relay,
-    required String target,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-  }) async {
-    targets.add(target);
-    return PingResult(
-      target: target,
-      callerNat: 'cone',
-      nodeNat: 'symmetric',
-      routes: const [
-        PingRouteResult(
-          route: 'direct-lan',
-          status: 'skipped',
-          detail: 'different subnet',
-        ),
-        PingRouteResult(
-          route: 'direct-wan',
-          status: 'failed',
-          detail: 'timeout',
-        ),
-        PingRouteResult(
-          route: 'peer-relay',
-          status: 'ok',
-          detail: 'via helper-1',
-          count: 4,
-          minMs: 14,
-          avgMs: 16,
-          p95Ms: 19,
-        ),
-        PingRouteResult(
-          route: 'relay',
-          status: 'ok',
-          detail: 'relay',
-          count: 4,
-          minMs: 41,
-          avgMs: 44,
-          p95Ms: 52,
-        ),
-      ],
-      verdict: 'fastest: peer-relay (14ms vs relay 41ms)',
-    );
-  }
-}
-
-class _DialSessionRecord {
-  _DialSessionRecord({
-    required this.target,
-    required this.socket,
-    required this.routeNotifier,
-    required this.receivePort,
-  });
-
-  final TunnDialTarget target;
-  final TunnDialSocket socket;
-  final ValueNotifier<TunnelRoute?> routeNotifier;
-  final ReceivePort receivePort;
-  bool stopped = false;
-  bool closed = false;
-}
-
-class _FakeTunnDial implements TunnDial {
-  _FakeTunnDial({this.onConnect});
-
-  final void Function(_DialSessionRecord session)? onConnect;
-  final sessions = <_DialSessionRecord>[];
-
-  @override
-  Future<SSHSocket> connect(
-    TunnDialTarget target, {
-    required String keyPem,
-    required Duration timeout,
-  }) async {
-    final receivePort = ReceivePort();
-    final routeNotifier = ValueNotifier<TunnelRoute?>(null);
-    late final _DialSessionRecord record;
-    final socket = TunnDialSocket(
-      receivePort: receivePort,
-      write: (bytes) => bytes.length,
-      stop: () => record.stopped = true,
-      route: routeNotifier,
-      onClose: () => record.closed = true,
-    );
-    record = _DialSessionRecord(
-      target: target,
-      socket: socket,
-      routeNotifier: routeNotifier,
-      receivePort: receivePort,
-    );
-    sessions.add(record);
-    onConnect?.call(record);
-    return socket;
-  }
-}
+FakePingProbe _defaultPingProbe() => FakePingProbe(
+  onRun: (target) => PingResult(
+    target: target,
+    callerNat: 'cone',
+    nodeNat: 'symmetric',
+    routes: const [
+      PingRouteResult(
+        route: 'direct-lan',
+        status: 'skipped',
+        detail: 'different subnet',
+      ),
+      PingRouteResult(
+        route: 'direct-wan',
+        status: 'failed',
+        detail: 'timeout',
+      ),
+      PingRouteResult(
+        route: 'peer-relay',
+        status: 'ok',
+        detail: 'via helper-1',
+        count: 4,
+        minMs: 14,
+        avgMs: 16,
+        p95Ms: 19,
+      ),
+      PingRouteResult(
+        route: 'relay',
+        status: 'ok',
+        detail: 'relay',
+        count: 4,
+        minMs: 41,
+        avgMs: 44,
+        p95Ms: 52,
+      ),
+    ],
+    verdict: 'fastest: peer-relay (14ms vs relay 41ms)',
+  ),
+);
 
 class _FakeFeedbackService implements FeedbackService {
   final submissions = <FeedbackSubmission>[];
@@ -227,6 +149,133 @@ DebugLogFile _logFile(String name, List<String> lines) => DebugLogFile(
   }
   addTearDown(store.dispose);
   return (dir: dir, store: store);
+}
+
+Future<
+  ({
+    DialRecorderController recorder,
+    RoomController roomController,
+    DebugLogStore debugLogStore,
+    FakeNetcheckProbe netcheckProbe,
+    FakePingProbe pingProbe,
+    FakeTunnDial tunnDial,
+    _FakeFeedbackService feedbackService,
+    List<bool> wakelockCalls,
+  })
+>
+_createRecorder({
+  List<RoomNode> nodes = _singleOnlineNode,
+  RoomController? roomController,
+  DebugLogStore? debugLogStore,
+  void Function(FakeTunnDialSession session)? onConnect,
+  bool autoShareFeedback = true,
+  bool withFeedbackSubmitter = false,
+  ScreenshotSignal? screenshotSignal,
+  bool loop = false,
+  Duration holdDuration = const Duration(seconds: 45),
+  DateTime Function()? clock,
+  bool disposeOnTearDown = true,
+}) async {
+  final room = roomController ?? await _readyRoomController(nodes: nodes);
+  if (roomController == null) {
+    addTearDown(room.dispose);
+  }
+  final store = debugLogStore ?? DebugLogStore.mock(enabled: true);
+  if (debugLogStore == null) {
+    addTearDown(store.dispose);
+  }
+  final netcheckProbe = FakeNetcheckProbe();
+  final pingProbe = _defaultPingProbe();
+  final tunnDial = FakeTunnDial.withSessions(onSessionConnect: onConnect);
+  final feedbackService = _FakeFeedbackService();
+  final wakelockCalls = <bool>[];
+  final recorder = DialRecorderController(
+    roomController: room,
+    netcheckProbe: netcheckProbe,
+    pingProbe: pingProbe,
+    tunnDial: tunnDial,
+    debugLogStore: store,
+    onSubmitFeedback: withFeedbackSubmitter
+        ? _feedbackSubmitter(
+            feedbackService,
+            screenshotSignal: screenshotSignal,
+          )
+        : null,
+    autoShareFeedback: autoShareFeedback,
+    loop: loop,
+    setWakelock: (enabled) async => wakelockCalls.add(enabled),
+    holdDuration: holdDuration,
+    clock: clock,
+  );
+  if (disposeOnTearDown) {
+    addTearDown(recorder.dispose);
+  }
+  return (
+    recorder: recorder,
+    roomController: room,
+    debugLogStore: store,
+    netcheckProbe: netcheckProbe,
+    pingProbe: pingProbe,
+    tunnDial: tunnDial,
+    feedbackService: feedbackService,
+    wakelockCalls: wakelockCalls,
+  );
+}
+
+Future<
+  ({
+    DialRecorderController recorder,
+    List<String> messages,
+    List<String> routeLines,
+  })
+>
+_recordRouteTransitions({
+  required TunnelRoute initial,
+  required List<TunnelRoute> transitions,
+  void Function(DialRecorderController recorder)? afterTransitions,
+}) async {
+  FakeTunnDialSession? activeSession;
+  final env = await _createRecorder(
+    autoShareFeedback: false,
+    holdDuration: const Duration(seconds: 30),
+    onConnect: (session) {
+      activeSession = session;
+      session.routeNotifier.value = initial;
+    },
+  );
+  final recorder = env.recorder;
+
+  final initialRouteRecorded = Completer<void>();
+  void onRecorderChanged() {
+    if (recorder.activeRoute != null && !initialRouteRecorded.isCompleted) {
+      initialRouteRecorded.complete();
+    }
+  }
+
+  recorder.addListener(onRecorderChanged);
+  addTearDown(() => recorder.removeListener(onRecorderChanged));
+
+  final runFuture = recorder.start();
+  await initialRouteRecorded.future;
+
+  for (final route in transitions) {
+    activeSession!.routeNotifier.value = route;
+  }
+  afterTransitions?.call(recorder);
+
+  recorder.stop();
+  await runFuture;
+
+  final messages = recorder.events.map((e) => e.message).toList();
+  final routeLines = recorder.events
+      .where(
+        (e) =>
+            e.node == 'workstation-a' &&
+            e.message.startsWith('dial workstation-a: route='),
+      )
+      .map((e) => e.message)
+      .toList();
+  return (recorder: recorder, messages: messages, routeLines: routeLines);
 }
 
 void main() {
@@ -382,24 +431,33 @@ void main() {
       'full one-shot recording enables logs & wakelock, probes online nodes, '
       'captures route transitions, closes sockets, and auto-submits feedback',
       () async {
-        final roomController = await _readyRoomController();
-        addTearDown(roomController.dispose);
-
         final logEnv = _createPersistentLogStore();
-        final debugLogFile = File('${logEnv.dir.path}/debug.log');
-        debugLogFile.writeAsStringSync(
-          '10:00:00.000 INF historical-pre-recording-line\n',
-        );
-        final debugLogStore = logEnv.store;
-
-        final netcheckProbe = _FakeNetcheckProbe();
-        final pingProbe = _FakePingProbe();
-        final feedbackService = _FakeFeedbackService();
+        final debugLogFile = File('${logEnv.dir.path}/debug.log')
+          ..writeAsStringSync(
+            '10:00:00.000 INF historical-pre-recording-line\n',
+          );
         final screenshotSignal = _FakeScreenshotSignal();
         addTearDown(screenshotSignal.dispose);
 
-        final wakelockCalls = <bool>[];
-        final tunnDial = _FakeTunnDial(
+        final env = await _createRecorder(
+          nodes: const [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              platform: 'linux/amd64',
+            ),
+            RoomNode(
+              name: 'offline-box',
+              online: false,
+              platform: 'linux/amd64',
+            ),
+            RoomNode(name: 'build-01', online: true, platform: 'darwin/arm64'),
+          ],
+          debugLogStore: logEnv.store,
+          withFeedbackSubmitter: true,
+          screenshotSignal: screenshotSignal,
+          holdDuration: const Duration(milliseconds: 60),
+          clock: () => DateTime(2026, 12, 13, 10),
           onConnect: (session) {
             debugLogFile.writeAsStringSync(
               '10:01:00.000 INF dial session target=${session.target.target}\n',
@@ -421,34 +479,19 @@ void main() {
             });
           },
         );
-
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: netcheckProbe,
-          pingProbe: pingProbe,
-          tunnDial: tunnDial,
-          debugLogStore: debugLogStore,
-          onSubmitFeedback: _feedbackSubmitter(
-            feedbackService,
-            screenshotSignal: screenshotSignal,
-          ),
-          setWakelock: (enabled) async => wakelockCalls.add(enabled),
-          holdDuration: const Duration(milliseconds: 60),
-          clock: () => DateTime(2026, 12, 13, 10),
-        );
-        addTearDown(recorder.dispose);
+        final recorder = env.recorder;
 
         await recorder.start();
 
-        expect(debugLogStore.enabled, isTrue);
-        expect(wakelockCalls, const [true, false]);
-        expect(netcheckProbe.relays, const ['tunn.sh']);
-        expect(pingProbe.targets, const ['workstation-a', 'build-01']);
-        expect(tunnDial.sessions.map((s) => s.target.target).toList(), const [
-          'workstation-a.tunn',
-          'build-01.tunn',
-        ]);
-        for (final session in tunnDial.sessions) {
+        expect(env.debugLogStore.enabled, isTrue);
+        expect(env.wakelockCalls, const [true, false]);
+        expect(env.netcheckProbe.relays, const ['tunn.sh']);
+        expect(env.pingProbe.targets, const ['workstation-a', 'build-01']);
+        expect(
+          env.tunnDial.sessions.map((s) => s.target.target).toList(),
+          const ['workstation-a.tunn', 'build-01.tunn'],
+        );
+        for (final session in env.tunnDial.sessions) {
           expect(session.closed, isTrue);
           expect(session.stopped, isTrue);
         }
@@ -472,9 +515,9 @@ void main() {
         expect(recorder.phase, DialRecorderPhase.done);
         expect(recorder.isRecording, isFalse);
         expect(recorder.feedbackSubmitted, isTrue);
-        expect(feedbackService.submissions, hasLength(1));
+        expect(env.feedbackService.submissions, hasLength(1));
 
-        final submission = feedbackService.submissions.single;
+        final submission = env.feedbackService.submissions.single;
         expect(submission.message, '[dial-probe] 2 node(s), 1 round(s)');
         expect(submission.deviceInfo?.deviceModel, 'iPhone16,1');
         expect(submission.diagnostics, contains('netcheck: nat=cone'));
@@ -492,23 +535,10 @@ void main() {
     test(
       'stop() mid-hold immediately cancels wait, closes socket, and disables wakelock',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
-        );
-        addTearDown(roomController.dispose);
-
-        final debugLogStore = DebugLogStore.mock(enabled: true);
-        addTearDown(debugLogStore.dispose);
-
-        final wakelockCalls = <bool>[];
-        final connected = Completer<_DialSessionRecord>();
-        final tunnDial = _FakeTunnDial(
+        final connected = Completer<FakeTunnDialSession>();
+        final env = await _createRecorder(
+          autoShareFeedback: false,
+          holdDuration: const Duration(seconds: 90),
           onConnect: (session) {
             session.routeNotifier.value = const TunnelRoute(
               kind: TunnelRouteKind.relay,
@@ -520,18 +550,7 @@ void main() {
             }
           },
         );
-
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: tunnDial,
-          debugLogStore: debugLogStore,
-          autoShareFeedback: false,
-          setWakelock: (enabled) async => wakelockCalls.add(enabled),
-          holdDuration: const Duration(seconds: 90),
-        );
-        addTearDown(recorder.dispose);
+        final recorder = env.recorder;
 
         final runFuture = recorder.start();
         final session = await connected.future;
@@ -548,41 +567,19 @@ void main() {
         expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
         expect(session.closed, isTrue);
         expect(session.stopped, isTrue);
-        expect(wakelockCalls, const [true, false]);
+        expect(env.wakelockCalls, const [true, false]);
         expect(recorder.isRecording, isFalse);
         expect(recorder.phase, DialRecorderPhase.done);
       },
     );
 
     test('loop mode runs multiple rounds until stop() is called', () async {
-      final roomController = await _readyRoomController(
-        nodes: const [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            platform: 'linux/amd64',
-          ),
-        ],
-      );
-      addTearDown(roomController.dispose);
-
-      final debugLogStore = DebugLogStore.mock(enabled: true);
-      addTearDown(debugLogStore.dispose);
-
-      final pingProbe = _FakePingProbe();
-      final tunnDial = _FakeTunnDial();
-      final recorder = DialRecorderController(
-        roomController: roomController,
-        netcheckProbe: _FakeNetcheckProbe(),
-        pingProbe: pingProbe,
-        tunnDial: tunnDial,
-        debugLogStore: debugLogStore,
+      final env = await _createRecorder(
         autoShareFeedback: false,
         loop: true,
-        setWakelock: (_) async {},
         holdDuration: const Duration(milliseconds: 15),
       );
-      addTearDown(recorder.dispose);
+      final recorder = env.recorder;
 
       late final VoidCallback listener;
       listener = () {
@@ -597,15 +594,15 @@ void main() {
       await recorder.start();
 
       expect(recorder.round, greaterThanOrEqualTo(2));
-      expect(pingProbe.targets.length, greaterThanOrEqualTo(2));
-      expect(tunnDial.sessions.length, greaterThanOrEqualTo(2));
+      expect(env.pingProbe.targets.length, greaterThanOrEqualTo(2));
+      expect(env.tunnDial.sessions.length, greaterThanOrEqualTo(2));
       expect(recorder.isRecording, isFalse);
     });
 
     test(
       'onlineNodes.isEmpty resets isRecording to false and does not auto-submit feedback',
       () async {
-        final roomController = await _readyRoomController(
+        final env = await _createRecorder(
           nodes: const [
             RoomNode(
               name: 'offline-box',
@@ -613,107 +610,61 @@ void main() {
               platform: 'linux/amd64',
             ),
           ],
+          withFeedbackSubmitter: true,
         );
-        addTearDown(roomController.dispose);
-
-        final debugLogStore = DebugLogStore.mock(enabled: true);
-        addTearDown(debugLogStore.dispose);
-
-        final feedbackService = _FakeFeedbackService();
-        final wakelockCalls = <bool>[];
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: _FakeTunnDial(),
-          debugLogStore: debugLogStore,
-          onSubmitFeedback: _feedbackSubmitter(feedbackService),
-          setWakelock: (enabled) async => wakelockCalls.add(enabled),
-        );
-        addTearDown(recorder.dispose);
+        final recorder = env.recorder;
 
         await recorder.start();
 
         expect(recorder.isRecording, isFalse);
         expect(recorder.phase, DialRecorderPhase.done);
         expect(recorder.round, 0);
-        expect(wakelockCalls, const [true, false]);
-        expect(feedbackService.submissions, isEmpty);
+        expect(env.wakelockCalls, const [true, false]);
+        expect(env.feedbackService.submissions, isEmpty);
       },
     );
 
     test(
       'missing room identity resets isRecording to false and does not auto-submit feedback',
       () async {
-        final repo = InMemoryRoomRepository();
-        final client = FakeRoomClient();
-        final roomController = RoomController(repo, client);
+        final roomController = RoomController(
+          InMemoryRoomRepository(),
+          FakeRoomClient(),
+        );
         addTearDown(roomController.dispose);
         expect(roomController.identity, isNull);
 
-        final debugLogStore = DebugLogStore.mock(enabled: true);
-        addTearDown(debugLogStore.dispose);
-
-        final feedbackService = _FakeFeedbackService();
-        final wakelockCalls = <bool>[];
-        final recorder = DialRecorderController(
+        final env = await _createRecorder(
           roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: _FakeTunnDial(),
-          debugLogStore: debugLogStore,
-          onSubmitFeedback: _feedbackSubmitter(feedbackService),
-          setWakelock: (enabled) async => wakelockCalls.add(enabled),
+          withFeedbackSubmitter: true,
         );
-        addTearDown(recorder.dispose);
+        final recorder = env.recorder;
 
         await recorder.start();
 
         expect(recorder.isRecording, isFalse);
         expect(recorder.phase, DialRecorderPhase.failed);
         expect(recorder.statusError, isNotNull);
-        expect(wakelockCalls, const [true, false]);
-        expect(feedbackService.submissions, isEmpty);
+        expect(env.wakelockCalls, const [true, false]);
+        expect(env.feedbackService.submissions, isEmpty);
       },
     );
 
     test(
       'dispose() mid-hold closes active socket and does not throw after dispose',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
-        );
-        addTearDown(roomController.dispose);
-
-        final debugLogStore = DebugLogStore.mock(enabled: true);
-        addTearDown(debugLogStore.dispose);
-
-        final wakelockCalls = <bool>[];
-        final connected = Completer<_DialSessionRecord>();
-        final tunnDial = _FakeTunnDial(
+        final connected = Completer<FakeTunnDialSession>();
+        final env = await _createRecorder(
+          withFeedbackSubmitter: true,
+          holdDuration: const Duration(seconds: 90),
+          disposeOnTearDown: false,
           onConnect: (session) {
             if (!connected.isCompleted) {
               connected.complete(session);
             }
           },
         );
-
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: tunnDial,
-          debugLogStore: debugLogStore,
-          onSubmitFeedback: _feedbackSubmitter(_FakeFeedbackService()),
-          setWakelock: (enabled) async => wakelockCalls.add(enabled),
-          holdDuration: const Duration(seconds: 90),
-        );
+        final recorder = env.recorder;
 
         final runFuture = recorder.start();
         final session = await connected.future;
@@ -723,7 +674,7 @@ void main() {
 
         expect(session.closed, isTrue);
         expect(session.stopped, isTrue);
-        expect(wakelockCalls, const [true, false]);
+        expect(env.wakelockCalls, const [true, false]);
       },
     );
 
@@ -731,17 +682,6 @@ void main() {
       'multi-byte UTF-8 tail truncation stays within maxFeedbackDebugLogBytes '
       'with no leading replacement character',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
-        );
-        addTearDown(roomController.dispose);
-
         // 'é' is 2 bytes (0xC3 0xA9); with a 1-byte 'a' prefix, slicing at
         // rawBytes.length - maxFeedbackDebugLogBytes lands squarely on a
         // continuation byte (0xA9).
@@ -754,34 +694,25 @@ void main() {
         );
 
         final logEnv = _createPersistentLogStore(enabled: true);
-        final debugLogFile = File('${logEnv.dir.path}/debug.log');
-        debugLogFile.writeAsStringSync('pre-existing-line\n');
-        final debugLogStore = logEnv.store;
+        final debugLogFile = File('${logEnv.dir.path}/debug.log')
+          ..writeAsStringSync('pre-existing-line\n');
 
-        final feedbackService = _FakeFeedbackService();
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: _FakeTunnDial(
-            onConnect: (_) {
-              debugLogFile.writeAsStringSync(
-                '$oversizedContent\n',
-                mode: FileMode.append,
-              );
-            },
-          ),
-          debugLogStore: debugLogStore,
-          onSubmitFeedback: _feedbackSubmitter(feedbackService),
-          setWakelock: (_) async {},
+        final env = await _createRecorder(
+          debugLogStore: logEnv.store,
+          withFeedbackSubmitter: true,
           holdDuration: const Duration(milliseconds: 10),
+          onConnect: (_) {
+            debugLogFile.writeAsStringSync(
+              '$oversizedContent\n',
+              mode: FileMode.append,
+            );
+          },
         );
-        addTearDown(recorder.dispose);
 
-        await recorder.start();
+        await env.recorder.start();
 
-        expect(feedbackService.submissions, hasLength(1));
-        final attachment = feedbackService.submissions.single.debugLog;
+        expect(env.feedbackService.submissions, hasLength(1));
+        final attachment = env.feedbackService.submissions.single.debugLog;
         expect(attachment, isNotNull);
         expect(
           attachment!.sizeBytes,
@@ -800,39 +731,21 @@ void main() {
     test(
       'omits debug log attachment when no new lines are written during recording',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
-        );
-        addTearDown(roomController.dispose);
-
         final logEnv = _createPersistentLogStore(enabled: true);
         File(
           '${logEnv.dir.path}/debug.log',
         ).writeAsStringSync('10:00:00.000 INF stale-historical-line\n');
 
-        final feedbackService = _FakeFeedbackService();
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: _FakeTunnDial(),
+        final env = await _createRecorder(
           debugLogStore: logEnv.store,
-          onSubmitFeedback: _feedbackSubmitter(feedbackService),
-          setWakelock: (_) async {},
+          withFeedbackSubmitter: true,
           holdDuration: const Duration(milliseconds: 10),
         );
-        addTearDown(recorder.dispose);
 
-        await recorder.start();
+        await env.recorder.start();
 
-        expect(feedbackService.submissions, hasLength(1));
-        expect(feedbackService.submissions.single.debugLog, isNull);
+        expect(env.feedbackService.submissions, hasLength(1));
+        expect(env.feedbackService.submissions.single.debugLog, isNull);
       },
     );
 
@@ -840,44 +753,25 @@ void main() {
       'manual shareFeedback() after recording uploads only the recorded slice '
       'and excludes post-recording log lines',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
-        );
-        addTearDown(roomController.dispose);
-
         final logEnv = _createPersistentLogStore(enabled: true);
-        final debugLogFile = File('${logEnv.dir.path}/debug.log');
-        debugLogFile.writeAsStringSync('10:00:00.000 INF before-recording\n');
+        final debugLogFile = File('${logEnv.dir.path}/debug.log')
+          ..writeAsStringSync('10:00:00.000 INF before-recording\n');
 
-        final feedbackService = _FakeFeedbackService();
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: _FakeTunnDial(
-            onConnect: (_) {
-              debugLogFile.writeAsStringSync(
-                '10:01:00.000 INF during-recording\n',
-                mode: FileMode.append,
-              );
-            },
-          ),
+        final env = await _createRecorder(
           debugLogStore: logEnv.store,
-          onSubmitFeedback: _feedbackSubmitter(feedbackService),
+          withFeedbackSubmitter: true,
           autoShareFeedback: false,
-          setWakelock: (_) async {},
           holdDuration: const Duration(milliseconds: 10),
+          onConnect: (_) {
+            debugLogFile.writeAsStringSync(
+              '10:01:00.000 INF during-recording\n',
+              mode: FileMode.append,
+            );
+          },
         );
-        addTearDown(recorder.dispose);
 
-        await recorder.start();
-        expect(feedbackService.submissions, isEmpty);
+        await env.recorder.start();
+        expect(env.feedbackService.submissions, isEmpty);
 
         // Append lines after recording has finished and refresh the store.
         debugLogFile.writeAsStringSync(
@@ -886,10 +780,10 @@ void main() {
         );
         await logEnv.store.refresh();
 
-        await recorder.shareFeedback();
+        await env.recorder.shareFeedback();
 
-        expect(feedbackService.submissions, hasLength(1));
-        final attachment = feedbackService.submissions.single.debugLog;
+        expect(env.feedbackService.submissions, hasLength(1));
+        final attachment = env.feedbackService.submissions.single.debugLog;
         expect(attachment, isNotNull);
         expect(attachment!.fileName, 'debug.log');
         expect(attachment.content, '10:01:00.000 INF during-recording');
@@ -902,41 +796,23 @@ void main() {
       'shareFeedback() invoked immediately when listener sees isRecording == false '
       'attaches the recorded log slice',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
-        );
-        addTearDown(roomController.dispose);
-
         final logEnv = _createPersistentLogStore(enabled: true);
-        final debugLogFile = File('${logEnv.dir.path}/debug.log');
-        debugLogFile.writeAsStringSync('10:00:00.000 INF before-recording\n');
+        final debugLogFile = File('${logEnv.dir.path}/debug.log')
+          ..writeAsStringSync('10:00:00.000 INF before-recording\n');
 
-        final feedbackService = _FakeFeedbackService();
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: _FakeTunnDial(
-            onConnect: (_) {
-              debugLogFile.writeAsStringSync(
-                '10:01:00.000 INF during-recording\n',
-                mode: FileMode.append,
-              );
-            },
-          ),
+        final env = await _createRecorder(
           debugLogStore: logEnv.store,
-          onSubmitFeedback: _feedbackSubmitter(feedbackService),
+          withFeedbackSubmitter: true,
           autoShareFeedback: false,
-          setWakelock: (_) async {},
           holdDuration: const Duration(milliseconds: 10),
+          onConnect: (_) {
+            debugLogFile.writeAsStringSync(
+              '10:01:00.000 INF during-recording\n',
+              mode: FileMode.append,
+            );
+          },
         );
-        addTearDown(recorder.dispose);
+        final recorder = env.recorder;
 
         var sawRecording = false;
         Future<void>? shareFuture;
@@ -955,8 +831,8 @@ void main() {
         expect(shareFuture, isNotNull);
         await shareFuture;
 
-        expect(feedbackService.submissions, hasLength(1));
-        final attachment = feedbackService.submissions.single.debugLog;
+        expect(env.feedbackService.submissions, hasLength(1));
+        final attachment = env.feedbackService.submissions.single.debugLog;
         expect(attachment, isNotNull);
         expect(attachment!.content, '10:01:00.000 INF during-recording');
       },
@@ -965,150 +841,47 @@ void main() {
     test(
       'suppresses duplicate route line on link-only unknown -> up change',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
-        );
-        addTearDown(roomController.dispose);
-
-        final debugLogStore = DebugLogStore.mock(enabled: true);
-        addTearDown(debugLogStore.dispose);
-
-        _DialSessionRecord? activeSession;
-        final tunnDial = _FakeTunnDial(
-          onConnect: (session) {
-            activeSession = session;
-            // Default link is TunnelLink.unknown.
-            session.routeNotifier.value = const TunnelRoute(
+        final result = await _recordRouteTransitions(
+          // Default link is TunnelLink.unknown.
+          initial: const TunnelRoute(
+            kind: TunnelRouteKind.relay,
+            rtt: Duration(milliseconds: 44),
+          ),
+          transitions: const [
+            TunnelRoute(
               kind: TunnelRouteKind.relay,
               rtt: Duration(milliseconds: 44),
-            );
+              link: TunnelLink.up,
+            ),
+          ],
+          afterTransitions: (recorder) {
+            expect(recorder.activeRoute?.link, TunnelLink.up);
           },
         );
 
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: tunnDial,
-          debugLogStore: debugLogStore,
-          autoShareFeedback: false,
-          setWakelock: (_) async {},
-          holdDuration: const Duration(seconds: 30),
-        );
-        addTearDown(recorder.dispose);
-
-        final initialRouteRecorded = Completer<void>();
-        void onRecorderChanged() {
-          if (recorder.activeRoute != null &&
-              !initialRouteRecorded.isCompleted) {
-            initialRouteRecorded.complete();
-          }
-        }
-
-        recorder.addListener(onRecorderChanged);
-        addTearDown(() => recorder.removeListener(onRecorderChanged));
-
-        final runFuture = recorder.start();
-        await initialRouteRecorded.future;
-
-        activeSession!.routeNotifier.value = const TunnelRoute(
-          kind: TunnelRouteKind.relay,
-          rtt: Duration(milliseconds: 44),
-          link: TunnelLink.up,
-        );
-        expect(recorder.activeRoute?.link, TunnelLink.up);
-
-        recorder.stop();
-        await runFuture;
-
-        final routeLines = recorder.events
-            .where(
-              (e) =>
-                  e.node == 'workstation-a' &&
-                  e.message.startsWith('dial workstation-a: route='),
-            )
-            .map((e) => e.message)
-            .toList();
-        expect(routeLines, const ['dial workstation-a: route=relay rtt=44ms']);
+        expect(result.routeLines, const [
+          'dial workstation-a: route=relay rtt=44ms',
+        ]);
       },
     );
 
     test('records a new route line on a route kind change', () async {
-      final roomController = await _readyRoomController(
-        nodes: const [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            platform: 'linux/amd64',
+      final result = await _recordRouteTransitions(
+        initial: const TunnelRoute(
+          kind: TunnelRouteKind.relay,
+          rtt: Duration(milliseconds: 44),
+          link: TunnelLink.up,
+        ),
+        transitions: const [
+          TunnelRoute(
+            kind: TunnelRouteKind.direct,
+            rtt: Duration(milliseconds: 9),
+            link: TunnelLink.up,
           ),
         ],
       );
-      addTearDown(roomController.dispose);
 
-      final debugLogStore = DebugLogStore.mock(enabled: true);
-      addTearDown(debugLogStore.dispose);
-
-      _DialSessionRecord? activeSession;
-      final tunnDial = _FakeTunnDial(
-        onConnect: (session) {
-          activeSession = session;
-          session.routeNotifier.value = const TunnelRoute(
-            kind: TunnelRouteKind.relay,
-            rtt: Duration(milliseconds: 44),
-            link: TunnelLink.up,
-          );
-        },
-      );
-
-      final recorder = DialRecorderController(
-        roomController: roomController,
-        netcheckProbe: _FakeNetcheckProbe(),
-        pingProbe: _FakePingProbe(),
-        tunnDial: tunnDial,
-        debugLogStore: debugLogStore,
-        autoShareFeedback: false,
-        setWakelock: (_) async {},
-        holdDuration: const Duration(seconds: 30),
-      );
-      addTearDown(recorder.dispose);
-
-      final initialRouteRecorded = Completer<void>();
-      void onRecorderChanged() {
-        if (recorder.activeRoute != null && !initialRouteRecorded.isCompleted) {
-          initialRouteRecorded.complete();
-        }
-      }
-
-      recorder.addListener(onRecorderChanged);
-      addTearDown(() => recorder.removeListener(onRecorderChanged));
-
-      final runFuture = recorder.start();
-      await initialRouteRecorded.future;
-
-      activeSession!.routeNotifier.value = const TunnelRoute(
-        kind: TunnelRouteKind.direct,
-        rtt: Duration(milliseconds: 9),
-        link: TunnelLink.up,
-      );
-
-      recorder.stop();
-      await runFuture;
-
-      final routeLines = recorder.events
-          .where(
-            (e) =>
-                e.node == 'workstation-a' &&
-                e.message.startsWith('dial workstation-a: route='),
-          )
-          .map((e) => e.message)
-          .toList();
-      expect(routeLines, const [
+      expect(result.routeLines, const [
         'dial workstation-a: route=relay rtt=44ms',
         'dial workstation-a: route=direct rtt=9ms',
       ]);
@@ -1117,164 +890,80 @@ void main() {
     test(
       'records a link down line when linkDown flips true with unchanged kind',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
+        final result = await _recordRouteTransitions(
+          initial: const TunnelRoute(
+            kind: TunnelRouteKind.relay,
+            rtt: Duration(milliseconds: 44),
+            link: TunnelLink.up,
+          ),
+          transitions: const [
+            TunnelRoute(
+              kind: TunnelRouteKind.relay,
+              rtt: Duration(milliseconds: 44),
+              link: TunnelLink.down,
             ),
           ],
         );
-        addTearDown(roomController.dispose);
 
-        final debugLogStore = DebugLogStore.mock(enabled: true);
-        addTearDown(debugLogStore.dispose);
-
-        _DialSessionRecord? activeSession;
-        final tunnDial = _FakeTunnDial(
-          onConnect: (session) {
-            activeSession = session;
-            session.routeNotifier.value = const TunnelRoute(
-              kind: TunnelRouteKind.relay,
-              rtt: Duration(milliseconds: 44),
-              link: TunnelLink.up,
-            );
-          },
+        expect(
+          result.messages,
+          contains('dial workstation-a: route=relay rtt=44ms'),
         );
-
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: tunnDial,
-          debugLogStore: debugLogStore,
-          autoShareFeedback: false,
-          setWakelock: (_) async {},
-          holdDuration: const Duration(seconds: 30),
+        expect(
+          result.messages,
+          contains('dial workstation-a: link down (relay)'),
         );
-        addTearDown(recorder.dispose);
-
-        final initialRouteRecorded = Completer<void>();
-        void onRecorderChanged() {
-          if (recorder.activeRoute != null &&
-              !initialRouteRecorded.isCompleted) {
-            initialRouteRecorded.complete();
-          }
-        }
-
-        recorder.addListener(onRecorderChanged);
-        addTearDown(() => recorder.removeListener(onRecorderChanged));
-
-        final runFuture = recorder.start();
-        await initialRouteRecorded.future;
-
-        activeSession!.routeNotifier.value = const TunnelRoute(
-          kind: TunnelRouteKind.relay,
-          rtt: Duration(milliseconds: 44),
-          link: TunnelLink.down,
-        );
-
-        recorder.stop();
-        await runFuture;
-
-        final messages = recorder.events.map((e) => e.message).toList();
-        expect(messages, contains('dial workstation-a: route=relay rtt=44ms'));
-        expect(messages, contains('dial workstation-a: link down (relay)'));
       },
     );
 
     test(
       'does not record a second link down line when kind changes while linkDown is already true',
       () async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
+        final result = await _recordRouteTransitions(
+          initial: const TunnelRoute(
+            kind: TunnelRouteKind.relay,
+            rtt: Duration(milliseconds: 44),
+            link: TunnelLink.up,
+          ),
+          transitions: const [
+            TunnelRoute(
+              kind: TunnelRouteKind.relay,
+              rtt: Duration(milliseconds: 44),
+              link: TunnelLink.down,
+            ),
+            TunnelRoute(
+              kind: TunnelRouteKind.directWan,
+              rtt: Duration(milliseconds: 69),
+              link: TunnelLink.down,
+            ),
+            TunnelRoute(
+              kind: TunnelRouteKind.directWan,
+              rtt: Duration(milliseconds: 69),
+              link: TunnelLink.up,
             ),
           ],
         );
-        addTearDown(roomController.dispose);
 
-        final debugLogStore = DebugLogStore.mock(enabled: true);
-        addTearDown(debugLogStore.dispose);
-
-        _DialSessionRecord? activeSession;
-        final tunnDial = _FakeTunnDial(
-          onConnect: (session) {
-            activeSession = session;
-            session.routeNotifier.value = const TunnelRoute(
-              kind: TunnelRouteKind.relay,
-              rtt: Duration(milliseconds: 44),
-              link: TunnelLink.up,
-            );
-          },
-        );
-
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: tunnDial,
-          debugLogStore: debugLogStore,
-          autoShareFeedback: false,
-          setWakelock: (_) async {},
-          holdDuration: const Duration(seconds: 30),
-        );
-        addTearDown(recorder.dispose);
-
-        final initialRouteRecorded = Completer<void>();
-        void onRecorderChanged() {
-          if (recorder.activeRoute != null &&
-              !initialRouteRecorded.isCompleted) {
-            initialRouteRecorded.complete();
-          }
-        }
-
-        recorder.addListener(onRecorderChanged);
-        addTearDown(() => recorder.removeListener(onRecorderChanged));
-
-        final runFuture = recorder.start();
-        await initialRouteRecorded.future;
-
-        activeSession!.routeNotifier.value = const TunnelRoute(
-          kind: TunnelRouteKind.relay,
-          rtt: Duration(milliseconds: 44),
-          link: TunnelLink.down,
-        );
-
-        activeSession!.routeNotifier.value = const TunnelRoute(
-          kind: TunnelRouteKind.directWan,
-          rtt: Duration(milliseconds: 69),
-          link: TunnelLink.down,
-        );
-
-        activeSession!.routeNotifier.value = const TunnelRoute(
-          kind: TunnelRouteKind.directWan,
-          rtt: Duration(milliseconds: 69),
-          link: TunnelLink.up,
-        );
-
-        recorder.stop();
-        await runFuture;
-
-        final messages = recorder.events.map((e) => e.message).toList();
-        expect(messages, contains('dial workstation-a: route=relay rtt=44ms'));
-        expect(messages, contains('dial workstation-a: link down (relay)'));
         expect(
-          messages,
+          result.messages,
+          contains('dial workstation-a: route=relay rtt=44ms'),
+        );
+        expect(
+          result.messages,
+          contains('dial workstation-a: link down (relay)'),
+        );
+        expect(
+          result.messages,
           contains('dial workstation-a: route=direct-wan rtt=69ms'),
         );
         expect(
-          messages.where(
+          result.messages.where(
             (m) => m.contains('link down') && m.contains('direct-wan'),
           ),
           isEmpty,
         );
         expect(
-          messages
+          result.messages
               .where(
                 (m) => m.startsWith('dial workstation-a: route=direct-wan'),
               )
@@ -1303,8 +992,8 @@ void main() {
             home: RoomInfoPage(
               roomController: roomController,
               palette: AppPalette.tunn,
-              netcheckProbe: _FakeNetcheckProbe(),
-              pingProbe: _FakePingProbe(),
+              netcheckProbe: FakeNetcheckProbe(),
+              pingProbe: _defaultPingProbe(),
               debugLogStore: debugLogStore,
               onSubmitDialRecorderFeedback: _feedbackSubmitter(
                 _FakeFeedbackService(),
@@ -1337,23 +1026,9 @@ void main() {
     testWidgets(
       'DialRecorderPage renders idle, recording, and submitted states cleanly',
       (tester) async {
-        final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
-        );
-        addTearDown(roomController.dispose);
-
-        final debugLogStore = DebugLogStore.mock(enabled: true);
-        addTearDown(debugLogStore.dispose);
-
-        final feedbackService = _FakeFeedbackService();
-        final connected = Completer<_DialSessionRecord>();
-        final tunnDial = _FakeTunnDial(
+        final connected = Completer<FakeTunnDialSession>();
+        final env = await _createRecorder(
+          withFeedbackSubmitter: true,
           onConnect: (session) {
             session.routeNotifier.value = const TunnelRoute(
               kind: TunnelRouteKind.peerRelay,
@@ -1365,17 +1040,8 @@ void main() {
             }
           },
         );
-
-        final recorder = DialRecorderController(
-          roomController: roomController,
-          netcheckProbe: _FakeNetcheckProbe(),
-          pingProbe: _FakePingProbe(),
-          tunnDial: tunnDial,
-          debugLogStore: debugLogStore,
-          onSubmitFeedback: _feedbackSubmitter(feedbackService),
-          setWakelock: (_) async {},
-        );
-        addTearDown(recorder.dispose);
+        final recorder = env.recorder;
+        final feedbackService = env.feedbackService;
 
         await tester.pumpWidget(
           MaterialApp(
@@ -1446,13 +1112,7 @@ void main() {
       'DialRecorderPage(autoStart: true) starts recording on open and renders custom hold chip',
       (tester) async {
         final roomController = await _readyRoomController(
-          nodes: const [
-            RoomNode(
-              name: 'workstation-a',
-              online: true,
-              platform: 'linux/amd64',
-            ),
-          ],
+          nodes: _singleOnlineNode,
         );
         addTearDown(roomController.dispose);
 
@@ -1460,9 +1120,9 @@ void main() {
         addTearDown(debugLogStore.dispose);
 
         final feedbackService = _FakeFeedbackService();
-        final connected = Completer<_DialSessionRecord>();
-        final tunnDial = _FakeTunnDial(
-          onConnect: (session) {
+        final connected = Completer<FakeTunnDialSession>();
+        final tunnDial = FakeTunnDial.withSessions(
+          onSessionConnect: (session) {
             if (!connected.isCompleted) {
               connected.complete(session);
             }
@@ -1478,8 +1138,8 @@ void main() {
             home: DialRecorderPage(
               palette: AppPalette.tunn,
               roomController: roomController,
-              netcheckProbe: _FakeNetcheckProbe(),
-              pingProbe: _FakePingProbe(),
+              netcheckProbe: FakeNetcheckProbe(),
+              pingProbe: _defaultPingProbe(),
               tunnDial: tunnDial,
               debugLogStore: debugLogStore,
               onSubmitFeedback: _feedbackSubmitter(feedbackService),
