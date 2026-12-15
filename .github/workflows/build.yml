@@ -240,12 +240,19 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: go vet (windows)
+      - name: go vet & test (windows caller packages)
         shell: pwsh
-        run: go vet ./cmd/tunn ./internal/buildinfo ./internal/clientsync ./internal/diag ./internal/dial ./internal/dialcli ./internal/env ./internal/geneve ./internal/mdns ./internal/naming ./internal/netcheck ./internal/netiface ./internal/netmon ./internal/netwin ./internal/prefs ./internal/proto ./internal/resume ./internal/selfupdate ./internal/skill ./internal/ssh443 ./internal/ssh443/sshresolve ./internal/sshconfig ./internal/stun ./internal/sysproxy ./internal/usersvc ./internal/webproxy
-      - name: go test (windows caller packages)
-        shell: pwsh
-        run: go test -v -count=1 ./cmd/tunn ./internal/buildinfo ./internal/clientsync ./internal/diag ./internal/dial ./internal/dialcli ./internal/env ./internal/geneve ./internal/mdns ./internal/naming ./internal/netcheck ./internal/netiface ./internal/netmon ./internal/netwin ./internal/prefs ./internal/proto ./internal/resume ./internal/selfupdate ./internal/skill ./internal/ssh443 ./internal/ssh443/sshresolve ./internal/sshconfig ./internal/stun ./internal/sysproxy ./internal/usersvc ./internal/webproxy
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgs = @(go list -deps -f '{{if and .Module .Module.Main}}{{.ImportPath}}{{end}}' ./cmd/tunn | Where-Object { $_ } | Sort-Object)
+          if ($LASTEXITCODE -ne 0 -or $pkgs.Count -eq 0) {
+            throw "failed to resolve Windows caller packages"
+          }
+          Write-Host "Windows caller packages ($($pkgs.Count)): $($pkgs -join ' ')"
+          go vet @pkgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -v -count=1 @pkgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
         shell: pwsh
         run: go test -v -count=1 ./internal/server -run 'TestWindowsPS1|TestParseClientName|TestDialSnippetPS1|TestCmdSkill'
@@ -303,33 +310,17 @@ jobs:
           TUNN_REQUIRE_NATIVE_LIB: '1'
         run: flutter test
       - name: pigeon generated-code drift check
+        working-directory: .
         run: |
-          dart run pigeon --input pigeons/browser_bridge.dart
-          dart run pigeon --input pigeons/push_bridge.dart
-          dart run pigeon --input pigeons/external_url_bridge.dart
-          dart run pigeon --input pigeons/feedback_bridge.dart
-          dart run pigeon --input pigeons/network_bridge.dart
-          dart run pigeon --input pigeons/share_bridge.dart
-          cd ..
-          git diff --exit-code -- \
-            flutter/lib/core/platform/browser_bridge.g.dart \
-            flutter/lib/core/platform/push_bridge.g.dart \
-            flutter/lib/core/platform/external_url_bridge.g.dart \
-            flutter/lib/core/platform/feedback_bridge.g.dart \
-            flutter/lib/core/platform/network_bridge.g.dart \
-            flutter/lib/core/platform/share_bridge.g.dart \
-            flutter/ios/Runner/BrowserBridge.g.swift \
-            flutter/ios/Runner/PushBridge.g.swift \
-            flutter/ios/Runner/FeedbackBridge.g.swift \
-            flutter/shared/ExternalUrlBridge.g.swift \
-            flutter/shared/NetworkBridge.g.swift \
-            flutter/ios/Runner/ShareBridge.g.swift \
-            flutter/android/app/src/main/kotlin/sh/tunn/app/BrowserBridge.g.kt \
-            flutter/android/app/src/main/kotlin/sh/tunn/app/PushBridge.g.kt \
-            flutter/android/app/src/main/kotlin/sh/tunn/app/ExternalUrlBridge.g.kt \
-            flutter/android/app/src/main/kotlin/sh/tunn/app/FeedbackBridge.g.kt \
-            flutter/android/app/src/main/kotlin/sh/tunn/app/NetworkBridge.g.kt \
-            flutter/android/app/src/main/kotlin/sh/tunn/app/ShareBridge.g.kt
+          set -euo pipefail
+          make pigeon
+          git diff --exit-code -- 'flutter/*.g.dart' 'flutter/*.g.swift' 'flutter/*.g.kt'
+          untracked=$(git ls-files --others --exclude-standard -- 'flutter/*.g.dart' 'flutter/*.g.swift' 'flutter/*.g.kt')
+          if [ -n "$untracked" ]; then
+            echo "::error::Untracked generated Pigeon files detected:"
+            printf '%s\n' "$untracked"
+            exit 1
+          fi
       - name: android kotlin unit test
         run: |
           flutter build apk --debug --config-only
