@@ -387,12 +387,14 @@ type runner struct {
 	// so a test can inject a slow handshake and pin the RTT measurement window
 	// to the preface exchange that follows it.
 	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
-	// now, newTimer, snapshotFn, and onStunGather are optional test seams
-	// (default time.Now, time.NewTimer, netmon.Fingerprint, nil).
-	now          func() time.Time
-	newTimer     func(time.Duration) (<-chan time.Time, func() bool)
-	snapshotFn   func() string
-	onStunGather func(context.Context)
+	// now, newTimer, snapshotFn, onStunGather, and invalidateNAT64 are optional
+	// test seams (default time.Now, time.NewTimer, netmon.Fingerprint, nil,
+	// netiface.InvalidateNAT64).
+	now             func() time.Time
+	newTimer        func(time.Duration) (<-chan time.Time, func() bool)
+	snapshotFn      func() string
+	onStunGather    func(context.Context)
+	invalidateNAT64 func()
 
 	// curRun is the active raceRun, replaced whenever a race (or early-winner
 	// adoption) starts. Late goroutines from an earlier race keep their own
@@ -529,6 +531,12 @@ type winner struct {
 	// back to the relay. Both are nil once the handshake is already complete.
 	handshakeDone <-chan struct{}
 	earlySettled  <-chan struct{}
+	// tempRetired and tempBindEpoch are set when a winner was produced on a
+	// temporary UDP socket (probeUpgradeOnTempSocket) so upgradeLoop can
+	// promote the direct UDP bundle and advance udpBoundEpoch once the
+	// transport swap succeeds.
+	tempRetired   *retiredUDP
+	tempBindEpoch uint64
 }
 
 type attempt struct {
