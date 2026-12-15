@@ -24,6 +24,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import 'terminal_dev_preview_test_support.dart';
 
 const String _testRepo = '/home/u/repo';
 
@@ -124,47 +125,6 @@ Future<void> closeFilesPanel(WidgetTester tester) async {
     ),
   );
   await tester.pumpAndSettle();
-}
-
-class _TestDevPreviewBridge implements TerminalDevPreviewWebViewBridge {
-  _TestDevPreviewBridge({required this.initialUrl, this.tabId});
-
-  final String initialUrl;
-
-  @override
-  final String? tabId;
-
-  @override
-  Widget buildView(BuildContext context) {
-    return ColoredBox(
-      color: const Color(0xFF101418),
-      child: Center(child: Text('Preview: $initialUrl')),
-    );
-  }
-
-  @override
-  Future<void> loadUrl(String url) async {}
-
-  @override
-  Future<void> reload() async {}
-
-  @override
-  Future<Uint8List?> takeSnapshot() async => null;
-
-  @override
-  Future<TerminalDevPreviewSelection?> readTextSelection() async => null;
-
-  @override
-  Future<void> setElementPickerEnabled(bool enabled) async {}
-
-  @override
-  Future<TerminalDevPreviewSelection?> consumePickedElement() async => null;
-
-  @override
-  Future<void> dispose() async {}
-
-  @override
-  Future<void> close() async {}
 }
 
 const String _sampleDiff = '''diff --git a/lib/app.dart b/lib/app.dart
@@ -1167,7 +1127,7 @@ Specific detail sentence here.
           session: aux,
           devPreviewBridgeFactory:
               ({required initialUrl, required onUrlChanged, String? tabId}) =>
-                  _TestDevPreviewBridge(initialUrl: initialUrl, tabId: tabId),
+                  FakeDevPreviewBridge(initialUrl: initialUrl, tabId: tabId),
         );
 
         // Float a Dev Preview item directly (simulating a minimized preview) and restore it.

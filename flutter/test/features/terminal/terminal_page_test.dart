@@ -2,7 +2,6 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/platform/external_url_bridge.g.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
@@ -23,6 +22,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 void main() {
   /// Pumps a [TerminalPage] with one connected session and returns the live
@@ -30,27 +30,8 @@ void main() {
   Future<FakeTerminalSession> pumpInputLineTerminal(
     WidgetTester tester,
   ) async {
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
     final session = FakeTerminalSession();
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.immediate(session),
-    );
-    addTearDown(workspace.dispose);
-    workspace.open(buildHost('input-line'));
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TerminalPage(
-          workspace: workspace,
-          themeController: themeController,
-          sftpRepository: NoNetworkSftpRepository(),
-        ),
-      ),
-    );
-    // Build, then let the surface's post-frame connect complete.
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+    await pumpTerminalPage(tester, session: session, hostName: 'input-line');
     return session;
   }
 
@@ -338,24 +319,12 @@ void main() {
   testWidgets('pinch zoom changes the terminal appearance font size', (
     tester,
   ) async {
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.immediate(FakeTerminalSession()),
-    );
-    addTearDown(workspace.dispose);
-    workspace.open(buildHost('zoom'));
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TerminalPage(
-          workspace: workspace,
-          themeController: themeController,
-          sftpRepository: NoNetworkSftpRepository(),
-        ),
-      ),
-    );
-    await tester.pump();
+    final (:themeController, workspace: _, controller: _) =
+        await pumpTerminalPage(
+          tester,
+          hostName: 'zoom',
+          settleDuration: Duration.zero,
+        );
 
     final initialFontSize = themeController.terminalFontSize;
     final terminalCenter = tester.getCenter(find.byType(TerminalSurface));
@@ -480,26 +449,12 @@ void main() {
       String output,
       List<String> opened,
     ) async {
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.immediate(FakeTerminalSession()),
-      );
-      addTearDown(workspace.dispose);
-      final controller = workspace.open(buildHost('box').copyWith(name: 'box'));
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
+      final (:controller, workspace: _, themeController: _) =
+          await pumpTerminalPage(
+            tester,
+            hostName: 'box',
             deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+          );
       controller.writeTerminal(output);
       await tester.pump();
       return controller;
@@ -586,7 +541,7 @@ void main() {
       (tester) async {
         final opened = <String>[];
         final external = <String>[];
-        debugExternalUrlHostApiOverride = _TestExternalUrlHostApi((url) async {
+        debugExternalUrlHostApiOverride = FakeExternalUrlHostApi((url) async {
           external.add(url);
           return true;
         });
@@ -659,27 +614,8 @@ void main() {
     testWidgets(
       'omitting onOpenBrowserUrl disables tapping a printed URL',
       (tester) async {
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(FakeTerminalSession()),
-        );
-        addTearDown(workspace.dispose);
-        final controller = workspace.open(
-          buildHost('box').copyWith(name: 'box'),
-        );
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+        final (:controller, workspace: _, themeController: _) =
+            await pumpTerminalPage(tester, hostName: 'box');
         controller.writeTerminal('VITE ready at http://localhost:5173\r\n');
         await tester.pump();
 
@@ -711,23 +647,11 @@ void main() {
         },
       );
       final session = ControllableAuxSession(sftpSession: sftp);
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.immediate(session),
+      await pumpTerminalPage(
+        tester,
+        session: session,
+        hostName: 'files-compose',
       );
-      addTearDown(workspace.dispose);
-      workspace.open(buildHost('files-compose'));
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
 
       await tester.enterText(find.byType(TextField), 'cat');
       await tester.pump();
@@ -765,23 +689,12 @@ void main() {
           ],
         ),
       );
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.immediate(session),
-      );
-      addTearDown(workspace.dispose);
-      final controller = workspace.open(buildHost('blocked-direct'));
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      final (:controller, workspace: _, themeController: _) =
+          await pumpTerminalPage(
+            tester,
+            session: session,
+            hostName: 'blocked-direct',
+          );
 
       // Switch to Direct mode and focus the terminal (simulating soft keyboard).
       await tester.tap(find.byTooltip('Hide input line'));
@@ -960,19 +873,4 @@ void main() {
       expect(vt.keyboardInset, 300.0);
     },
   );
-}
-
-class _TestExternalUrlHostApi implements TunnExternalUrlHostApi {
-  _TestExternalUrlHostApi(this._onOpen);
-
-  final Future<bool> Function(String url) _onOpen;
-
-  @override
-  BinaryMessenger? get pigeonVar_binaryMessenger => null;
-
-  @override
-  String get pigeonVar_messageChannelSuffix => '';
-
-  @override
-  Future<bool> open(String url) => _onOpen(url);
 }

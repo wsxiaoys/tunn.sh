@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -13,6 +11,7 @@ import 'package:vt/vt.dart';
 
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 const _rexProtoAttachReset =
     '\x1b[?1049l\x1b[?1047l'
@@ -30,93 +29,6 @@ String _buildScrollbackReplay() {
   }
   buffer.write('prompt\$ ');
   return buffer.toString();
-}
-
-class _EmittingTerminalSession implements SshTerminalSession {
-  final StreamController<List<int>> _stdout = StreamController<List<int>>();
-  final Completer<void> _done = Completer<void>();
-  bool alive = true;
-
-  void emitStdout(String text) {
-    _stdout.add(utf8.encode(text));
-  }
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => alive && !_done.isCompleted;
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<void> close() async {
-    alive = false;
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-    if (!_stdout.isClosed) {
-      await _stdout.close();
-    }
-  }
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> send(List<int> data) async {}
-}
-
-/// A session whose teardown fails: its stdout subscription refuses to cancel
-/// (a transport that throws on the way out) and `close()` throws as well. Both
-/// are awaited inside the controller's teardown, so a missing guard there would
-/// escape with `_disconnecting` still latched — after which connect() and
-/// disconnect() both early-return and the session is wedged for good.
-class ThrowingTeardownSession implements SshTerminalSession {
-  ThrowingTeardownSession() {
-    _stdout = StreamController<List<int>>(
-      onCancel: () async => throw StateError('cancel failed'),
-    );
-  }
-
-  late final StreamController<List<int>> _stdout;
-  final Completer<void> _done = Completer<void>();
-  bool alive = true;
-  int closeCount = 0;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => alive && !_done.isCompleted;
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<void> close() async {
-    closeCount += 1;
-    throw StateError('close failed');
-  }
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> send(List<int> data) async {}
 }
 
 void main() {
@@ -204,20 +116,20 @@ void main() {
         addTearDown(() => fake.run((_) => controller.dispose()));
 
         fake.run((_) => unawaited(controller.connect()));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         controller.writeTerminal('KEEP-ME\r\n');
         expect(controller.status, TerminalConnectionStatus.connected);
 
         // Simulate an unexpected remote/socket drop.
         fake.run((_) => unawaited(first.close()));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
 
         // Retry 1 fires after initialDelay (10ms) and fails; retry 2 fires
         // after backed-off delay (20ms) and succeeds.
         fake.run((async) => async.elapse(const Duration(milliseconds: 10)));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         fake.run((async) => async.elapse(const Duration(milliseconds: 20)));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
 
         expect(attempts, 3);
         expect(controller.status, TerminalConnectionStatus.connected);
@@ -242,13 +154,13 @@ void main() {
         addTearDown(() => fake.run((_) => controller.dispose()));
 
         fake.run((_) => unawaited(controller.connect()));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         fake.run((_) => unawaited(controller.disconnect()));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         fake.run((async) => async.elapse(const Duration(milliseconds: 30)));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         fake.run((_) => unawaited(controller.handleAppResumed()));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
 
         expect(repository.connectCount, 1);
         expect(controller.status, TerminalConnectionStatus.disconnected);
@@ -302,17 +214,17 @@ void main() {
       addTearDown(() => fake.run((_) => controller.dispose()));
 
       fake.run((_) => unawaited(controller.connect()));
-      await _pumpFakeMicrotasks(fake);
+      await pumpFakeMicrotasks(fake);
       fake.run((_) => unawaited(first.close()));
-      await _pumpFakeMicrotasks(fake);
+      await pumpFakeMicrotasks(fake);
 
       // Retry 1 (5ms), retry 2 (10ms), then extra time to prove retries stop.
       fake.run((async) => async.elapse(const Duration(milliseconds: 5)));
-      await _pumpFakeMicrotasks(fake);
+      await pumpFakeMicrotasks(fake);
       fake.run((async) => async.elapse(const Duration(milliseconds: 10)));
-      await _pumpFakeMicrotasks(fake);
+      await pumpFakeMicrotasks(fake);
       fake.run((async) => async.elapse(const Duration(milliseconds: 50)));
-      await _pumpFakeMicrotasks(fake);
+      await pumpFakeMicrotasks(fake);
 
       // 1 initial connect + 2 retries = 3 total attempts.
       expect(attempts, 3);
@@ -351,7 +263,10 @@ void main() {
     });
 
     test('a teardown that throws leaves the controller recoverable', () async {
-      final throwing = ThrowingTeardownSession();
+      final throwing = FakeTerminalSession(
+        onStdoutCancel: () async => throw StateError('cancel failed'),
+        closeError: StateError('close failed'),
+      );
       var attempts = 0;
       final repository = FakeTerminalRepository.counting((_) {
         attempts += 1;
@@ -511,7 +426,7 @@ void main() {
       () async {
         final (:sessions, :controller) = _createReconnectHarness(
           'rex-snapshot',
-          (_) => _EmittingTerminalSession(),
+          (_) => FakeTerminalSession(streaming: true, broadcastStdout: false),
           snapshotAgents: const [
             RoomAgent(
               tab: 'block:1',
@@ -597,23 +512,23 @@ void main() {
         final replay = _buildScrollbackReplay();
 
         fake.run((_) => unawaited(controller.connect()));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         expect(controller.muxer, 'hc');
 
         fake.run((_) => sessions[0].emitStdout(replay));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         _expectReplayOnce(controller);
 
         // Unexpected remote drop triggers _ctrl.clearStatus() (clearing muxer
         // to '') before scheduleAutoReconnect() runs _reconnectSilently().
         fake.run((_) => unawaited(sessions[0].close()));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         expect(controller.muxer, isEmpty);
         expect(controller.isReconnecting, isTrue);
 
         // Advance past reconnectInitialDelay to connect sessions[1].
         fake.run((async) => async.elapse(const Duration(milliseconds: 10)));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         expect(sessions.length, 2);
         expect(controller.status, TerminalConnectionStatus.connected);
 
@@ -621,7 +536,7 @@ void main() {
         _expectReplayOnce(controller);
 
         fake.run((_) => sessions[1].emitStdout(replay));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         _expectReplayOnce(controller, const [
           'LOGO-BANNER',
           'SCROLLBACK-LINE-01',
@@ -634,7 +549,7 @@ void main() {
       () async {
         final (:sessions, :controller) = _createReconnectHarness(
           'unknown-muxer-preamble',
-          (_) => _EmittingTerminalSession(),
+          (_) => FakeTerminalSession(streaming: true, broadcastStdout: false),
         );
         final replay = _buildScrollbackReplay();
 
@@ -798,7 +713,7 @@ void main() {
       () async {
         final (:sessions, :controller) = _createReconnectHarness(
           'split-csi-no-home',
-          (_) => _EmittingTerminalSession(),
+          (_) => FakeTerminalSession(streaming: true, broadcastStdout: false),
         );
 
         await controller.connect();
@@ -874,7 +789,7 @@ void main() {
         // 1. Plain shell silent reconnect after mid-OSC and mid-CSI drops.
         final plain = _createReconnectHarness(
           'parser-reset-plain',
-          (_) => _EmittingTerminalSession(),
+          (_) => FakeTerminalSession(streaming: true, broadcastStdout: false),
         );
         final plainSessions = plain.sessions;
         final plainController = plain.controller;
@@ -978,7 +893,7 @@ void main() {
       () async {
         final (:sessions, :controller) = _createReconnectHarness(
           'plain-shell-resume',
-          (_) => _EmittingTerminalSession(),
+          (_) => FakeTerminalSession(streaming: true, broadcastStdout: false),
         );
 
         await controller.connect();
@@ -1018,7 +933,7 @@ void main() {
       () async {
         final (:sessions, :controller) = _createReconnectHarness(
           'full-reset-reconnect',
-          (_) => _EmittingTerminalSession(),
+          (_) => FakeTerminalSession(streaming: true, broadcastStdout: false),
         );
 
         await controller.connect();
@@ -1115,17 +1030,6 @@ void _expectReplayOnce(
   for (final needle in needles) {
     expect(_countOccurrences(text, needle), 1, reason: needle);
   }
-}
-
-/// Drains both [FakeAsync] microtasks and root-zone microtasks (such as
-/// `StreamSubscription.cancel()` on an already-closed stream returning Dart's
-/// pre-allocated `Future._nullFuture`) without advancing wall-clock time.
-Future<void> _pumpFakeMicrotasks(FakeAsync fake) async {
-  for (var i = 0; i < 8; i++) {
-    fake.flushMicrotasks();
-    await Future<void>.value();
-  }
-  fake.flushMicrotasks();
 }
 
 String _terminalText(VtTerminal terminal) {

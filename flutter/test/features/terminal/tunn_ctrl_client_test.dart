@@ -7,13 +7,15 @@ import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
+import '../../support/terminal_doubles.dart';
+
 void main() {
   group('TunnCtrlClient', () {
-    late _FakeTransport transport;
+    late FakeCtrlTransport transport;
     late TunnCtrlClient client;
 
     setUp(() {
-      transport = _FakeTransport();
+      transport = FakeCtrlTransport();
       client = TunnCtrlClient(
         transport,
         requestTimeout: const Duration(milliseconds: 200),
@@ -326,7 +328,7 @@ void main() {
 
     test('write error closes the client and notifies onClosed', () async {
       var closedCount = 0;
-      final broken = _FakeTransport()..throwOnSend = true;
+      final broken = FakeCtrlTransport()..throwOnSend = true;
       final c = TunnCtrlClient(
         broken,
         requestTimeout: const Duration(milliseconds: 200),
@@ -342,7 +344,7 @@ void main() {
 
     test('stream error closes the client and notifies onClosed', () async {
       var closedCount = 0;
-      final failing = _FakeTransport();
+      final failing = FakeCtrlTransport();
       final c = TunnCtrlClient(
         failing,
         requestTimeout: const Duration(milliseconds: 200),
@@ -360,7 +362,7 @@ void main() {
 
     test('consecutive timeouts close a wedged client and notify onClosed', () async {
       var closedCount = 0;
-      final wedged = _FakeTransport();
+      final wedged = FakeCtrlTransport();
       final c = TunnCtrlClient(
         wedged,
         requestTimeout: const Duration(milliseconds: 50),
@@ -382,7 +384,7 @@ void main() {
     });
 
     test('a response resets the consecutive timeout counter', () async {
-      final t = _FakeTransport();
+      final t = FakeCtrlTransport();
       final c = TunnCtrlClient(
         t,
         requestTimeout: const Duration(milliseconds: 60),
@@ -412,7 +414,7 @@ void main() {
       var now = DateTime.utc(2026);
       var openAttempts = 0;
       var shouldFail = true;
-      late _FakeTransport liveTransport;
+      late FakeCtrlTransport liveTransport;
 
       final channel = TunnCtrlChannel(
         openTransport: () async {
@@ -420,7 +422,7 @@ void main() {
           if (shouldFail) {
             throw StateError('forwardLocal rejected');
           }
-          liveTransport = _FakeTransport();
+          liveTransport = FakeCtrlTransport();
           return liveTransport;
         },
         clock: () => now,
@@ -466,7 +468,7 @@ void main() {
       final now = DateTime.utc(2026);
       var openAttempts = 0;
       var failFirst = true;
-      late _FakeTransport liveTransport;
+      late FakeCtrlTransport liveTransport;
 
       final channel = TunnCtrlChannel(
         openTransport: () async {
@@ -475,7 +477,7 @@ void main() {
             failFirst = false;
             throw StateError('transient');
           }
-          liveTransport = _FakeTransport();
+          liveTransport = FakeCtrlTransport();
           return liveTransport;
         },
         clock: () => now,
@@ -497,10 +499,10 @@ void main() {
     });
 
     test('re-opens automatically after EOF or write error on an open client', () async {
-      final transports = <_FakeTransport>[];
+      final transports = <FakeCtrlTransport>[];
       final channel = TunnCtrlChannel(
         openTransport: () async {
-          final t = _FakeTransport();
+          final t = FakeCtrlTransport();
           transports.add(t);
           return t;
         },
@@ -541,8 +543,8 @@ void main() {
     test('openTimeout unblocks a hung openTransport and disposes late transport', () async {
       final now = DateTime.utc(2026);
       final lateCompleter = Completer<TunnCtrlTransport>();
-      final lateTransport = _FakeTransport();
-      late _FakeTransport freshTransport;
+      final lateTransport = FakeCtrlTransport();
+      late FakeCtrlTransport freshTransport;
       var openAttempts = 0;
 
       final channel = TunnCtrlChannel(
@@ -551,7 +553,7 @@ void main() {
           if (openAttempts == 1) {
             return lateCompleter.future;
           }
-          freshTransport = _FakeTransport();
+          freshTransport = FakeCtrlTransport();
           return Future<TunnCtrlTransport>.value(freshTransport);
         },
         openTimeout: const Duration(milliseconds: 50),
@@ -579,10 +581,10 @@ void main() {
     });
 
     test('consecutive request timeouts recycle a wedged transport automatically', () async {
-      final transports = <_FakeTransport>[];
+      final transports = <FakeCtrlTransport>[];
       final channel = TunnCtrlChannel(
         openTransport: () async {
-          final t = _FakeTransport();
+          final t = FakeCtrlTransport();
           transports.add(t);
           return t;
         },
@@ -842,46 +844,4 @@ void main() {
       expect(const NodeStats(cpu: -1, mem: -1, disk: -1).hasAny, isFalse);
     });
   });
-}
-
-class _FakeTransport implements TunnCtrlTransport {
-  final StreamController<List<int>> _incoming = StreamController<List<int>>();
-  final List<int> _raw = <int>[];
-  final List<String> sentLines = <String>[];
-  int closeCount = 0;
-  bool throwOnSend = false;
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  @override
-  void send(List<int> data) {
-    if (throwOnSend) {
-      throw StateError('broken channel');
-    }
-    _raw.addAll(data);
-    while (true) {
-      final newline = _raw.indexOf(0x0a);
-      if (newline == -1) {
-        return;
-      }
-      sentLines.add(utf8.decode(_raw.sublist(0, newline)));
-      _raw.removeRange(0, newline + 1);
-    }
-  }
-
-  @override
-  Future<void> close() async {
-    closeCount += 1;
-    // A single-subscription controller's close future only completes once the
-    // stream is consumed; the client may have already cancelled its listener,
-    // so do not await it here.
-    unawaited(_incoming.close());
-  }
-
-  void respond(String text) => _incoming.add(utf8.encode(text));
-
-  void fail(Object error) => _incoming.addError(error);
-
-  Future<void> eof() => _incoming.close();
 }

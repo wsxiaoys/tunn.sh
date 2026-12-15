@@ -4,14 +4,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import '../../support/core_doubles.dart';
-import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 Future<Uint8List> _createTinyPng() async {
   final recorder = ui.PictureRecorder();
@@ -29,26 +26,6 @@ Future<Uint8List> _createTinyPng() async {
     image.dispose();
     picture.dispose();
   }
-}
-
-Future<void> _pumpUntilFound(
-  WidgetTester tester,
-  Finder finder, {
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await tester.pump();
-    if (finder.evaluate().isNotEmpty) {
-      await tester.pumpAndSettle();
-      return;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
-  expect(finder, findsOneWidget);
 }
 
 void main() {
@@ -136,29 +113,19 @@ void main() {
   testWidgets(
     'pasting an image into TerminalPage compose bar opens markup, uploads PNG, and inserts path',
     (tester) async {
-      final terminalSession = FakeTerminalSession();
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.immediate(terminalSession),
-      );
-      final themeController = ThemeController(InMemoryThemePreferences());
       final sftpSession = FakeSftpSession(
         home: '/home/u',
         tree: {'/home/u': []},
       );
-      final sessionController = workspace.open(buildHost('h1'));
-      await tester.runAsync(sessionController.connect);
-      addTearDown(workspace.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: FakeSftpRepository(sftpSession),
-          ),
-        ),
+      await pumpTerminalPage(
+        tester,
+        session: FakeTerminalSession(),
+        hostName: 'h1',
+        loadTheme: false,
+        sftpRepository: FakeSftpRepository(sftpSession),
+        connectSynchronously: true,
+        settleDuration: Duration.zero,
       );
-      await tester.pump();
 
       final textField = tester.widget<TextField>(find.byType(TextField));
       final config = textField.contentInsertionConfiguration!;
@@ -171,11 +138,11 @@ void main() {
       );
 
       // Markup page opens with "Upload" confirm button.
-      await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+      await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
       expect(find.text('Upload'), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('markup-confirm')));
-      await _pumpUntilFound(tester, find.byType(TerminalComposeInputBar));
+      await pumpUntilFound(tester, find.byType(TerminalComposeInputBar));
       await tester.pump(const Duration(milliseconds: 350));
 
       expect(sftpSession.writtenFiles.keys, hasLength(1));

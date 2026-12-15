@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,26 +9,6 @@ import 'package:vt/vt.dart';
 
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
-
-class _InteractiveSession extends FakeTerminalSession {
-  _InteractiveSession({super.tunnelRoute});
-
-  final StreamController<List<int>> _stdout =
-      StreamController<List<int>>.broadcast();
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  void emitStdout(String text) {
-    _stdout.add(utf8.encode(text));
-  }
-
-  @override
-  Future<void> close() async {
-    await _stdout.close();
-    await super.close();
-  }
-}
 
 void main() {
   group('TerminalSessionController speculative local echo integration', () {
@@ -43,7 +22,7 @@ void main() {
             rtt: Duration(milliseconds: 220),
           ),
         );
-        final session = _InteractiveSession(tunnelRoute: route);
+        final session = FakeTerminalSession(streaming: true, tunnelRoute: route);
         final controller = TerminalSessionController(
           host: buildHost('node-a'),
           repository: FakeTerminalRepository.immediate(session),
@@ -118,7 +97,7 @@ void main() {
             rtt: Duration(milliseconds: 250),
           ),
         );
-        final session = _InteractiveSession(tunnelRoute: route);
+        final session = FakeTerminalSession(streaming: true, tunnelRoute: route);
         final controller = TerminalSessionController(
           host: buildHost('node-b'),
           repository: FakeTerminalRepository.immediate(session),
@@ -150,7 +129,7 @@ void main() {
             rtt: Duration(milliseconds: 250),
           ),
         );
-        final session = _InteractiveSession(tunnelRoute: route);
+        final session = FakeTerminalSession(streaming: true, tunnelRoute: route);
         final controller = TerminalSessionController(
           host: buildHost('node-c'),
           repository: FakeTerminalRepository.immediate(session),
@@ -211,7 +190,7 @@ void main() {
             rtt: Duration(milliseconds: 250),
           ),
         );
-        final session = _InteractiveSession(tunnelRoute: route);
+        final session = FakeTerminalSession(streaming: true, tunnelRoute: route);
         final controller = TerminalSessionController(
           host: buildHost('node-d'),
           repository: FakeTerminalRepository.immediate(session),

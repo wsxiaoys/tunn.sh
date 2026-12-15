@@ -20,6 +20,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 SftpEntry _dir(String path, String name) =>
     SftpEntry(name: name, path: path, kind: SftpEntryKind.directory);
@@ -63,27 +64,8 @@ void main() {
             ),
       refuseTabActions: true,
     );
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.immediate(wire),
-    );
-    addTearDown(workspace.dispose);
-    final controller = workspace.open(
-      buildHost('workstation-a').copyWith(name: 'workstation-a'),
-    );
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TerminalPage(
-          workspace: workspace,
-          themeController: themeController,
-          sftpRepository: NoNetworkSftpRepository(),
-        ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+    final (:workspace, :controller, themeController: _) =
+        await pumpTerminalPage(tester, session: wire);
     controller.writeTerminal(output);
     await tester.pump();
     return (workspace: workspace, controller: controller, wire: wire);

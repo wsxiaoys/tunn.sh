@@ -24,6 +24,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 const _blockedT1 = AgentStatus(
   state: AgentState.blocked,
@@ -351,12 +352,6 @@ void main() {
         await themeController.load();
 
         final aux = ControllableAuxSession(state: _blockedState());
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(aux),
-        );
-        addTearDown(workspace.dispose);
-        workspace.open(buildHost('laptop'));
-
         final blockedTargets = ValueNotifier<List<BlockedAgentTarget>>(const [
           BlockedAgentTarget(
             nodeName: 'laptop',
@@ -367,21 +362,17 @@ void main() {
         ]);
         addTearDown(blockedTargets.dispose);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
+        final (:workspace, controller: _, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: aux,
+              hostName: 'laptop',
               themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
               deps: TerminalPageDeps(
                 blockedTargets: blockedTargets,
                 onSelectBlockedTarget: (_) {},
               ),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+            );
 
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
         expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
@@ -407,31 +398,14 @@ void main() {
     testWidgets(
       'sending compose text on a blocked tab immediately triggers optimistic unblock',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final themeController = ThemeController(InMemoryThemePreferences());
-        await themeController.load();
-
         final aux = ControllableAuxSession(state: _blockedState());
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(aux),
-        );
-        addTearDown(workspace.dispose);
-        workspace.open(buildHost('laptop'));
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+        final (:workspace, controller: _, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: aux,
+              hostName: 'laptop',
+              viewportSize: const Size(390, 844),
+            );
 
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 

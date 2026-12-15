@@ -9,19 +9,10 @@ import 'package:vt/vt.dart';
 
 import '../../support/terminal_doubles.dart';
 
-class _RecordingResizeSession extends FakeTerminalSession {
-  final List<(int, int, int, int)> resizes = <(int, int, int, int)>[];
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {
-    resizes.add((columns, rows, pixelWidth, pixelHeight));
-  }
-}
-
 void main() {
   group('TerminalSessionIoBridge resize deduplication and dispose', () {
     test('flushResize skips unchanged dimensions and sends on change', () {
-      final session = _RecordingResizeSession();
+      final session = FakeTerminalSession();
       final terminal = VtTerminal(cols: 80, rows: 24);
       final vtKeyboard = VtKeyboard(terminal);
       final keyboard = TerminalKeyboardController(vtKeyboard);
@@ -103,7 +94,7 @@ void main() {
 
     test('dispose detaches onWritePty and cancels pending resize timer', () {
       fakeAsync((async) {
-        final session = _RecordingResizeSession();
+        final session = FakeTerminalSession();
         final terminal = VtTerminal(cols: 20, rows: 4);
         final vtKeyboard = VtKeyboard(terminal);
         final keyboard = TerminalKeyboardController(vtKeyboard);
@@ -140,7 +131,7 @@ void main() {
     });
 
     test('applyRemoteGeometry aligns local VT in non-fit mode without sending SSH resize and ignores in fit mode', () {
-      final session = _RecordingResizeSession();
+      final session = FakeTerminalSession();
       final terminal = VtTerminal(cols: defaultLockedTerminalColumns, rows: 24);
       final vtKeyboard = VtKeyboard(terminal);
       final keyboard = TerminalKeyboardController(vtKeyboard);
@@ -191,7 +182,7 @@ void main() {
       'autoResize false sends debounced rows-only resize at lockedColumns and drops column changes',
       () {
         fakeAsync((async) {
-          final session = _RecordingResizeSession();
+          final session = FakeTerminalSession();
           final terminal = VtTerminal(
             cols: defaultLockedTerminalColumns,
             rows: 37,

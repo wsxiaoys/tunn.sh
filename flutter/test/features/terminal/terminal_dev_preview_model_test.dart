@@ -218,5 +218,42 @@ void main() {
         expect(terminalFloatingItemIcon(previewItem), Icons.language_rounded);
       },
     );
+
+    test('TerminalDevPreviewSession defaults and helpers', () {
+      final httpSession = TerminalDevPreviewSession.fromUrl(
+        'http://laptop.tunn:5173/app',
+        fallbackNodeName: 'laptop',
+      )!;
+      expect(httpSession.rewriteHostToLocalhost, isTrue);
+      expect(httpSession.supportsRewriteHost, isTrue);
+      expect(httpSession.effectiveRewriteHost, isTrue);
+      expect(httpSession.localhostHostHeader, 'localhost:5173');
+
+      final port80 = TerminalDevPreviewSession.fromUrl(
+        'http://laptop.tunn/',
+        fallbackNodeName: 'laptop',
+      )!;
+      expect(port80.localhostHostHeader, 'localhost');
+
+      final httpsSession = TerminalDevPreviewSession.fromUrl(
+        'https://laptop.tunn:8443/app',
+        fallbackNodeName: 'laptop',
+      )!;
+      expect(httpsSession.rewriteHostToLocalhost, isFalse);
+      expect(httpsSession.supportsRewriteHost, isFalse);
+      expect(httpsSession.effectiveRewriteHost, isFalse);
+
+      final toggledOff = httpSession.copyWith(rewriteHostToLocalhost: false);
+      expect(toggledOff.effectiveRewriteHost, isFalse);
+      expect(toggledOff == httpSession, isFalse);
+      expect(
+        toggledOff.copyWith(rewriteHostToLocalhost: true),
+        equals(httpSession),
+      );
+      expect(
+        toggledOff.copyWith(rewriteHostToLocalhost: true).hashCode,
+        equals(httpSession.hashCode),
+      );
+    });
   });
 }

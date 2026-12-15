@@ -22,6 +22,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 SftpEntry _entryNamed(String name) {
   return SftpEntry(name: name, path: '/x/$name', kind: SftpEntryKind.file);
@@ -51,44 +52,6 @@ Future<Uint8List> _createValidPngBytes() async {
     image.dispose();
     picture.dispose();
   }
-}
-
-Future<void> _pumpUntilFound(
-  WidgetTester tester,
-  Finder finder, {
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await tester.pump();
-    if (finder.evaluate().isNotEmpty) {
-      await tester.pumpAndSettle();
-      return;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
-  expect(finder, findsOneWidget);
-}
-
-Future<void> _pumpUntilCondition(
-  WidgetTester tester,
-  bool Function() predicate, {
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await tester.pump();
-    if (predicate()) {
-      return;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  expect(predicate(), isTrue);
 }
 
 /// Connects only once [session] resolves, so a test can hold the
@@ -541,12 +504,12 @@ void main() {
         await tapUploadKeycap(tester);
 
         // Single image skips the pending sheet and opens markup directly.
-        await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+        await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
         expect(find.byType(TerminalUploadSheet), findsNothing);
         expect(env.sftpSession.writtenFiles, isEmpty);
 
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
-        await _pumpUntilCondition(
+        await pumpUntilCondition(
           tester,
           () => env.sftpSession.writtenFiles.isNotEmpty,
         );
@@ -573,9 +536,9 @@ void main() {
         await tester.pump();
 
         await tapUploadKeycap(tester);
-        await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+        await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
-        await _pumpUntilCondition(
+        await pumpUntilCondition(
           tester,
           () => env.sftpSession.writtenFiles.length == 2,
         );
@@ -593,9 +556,9 @@ void main() {
 
         // Second upload appends cleanly with a single space between paths.
         await tapUploadKeycap(tester);
-        await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+        await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
-        await _pumpUntilCondition(
+        await pumpUntilCondition(
           tester,
           () => env.sftpSession.writtenFiles.length == 3,
         );
@@ -632,9 +595,9 @@ void main() {
         expect(find.byType(TextField), findsNothing);
 
         await tapUploadKeycap(tester);
-        await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+        await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
-        await _pumpUntilCondition(
+        await pumpUntilCondition(
           tester,
           () => env.sftpSession.writtenFiles.isNotEmpty,
         );
@@ -671,7 +634,7 @@ void main() {
         );
 
         await tapUploadKeycap(tester);
-        await _pumpUntilCondition(
+        await pumpUntilCondition(
           tester,
           () => env.sftpSession.writtenFiles.length == 3,
         );
@@ -934,14 +897,14 @@ void main() {
         await tester.tap(
           find.byKey(const ValueKey('terminal-upload-screenshot-ready')),
         );
-        await _pumpUntilFound(
+        await pumpUntilFound(
           tester,
           find.byKey(const ValueKey('markup-canvas')),
         );
         expect(find.byKey(const ValueKey('markup-pick-other')), findsOneWidget);
 
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
-        await _pumpUntilFound(tester, find.byType(TerminalKeyboardBar));
+        await pumpUntilFound(tester, find.byType(TerminalKeyboardBar));
         await tester.pump(const Duration(milliseconds: 350));
 
         expect(env.sftpSession.writtenFiles.keys, hasLength(1));
@@ -993,7 +956,7 @@ void main() {
         final gesture = await tester.startGesture(tester.getCenter(keycap));
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 50));
         await gesture.up();
-        await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+        await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
 
         expect(pickerCalls, 1);
         expect(find.byType(TerminalUploadSheet), findsNothing);

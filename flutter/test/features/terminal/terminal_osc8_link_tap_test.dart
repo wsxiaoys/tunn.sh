@@ -1,20 +1,14 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/platform/external_url_bridge.g.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/core_doubles.dart';
-import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 /// Taps on OSC 8 hyperlinks driven through the real gesture path
 /// (`TerminalView` → `TerminalGestureHandler`), with the app's default
@@ -41,32 +35,19 @@ void main() {
     WidgetTester tester,
     String output,
   ) async {
-    debugExternalUrlHostApiOverride = _TestExternalUrlHostApi((url) async {
+    debugExternalUrlHostApiOverride = FakeExternalUrlHostApi((url) async {
       external.add(url);
       return true;
     });
     addTearDown(() => debugExternalUrlHostApiOverride = null);
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
-    expect(themeController.terminalMouseInput, isTrue);
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.immediate(session),
-    );
-    addTearDown(workspace.dispose);
-    final controller = workspace.open(buildHost('box').copyWith(name: 'box'));
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TerminalPage(
-          workspace: workspace,
-          themeController: themeController,
-          sftpRepository: NoNetworkSftpRepository(),
+    final (:controller, :themeController, workspace: _) =
+        await pumpTerminalPage(
+          tester,
+          session: session,
+          hostName: 'box',
           deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
-        ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+        );
+    expect(themeController.terminalMouseInput, isTrue);
     controller.writeTerminal(output);
     await tester.pump();
     return controller;
@@ -225,7 +206,7 @@ void main() {
 
   testWidgets('a refused external open says so', (tester) async {
     await pumpTerminal(tester, '${osc8(pr, '#376')}\r\n');
-    debugExternalUrlHostApiOverride = _TestExternalUrlHostApi((_) async => false);
+    debugExternalUrlHostApiOverride = FakeExternalUrlHostApi((_) async => false);
 
     await tapCell(tester, const VtCellOffset(0, 0));
     await tester.tap(find.text('External'));
@@ -234,19 +215,4 @@ void main() {
     expect(find.text('Could not open link'), findsOneWidget);
     expect(opened, isEmpty);
   });
-}
-
-class _TestExternalUrlHostApi implements TunnExternalUrlHostApi {
-  _TestExternalUrlHostApi(this._onOpen);
-
-  final Future<bool> Function(String url) _onOpen;
-
-  @override
-  BinaryMessenger? get pigeonVar_binaryMessenger => null;
-
-  @override
-  String get pigeonVar_messageChannelSuffix => '';
-
-  @override
-  Future<bool> open(String url) => _onOpen(url);
 }

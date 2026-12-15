@@ -1,6 +1,3 @@
-import 'dart:async';
-import 'dart:convert';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
@@ -8,10 +5,8 @@ import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -20,11 +15,21 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
+ControllableAuxSession _newAuxSession({
+  TermState? initialState,
+  ValueListenable<TunnelRoute?>? route,
+}) => ControllableAuxSession(
+  state: initialState ?? const TermState(),
+  route: route,
+  newTabIdPrefix: 't',
+  defaultExecOutput: const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+);
+
 void main() {
   group('TerminalEventSink — no-op and exception safety', () {
     test('controller and TunnCtrlChannel work normally when eventSink is null',
         () async {
-      final session = _FakeAuxSession(
+      final session = _newAuxSession(
         initialState: const TermState(
           cwd: '/repo',
           muxer: 'herdr',
@@ -44,7 +49,7 @@ void main() {
       await controller.disconnect();
       expect(controller.status, TerminalConnectionStatus.disconnected);
 
-      final transport = _FakeCtrlTransport();
+      final transport = FakeCtrlTransport();
       final channel = TunnCtrlChannel(
         openTransport: () async => transport,
       );
@@ -62,7 +67,7 @@ void main() {
         throw StateError('sink exploded');
       }
 
-      final session = _FakeAuxSession(
+      final session = _newAuxSession(
         initialState: const TermState(
           cwd: '/repo',
           muxer: 'herdr',
@@ -85,7 +90,7 @@ void main() {
       await controller.disconnect();
       expect(controller.status, TerminalConnectionStatus.disconnected);
 
-      final transport = _FakeCtrlTransport();
+      final transport = FakeCtrlTransport();
       final channel = TunnCtrlChannel(
         openTransport: () async => transport,
         eventSink: throwingSink,
@@ -102,7 +107,7 @@ void main() {
   group('TerminalEventSink — TerminalSessionController schema', () {
     test('emits status transitions with exact schema and toJson()', () async {
       final events = <TerminalEvent>[];
-      final session = _FakeAuxSession();
+      final session = _newAuxSession();
       final controller = _controllerFor(session, eventSink: events.add);
       addTearDown(controller.dispose);
 
@@ -167,7 +172,7 @@ void main() {
         ),
       );
       addTearDown(route.dispose);
-      final session = _FakeAuxSession(route: route);
+      final session = _newAuxSession(route: route);
       final controller = _controllerFor(session, eventSink: events.add);
       addTearDown(controller.dispose);
 
@@ -215,7 +220,7 @@ void main() {
     test('emits tab_action for new, select, and close with post-action state',
         () async {
       final events = <TerminalEvent>[];
-      final session = _FakeAuxSession(
+      final session = _newAuxSession(
         initialState: const TermState(
           cwd: '/repo',
           muxer: 'herdr',
@@ -265,7 +270,7 @@ void main() {
     test('emits state_applied with source ctrl and source room_fallback',
         () async {
       final ctrlEvents = <TerminalEvent>[];
-      final auxSession = _FakeAuxSession(
+      final auxSession = _newAuxSession(
         initialState: const TermState(
           cwd: '/repo',
           muxer: 'herdr',
@@ -296,7 +301,7 @@ void main() {
       // Room snapshot fallback case: session without SshSessionAux (degraded)
       // receiving room snapshot agents.
       final fallbackEvents = <TerminalEvent>[];
-      final plainSession = _FakePlainSession();
+      final plainSession = FakeTerminalSession();
       final fallbackController = TerminalSessionController(
         host: buildHost('fallback'),
         repository: FakeTerminalRepository.immediate(plainSession),
@@ -342,7 +347,7 @@ void main() {
       final events = <TerminalEvent>[];
       var now = DateTime.utc(2026);
       var failCount = 2;
-      late _FakeCtrlTransport liveTransport;
+      late FakeCtrlTransport liveTransport;
 
       final channel = TunnCtrlChannel(
         openTransport: () async {
@@ -350,7 +355,7 @@ void main() {
             failCount -= 1;
             throw StateError('forwardLocal refused');
           }
-          liveTransport = _FakeCtrlTransport();
+          liveTransport = FakeCtrlTransport();
           return liveTransport;
         },
         clock: () => now,
@@ -456,7 +461,7 @@ void main() {
 
     test('clean first open emits ctrl_open but never ctrl_recovered', () async {
       final events = <TerminalEvent>[];
-      final transport = _FakeCtrlTransport();
+      final transport = FakeCtrlTransport();
       final channel = TunnCtrlChannel(
         openTransport: () async => transport,
         eventSink: events.add,
@@ -498,145 +503,4 @@ class _FailingRepository implements SshTerminalRepository {
   }) async {
     throw const AppFailure('Connection refused');
   }
-}
-
-class _FakePlainSession implements SshTerminalSession {
-  final StreamController<List<int>> _stdout = StreamController<List<int>>();
-  final StreamController<List<int>> _stderr = StreamController<List<int>>();
-  final Completer<void> _done = Completer<void>();
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  @override
-  Stream<List<int>> get stderr => _stderr.stream;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> close() async {
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-    await _stdout.close();
-    await _stderr.close();
-  }
-}
-
-class _FakeAuxSession extends _FakePlainSession implements SshSessionAux {
-  _FakeAuxSession({
-    TermState? initialState,
-    this.route,
-  }) : _state = initialState ?? const TermState();
-
-  TermState _state;
-  int _nextTabId = 2;
-  final ValueListenable<TunnelRoute?>? route;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => route;
-
-  @override
-  Future<TermState?> fetchState() async => _state;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    switch (action) {
-      case TerminalTabAction.newTab:
-        final newId = 't${_nextTabId++}';
-        final tabs = [
-          for (final tab in _state.tabs) tab.copyWith(active: false),
-          TerminalTab(id: newId, title: 'tab $newId', active: true),
-        ];
-        _state = TermState(
-          cwd: _state.cwd,
-          stats: _state.stats,
-          muxer: _state.muxer,
-          tabs: tabs,
-        );
-      case TerminalTabAction.select:
-        final tabs = [
-          for (final tab in _state.tabs) tab.copyWith(active: tab.id == id),
-        ];
-        _state = TermState(
-          cwd: _state.cwd,
-          stats: _state.stats,
-          muxer: _state.muxer,
-          tabs: tabs,
-        );
-      case TerminalTabAction.close:
-        final remaining = [
-          for (final tab in _state.tabs)
-            if (tab.id != id) tab,
-        ];
-        if (remaining.isNotEmpty && !remaining.any((t) => t.active)) {
-          remaining[0] = remaining[0].copyWith(active: true);
-        }
-        _state = TermState(
-          cwd: _state.cwd,
-          stats: _state.stats,
-          muxer: _state.muxer,
-          tabs: remaining,
-        );
-    }
-    return _state;
-  }
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-
-  @override
-  Future<SftpSession> openSftp() async =>
-      throw const AppFailure('SFTP not stubbed');
-}
-
-class _FakeCtrlTransport implements TunnCtrlTransport {
-  final StreamController<List<int>> _incoming = StreamController<List<int>>();
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  @override
-  void send(List<int> data) {}
-
-  @override
-  Future<void> close() async {
-    unawaited(_incoming.close());
-  }
-
-  void respond(String text) => _incoming.add(utf8.encode(text));
 }
