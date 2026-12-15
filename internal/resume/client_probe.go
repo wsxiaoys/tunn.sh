@@ -24,6 +24,8 @@ type probeFlight struct {
 	gen     uint64
 	recvSeq uint64
 	start   time.Time
+	timeout time.Duration
+	hedged  bool
 	onAlive []func()
 }
 
@@ -60,18 +62,27 @@ func (c *Client) ProbeNowWithAlive(onAlive func()) {
 		return
 	}
 	start := c.s.clockNow()
+	timeout := c.s.effectiveProbeTimeout()
 	c.probeMu.Lock()
 	if ap := c.activeProbe; ap != nil && ap.gen == gen && !c.s.receivedSince(ap.start, ap.recvSeq) {
 		if onAlive != nil {
 			ap.onAlive = append(ap.onAlive, onAlive)
 		}
+		retryHedge := ap.hedged
+		pStart := ap.start
+		pRecvSeq := ap.recvSeq
+		pTimeout := ap.timeout
 		c.probeMu.Unlock()
+		if retryHedge {
+			c.startHedgedDial(gen, pStart, pRecvSeq, pTimeout)
+		}
 		return
 	}
 	ap := &probeFlight{
 		gen:     gen,
 		recvSeq: recvSeq,
 		start:   start,
+		timeout: timeout,
 	}
 	if onAlive != nil {
 		ap.onAlive = []func(){onAlive}
@@ -94,7 +105,6 @@ func (c *Client) ProbeNowWithAlive(onAlive func()) {
 		}
 	}
 
-	timeout := c.s.effectiveProbeTimeout()
 	var hedgeDelay time.Duration
 	if !openPending {
 		hedgeDelay = c.s.effectiveHedgeDelay(timeout)
@@ -144,6 +154,11 @@ func (c *Client) ProbeNowWithAlive(onAlive func()) {
 					continue
 				}
 				hedgeC = nil
+				c.probeMu.Lock()
+				if c.activeProbe == ap {
+					ap.hedged = true
+				}
+				c.probeMu.Unlock()
 				c.startHedgedDial(gen, start, recvSeq, timeout)
 			case <-t.C:
 				if rem := deadline.Sub(c.s.clockNow()); rem > 0 {
@@ -165,43 +180,76 @@ func (c *Client) ProbeNowWithAlive(onAlive func()) {
 	}()
 }
 
-// activeHedgedDial returns the completion channel of an in-flight hedged dial,
-// or nil if none is currently running.
-func (c *Client) activeHedgedDial() <-chan struct{} {
+// activeHedgedDial returns the completion channel and optional cancel func of
+// an in-flight hedged dial, or (nil, nil) if none is currently running.
+func (c *Client) activeHedgedDial() (<-chan struct{}, context.CancelFunc) {
 	c.probeMu.Lock()
 	defer c.probeMu.Unlock()
-	return c.hedgedDone
+	return c.hedgedDone, c.hedgedCancel
+}
+
+func (c *Client) isCurrentHedge(seq uint64) bool {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	return c.hedgedSeq == seq
 }
 
 // hedgeDialTimeout bounds a speculative hedged dial: a dial that has not
 // resolved within it is abandoned (its ctx cancelled, aborting the dial) so a
-// stuck one cannot hold up Run's reconnect past this window. It is
-// deliberately below the relay transport's own setup timeout (internal/dial's
-// relaySetupTimeout, 5s) — the worst case an OpenChannel on a half-open pooled
-// connection would otherwise run to — and above the healthy relay reattach
-// (~1.5s), so a hedge that is going to win still completes and wins.
+// stuck one cannot linger indefinitely. It is deliberately below the relay
+// transport's own setup timeout (internal/dial's relaySetupTimeout, 5s).
 const hedgeDialTimeout = 3 * time.Second
 
-// startHedgedDial launches at most one speculative dial per transport
-// generation after HedgeDelay has elapsed without a peer frame during ProbeNow.
-// Checking shouldHedge and registering hedgedDone atomically under probeMu
-// prevents a concurrent detach + Run activeHedgedDial from missing the hedge.
+// hedgeHandoffWait bounds how long Run() waits after transport detach for an
+// already-in-flight hedged dial to finish and hand off its transport before
+// cancelling it and starting primary redial immediately.
+const hedgeHandoffWait = 300 * time.Millisecond
+
+// startHedgedDial launches a speculative dial after HedgeDelay has elapsed
+// without a peer frame during ProbeNow, or restarts it when a subsequent
+// roam/ProbeNow arrives while a previous hedge is failing or has already
+// failed. Checking shouldHedge and registering hedgedDone atomically under
+// probeMu prevents a concurrent detach + Run activeHedgedDial from missing the
+// hedge.
 func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, timeout time.Duration) {
 	c.probeMu.Lock()
-	if c.hedgedGen == gen || !c.s.shouldHedge(gen, start, recvSeq) {
+	if !c.s.shouldHedge(gen, start, recvSeq) {
 		c.probeMu.Unlock()
 		return
 	}
+	if c.hedgedDone != nil && c.hedgedCancel == nil {
+		// An uncancelable primary-dial hedge is already in flight.
+		c.probeMu.Unlock()
+		return
+	}
+	oldCancel := c.hedgedCancel
+	c.hedgedSeq++
+	seq := c.hedgedSeq
 	hd := make(chan struct{})
-	c.hedgedGen = gen
+	var (
+		hctx    context.Context
+		hcancel context.CancelFunc
+	)
+	if c.cfg.HedgeDial != nil {
+		hctx, hcancel = context.WithTimeout(context.Background(), hedgeDialTimeout)
+	}
 	c.hedgedDone = hd
+	c.hedgedCancel = hcancel
 	c.probeMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
 
 	go func() {
 		defer func() {
+			if hcancel != nil {
+				hcancel()
+			}
 			c.probeMu.Lock()
-			if c.hedgedDone == hd {
+			if c.hedgedSeq == seq {
 				c.hedgedDone = nil
+				c.hedgedCancel = nil
 			}
 			c.probeMu.Unlock()
 			close(hd)
@@ -212,19 +260,21 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, ti
 			err    error
 		)
 		if c.cfg.HedgeDial != nil {
-			hctx, hcancel := context.WithTimeout(context.Background(), hedgeDialTimeout)
 			dialDone := make(chan struct{})
 			go func() {
-				defer hcancel()
 				for {
 					st, recvWake := c.s.hedgeStateWait(gen, start, recvSeq)
 					if st == hedgeClosed || st == hedgeResolved {
+						hcancel()
 						return
 					}
 					select {
 					case <-dialDone:
 						return
+					case <-hctx.Done():
+						return
 					case <-c.s.done:
+						hcancel()
 						return
 					case <-recvWake:
 					}
@@ -241,11 +291,11 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, ti
 			}
 			return
 		}
-		if c.s.isClosed() {
+		if c.s.isClosed() || (hctx != nil && hctx.Err() != nil) || !c.isCurrentHedge(seq) {
 			_ = tr.Close()
 			return
 		}
-		c.trySwapOrHandoff(gen, start, recvSeq, timeout, hedgedResult{tr: tr, commit: commit})
+		c.trySwapOrHandoffCtx(hctx, gen, start, recvSeq, timeout, hedgedResult{tr: tr, commit: commit})
 	}()
 }
 
@@ -255,12 +305,24 @@ func (c *Client) startHedgedDial(gen uint64, start time.Time, recvSeq uint64, ti
 // closed. When swapping, it runs probeRTT BEFORE acquiring swapMu or freezing
 // the live session so a stalled hedged candidate cannot block swapMu or freeze.
 func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, timeout time.Duration, hr hedgedResult) {
+	c.trySwapOrHandoffCtx(nil, gen, start, recvSeq, timeout, hr)
+}
+
+func (c *Client) trySwapOrHandoffCtx(parentCtx context.Context, gen uint64, start time.Time, recvSeq uint64, timeout time.Duration, hr hedgedResult) {
+	if parentCtx != nil && parentCtx.Err() != nil {
+		_ = hr.tr.Close()
+		return
+	}
 	switch c.s.hedgeState(gen, start, recvSeq) {
 	case hedgeClosed, hedgeResolved:
 		_ = hr.tr.Close()
 		return
 	case hedgeSwap:
-		pctx, pcancel := context.WithCancel(context.Background())
+		baseCtx := parentCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		pctx, pcancel := context.WithCancel(baseCtx)
 		probeDone := make(chan struct{})
 		watchDone := make(chan struct{})
 		go func() {
@@ -273,6 +335,8 @@ func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, t
 				}
 				select {
 				case <-probeDone:
+					return
+				case <-pctx.Done():
 					return
 				case <-c.s.done:
 					return
@@ -293,6 +357,10 @@ func (c *Client) trySwapOrHandoff(gen uint64, start time.Time, recvSeq uint64, t
 		hr.probeRTT = probeRTT
 	}
 
+	if parentCtx != nil && parentCtx.Err() != nil {
+		_ = hr.tr.Close()
+		return
+	}
 	c.swapMu.Lock()
 	switch c.s.hedgeState(gen, start, recvSeq) {
 	case hedgeClosed, hedgeResolved:

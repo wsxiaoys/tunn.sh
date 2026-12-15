@@ -432,6 +432,7 @@ func TestProbeUpgradeCancelsOnRedialAndDetach(t *testing.T) {
 			HeadStart:       20 * time.Millisecond,
 			PeerRelayWindow: 50 * time.Millisecond,
 			UpgradeWindow:   5 * time.Second,
+			startRelayFn:    func(context.Context, chan<- *winner) {},
 		}, tr)
 		r.setPathTier(pathRelay)
 		// Populate lastPeer so a buggy probeUpgrade that ignores pctx.Err()

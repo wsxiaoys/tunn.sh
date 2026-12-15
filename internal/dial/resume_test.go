@@ -916,8 +916,9 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 	var r *runner
 	r = &runner{
 		cfg: Config{
-			Log:       io.Discard,
-			newSocket: newSocket,
+			Log:          io.Discard,
+			newSocket:    newSocket,
+			startRelayFn: func(context.Context, chan<- *winner) {},
 			learnPeer: func(ctx context.Context) (peer, error) {
 				r.earlyW = &winner{
 					kind: "direct",
@@ -1471,4 +1472,304 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestRedialFastCentralRelaySkipsLearnAndPeerRelay verifies that
+// redialWithReason recovers via central relay immediately without blocking on
+// a slow/hanging learn() (5s timeout) or peer-relay signaling (600ms), parks
+// the relay route, and kicks the background upgrade loop.
+func TestRedialFastCentralRelaySkipsLearnAndPeerRelay(t *testing.T) {
+	t.Parallel()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var learnCalls atomic.Int32
+	var peerRelayCalls atomic.Int32
+	tr := &stubRelayTransport{
+		dialRelay: func(ctx context.Context) (duplex, error) {
+			return pipeDuplexResume{c1}, nil
+		},
+		relay: func(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+			peerRelayCalls.Add(1)
+			<-ctx.Done()
+			return proto.RelayResp{}, ctx.Err()
+		},
+	}
+
+	r := &runner{
+		cfg: Config{
+			Log: io.Discard,
+			learnPeer: func(ctx context.Context) (peer, error) {
+				learnCalls.Add(1)
+				// Simulate a 5s hanging learn() that would otherwise stall redial.
+				<-ctx.Done()
+				return peer{}, ctx.Err()
+			},
+		},
+		transport:   tr,
+		upgradeKick: make(chan struct{}, 1),
+	}
+	defer r.shutdownUDP()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	conn, err := r.redialWithReason(ctx, errors.New("probe timeout"))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("redialWithReason: %v", err)
+	}
+	defer conn.Close()
+
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("redial took %s, want fast central-relay recovery (< 500ms)", elapsed)
+	}
+	if got := learnCalls.Load(); got != 0 {
+		t.Fatalf("learnPeer called %d times, want 0 (central relay must not wait on learn)", got)
+	}
+	if got := peerRelayCalls.Load(); got != 0 {
+		t.Fatalf("peer-relay signaling called %d times, want 0", got)
+	}
+	if kind := r.currentRouteKind(); kind != "relay" {
+		t.Fatalf("currentRouteKind = %q, want %q", kind, "relay")
+	}
+	select {
+	case <-r.upgradeKick:
+	default:
+		t.Fatal("upgradeKick was not signalled after central-relay redial")
+	}
+}
+
+// TestRaceRedialSkipsPeerRelayAndWanWindow verifies that raceRedial starts the
+// central relay immediately without waiting for wanWindow or peer-relay
+// signaling when no local LAN candidate is present.
+func TestRaceRedialSkipsPeerRelayAndWanWindow(t *testing.T) {
+	t.Parallel()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var peerRelayCalls atomic.Int32
+	tr := &stubRelayTransport{
+		dialRelay: func(ctx context.Context) (duplex, error) {
+			return pipeDuplexResume{c1}, nil
+		},
+		relay: func(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+			peerRelayCalls.Add(1)
+			<-ctx.Done()
+			return proto.RelayResp{}, ctx.Err()
+		},
+	}
+
+	r := &runner{
+		cfg: Config{
+			Log:             io.Discard,
+			WanWindow:       3 * time.Second,
+			PeerRelayWindow: 2 * time.Second,
+		},
+		transport:   tr,
+		upgradeKick: make(chan struct{}, 1),
+	}
+	defer r.shutdownUDP()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	w, err := r.raceRedial(ctx, peer{
+		wan:   true,
+		cands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("raceRedial: %v", err)
+	}
+	defer w.rw.Close()
+
+	if w.kind != "relay" {
+		t.Fatalf("winner kind = %q, want %q", w.kind, "relay")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("raceRedial took %s, want < 500ms (must not block on wanWindow/peer-relay)", elapsed)
+	}
+	if got := peerRelayCalls.Load(); got != 0 {
+		t.Fatalf("peer-relay signaling called %d times, want 0", got)
+	}
+}
+
+// TestRedialWarmLANHeadStartBeatsRelay verifies that when lastPeer has a local
+// LAN candidate and a cached TLS ticket, redialWithReason gives warm LAN a
+// short head start and wins direct without even starting the central relay.
+func TestRedialWarmLANHeadStartBeatsRelay(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	node := startTestNode(t, key, "", echoBackend)
+
+	var relayDialed atomic.Int32
+	tr := &stubRelayTransport{
+		dialRelay: func(ctx context.Context) (duplex, error) {
+			relayDialed.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := &runner{
+		cfg: Config{
+			Target:    "warm-lan-redial",
+			Log:       io.Discard,
+			HeadStart: 150 * time.Millisecond,
+		},
+		transport:   tr,
+		upgradeKick: make(chan struct{}, 1),
+		resumeMode:  true,
+		lastPeer: peer{
+			hostPub: pub,
+			resume:  true,
+			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+		},
+	}
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+	defer r.shutdownUDP()
+
+	// Seed the TLS ticket cache via one cold token dial so warm LAN can run 0-RTT.
+	tok := newToken()
+	seedTLS := r.directTLS(pub, tok, r.directFlags())
+	seedW, err := r.dialWinner(ctx, proto.Candidate{Type: "host", Host: "127.0.0.1", Port: node.port}, "direct", tok, seedTLS, nil, false)
+	if err != nil {
+		t.Fatalf("seed direct dial: %v", err)
+	}
+	waitTicket(t, r.ticketCacheFor(pub))
+	_ = seedW.rw.Close()
+
+	conn, err := r.redialWithReason(ctx, errors.New("probe timeout"))
+	if err != nil {
+		t.Fatalf("redialWithReason: %v", err)
+	}
+	defer conn.Close()
+
+	if kind := r.currentRouteKind(); kind != "direct" {
+		t.Fatalf("currentRouteKind = %q, want %q", kind, "direct")
+	}
+	if got := relayDialed.Load(); got != 0 {
+		t.Fatalf("central relay dialed %d times, want 0 (warm LAN should win during head start)", got)
+	}
+}
+
+// TestRaceRedialImmediateRelayFailureStillDialsWanPunch verifies that when the
+// central relay fails immediately inside raceRedial (fastRelay mode), cnt.done
+// does not close prematurely before wanPunch probes are launched and can win.
+func TestRaceRedialImmediateRelayFailureStillDialsWanPunch(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	node := startTestNode(t, key, "", echoBackend)
+
+	tr := &stubRelayTransport{
+		dialRelay: func(ctx context.Context) (duplex, error) {
+			return nil, errors.New("relay refused")
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tok := newToken()
+	r := &runner{
+		cfg: Config{
+			Target: "fast-relay-fallback",
+			Log:    io.Discard,
+		},
+		transport:   tr,
+		upgradeKick: make(chan struct{}, 1),
+		token:       tok,
+		tlsx:        nil,
+	}
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+	defer r.shutdownUDP()
+	r.tlsx = r.directTLS(pub, tok, r.directFlags())
+
+	w, err := r.raceRedial(ctx, peer{
+		wan:     true,
+		hostPub: pub,
+		cands:   []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+	})
+	if err != nil {
+		t.Fatalf("raceRedial failed despite reachable wanPunch candidate: %v", err)
+	}
+	defer w.rw.Close()
+	if w.kind != "direct-wan" {
+		t.Fatalf("winner kind = %q, want %q", w.kind, "direct-wan")
+	}
+}
+
+// TestRedialFallsBackToLearnWhenCentralRelayFails verifies that when
+// fastRedial's central relay fails (e.g. relay offline), redialWithReason falls
+// back to learn() + raceRedial() and recovers over direct.
+func TestRedialFallsBackToLearnWhenCentralRelayFails(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	node := startTestNode(t, key, "", echoBackend)
+
+	var relayCalls atomic.Int32
+	var learnCalls atomic.Int32
+	tr := &stubRelayTransport{
+		dialRelay: func(ctx context.Context) (duplex, error) {
+			relayCalls.Add(1)
+			return nil, errors.New("relay offline")
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	r := &runner{
+		cfg: Config{
+			Target:    "offline-lan-fallback",
+			Log:       io.Discard,
+			HeadStart: 100 * time.Millisecond,
+			learnPeer: func(ctx context.Context) (peer, error) {
+				learnCalls.Add(1)
+				return peer{
+					hostPub: pub,
+					resume:  true,
+					cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+				}, nil
+			},
+		},
+		transport:   tr,
+		upgradeKick: make(chan struct{}, 1),
+		resumeMode:  true,
+	}
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+	defer r.shutdownUDP()
+
+	conn, err := r.redialWithReason(ctx, errors.New("probe timeout"))
+	if err != nil {
+		t.Fatalf("redialWithReason failed on relay-offline fallback: %v", err)
+	}
+	defer conn.Close()
+
+	if got := relayCalls.Load(); got == 0 {
+		t.Fatal("expected fastRedial to attempt central relay first")
+	}
+	if got := learnCalls.Load(); got != 1 {
+		t.Fatalf("learnPeer calls = %d, want 1", got)
+	}
+	if kind := r.currentRouteKind(); kind != "direct" {
+		t.Fatalf("currentRouteKind = %q, want %q", kind, "direct")
+	}
 }

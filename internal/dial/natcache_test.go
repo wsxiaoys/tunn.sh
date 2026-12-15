@@ -899,3 +899,94 @@ func TestLearnPeerOptsCancelsStunOnEarlyReturn(t *testing.T) {
 		t.Fatalf("parentCtx was unexpectedly canceled: %v", parentCtx.Err())
 	}
 }
+
+// TestNATCacheDoesNotPoisonBlockedOnStunTimeout verifies that a transient
+// stun.NATStunTimeout does NOT write natCacheBlocked (which would lock out
+// IPv4 STUN for 60s), preserves any existing non-blocked cache entry, and only
+// an explicit stun.NATUDPBlocked writes natCacheBlocked.
+func TestNATCacheDoesNotPoisonBlockedOnStunTimeout(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "nat.json")
+	cache := &natCache{path: path}
+
+	// Cold cache: NATStunTimeout must not populate natCacheBlocked.
+	cacheClass(cache, "cold", stun.NATStunTimeout, false, natCacheEntry{})
+	if e, ok := cache.get("cold", time.Now()); ok {
+		t.Fatalf("cold cache after NATStunTimeout = (%+v, true), want miss", e)
+	}
+
+	// Warm cone cache: NATStunTimeout must preserve the existing cone entry.
+	cache.putEntry("warm", natCacheEntry{Class: natCacheCone, NoHairpin: true})
+	existing, ok := cache.get("warm", time.Now())
+	if !ok {
+		t.Fatal("warm entry missing before NATStunTimeout")
+	}
+	cacheClass(cache, "warm", stun.NATStunTimeout, true, existing)
+	after, ok := cache.get("warm", time.Now())
+	if !ok || after.Class != natCacheCone || !after.NoHairpin {
+		t.Fatalf("warm cache after NATStunTimeout = (%+v, %v), want Class=%q NoHairpin=true", after, ok, natCacheCone)
+	}
+
+	// Explicit NATUDPBlocked must still write natCacheBlocked.
+	cacheClass(cache, "blocked", stun.NATUDPBlocked, false, natCacheEntry{})
+	blocked, ok := cache.get("blocked", time.Now())
+	if !ok || blocked.Class != natCacheBlocked {
+		t.Fatalf("cache after NATUDPBlocked = (%+v, %v), want Class=%q", blocked, ok, natCacheBlocked)
+	}
+}
+
+// TestGatherStunRecoversAfterTransientTimeout verifies end-to-end that when an
+// IPv4 STUN gather times out (NATStunTimeout) with TUNN_NAT_CACHE enabled, the
+// next gather on the same network still queries STUN and returns a fresh srflx
+// instead of being locked out by natCacheBlocked for 60s.
+func TestGatherStunRecoversAfterTransientTimeout(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
+	path := filepath.Join(t.TempDir(), "nat.json")
+
+	// Start a STUN socket that initially drops all packets (simulating a roam
+	// transient timeout), then starts replying.
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	var respond atomic.Bool
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, from, rerr := pc.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			if !respond.Load() {
+				continue
+			}
+			msg, derr := stun.Decode(buf[:n])
+			if derr != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			mapped, perr := netip.ParseAddrPort(from.String())
+			if perr != nil {
+				continue
+			}
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+
+	addr := pc.LocalAddr().String()
+	r := newCacheRunner(t, path, addr, addr)
+
+	// Gather #1: silent server -> NATStunTimeout, must NOT cache natCacheBlocked.
+	srflx1, sym1 := gatherNow(t, r)
+	if srflx1 != nil || sym1 {
+		t.Fatalf("gather #1 = (%+v, %v), want (nil, false)", srflx1, sym1)
+	}
+
+	// Server comes back online: Gather #2 on the same key must query STUN and
+	// succeed immediately.
+	respond.Store(true)
+	srflx2, sym2 := gatherNow(t, r)
+	if srflx2 == nil || srflx2.Type != "srflx" || sym2 {
+		t.Fatalf("gather #2 after timeout = (%+v, %v), want fresh srflx (not blocked by natCache)", srflx2, sym2)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"net"
 	"time"
 
+	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/resume"
 )
@@ -137,6 +138,16 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	r.curRun.Store(nil)
 	r.pathCtrl.clearParkedRoute()
 	defer r.clearPendingPunch()
+
+	// Recover the link via central relay (with a short warm-LAN head start when
+	// lastPeer has local LAN candidates + a cached TLS ticket) without letting
+	// learn() (STUN + punch signaling) or peer-relay signaling block recovery.
+	// Once reattached over relay, kickUpgrade() promotes to direct/peer-relay
+	// in the background.
+	if conn, ok, err := r.fastRedial(ctx, dctx); ok {
+		return conn, err
+	}
+
 	p, err := r.learn(dctx)
 	if err != nil {
 		if dctx.Err() != nil {
@@ -201,12 +212,171 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	return newTransportConn(w.rw), nil
 }
 
-// hedgeDial opens a fresh central-relay transport for ProbeNow's speculative
-// hedged dial without touching the live UDP socket, active direct link, pooled
-// relay connections, or runner route state. The returned commit closure updates
-// runner tier/route state and kicks the upgrade loop only once the resume
-// engine has actually installed the hedged transport.
-func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
+type redialRelayRes struct {
+	w    *winner
+	conn net.Conn
+	err  error
+}
+
+// fastRedial recovers a detached resume session without blocking on learn()
+// (STUN + punch) or peer-relay signaling: when lastPeer has local LAN
+// candidates and a cached TLS ticket, it gives warm ticket-only LAN a short
+// head start, then dials the central relay immediately (racing any still-active
+// warm LAN attempt). It returns ok=true when a transport was acquired or dctx
+// was cancelled, and ok=false when no fast path succeeded so the caller should
+// fall back to learn() + raceRedial().
+func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
+	warmCh, warmCancel := r.startRedialWarmLAN(dctx)
+	if warmCancel != nil {
+		defer warmCancel()
+	}
+	if warmCh != nil {
+		headStart := warmHeadStart
+		if r.cfg.HeadStart > 0 && r.cfg.HeadStart < headStart {
+			headStart = r.cfg.HeadStart
+		}
+		t := time.NewTimer(headStart)
+		select {
+		case w := <-warmCh:
+			t.Stop()
+			warmCh = nil
+			if w != nil {
+				return r.finishFastRedial(ctx, dctx, w, newTransportConn(w.rw), true)
+			}
+		case <-t.C:
+			// Still pending: keep warmCh racing alongside the central relay.
+		case <-dctx.Done():
+			t.Stop()
+			warmCancel()
+			go drainEarlyWinner(warmCh)
+			r.rebindNeeded.Store(true)
+			return nil, true, dctx.Err()
+		}
+	}
+
+	if r.cfg.startRelayFn == nil && r.transport == nil {
+		if warmCh != nil {
+			warmCancel()
+			go drainEarlyWinner(warmCh)
+		}
+		return nil, false, nil
+	}
+
+	relayCtx, relayCancel := context.WithCancel(dctx)
+	relayCh := make(chan redialRelayRes, 1)
+	go func() {
+		w, conn, err := r.dialCentralRelay(relayCtx)
+		relayCh <- redialRelayRes{w: w, conn: conn, err: err}
+	}()
+	drainRelay := func() {
+		go func() {
+			if res := <-relayCh; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+	}
+
+	for {
+		select {
+		case w := <-warmCh:
+			warmCh = nil
+			if w == nil {
+				continue
+			}
+			relayCancel()
+			drainRelay()
+			return r.finishFastRedial(ctx, dctx, w, newTransportConn(w.rw), true)
+		case res := <-relayCh:
+			relayCancel()
+			if res.err == nil && res.w != nil && res.conn != nil {
+				if warmCancel != nil {
+					warmCancel()
+				}
+				go drainEarlyWinner(warmCh)
+				return r.finishFastRedial(ctx, dctx, res.w, res.conn, false)
+			}
+			if dctx.Err() != nil {
+				if warmCancel != nil {
+					warmCancel()
+				}
+				go drainEarlyWinner(warmCh)
+				r.rebindNeeded.Store(true)
+				return nil, true, dctx.Err()
+			}
+			// Central relay failed or is unavailable: check if warm LAN landed
+			// simultaneously, otherwise fall back to learn() + raceRedial().
+			if warmCh != nil {
+				select {
+				case w := <-warmCh:
+					warmCh = nil
+					if w != nil {
+						return r.finishFastRedial(ctx, dctx, w, newTransportConn(w.rw), true)
+					}
+				default:
+				}
+				warmCancel()
+				go drainEarlyWinner(warmCh)
+			}
+			return nil, false, nil
+		case <-dctx.Done():
+			relayCancel()
+			drainRelay()
+			if warmCancel != nil {
+				warmCancel()
+			}
+			go drainEarlyWinner(warmCh)
+			r.rebindNeeded.Store(true)
+			return nil, true, dctx.Err()
+		}
+	}
+}
+
+func (r *runner) finishFastRedial(ctx, dctx context.Context, w *winner, conn net.Conn, early bool) (net.Conn, bool, error) {
+	if dctx.Err() != nil {
+		_ = conn.Close()
+		r.rebindNeeded.Store(true)
+		return nil, true, dctx.Err()
+	}
+	if early {
+		r.dbg("resume: reattached over %s (warm LAN)", w.kind)
+	} else {
+		r.dbg("resume: reattached over %s", w.kind)
+	}
+	r.pathCtrl.commitRedial(w, true, r.clockNow())
+	r.setActiveDirect(w)
+	r.kickUpgrade()
+	if early {
+		r.guardEarly0RTT(ctx, w)
+	}
+	return conn, true, nil
+}
+
+// startRedialWarmLAN launches a ticket-only 0-RTT direct dial against lastPeer's
+// local LAN host candidates when the caller is on the same link and has a
+// cached TLS session ticket.
+func (r *runner) startRedialWarmLAN(ctx context.Context) (<-chan *winner, context.CancelFunc) {
+	if r.lastPeer.hostPub == nil || len(r.lastPeer.cands) == 0 || r.quicTransport() == nil {
+		return nil, nil
+	}
+	host := r.prepareLANCandidates(r.lastPeer.cands)
+	if len(host) == 0 || !hasLocalLan(netiface.List(), host) {
+		return nil, nil
+	}
+	tc := r.ticketCacheFor(r.lastPeer.hostPub)
+	if !tc.hasTicket() {
+		return nil, nil
+	}
+	tlsx := pinTLSTicketCached(r.lastPeer.hostPub, r.directFlags(), tc)
+	wctx, wcancel := context.WithCancel(ctx)
+	ch := make(chan *winner, 1)
+	go func() { ch <- r.ticketDirectRace(wctx, host, tlsx) }()
+	return ch, wcancel
+}
+
+// dialCentralRelay opens a central-relay transport using a detached context so
+// cancelling ctx after dial completion does not tear down an active ssh -W
+// child process. Used by both fastRedial and hedgeDial.
+func (r *runner) dialCentralRelay(ctx context.Context) (*winner, net.Conn, error) {
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
@@ -246,10 +416,7 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 			_ = w.rw.Close()
 			return nil, nil, ctx.Err()
 		}
-		commit := func() {
-			r.commitHedgeFallback(w)
-		}
-		return newTransportConn(w.rw), commit, nil
+		return w, newTransportConn(w.rw), nil
 	}
 	if r.transport == nil {
 		return nil, nil, errors.New("no relay transport")
@@ -257,10 +424,6 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 	if rt, ok := r.transport.(resumeFallbackTransport); ok {
 		rt.SetResumeFallback(r.resumeMode)
 	}
-	// Dial on a detached context so cancelling ctx after hedgeDial returns
-	// cannot kill an ssh -W child process that the session is actively using;
-	// forward ctx cancellation only while DialRelay is in flight, and cancel
-	// dctx when the returned conn is closed.
 	dctx, dcancel := context.WithCancel(context.Background())
 	dialDone := make(chan struct{})
 	watchDone := make(chan struct{})
@@ -285,10 +448,23 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 		return nil, nil, ctx.Err()
 	}
 	w := &winner{kind: "relay", rw: rw}
+	return w, &cancelOnCloseConn{Conn: newTransportConn(rw), cancel: dcancel}, nil
+}
+
+// hedgeDial opens a fresh central-relay transport for ProbeNow's speculative
+// hedged dial without touching the live UDP socket, active direct link, pooled
+// relay connections, or runner route state. The returned commit closure updates
+// runner tier/route state and kicks the upgrade loop only once the resume
+// engine has actually installed the hedged transport.
+func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
+	w, conn, err := r.dialCentralRelay(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	commit := func() {
 		r.commitHedgeFallback(w)
 	}
-	return &cancelOnCloseConn{Conn: newTransportConn(rw), cancel: dcancel}, commit, nil
+	return conn, commit, nil
 }
 
 func (r *runner) commitHedgeFallback(w *winner) {

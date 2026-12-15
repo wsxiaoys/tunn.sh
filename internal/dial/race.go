@@ -20,11 +20,17 @@ func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 	return w, err
 }
 
-// raceRedial is race() for a resume redial: same stages and relay policy as the
-// initial race, but the settled winner's route is parked (deferRoute) instead
-// of published while the link is still down. See runner.parkRoute.
+// raceRedial is race() for a resume redial: it skips peer-relay signaling and
+// WAN-window delays so the central relay starts immediately after any local
+// LAN head start, and parks the settled winner's route (deferRoute) until the
+// transport is attached. See runner.parkRoute.
 func (r *runner) raceRedial(ctx context.Context, p peer) (*winner, error) {
-	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: true, deferRoute: true})
+	w, _, err := r.runRace(ctx, p, raceOpts{
+		allowRelay:     true,
+		allowPeerRelay: false,
+		fastRelay:      true,
+		deferRoute:     true,
+	})
 	return w, err
 }
 
@@ -325,21 +331,23 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				r.launchProbe(raceCtx, c, "direct-wan", ch, token, tlsx, cnt, run)
 			}
 		}
-		if wantWan {
-			if !sleepCtx(raceCtx, r.wanWindow()) {
-				return
+		if !opts.fastRelay {
+			if wantWan {
+				if !sleepCtx(raceCtx, r.wanWindow()) {
+					return
+				}
+				if run.chosen.Load() != nil {
+					return
+				}
 			}
-			if run.chosen.Load() != nil {
-				return
-			}
-		}
-		if peerRelay && !opts.eagerPeerRelay {
-			// The signaling was fired above; hold the stage open for the rest
-			// of the window so a peer relay gets its chance after LAN/WAN (and
-			// before the central relay starts when allowRelay is true).
-			r.peerRelayStage(raceCtx, prCh, ch, cnt, run)
-			if run.chosen.Load() != nil {
-				return
+			if peerRelay && !opts.eagerPeerRelay {
+				// The signaling was fired above; hold the stage open for the rest
+				// of the window so a peer relay gets its chance after LAN/WAN (and
+				// before the central relay starts when allowRelay is true).
+				r.peerRelayStage(raceCtx, prCh, ch, cnt, run)
+				if run.chosen.Load() != nil {
+					return
+				}
 			}
 		}
 		if opts.allowRelay {
