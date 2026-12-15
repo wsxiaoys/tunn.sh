@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -213,10 +215,11 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 			return
 		}
 		_ = ctrl.Send(proto.Msg{
-			Type:  proto.TypeWelcome,
-			Room:  "r1",
-			Name:  "node1",
-			Build: "bbbb",
+			Type:        proto.TypeWelcome,
+			Room:        "r1",
+			Name:        "node1",
+			Build:       "bbbb",
+			DownloadURL: "https://releases.example.com/prod/tunn-linux-amd64",
 		})
 	}()
 
@@ -242,6 +245,9 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 
 	if !gotCfg.sshFallback {
 		t.Fatal("gotCfg.sshFallback = false, want true")
+	}
+	if gotCfg.downloadURL != "https://releases.example.com/prod/tunn-linux-amd64" {
+		t.Fatalf("gotCfg.downloadURL = %q, want %q", gotCfg.downloadURL, "https://releases.example.com/prod/tunn-linux-amd64")
 	}
 	cmd := downloadCommand(gotCfg)
 	i := slices.IndexFunc(cmd, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
@@ -385,5 +391,37 @@ func TestClientBuildFields(t *testing.T) {
 	}
 	if c.SHA256 != "deadbeef" {
 		t.Errorf("Client.SHA256 = %q, want %q (from the selfBuild hook, never a fresh hash)", c.SHA256, "deadbeef")
+	}
+}
+
+// TestDownloadSelfHTTP verifies that downloadSelf fetches over HTTP(S) without
+// invoking SSH when cfg.downloadURL is set.
+func TestDownloadSelfHTTP(t *testing.T) {
+	body := "#!/bin/sh\nexit 0\n"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "tunn")
+	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Server:      "tunn.sh",
+		SSH:         []string{"/nonexistent-ssh-must-not-be-called"},
+		CacheDir:    dir,
+		downloadURL: ts.URL + "/tunn-linux-amd64",
+	}
+	if err := downloadSelf(context.Background(), cfg, shaOf(body)); err != nil {
+		t.Fatalf("downloadSelf(HTTP) = %v, want nil", err)
+	}
+	got, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != body {
+		t.Errorf("$cache/tunn = %q, want %q", got, body)
 	}
 }

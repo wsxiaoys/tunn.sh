@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -367,4 +369,170 @@ func TestSameBinaryPath(t *testing.T) {
 	if !sameBinaryPath("linux", "/home/dev/.cache/tunn.sh//tunn", "/home/dev/.cache/tunn.sh/tunn") {
 		t.Error("equivalent cleaned linux paths should match")
 	}
+}
+
+func TestDownloadHTTP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX #!/bin/sh preflight payload")
+	}
+	payload := []byte("#!/bin/sh\nexit 0\n")
+	wantSHA := shaOf(payload)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			_, _ = w.Write(payload)
+		case "/redirect":
+			http.Redirect(w, r, srv.URL+"/ok", http.StatusFound)
+		case "/notfound":
+			http.NotFound(w, r)
+		case "/big":
+			_, _ = w.Write(make([]byte, 2048))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. 200 OK + SHA-256 + preflight + replace.
+	t.Run("ok", func(t *testing.T) {
+		dir := t.TempDir()
+		bin := filepath.Join(dir, BinaryName())
+		if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := Download(context.Background(), DownloadConfig{
+			URL:      srv.URL + "/ok",
+			CacheDir: dir,
+			WantSHA:  wantSHA,
+		}); err != nil {
+			t.Fatalf("Download(ok) = %v", err)
+		}
+		got, err := os.ReadFile(bin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(payload) {
+			t.Errorf("bin = %q, want %q", got, payload)
+		}
+		assertNoTempLeft(t, dir)
+	})
+
+	// 2. 302 redirect followed.
+	t.Run("redirect", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := Download(context.Background(), DownloadConfig{
+			URL:      srv.URL + "/redirect",
+			CacheDir: dir,
+			WantSHA:  wantSHA,
+		}); err != nil {
+			t.Fatalf("Download(redirect) = %v", err)
+		}
+		assertNoTempLeft(t, dir)
+	})
+
+	// 3. HTTPS -> HTTP downgrade rejected.
+	t.Run("https_downgrade_rejected", func(t *testing.T) {
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, srv.URL+"/ok", http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+		client := defaultHTTPClient()
+		client.Transport = tlsSrv.Client().Transport
+		dir := t.TempDir()
+		err := Download(context.Background(), DownloadConfig{
+			URL:        tlsSrv.URL + "/down",
+			HTTPClient: client,
+			CacheDir:   dir,
+			WantSHA:    wantSHA,
+		})
+		if err == nil || !strings.Contains(err.Error(), "downgrade") {
+			t.Fatalf("Download(https->http) err = %v, want downgrade error", err)
+		}
+		assertNoTempLeft(t, dir)
+	})
+
+	// 4. Non-200 status fails.
+	t.Run("non_200", func(t *testing.T) {
+		dir := t.TempDir()
+		err := Download(context.Background(), DownloadConfig{
+			URL:      srv.URL + "/notfound",
+			CacheDir: dir,
+			WantSHA:  wantSHA,
+		})
+		if err == nil || !strings.Contains(err.Error(), "404") {
+			t.Fatalf("Download(404) err = %v, want 404 error", err)
+		}
+		assertNoTempLeft(t, dir)
+	})
+
+	// 5. Checksum mismatch fails and leaves existing binary untouched.
+	t.Run("checksum_mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		bin := filepath.Join(dir, BinaryName())
+		if err := os.WriteFile(bin, []byte("KEEP"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		err := Download(context.Background(), DownloadConfig{
+			URL:      srv.URL + "/ok",
+			CacheDir: dir,
+			WantSHA:  strings.Repeat("0", 64),
+		})
+		if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("Download(mismatch) err = %v, want checksum mismatch", err)
+		}
+		if got, _ := os.ReadFile(bin); string(got) != "KEEP" {
+			t.Errorf("bin = %q, want KEEP", got)
+		}
+		assertNoTempLeft(t, dir)
+	})
+
+	// 6. Oversize download rejected.
+	t.Run("oversize", func(t *testing.T) {
+		oldLimit := maxDownloadBytes
+		maxDownloadBytes = 1024
+		t.Cleanup(func() { maxDownloadBytes = oldLimit })
+
+		dir := t.TempDir()
+		err := Download(context.Background(), DownloadConfig{
+			URL:      srv.URL + "/big",
+			CacheDir: dir,
+			WantSHA:  wantSHA,
+		})
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("Download(big) err = %v, want exceeds error", err)
+		}
+		assertNoTempLeft(t, dir)
+	})
+
+	// 7. Context cancellation.
+	t.Run("cancelled", func(t *testing.T) {
+		dir := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := Download(ctx, DownloadConfig{
+			URL:      srv.URL + "/ok",
+			CacheDir: dir,
+			WantSHA:  wantSHA,
+		})
+		if err == nil {
+			t.Fatal("Download(cancelled) = nil, want error")
+		}
+		assertNoTempLeft(t, dir)
+	})
+
+	// 8. Invalid URL scheme rejected.
+	t.Run("invalid_url", func(t *testing.T) {
+		dir := t.TempDir()
+		err := Download(context.Background(), DownloadConfig{
+			URL:      "file:///etc/passwd",
+			CacheDir: dir,
+			WantSHA:  wantSHA,
+		})
+		if err == nil {
+			t.Fatal("Download(file://) = nil, want error")
+		}
+		assertNoTempLeft(t, dir)
+	})
 }

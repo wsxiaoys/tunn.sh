@@ -1335,3 +1335,31 @@ func TestReadRawLineBufio(t *testing.T) {
 		}
 	})
 }
+
+func TestWelcomeDownloadURLJSON(t *testing.T) {
+	t.Parallel()
+	const dlURL = "https://github.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"
+	m := Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1", Build: "abcd", DownloadURL: dlURL}
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"download_url":"`+dlURL+`"`) {
+		t.Fatalf("welcome JSON missing download_url: %s", b)
+	}
+	var got Msg
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.DownloadURL != dlURL {
+		t.Fatalf("DownloadURL = %q, want %q", got.DownloadURL, dlURL)
+	}
+
+	b, err = json.Marshal(Msg{Type: TypeWelcome, Version: Version, Room: "r1", Name: "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "download_url") {
+		t.Fatalf("empty DownloadURL must be omitted: %s", b)
+	}
+}

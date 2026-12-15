@@ -78,6 +78,10 @@ type Config struct {
 	// sshFallback records whether the current relay connection is riding the
 	// :443 WebSocket bridge so self-upgrade downloads take the same fallback.
 	sshFallback bool
+
+	// downloadURL is the HTTPS client binary URL advertised in TypeWelcome.
+	// When non-empty, downloadSelf fetches over HTTPS instead of SSH download.
+	downloadURL string
 }
 
 const (
@@ -769,6 +773,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 
 	if upgradeAvailable(cfg, w.Build) {
 		cfg.sshFallback = fallback
+		cfg.downloadURL = w.DownloadURL
 		srv.upgradeOnWelcome(cfg, w.Build)
 	} else if isUpgradeLeft(cfg, w.Build) {
 		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
@@ -1086,21 +1091,26 @@ func downloadCommand(cfg Config) []string {
 	)...)
 }
 
-// downloadSelf fetches `ssh <server> download <platform>` into a unique temp
-// file in cfg.CacheDir, verifies its sha256 equals want, chmods it 0755, runs
-// the `tmp version` pre-flight check, and only then replaces <cache>/tunn. On
-// any failure it removes the temp file and leaves the existing binary
-// untouched.
+// downloadSelf fetches the client binary (over HTTPS when cfg.downloadURL is
+// set, else via `ssh <server> download <platform>`) into a unique temp file in
+// cfg.CacheDir, verifies its sha256 equals want, chmods it 0755, runs the
+// `tmp version` pre-flight check, and only then replaces <cache>/tunn. On any
+// failure it removes the temp file and leaves the existing binary untouched.
 func downloadSelf(ctx context.Context, cfg Config, want string) error {
-	return selfupdate.Download(ctx, selfupdate.DownloadConfig{
-		Command:   downloadCommand(cfg),
+	dlCfg := selfupdate.DownloadConfig{
 		CacheDir:  cfg.CacheDir,
 		WantSHA:   want,
 		Preflight: cfg.hooks.preflight(),
 		Replace: func(src, dst string) error {
 			return replaceClientFile(cfg.hooks, src, dst)
 		},
-	})
+	}
+	if cfg.downloadURL != "" {
+		dlCfg.URL = cfg.downloadURL
+	} else {
+		dlCfg.Command = downloadCommand(cfg)
+	}
+	return selfupdate.Download(ctx, dlCfg)
 }
 
 // advertisedStreams is the stream-kind set a node puts in its hello: the base

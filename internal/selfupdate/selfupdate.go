@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +25,11 @@ import (
 
 // PreflightTimeout bounds the `tmp version` smoke check.
 const PreflightTimeout = 5 * time.Second
+
+// maxDownloadBytes caps HTTP(S) client binary downloads (test seam).
+var maxDownloadBytes int64 = 256 << 20
+
+const defaultDownloadTimeout = 5 * time.Minute
 
 // BinaryName returns the platform-appropriate tunn executable filename
 // ("tunn.exe" on Windows, "tunn" elsewhere).
@@ -160,7 +167,14 @@ func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error
 
 // DownloadConfig configures one binary download and atomic replacement.
 type DownloadConfig struct {
-	// Command is the full argv used to stream the binary to stdout.
+	// URL is an HTTP(S) URL to fetch the binary from. When non-empty, Download
+	// streams from URL via HTTP(S) instead of running Command.
+	URL string
+	// HTTPClient is an optional HTTP client used when URL is non-empty.
+	// When nil, a default client with a 5-minute timeout and redirect policy
+	// (up to 10 redirects, http/https only, no https->http downgrade) is used.
+	HTTPClient *http.Client
+	// Command is the full argv used to stream the binary to stdout when URL is empty.
 	Command []string
 	// CacheDir holds both the temporary download file and the final "tunn" binary.
 	CacheDir string
@@ -172,12 +186,62 @@ type DownloadConfig struct {
 	Replace func(src, dst string) error
 }
 
-// Download runs cfg.Command streaming its stdout into a unique temp file in
-// cfg.CacheDir, verifies its sha256 equals cfg.WantSHA, chmods it 0755, runs
-// the pre-flight check, and only then replaces <CacheDir>/tunn. On any failure
-// it removes the temp file and leaves any existing binary untouched.
+func defaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: defaultDownloadTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+			}
+			if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("refused https to http redirect downgrade")
+			}
+			return nil
+		},
+	}
+}
+
+func downloadHTTP(ctx context.Context, rawURL string, client *http.Client, dst *os.File) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("selfupdate: invalid download URL %q", rawURL)
+	}
+	if client == nil {
+		client = defaultHTTPClient()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("selfupdate: unexpected HTTP status %s", resp.Status)
+	}
+	limit := maxDownloadBytes
+	n, err := io.Copy(dst, io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return err
+	}
+	if n > limit {
+		return fmt.Errorf("selfupdate: download exceeds %d bytes", limit)
+	}
+	return nil
+}
+
+// Download fetches the binary (over HTTP(S) when cfg.URL is set, or by running
+// cfg.Command) into a unique temp file in cfg.CacheDir, verifies its sha256
+// equals cfg.WantSHA, chmods it 0755, runs the pre-flight check, and only then
+// replaces <CacheDir>/tunn. On any failure it removes the temp file and leaves
+// any existing binary untouched.
 func Download(ctx context.Context, cfg DownloadConfig) error {
-	if len(cfg.Command) == 0 {
+	if cfg.URL == "" && len(cfg.Command) == 0 {
 		return errors.New("selfupdate: empty download command")
 	}
 	preflight := cfg.Preflight
@@ -192,25 +256,35 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	dst := filepath.Join(cfg.CacheDir, BinaryName())
 	_ = os.Remove(dst + ".old")
 
-	cmd := exec.CommandContext(ctx, cfg.Command[0], cfg.Command[1:]...)
-	cmd.Env = env.SubprocessEnv()
 	f, err := os.CreateTemp(cfg.CacheDir, tempPatternFor(runtime.GOOS))
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	var stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = f, &stderr
-	runErr := cmd.Run()
-	if cerr := f.Close(); runErr == nil {
-		runErr = cerr
-	}
-	if runErr != nil {
-		os.Remove(tmp)
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return fmt.Errorf("%v: %s", runErr, msg)
+	var dlErr error
+	if cfg.URL != "" {
+		dlErr = downloadHTTP(ctx, cfg.URL, cfg.HTTPClient, f)
+		if cerr := f.Close(); dlErr == nil {
+			dlErr = cerr
 		}
-		return runErr
+	} else {
+		cmd := exec.CommandContext(ctx, cfg.Command[0], cfg.Command[1:]...)
+		cmd.Env = env.SubprocessEnv()
+		var stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = f, &stderr
+		dlErr = cmd.Run()
+		if cerr := f.Close(); dlErr == nil {
+			dlErr = cerr
+		}
+		if dlErr != nil {
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				dlErr = fmt.Errorf("%v: %s", dlErr, msg)
+			}
+		}
+	}
+	if dlErr != nil {
+		os.Remove(tmp)
+		return dlErr
 	}
 	got, err := FileSHA256(tmp)
 	if err != nil {

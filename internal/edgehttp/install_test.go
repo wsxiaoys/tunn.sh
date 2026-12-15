@@ -176,6 +176,42 @@ func TestDownloadRoute(t *testing.T) {
 	}
 }
 
+func TestDownloadRouteRedirect(t *testing.T) {
+	t.Parallel()
+	const target = "https://github.com/wsxiaoys/tunn.sh/releases/download/prod/tunn-linux-amd64"
+	stub := &stubInstaller{
+		files: map[string]ClientDownload{
+			"linux/amd64": {
+				RedirectURL: target,
+				Filename:    "tunn-linux-amd64",
+			},
+		},
+	}
+	h := New(Config{Installer: stub}).Handler()
+
+	// Configured RedirectURL -> 302 Found with Cache-Control: no-store.
+	req := httptest.NewRequest(http.MethodGet, "https://tunn.sh/dl/linux/amd64", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("GET /dl/linux/amd64 = %d, want 302", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != target {
+		t.Errorf("Location = %q, want %q", got, target)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+
+	// Unknown platform -> 404.
+	req = httptest.NewRequest(http.MethodGet, "https://tunn.sh/dl/plan9/amd64", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET /dl/plan9/amd64 = %d, want 404", rec.Code)
+	}
+}
+
 func TestRequestBaseURLSanitization(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

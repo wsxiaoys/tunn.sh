@@ -35,15 +35,20 @@ func (s *Server) cmdSync(sess ssh.Session, args []string) int {
 		return 2
 	}
 	build := ""
+	downloadURL := ""
 	if s.clients != nil {
 		if c, ok := s.clients.get(args[0]); ok {
 			build = c.sum()
+			if build != "" && s.DownloadBaseURL != "" && c.filename != "" {
+				downloadURL = s.DownloadBaseURL + "/" + c.filename
+			}
 		}
 	}
 	if err := json.NewEncoder(sess).Encode(struct {
-		Build string `json:"build"`
-		Skill string `json:"skill"`
-	}{Build: build, Skill: skill.Markdown(res.Room.ID)}); err != nil {
+		Build       string `json:"build"`
+		DownloadURL string `json:"download_url,omitempty"`
+		Skill       string `json:"skill"`
+	}{Build: build, DownloadURL: downloadURL, Skill: skill.Markdown(res.Room.ID)}); err != nil {
 		return 1
 	}
 	return 0

@@ -114,8 +114,9 @@ func Run(ctx context.Context, cfg Config) error {
 		return fail(fmt.Errorf("sync: %w", err))
 	}
 	var resp struct {
-		Build string `json:"build"`
-		Skill string `json:"skill"`
+		Build       string `json:"build"`
+		DownloadURL string `json:"download_url"`
+		Skill       string `json:"skill"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
 		return fail(fmt.Errorf("sync: %w", err))
@@ -134,7 +135,7 @@ func Run(ctx context.Context, cfg Config) error {
 	replaced := false
 	if p.AutoUpdate && resp.Build != "" && eligible(dir) {
 		if cur, _ := selfupdate.FileSHA256(bin); cur != resp.Build {
-			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build); err != nil {
+			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build, resp.DownloadURL); err != nil {
 				return fail(fmt.Errorf("sync: binary: %w", err))
 			}
 			replaced = true
@@ -289,22 +290,27 @@ func runSSH(ctx context.Context, sshCmd, args []string) ([]byte, error) {
 // binary never replaces a working $cache/tunn. A seam for tests.
 var preflightCheck = selfupdate.Preflight
 
-// downloadBinary fetches `ssh [baseArgs] <host> download <platform>` into a
-// unique temp file in dir, verifies its sha256 equals want, chmods it 0755, runs
-// the `tmp version` pre-flight check, and only then replaces <dir>/tunn.
-// On any failure it removes the temp file and leaves the existing binary
-// untouched.
-func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, want string) error {
-	host, _ := splitRelay(relay)
-	cmd := append([]string(nil), sshCmd...)
-	cmd = append(cmd, syncBaseArgs(relay)...)
-	cmd = append(cmd, host, "download", platform)
-	return selfupdate.Download(ctx, selfupdate.DownloadConfig{
-		Command:   cmd,
+// downloadBinary fetches the client binary (over HTTPS when downloadURL is set,
+// else via `ssh [baseArgs] <host> download <platform>`) into a unique temp file
+// in dir, verifies its sha256 equals want, chmods it 0755, runs the
+// `tmp version` pre-flight check, and only then replaces <dir>/tunn. On any
+// failure it removes the temp file and leaves the existing binary untouched.
+func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, want, downloadURL string) error {
+	dlCfg := selfupdate.DownloadConfig{
 		CacheDir:  dir,
 		WantSHA:   want,
 		Preflight: preflightCheck,
-	})
+	}
+	if downloadURL != "" {
+		dlCfg.URL = downloadURL
+	} else {
+		host, _ := splitRelay(relay)
+		cmd := append([]string(nil), sshCmd...)
+		cmd = append(cmd, syncBaseArgs(relay)...)
+		cmd = append(cmd, host, "download", platform)
+		dlCfg.Command = cmd
+	}
+	return selfupdate.Download(ctx, dlCfg)
 }
 
 // runRefresh execs bin's `_refresh-ssh-config --relay <relay>` to rewrite the

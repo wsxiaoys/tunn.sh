@@ -33,12 +33,13 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	fs.SetOutput(stderr)
 
 	var (
-		addr    = fs.String("addr", ":2222", "TCP address to listen on")
-		rooms   = fs.String("rooms", "", "directory of room-<id>.json files (required unless TUNN_REDIS_URL is set)")
-		key     = fs.String("key", "", "SSH host private key file (required unless TUNN_HOST_KEY is set; generated if absent)")
-		client  = fs.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
-		clients = fs.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> (overrides --client)")
-		public  = fs.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
+		addr      = fs.String("addr", ":2222", "TCP address to listen on")
+		rooms     = fs.String("rooms", "", "directory of room-<id>.json files (required unless TUNN_REDIS_URL is set)")
+		key       = fs.String("key", "", "SSH host private key file (required unless TUNN_HOST_KEY is set; generated if absent)")
+		client    = fs.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
+		clients   = fs.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> or SHA256SUMS (overrides --client)")
+		dlBaseURL = fs.String("dl-base-url", getenv("TUNN_DL_BASE_URL"), "HTTPS base URL for tunn client binary downloads (env: TUNN_DL_BASE_URL; empty = serve local binaries or default in SHA256SUMS-only mode)")
+		public    = fs.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
 
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
 		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
@@ -128,6 +129,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		RedisURL:         redisURL,
 		ClientPath:       *client,
 		ClientsDir:       *clients,
+		DownloadBaseURL:  *dlBaseURL,
 		Public:           *public,
 		WebAddr:          *webAddr,
 		AppURL:           *appURL,
@@ -254,6 +256,9 @@ func main() {
 		attrs = append(attrs, "clients", cfg.ClientsDir)
 	} else {
 		attrs = append(attrs, "client", cfg.ClientPath)
+	}
+	if srv.DownloadBaseURL != "" {
+		attrs = append(attrs, "dl_base_url", srv.DownloadBaseURL)
 	}
 	if srv.InterEdge != nil {
 		attrs = append(attrs, "inter_edge", srv.EdgeAddr)

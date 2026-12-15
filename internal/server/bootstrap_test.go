@@ -2,6 +2,10 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,7 +36,7 @@ func TestBootstrapScript(t *testing.T) {
 	os.WriteFile(bin, []byte("bin"), 0o755)
 	cs := newClientSet()
 	cs.add("linux/amd64", bin)
-	s := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
+	s := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{})
 	for _, want := range []string{
 		`'linux/amd64') sum=` + cs.byPlatform["linux/amd64"].sum(),
 		`download "$platform" </dev/null`,
@@ -54,7 +58,7 @@ func TestBootstrapScript(t *testing.T) {
 	if !strings.Contains(s, `exec "$bin" connect --relay`) {
 		t.Errorf("default script should exec connect:\n%s", s)
 	}
-	fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true})
+	fg := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{foreground: true})
 	if !strings.Contains(fg, `exec "$bin" _daemon --relay`) {
 		t.Errorf("foreground script should exec _daemon:\n%s", fg)
 	}
@@ -62,7 +66,7 @@ func TestBootstrapScript(t *testing.T) {
 		t.Errorf("foreground script should not mention bare daemon verb:\n%s", fg)
 	}
 	cs.add("darwin/arm64", bin)
-	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
+	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{})
 	for _, want := range []string{
 		`'darwin/arm64') sum=`, `'linux/amd64') sum=`,
 		`available: darwin/arm64, linux/amd64`, `download "$platform" </dev/null`,
@@ -71,9 +75,9 @@ func TestBootstrapScript(t *testing.T) {
 			t.Errorf("multi-platform script missing %q:\n%s", want, multi)
 		}
 	}
-	missing := bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), connectOpts{})
+	missing := bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), "", connectOpts{})
 	// An invite code is server-only: it never reaches the bootstrapper.
-	if withCode := bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{code: "K7QW29XM4T"}); strings.Contains(withCode, "K7QW29XM4T") || strings.Contains(withCode, "--code") {
+	if withCode := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{code: "K7QW29XM4T"}); strings.Contains(withCode, "K7QW29XM4T") || strings.Contains(withCode, "--code") {
 		t.Errorf("the bootstrapper leaked the invite code:\n%s", withCode)
 	}
 	for _, script := range []string{
@@ -91,7 +95,7 @@ func TestBootstrapScript(t *testing.T) {
 	// effort, exporting TUNN_CACHE and the FULL relay (host:port — not just the
 	// host), so the first caller resolve/punch is fast and reaches a non-22
 	// relay.
-	dial := installSnippet(ParsePublic("example.com:2222"), cs)
+	dial := installSnippet(ParsePublic("example.com:2222"), cs, "")
 	warm := `_signal --relay 'example.com:2222' --warm`
 	for _, tc := range []struct{ name, script, want string }{
 		{"bootstrapper", s, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$bin" ` + warm},
@@ -101,7 +105,7 @@ func TestBootstrapScript(t *testing.T) {
 			t.Errorf("%s does not pre-warm the signal stream:\nwant %q\n%s", tc.name, tc.want, tc.script)
 		}
 	}
-	for _, script := range []string{dial, installSnippet(ParsePublic("tunn.sh"), newClientSet())} {
+	for _, script := range []string{dial, installSnippet(ParsePublic("tunn.sh"), newClientSet(), "")} {
 		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
 			t.Fatalf("dial installer sh -n: %v\n%s\n%s", err, out, script)
 		}
@@ -232,7 +236,7 @@ func TestBootstrapStableInstall(t *testing.T) {
 	marker := filepath.Join(dir, "marker")
 	home := filepath.Join(dir, "home")
 
-	cmd := exec.Command("sh", "-c", bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{}))
+	cmd := exec.Command("sh", "-c", bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{}))
 	cmd.Env = []string{
 		"PATH=" + binDir + ":" + os.Getenv("PATH"),
 		"HOME=" + home,
@@ -276,7 +280,7 @@ func TestBootstrapShellQuoting(t *testing.T) {
 	cs := newClientSet()
 	cs.add("linux/amd64", bin)
 	for _, shell := range []string{"herdr", `herdr --session "a b"`, `it's $HOME; echo pwned`, "`id`"} {
-		script := bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{shell: shell})
+		script := bootstrapScript(ParsePublic("tunn.sh"), cs, "", connectOpts{shell: shell})
 		var last string
 		for _, l := range strings.Split(strings.TrimSpace(script), "\n") {
 			last = l
@@ -400,7 +404,7 @@ func TestInstallSnippetPS1(t *testing.T) {
 	cs.add("windows/arm64", arm64Bin)
 	cs.add("linux/amd64", linuxBin)
 
-	s := installSnippetPS1(ParsePublic("example.com:2222"), cs)
+	s := installSnippetPS1(ParsePublic("example.com:2222"), cs, "")
 	for _, want := range []string{
 		"\n& {\n",
 		"$ErrorActionPreference = 'Stop'",
@@ -443,11 +447,89 @@ func TestInstallSnippetPS1(t *testing.T) {
 
 	// POSIX connect bootstrapper must exclude windows/* (device-only) from its
 	// case list and available platforms message.
-	sh := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
+	sh := bootstrapScript(ParsePublic("example.com:2222"), cs, "", connectOpts{})
 	if strings.Contains(sh, "windows/amd64") || strings.Contains(sh, "windows/arm64") {
 		t.Errorf("POSIX bootstrapScript must not advertise windows platforms:\n%s", sh)
 	}
 	if !strings.Contains(sh, "available: linux/amd64") {
 		t.Errorf("POSIX bootstrapScript missing linux/amd64 in available list:\n%s", sh)
+	}
+}
+
+func TestScriptsWithDownloadBaseURL(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test")
+	}
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	fn, ok := clientFilename(platform)
+	if !ok {
+		t.Skipf("unsupported host platform %s", platform)
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	payload := "#!/bin/sh\necho \"$@\" > " + shq(marker) + "\n"
+	sumArr := sha256.Sum256([]byte(payload))
+	sum := hex.EncodeToString(sumArr[:])
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/"+fn {
+			_, _ = w.Write([]byte(payload))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	cs := newClientSet()
+	cs.addSum(platform, fn, sum)
+	cs.addSum("windows/amd64", "tunn-windows-amd64.exe", strings.Repeat("a", 64))
+	pub := ParsePublic("example.com:2222")
+
+	// Check syntax and content of connect, install, and install --ps1 scripts.
+	connectSh := bootstrapScript(pub, cs, ts.URL, connectOpts{})
+	installSh := installSnippet(pub, cs, ts.URL)
+	installPS1 := installSnippetPS1(pub, cs, ts.URL)
+
+	for name, script := range map[string]string{"connect": connectSh, "install": installSh} {
+		if !strings.Contains(script, `url='`+ts.URL+`'"/tunn-$os-$arch"`) {
+			t.Errorf("%s script missing HTTPS download URL:\n%s", name, script)
+		}
+		if strings.Contains(script, `download "$platform"`) {
+			t.Errorf("%s script should not use ssh download when dlBaseURL is set:\n%s", name, script)
+		}
+		cmd := exec.Command("sh", "-n")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s script failed sh -n: %v\n%s", name, err, out)
+		}
+	}
+	if !strings.Contains(installPS1, "$ProgressPreference = 'SilentlyContinue'") {
+		t.Errorf("installSnippetPS1 missing $ProgressPreference:\n%s", installPS1)
+	}
+	if !strings.Contains(installPS1, `Invoke-WebRequest -UseBasicParsing`) {
+		t.Errorf("installSnippetPS1 missing Invoke-WebRequest:\n%s", installPS1)
+	}
+	if !strings.Contains(installPS1, `$url = '`+ts.URL+`' + "/tunn-windows-$arch.exe"`) {
+		t.Errorf("installSnippetPS1 missing direct dlBaseURL:\n%s", installPS1)
+	}
+	if strings.Contains(installPS1, "download $platform") {
+		t.Errorf("installSnippetPS1 should not use ssh download when dlBaseURL is set:\n%s", installPS1)
+	}
+
+	// Actually execute connectSh against the mock release server.
+	cache := t.TempDir()
+	home := t.TempDir()
+	cmd := exec.Command("sh")
+	cmd.Stdin = strings.NewReader(connectSh)
+	cmd.Env = append(os.Environ(), "HOME="+home, "TUNN_CACHE="+cache)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("connectSh execution failed: %v\n%s", err, out)
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("downloaded client did not execute: %v", err)
+	}
+	if !strings.Contains(string(got), "connect --relay example.com:2222") {
+		t.Errorf("downloaded client args = %q, want connect --relay example.com:2222", string(got))
 	}
 }
