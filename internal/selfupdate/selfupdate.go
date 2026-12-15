@@ -77,16 +77,21 @@ func ValidateDownloadURL(rawURL, allowedPrefix string) error {
 	if u.RawQuery != "" || u.ForceQuery {
 		return fmt.Errorf("selfupdate: download URL must not contain a query string")
 	}
-	if u.Fragment != "" {
+	if u.Fragment != "" || strings.Contains(rawURL, "#") {
 		return fmt.Errorf("selfupdate: download URL must not contain a fragment")
+	}
+	for i := 0; i < len(rawURL); i++ {
+		if rawURL[i] <= 0x20 || rawURL[i] == 0x7f {
+			return fmt.Errorf("selfupdate: download URL must not contain whitespace or control characters")
+		}
 	}
 	escaped := u.EscapedPath()
 	if strings.Contains(u.Path, `\`) || strings.Contains(escaped, `\`) {
 		return fmt.Errorf("selfupdate: download URL path must not contain backslashes")
 	}
 	for _, seg := range strings.Split(u.Path, "/") {
-		if seg == ".." {
-			return fmt.Errorf("selfupdate: download URL path must not contain traversal segments")
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("selfupdate: download URL path must not contain dot segments")
 		}
 	}
 	lowerRaw := strings.ToLower(rawURL)
@@ -98,6 +103,12 @@ func ValidateDownloadURL(rawURL, allowedPrefix string) error {
 	}
 	if !strings.HasPrefix(u.Path, prefixPath) || len(u.Path) <= len(prefixPath) {
 		return fmt.Errorf("selfupdate: download URL %q is outside allowed prefix %q", rawURL, allowedPrefix)
+	}
+	rel := u.Path[len(prefixPath):]
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("selfupdate: download URL %q has invalid relative asset path", rawURL)
+		}
 	}
 	return nil
 }
@@ -282,6 +293,10 @@ func downloadHTTP(ctx context.Context, rawURL string, client *http.Client, dst *
 	}
 	if client == nil {
 		client = defaultHTTPClient()
+	} else if client.CheckRedirect == nil {
+		cp := *client
+		cp.CheckRedirect = defaultHTTPClient().CheckRedirect
+		client = &cp
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
