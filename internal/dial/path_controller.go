@@ -348,6 +348,12 @@ func (pc *pathController) recordMigrateResult(epoch, bindEpoch uint64, isPortHop
 		}
 		return
 	}
+	if pc.tier != pathDirect {
+		return
+	}
+	if epoch > 0 && epoch < pc.roamEpoch {
+		return
+	}
 	if epoch > 0 {
 		pc.lastPathActionEpoch = epoch
 		pc.lastPathActionValid = true

@@ -45,6 +45,10 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 		} else {
 			netiface.InvalidateNAT64()
 		}
+		r.cancelActiveMigrate()
+		if ev.fp != "" {
+			r.cancelRedial()
+		}
 	}
 
 	if dec.retirePool {
@@ -64,17 +68,12 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 		r.rebindNeeded.Store(true)
 	}
 	if dec.tryMigrate {
-		ok, contended := r.tryActiveMigrateEpoch(ctx, dec.epoch)
-		if ok {
-			if dec.probeNow {
-				cl.ProbeNow()
-			}
-			return
+		if !r.directMigrateReachable() {
+			r.dbg("resume: active migrate skipped (remote addr unreachable on current network)")
+			r.rebindNeeded.Store(true)
+		} else {
+			r.startActiveMigrate(ctx, dec.epoch)
 		}
-		if contended {
-			r.pathCtrl.releasePathAction(dec.epoch)
-		}
-		r.rebindNeeded.Store(true)
 	}
 	if dec.probeNow {
 		cl.ProbeNow()

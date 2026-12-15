@@ -50,6 +50,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/mdns"
+	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
@@ -276,18 +277,20 @@ type Config struct {
 	Subscribe func(context.Context) (<-chan netmon.Change, func())
 
 	// Test seams. Nil in production, where Run wires the real implementations.
-	newSocket         func() (net.PacketConn, error)
-	learnPeer         func(ctx context.Context) (peer, error)
-	startRelayFn      func(ctx context.Context, ch chan<- *winner)
-	hasPublicV6       func() bool
-	hasLocalV6        func() bool
-	mdnsTransports    []mdns.Transport
-	now               func() time.Time
-	newTimer          func(time.Duration) (<-chan time.Time, func() bool)
-	snapshotFn        func() string
-	onActiveMigrate   func(ok bool)
-	onTempSocketProbe func()
-	onRoamHandled     func()
+	newSocket          func() (net.PacketConn, error)
+	learnPeer          func(ctx context.Context) (peer, error)
+	startRelayFn       func(ctx context.Context, ch chan<- *winner)
+	hasPublicV6        func() bool
+	hasLocalV6         func() bool
+	mdnsTransports     []mdns.Transport
+	now                func() time.Time
+	newTimer           func(time.Duration) (<-chan time.Time, func() bool)
+	snapshotFn         func() string
+	localAddrsFn       func() []netiface.Addr
+	directRemoteAddrFn func() net.Addr
+	onActiveMigrate    func(ok bool)
+	onTempSocketProbe  func()
+	onRoamHandled      func()
 }
 
 // peer is what the caller learned about the node over the relay (or mDNS on the
@@ -351,7 +354,7 @@ func Run(ctx context.Context, cfg Config) error {
 //     downgrades).
 //   - Leaf locks (never nested with each other, never call back into runner or
 //     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
-//     upgradeProbeMu, pathCtrl.mu.
+//     upgradeProbeMu, activeMigrateMu, redialMu, pathCtrl.mu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, portHops, rebindNeeded, detachAt,
 //     curRun, no0RTT, noHairpin.
@@ -387,14 +390,17 @@ type runner struct {
 	// so a test can inject a slow handshake and pin the RTT measurement window
 	// to the preface exchange that follows it.
 	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
-	// now, newTimer, snapshotFn, onStunGather, and invalidateNAT64 are optional
-	// test seams (default time.Now, time.NewTimer, netmon.Fingerprint, nil,
-	// netiface.InvalidateNAT64).
-	now             func() time.Time
-	newTimer        func(time.Duration) (<-chan time.Time, func() bool)
-	snapshotFn      func() string
-	onStunGather    func(context.Context)
-	invalidateNAT64 func()
+	// now, newTimer, snapshotFn, localAddrsFn, directRemoteAddrFn,
+	// onStunGather, and invalidateNAT64 are optional test seams (default
+	// time.Now, time.NewTimer, netmon.Fingerprint, netiface.ListMonitor, nil,
+	// nil, netiface.InvalidateNAT64).
+	now                func() time.Time
+	newTimer           func(time.Duration) (<-chan time.Time, func() bool)
+	snapshotFn         func() string
+	localAddrsFn       func() []netiface.Addr
+	directRemoteAddrFn func() net.Addr
+	onStunGather       func(context.Context)
+	invalidateNAT64    func()
 
 	// curRun is the active raceRun, replaced whenever a race (or early-winner
 	// adoption) starts. Late goroutines from an earlier race keep their own
@@ -426,6 +432,22 @@ type runner struct {
 	upgradeProbeMu     sync.Mutex
 	upgradeProbeSeq    uint64
 	upgradeProbeCancel context.CancelFunc
+
+	// activeMigrateMu guards the in-flight background active migration's
+	// cancel func and completion channel (leaf lock) so a new roam epoch,
+	// foreground redial, or shutdown can preempt path.Probe immediately and
+	// release raceMu.
+	activeMigrateMu     sync.Mutex
+	activeMigrateSeq    uint64
+	activeMigrateCancel context.CancelFunc
+	activeMigrateDone   chan struct{}
+
+	// redialMu guards the active redialWithReason's cancel func (leaf lock) so
+	// a new non-empty roamEpoch can abort a stale redial immediately instead
+	// of waiting out learn/race timeouts on a dead network.
+	redialMu     sync.Mutex
+	redialSeq    uint64
+	redialCancel context.CancelFunc
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and
