@@ -1062,3 +1062,247 @@ func TestClassifyLegs(t *testing.T) {
 		})
 	}
 }
+
+func TestTokenBucket(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("burst and drop", func(t *testing.T) {
+		b := newTokenBucket(10, 3, t0)
+		for i := range 3 {
+			if !b.allow(t0) {
+				t.Fatalf("allow #%d at t0 = false, want true", i+1)
+			}
+		}
+		if b.allow(t0) {
+			t.Fatal("allow #4 at t0 = true, want false (burst exhausted)")
+		}
+	})
+
+	t.Run("fractional refill stays dropped until full token", func(t *testing.T) {
+		b := newTokenBucket(10, 2, t0) // 1 token per 100ms
+		if !b.allow(t0) || !b.allow(t0) {
+			t.Fatal("initial burst unexpectedly denied")
+		}
+		// 50ms -> 0.5 tokens: still denied.
+		if b.allow(t0.Add(50 * time.Millisecond)) {
+			t.Fatal("allow at +50ms (0.5 tokens) = true, want false")
+		}
+		// +40ms (total 90ms) -> 0.9 tokens: still denied.
+		if b.allow(t0.Add(90 * time.Millisecond)) {
+			t.Fatal("allow at +90ms (0.9 tokens) = true, want false")
+		}
+		// +10ms (total 100ms) -> 1.0 token: allowed.
+		if !b.allow(t0.Add(100 * time.Millisecond)) {
+			t.Fatal("allow at +100ms (1.0 token) = false, want true")
+		}
+		// Immediately after at same timestamp: denied.
+		if b.allow(t0.Add(100 * time.Millisecond)) {
+			t.Fatal("second allow at +100ms = true, want false")
+		}
+	})
+
+	t.Run("long idle caps at burst", func(t *testing.T) {
+		b := newTokenBucket(10, 3, t0)
+		for range 3 {
+			if !b.allow(t0) {
+				t.Fatal("initial burst unexpectedly denied")
+			}
+		}
+		later := t0.Add(10 * time.Second) // would refill 100, must cap at 3
+		for i := range 3 {
+			if !b.allow(later) {
+				t.Fatalf("allow #%d after idle = false, want true", i+1)
+			}
+		}
+		if b.allow(later) {
+			t.Fatal("allow #4 after idle = true, want false (must cap at burst)")
+		}
+	})
+
+	t.Run("backward and equal clock is safe", func(t *testing.T) {
+		b := newTokenBucket(10, 3, t0)
+		t1 := t0.Add(10 * time.Second)
+		// Consume 1 token at t1; 2 remain and last is t1.
+		if !b.allow(t1) {
+			t.Fatal("allow at t1 = false, want true")
+		}
+		// Step backwards by 5s: must not corrupt tokens or move last backwards.
+		back := t1.Add(-5 * time.Second)
+		if !b.allow(back) || !b.allow(back) {
+			t.Fatal("remaining 2 tokens should still be allowed on backward clock")
+		}
+		if b.allow(back) {
+			t.Fatal("allow with 0 tokens on backward clock = true, want false")
+		}
+		// Stepping to t1 + 50ms must only refill 0.5 tokens (not 5.05s from back).
+		if b.allow(t1.Add(50 * time.Millisecond)) {
+			t.Fatal("allow at t1+50ms = true, want false (last must not have moved backwards)")
+		}
+		// Stepping to t1 + 100ms refills 1 full token.
+		if !b.allow(t1.Add(100 * time.Millisecond)) {
+			t.Fatal("allow at t1+100ms = false, want true")
+		}
+	})
+}
+
+func TestTokenBucketAllowAllocs(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	b := newTokenBucket(defaultServeRate, defaultServeBurst, now)
+	allocs := testing.AllocsPerRun(1000, func() {
+		now = now.Add(time.Millisecond)
+		_ = b.allow(now)
+	})
+	if allocs != 0 {
+		t.Fatalf("tokenBucket.allow allocated %v times per run, want 0", allocs)
+	}
+}
+
+type scriptedDatagram struct {
+	data []byte
+	from net.Addr
+	at   time.Time
+}
+
+type writtenDatagram struct {
+	data []byte
+	to   net.Addr
+}
+
+// scriptedPacketConn feeds a deterministic sequence of incoming datagrams into
+// serve, advancing now before each packet is returned, and records every WriteTo.
+type scriptedPacketConn struct {
+	packets []scriptedDatagram
+	idx     int
+	now     *time.Time
+	writes  []writtenDatagram
+}
+
+func (c *scriptedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if c.idx >= len(c.packets) {
+		return 0, nil, net.ErrClosed
+	}
+	pkt := c.packets[c.idx]
+	c.idx++
+	*c.now = pkt.at
+	n := copy(p, pkt.data)
+	return n, pkt.from, nil
+}
+
+func (c *scriptedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	cp := append([]byte(nil), p...)
+	c.writes = append(c.writes, writtenDatagram{data: cp, to: addr})
+	return len(p), nil
+}
+
+func (c *scriptedPacketConn) SetReadDeadline(time.Time) error { return nil }
+
+func makeBindingReq(id byte) ([]byte, [12]byte) {
+	var txID [12]byte
+	txID[0] = id
+	return EncodeBindingRequest(txID), txID
+}
+
+func TestServeRateLimit(t *testing.T) {
+	t.Parallel()
+
+	if defaultServeRate != 500 {
+		t.Errorf("defaultServeRate = %v, want 500", defaultServeRate)
+	}
+	if defaultServeBurst != 1000 {
+		t.Errorf("defaultServeBurst = %v, want 1000", defaultServeBurst)
+	}
+	if defaultServeConfig.rate != defaultServeRate || defaultServeConfig.burst != defaultServeBurst {
+		t.Errorf("defaultServeConfig = %+v, want rate=%v burst=%v", defaultServeConfig, defaultServeRate, defaultServeBurst)
+	}
+
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 42), Port: 54321}
+
+	t.Run("burst answered excess silently dropped and refills on clock advance", func(t *testing.T) {
+		req1, tx1 := makeBindingReq(1)
+		req2, tx2 := makeBindingReq(2)
+		req3, tx3 := makeBindingReq(3)
+		req4, _ := makeBindingReq(4)
+		req5, _ := makeBindingReq(5)
+		req6, tx6 := makeBindingReq(6)
+		req7, _ := makeBindingReq(7)
+
+		now := t0
+		pc := &scriptedPacketConn{
+			now: &now,
+			packets: []scriptedDatagram{
+				{data: req1, from: peer, at: t0},
+				{data: req2, from: peer, at: t0},
+				{data: req3, from: peer, at: t0},
+				{data: req4, from: peer, at: t0},                            // burst+1 -> dropped
+				{data: req5, from: peer, at: t0.Add(50 * time.Millisecond)}, // 0.5 tokens -> dropped
+				{data: req6, from: peer, at: t0.Add(100 * time.Millisecond)},
+				{data: req7, from: peer, at: t0.Add(100 * time.Millisecond)}, // 0 tokens -> dropped
+			},
+		}
+
+		cfg := serveConfig{
+			rate:  10,
+			burst: 3,
+			now:   func() time.Time { return now },
+		}
+		if err := serve(t.Context(), pc, cfg); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+
+		wantTx := [][12]byte{tx1, tx2, tx3, tx6}
+		if len(pc.writes) != len(wantTx) {
+			t.Fatalf("WriteTo count = %d, want %d", len(pc.writes), len(wantTx))
+		}
+		for i, w := range pc.writes {
+			msg, err := Decode(w.data)
+			if err != nil {
+				t.Fatalf("reply #%d decode: %v", i, err)
+			}
+			if msg.Type != BindingSuccess {
+				t.Errorf("reply #%d type = 0x%04x, want BindingSuccess", i, msg.Type)
+			}
+			if msg.TransactionID != wantTx[i] {
+				t.Errorf("reply #%d txID = %x, want %x", i, msg.TransactionID, wantTx[i])
+			}
+		}
+	})
+
+	t.Run("non-STUN flood consumes tokens before Decode", func(t *testing.T) {
+		reqDropped, _ := makeBindingReq(10)
+		reqAfterRefill, txAfterRefill := makeBindingReq(11)
+
+		now := t0
+		pc := &scriptedPacketConn{
+			now: &now,
+			packets: []scriptedDatagram{
+				{data: []byte("not stun"), from: peer, at: t0},
+				{data: []byte{0x00, 0x01, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, from: peer, at: t0},
+				{data: []byte{0x00}, from: peer, at: t0},
+				{data: reqDropped, from: peer, at: t0}, // starved by flood
+				{data: reqAfterRefill, from: peer, at: t0.Add(100 * time.Millisecond)},
+			},
+		}
+
+		cfg := serveConfig{
+			rate:  10,
+			burst: 3,
+			now:   func() time.Time { return now },
+		}
+		if err := serve(t.Context(), pc, cfg); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+
+		if len(pc.writes) != 1 {
+			t.Fatalf("WriteTo count = %d, want 1 (only request after refill)", len(pc.writes))
+		}
+		msg, err := Decode(pc.writes[0].data)
+		if err != nil {
+			t.Fatalf("reply decode: %v", err)
+		}
+		if msg.TransactionID != txAfterRefill {
+			t.Errorf("reply txID = %x, want %x", msg.TransactionID, txAfterRefill)
+		}
+	})
+}
