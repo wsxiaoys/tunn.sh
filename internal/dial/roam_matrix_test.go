@@ -89,6 +89,12 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
 	r.snapshotFn = snapshotFn
+	// Seed the baseline fingerprint synchronously before starting
+	// probeOnNetworkChange: subscribed closes inside Subscribe before initFP
+	// runs, so without this the test can mutate fp to "net-1" first, causing
+	// initFP to seed "net-1", classify the first roam as same-FP, and leave
+	// directDegradeHold uncleared.
+	r.pathCtrl.initFP(r.snapshotFP())
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		select {
 		case probeRan <- struct{}{}:
