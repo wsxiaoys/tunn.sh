@@ -71,6 +71,9 @@ final class TerminalOverlayDisconnected extends TerminalOverlayState {
 TerminalOverlayState resolveTerminalOverlayState(
   TerminalSessionController session,
 ) {
+  if (session.lastTabClosed) {
+    return const TerminalOverlayLive();
+  }
   final status = session.status;
   if (status == TerminalConnectionStatus.disconnected ||
       status == TerminalConnectionStatus.failed ||

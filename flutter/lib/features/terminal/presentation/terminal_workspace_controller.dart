@@ -186,18 +186,33 @@ class TerminalWorkspaceController extends ChangeNotifier {
     final existingIndex = _sessions.indexWhere(
       (session) => session.host.id == host.id,
     );
+    TerminalSessionController? removedExisting;
     if (existingIndex != -1) {
       final existing = _sessions[existingIndex];
-      if (snapshotAgents != null || resolvedAgents.isNotEmpty) {
-        existing.updateSnapshotAgents(resolvedAgents);
+      if (existing.lastTabClosed) {
+        removedExisting = existing;
+        existing.notifyBlur();
+        _sessions.removeAt(existingIndex);
+        if (_sessions.isEmpty) {
+          _activeIndex = 0;
+        } else if (_activeIndex >= _sessions.length) {
+          _activeIndex = _sessions.length - 1;
+        } else if (existingIndex < _activeIndex) {
+          _activeIndex -= 1;
+        }
+        unawaited(_closeDetached(existing));
+      } else {
+        if (snapshotAgents != null || resolvedAgents.isNotEmpty) {
+          existing.updateSnapshotAgents(resolvedAgents);
+        }
+        _activeIndex = existingIndex;
+        if (previous != null && !identical(previous, existing)) {
+          previous.notifyBlur();
+        }
+        existing.notifyFocus();
+        notifyListeners();
+        return existing;
       }
-      _activeIndex = existingIndex;
-      if (previous != null && !identical(previous, existing)) {
-        previous.notifyBlur();
-      }
-      existing.notifyFocus();
-      notifyListeners();
-      return existing;
     }
 
     final session = TerminalSessionController(
@@ -215,7 +230,9 @@ class TerminalWorkspaceController extends ChangeNotifier {
     session.addListener(notifyListeners);
     _sessions.add(session);
     _activeIndex = _sessions.length - 1;
-    previous?.notifyBlur();
+    if (previous != null && !identical(previous, removedExisting)) {
+      previous.notifyBlur();
+    }
     session.notifyFocus();
     notifyListeners();
     return session;

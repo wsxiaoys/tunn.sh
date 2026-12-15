@@ -183,6 +183,7 @@ class _TerminalPageState extends State<TerminalPage>
   MaterialPageRoute<bool>? _devPreviewRoute;
   bool _minimizingDevPreview = false;
   bool _sendingDevPreviewComments = false;
+  bool _exitingForLastTabClosed = false;
   late final TerminalInlineCommentsController _tuiCommentsController =
       TerminalInlineCommentsController(summaryController: _composeController);
 
@@ -441,6 +442,7 @@ class _TerminalPageState extends State<TerminalPage>
   void _syncWorkspace({bool notifyComments = true}) {
     final active = widget.workspace.activeSession;
     if (active == null) {
+      _exitingForLastTabClosed = false;
       _allowInputLineWhileBlocked = false;
       _blockedScopeKey = null;
       _dismissedWhileBlockedScopeKey = null;
@@ -450,6 +452,17 @@ class _TerminalPageState extends State<TerminalPage>
       _draftBinder.clearActiveScope();
       return;
     }
+    if (active.lastTabClosed) {
+      if (!_exitingForLastTabClosed && mounted) {
+        final route = ModalRoute.of(context);
+        if (route == null || route.isActive) {
+          _exitingForLastTabClosed = true;
+          _exitForLastTabClosed(active, route);
+        }
+      }
+      return;
+    }
+    _exitingForLastTabClosed = false;
     final cwd = active.cwd;
     if (cwd != null && cwd.startsWith('/')) {
       final folderKey = '${active.host.id}:$cwd';
@@ -555,6 +568,31 @@ class _TerminalPageState extends State<TerminalPage>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusTerminalIfDirect();
     });
+  }
+
+  void _exitForLastTabClosed(
+    TerminalSessionController session,
+    ModalRoute<dynamic>? terminalRoute,
+  ) {
+    _dismissKeyboard();
+    final navigator = Navigator.of(context);
+    if (terminalRoute != null && !terminalRoute.isCurrent) {
+      navigator.popUntil((candidate) => identical(candidate, terminalRoute));
+    }
+    if (navigator.canPop()) {
+      navigator.pop();
+      if (terminalRoute != null) {
+        unawaited(
+          terminalRoute.completed.whenComplete(() {
+            unawaited(widget.workspace.close(session));
+          }),
+        );
+      } else {
+        unawaited(widget.workspace.close(session));
+      }
+    } else {
+      unawaited(widget.workspace.close(session));
+    }
   }
 
   /// The header's input-line toggle: shows the Input line when it is hidden,
@@ -852,7 +890,10 @@ class _TerminalPageState extends State<TerminalPage>
                                 onTapTerminal: () {
                                   _tapResolutionGeneration += 1;
                                   activeSession.notifyFocus(force: true);
-                                  if (!widget.workspace.floatingWindows.tucked &&
+                                  if (!widget
+                                          .workspace
+                                          .floatingWindows
+                                          .tucked &&
                                       widget.workspace.floatingWindows
                                           .hasItemsForNode(
                                             activeSession.host.id,

@@ -26,12 +26,15 @@ class TerminalTabActionRunner {
   List<TerminalTab>? _preOptimisticTabs;
   final List<String> _optimisticClosedTabIds = <String>[];
   String? _tabActionFailure;
+  bool _closingLastTab = false;
 
   int get mutationEpoch => _tabMutationEpoch;
 
   int get inFlightCount => _inFlightTabActions;
 
   String? get tabActionFailure => _tabActionFailure;
+
+  bool get isClosingLastTab => _closingLastTab;
 
   void clearFailure({required bool notify}) {
     if (_tabActionFailure == null) {
@@ -46,6 +49,7 @@ class TerminalTabActionRunner {
   void resetMutations() {
     _tabMutationEpoch += 1;
     _inFlightTabActions = 0;
+    _closingLastTab = false;
     _hasOptimisticTabOverride = false;
     _optimisticStartedOnSnapshot = false;
     _preOptimisticTabs = null;
@@ -107,6 +111,7 @@ class TerminalTabActionRunner {
     }
     final expectedBlocked = _deps.tabs.getExpectedBlockedTabId();
     if (expectedBlocked != null && expectedBlocked != id) {
+      _closingLastTab = false;
       _deps.tabs.setExpectedBlockedTabId(null);
     }
     final alreadyActive =
@@ -144,11 +149,7 @@ class TerminalTabActionRunner {
     );
   }
 
-  Future<bool> newTab({
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
+  Future<bool> newTab({String? cwd, String? harness, String? prompt}) async {
     if (!_deps.session.isConnected()) {
       _emitTabAction(TerminalTabAction.newTab, ok: false);
       return false;
@@ -158,6 +159,7 @@ class TerminalTabActionRunner {
       _emitTabAction(TerminalTabAction.newTab, ok: false);
       return false;
     }
+    _closingLastTab = false;
     _deps.tabs.setExpectedBlockedTabId(null);
     _deps.cwdTracker.capturePreOptimisticCwd();
     _deps.cwdTracker.applyOptimisticNewTabCwd(cwd);
@@ -214,6 +216,9 @@ class TerminalTabActionRunner {
     if (index >= 0) {
       _optimisticClosedTabIds.add(id);
       final result = buildOptimisticCloseTabList(mutableTabs, index);
+      if (result.remaining.isEmpty) {
+        _closingLastTab = true;
+      }
       if (result.closedWasActive) {
         _deps.cwdTracker.clearPreserveOptimisticCwdOnEmpty();
         final nextActive = result.nextActive;
@@ -299,6 +304,7 @@ class TerminalTabActionRunner {
     final last = _inFlightTabActions == 0;
     if (state == null) {
       if (last) {
+        _closingLastTab = false;
         if ((action == TerminalTabAction.select ||
                 action == TerminalTabAction.newTab) &&
             _deps.switchTracker.switchingTabId == id) {
@@ -340,7 +346,10 @@ class TerminalTabActionRunner {
       _emitTabAction(action, id: wireId, ok: false);
       return false;
     }
+    var wasClosingLastTab = false;
     if (last) {
+      wasClosingLastTab = _closingLastTab;
+      _closingLastTab = false;
       _hasOptimisticTabOverride = false;
       _optimisticStartedOnSnapshot = false;
       _preOptimisticTabs = null;
@@ -386,6 +395,9 @@ class TerminalTabActionRunner {
       _deps.hooks.onNotifyStatus();
     }
     _emitTabAction(action, id: wireId, ok: true);
+    if (wasClosingLastTab && state.tabs.isEmpty) {
+      _deps.hooks.onLastTabClosed?.call();
+    }
     return true;
   }
 
