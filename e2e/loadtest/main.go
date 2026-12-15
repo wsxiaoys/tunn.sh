@@ -379,7 +379,7 @@ func (h *harness) startEdge() error {
 		"--addr", h.addr,
 		"--key", h.hostKeyPath,
 		"--public", h.addr,
-		"--session-rate", "0", // measure the relay, not the per-session policy
+		"--node-rate", "0", // measure the relay, not the per-node rate limit
 	)
 	cmd.Env = append(os.Environ(), "TUNN_REDIS_URL=redis://"+h.mr.Addr())
 	cmd.Stdout, cmd.Stderr = f, f

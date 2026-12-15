@@ -3,10 +3,13 @@ package mesh
 import (
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/proto"
 )
 
 // yamuxStreamPair is one yamux stream over an in-memory pipe: near is the
@@ -46,7 +49,7 @@ func yamuxStreamPair(t *testing.T) (near, far *yamux.Stream) {
 func TestShapeOffReturnsStream(t *testing.T) {
 	t.Parallel()
 	near, _ := yamuxStreamPair(t)
-	if got := shape(near, 0, DefaultSessionBurst); got != io.ReadWriteCloser(near) {
+	if got := shape(near, 0, DefaultNodeBurst); got != io.ReadWriteCloser(near) {
 		t.Fatalf("shape at rate 0 = %T; want the stream itself", got)
 	}
 }
@@ -121,5 +124,131 @@ func TestShapedStreamAbortEndsWaits(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatalf("%s still waiting %s after abort", name, time.Since(start))
 		}
+	}
+}
+
+func TestIsDataStream(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{proto.StreamSSH, proto.StreamSSHResume} {
+		if !isDataStream(kind) {
+			t.Errorf("isDataStream(%q) = false; want true", kind)
+		}
+	}
+	for _, kind := range []string{proto.StreamPunch, proto.StreamRelay, proto.StreamDiag, "", "other"} {
+		if isDataStream(kind) {
+			t.Errorf("isDataStream(%q) = true; want false", kind)
+		}
+	}
+}
+
+// Data streams on the same Node share one token bucket: spending the burst on
+// one stream leaves the next stream with no fresh burst, and concurrent streams
+// share the aggregate rate.
+func TestNodeSharedLimiterBurstAndRate(t *testing.T) {
+	t.Parallel()
+	const bytesPerSec, burst = 100_000, 20_000
+	var n Node // direct struct construction: limiter initializes lazily
+
+	near1, far1 := yamuxStreamPair(t)
+	go io.Copy(io.Discard, far1)
+	lim, slice := n.limiter(bytesPerSec, burst)
+	s1 := shapeWithLimiter(near1, lim, slice)
+
+	// Stream 1 spends the entire burst immediately.
+	start := time.Now()
+	if _, err := s1.Write(make([]byte, burst)); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 100*time.Millisecond {
+		t.Fatalf("initial burst took %s; want no wait", d)
+	}
+	abort(s1)
+
+	// Opening a second stream immediately after cannot harvest a fresh burst.
+	near2, far2 := yamuxStreamPair(t)
+	go io.Copy(io.Discard, far2)
+	lim2, slice2 := n.limiter(bytesPerSec, burst)
+	if lim2 != lim {
+		t.Fatal("Node.limiter returned a different *rate.Limiter on second call")
+	}
+	s2 := shapeWithLimiter(near2, lim2, slice2)
+	start = time.Now()
+	if _, err := s2.Write(make([]byte, burst)); err != nil {
+		t.Fatal(err)
+	}
+	d := time.Since(start)
+	if d < 150*time.Millisecond || d > 500*time.Millisecond {
+		t.Fatalf("second stream burst-sized write took %s; want ≈ 200ms (no fresh burst)", d)
+	}
+
+	// Two concurrent streams sharing the depleted bucket share the aggregate rate:
+	// 15 KB each = 30 KB total at 100 KB/s ≈ 300ms.
+	near3, far3 := yamuxStreamPair(t)
+	go io.Copy(io.Discard, far3)
+	s3 := shapeWithLimiter(near3, lim, slice)
+	start = time.Now()
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() { defer wg.Done(); _, errs[0] = s2.Write(make([]byte, 15_000)) }()
+	go func() { defer wg.Done(); _, errs[1] = s3.Write(make([]byte, 15_000)) }()
+	wg.Wait()
+	d = time.Since(start)
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent stream %d write: %v", i, err)
+		}
+	}
+	if d < 250*time.Millisecond || d > 650*time.Millisecond {
+		t.Fatalf("two concurrent 15 KB writes took %s; want ≈ 300ms aggregate", d)
+	}
+}
+
+// Aborting one stream sharing a Node's limiter cancels only its own WaitN and
+// does not disturb another stream sharing the same limiter.
+func TestSharedLimiterAbortIsolatesStreams(t *testing.T) {
+	t.Parallel()
+	const bytesPerSec, burst = 100_000, 10_000
+	var n Node
+	lim, slice := n.limiter(bytesPerSec, burst)
+
+	near1, far1 := yamuxStreamPair(t)
+	near2, far2 := yamuxStreamPair(t)
+	go io.Copy(io.Discard, far1)
+	go io.Copy(io.Discard, far2)
+
+	s1 := shapeWithLimiter(near1, lim, slice)
+	s2 := shapeWithLimiter(near2, lim, slice)
+
+	// Drain the burst so both streams must wait on the shared limiter.
+	if _, err := s1.Write(make([]byte, burst)); err != nil {
+		t.Fatal(err)
+	}
+
+	err1 := make(chan error, 1)
+	err2 := make(chan error, 1)
+	go func() { _, err := s1.Write(make([]byte, 200_000)); err1 <- err }() // 2s
+	go func() { _, err := s2.Write(make([]byte, 20_000)); err2 <- err }()  // 200ms
+
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	abort(s1)
+
+	select {
+	case err := <-err1:
+		if err == nil {
+			t.Fatal("aborted stream 1 finished without error")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("aborted stream 1 still blocked after %s", time.Since(start))
+	}
+
+	select {
+	case err := <-err2:
+		if err != nil {
+			t.Fatalf("sibling stream 2 failed after stream 1 abort: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sibling stream 2 timed out after stream 1 abort")
 	}
 }

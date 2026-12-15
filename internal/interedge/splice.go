@@ -25,11 +25,12 @@ type Open struct {
 
 // Results B answers to an Open.
 const (
-	ResultOK          = "ok"          // the node stream is open; raw bytes follow both ways
-	ResultOffline     = "offline"     // B does not hold the node (a stale lease)
-	ResultUnsupported = "unsupported" // the node does not serve the kind
-	ResultDenied      = "denied"      // B's store does not allow the caller on the node
-	ResultUnavailable = "unavailable" // B could not read its store: no answer about the caller
+	ResultOK             = "ok"               // the node stream is open; raw bytes follow both ways
+	ResultOffline        = "offline"          // B does not hold the node (a stale lease)
+	ResultUnsupported    = "unsupported"      // the node does not serve the kind
+	ResultDenied         = "denied"           // B's store does not allow the caller on the node
+	ResultUnavailable    = "unavailable"      // B could not read its store: no answer about the caller
+	ResultTooManyStreams = "too-many-streams" // the node is at its concurrent data stream limit
 )
 
 // OpenTimeout bounds the open exchange: reading the Open line on B, and
@@ -73,7 +74,7 @@ func ReadResult(r io.Reader) (string, error) {
 		return "", err
 	}
 	switch s := string(line); s {
-	case ResultOK, ResultOffline, ResultUnsupported, ResultDenied, ResultUnavailable:
+	case ResultOK, ResultOffline, ResultUnsupported, ResultDenied, ResultUnavailable, ResultTooManyStreams:
 		return s, nil
 	default:
 		return "", fmt.Errorf("splice: unknown result %q", s)

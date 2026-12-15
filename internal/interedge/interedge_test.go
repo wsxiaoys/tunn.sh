@@ -440,3 +440,29 @@ func TestListenerCloseRefusesInFlightDial(t *testing.T) {
 	_ = cli.Close() // end the session; serveConn's accept loop returns
 	<-done
 }
+
+// WriteResult and ReadResult round-trip every defined Result* constant,
+// including ResultTooManyStreams, and reject unknown values.
+func TestSpliceResultRoundTrip(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{
+		ResultOK,
+		ResultOffline,
+		ResultUnsupported,
+		ResultDenied,
+		ResultUnavailable,
+		ResultTooManyStreams,
+	} {
+		var buf strings.Builder
+		if err := WriteResult(&buf, want); err != nil {
+			t.Fatalf("WriteResult(%q): %v", want, err)
+		}
+		got, err := ReadResult(strings.NewReader(buf.String()))
+		if err != nil || got != want {
+			t.Fatalf("ReadResult(%q) = %q, %v; want %q, nil", want, got, err, want)
+		}
+	}
+	if _, err := ReadResult(strings.NewReader("bogus\n")); err == nil {
+		t.Fatal("ReadResult(bogus) = nil; want error")
+	}
+}

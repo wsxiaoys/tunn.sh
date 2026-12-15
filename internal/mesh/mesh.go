@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/netwin"
@@ -34,16 +35,17 @@ import (
 
 // Errors returned when resolving targets.
 var (
-	ErrDenied       = errors.New(proto.ErrDenied)
-	ErrRestricted   = fmt.Errorf("%w: node is restricted", ErrDenied)
-	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>, or ssh <name>.tunn; install the ssh config block once with `ssh tunn.sh install | sh`")
-	ErrUnknownNode  = errors.New("unknown node")
-	ErrOffline      = errors.New("node is offline")
-	ErrNotNodeKey   = errors.New("this key is not authorized as a node")
-	ErrNoLongerNode = errors.New("this key is no longer a node")
-	ErrRoomClosed   = errors.New("room closed")
-	ErrMemberRevoke = errors.New("key revoked")
-	ErrUnsupported  = errors.New("unsupported")
+	ErrDenied         = errors.New(proto.ErrDenied)
+	ErrRestricted     = fmt.Errorf("%w: node is restricted", ErrDenied)
+	ErrBadTarget      = errors.New("unknown target: use ssh -J tunn.sh <name>, or ssh <name>.tunn; install the ssh config block once with `ssh tunn.sh install | sh`")
+	ErrUnknownNode    = errors.New("unknown node")
+	ErrOffline        = errors.New("node is offline")
+	ErrNotNodeKey     = errors.New("this key is not authorized as a node")
+	ErrNoLongerNode   = errors.New("this key is no longer a node")
+	ErrRoomClosed     = errors.New("room closed")
+	ErrMemberRevoke   = errors.New("key revoked")
+	ErrUnsupported    = errors.New("unsupported")
+	ErrTooManyStreams = errors.New("node has too many concurrent streams")
 )
 
 // unreadable logs a failed store read and returns store.ErrUnavailable, the
@@ -83,9 +85,14 @@ type Node struct {
 	sess *yamux.Session
 	ctrl *proto.Conn
 
-	bytesIn  atomic.Int64 // caller → node
-	bytesOut atomic.Int64 // node → caller
-	streams  atomic.Int64 // live relayed connections
+	bytesIn     atomic.Int64 // caller → node
+	bytesOut    atomic.Int64 // node → caller
+	streams     atomic.Int64 // live relayed connections
+	dataStreams atomic.Int64 // live data streams (StreamSSH / StreamSSHResume)
+
+	limOnce  sync.Once
+	lim      *rate.Limiter // shared per-node rate limiter for data streams
+	limSlice int           // max bytes covered by one WaitN on lim
 }
 
 // NodeInfo is a read-only snapshot of a Node.
@@ -166,10 +173,11 @@ type Mesh struct {
 	// env is unset).
 	Push *push.Sender
 
-	// SessionRate caps each session's node stream, both directions sharing
-	// one token bucket, in bytes per second once SessionBurst bytes are
-	// spent; 0 = no limit.
-	SessionRate, SessionBurst int
+	// NodeRate caps each node's relayed data streams (StreamSSH and
+	// StreamSSHResume), all sharing one token bucket on the node (both
+	// directions together), in bytes per second once NodeBurst bytes are
+	// spent; 0 = no limit. Signaling and diagnostic streams are never shaped.
+	NodeRate, NodeBurst int
 
 	nodes  nodeDirectory // online node tunnels
 	events eventBus      // change fanout (for UIs)
