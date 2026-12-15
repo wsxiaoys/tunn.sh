@@ -671,6 +671,22 @@ EOF
 # nothing on disk, so it leaves the file alone.
 [ "$dry_run" = 1 ] || rm -f "$generated_signing"
 
+resolve_target_profile() {
+	rtp_label=$1
+	rtp_bundle=$2
+	rtp_profile_name=$3
+	rtp_profile_uuid=$4
+	rtp_uuid_var=$5
+	if [ -n "$rtp_label" ]; then
+		echo "release-ios: signing: manual $rtp_label (profile '$rtp_profile_name' for '$rtp_bundle')"
+	fi
+	if [ -n "$rtp_profile_uuid" ]; then
+		use_installed_profile "$rtp_profile_name" "$rtp_profile_uuid" "$rtp_uuid_var"
+	else
+		install_profile "$rtp_profile_name" "$rtp_bundle" "$rtp_profile_uuid" "$rtp_uuid_var"
+	fi
+}
+
 if [ -n "$profile_name" ]; then
 	echo "release-ios: signing: manual (profile '$profile_name')"
 	bundle=$(read_bundle_id)
@@ -678,40 +694,21 @@ if [ -n "$profile_name" ]; then
 		echo "release-ios: could not read TUNN_BUNDLE_ID (bundle id) from $xcconfig/SigningDefaults.xcconfig" >&2
 		exit 1
 	fi
-	if [ -n "$profile_uuid" ]; then
-		use_installed_profile "$profile_name" "$profile_uuid" "TUNN_IOS_PROFILE_UUID"
-	else
-		install_profile "$profile_name" "$bundle" "$profile_uuid" "TUNN_IOS_PROFILE_UUID"
-	fi
+	resolve_target_profile "" "$bundle" "$profile_name" "$profile_uuid" "TUNN_IOS_PROFILE_UUID"
 	nse_bundle=
 	if [ -n "$nse_profile_name" ]; then
 		nse_bundle="${bundle}.NotificationService"
-		echo "release-ios: signing: manual NSE (profile '$nse_profile_name' for '$nse_bundle')"
-		if [ -n "$nse_profile_uuid" ]; then
-			use_installed_profile "$nse_profile_name" "$nse_profile_uuid" "TUNN_IOS_NSE_PROFILE_UUID"
-		else
-			install_profile "$nse_profile_name" "$nse_bundle" "$nse_profile_uuid" "TUNN_IOS_NSE_PROFILE_UUID"
-		fi
+		resolve_target_profile "NSE" "$nse_bundle" "$nse_profile_name" "$nse_profile_uuid" "TUNN_IOS_NSE_PROFILE_UUID"
 	fi
 	la_bundle=
 	if [ -n "$la_profile_name" ]; then
 		la_bundle="${bundle}.LiveActivity"
-		echo "release-ios: signing: manual LiveActivity (profile '$la_profile_name' for '$la_bundle')"
-		if [ -n "$la_profile_uuid" ]; then
-			use_installed_profile "$la_profile_name" "$la_profile_uuid" "TUNN_IOS_LA_PROFILE_UUID"
-		else
-			install_profile "$la_profile_name" "$la_bundle" "$la_profile_uuid" "TUNN_IOS_LA_PROFILE_UUID"
-		fi
+		resolve_target_profile "LiveActivity" "$la_bundle" "$la_profile_name" "$la_profile_uuid" "TUNN_IOS_LA_PROFILE_UUID"
 	fi
 	se_bundle=
 	if [ -n "$se_profile_name" ]; then
 		se_bundle="${bundle}.ShareExtension"
-		echo "release-ios: signing: manual ShareExtension (profile '$se_profile_name' for '$se_bundle')"
-		if [ -n "$se_profile_uuid" ]; then
-			use_installed_profile "$se_profile_name" "$se_profile_uuid" "TUNN_IOS_SE_PROFILE_UUID"
-		else
-			install_profile "$se_profile_name" "$se_bundle" "$se_profile_uuid" "TUNN_IOS_SE_PROFILE_UUID"
-		fi
+		resolve_target_profile "ShareExtension" "$se_bundle" "$se_profile_name" "$se_profile_uuid" "TUNN_IOS_SE_PROFILE_UUID"
 	fi
 	plist=$flutter_dir/build/ios/ExportOptions.manual.plist
 	write_manual_plist "$plist" "$bundle" "$profile_name" "$nse_bundle" "$nse_profile_name" "$la_bundle" "$la_profile_name" "$se_bundle" "$se_profile_name"

@@ -16,11 +16,16 @@ SIGN_CLIENTS ?=
 # no-ops, exiting 0, when CODESIGN_P12 is unset, so a build without the
 # certificate stays green.
 #
-# The TUNN_ASC_* / TUNN_IOS_* / DRY_RUN variables pass through to
-# scripts/release-ios.sh the same way: the App Store Connect key is only ever a
-# *path* (TUNN_ASC_KEY_FILE), and the script no-ops, exiting 0, when it is
-# unset.
-export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID TUNN_IOS_SE_PROFILE_NAME TUNN_IOS_SE_PROFILE_UUID DRY_RUN
+# The TUNN_ASC_* / TUNN_IOS_* / TUNN_PLAY_* / DRY_RUN variables pass through to
+# scripts/release-ios.sh and scripts/play-upload.sh the same way: keys are only
+# ever *paths* (TUNN_ASC_KEY_FILE, TUNN_PLAY_SA_FILE), and the scripts no-op,
+# exiting 0, when unset.
+export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE
+export TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER
+export TUNN_IOS_UPLOADER TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID
+export TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID TUNN_IOS_SE_PROFILE_NAME TUNN_IOS_SE_PROFILE_UUID
+export TUNN_PLAY_SA_FILE TUNN_PLAY_BUNDLE TUNN_PLAY_PACKAGE TUNN_PLAY_TRACK TUNN_PLAY_STATUS TUNN_PLAY_RELEASE_NOTES TUNN_PLAY_TIMEOUT TUNN_PLAY_API_BASE TUNN_PLAY_UPLOAD_BASE TUNN_PLAY_TOKEN_URL
+export DRY_RUN
 
 .DEFAULT_GOAL := help
 
@@ -82,15 +87,15 @@ test:
 ffi-exports:
 	$(GO) generate ./cmd/libtunn
 
+PIGEON_INPUTS := $(sort $(wildcard flutter/pigeons/*.dart))
+
 ## pigeon: regenerate all Pigeon platform bridges from flutter/pigeons/
 .PHONY: pigeon
 pigeon:
-	cd flutter && $(DART) run pigeon --input pigeons/browser_bridge.dart
-	cd flutter && $(DART) run pigeon --input pigeons/push_bridge.dart
-	cd flutter && $(DART) run pigeon --input pigeons/external_url_bridge.dart
-	cd flutter && $(DART) run pigeon --input pigeons/feedback_bridge.dart
-	cd flutter && $(DART) run pigeon --input pigeons/network_bridge.dart
-	cd flutter && $(DART) run pigeon --input pigeons/share_bridge.dart
+	@set -e; for f in $(patsubst flutter/%,%,$(PIGEON_INPUTS)); do \
+		echo "cd flutter && $(DART) run pigeon --input $$f"; \
+		(cd flutter && $(DART) run pigeon --input "$$f"); \
+	done
 
 ## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS; override GOARCH=...)
 .PHONY: dial-lib

@@ -64,6 +64,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # Full history is required because the default versionCode is
+      # `git rev-list --count HEAD`.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       # A Play upload must be a commit CI already proved. Same rule as
       # ios-testflight: master needs a green release run, any other ref may be
       # released off a green build run (release.yml only ever runs off master,
@@ -71,30 +77,7 @@ jobs:
       - name: require a proven commit (master - green release, other refs - green build)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          green() {
-            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count'
-          }
-          build=$(green build.yml)
-          release=$(green release.yml)
-          echo "green runs for $GITHUB_SHA on $GITHUB_REF_NAME: build=$build release=$release"
-          ok=1
-          if [ "$GITHUB_REF_NAME" = "master" ]; then
-            [ "$release" -gt 0 ] || ok=0
-          else
-            { [ "$build" -gt 0 ] || [ "$release" -gt 0 ]; } || ok=0
-          fi
-          if [ "$ok" -eq 0 ]; then
-            echo "::error::no successful build or release run proves $GITHUB_SHA on $GITHUB_REF_NAME"
-            exit 1
-          fi
-
-      # Full history is required because the default versionCode is
-      # `git rev-list --count HEAD`.
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
+        run: scripts/require-proven-commit.sh
 
       - uses: actions/setup-go@v7
         with:
