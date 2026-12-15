@@ -1,0 +1,523 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/selfupdate"
+)
+
+// defaultQuietWindow is how long an inner SSH session may go silent before it
+// stops blocking a deferred self-upgrade.
+const defaultQuietWindow = 2 * time.Minute
+
+// defaultQuietCheck is how often an armed-but-deferred upgrade re-checks
+// whether the node has gone quiet. A node that keeps a session open forever
+// produces no teardown event, so without this a build armed while busy would
+// never be re-examined once the session falls silent.
+const defaultQuietCheck = 30 * time.Second
+
+// idle reports whether the node is quiet: no inner SSH connection is actively
+// in use and no resumable session is. A session is busy only while it has a
+// live transport and has carried traffic within quietWindow; a session with no
+// transport (a detached resumable session) or one that has been silent for the
+// whole window is not busy. Self-upgrade re-execs only when idle, so a session
+// is never replaced mid-keystroke.
+func (s *innerServer) idle() bool {
+	n, _ := s.busySessions()
+	return n == 0
+}
+
+// busySessions reports how many sessions currently block a deferred
+// self-upgrade, plus the most recent time any of them carried traffic (zero
+// when none).
+func (s *innerServer) busySessions() (int, time.Time) {
+	now := time.Now()
+	q := s.activeQuietWindow()
+	n := 0
+	var last time.Time
+	s.mu.RLock()
+	for _, ac := range s.connActive {
+		if ac.resumed {
+			continue // a resumed conn is counted through the resume manager
+		}
+		if t := ac.lastActive(); now.Sub(t) < q {
+			n++
+			if t.After(last) {
+				last = t
+			}
+		}
+	}
+	s.mu.RUnlock()
+	if s.resume != nil {
+		if c, t := s.resume.BusySessions(q); c > 0 {
+			n += c
+			if t.After(last) {
+				last = t
+			}
+		}
+	}
+	return n, last
+}
+
+// activeQuietWindow returns the effective quiet window, defaulting when unset.
+func (s *innerServer) activeQuietWindow() time.Duration {
+	if s.quietWindow > 0 {
+		return s.quietWindow
+	}
+	return defaultQuietWindow
+}
+
+// mostRecentActivity returns the most recent inbound-byte time across every
+// tracked inner connection, or the zero time when none.
+func (s *innerServer) mostRecentActivity() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var last time.Time
+	for _, ac := range s.connActive {
+		if t := ac.lastActive(); t.After(last) {
+			last = t
+		}
+	}
+	return last
+}
+
+// quietFor renders how long the node has been quiet (since the most recent
+// activity), for the upgrade log.
+func (s *innerServer) quietFor() string {
+	last := s.mostRecentActivity()
+	if last.IsZero() {
+		return "0s"
+	}
+	d := time.Since(last)
+	if d < 0 {
+		d = 0
+	}
+	return roundDur(d)
+}
+
+// quietIn renders how long until a busy session falls quiet, for the deferred log.
+func (s *innerServer) quietIn(last time.Time) string {
+	d := s.activeQuietWindow() - time.Since(last)
+	if d < 0 {
+		d = 0
+	}
+	return roundDur(d)
+}
+
+// roundDur renders a duration at a readable precision.
+func roundDur(d time.Duration) string {
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	return d.Round(time.Second).String()
+}
+
+// startQuietWatch re-checks an armed-but-deferred upgrade every quietCheck
+// until the build clears, the daemon ctx cancels, or the process re-execs. A
+// node that keeps a session open forever produces no teardown event, so this is
+// what lets an armed build fire once the session finally falls silent.
+func (s *innerServer) startQuietWatch() {
+	ctx := s.upgradeCtx()
+	if ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	interval := s.quietCheck
+	if s.quietWatch || interval <= 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.quietWatch = true
+	s.mu.Unlock()
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				s.mu.Lock()
+				s.quietWatch = false
+				s.mu.Unlock()
+				return
+			case <-t.C:
+				s.mu.Lock()
+				if ctx.Err() != nil || s.pendingBuild == "" {
+					s.quietWatch = false
+					s.mu.Unlock()
+					return
+				}
+				s.mu.Unlock()
+				s.upgradeIfIdle()
+			}
+		}
+	}()
+}
+
+// upgradeIfIdle installs a deferred upgrade once the node has gone idle. It is
+// called after every session teardown (untrackConn, a revoked key's close), so
+// a build the server advertised while the node was busy is installed
+// the moment the last session ends, instead of waiting for the next relay
+// reconnect (which may be weeks away).
+//
+// It never runs while s.mu is held: idle() takes s.mu itself, and the download
+// must not block a handshake or a session teardown. The upgrade runs in its own
+// goroutine and re-checks idle() after the download, before re-execing, so a
+// session that opened during the download is not replaced mid-flight — the
+// build stays armed and that session's own end retries it.
+func (s *innerServer) upgradeIfIdle() {
+	s.mu.Lock()
+	build, cfg := s.pendingBuild, s.pendingCfg
+	if build == "" || s.upgrading {
+		s.mu.Unlock()
+		return
+	}
+	s.upgrading = true
+	s.mu.Unlock()
+
+	if !s.idle() {
+		// still busy: leave the build armed; the quiet-watch ticker or the
+		// next teardown retries it.
+		s.mu.Lock()
+		s.upgrading = false
+		s.mu.Unlock()
+		return
+	}
+	s.logf("the server serves a newer client (%s…); upgrading (quiet for %s)", sumPrefix(build), s.quietFor())
+	go s.runUpgrade(cfg, build)
+}
+
+// upgradeCtx returns the daemon lifecycle context, or context.Background() in
+// bare unit tests where s.ctx is nil.
+func (s *innerServer) upgradeCtx() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+// runUpgrade downloads and installs build, then re-execs — unless a session
+// opened while the download was in flight, in which case the re-exec is skipped
+// and the build stays armed for the next teardown. A download that fails clears
+// the pending build and logs why: it is retried on the next connect or the next
+// advertised build, never in a spin loop.
+func (s *innerServer) runUpgrade(cfg Config, build string) {
+	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.upgrading = false
+	if errors.Is(err, errUpgradeAborted) {
+		return // the build stays armed: the new session's end retries the exec
+	}
+	if err != nil {
+		s.logf("upgrade: %v; will retry on the next connect", err)
+	}
+	s.pendingBuild, s.pendingCfg = "", Config{}
+}
+
+// defaultSelfBuild is the sha256 of the running tunn binary. The server puts
+// the sha256 of the client it serves in the welcome; when they differ this node
+// replaces itself. Read-only; tests override Config.hooks.selfBuild instead.
+var defaultSelfBuild = sync.OnceValue(func() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	sum, err := selfupdate.FileSHA256(exe)
+	if err != nil {
+		return ""
+	}
+	return sum
+})
+
+// eligible reports whether the running executable is the update-managed binary
+// at <cache>/tunn (the install path `connect` links to): the resolved executable
+// path equals it and the entry is not a symlink. A dev, test or package-managed
+// binary is therefore never clobbered. TUNN_SYNC=false (as `tunn _sync` uses)
+// disables self-upgrade entirely. Mirrors internal/dial.sync's eligibility
+// check so both ends agree on who may replace the cached client.
+func eligible(cfg Config) bool {
+	return selfupdate.Eligible(cfg.CacheDir, cfg.hooks.executable())
+}
+
+// upgradeAvailable reports whether this process should replace itself with the
+// client the server serves: only when we are the update-managed $cache/tunn
+// binary — so any official install (systemd, launchd, the detached fallback,
+// Docker CMD, --foreground) upgrades uniformly, while dev/test/package binaries
+// are left alone — only when the server names a different build, and never when
+// it names the build this node just left (isUpgradeLeft).
+func upgradeAvailable(cfg Config, build string) bool {
+	p, _ := prefs.Load(cfg.DataDir)
+	return p.AutoUpdate && build != "" && build != cfg.hooks.build() && eligible(cfg) && !isUpgradeLeft(cfg, build)
+}
+
+// upgradeLeftPath records the build this node last upgraded away from, so it
+// can refuse an advert that names it again. It lives in the state dir, not in
+// memory: the record has to outlive the exec it describes, because the new
+// process image has no memory of the build it just left.
+func upgradeLeftPath(state string) string { return filepath.Join(state, "upgrade.left") }
+
+// recordUpgradeLeft records build as the build this node is leaving. Best
+// effort: a failed write only costs the guard on the next connect, never the
+// upgrade itself.
+func recordUpgradeLeft(state, build string) {
+	if state == "" || build == "" {
+		return
+	}
+	tmp := upgradeLeftPath(state) + ".tmp"
+	if err := os.WriteFile(tmp, []byte(build+"\n"), 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, upgradeLeftPath(state))
+}
+
+// upgradeLeft returns the build this node last left, or "" when none is
+// recorded (a fresh install, or a state dir that was cleared).
+func upgradeLeft(state string) string {
+	if state == "" {
+		return ""
+	}
+	b, err := os.ReadFile(upgradeLeftPath(state))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// isUpgradeLeft reports whether build is the build this node just left. With
+// only shas and no version order, a fleet that advertises two builds at once —
+// a rolling deploy running under the node, or a node bouncing between edges on
+// different images — would otherwise make it re-exec on every connect, dropping
+// the relay and every live session each time. Refusing the build it just left
+// ends that ping-pong: the node settles on the newer build instead of following
+// the fleet back to the older one. A deliberate roll-back therefore needs an
+// explicit `connect` re-run (or clearing $state/upgrade.left); that is the cost
+// of not letting an advert drop the relay in a loop.
+func isUpgradeLeft(cfg Config, build string) bool {
+	return build != "" && build != cfg.hooks.build() && upgradeLeft(cfg.StateDir) == build
+}
+
+// upgradeOnWelcome acts on a welcome advertising a newer client build. When the
+// node is quiet (no session with a live transport that carried traffic within
+// quietWindow) it installs the build at once; when it is busy it arms the build
+// and starts the quiet-watch ticker (startQuietWatch) so upgradeIfIdle installs
+// it once every active session ends or falls quiet — without waiting for the
+// next relay disconnect, which may be weeks away.
+//
+// The build is armed BEFORE the busy check, so a session that opens between the
+// check and the re-exec still leaves it pending: the abort inside upgrade()
+// skips the re-exec rather than dropping a live session mid-flight, and starts
+// the quiet-watch ticker so the armed build is retried once the node is quiet.
+func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
+	s.mu.Lock()
+	s.pendingBuild, s.pendingCfg = build, cfg
+	if s.upgrading {
+		s.mu.Unlock()
+		return
+	}
+	s.upgrading = true
+	s.mu.Unlock()
+
+	if n, last := s.busySessions(); n > 0 {
+		s.mu.Lock()
+		s.upgrading = false
+		s.mu.Unlock()
+		s.logf("upgrade deferred: %d session(s) busy (quiet in %s)", n, s.quietIn(last))
+		// If the last session ended while s.upgrading was temporarily held,
+		// untrackConn's upgradeIfIdle skipped; re-check now. Then keep
+		// re-checking on a short ticker while the build stays armed.
+		s.upgradeIfIdle()
+		s.startQuietWatch()
+		return
+	}
+	s.logf("the server serves a newer client (%s…); upgrading (quiet for %s)", sumPrefix(build), s.quietFor())
+	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
+	s.mu.Lock()
+	s.upgrading = false
+	s.mu.Unlock()
+	if errors.Is(err, errUpgradeAborted) {
+		s.startQuietWatch()
+		return
+	}
+	if err != nil {
+		s.logf("upgrade: %v; will retry on the next connect", err)
+	}
+	// Reaching here means the exec did not replace this process: the build is
+	// still armed, so the next session teardown or connect retries it.
+}
+
+// children is the daemon's table of started-but-not-yet-reaped child processes.
+//
+// It exists for one reason: selfUpgrade re-execs this process image in place
+// (same pid). A child still running at that moment would lose the only
+// *exec.Cmd that could ever wait on it — the new image has no handle for it —
+// so when it exits it stays a zombie child of this pid for the rest of the
+// daemon's life. That is the `[ssh] <defunct>` the supervised node accumulates,
+// one per upgrade. reapChildren drains this table right before the exec.
+var children struct {
+	mu   sync.Mutex
+	list []*trackedChild
+}
+
+// trackedChild is a started child process whose Wait has not yet reaped it.
+// done is closed once it has been, releasing a reapChildren waiting on it.
+type trackedChild struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+// trackChild records a started cmd so reapChildren can reap it before a
+// self-upgrade re-exec. Every spawn site must pair it with untrackChild once it
+// has Wait()ed the child.
+func trackChild(cmd *exec.Cmd) {
+	tc := &trackedChild{cmd: cmd, done: make(chan struct{})}
+	children.mu.Lock()
+	children.list = append(children.list, tc)
+	children.mu.Unlock()
+}
+
+// untrackChild marks a tracked child reaped: it is removed from the table and
+// any reapChildren blocked on it is released. It is a no-op for an untracked
+// cmd, so a spawn site that may or may not wait (a cancelled web command) can
+// call it unconditionally.
+func untrackChild(cmd *exec.Cmd) {
+	children.mu.Lock()
+	for i, tc := range children.list {
+		if tc.cmd == cmd {
+			children.list = append(children.list[:i], children.list[i+1:]...)
+			children.mu.Unlock()
+			close(tc.done)
+			return
+		}
+	}
+	children.mu.Unlock()
+}
+
+// reapChildren kills every outstanding child and waits for its reaper, so none
+// of them survives the self-upgrade re-exec as an unreaped zombie of the new
+// image. Killing is the right call: the upgrade runs only when the node is idle
+// (innerServer.idle), so there is no live session to preserve, and a child that
+// outlived the exec would die of its closed descriptors anyway — it just would
+// never be waited on.
+func reapChildren(timeout time.Duration) {
+	children.mu.Lock()
+	live := append([]*trackedChild(nil), children.list...)
+	children.mu.Unlock()
+	for _, tc := range live {
+		if p := tc.cmd.Process; p != nil {
+			_ = p.Kill()
+		}
+		select {
+		case <-tc.done:
+		case <-time.After(timeout):
+		}
+	}
+}
+
+// errUpgradeAborted reports that an upgrade was cancelled after the download
+// because the node stopped being idle — a session opened while the download was
+// in flight — so the re-exec was skipped and the live session is not replaced
+// mid-flight. $cache/tunn has already been updated by then; only the running
+// process keeps its old image.
+var errUpgradeAborted = errors.New("upgrade aborted: node became busy")
+
+// selfUpgrade downloads the client the server serves, verifies and atomically
+// replaces $cache/tunn, then re-execs the new binary in place (same PID). Unlike
+// a service-manager restart, syscall.Exec works under systemd, launchd, a
+// detached Setsid launcher, and as container PID 1 alike. On success it never
+// returns; any return is a failure to replace, and the node keeps running on the
+// old build until its next connect.
+func selfUpgrade(cfg Config, build string) error {
+	return upgrade(context.Background(), cfg, build, nil)
+}
+
+// upgrade downloads the client the server serves, verifies and atomically
+// replaces $cache/tunn, then re-execs the new binary in place (same PID). It is
+// selfUpgrade with an optional abort check: when abort is non-nil and reports
+// true after the download and right before the re-exec, upgrade returns
+// errUpgradeAborted instead of replacing the process image, so a session that
+// opened during the download is not dropped. The download is not repeated — only
+// the re-exec is skipped.
+func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := cfg.hooks.download()(ctx, cfg, build); err != nil {
+		return err
+	}
+	if abort != nil && abort() {
+		return errUpgradeAborted
+	}
+	// Record the build being left before the exec: the new image cannot know
+	// it, and upgradeAvailable uses it to refuse a return to it.
+	recordUpgradeLeft(cfg.StateDir, cfg.hooks.build())
+	// Reap the daemon's children before replacing the image: none of them
+	// survives the exec (it closes their descriptors), and a child the new image
+	// has no *exec.Cmd for would stay an unreaped zombie of this pid forever.
+	cfg.hooks.reap()(5 * time.Second)
+	// Refresh the persisted launch contract from the same spec the installer
+	// writes, so the image that comes back is running the verb its own on-disk
+	// unit names. Best effort: the node must upgrade even when the unit cannot be
+	// rewritten.
+	bin := filepath.Join(cfg.CacheDir, "tunn")
+	spec := daemonSpec(cfg, bin)
+	refreshInstall(cfg, spec)
+	return cfg.hooks.exec()(bin, spec.Argv, os.Environ())
+}
+
+// replaceClientFile atomically renames src over dst, delegating to
+// selfupdate.ReplaceFileWith so tests can inject rename errors via hooks.
+func replaceClientFile(h *nodeHooks, src, dst string) error {
+	return selfupdate.ReplaceFileWith(src, dst, h.rename())
+}
+
+func downloadCommand(cfg Config) []string {
+	bin := "ssh"
+	if len(cfg.SSH) > 0 {
+		bin = cfg.SSH[0]
+	}
+	fallback := cfg.sshFallback || (cfg.hooks.ssh443Policy(cfg.DataDir) == "always" && ssh443Applies(cfg))
+	return append([]string{bin}, sshDialArgs(cfg, fallback,
+		[]string{"-o", "ConnectTimeout=10", "-o", "BatchMode=yes"},
+		[]string{"download", runtime.GOOS + "/" + runtime.GOARCH},
+	)...)
+}
+
+// downloadSelf fetches the client binary (over HTTPS when cfg.downloadURL is
+// set, else via `ssh <server> download <platform>`) into a unique temp file in
+// cfg.CacheDir, verifies its sha256 equals want, chmods it 0755, runs the
+// `tmp version` pre-flight check, and only then replaces <cache>/tunn. On any
+// failure it removes the temp file and leaves the existing binary untouched.
+func downloadSelf(ctx context.Context, cfg Config, want string) error {
+	dlCfg := selfupdate.DownloadConfig{
+		CacheDir:  cfg.CacheDir,
+		WantSHA:   want,
+		Preflight: cfg.hooks.preflight(),
+		Replace: func(src, dst string) error {
+			return replaceClientFile(cfg.hooks, src, dst)
+		},
+	}
+	if cfg.downloadURL != "" {
+		dlCfg.URL = cfg.downloadURL
+	} else {
+		dlCfg.Command = downloadCommand(cfg)
+	}
+	return selfupdate.Download(ctx, dlCfg)
+}
+
+// sumPrefix shortens a sha256 for a log line.
+func sumPrefix(sum string) string {
+	if len(sum) > 12 {
+		return sum[:12]
+	}
+	return sum
+}
