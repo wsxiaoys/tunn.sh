@@ -122,12 +122,8 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	// PunchPing before the relay's PunchResp; use it and skip the race.
 	if w := r.takeEarlyWinner(); w != nil {
 		r.dbg("resume: reattached over %s (early punch)", w.kind)
-		r.parkRoute(w)
-		r.setPathTier(tierForKind(w.kind))
+		r.pathCtrl.commitRedial(w, true, r.clockNow())
 		r.setActiveDirect(w)
-		if tierForKind(w.kind) == pathDirect {
-			r.clearDirectDegraded()
-		}
 		r.kickUpgrade()
 		r.guardEarly0RTT(ctx, w)
 		return newTransportConn(w.rw), nil
@@ -145,11 +141,8 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	// Record the path the reconnect landed on and wake the upgrade loop at
 	// once: a fall back to the relay (or peer-relay) re-arms the probe without
 	// waiting out the loop's current backoff, and landing on direct idles it.
-	r.setPathTier(tierForKind(w.kind))
+	r.pathCtrl.commitRedial(w, false, r.clockNow())
 	r.setActiveDirect(w)
-	if tierForKind(w.kind) == pathDirect {
-		r.clearDirectDegraded()
-	}
 	r.kickUpgrade()
 	return newTransportConn(w.rw), nil
 }
