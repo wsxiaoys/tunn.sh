@@ -7,10 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
@@ -21,27 +18,27 @@ import '../../support/terminal_doubles.dart';
 void main() {
   group('optimistic closeTab', () {
     test('removes the tab before the tab action is answered', () async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+      final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.closeTab('@2');
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
       expect(controller.activeTab?.id, '@1');
-      expect(session.pendingTabs, hasLength(1));
+      expect(session.pendingTabRequests, hasLength(1));
 
-      session.releaseTab();
+      session.releaseNextTabAction();
       expect(await done, isTrue);
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
     });
 
     test('closing the focused tab focuses its neighbour', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'zellij',
         tabs: _threeTabs(active: '@2'),
       );
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       unawaited(controller.closeTab('@2'));
       // The tab that slid into the closed one's slot takes focus.
@@ -51,30 +48,30 @@ void main() {
       // Closing the last tab focuses the new last one.
       expect(controller.tabs.map((tab) => tab.id), ['@1']);
       expect(controller.activeTab?.id, '@1');
-      session.releaseAllTabs();
+      session.releaseAllTabActions();
       await _settle();
     });
 
     test('a refused close rolls back via a state poll', () async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+      final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
-      session.holdTabs = true;
-      final calls = session.stateCalls;
+      session.holdTabActions = true;
+      final calls = session.fetchStateCalls;
 
       final done = controller.closeTab('@2');
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
 
-      session.releaseTab(refuse: true);
+      session.releaseNextTabAction(refuse: true);
       expect(await done, isFalse);
       await _settle();
-      expect(session.stateCalls, greaterThan(calls));
+      expect(session.fetchStateCalls, greaterThan(calls));
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3']);
     });
 
     test('rapid closes do not flicker the second tab back', () async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+      final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
       unawaited(controller.closeTab('@2'));
       unawaited(controller.closeTab('@3'));
       expect(controller.tabs.map((tab) => tab.id), ['@1']);
@@ -84,11 +81,11 @@ void main() {
       );
 
       // The first reply only knows about the first close: it still lists @3.
-      session.releaseTab();
+      session.releaseNextTabAction();
       await _settle();
       expect(controller.tabs.map((tab) => tab.id), ['@1']);
 
-      session.releaseTab();
+      session.releaseNextTabAction();
       await _settle();
       expect(controller.tabs.map((tab) => tab.id), ['@1']);
       expect(
@@ -103,20 +100,20 @@ void main() {
       () async {
         final started = <String>[];
         final rolledBack = <String>[];
-        final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+        final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
         final controller = await _connected(
           session,
           onTabCloseStarted: started.add,
           onTabCloseRolledBack: rolledBack.add,
         );
-        session.holdTabs = true;
+        session.holdTabActions = true;
 
         // 1. Successful close fires onTabCloseStarted, never onTabCloseRolledBack.
         final okFuture = controller.closeTab('@2');
         expect(started, ['@2']);
         expect(rolledBack, isEmpty);
 
-        session.releaseTab();
+        session.releaseNextTabAction();
         expect(await okFuture, isTrue);
         expect(rolledBack, isEmpty);
 
@@ -125,7 +122,7 @@ void main() {
         expect(started, ['@2', '@3']);
         expect(rolledBack, isEmpty);
 
-        session.releaseTab(refuse: true);
+        session.releaseNextTabAction(refuse: true);
         expect(await failFuture, isFalse);
         expect(rolledBack, ['@3']);
       },
@@ -136,13 +133,13 @@ void main() {
       () async {
         final started = <String>[];
         final rolledBack = <String>[];
-        final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+        final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
         final controller = await _connected(
           session,
           onTabCloseStarted: started.add,
           onTabCloseRolledBack: rolledBack.add,
         );
-        session.holdTabs = true;
+        session.holdTabActions = true;
 
         final closeTwo = controller.closeTab('@2');
         final closeThree = controller.closeTab('@3');
@@ -150,11 +147,11 @@ void main() {
         expect(rolledBack, isEmpty);
 
         // First close fails (not last); second close succeeds with @2 still live.
-        session.releaseTab(refuse: true);
+        session.releaseNextTabAction(refuse: true);
         expect(await closeTwo, isFalse);
         expect(rolledBack, isEmpty);
 
-        session.releaseTab();
+        session.releaseNextTabAction();
         expect(await closeThree, isTrue);
         expect(controller.tabs.map((t) => t.id), ['@1', '@2']);
         expect(rolledBack, ['@2']);
@@ -164,7 +161,7 @@ void main() {
 
   group('optimistic newTab', () {
     test('appends a focused placeholder and reconciles with the reply', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         tabs: const [
           TerminalTab(
@@ -183,7 +180,7 @@ void main() {
         ],
       );
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.newTab(cwd: '/work/web', harness: 'claude');
       expect(controller.tabs, hasLength(3));
@@ -195,11 +192,11 @@ void main() {
       expect(controller.activeTab, placeholder);
       expect(controller.tabs.where((tab) => tab.active), hasLength(1));
       expect(
-        session.pendingTabs.single.$1,
+        session.pendingTabRequests.single.$1,
         TerminalTabAction.newTab,
       );
 
-      session.releaseTab();
+      session.releaseNextTabAction();
       expect(await done, isTrue);
       expect(controller.tabs.map((tab) => tab.id), ['1', '2', '3']);
       expect(
@@ -212,21 +209,21 @@ void main() {
     });
 
     test('a plain-shell new tab gets a placeholder title', () async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+      final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       unawaited(controller.newTab(harness: ''));
       expect(controller.tabs.last.title, 'New tab');
       expect(controller.tabs.last.workspace, '');
-      session.releaseAllTabs();
+      session.releaseAllTabActions();
       await _settle();
     });
 
     test(
       'newTab placeholder groups by cwd for folder-grouped muxers',
       () async {
-        final rexSession = _GatedAuxSession(
+        final rexSession = _gatedAux(
           muxer: 'rex',
           tabs: const [
             TerminalTab(
@@ -245,7 +242,7 @@ void main() {
           ],
         );
         final rexController = await _connected(rexSession);
-        rexSession.holdTabs = true;
+        rexSession.holdTabActions = true;
 
         final rexDone = rexController.newTab(
           cwd: '/work/alpha',
@@ -255,23 +252,23 @@ void main() {
         expect(rexController.tabs[1].workspace, '/work/alpha');
         expect(rexController.tabs[1].workspaceLabel, 'alpha');
         expect(rexController.tabs[1].title, 'codex');
-        expect(rexSession.pendingTabs.single.$3, '/work/alpha');
-        rexSession.releaseTab();
+        expect(rexSession.pendingTabRequests.single.$3, '/work/alpha');
+        rexSession.releaseNextTabAction();
         expect(await rexDone, isTrue);
       },
     );
 
     test('a placeholder cannot be closed or selected', () async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+      final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       unawaited(controller.newTab());
       final pending = controller.tabs.last.id;
       expect(await controller.closeTab(pending), isFalse);
       expect(await controller.selectTab(pending), isFalse);
-      expect(session.pendingTabs, hasLength(1));
-      session.releaseAllTabs();
+      expect(session.pendingTabRequests, hasLength(1));
+      session.releaseAllTabActions();
       await _settle();
     });
   });
@@ -286,7 +283,7 @@ void main() {
         ),
       );
       addTearDown(route.dispose);
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         tabs: _threeTabs(),
         route: route,
@@ -296,7 +293,7 @@ void main() {
 
       // The node drops the select: the pane switch fails but must not read as
       // a reconnect — that banner is for a detached link or a redial only.
-      session.failTabs = true;
+      session.failTabActions = true;
       final ok = await controller.selectTab('@2');
 
       expect(ok, isFalse);
@@ -311,11 +308,11 @@ void main() {
     // Each case parks a state poll that left before the tab mutation, lets it
     // resolve while the tab action is still unanswered, and checks the
     // optimistic tab list survives it.
-    (TerminalSessionController, _GatedAuxSession) withStalePoll(
+    (TerminalSessionController, ControllableAuxSession) withStalePoll(
       FakeAsync async, {
       String cwdValue = '',
     }) {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'zellij',
         cwdValue: cwdValue,
         tabs: _threeTabs(),
@@ -325,10 +322,10 @@ void main() {
         session,
         cpuWarmupDelay: const Duration(milliseconds: 40),
       );
-      session.holdState = true;
+      session.holdFetchState = true;
       async.elapse(const Duration(milliseconds: 40));
       expect(session.pendingStates, hasLength(1));
-      session.holdTabs = true;
+      session.holdTabActions = true;
       return (controller, session);
     }
 
@@ -337,10 +334,10 @@ void main() {
         final (controller, session) = withStalePoll(async);
         try {
           unawaited(controller.selectTab('@3'));
-          session.releaseState();
+          session.releaseNextState();
           async.flushMicrotasks();
           expect(controller.activeTab?.id, '@3');
-          session.releaseAllTabs();
+          session.releaseAllTabActions();
           async.flushMicrotasks();
           expect(controller.activeTab?.id, '@3');
         } finally {
@@ -354,10 +351,10 @@ void main() {
         final (controller, session) = withStalePoll(async);
         try {
           unawaited(controller.closeTab('@2'));
-          session.releaseState();
+          session.releaseNextState();
           async.flushMicrotasks();
           expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
-          session.releaseAllTabs();
+          session.releaseAllTabActions();
           async.flushMicrotasks();
           expect(controller.tabs.map((tab) => tab.id), ['@1', '@3']);
         } finally {
@@ -376,7 +373,7 @@ void main() {
           unawaited(controller.newTab());
           expect(controller.cwd, isNull);
           expect(controller.cwdPlaceholder, '~');
-          session.releaseState();
+          session.releaseNextState();
           async.flushMicrotasks();
           expect(controller.tabs, hasLength(4));
           expect(
@@ -385,7 +382,7 @@ void main() {
           );
           expect(controller.cwd, isNull);
           expect(controller.cwdPlaceholder, '~');
-          session.releaseAllTabs();
+          session.releaseAllTabActions();
           async.flushMicrotasks();
           expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3', '4']);
         } finally {
@@ -399,7 +396,6 @@ void main() {
         final (controller, session) = withStalePoll(async);
         try {
           unawaited(controller.selectTab('@3'));
-          session.muxer = 'zellij';
           const stats = NodeStats(cpu: 42, mem: 55, disk: 66);
           session.pendingStates.single.$2.complete(
             TermState(
@@ -414,7 +410,7 @@ void main() {
           expect(controller.nodeStats, stats);
           expect(controller.cwd, isNull);
           expect(controller.activeTab?.id, '@3');
-          session.releaseAllTabs();
+          session.releaseAllTabActions();
           async.flushMicrotasks();
         } finally {
           controller.dispose();
@@ -428,13 +424,13 @@ void main() {
         try {
           bool? ok;
           unawaited(controller.closeTab('@2').then((v) => ok = v));
-          session.releaseTab(refuse: true);
+          session.releaseNextTabAction(refuse: true);
           async.flushMicrotasks();
           expect(ok, isFalse);
           // The poll on the wire left before the close; it must not count as
           // the rollback, and a fresh one follows it.
-          session.holdState = false;
-          session.releaseState();
+          session.holdFetchState = false;
+          session.releaseNextState();
           async.flushMicrotasks();
           expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3']);
         } finally {
@@ -444,14 +440,14 @@ void main() {
     });
 
     test('disconnect clears outstanding tab actions', () async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+      final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
       unawaited(controller.closeTab('@2'));
       await controller.disconnect();
       expect(controller.tabs, isEmpty);
 
-      session.holdTabs = false;
+      session.holdTabActions = false;
       await controller.connect();
       await _settle();
       // The orphaned action no longer suppresses the fresh state poll.
@@ -461,7 +457,7 @@ void main() {
 
   group('optimistic header cwd and parallel branch lookup', () {
     test('newTab with explicit cwd updates header immediately and resolves branch in parallel without duplicate git exec', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         cwdValue: '/work/web',
         tabs: const [
@@ -482,7 +478,7 @@ void main() {
       expect(controller.cwd, '/work/web');
       expect(controller.gitBranch, 'main');
       session.commands.clear();
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.newTab(cwd: '/work/api/', harness: 'claude');
       // Immediately reflects normalized cwd and clears old branch.
@@ -498,7 +494,7 @@ void main() {
       expect(controller.gitBranch, 'feat/api');
 
       // Reply arrives with matching cwd: keeps branch and does not re-run git.
-      session.releaseTab(cwdOverride: '/work/api');
+      session.releaseNextTabAction(cwdOverride: '/work/api');
       expect(await done, isTrue);
       await _settle();
       expect(controller.cwd, '/work/api');
@@ -512,7 +508,7 @@ void main() {
     });
 
     test('newTab in the same cwd keeps branch without flicker or duplicate git exec', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         cwdValue: '/work/web',
         tabs: const [
@@ -531,14 +527,14 @@ void main() {
       expect(controller.cwd, '/work/web');
       expect(controller.gitBranch, 'main');
       session.commands.clear();
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.newTab(cwd: '/work/web');
       expect(controller.cwd, '/work/web');
       expect(controller.gitBranch, 'main');
       expect(session.commands, isEmpty);
 
-      session.releaseTab(cwdOverride: '/work/web');
+      session.releaseNextTabAction(cwdOverride: '/work/web');
       expect(await done, isTrue);
       await _settle();
       expect(controller.cwd, '/work/web');
@@ -547,7 +543,7 @@ void main() {
     });
 
     test('newTab without cwd shows ~ placeholder, skips git, preserves across empty reply, and replaces on live cwd', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'zellij',
         cwdValue: '/work/web',
         tabs: _threeTabs(),
@@ -561,7 +557,7 @@ void main() {
       expect(controller.cwd, '/work/web');
       expect(controller.gitBranch, 'main');
       session.commands.clear();
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.newTab();
       expect(controller.cwd, isNull);
@@ -571,14 +567,14 @@ void main() {
       expect(session.commands, isEmpty);
 
       // Node's newTab reply reports empty cwd while shell spawns -> keep '~'.
-      session.releaseTab(cwdOverride: '');
+      session.releaseNextTabAction(cwdOverride: '');
       expect(await done, isTrue);
       expect(controller.cwd, isNull);
       expect(controller.cwdPlaceholder, '~');
       expect(session.commands, isEmpty);
 
       // Subsequent live poll reports the real home directory.
-      session.cwdValue = '/home/dev';
+      session.setCwd('/home/dev');
       controller.refreshState();
       await _settle();
       expect(controller.cwd, '/home/dev');
@@ -587,7 +583,7 @@ void main() {
     });
 
     test('newTab with explicit cwd preserves optimistic cwd and branch across empty reply', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         cwdValue: '/work/web',
         tabs: const [
@@ -598,7 +594,7 @@ void main() {
           const ExecOutput(stdout: 'develop\n', stderr: '', exitCode: 0);
 
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.newTab(cwd: '/work/api');
       await _settle();
@@ -606,13 +602,13 @@ void main() {
       expect(controller.gitBranch, 'develop');
 
       // Shell hasn't reported cwd yet in the newTab reply.
-      session.releaseTab(cwdOverride: '');
+      session.releaseNextTabAction(cwdOverride: '');
       expect(await done, isTrue);
       expect(controller.cwd, '/work/api');
       expect(controller.gitBranch, 'develop');
 
       // Live poll later reports a different actual cwd -> updates cleanly.
-      session.cwdValue = '/work/actual';
+      session.setCwd('/work/actual');
       controller.refreshState();
       await _settle();
       expect(controller.cwd, '/work/actual');
@@ -620,7 +616,7 @@ void main() {
     });
 
     test('refused newTab rolls back cwd, placeholder, and restores previous branch', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'zellij',
         cwdValue: '/work/web',
         tabs: _threeTabs(),
@@ -631,7 +627,7 @@ void main() {
       final controller = await _connected(session);
       expect(controller.cwd, '/work/web');
       expect(controller.gitBranch, 'main');
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.newTab();
       expect(controller.tabs, hasLength(4));
@@ -639,7 +635,7 @@ void main() {
       expect(controller.cwdPlaceholder, '~');
       expect(controller.gitBranch, isNull);
 
-      session.releaseTab(refuse: true);
+      session.releaseNextTabAction(refuse: true);
       expect(await done, isFalse);
       await _settle();
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3']);
@@ -650,7 +646,7 @@ void main() {
     });
 
     test('selectTab uses remembered cwd, workspace path, cwdLabel fallback, or clears unknown dir', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         cwdValue: '/work/alpha/sub',
         tabs: const [
@@ -685,7 +681,7 @@ void main() {
       final controller = await _connected(session);
       expect(controller.cwd, '/work/alpha/sub');
       expect(controller.gitBranch, 'alpha-br');
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       // 1. Switch to t2 (absolute workspace) -> immediate cwd + parallel branch.
       final toT2 = controller.selectTab('t2');
@@ -693,7 +689,7 @@ void main() {
       expect(controller.cwdPlaceholder, isNull);
       await _settle();
       expect(controller.gitBranch, 'beta-br');
-      session.releaseTab(cwdOverride: '/work/beta');
+      session.releaseNextTabAction(cwdOverride: '/work/beta');
       expect(await toT2, isTrue);
 
       // 2. Switch back to t1 (non-path workspace 'w1', but remembered in _tabCwds).
@@ -702,7 +698,7 @@ void main() {
       expect(controller.cwdPlaceholder, isNull);
       await _settle();
       expect(controller.gitBranch, 'alpha-br');
-      session.releaseTab(cwdOverride: '/work/alpha/sub');
+      session.releaseNextTabAction(cwdOverride: '/work/alpha/sub');
       expect(await toT1, isTrue);
 
       // 3. Switch to t3 (only cwdLabel known) -> placeholder, no git lookup.
@@ -713,7 +709,7 @@ void main() {
       expect(controller.gitBranch, isNull);
       await _settle();
       expect(session.commands, isEmpty);
-      session.releaseTab(cwdOverride: '/work/gamma-dir');
+      session.releaseNextTabAction(cwdOverride: '/work/gamma-dir');
       expect(await toT3, isTrue);
       expect(controller.cwd, '/work/gamma-dir');
       expect(controller.cwdPlaceholder, isNull);
@@ -723,13 +719,13 @@ void main() {
       expect(controller.cwd, isNull);
       expect(controller.cwdPlaceholder, isNull);
       expect(controller.gitBranch, isNull);
-      session.releaseTab(cwdOverride: '/work/t4');
+      session.releaseNextTabAction(cwdOverride: '/work/t4');
       expect(await toT4, isTrue);
       expect(controller.cwd, '/work/t4');
     });
 
     test('refused selectTab rolls back cwd and branch', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         cwdValue: '/work/alpha',
         tabs: const [
@@ -754,14 +750,14 @@ void main() {
       final controller = await _connected(session);
       expect(controller.cwd, '/work/alpha');
       expect(controller.gitBranch, 'main');
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.selectTab('t2');
       expect(controller.cwd, '/work/beta');
       await _settle();
       expect(controller.gitBranch, 'feat');
 
-      session.releaseTab(refuse: true);
+      session.releaseNextTabAction(refuse: true);
       expect(await done, isFalse);
       await _settle();
       expect(controller.cwd, '/work/alpha');
@@ -769,7 +765,7 @@ void main() {
     });
 
     test('closeTab updates header cwd for active tab, clears on last tab, and ignores inactive tab', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         cwdValue: '/work/one',
         tabs: const [
@@ -799,13 +795,13 @@ void main() {
       final controller = await _connected(session);
       expect(controller.cwd, '/work/one');
       expect(controller.gitBranch, 'br-1');
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       // Closing inactive t3 does NOT touch cwd or branch.
       final closeInactive = controller.closeTab('t3');
       expect(controller.cwd, '/work/one');
       expect(controller.gitBranch, 'br-1');
-      session.releaseTab(cwdOverride: '/work/one');
+      session.releaseNextTabAction(cwdOverride: '/work/one');
       expect(await closeInactive, isTrue);
 
       // Closing active t1 focuses t2 -> immediately updates cwd and resolves branch.
@@ -814,7 +810,7 @@ void main() {
       expect(controller.cwd, '/work/two');
       await _settle();
       expect(controller.gitBranch, 'br-2');
-      session.releaseTab(cwdOverride: '/work/two');
+      session.releaseNextTabAction(cwdOverride: '/work/two');
       expect(await closeActive, isTrue);
 
       // Closing the last active tab clears cwd, placeholder, and branch.
@@ -822,12 +818,12 @@ void main() {
       expect(controller.cwd, isNull);
       expect(controller.cwdPlaceholder, isNull);
       expect(controller.gitBranch, isNull);
-      session.releaseTab(cwdOverride: '');
+      session.releaseNextTabAction(cwdOverride: '');
       expect(await closeLast, isTrue);
     });
 
     test('refused active closeTab rolls back cwd and branch', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         cwdValue: '/work/one',
         tabs: const [
@@ -850,14 +846,14 @@ void main() {
           const ExecOutput(stdout: 'br-2\n', stderr: '', exitCode: 0);
 
       final controller = await _connected(session);
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       final done = controller.closeTab('t1');
       expect(controller.cwd, '/work/two');
       await _settle();
       expect(controller.gitBranch, 'br-2');
 
-      session.releaseTab(refuse: true);
+      session.releaseNextTabAction(refuse: true);
       expect(await done, isFalse);
       await _settle();
       expect(controller.activeTab?.id, 't1');
@@ -866,7 +862,7 @@ void main() {
     });
 
     test('selectTab uses tab.cwd (absolute path with parallel branch, or tilde basename placeholder)', () async {
-      final session = _GatedAuxSession(
+      final session = _gatedAux(
         muxer: 'herdr',
         cwdValue: '/work/one',
         tabs: const [
@@ -899,7 +895,7 @@ void main() {
       final controller = await _connected(session);
       expect(controller.cwd, '/work/one');
       expect(controller.gitBranch, 'main');
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       // Absolute tab.cwd sets full cwd and starts branch resolution immediately.
       final toTwo = controller.selectTab('t2');
@@ -907,7 +903,7 @@ void main() {
       expect(controller.cwdPlaceholder, isNull);
       await _settle();
       expect(controller.gitBranch, 'feat/two');
-      session.releaseTab(cwdOverride: '/work/two');
+      session.releaseNextTabAction(cwdOverride: '/work/two');
       expect(await toTwo, isTrue);
 
       // Tilde-collapsed tab.cwd sets its basename as cwdPlaceholder without
@@ -919,7 +915,7 @@ void main() {
       expect(controller.gitBranch, isNull);
       await _settle();
       expect(session.commands.length, execBefore);
-      session.releaseTab(cwdOverride: '/home/dev/Projects/three-app');
+      session.releaseNextTabAction(cwdOverride: '/home/dev/Projects/three-app');
       expect(await toThree, isTrue);
       expect(controller.cwd, '/home/dev/Projects/three-app');
       expect(controller.cwdPlaceholder, isNull);
@@ -930,7 +926,7 @@ void main() {
     testWidgets('swiping a row away while the close is pending is clean', (
       tester,
     ) async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+      final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
       final controller = TerminalSessionController(
         host: buildHost('tabs'),
         repository: FakeTerminalRepository.immediate(session),
@@ -940,7 +936,7 @@ void main() {
       await controller.connect();
       await tester.pump();
       expect(controller.tabs, hasLength(3));
-      session.holdTabs = true;
+      session.holdTabActions = true;
 
       await tester.pumpWidget(
         MaterialApp(
@@ -960,11 +956,11 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(tester.takeException(), isNull);
-      expect(session.pendingTabs, hasLength(1));
+      expect(session.pendingTabRequests, hasLength(1));
       expect(find.byKey(terminalTabRowKey('@2')), findsNothing);
       expect(find.text('2 tabs · zellij'), findsOneWidget);
 
-      session.releaseAllTabs();
+      session.releaseAllTabActions();
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.byKey(terminalTabRowKey('@2')), findsNothing);
@@ -974,7 +970,7 @@ void main() {
     });
 
     testWidgets('a pending new tab row offers no close', (tester) async {
-      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
+      final session = _gatedAux(muxer: 'zellij', tabs: _threeTabs());
       final controller = TerminalSessionController(
         host: buildHost('tabs'),
         repository: FakeTerminalRepository.immediate(session),
@@ -983,7 +979,7 @@ void main() {
       );
       await controller.connect();
       await tester.pump();
-      session.holdTabs = true;
+      session.holdTabActions = true;
       unawaited(controller.newTab());
       final pending = controller.tabs.last.id;
 
@@ -1004,7 +1000,7 @@ void main() {
       );
       expect(close.onPressed, isNull);
 
-      session.releaseAllTabs();
+      session.releaseAllTabActions();
       await tester.pumpAndSettle();
       expect(find.byKey(terminalTabRowKey(pending)), findsNothing);
       expect(find.byKey(terminalTabRowKey('4')), findsOneWidget);
@@ -1016,12 +1012,12 @@ void main() {
     testWidgets(
       'swiping a snapshot tab row during pre-live-state dismisses immediately and restores on refusal',
       (tester) async {
-        final session = _GatedAuxSession(
+        final session = _gatedAux(
           muxer: 'herdr',
           tabs: _threeTabs(),
         )
-          ..holdState = true
-          ..holdTabs = true;
+          ..holdFetchState = true
+          ..holdTabActions = true;
         final controller = TerminalSessionController(
           host: buildHost('snapshot-swipe'),
           repository: FakeTerminalRepository.immediate(session),
@@ -1057,12 +1053,12 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
-        expect(session.pendingTabs, hasLength(1));
+        expect(session.pendingTabRequests, hasLength(1));
         expect(find.byKey(terminalTabRowKey('@2')), findsNothing);
         expect(find.text('2 tabs'), findsOneWidget);
 
         // Refusing the close restores the snapshot tab row cleanly.
-        session.releaseTab(refuse: true);
+        session.releaseNextTabAction(refuse: true);
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
@@ -1080,12 +1076,12 @@ void main() {
     test(
       'selectTab immediately activates snapshot tab and reconciles on reply or rolls back on refusal',
       () async {
-        final session = _GatedAuxSession(
+        final session = _gatedAux(
           muxer: 'herdr',
           tabs: _threeTabs(),
         )
-          ..holdState = true
-          ..holdTabs = true;
+          ..holdFetchState = true
+          ..holdTabActions = true;
         final controller = await _connectedPreLive(session);
 
         expect(controller.isUsingSnapshotTabs, isTrue);
@@ -1101,7 +1097,7 @@ void main() {
         expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
         expect(controller.tabs[1].active, isTrue);
 
-        session.releaseTab(refuse: true);
+        session.releaseNextTabAction(refuse: true);
         expect(await refused, isFalse);
         expect(controller.isUsingSnapshotTabs, isTrue);
         expect(controller.activeTab, isNull);
@@ -1114,7 +1110,7 @@ void main() {
         expect(controller.activeTab?.id, '@3');
         expect(controller.isSwitchingTab, isTrue);
 
-        session.releaseTab();
+        session.releaseNextTabAction();
         expect(await ok, isTrue);
         expect(controller.isUsingSnapshotTabs, isFalse);
         expect(controller.muxer, 'herdr');
@@ -1126,12 +1122,12 @@ void main() {
     test(
       'newTab immediately appends pending placeholder during pre-live-state and reconciles or rolls back',
       () async {
-        final session = _GatedAuxSession(
+        final session = _gatedAux(
           muxer: 'herdr',
           tabs: _threeTabs(),
         )
-          ..holdState = true
-          ..holdTabs = true;
+          ..holdFetchState = true
+          ..holdTabActions = true;
         final controller = await _connectedPreLive(session);
 
         // 1. Refused newTab inserts pending tab then rolls back cleanly.
@@ -1145,7 +1141,7 @@ void main() {
         expect(controller.tabs.last.title, 'claude');
         expect(controller.activeTab, controller.tabs.last);
 
-        session.releaseTab(refuse: true);
+        session.releaseNextTabAction(refuse: true);
         expect(await refused, isFalse);
         expect(controller.isUsingSnapshotTabs, isTrue);
         expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
@@ -1160,7 +1156,7 @@ void main() {
         );
         expect(controller.tabs.last.title, 'codex');
 
-        session.releaseTab();
+        session.releaseNextTabAction();
         expect(await ok, isTrue);
         expect(controller.isUsingSnapshotTabs, isFalse);
         expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3', '4']);
@@ -1173,12 +1169,12 @@ void main() {
       () async {
         final started = <String>[];
         final rolledBack = <String>[];
-        final session = _GatedAuxSession(
+        final session = _gatedAux(
           muxer: 'herdr',
           tabs: _threeTabs(),
         )
-          ..holdState = true
-          ..holdTabs = true;
+          ..holdFetchState = true
+          ..holdTabActions = true;
         final controller = await _connectedPreLive(
           session,
           onTabCloseStarted: started.add,
@@ -1192,7 +1188,7 @@ void main() {
         expect(started, ['@2']);
         expect(rolledBack, isEmpty);
 
-        session.releaseTab(refuse: true);
+        session.releaseNextTabAction(refuse: true);
         expect(await refused, isFalse);
         expect(controller.isUsingSnapshotTabs, isTrue);
         expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
@@ -1204,7 +1200,7 @@ void main() {
         expect(controller.tabs.map((t) => t.id), ['@1', '@2']);
         expect(started, ['@2', '@3']);
 
-        session.releaseTab();
+        session.releaseNextTabAction();
         expect(await ok, isTrue);
         expect(controller.isUsingSnapshotTabs, isFalse);
         expect(controller.tabs.map((t) => t.id), ['@1', '@2']);
@@ -1215,12 +1211,12 @@ void main() {
     test(
       'stale updateSnapshotAgents and stale initial poll do not overwrite in-flight optimistic snapshot tabs',
       () async {
-        final session = _GatedAuxSession(
+        final session = _gatedAux(
           muxer: 'herdr',
           tabs: _threeTabs(),
         )
-          ..holdState = true
-          ..holdTabs = true;
+          ..holdFetchState = true
+          ..holdTabActions = true;
         final controller = await _connectedPreLive(session);
         expect(session.pendingStates, hasLength(1));
 
@@ -1256,12 +1252,12 @@ void main() {
 
         // Even if the initial stale state poll lands before closeTab replies,
         // tabs must NOT flicker to empty or revert @2.
-        session.releaseState();
+        session.releaseNextState();
         await _settle();
         expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
 
         // Once closeTab replies, live state takes over cleanly.
-        session.releaseTab();
+        session.releaseNextTabAction();
         expect(await closeFuture, isTrue);
         expect(controller.isUsingSnapshotTabs, isFalse);
         expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
@@ -1271,9 +1267,9 @@ void main() {
     test(
       'stale initial poll landing before refused snapshot closeTab rolls back to live tabs instead of empty',
       () async {
-        final session = _GatedAuxSession(muxer: 'herdr', tabs: _threeTabs())
-          ..holdState = true
-          ..holdTabs = true;
+        final session = _gatedAux(muxer: 'herdr', tabs: _threeTabs())
+          ..holdFetchState = true
+          ..holdTabActions = true;
         final controller = await _connectedPreLive(session);
 
         final closeFuture = controller.closeTab('@2');
@@ -1281,14 +1277,14 @@ void main() {
 
         // Initial poll lands while closeTab is still in flight (applyTabs == false),
         // flipping isUsingSnapshotTabs to false.
-        session.releaseState();
+        session.releaseNextState();
         await _settle();
         expect(controller.isUsingSnapshotTabs, isFalse);
         expect(controller.tabs.map((t) => t.id), ['@1', '@3']);
 
         // Now closeTab is refused and rolls back: live tabs must remain visible,
         // never dropping to [].
-        session.releaseTab(refuse: true);
+        session.releaseNextTabAction(refuse: true);
         expect(await closeFuture, isFalse);
         expect(controller.tabs.map((t) => t.id), ['@1', '@2', '@3']);
       },
@@ -1297,12 +1293,12 @@ void main() {
     test(
       'closing the last snapshot tab empties tabs immediately and restores on refusal',
       () async {
-        final session = _GatedAuxSession(
+        final session = _gatedAux(
           muxer: 'herdr',
           tabs: const [TerminalTab(id: '@1', title: 'tab @1', active: true)],
         )
-          ..holdState = true
-          ..holdTabs = true;
+          ..holdFetchState = true
+          ..holdTabActions = true;
         final controller = TerminalSessionController(
           host: buildHost('optimistic-last-snapshot'),
           repository: FakeTerminalRepository.immediate(session),
@@ -1324,7 +1320,7 @@ void main() {
         final closeFuture = controller.closeTab('@1');
         expect(controller.tabs, isEmpty);
 
-        session.releaseTab(refuse: true);
+        session.releaseNextTabAction(refuse: true);
         expect(await closeFuture, isFalse);
         expect(controller.tabs.map((t) => t.id), ['@1']);
       },
@@ -1333,7 +1329,7 @@ void main() {
     testWidgets(
       'swiping a snapshot tab row while disconnected does not crash Dismissible',
       (tester) async {
-        final session = _GatedAuxSession(muxer: 'herdr', tabs: _threeTabs());
+        final session = _gatedAux(muxer: 'herdr', tabs: _threeTabs());
         final controller = TerminalSessionController(
           host: buildHost('disconnected-snapshot'),
           repository: FakeTerminalRepository.immediate(session),
@@ -1397,7 +1393,7 @@ List<RoomAgent> _snapshotAgents() => const [
 ];
 
 Future<TerminalSessionController> _connectedPreLive(
-  _GatedAuxSession session, {
+  ControllableAuxSession session, {
   void Function(String tabId)? onTabCloseStarted,
   void Function(String tabId)? onTabCloseRolledBack,
 }) async {
@@ -1419,7 +1415,7 @@ Future<TerminalSessionController> _connectedPreLive(
 }
 
 Future<TerminalSessionController> _connected(
-  _GatedAuxSession session, {
+  ControllableAuxSession session, {
   Duration cpuWarmupDelay = const Duration(hours: 1),
   void Function(String tabId)? onTabCloseStarted,
   void Function(String tabId)? onTabCloseRolledBack,
@@ -1441,7 +1437,7 @@ Future<TerminalSessionController> _connected(
 
 TerminalSessionController _connectedSync(
   FakeAsync async,
-  _GatedAuxSession session, {
+  ControllableAuxSession session, {
   Duration cpuWarmupDelay = const Duration(hours: 1),
 }) {
   final controller = TerminalSessionController(
@@ -1458,198 +1454,15 @@ TerminalSessionController _connectedSync(
 
 Future<void> _settle() => pumpEventQueue();
 
-/// A node whose state polls and tab actions can be parked and released one by
-/// one, to stage the races between them. A parked poll answers with the
-/// snapshot taken when it was asked (what the node saw then); a parked tab
-/// action is applied to the node's tabs when it is released.
-class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
-  _GatedAuxSession({
-    required this.muxer,
-    required List<TerminalTab> tabs,
-    this.cwdValue = '',
-    this.route,
-  }) : tabs = List.of(tabs);
-
-  String muxer;
-  List<TerminalTab> tabs;
-  String cwdValue;
-  final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
-  final List<String> commands = <String>[];
-
-  /// The resume-link route the session reports, when a test cares about the
-  /// link state (a pane switch must never touch it).
-  final ValueListenable<TunnelRoute?>? route;
-
-  /// When set, every tab action throws instead of answering: the node dropped
-  /// the request. A pane switch failing this way must not read as a reconnect.
-  bool failTabs = false;
-  bool holdState = false;
-  bool holdTabs = false;
-  int stateCalls = 0;
-
-  final List<(TermState, Completer<TermState?>)> pendingStates = [];
-  final List<
-    (
-      TerminalTabAction,
-      String?,
-      String?,
-      String?,
-      Completer<TermState?>,
-    )
-  >
-  pendingTabs = [];
-
-  TermState get _state =>
-      TermState(cwd: cwdValue, muxer: muxer, tabs: List.of(tabs));
-
-  void releaseState() {
-    final (snapshot, completer) = pendingStates.removeAt(0);
-    completer.complete(snapshot);
-  }
-
-  void releaseTab({bool refuse = false, String? cwdOverride}) {
-    final (action, id, cwd, harness, completer) = pendingTabs.removeAt(0);
-    if (refuse) {
-      completer.complete(null);
-      return;
-    }
-    _apply(action, id, cwd, harness);
-    if (cwdOverride != null) {
-      cwdValue = cwdOverride;
-    }
-    completer.complete(_state);
-  }
-
-  void releaseAllTabs() {
-    while (pendingTabs.isNotEmpty) {
-      releaseTab();
-    }
-  }
-
-  void _apply(
-    TerminalTabAction action,
-    String? id,
-    String? cwd,
-    String? harness,
-  ) {
-    switch (action) {
-      case TerminalTabAction.select:
-        tabs = [for (final tab in tabs) tab.copyWith(active: tab.id == id)];
-      case TerminalTabAction.newTab:
-        final space = cwd ?? '';
-        final label = space.isEmpty
-            ? ''
-            : tabs
-                  .firstWhere(
-                    (tab) => tab.workspace == space,
-                    orElse: () => const TerminalTab(id: '', title: ''),
-                  )
-                  .workspaceLabel;
-        tabs = [
-          for (final tab in tabs) tab.copyWith(active: false),
-          TerminalTab(
-            id: '${tabs.length + 1}',
-            title: 'new',
-            workspace: space,
-            workspaceLabel: label,
-            active: true,
-          ),
-        ];
-      case TerminalTabAction.close:
-        final index = tabs.indexWhere((tab) => tab.id == id);
-        if (index < 0) {
-          return;
-        }
-        final wasActive = tabs[index].active;
-        tabs = [...tabs]..removeAt(index);
-        if (wasActive && tabs.isNotEmpty) {
-          final next = index < tabs.length ? index : tabs.length - 1;
-          tabs[next] = tabs[next].copyWith(active: true);
-        }
-    }
-  }
-
-  @override
-  Future<TermState?> fetchState() {
-    stateCalls += 1;
-    if (!holdState) {
-      return Future.value(_state);
-    }
-    final completer = Completer<TermState?>();
-    pendingStates.add((_state, completer));
-    return completer.future;
-  }
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) {
-    if (failTabs) {
-      throw StateError('the node dropped the tab action');
-    }
-    if (!holdTabs) {
-      _apply(action, id, cwd, harness);
-      return Future.value(_state);
-    }
-    final completer = Completer<TermState?>();
-    pendingTabs.add((action, id, cwd, harness, completer));
-    return completer.future;
-  }
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  final Completer<void> _done = Completer<void>();
-
-  @override
-  Stream<List<int>> get stdout => const Stream.empty();
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => route;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> close() async {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async {
-    commands.add(command);
-    return execResults[command] ??
-        const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-  }
-
-  @override
-  Future<SftpSession> openSftp() async {
-    throw UnimplementedError();
-  }
-}
+ControllableAuxSession _gatedAux({
+  required String muxer,
+  required List<TerminalTab> tabs,
+  String cwdValue = '',
+  ValueListenable<TunnelRoute?>? route,
+}) => ControllableAuxSession(
+  state: TermState(cwd: cwdValue, muxer: muxer, tabs: List.of(tabs)),
+  route: route,
+  applyTabActionOnRelease: true,
+  completeOnClose: false,
+  defaultExecOutput: const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+);

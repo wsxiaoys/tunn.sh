@@ -6,7 +6,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
@@ -15,10 +14,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_dev_preview_overlay.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/core_doubles.dart';
-import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 void usePhoneViewport(WidgetTester tester) {
   tester.view.physicalSize = const Size(390, 844);
@@ -106,31 +104,20 @@ pumpTerminalPageAndOpenDevPreview(
   bool Function(String url)? resolvePreviewRewriteHost,
   void Function(String url, bool enabled)? onPreviewRewriteHostChanged,
 }) async {
-  usePhoneViewport(tester);
-
-  final themeController = ThemeController(InMemoryThemePreferences());
-  await themeController.load();
   final terminalSession = FakeTerminalSession();
-  final workspace = TerminalWorkspaceController(
-    FakeTerminalRepository.immediate(terminalSession),
-  );
-  addTearDown(workspace.dispose);
-  final sessionController = workspace.open(
-    buildHost(hostName).copyWith(name: hostName),
-  );
-  beforePump?.call(workspace);
-
   final createdBridges = <FakeDevPreviewBridge>[];
-  await tester.pumpWidget(
-    MaterialApp(
-      home: TerminalPage(
-        workspace: workspace,
-        themeController: themeController,
+  final (:workspace, controller: sessionController, themeController: _) =
+      await pumpTerminalPage(
+        tester,
+        session: terminalSession,
+        hostName: hostName,
+        viewportSize: const Size(390, 844),
         sftpRepository:
             sftpRepository ??
             FakeSftpRepository(
               FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
             ),
+        beforePump: beforePump,
         deps: TerminalPageDeps(
           onOpenBrowserUrl: (_) {},
           devPreviewHost:
@@ -158,11 +145,7 @@ pumpTerminalPageAndOpenDevPreview(
                 return bridge;
               },
         ),
-      ),
-    ),
-  );
-  await tester.pump();
-  await tester.pump(const Duration(milliseconds: 300));
+      );
 
   if (openDevPreview) {
     sessionController.writeTerminal(

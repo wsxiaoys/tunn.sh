@@ -1,9 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_optimistic_cwd_tracker.dart';
@@ -11,82 +8,17 @@ import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_deps
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_runner.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 
-class _TabActionCall {
-  const _TabActionCall({
-    required this.action,
-    this.id,
-    this.cwd,
-    this.harness,
-    this.prompt,
-  });
-
-  final TerminalTabAction action;
-  final String? id;
-  final String? cwd;
-  final String? harness;
-  final String? prompt;
-}
-
-class _FakeSessionAux implements SshSessionAux {
-  _FakeSessionAux(this._reply);
-
-  final Future<TermState?> _reply;
-  final List<_TabActionCall> tabActionCalls = <_TabActionCall>[];
-  int resetCtrlBackoffCalls = 0;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) {
-    tabActionCalls.add(
-      _TabActionCall(
-        action: action,
-        id: id,
-        cwd: cwd,
-        harness: harness,
-        prompt: prompt,
-      ),
-    );
-    return _reply;
-  }
-
-  @override
-  void resetCtrlBackoff() {
-    resetCtrlBackoffCalls += 1;
-  }
-
-  @override
-  Future<TermState?> fetchState() async => null;
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 1, stdout: '', stderr: '');
-
-  @override
-  Future<SftpSession> openSftp() => throw UnimplementedError();
-}
+import '../../support/terminal_doubles.dart';
 
 void main() {
   test(
     'TerminalTabActionRunner selectTab updates optimistic tabs, notifies status, calls aux.tabAction, and applies returned state without a coordinator',
     () async {
       final replyCompleter = Completer<TermState?>();
-      final fakeAux = _FakeSessionAux(replyCompleter.future);
+      final fakeAux = ControllableAuxSession(
+        onTabAction: (action, {id, cwd, harness, prompt}) =>
+            replyCompleter.future,
+      );
 
       var liveTabs = <TerminalTab>[
         const TerminalTab(id: 'a', title: 'alpha', active: true),

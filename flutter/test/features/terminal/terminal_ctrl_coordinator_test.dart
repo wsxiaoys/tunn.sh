@@ -1,62 +1,25 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 
-class _FakeCtrlAux implements SshSessionAux {
-  TermState? nextState;
-  Future<TermState?> Function(TerminalTabAction action, String? id)? onTabAction;
-  int resetBackoffCalls = 0;
+import '../../support/terminal_doubles.dart';
 
-  @override
-  Future<TermState?> fetchState({
-    Duration timeout = const Duration(seconds: 4),
-  }) async => nextState;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-    Duration timeout = const Duration(seconds: 5),
-  }) async {
-    if (onTabAction != null) {
-      return onTabAction!(action, id);
-    }
-    return nextState;
-  }
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
-
-  @override
-  Future<void> focus({Duration timeout = const Duration(seconds: 2)}) async {}
-
-  @override
-  Future<void> blur({Duration timeout = const Duration(seconds: 2)}) async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() => resetBackoffCalls += 1;
-
-  @override
-  Future<SftpSession> openSftp() => throw UnimplementedError();
-}
+ControllableAuxSession _newCtrlAux({TermState? state}) =>
+    ControllableAuxSession(
+      state: state,
+      defaultExecOutput: const ExecOutput(
+        exitCode: 0,
+        stdout: 'main\n',
+        stderr: '',
+      ),
+    );
 
 void main() {
   test('falls back to snapshot agents when ctrl is degraded and transitions to live state', () async {
-    final aux = _FakeCtrlAux();
+    final aux = _newCtrlAux();
     var notifications = 0;
     final events = <String>[];
     final branchResolver = RemoteGitBranchResolver(
@@ -86,16 +49,16 @@ void main() {
     expect(coordinator.tabs.map((t) => t.id), ['t1']);
 
     // Poll returns null -> degraded, still using snapshot tabs.
-    aux.nextState = null;
+    aux.state = null;
     coordinator.prepareForConnected();
     coordinator.startPolling();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
 
     expect(coordinator.isCtrlDegraded, isTrue);
     expect(coordinator.isUsingSnapshotTabs, isTrue);
 
     // Live state arrives -> exits degraded and snapshot fallback.
-    aux.nextState = const TermState(
+    aux.state = const TermState(
       cwd: '/work',
       muxer: 'herdr',
       tabs: [
@@ -103,7 +66,7 @@ void main() {
       ],
     );
     coordinator.refreshState();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
 
     expect(coordinator.isCtrlDegraded, isFalse);
     expect(coordinator.isUsingSnapshotTabs, isFalse);
@@ -116,8 +79,8 @@ void main() {
   });
 
   test('isCtrlDegraded transitions false -> true -> false around live ctrl outage and recovery', () async {
-    final aux = _FakeCtrlAux()
-      ..nextState = const TermState(
+    final aux = _newCtrlAux()
+      ..state = const TermState(
         cwd: '/work',
         muxer: 'herdr',
         tabs: [TerminalTab(id: '1', title: 'claude', active: true)],
@@ -136,30 +99,30 @@ void main() {
 
     coordinator.prepareForConnected();
     coordinator.startPolling();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
     expect(coordinator.isCtrlDegraded, isFalse);
 
     // Control channel poll fails after live state was established -> degraded.
-    aux.nextState = null;
+    aux.state = null;
     coordinator.refreshState();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
     expect(coordinator.isCtrlDegraded, isTrue);
 
     // Control channel recovers -> degraded clears automatically.
-    aux.nextState = const TermState(
+    aux.state = const TermState(
       cwd: '/work',
       muxer: 'herdr',
       tabs: [TerminalTab(id: '1', title: 'claude', active: true)],
     );
     coordinator.refreshState();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
     expect(coordinator.isCtrlDegraded, isFalse);
 
     coordinator.dispose();
   });
 
   test('tab switch scrim clears on terminal output after selectTab reply', () async {
-    final aux = _FakeCtrlAux();
+    final aux = _newCtrlAux();
     const initialTabs = [
       TerminalTab(id: '1', title: 'first', active: true),
       TerminalTab(id: '2', title: 'second'),
@@ -168,8 +131,8 @@ void main() {
       TerminalTab(id: '1', title: 'first'),
       TerminalTab(id: '2', title: 'second', active: true),
     ];
-    aux.nextState = const TermState(muxer: 'herdr', tabs: initialTabs);
-    aux.onTabAction = (action, id) async =>
+    aux.state = const TermState(muxer: 'herdr', tabs: initialTabs);
+    aux.onTabAction = (action, {id, cwd, harness, prompt}) async =>
         const TermState(muxer: 'herdr', tabs: switchedTabs);
 
     final coordinator = TerminalCtrlCoordinator(
@@ -186,7 +149,7 @@ void main() {
 
     coordinator.prepareForConnected();
     coordinator.startPolling();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
 
     final ok = await coordinator.selectTab('2');
     expect(ok, isTrue);
@@ -201,8 +164,8 @@ void main() {
   });
 
   test('expected blocked tab hint clears when live state confirms active tab', () async {
-    final aux = _FakeCtrlAux()
-      ..nextState = const TermState(
+    final aux = _newCtrlAux()
+      ..state = const TermState(
         muxer: 'herdr',
         tabs: [TerminalTab(id: 'b1', title: 'blocked', active: true)],
       );
@@ -225,7 +188,7 @@ void main() {
 
     coordinator.prepareForConnected();
     coordinator.startPolling();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
 
     expect(coordinator.expectedBlockedTabId, isNull);
     expect(coordinator.isActiveTabBlocked, isFalse);
@@ -234,8 +197,8 @@ void main() {
   });
 
   test('hadMuxer persists across clearStatus and clears only on live plain-shell state', () async {
-    final aux = _FakeCtrlAux()
-      ..nextState = const TermState(
+    final aux = _newCtrlAux()
+      ..state = const TermState(
         muxer: 'rex',
         tabs: [TerminalTab(id: 'b1', title: 'shell', active: true)],
       );
@@ -256,7 +219,7 @@ void main() {
 
     coordinator.prepareForConnected();
     coordinator.startPolling();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
     expect(coordinator.muxer, 'rex');
     expect(coordinator.hadMuxer, isTrue);
 
@@ -267,18 +230,18 @@ void main() {
     expect(coordinator.hadMuxer, isTrue);
 
     // Only a live TermState with empty muxer clears hadMuxer.
-    aux.nextState = const TermState(cwd: '/tmp');
+    aux.state = const TermState(cwd: '/tmp');
     coordinator.prepareForConnected();
     coordinator.startPolling();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
     expect(coordinator.hadMuxer, isFalse);
 
     coordinator.dispose();
   });
 
   test('onCwdChanged fires once live cwd confirms optimistic newTab and never fires for ~ placeholder', () async {
-    final aux = _FakeCtrlAux()
-      ..nextState = const TermState(
+    final aux = _newCtrlAux()
+      ..state = const TermState(
         cwd: '/work/old',
         muxer: 'herdr',
         tabs: [TerminalTab(id: '1', title: 'old', active: true)],
@@ -298,11 +261,11 @@ void main() {
 
     coordinator.prepareForConnected();
     coordinator.startPolling();
-    await Future<void>.delayed(Duration.zero);
+    await pumpEventQueue();
     expect(notifiedCwds, ['/work/old']);
 
     // newTab without cwd -> '~' placeholder must NOT trigger onCwdChanged.
-    aux.onTabAction = (action, id) async => const TermState(
+    aux.onTabAction = (action, {id, cwd, harness, prompt}) async => const TermState(
       muxer: 'herdr',
       tabs: [
         TerminalTab(id: '1', title: 'old'),
@@ -316,7 +279,7 @@ void main() {
 
     // newTab with explicit '/work/api' -> live confirmation with same cwd still
     // notifies onCwdChanged so files prefetch warms '/work/api'.
-    aux.onTabAction = (action, id) async => const TermState(
+    aux.onTabAction = (action, {id, cwd, harness, prompt}) async => const TermState(
       cwd: '/work/api',
       muxer: 'herdr',
       tabs: [

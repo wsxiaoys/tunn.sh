@@ -3,32 +3,11 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import '../../support/core_doubles.dart';
-import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
-
-Future<void> _pumpUntilCondition(
-  WidgetTester tester,
-  bool Function() predicate, {
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await tester.pump();
-    if (predicate()) {
-      return;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  expect(predicate(), isTrue);
-}
+import '../../support/terminal_test_harness.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -371,28 +350,19 @@ void main() {
         addTearDown(installNoopWakelock());
 
         final terminalSession = FakeTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(terminalSession),
-        );
-        final themeController = ThemeController(InMemoryThemePreferences());
         final sftpSession = FakeSftpSession(
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final sessionController = workspace.open(buildHost('h1'));
-        await tester.runAsync(sessionController.connect);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-            ),
-          ),
+        await pumpTerminalPage(
+          tester,
+          session: terminalSession,
+          hostName: 'h1',
+          loadTheme: false,
+          sftpRepository: FakeSftpRepository(sftpSession),
+          connectSynchronously: true,
+          settleDuration: Duration.zero,
         );
-        await tester.pump();
 
         await tester.tap(find.byType(TextField));
         await tester.pump();
@@ -409,7 +379,7 @@ void main() {
         );
         await tester.pump();
 
-        await _pumpUntilCondition(
+        await pumpUntilCondition(
           tester,
           () => sftpSession.writtenFiles.isNotEmpty,
         );
@@ -451,28 +421,19 @@ void main() {
         addTearDown(installNoopWakelock());
 
         final terminalSession = FakeTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(terminalSession),
-        );
-        final themeController = ThemeController(InMemoryThemePreferences());
         final sftpSession = FakeSftpSession(
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final sessionController = workspace.open(buildHost('h2'));
-        await tester.runAsync(sessionController.connect);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: FakeSftpRepository(sftpSession),
-            ),
-          ),
+        await pumpTerminalPage(
+          tester,
+          session: terminalSession,
+          hostName: 'h2',
+          loadTheme: false,
+          sftpRepository: FakeSftpRepository(sftpSession),
+          connectSynchronously: true,
+          settleDuration: Duration.zero,
         );
-        await tester.pump();
 
         await tester.tap(find.byType(TextField));
         await tester.pump();
@@ -500,7 +461,7 @@ void main() {
         final midField = tester.widget<TextField>(find.byType(TextField));
         expect(midField.controller!.text, initialText);
 
-        await _pumpUntilCondition(
+        await pumpUntilCondition(
           tester,
           () => sftpSession.writtenFiles.isNotEmpty,
         );
@@ -526,24 +487,16 @@ void main() {
         addTearDown(installNoopWakelock());
 
         final terminalSession = FakeTerminalSession();
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(terminalSession),
-        );
-        final themeController = ThemeController(InMemoryThemePreferences());
-        final sessionController = workspace.open(buildHost('h3'));
-        await tester.runAsync(sessionController.connect);
-        addTearDown(workspace.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
+        final (:controller, workspace: _, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: terminalSession,
+              hostName: 'h3',
+              loadTheme: false,
+              connectSynchronously: true,
+              settleDuration: Duration.zero,
+            );
+        final sessionController = controller;
 
         // Enable DEC bracketed paste mode (2004) in the terminal emulator.
         sessionController.writeTerminal('\x1b[?2004h');

@@ -19,7 +19,6 @@ import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -34,6 +33,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 class _HangingConnectSftpRepo implements SftpRepository {
   @override
@@ -83,23 +83,14 @@ void main() {
             ],
           ),
         );
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(session),
-        );
-        addTearDown(workspace.dispose);
-        final ctrl = workspace.open(buildHost('workstation-a'));
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
+        final (:controller, workspace: _, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: session,
               themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 1600));
+              settleDuration: const Duration(milliseconds: 1600),
+            );
+        final ctrl = controller;
 
         // Before switching, there is no floating banner over the terminal and
         // the route chip shows Resuming (not stale Relay · 368ms).
@@ -158,30 +149,21 @@ void main() {
         var attempts = 0;
         late FakeTerminalSession first;
         final hangSecond = Completer<SshTerminalSession>();
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.callback((_, _, _) {
-            attempts += 1;
-            if (attempts == 1) {
-              first = FakeTerminalSession();
-              return Future.value(first);
-            }
-            return hangSecond.future;
-          }),
-        );
-        addTearDown(workspace.dispose);
-        final ctrl = workspace.open(buildHost('workstation-a'));
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
+        final (:controller, workspace: _, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              repository: FakeTerminalRepository.callback((_, _, _) {
+                attempts += 1;
+                if (attempts == 1) {
+                  first = FakeTerminalSession();
+                  return Future.value(first);
+                }
+                return hangSecond.future;
+              }),
               themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
+              settleDuration: const Duration(milliseconds: 50),
+            );
+        final ctrl = controller;
 
         // Drop the live session via close() (completing session.done).
         unawaited(first.close());
@@ -232,23 +214,12 @@ void main() {
           hangSftp: true,
           state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
         );
-        final workspace = TerminalWorkspaceController(
-          FakeTerminalRepository.immediate(session),
+        await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: theme,
+          settleDuration: const Duration(milliseconds: 1600),
         );
-        addTearDown(workspace.dispose);
-        workspace.open(buildHost('workstation-a'));
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 1600));
 
         await tester.tap(find.byTooltip('Files'));
         await tester.pump();
@@ -265,23 +236,18 @@ void main() {
         await theme.load();
 
         final connectGate = Completer<SshTerminalSession>();
-        final repo = FakeTerminalRepository.callback((_, _, _) => connectGate.future);
-        final workspace = TerminalWorkspaceController(repo);
-        addTearDown(workspace.dispose);
-        final ctrl = workspace.open(buildHost('workstation-a'));
-        ctrl.beginTabSwitch('t2', title: 'deploy-job');
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
+        final (:controller, workspace: _, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              repository: FakeTerminalRepository.callback(
+                (_, _, _) => connectGate.future,
+              ),
               themeController: theme,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
+              beforePump: (workspace) => workspace.activeSession!
+                  .beginTabSwitch('t2', title: 'deploy-job'),
+              settleDuration: const Duration(milliseconds: 50),
+            );
+        final ctrl = controller;
 
         expect(find.text('Connecting to deploy-job…'), findsOneWidget);
         expect(find.byType(CircularProgressIndicator), findsOneWidget);

@@ -1,14 +1,10 @@
-import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
@@ -45,56 +41,6 @@ String _buildInitialScreen(int lineCount, {String prefix = 'INITIAL'}) {
         '########################################\r\n');
   }
   return buf.toString();
-}
-
-class _StreamingFakeSession implements SshTerminalSession {
-  final _stdout = StreamController<List<int>>.broadcast();
-  final _done = Completer<void>();
-  final resizes = <(int, int, int, int)>[];
-  final sent = <String>[];
-  bool alive = true;
-
-  void emit(String text) {
-    _stdout.add(utf8.encode(text));
-  }
-
-  void emitBytes(List<int> bytes) {
-    _stdout.add(bytes);
-  }
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => alive && !_done.isCompleted;
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  @override
-  Future<void> close() async {
-    alive = false;
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-    await _stdout.close();
-  }
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {
-    resizes.add((columns, rows, pixelWidth, pixelHeight));
-  }
-
-  @override
-  Future<void> send(List<int> data) async {
-    sent.add(utf8.decode(data, allowMalformed: true));
-  }
 }
 
 class _CapturedFrame {
@@ -196,7 +142,7 @@ void main() {
   Future<
       ({
         TerminalSessionController controller,
-        _StreamingFakeSession session,
+        FakeTerminalSession session,
         ValueNotifier<Size> sizeNotifier,
         ValueNotifier<double> fontSizeNotifier,
         ScrollController scrollController,
@@ -208,7 +154,7 @@ void main() {
     bool readOnly = true,
     bool connect = true,
   }) async {
-    final session = _StreamingFakeSession();
+    final session = FakeTerminalSession(streaming: true);
     final controller = TerminalSessionController(
       host: buildHost('resize-hold-node'),
       repository: connect
@@ -290,7 +236,7 @@ void main() {
       final env = await mountConnectedSurface(tester);
       final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
 
-      env.session.emit(_buildInitialScreen(24));
+      env.session.emitStdout(_buildInitialScreen(24));
       await tester.pump();
       await tester.pump();
 
@@ -312,7 +258,7 @@ void main() {
       expect(env.session.resizes.length, greaterThan(resizesBefore));
 
       // Remote app emits destructive old-grid partial erase and goes quiet 150ms.
-      env.session.emit(_damageChunk);
+      env.session.emitStdout(_damageChunk);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 150));
 
@@ -325,13 +271,13 @@ void main() {
       expect(_sharedCropMatchRatio(before, duringErase), greaterThan(0.99));
 
       // Remote app emits bare clear (\x1b[2J\x1b[3J\x1b[H), then 2ms later full repaint.
-      env.session.emit(_bareClearChunk);
+      env.session.emitStdout(_bareClearChunk);
       await tester.pump(const Duration(milliseconds: 2));
 
       final duringBareClear = await _captureBoundary(tester, env.boundaryKey);
       expect(_sharedCropMatchRatio(before, duringBareClear), greaterThan(0.99));
 
-      env.session.emit(_buildFullRepaint(30));
+      env.session.emitStdout(_buildFullRepaint(30));
       await tester.pump();
 
       // Still within the 60ms healthy settle gap.
@@ -357,7 +303,7 @@ void main() {
       final env = await mountConnectedSurface(tester);
       final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
 
-      env.session.emit(_buildInitialScreen(24));
+      env.session.emitStdout(_buildInitialScreen(24));
       await tester.pump();
       await tester.pump();
 
@@ -368,7 +314,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 260));
 
-      env.session.emit(_damageChunk);
+      env.session.emitStdout(_damageChunk);
       await tester.pump();
 
       // At 120ms (past healthy 60ms, before degraded 240ms): must still hold.
@@ -394,7 +340,7 @@ void main() {
       final env = await mountConnectedSurface(tester);
       final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
 
-      env.session.emit(_buildInitialScreen(24));
+      env.session.emitStdout(_buildInitialScreen(24));
       await tester.pump();
       await tester.pump();
 
@@ -407,7 +353,7 @@ void main() {
 
       // Keep feeding degraded chunks every 150ms so the 240ms gap never expires.
       for (var elapsed = 0; elapsed < 900; elapsed += 150) {
-        env.session.emit(_damageChunk);
+        env.session.emitStdout(_damageChunk);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 150));
       }
@@ -429,7 +375,7 @@ void main() {
       final env = await mountConnectedSurface(tester);
       final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
 
-      env.session.emit(_buildInitialScreen(24));
+      env.session.emitStdout(_buildInitialScreen(24));
       await tester.pump();
       await tester.pump();
 
@@ -440,7 +386,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 260));
 
       // Damage + DA query (\x1b[c) which causes Terminal to emit on onOutput.
-      env.session.emit('$_damageChunk\x1b[c');
+      env.session.emitStdout('$_damageChunk\x1b[c');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 20));
 
@@ -462,7 +408,7 @@ void main() {
     (tester) async {
       final env = await mountConnectedSurface(tester);
 
-      env.session.emit(_buildInitialScreen(80));
+      env.session.emitStdout(_buildInitialScreen(80));
       await tester.pump();
       await tester.pump();
 
@@ -472,7 +418,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 260));
 
-      env.session.emit(_damageChunk);
+      env.session.emitStdout(_damageChunk);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 20));
 
@@ -495,7 +441,7 @@ void main() {
     (tester) async {
       final env = await mountConnectedSurface(tester);
 
-      env.session.emit(_buildInitialScreen(120));
+      env.session.emitStdout(_buildInitialScreen(120));
       await tester.pump();
       await tester.pump();
 
@@ -532,7 +478,7 @@ void main() {
       );
 
       // Transient erase + bare clear + full repaint with scrollback.
-      env.session.emit(_damageChunk);
+      env.session.emitStdout(_damageChunk);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(viewState.isStickingToBottom, isFalse, reason: 'step 3: stickToBottom');
@@ -542,9 +488,9 @@ void main() {
         reason: 'step 3: after damage',
       );
 
-      env.session.emit(_bareClearChunk);
+      env.session.emitStdout(_bareClearChunk);
       await tester.pump(const Duration(milliseconds: 2));
-      env.session.emit(_buildFullRepaint(90));
+      env.session.emitStdout(_buildFullRepaint(90));
       await tester.pump();
       expect(viewState.isStickingToBottom, isFalse, reason: 'step 4: stickToBottom');
       expect(
@@ -566,7 +512,7 @@ void main() {
       );
 
       // Subsequent output must still not yank the user to the bottom.
-      env.session.emit(_buildFullRepaint(10, prefix: 'LATER'));
+      env.session.emitStdout(_buildFullRepaint(10, prefix: 'LATER'));
       await tester.pump();
       expect(
         env.scrollController.offset,
@@ -607,7 +553,7 @@ void main() {
       final env = await mountConnectedSurface(tester);
       final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
 
-      env.session.emit(_buildInitialScreen(24));
+      env.session.emitStdout(_buildInitialScreen(24));
       await tester.pump();
       await tester.pump();
 
@@ -619,14 +565,14 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 260));
 
-      env.session.emit(_damageChunk);
+      env.session.emitStdout(_damageChunk);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 150));
 
       final duringErase = await _captureBoundary(tester, env.boundaryKey);
       expect(_sharedCropMatchRatio(before, duringErase), greaterThan(0.99));
 
-      env.session.emit('$_bareClearChunk${_buildFullRepaint(32)}');
+      env.session.emitStdout('$_bareClearChunk${_buildFullRepaint(32)}');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 70));
 
@@ -641,7 +587,7 @@ void main() {
     (tester) async {
       final env = await mountConnectedSurface(tester);
 
-      env.session.emit(_buildInitialScreen(24));
+      env.session.emitStdout(_buildInitialScreen(24));
       await tester.pump();
       await tester.pump();
 
@@ -652,12 +598,12 @@ void main() {
       await tester.pump(const Duration(milliseconds: 260));
 
       // Healthy chunk arms the 60ms settle timer.
-      env.session.emit(_buildFullRepaint(24, prefix: 'FIRST'));
+      env.session.emitStdout(_buildFullRepaint(24, prefix: 'FIRST'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 40));
 
       // Before the 60ms timer fires, open an unclosed DEC 2026 block.
-      env.session.emit('\x1b[?2026h\x1b[2J\x1b[H');
+      env.session.emitStdout('\x1b[?2026h\x1b[2J\x1b[H');
       await tester.pump();
 
       // Advance past the original 60ms settle timer while 2026 is still open.
@@ -670,7 +616,7 @@ void main() {
       );
 
       // Close 2026 with full repaint -> releases after 60ms settle gap.
-      env.session.emit('${_buildFullRepaint(28, prefix: 'SECOND')}\x1b[?2026l');
+      env.session.emitStdout('${_buildFullRepaint(28, prefix: 'SECOND')}\x1b[?2026l');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 70));
 
@@ -721,7 +667,7 @@ void main() {
             await tester.pump(Duration(milliseconds: dtMs));
             prevT = t;
           }
-          env.session.emitBytes(bytes);
+          env.session.emitStdoutBytes(bytes);
           await tester.pump();
           if (resized) {
             final frame = await _captureBoundary(tester, env.boundaryKey);

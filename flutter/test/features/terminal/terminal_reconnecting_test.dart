@@ -235,12 +235,16 @@ void main() {
       addTearDown(roomController.dispose);
 
       var relayResets = 0;
+      final relayResetDone = Completer<void>();
       final coordinator = AppResumeCoordinator(
         roomController: roomController,
         workspaceController: workspace,
         dialLibrary: backend,
         resetRelay: () async {
           relayResets += 1;
+          if (!relayResetDone.isCompleted) {
+            relayResetDone.complete();
+          }
         },
         initialState: AppLifecycleState.resumed,
       );
@@ -248,6 +252,21 @@ void main() {
 
       final sessionCtrl = workspace.open(buildHost('gpu'));
       await sessionCtrl.connect();
+
+      Future<void> waitForSession(bool Function() predicate) {
+        if (predicate()) {
+          return Future<void>.value();
+        }
+        final completer = Completer<void>();
+        void check() {
+          if (!completer.isCompleted && predicate()) {
+            sessionCtrl.removeListener(check);
+            completer.complete();
+          }
+        }
+        sessionCtrl.addListener(check);
+        return completer.future.timeout(const Duration(seconds: 2));
+      }
 
       final observedOverlays = <TerminalOverlayState>[];
       sessionCtrl.addListener(() {
@@ -258,7 +277,9 @@ void main() {
       port.sendPort.send(
         '{"event":"status","state":"ready","route":"direct","rtt_ms":8,"link":"up"}',
       );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await waitForSession(
+        () => sessionCtrl.tunnelRoute != null && !sessionCtrl.tunnelRoute!.linkDown,
+      );
 
       expect(session.isAlive, isTrue);
       expect(sessionCtrl.status, TerminalConnectionStatus.connected);
@@ -273,7 +294,7 @@ void main() {
       port.sendPort.send(
         '{"event":"status","state":"ready","route":"direct","rtt_ms":8,"link":"down"}',
       );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await waitForSession(() => sessionCtrl.tunnelRoute?.linkDown == true);
 
       expect(session.isAlive, isTrue);
       // Raw route reports linkDown immediately, while the 1.5s grace delay
@@ -287,7 +308,8 @@ void main() {
 
       coordinator.handleLifecycleState(AppLifecycleState.inactive);
       coordinator.handleLifecycleState(AppLifecycleState.resumed);
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await relayResetDone.future.timeout(const Duration(seconds: 2));
+      await pumpEventQueue();
 
       expect(relayResets, 1);
       expect(backend.probes, [0]);
@@ -300,7 +322,7 @@ void main() {
       port.sendPort.send(
         '{"event":"status","state":"ready","route":"direct","rtt_ms":8,"link":"up"}',
       );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await waitForSession(() => sessionCtrl.tunnelRoute?.linkDown == false);
 
       expect(session.isAlive, isTrue);
       expect(sessionCtrl.linkReconnecting, isFalse);
@@ -590,9 +612,7 @@ void main() {
       // Tap Reconnect button: pops the sheet and triggers a fresh reconnect.
       expect(repository.connectCount, 1);
       await tester.tap(find.byKey(terminalRecoveryReconnectKey));
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
-      );
+      await tester.runAsync(pumpEventQueue);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byKey(terminalRecoverySheetKey), findsNothing);

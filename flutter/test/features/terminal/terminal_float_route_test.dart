@@ -49,6 +49,34 @@ TerminalSessionController _buildSessionController() {
   );
 }
 
+Future<void> _pumpRouteHost(
+  WidgetTester tester, {
+  required void Function(BuildContext context) onOpen,
+  String buttonLabel = 'Open',
+  bool disableAnimations = false,
+  TargetPlatform? platform,
+}) {
+  return tester.pumpWidget(
+    MaterialApp(
+      theme: platform != null ? ThemeData(platform: platform) : null,
+      builder: disableAnimations
+          ? (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(disableAnimations: true),
+              child: child!,
+            )
+          : null,
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: TextButton(
+            onPressed: () => onOpen(context),
+            child: Text(buttonLabel),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 void main() {
   group('terminalFloatingTargetAlignment', () {
     test('maps left and right edges with clamped vertical fractions', () {
@@ -86,39 +114,29 @@ void main() {
       late TerminalFloatablePageRoute<String> pushedRoute;
       String? popResult;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => Scaffold(
+      await _pumpRouteHost(
+        tester,
+        onOpen: (context) {
+          pushedRoute = TerminalFloatablePageRoute<String>(
+            floatTargetAlignment: () => expectedAlignment,
+            builder: (pageContext) => Scaffold(
               body: TextButton(
                 onPressed: () {
-                  pushedRoute = TerminalFloatablePageRoute<String>(
-                    floatTargetAlignment: () => expectedAlignment,
-                    builder: (pageContext) => Scaffold(
-                      body: TextButton(
-                        onPressed: () {
-                          TerminalFloatablePageRoute.popAsFloat<String>(
-                            pageContext,
-                            result: 'floated',
-                          );
-                        },
-                        child: const Text('Float now'),
-                      ),
-                    ),
-                  );
-                  unawaited(
-                    Navigator.of(context).push<String>(pushedRoute).then((
-                      value,
-                    ) {
-                      popResult = value;
-                    }),
+                  TerminalFloatablePageRoute.popAsFloat<String>(
+                    pageContext,
+                    result: 'floated',
                   );
                 },
-                child: const Text('Open'),
+                child: const Text('Float now'),
               ),
             ),
-          ),
-        ),
+          );
+          unawaited(
+            Navigator.of(context).push<String>(pushedRoute).then((value) {
+              popResult = value;
+            }),
+          );
+        },
       );
 
       await tester.tap(find.text('Open'));
@@ -168,34 +186,23 @@ void main() {
       late TerminalFloatablePageRoute<String> pushedRoute;
       String? popResult;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => Scaffold(
+      await _pumpRouteHost(
+        tester,
+        onOpen: (context) {
+          pushedRoute = TerminalFloatablePageRoute<String>(
+            builder: (pageContext) => Scaffold(
               body: TextButton(
-                onPressed: () {
-                  pushedRoute = TerminalFloatablePageRoute<String>(
-                    builder: (pageContext) => Scaffold(
-                      body: TextButton(
-                        onPressed: () =>
-                            Navigator.of(pageContext).pop('backed'),
-                        child: const Text('Back now'),
-                      ),
-                    ),
-                  );
-                  unawaited(
-                    Navigator.of(context).push<String>(pushedRoute).then((
-                      value,
-                    ) {
-                      popResult = value;
-                    }),
-                  );
-                },
-                child: const Text('Open'),
+                onPressed: () => Navigator.of(pageContext).pop('backed'),
+                child: const Text('Back now'),
               ),
             ),
-          ),
-        ),
+          );
+          unawaited(
+            Navigator.of(context).push<String>(pushedRoute).then((value) {
+              popResult = value;
+            }),
+          );
+        },
       );
 
       await tester.tap(find.text('Open'));
@@ -220,36 +227,25 @@ void main() {
     ) async {
       late TerminalFloatablePageRoute<bool> pushedRoute;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(disableAnimations: true),
-            child: child!,
-          ),
-          home: Builder(
-            builder: (context) => Scaffold(
+      await _pumpRouteHost(
+        tester,
+        disableAnimations: true,
+        onOpen: (context) {
+          pushedRoute = TerminalFloatablePageRoute<bool>(
+            builder: (pageContext) => Scaffold(
               body: TextButton(
                 onPressed: () {
-                  pushedRoute = TerminalFloatablePageRoute<bool>(
-                    builder: (pageContext) => Scaffold(
-                      body: TextButton(
-                        onPressed: () {
-                          TerminalFloatablePageRoute.popAsFloat<bool>(
-                            pageContext,
-                            result: false,
-                          );
-                        },
-                        child: const Text('Float reduced motion'),
-                      ),
-                    ),
+                  TerminalFloatablePageRoute.popAsFloat<bool>(
+                    pageContext,
+                    result: false,
                   );
-                  unawaited(Navigator.of(context).push<bool>(pushedRoute));
                 },
-                child: const Text('Open'),
+                child: const Text('Float reduced motion'),
               ),
             ),
-          ),
-        ),
+          );
+          unawaited(Navigator.of(context).push<bool>(pushedRoute));
+        },
       );
 
       await tester.tap(find.text('Open'));
@@ -286,29 +282,21 @@ void main() {
       tester,
     ) async {
       late TerminalFloatablePageRoute<void> pushedRoute;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => TextButton(
-              onPressed: () {
-                pushedRoute = TerminalFloatablePageRoute<void>(
-                  builder: (routeContext) => PopScope(
-                    canPop: false,
-                    child: TextButton(
-                      onPressed: () =>
-                          TerminalFloatablePageRoute.popAsFloat<void>(
-                            routeContext,
-                          ),
-                      child: const Text('Float blocked'),
-                    ),
-                  ),
-                );
-                unawaited(Navigator.of(context).push(pushedRoute));
-              },
-              child: const Text('Open'),
+      await _pumpRouteHost(
+        tester,
+        onOpen: (context) {
+          pushedRoute = TerminalFloatablePageRoute<void>(
+            builder: (routeContext) => PopScope(
+              canPop: false,
+              child: TextButton(
+                onPressed: () =>
+                    TerminalFloatablePageRoute.popAsFloat<void>(routeContext),
+                child: const Text('Float blocked'),
+              ),
             ),
-          ),
-        ),
+          );
+          unawaited(Navigator.of(context).push(pushedRoute));
+        },
       );
 
       await tester.tap(find.text('Open'));
@@ -325,37 +313,27 @@ void main() {
       tester,
     ) async {
       final results = <bool>[];
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => TextButton(
-              onPressed: () {
-                unawaited(
-                  Navigator.of(context).push(
-                    TerminalFloatablePageRoute<void>(
-                      builder: (routeContext) => TextButton(
-                        onPressed: () {
-                          results.add(
-                            TerminalFloatablePageRoute.popAsFloat<void>(
-                              routeContext,
-                            ),
-                          );
-                          results.add(
-                            TerminalFloatablePageRoute.popAsFloat<void>(
-                              routeContext,
-                            ),
-                          );
-                        },
-                        child: const Text('Float twice'),
-                      ),
-                    ),
-                  ),
-                );
-              },
-              child: const Text('Open'),
+      await _pumpRouteHost(
+        tester,
+        onOpen: (context) {
+          unawaited(
+            Navigator.of(context).push(
+              TerminalFloatablePageRoute<void>(
+                builder: (routeContext) => TextButton(
+                  onPressed: () {
+                    results.add(
+                      TerminalFloatablePageRoute.popAsFloat<void>(routeContext),
+                    );
+                    results.add(
+                      TerminalFloatablePageRoute.popAsFloat<void>(routeContext),
+                    );
+                  },
+                  child: const Text('Float twice'),
+                ),
+              ),
             ),
-          ),
-        ),
+          );
+        },
       );
 
       await tester.tap(find.text('Open'));
@@ -370,6 +348,53 @@ void main() {
   });
 
   group('Floatable viewers integration', () {
+    Future<void> verifyViewerFloatAndBack(
+      WidgetTester tester, {
+      required String openLabel,
+      required Alignment targetAlignment,
+      required void Function(BuildContext context) onOpen,
+      required Finder floatButton,
+      required Finder backButton,
+      VoidCallback? afterFloatMidTransition,
+      VoidCallback? afterFloatSettled,
+      VoidCallback? afterBackSettled,
+    }) async {
+      await _pumpRouteHost(tester, buttonLabel: openLabel, onOpen: onOpen);
+
+      // Float path -> shrink transition.
+      await tester.tap(find.text(openLabel));
+      await tester.pumpAndSettle();
+      await tester.tap(floatButton);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      afterFloatMidTransition?.call();
+      final shrinkFinder = find.byKey(
+        TerminalFloatablePageRoute.shrinkTransitionKey,
+      );
+      expect(shrinkFinder, findsOneWidget);
+      final transform = tester.widget<Transform>(shrinkFinder);
+      expect(transform.alignment, targetAlignment);
+      expect(transform.transform.storage[0], lessThan(1.0));
+      expect(transform.transform.storage[5], lessThan(1.0));
+
+      await tester.pumpAndSettle();
+      afterFloatSettled?.call();
+      expect(find.text(openLabel), findsOneWidget);
+
+      // Back path -> default transition (no shrink).
+      await tester.tap(find.text(openLabel));
+      await tester.pumpAndSettle();
+      await tester.tap(backButton);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(shrinkFinder, findsNothing);
+      await tester.pumpAndSettle();
+      afterBackSettled?.call();
+      expect(find.text(openLabel), findsOneWidget);
+    }
+
     testWidgets(
       'TerminalFileViewerPage float button shrinks while back button does not',
       (tester) async {
@@ -382,74 +407,38 @@ void main() {
         );
         final floatedItems = <TerminalFloatingItem>[];
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: TextButton(
-                  onPressed: () {
-                    unawaited(
-                      showTerminalFileViewer(
-                        context: context,
-                        session: session,
-                        palette: palette,
-                        brightness: Brightness.dark,
-                        path: '/home/u/repo/README.md',
-                        initialFloatingItem: TerminalFloatingItem(
-                          id: TerminalFloatingItem.idFor(
-                            '/home/u/repo/README.md',
-                          ),
-                          nodeId: 'node-a',
-                          path: '/home/u/repo/README.md',
-                          title: 'README.md',
-                          subtitle: '~/repo',
-                          cachedText: '# Hello\n\nCached text.\n',
-                          floatedAt: DateTime(2026),
-                        ),
-                        onFloatItem: floatedItems.add,
-                        floatTargetAlignment: () => targetAlignment,
-                      ),
-                    );
-                  },
-                  child: const Text('Open File'),
-                ),
-              ),
-            ),
+        await verifyViewerFloatAndBack(
+          tester,
+          openLabel: 'Open File',
+          targetAlignment: targetAlignment,
+          floatButton: find.byKey(
+            const ValueKey('terminal-file-viewer-minimize'),
           ),
+          backButton: find.byTooltip('Back'),
+          afterFloatMidTransition: () => expect(floatedItems, hasLength(1)),
+          onOpen: (context) {
+            unawaited(
+              showTerminalFileViewer(
+                context: context,
+                session: session,
+                palette: palette,
+                brightness: Brightness.dark,
+                path: '/home/u/repo/README.md',
+                initialFloatingItem: TerminalFloatingItem(
+                  id: TerminalFloatingItem.idFor('/home/u/repo/README.md'),
+                  nodeId: 'node-a',
+                  path: '/home/u/repo/README.md',
+                  title: 'README.md',
+                  subtitle: '~/repo',
+                  cachedText: '# Hello\n\nCached text.\n',
+                  floatedAt: DateTime(2026),
+                ),
+                onFloatItem: floatedItems.add,
+                floatTargetAlignment: () => targetAlignment,
+              ),
+            );
+          },
         );
-
-        // Float path -> shrink transition.
-        await tester.tap(find.text('Open File'));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('terminal-file-viewer-minimize')),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 120));
-
-        expect(floatedItems, hasLength(1));
-        final shrinkFinder = find.byKey(
-          TerminalFloatablePageRoute.shrinkTransitionKey,
-        );
-        expect(shrinkFinder, findsOneWidget);
-        final transform = tester.widget<Transform>(shrinkFinder);
-        expect(transform.alignment, targetAlignment);
-        expect(transform.transform.storage[0], lessThan(1.0));
-        expect(transform.transform.storage[5], lessThan(1.0));
-
-        await tester.pumpAndSettle();
-        expect(find.text('Open File'), findsOneWidget);
-
-        // Back path -> default transition (no shrink).
-        await tester.tap(find.text('Open File'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byTooltip('Back'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 120));
-
-        expect(shrinkFinder, findsNothing);
-        await tester.pumpAndSettle();
-        expect(find.text('Open File'), findsOneWidget);
       },
     );
 
@@ -465,78 +454,44 @@ void main() {
         );
         final floatedItems = <TerminalFloatingItem>[];
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: TextButton(
-                  onPressed: () {
-                    unawaited(
-                      showTerminalDiffViewer(
-                        context: context,
-                        session: session,
-                        palette: palette,
-                        brightness: Brightness.dark,
-                        path: '/home/u/repo/lib/app.dart',
-                        repo: '/home/u/repo',
-                        initialFloatingItem: TerminalFloatingItem(
-                          id: TerminalFloatingItem.idForDiff(
-                            '/home/u/repo/lib/app.dart',
-                            staged: false,
-                          ),
-                          nodeId: 'node-a',
-                          path: '/home/u/repo/lib/app.dart',
-                          title: 'app.dart',
-                          subtitle: 'Diff · ~/repo/lib',
-                          kind: TerminalFloatingItemKind.diff,
-                          diffRepo: '/home/u/repo',
-                          cachedText: '@@ -1 +1 @@\n-old\n+new\n',
-                          floatedAt: DateTime(2026),
-                        ),
-                        onFloatItem: floatedItems.add,
-                        floatTargetAlignment: () => targetAlignment,
-                      ),
-                    );
-                  },
-                  child: const Text('Open Diff'),
-                ),
-              ),
-            ),
+        await verifyViewerFloatAndBack(
+          tester,
+          openLabel: 'Open Diff',
+          targetAlignment: targetAlignment,
+          floatButton: find.byKey(
+            const ValueKey('terminal-diff-viewer-minimize'),
           ),
+          backButton: find.byTooltip('Back'),
+          afterFloatMidTransition: () => expect(floatedItems, hasLength(1)),
+          onOpen: (context) {
+            unawaited(
+              showTerminalDiffViewer(
+                context: context,
+                session: session,
+                palette: palette,
+                brightness: Brightness.dark,
+                path: '/home/u/repo/lib/app.dart',
+                repo: '/home/u/repo',
+                initialFloatingItem: TerminalFloatingItem(
+                  id: TerminalFloatingItem.idForDiff(
+                    '/home/u/repo/lib/app.dart',
+                    staged: false,
+                  ),
+                  nodeId: 'node-a',
+                  path: '/home/u/repo/lib/app.dart',
+                  title: 'app.dart',
+                  subtitle: 'Diff · ~/repo/lib',
+                  kind: TerminalFloatingItemKind.diff,
+                  diffRepo: '/home/u/repo',
+                  cachedText: '@@ -1 +1 @@\n-old\n+new\n',
+                  floatedAt: DateTime(2026),
+                ),
+                onFloatItem: floatedItems.add,
+                floatTargetAlignment: () => targetAlignment,
+              ),
+            );
+          },
         );
-
-        // Float path -> shrink transition.
-        await tester.tap(find.text('Open Diff'));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('terminal-diff-viewer-minimize')),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 120));
-
-        expect(floatedItems, hasLength(1));
-        final shrinkFinder = find.byKey(
-          TerminalFloatablePageRoute.shrinkTransitionKey,
-        );
-        expect(shrinkFinder, findsOneWidget);
-        final transform = tester.widget<Transform>(shrinkFinder);
-        expect(transform.alignment, targetAlignment);
-        expect(transform.transform.storage[0], lessThan(1.0));
-        expect(transform.transform.storage[5], lessThan(1.0));
-
-        await tester.pumpAndSettle();
-        expect(find.text('Open Diff'), findsOneWidget);
-
-        // Back path -> default transition (no shrink).
-        await tester.tap(find.text('Open Diff'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byTooltip('Back'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 120));
-
-        expect(shrinkFinder, findsNothing);
-        await tester.pumpAndSettle();
-        expect(find.text('Open Diff'), findsOneWidget);
       },
     );
 
@@ -555,70 +510,36 @@ void main() {
         MaterialPageRoute<bool>? activeRoute;
         bool? lastMinimized;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: TextButton(
-                  onPressed: () {
-                    unawaited(
-                      showTerminalDevPreview(
-                        context: context,
-                        sessionListenable: sessionListenable,
-                        palette: palette,
-                        brightness: Brightness.dark,
-                        floatTargetAlignment: () => targetAlignment,
-                        onRouteCreated: (route) => activeRoute = route,
-                        onFloat: () {
-                          final route = activeRoute;
-                          if (route is TerminalFloatablePageRoute<bool>) {
-                            route.markPopAsFloat();
-                          }
-                          Navigator.of(context).pop(true);
-                        },
-                      ).then((value) {
-                        lastMinimized = value;
-                      }),
-                    );
-                  },
-                  child: const Text('Open Preview'),
-                ),
-              ),
-            ),
-          ),
+        await verifyViewerFloatAndBack(
+          tester,
+          openLabel: 'Open Preview',
+          targetAlignment: targetAlignment,
+          floatButton: find.byKey(TerminalDevPreviewOverlay.floatButtonKey),
+          backButton: find.byKey(TerminalDevPreviewOverlay.backButtonKey),
+          afterFloatSettled: () => expect(lastMinimized, isTrue),
+          afterBackSettled: () => expect(lastMinimized, isFalse),
+          onOpen: (context) {
+            unawaited(
+              showTerminalDevPreview(
+                context: context,
+                sessionListenable: sessionListenable,
+                palette: palette,
+                brightness: Brightness.dark,
+                floatTargetAlignment: () => targetAlignment,
+                onRouteCreated: (route) => activeRoute = route,
+                onFloat: () {
+                  final route = activeRoute;
+                  if (route is TerminalFloatablePageRoute<bool>) {
+                    route.markPopAsFloat();
+                  }
+                  Navigator.of(context).pop(true);
+                },
+              ).then((value) {
+                lastMinimized = value;
+              }),
+            );
+          },
         );
-
-        // Float path -> shrink transition.
-        await tester.tap(find.text('Open Preview'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.floatButtonKey));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 120));
-
-        final shrinkFinder = find.byKey(
-          TerminalFloatablePageRoute.shrinkTransitionKey,
-        );
-        expect(shrinkFinder, findsOneWidget);
-        final transform = tester.widget<Transform>(shrinkFinder);
-        expect(transform.alignment, targetAlignment);
-        expect(transform.transform.storage[0], lessThan(1.0));
-        expect(transform.transform.storage[5], lessThan(1.0));
-
-        await tester.pumpAndSettle();
-        expect(lastMinimized, isTrue);
-        expect(find.text('Open Preview'), findsOneWidget);
-
-        // Back path -> default transition (no shrink).
-        await tester.tap(find.text('Open Preview'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(TerminalDevPreviewOverlay.backButtonKey));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 120));
-
-        expect(shrinkFinder, findsNothing);
-        await tester.pumpAndSettle();
-        expect(lastMinimized, isFalse);
-        expect(find.text('Open Preview'), findsOneWidget);
       },
     );
 
@@ -631,34 +552,27 @@ void main() {
         );
         late TerminalFloatablePageRoute<String> pushedRoute;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => Scaffold(
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore card',
+          onOpen: (context) {
+            pushedRoute = TerminalFloatablePageRoute<String>(
+              floatTargetAlignment: () => expectedAlignment,
+              expandFromFloat: true,
+              builder: (pageContext) => Scaffold(
                 body: TextButton(
                   onPressed: () {
-                    pushedRoute = TerminalFloatablePageRoute<String>(
-                      floatTargetAlignment: () => expectedAlignment,
-                      expandFromFloat: true,
-                      builder: (pageContext) => Scaffold(
-                        body: TextButton(
-                          onPressed: () {
-                            TerminalFloatablePageRoute.popAsFloat<String>(
-                              pageContext,
-                              result: 'floated',
-                            );
-                          },
-                          child: const Text('Float again'),
-                        ),
-                      ),
+                    TerminalFloatablePageRoute.popAsFloat<String>(
+                      pageContext,
+                      result: 'floated',
                     );
-                    unawaited(Navigator.of(context).push<String>(pushedRoute));
                   },
-                  child: const Text('Restore card'),
+                  child: const Text('Float again'),
                 ),
               ),
-            ),
-          ),
+            );
+            unawaited(Navigator.of(context).push<String>(pushedRoute));
+          },
         );
 
         await tester.tap(find.text('Restore card'));
@@ -722,32 +636,22 @@ void main() {
     testWidgets(
       'expandFromFloat skips scale transform when disableAnimations is true',
       (tester) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context).copyWith(disableAnimations: true),
-              child: child!,
-            ),
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: TextButton(
-                  onPressed: () {
-                    unawaited(
-                      Navigator.of(context).push<void>(
-                        TerminalFloatablePageRoute<void>(
-                          expandFromFloat: true,
-                          builder: (_) => const Scaffold(
-                            body: Text('Reduced motion restored'),
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                  child: const Text('Restore reduced'),
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore reduced',
+          disableAnimations: true,
+          onOpen: (context) {
+            unawaited(
+              Navigator.of(context).push<void>(
+                TerminalFloatablePageRoute<void>(
+                  expandFromFloat: true,
+                  builder: (_) => const Scaffold(
+                    body: Text('Reduced motion restored'),
+                  ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         );
 
         await tester.tap(find.text('Restore reduced'));
@@ -768,29 +672,21 @@ void main() {
       (tester) async {
         late TerminalFloatablePageRoute<String> pushedRoute;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => Scaffold(
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore',
+          onOpen: (context) {
+            pushedRoute = TerminalFloatablePageRoute<String>(
+              expandFromFloat: true,
+              builder: (pageContext) => Scaffold(
                 body: TextButton(
-                  onPressed: () {
-                    pushedRoute = TerminalFloatablePageRoute<String>(
-                      expandFromFloat: true,
-                      builder: (pageContext) => Scaffold(
-                        body: TextButton(
-                          onPressed: () =>
-                              Navigator.of(pageContext).pop('backed'),
-                          child: const Text('Back'),
-                        ),
-                      ),
-                    );
-                    unawaited(Navigator.of(context).push<String>(pushedRoute));
-                  },
-                  child: const Text('Restore'),
+                  onPressed: () => Navigator.of(pageContext).pop('backed'),
+                  child: const Text('Back'),
                 ),
               ),
-            ),
-          ),
+            );
+            unawaited(Navigator.of(context).push<String>(pushedRoute));
+          },
         );
 
         await tester.tap(find.text('Restore'));
@@ -825,31 +721,24 @@ void main() {
         late NavigatorState navigator;
         String? popResult = 'unset';
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.iOS),
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: TextButton(
-                  onPressed: () {
-                    navigator = Navigator.of(context);
-                    pushedRoute = TerminalFloatablePageRoute<String>(
-                      expandFromFloat: true,
-                      builder: (_) => const Scaffold(
-                        body: Center(child: Text('Restored floating page')),
-                      ),
-                    );
-                    unawaited(
-                      navigator.push<String>(pushedRoute).then((value) {
-                        popResult = value;
-                      }),
-                    );
-                  },
-                  child: const Text('Restore'),
-                ),
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore',
+          platform: TargetPlatform.iOS,
+          onOpen: (context) {
+            navigator = Navigator.of(context);
+            pushedRoute = TerminalFloatablePageRoute<String>(
+              expandFromFloat: true,
+              builder: (_) => const Scaffold(
+                body: Center(child: Text('Restored floating page')),
               ),
-            ),
-          ),
+            );
+            unawaited(
+              navigator.push<String>(pushedRoute).then((value) {
+                popResult = value;
+              }),
+            );
+          },
         );
 
         await tester.tap(find.text('Restore'));
@@ -891,45 +780,38 @@ void main() {
         late TerminalFloatablePageRoute<String> pushedRoute;
         var tapCount = 0;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.iOS),
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: TextButton(
-                  onPressed: () {
-                    pushedRoute = TerminalFloatablePageRoute<String>(
-                      expandFromFloat: true,
-                      builder: (pageContext) => Scaffold(
-                        body: Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              TextButton(
-                                onPressed: () => tapCount++,
-                                child: const Text('Tap me'),
-                              ),
-                              TextButton(
-                                onPressed: () {
-                                  TerminalFloatablePageRoute.popAsFloat<String>(
-                                    pageContext,
-                                    result: 'floated',
-                                  );
-                                },
-                                child: const Text('Float again'),
-                              ),
-                            ],
-                          ),
-                        ),
+        await _pumpRouteHost(
+          tester,
+          buttonLabel: 'Restore',
+          platform: TargetPlatform.iOS,
+          onOpen: (context) {
+            pushedRoute = TerminalFloatablePageRoute<String>(
+              expandFromFloat: true,
+              builder: (pageContext) => Scaffold(
+                body: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TextButton(
+                        onPressed: () => tapCount++,
+                        child: const Text('Tap me'),
                       ),
-                    );
-                    unawaited(Navigator.of(context).push<String>(pushedRoute));
-                  },
-                  child: const Text('Restore'),
+                      TextButton(
+                        onPressed: () {
+                          TerminalFloatablePageRoute.popAsFloat<String>(
+                            pageContext,
+                            result: 'floated',
+                          );
+                        },
+                        child: const Text('Float again'),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
-          ),
+            );
+            unawaited(Navigator.of(context).push<String>(pushedRoute));
+          },
         );
 
         await tester.tap(find.text('Restore'));

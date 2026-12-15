@@ -6,35 +6,7 @@ import 'package:flutter/material.dart' hide Image;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vt/vt.dart';
 
-class _RecordingCanvas implements Canvas {
-  _RecordingCanvas(this._inner);
-
-  final Canvas _inner;
-  final List<(Rect, Color)> drawnRects = [];
-  final List<(Paragraph, Offset)> drawnParagraphs = [];
-  final List<(Offset, Offset, Color, double)> drawnLines = [];
-
-  @override
-  void drawRect(Rect rect, Paint paint) {
-    drawnRects.add((rect, paint.color));
-    _inner.drawRect(rect, paint);
-  }
-
-  @override
-  void drawParagraph(Paragraph paragraph, Offset offset) {
-    drawnParagraphs.add((paragraph, offset));
-    _inner.drawParagraph(paragraph, offset);
-  }
-
-  @override
-  void drawLine(Offset p1, Offset p2, Paint paint) {
-    drawnLines.add((p1, p2, paint.color, paint.strokeWidth));
-    _inner.drawLine(p1, p2, paint);
-  }
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
+import 'recording_canvas.dart';
 
 const _kTheme = TerminalTheme(
   cursor: Color(0xFFFFFFFF),
@@ -71,7 +43,7 @@ void main() {
       );
 
       final recorder = PictureRecorder();
-      final recording = _RecordingCanvas(Canvas(recorder));
+      final recording = RecordingCanvas(Canvas(recorder));
       final painted = painter.paint(
         recording,
         frame,
@@ -121,7 +93,7 @@ void main() {
       );
 
       final recorder = PictureRecorder();
-      final recording = _RecordingCanvas(Canvas(recorder));
+      final recording = RecordingCanvas(Canvas(recorder));
       painter.paint(recording, frame, paintAll: true, localEcho: overlay);
       recorder.endRecording().dispose();
 
@@ -157,7 +129,7 @@ void main() {
       );
 
       final recorder = PictureRecorder();
-      final recording = _RecordingCanvas(Canvas(recorder));
+      final recording = RecordingCanvas(Canvas(recorder));
       painter.paint(
         recording,
         frame,
@@ -201,7 +173,7 @@ void main() {
       );
 
       final r1 = PictureRecorder();
-      final c1 = _RecordingCanvas(Canvas(r1));
+      final c1 = RecordingCanvas(Canvas(r1));
       expect(
         painter.paint(c1, cleanFrame, localEcho: overlay),
         isTrue,
@@ -210,7 +182,7 @@ void main() {
       r1.endRecording().dispose();
 
       final r2 = PictureRecorder();
-      final c2 = _RecordingCanvas(Canvas(r2));
+      final c2 = RecordingCanvas(Canvas(r2));
       expect(
         painter.paint(c2, cleanFrame),
         isFalse,

@@ -75,7 +75,7 @@ _connectSwitchController({
     repository: repository,
   );
   await controller.connect();
-  await Future<void>.delayed(Duration.zero);
+  await pumpEventQueue();
   return (session, controller);
 }
 
@@ -138,7 +138,7 @@ void main() {
       // Even if tab1 emits output while selectTab is still in flight, the
       // scrim stays up until selectTab returns AND the new tab redraws.
       session.emitStdout('stale output from tab1\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isTrue);
 
       session.releaseNextTabAction(
@@ -158,7 +158,7 @@ void main() {
 
       // First stdout chunk after tabAction lifts the scrim immediately.
       session.emitStdout('\x1b[2Jtab3 screen ready\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isFalse);
       expect(controller.switchingTabTitle, isNull);
     });
@@ -249,7 +249,7 @@ void main() {
       );
       expect(await first, isTrue);
       session.emitStdout('tab2 frame\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isTrue);
       expect(controller.switchingTabId, 'tab3');
 
@@ -268,7 +268,7 @@ void main() {
       expect(await second, isTrue);
       expect(controller.isSwitchingTab, isTrue);
       session.emitStdout('tab3 frame\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isFalse);
     });
 
@@ -319,7 +319,7 @@ void main() {
       // Connect completes and initial poll reports tab1 active: must NOT
       // overwrite target tab3's header directory with /repo/tab1.
       await controller.connect();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.cwd, '/repo/tab3');
       expect(controller.activeTab?.id, 'tab1');
 
@@ -327,7 +327,7 @@ void main() {
       // even though _cwd was already '/repo/tab3' from pre-connect switch.
       session.holdTabActions = true;
       final done = controller.selectTab('tab3');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(
         session.commands,
         [gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')],
@@ -385,7 +385,7 @@ void main() {
 
       controller.beginTabSwitch('tab3', title: 'deploy');
       await controller.connect();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
 
       expect(controller.activeTab?.id, 'tab3');
       expect(controller.cwd, '/repo/tab3');
@@ -422,7 +422,7 @@ void main() {
           const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
 
       await controller.connect();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.cwd, '/repo/tab1');
       expect(controller.gitBranch, 'main');
 
@@ -432,7 +432,7 @@ void main() {
       expect(controller.gitBranch, isNull);
 
       controller.cancelTabSwitch();
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isFalse);
       expect(controller.cwd, '/repo/tab1');
       expect(controller.cwdPlaceholder, isNull);
@@ -935,7 +935,7 @@ void main() {
         // Stale output from the previous tab while newTab is in flight does not
         // dismiss the overlay.
         session.emitStdout('stale previous tab bytes\r\n');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(controller.isSwitchingTab, isTrue);
         expect(controller.isCreatingTab, isTrue);
 
@@ -962,7 +962,7 @@ void main() {
 
         // First stdout chunk after reply lifts the overlay cleanly.
         session.emitStdout('\x1b[2Jclaude ready\r\n');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(controller.isSwitchingTab, isFalse);
         expect(controller.isCreatingTab, isFalse);
         expect(controller.isAwaitingSwitchRedraw, isFalse);
@@ -1106,7 +1106,7 @@ void main() {
 
         // Stdout while selectTab is still in flight does not dismiss overlay.
         session.emitStdout('tab3 noise\r\n');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(controller.isSwitchingTab, isTrue);
 
         // selectTab reply lands + stdout redraws -> overlay dismisses cleanly.
@@ -1128,7 +1128,7 @@ void main() {
         expect(controller.switchingTabId, 'tab2');
 
         session.emitStdout('\x1b[2Jworker ready\r\n');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(controller.isSwitchingTab, isFalse);
         expect(controller.isCreatingTab, isFalse);
       },
@@ -1156,7 +1156,7 @@ void main() {
         expect(controller.cwd, '/repo/pi-session');
 
         session.emitStdout('pi prompt\r\n');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(controller.isSwitchingTab, isFalse);
         expect(controller.isCreatingTab, isFalse);
       },
@@ -1330,7 +1330,7 @@ void main() {
         expect(controller.switchingTabId, 'tab2');
 
         session.emitStdout('ready\r\n');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(controller.isSwitchingTab, isFalse);
         expect(controller.isCreatingTab, isFalse);
       },
@@ -1370,7 +1370,7 @@ void main() {
         // Simulate backgrounding + session death + foreground silent reconnect.
         firstSession.alive = false;
         await controller.handleAppResumed();
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
 
         expect(controller.isConnected, isTrue);
         expect(controller.isSwitchingTab, isFalse);
@@ -1485,11 +1485,11 @@ void main() {
       expect(controller.isSwitchingTab, isTrue);
 
       session.emitStdout('old noise\x1b[2J\x1b[3');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isTrue);
 
       session.emitStdout('J\x1b[Hnew tab content');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isFalse);
     });
 
@@ -1598,7 +1598,7 @@ void main() {
 
       // Reset + replay lands on stdout BEFORE the tunn.ctrl JSON reply arrives.
       session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isTrue);
 
       // Once selectTab reply lands, overlay clears immediately without waiting
@@ -1652,7 +1652,7 @@ void main() {
       // tab2's reset + replay arrives while tab3 is in flight: must NOT spoof
       // tab3's redraw boundary.
       session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isTrue);
       expect(controller.switchingTabId, 'tab3');
 
@@ -1674,7 +1674,7 @@ void main() {
 
       // tab3's reset + replay dismisses the overlay.
       session.emitStdout('${terminalSwitchResetMarker}tab3 replay\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isFalse);
     });
 
@@ -1710,12 +1710,12 @@ void main() {
 
       // Stale output from tab1 must not dismiss the overlay.
       session.emitStdout('stale tab1 output\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isTrue);
 
       // Reset + new tab output dismisses immediately.
       session.emitStdout('${terminalSwitchResetMarker}claude ready\r\n');
-      await Future<void>.delayed(Duration.zero);
+      await pumpEventQueue();
       expect(controller.isSwitchingTab, isFalse);
       expect(controller.isCreatingTab, isFalse);
     });
@@ -1791,7 +1791,7 @@ void main() {
         // tab2's queued protoSwitchReset + replay arrives while selectTab(tab3)
         // is in flight: it must NOT satisfy tab3's redraw.
         session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(controller.isSwitchingTab, isTrue);
 
         session.releaseNextTabAction(
@@ -1812,7 +1812,7 @@ void main() {
         expect(controller.switchingTabId, 'tab3');
 
         session.emitStdout('${terminalSwitchResetMarker}tab3 replay\r\n');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(controller.isSwitchingTab, isFalse);
       },
     );

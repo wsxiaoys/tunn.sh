@@ -32,16 +32,9 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 import '../../support/test_ssh_key.dart';
 import '../push/push_controller_test.dart';
-
-Future<void> _pumpFakeMicrotasks(FakeAsync fake) async {
-  for (var i = 0; i < 8; i++) {
-    fake.flushMicrotasks();
-    await Future<void>.value();
-  }
-  fake.flushMicrotasks();
-}
 
 RoomIdentity _makeIdentity() {
   final generated = const TestSshKeyService().generateEd25519(
@@ -169,7 +162,7 @@ void main() {
           (_) => workspace.open(roomController.hostFor(node)),
         );
         fake.run((_) => unawaited(existing.connect()));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         sessions.first.alive = false;
 
         late ShellNavigationCoordinator nav;
@@ -208,7 +201,7 @@ void main() {
         expect(existing.switchingTabId, 'tab-7');
 
         // Let silent reconnect complete.
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
 
         // Silent reconnect preserved switchingTabId across _closeSession and
         // passed initialTabId: 'tab-7' to repository.connect!
@@ -269,7 +262,7 @@ void main() {
           unawaited(inactive2.connect());
           unawaited(active.connect());
         });
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         expect(workspace.activeSession, same(active));
 
         // Mark all three dead (background suspend).
@@ -278,7 +271,7 @@ void main() {
         }
 
         final resumeFuture = fake.run((_) => workspace.handleAppResumed());
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
 
         // Active session started FIRST; inactive sessions wait during head start.
         expect(started, ['active-node']);
@@ -286,13 +279,13 @@ void main() {
         // After head start elapses (40ms), BOTH inactive sessions start
         // CONCURRENTLY even though active-node is still blocked!
         fake.run((async) => async.elapse(const Duration(milliseconds: 40)));
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         expect(started, ['active-node', 'inactive-1', 'inactive-2']);
 
         // Unblock active-node: active becomes connected while inactive sessions
         // are still blocked!
         slowActiveGate.complete();
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         expect(active.status, TerminalConnectionStatus.connected);
         expect(inactive1.status, TerminalConnectionStatus.connecting);
         expect(inactive2.status, TerminalConnectionStatus.connecting);
@@ -308,7 +301,7 @@ void main() {
         );
         slowInactiveGate.complete();
         slowInactive2Gate.complete();
-        await _pumpFakeMicrotasks(fake);
+        await pumpFakeMicrotasks(fake);
         expect(resumeError, isNull);
         expect(resumeCompleted, isTrue);
         expect(inactive1.status, TerminalConnectionStatus.connected);
@@ -384,7 +377,7 @@ void main() {
 
         final session = workspace.open(roomController.hostFor(node));
         await session.connect();
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(auxSession.fetchStateCalls, 1);
 
         final nav = ShellNavigationCoordinator(
@@ -410,7 +403,7 @@ void main() {
         // Jump to a brand-new tab ('tab-9') not yet in local session.tabs:
         // must fire selectTab('tab-9') immediately WITHOUT a preceding fetchState().
         nav.scheduleTabJump(session, 'tab-9', title: 'new-agent');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(auxSession.selectedTabs, ['tab-9']);
         expect(auxSession.fetchStateCalls, 1);
 
@@ -418,7 +411,7 @@ void main() {
         // back silently with NO "[tab switch failed]" text written to buffer.
         auxSession.refuseTabActions = true;
         nav.scheduleTabJump(session, 'tab-stale', title: 'gone');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(auxSession.selectedTabs, ['tab-9', 'tab-stale']);
         expect(session.tabActionFailure, isNull);
         expect(session.isSwitchingTab, isFalse);
@@ -461,7 +454,7 @@ void main() {
         );
 
         coordinator.handleLifecycleState(AppLifecycleState.resumed);
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
 
         final phase1 = events.firstWhere((e) => e.kind == 'resume_phase1_done');
         expect(phase1.fields['socks_background'], isTrue);
@@ -469,7 +462,7 @@ void main() {
         // Re-background before SOCKS finishes; stale endpoint change is ignored.
         coordinator.handleLifecycleState(AppLifecycleState.paused);
         socksGate.complete('{"ok":true,"addr":"127.0.0.1:60000"}');
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(endpointChanges, 0);
       },
     );
@@ -891,7 +884,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         expect(repo.connects, hasLength(1));
 
         // Mark old socket dead and arm pending blocked-tab navigation.
@@ -902,7 +895,7 @@ void main() {
         // Trigger two overlapping handleAppResumed() calls while _closeSession
         // is blocked on closeGate.
         final first = controller.handleAppResumed();
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
         final second = controller.handleAppResumed();
 
         expect(controller.isReconnecting, isTrue);
@@ -940,7 +933,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
 
         controller.expectBlockedTab('tab-stale');
         controller.beginTabSwitch('tab-stale', title: 'gone');
@@ -950,7 +943,7 @@ void main() {
         auxSession.failFetchState = true;
 
         final ok = await controller.selectTab('tab-stale', silentFailure: true);
-        await Future<void>.delayed(Duration.zero);
+        await pumpEventQueue();
 
         expect(ok, isFalse);
         expect(controller.isExpectedBlockedTab, isFalse);
