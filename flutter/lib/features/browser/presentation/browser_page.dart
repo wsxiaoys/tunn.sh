@@ -3,20 +3,17 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
-import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_address_suggestions.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
-import 'package:tunn_app/features/browser/presentation/browser_surface_state.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_find_bar.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_page_body.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_page_chrome.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_state_views.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_toolbar.dart';
@@ -27,6 +24,8 @@ export 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart
     show BrowserPortSheet, defaultBrowserPorts, showBrowserPortSheet;
 export 'package:tunn_app/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart'
     show TabSwitcherSheet;
+
+part 'browser_page_actions.dart';
 
 /// The room-wide Browser: an editable address bar with submit-on-Enter, a thin
 /// progress line, back/forward controls, a bookmark star, a tab switcher, a
@@ -147,10 +146,25 @@ class _BrowserPageState extends State<BrowserPage>
   /// Browser Hub.
   bool _exitingToHub = false;
 
-  /// Drops the ids of tabs that are no longer open.
-  void _pruneMountedTabs(List<BrowserTab> tabs) {
+  /// Drops the ids of tabs that are no longer open and marks the active tab as
+  /// mounted once it has a page.
+  void _syncMountedTabs(BrowserWorkspaceController workspace) {
+    if (workspace.status != BrowserProxyStatus.ready) {
+      return;
+    }
+    final tabs = workspace.tabs;
+    if (tabs.isEmpty) {
+      return;
+    }
     final open = <String>{for (final tab in tabs) tab.id};
     _mountedTabIds.removeWhere((id) => !open.contains(id));
+    // Mount a tab's web view only once the tab is actually shown: a restored
+    // background tab is a zero-cost placeholder until the user switches to
+    // it, so no `WKWebView` is created for it at startup.
+    final active = workspace.activeTab!;
+    if (active.hasPage) {
+      _mountedTabIds.add(active.id);
+    }
   }
 
   @override
@@ -426,30 +440,6 @@ class _BrowserPageState extends State<BrowserPage>
     unawaited(widget.workspace.openUrl(url));
   }
 
-  Future<void> _launchNode(RoomNode node) async {
-    final port = await showBrowserPortSheet(
-      context,
-      node: node,
-      ports: widget.quickPorts,
-    );
-    if (port == null) {
-      return;
-    }
-    await widget.workspace.openUrl('${node.name}.tunn:$port');
-  }
-
-  Future<void> _openNodePicker() async {
-    final node = await showModalBottomSheet<RoomNode>(
-      context: context,
-      showDragHandle: true,
-      builder: (context) => BrowserNodesSheet(nodes: _onlineNodes),
-    );
-    if (node == null) {
-      return;
-    }
-    await _launchNode(node);
-  }
-
   /// Opens the [suggestion] the user tapped in the address bar's dropdown: a
   /// node suggestion opens that node's port picker, while a bookmark or recent
   /// navigates the active tab to its URL (a bookmark with its fullscreen
@@ -476,472 +466,11 @@ class _BrowserPageState extends State<BrowserPage>
     _submit(suggestion.url);
   }
 
-  /// The autocomplete dropdown shown over the page while the address bar is
-  /// focused. Empty (so the body gains no overlay) when nothing is focused or no
-  /// suggestion matches.
-  ///
-  /// Until the user types, the filter is empty, so tapping the bar on an active
-  /// page immediately surfaces the top Bookmarks and Online Nodes — jumping to a
-  /// saved bookmark is a one-tap action from any tab. A dark translucent scrim
-  /// sits beneath the list (and over the page body), so the dropdown no longer
-  /// visually slices the cards underneath; tapping the scrim blurs the bar and
-  /// dismisses the overlay.
-  Widget _suggestionOverlay() {
-    return Positioned.fill(
-      child: ListenableBuilder(
-        listenable: widget.workspace.libraryState,
-        builder: (context, _) {
-          final suggestions = browserAddressSuggestions(
-            query: _addressEditedSinceFocus ? _addressController.text : '',
-            bookmarks: widget.workspace.bookmarks,
-            recents: widget.workspace.recentUrls,
-            nodes: widget.workspace.nodes,
-          );
-          if (suggestions.isEmpty) {
-            return const SizedBox.shrink();
-          }
-          return Stack(
-            children: <Widget>[
-              Positioned.fill(
-                key: const ValueKey('address-suggestions-scrim'),
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _endAddressEditing,
-                  child: ColoredBox(
-                    color: Colors.black.withValues(alpha: 0.45),
-                  ),
-                ),
-              ),
-              Positioned(
-                key: const ValueKey('address-suggestions'),
-                left: 0,
-                right: 0,
-                top: 0,
-                child: BrowserAddressSuggestionsList(
-                  suggestions: suggestions,
-                  onSelect: _selectSuggestion,
-                ),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  Future<void> _openTabSwitcher() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (context) => TabSwitcherSheet(
-        workspace: widget.workspace,
-        onNewTab: () => _exitToHub(focusAddress: true),
-      ),
-    );
-  }
-
-  /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
-  Future<void> _openPageActions() async {
-    final workspace = widget.workspace;
-    final pageUrl = workspace.hasPage ? workspace.url : '';
-    final action = await showModalBottomSheet<BrowserPageAction>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (context) => BrowserPageActionsSheet(
-        canCopyUrl: workspace.hasPage && workspace.url.isNotEmpty,
-        canUsePage: workspace.hasPage,
-        pageZoom: workspace.pageZoom,
-        canZoomIn: workspace.hasPage && workspace.canZoomIn,
-        canZoomOut: workspace.hasPage && workspace.canZoomOut,
-        standalone: workspace.activeStandalone,
-        pageTitle: workspace.hasPage ? workspace.title : '',
-        pageUrl: pageUrl,
-        showRewriteHost: workspace.hasPage && isTunnHostUrl(pageUrl),
-        canRewriteHost:
-            workspace.hasPage && isRewriteHostSupportedUrl(pageUrl),
-        rewriteHostEnabled: workspace.activeRewriteHost,
-        rewriteHostTarget: rewriteHostLocalhostTarget(pageUrl),
-      ),
-    );
-    if (!mounted || action == null) {
-      return;
-    }
-    switch (action) {
-      case BrowserPageAction.toggleStandalone:
-        workspace.setStandalone(!workspace.activeStandalone);
-        _syncChrome();
-      case BrowserPageAction.toggleRewriteHost:
-        final target = rewriteHostLocalhostTarget(workspace.url);
-        final enabled = workspace.toggleRewriteHostForActivePage();
-        if (enabled == null) {
-          return;
-        }
-        await workspace.reload();
-        if (!mounted) {
-          return;
-        }
-        _showSnackBar(
-          enabled
-              ? 'Host rewrite on · ${target ?? 'localhost'}'
-              : 'Host rewrite off',
-        );
-      case BrowserPageAction.copyUrl:
-        await Clipboard.setData(ClipboardData(text: workspace.url));
-        _showSnackBar('URL copied');
-      case BrowserPageAction.findInPage:
-        _openFindBar();
-      case BrowserPageAction.zoomIn:
-        await workspace.zoomIn();
-      case BrowserPageAction.zoomOut:
-        await workspace.zoomOut();
-      case BrowserPageAction.resetZoom:
-        await workspace.resetZoom();
-      case BrowserPageAction.clearSiteData:
-        await _confirmClearSiteData();
-    }
-  }
-
-  void _showSnackBar(String message) {
-    showTunnToast(context, message);
-  }
-
-  Future<void> _confirmClearSiteData() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Clear site data?'),
-        content: const Text(
-          'Clear cookies, cache, and site storage for all sites?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Clear'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted || confirmed != true) {
-      return;
-    }
-    await widget.workspace.clearSiteData();
-    if (!mounted) {
-      return;
-    }
-    _showSnackBar('Site data cleared');
-  }
-
-  /// Reveals the inline find bar over the active page and focuses its field.
-  void _openFindBar() {
-    final tab = widget.workspace.activeTab;
-    if (tab == null) {
-      return;
-    }
-    setState(() {
-      _findVisible = true;
-      _findTab = tab;
-      _findResult = BrowserFindResult.none;
-      _findController.clear();
-    });
-    _syncChrome();
-    _findFocus.requestFocus();
-  }
-
-  /// Runs the find bar's current query, stepping to the next or previous match.
-  Future<void> _runFind({bool forward = true}) async {
-    final query = _findController.text;
-    if (query.isEmpty) {
-      await widget.workspace.clearFindInPage();
-      if (mounted) {
-        setState(() => _findResult = BrowserFindResult.none);
-      }
-      return;
-    }
-    final result = await widget.workspace.findInPage(query, forward: forward);
-    if (!mounted) {
-      return;
-    }
-    setState(() => _findResult = result);
-  }
-
-  /// Hides the find bar, optionally clearing the highlights on the tab it was
-  /// opened for.
-  void _hideFindBar({bool clearHighlights = true}) {
-    if (!_findVisible) {
-      return;
-    }
-    final tab = _findTab;
-    _findTab = null;
-    _findResult = BrowserFindResult.none;
-    _findController.clear();
+  /// Safe `setState` wrapper callable from part-scoped extensions.
+  void _updateState(VoidCallback fn) {
     if (mounted) {
-      setState(() => _findVisible = false);
-    } else {
-      _findVisible = false;
+      setState(fn);
     }
-    if (clearHighlights && tab != null) {
-      unawaited(tab.clearFindInPage());
-    }
-    _syncChrome();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final workspace = widget.workspace;
-    // Rebuild on every tick of the collapse animation or when fullscreen
-    // (standalone) mode toggles, so the reserved height of the AppBar (and the
-    // bottom bar) follows the bars' visible portion.
-    return ListenableBuilder(
-      listenable: Listenable.merge([
-        _chromeController,
-        workspace.tabState.standaloneListenable,
-      ]),
-      builder: (context, _) {
-        final size = _chromeController.value;
-        // A fullscreen (standalone) tab drops only the browser header; the
-        // bottom toolbar stays fully shown so the tab is never a dead end.
-        final standalone = _standaloneActive;
-        return Scaffold(
-          appBar: standalone
-              ? null
-              : _chromeTopBar(context, workspace, size),
-          body: TunnBackdrop(
-            palette: widget.palette,
-            child: SafeArea(
-              child: Stack(
-                children: [
-                  Positioned.fill(
-                    child: ListenableBuilder(
-                      listenable: Listenable.merge([
-                        workspace.proxyState,
-                        workspace.tabState,
-                      ]),
-                      builder: (context, _) => _buildBody(context),
-                    ),
-                  ),
-                  // A collapsed page can be non-scrollable (or the scroll
-                  // position can be restored), so the bars are also
-                  // restorable with a tap on this strip.
-                  if (_chromeCollapsed && !standalone)
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      child: Center(
-                        child: BrowserChromeRevealStrip(
-                          onTap: _expandChrome,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-          bottomNavigationBar: _chromeBottomBar(
-            ListenableBuilder(
-              listenable: workspace.tabState,
-              builder: (context, _) => _toolbar(context),
-            ),
-            standalone ? 1.0 : size,
-          ),
-        );
-      },
-    );
-  }
-
-  /// The top chrome, clipped to [size] (1.0 expanded, 0.0 hidden) so scrolling
-  /// down slides the AppBar up out of the way while the body takes the space.
-  PreferredSizeWidget _chromeTopBar(
-    BuildContext context,
-    BrowserWorkspaceController workspace,
-    double size,
-  ) {
-    final full = kToolbarHeight + MediaQuery.paddingOf(context).top + 2;
-    return PreferredSize(
-      key: const ValueKey('browser-top-chrome'),
-      preferredSize: Size.fromHeight(full * size),
-      child: ClipRect(
-        child: Align(
-          alignment: Alignment.bottomCenter,
-          heightFactor: size,
-          child: SizedBox(
-            height: full,
-            width: double.infinity,
-            child: _appBar(context, workspace),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// The bottom toolbar, clipped to [size] so scrolling down slides it down out
-  /// of the way. The bar keeps its natural height (including any safe-area
-  /// inset), so only the visible fraction is reserved.
-  Widget _chromeBottomBar(Widget child, double size) {
-    return ClipRect(
-      key: const ValueKey('browser-bottom-chrome'),
-      child: Align(
-        alignment: Alignment.topCenter,
-        heightFactor: size,
-        child: child,
-      ),
-    );
-  }
-
-  Widget _appBar(BuildContext context, BrowserWorkspaceController workspace) {
-    // While the address bar is focused the surrounding chrome collapses: the
-    // bookmark star and the reload control step aside so
-    // the URL field can span the whole top bar, with a compact `Cancel` on the
-    // right (the iOS editing layout). This also stops the field from being
-    // squeezed into a handful of points while the selection handles are up.
-    final editing = _addressEditing;
-    return AppBar(
-      // No leading button: leaving for the Room is the iOS edge swipe, so
-      // the address bar starts at the page's edge inset.
-      automaticallyImplyLeading: false,
-      titleSpacing: TunnSpace.md,
-      title: ListenableBuilder(
-        listenable: workspace.tabState,
-        builder: (context, _) => BrowserAddressBar(
-          controller: _addressController,
-          focusNode: _addressFocus,
-          url: workspace.url,
-          accent: widget.palette.accentFor(Theme.of(context).brightness),
-          editing: editing,
-          rewriteHostActive: workspace.activeRewriteHost,
-          onTap: _beginAddressEditing,
-          onSubmitted: _submit,
-          onChanged: _onAddressEdited,
-        ),
-      ),
-      actions: editing
-          ? [
-              // The compact `Cancel` that leaves the editing layout and
-              // restores the full chrome.
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: TextButton(
-                  key: const ValueKey('address-cancel'),
-                  onPressed: _endAddressEditing,
-                  style: TextButton.styleFrom(
-                    minimumSize: Size.zero,
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  child: const Text('Cancel'),
-                ),
-              ),
-            ]
-          : [
-              ListenableBuilder(
-                listenable: Listenable.merge([
-                  workspace.tabState,
-                  workspace.libraryState,
-                ]),
-                builder: (context, _) {
-                  final url = workspace.url;
-                  final bookmarked = workspace.isBookmarked(url);
-                  return IconButton(
-                    tooltip: bookmarked ? 'Remove bookmark' : 'Bookmark',
-                    visualDensity: VisualDensity.compact,
-                    icon: Icon(
-                      bookmarked
-                          ? Icons.star_rounded
-                          : Icons.star_border_rounded,
-                      color: bookmarked
-                          ? widget.palette.accentFor(
-                              Theme.of(context).brightness,
-                            )
-                          : null,
-                    ),
-                    onPressed: workspace.hasPage && url.isNotEmpty
-                        ? () => unawaited(
-                            workspace.toggleBookmark(
-                              url: url,
-                              title: workspace.title,
-                              iconDataUrl: workspace.activeTab?.favicon,
-                            ),
-                          )
-                        : null,
-                  );
-                },
-              ),
-              ListenableBuilder(
-                listenable: Listenable.merge([
-                  workspace.proxyState,
-                  workspace.tabState,
-                ]),
-                builder: (context, _) {
-                  final surface = _surfaceState(workspace);
-                  final showStop = surface.showStopAction;
-                  return IconButton(
-                    tooltip: showStop ? 'Stop loading' : 'Reload page',
-                    visualDensity: VisualDensity.compact,
-                    icon: Icon(
-                      showStop ? Icons.close_rounded : Icons.refresh_rounded,
-                    ),
-                    onPressed: !workspace.hasPage
-                        ? null
-                        : () => unawaited(
-                            showStop ? _stopActive() : _reloadActive(),
-                          ),
-                  );
-                },
-              ),
-            ],
-      bottom: PreferredSize(
-        preferredSize: const Size.fromHeight(2),
-        child: ListenableBuilder(
-          listenable: Listenable.merge([
-            workspace.proxyState,
-            workspace.tabState,
-          ]),
-          builder: (context, _) {
-            final surface = _surfaceState(workspace);
-            return SizedBox(
-              height: 2,
-              child: surface.showTopProgressBar
-                  ? ValueListenableBuilder<double>(
-                      valueListenable: workspace.progressListenable,
-                      builder: (context, progress, _) =>
-                          LinearProgressIndicator(
-                            minHeight: 2,
-                            value: progress > 0 && progress < 1
-                                ? progress
-                                : null,
-                          ),
-                    )
-                  // At rest (or when a full-surface overlay or address-bar
-                  // dropdown is shown) the strip stays a calm hairline edge,
-                  // avoiding duplicate progress indicators.
-                  : Align(
-                      alignment: Alignment.bottomCenter,
-                      child: Divider(
-                        height: 1,
-                        color: Theme.of(context).colorScheme.outlineVariant,
-                      ),
-                    ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-
-  BrowserSurfaceState _surfaceState(BrowserWorkspaceController workspace) {
-    return resolveBrowserSurfaceState(
-      proxyStatus: workspace.status,
-      hasTabs: workspace.tabs.isNotEmpty,
-      addressEditing: _addressEditing,
-      activeTab: workspace.activeTab,
-    );
   }
 
   Future<void> _reloadActive() async {
@@ -963,137 +492,6 @@ class _BrowserPageState extends State<BrowserPage>
     }
   }
 
-  Widget _buildBody(BuildContext context) {
-    final workspace = widget.workspace;
-    switch (workspace.status) {
-      case BrowserProxyStatus.idle:
-      case BrowserProxyStatus.starting:
-        final active = workspace.activeTab;
-        final host = active == null ? '' : _connectingHost(active);
-        return TunnSurfaceOverlay(
-          key: const ValueKey('browser-proxy-starting'),
-          loading: true,
-          framedIndicator: true,
-          title: host.isEmpty ? 'Starting browser…' : 'Connecting to $host…',
-          titleKey: const ValueKey('browser-proxy-starting-label'),
-        );
-      case BrowserProxyStatus.unavailable:
-        return BrowserUnavailableState(
-          message: workspace.unavailableMessage,
-          onRetry: () => unawaited(workspace.ensureProxy()),
-        );
-      case BrowserProxyStatus.ready:
-        final tabs = workspace.tabs;
-        if (tabs.isEmpty) {
-          return Stack(
-            children: <Widget>[
-              const SizedBox.expand(),
-              if (_addressEditing) _suggestionOverlay(),
-            ],
-          );
-        }
-        final active = workspace.activeTab!;
-        // Mount a tab's web view only once the tab is actually shown: a restored
-        // background tab is a zero-cost placeholder until the user switches to
-        // it, so no `WKWebView` is created for it at startup.
-        _pruneMountedTabs(tabs);
-        if (active.hasPage) {
-          _mountedTabIds.add(active.id);
-        }
-        final children = <Widget>[
-          Positioned.fill(
-            child: IndexedStack(
-              index: workspace.activeIndex,
-              children: [
-                for (final tab in tabs)
-                  KeyedSubtree(
-                    key: ValueKey(tab.id),
-                    child: _mountedTabIds.contains(tab.id)
-                        ? _tabView(tab, workspace.endpoint)
-                        : const SizedBox.shrink(),
-                  ),
-              ],
-            ),
-          ),
-        ];
-        if (active.isConnecting) {
-          // A fresh load that has not painted yet: a minimal connecting state
-          // on the dark canvas, so the viewport never looks dead/frozen.
-          children.add(
-            Positioned.fill(
-              key: const ValueKey('browser-connecting'),
-              child: BrowserConnectingOverlay(host: _connectingHost(active)),
-            ),
-          );
-        }
-        final error = active.lastError;
-        if (error != null) {
-          children.add(
-            Positioned.fill(
-              key: const ValueKey('browser-error'),
-              child: ListenableBuilder(
-                listenable: workspace.libraryState,
-                builder: (context, _) {
-                  // A provisional failure often arrives with an empty URL (the
-                  // web view's `url` is still nil), so fall back to the address
-                  // the tab is on — host extraction must never see "".
-                  final failingUrl = error.url.isNotEmpty
-                      ? error.url
-                      : active.url;
-                  final offlineNode = browserOfflineNodeName(
-                    failingUrl,
-                    workspace.nodes,
-                  );
-                  return BrowserLoadErrorView(
-                    title: browserLoadErrorTitle(
-                      error,
-                      workspace.nodes,
-                      fallbackUrl: active.url,
-                    ),
-                    hint: browserLoadErrorHint(
-                      error,
-                      workspace.nodes,
-                      fallbackUrl: active.url,
-                    ),
-                    message: error.message,
-                    offline: offlineNode != null,
-                    onRetry: () => unawaited(active.retry()),
-                    onNodes: () => unawaited(_openNodePicker()),
-                  );
-                },
-              ),
-            ),
-          );
-        }
-        if (_findVisible && active.hasPage) {
-          // Directly beneath the AppBar, over the page.
-          children.add(
-            Positioned(
-              key: const ValueKey('find-in-page-bar'),
-              left: 0,
-              right: 0,
-              top: 0,
-              child: BrowserFindInPageBar(
-                controller: _findController,
-                focusNode: _findFocus,
-                result: _findResult,
-                onChanged: (_) => unawaited(_runFind()),
-                onPrevious: () => unawaited(_runFind(forward: false)),
-                onNext: () => unawaited(_runFind()),
-                onClose: _hideFindBar,
-              ),
-            ),
-          );
-        }
-        // The autocomplete dropdown sits above everything else in the body,
-        // so it is never hidden behind the web view or the find bar.
-        if (_addressEditing) {
-          children.add(_suggestionOverlay());
-        }
-        return Stack(children: children);
-    }
-  }
-
   /// Opens [bookmark] from the address-bar suggestions with its fullscreen
   /// setting applied to the tab.
   void _openBookmark(BrowserBookmark bookmark) {
@@ -1110,32 +508,6 @@ class _BrowserPageState extends State<BrowserPage>
     return null;
   }
 
-  Widget _tabView(BrowserTab tab, TunnSocksEndpoint? endpoint) {
-    final customBuilder = widget.tabBodyBuilder;
-    if (customBuilder != null) {
-      return customBuilder(context, tab);
-    }
-    final native = tab.nativeController;
-    if (native == null || endpoint == null) {
-      return const UnsupportedBrowserBody();
-    }
-    return NativeBrowserView(
-      controller: native,
-      proxyHost: endpoint.host,
-      proxyPort: endpoint.port,
-      proxyUser: endpoint.user,
-      proxyPass: endpoint.password,
-      initialUrl: tab.url.isEmpty ? null : tab.url,
-    );
-  }
-
-  /// The `<displayHost>` the connecting state names for [tab]: the host it is
-  /// dialing, or its clean display form when the URL has no parseable host.
-  String _connectingHost(BrowserTab tab) {
-    final url = tab.url;
-    return browserHostOf(url) ?? formatBrowserDisplayUrl(url);
-  }
-
   /// Steps the active tab [delta] places on a bottom-bar swipe, with a light
   /// haptic tick only when a switch actually happened (so a swipe at a boundary
   /// stays silent rather than falsely confirming).
@@ -1145,55 +517,114 @@ class _BrowserPageState extends State<BrowserPage>
     }
   }
 
-  Widget _toolbar(BuildContext context) {
+  @override
+  Widget build(BuildContext context) {
     final workspace = widget.workspace;
-    // A horizontal swipe across the bottom bar switches tabs, Safari / Arc
-    // Search's one-handed gesture. The bar's own buttons keep their taps (the
-    // drag recognizer only claims a horizontal drag); the whole bar is a hit
-    // target, so a swipe anywhere along it works.
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onHorizontalDragEnd: (details) {
-        final velocity = details.primaryVelocity ?? 0;
-        if (velocity < -200) {
-          _switchAdjacentTab(1);
-        } else if (velocity > 200) {
-          _switchAdjacentTab(-1);
-        }
+    // Rebuild on every tick of the collapse animation or when fullscreen
+    // (standalone) mode toggles, so the reserved height of the AppBar (and the
+    // bottom bar) follows the bars' visible portion.
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        _chromeController,
+        workspace.tabState.standaloneListenable,
+      ]),
+      builder: (context, _) {
+        final size = _chromeController.value;
+        // A fullscreen (standalone) tab drops only the browser header; the
+        // bottom toolbar stays fully shown so the tab is never a dead end.
+        final standalone = _standaloneActive;
+        final fullTopHeight =
+            kToolbarHeight + MediaQuery.paddingOf(context).top + 2;
+        return Scaffold(
+          appBar: standalone
+              ? null
+              : BrowserChromeTopBar(
+                  key: const ValueKey('browser-top-chrome'),
+                  fullHeight: fullTopHeight,
+                  size: size,
+                  child: BrowserPageAppBar(
+                    workspace: workspace,
+                    palette: widget.palette,
+                    addressController: _addressController,
+                    addressFocus: _addressFocus,
+                    editing: _addressEditing,
+                    onBeginEditing: _beginAddressEditing,
+                    onEndEditing: _endAddressEditing,
+                    onSubmitted: _submit,
+                    onChanged: _onAddressEdited,
+                    onReload: _reloadActive,
+                    onStop: _stopActive,
+                  ),
+                ),
+          body: TunnBackdrop(
+            palette: widget.palette,
+            child: SafeArea(
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([
+                        workspace.proxyState,
+                        workspace.tabState,
+                      ]),
+                      builder: (context, _) {
+                        _syncMountedTabs(workspace);
+                        return BrowserPageBody(
+                          workspace: workspace,
+                          mountedTabIds: _mountedTabIds,
+                          addressEditing: _addressEditing,
+                          suggestionQuery: _addressEditedSinceFocus
+                              ? _addressController.text
+                              : '',
+                          findVisible: _findVisible,
+                          findController: _findController,
+                          findFocus: _findFocus,
+                          findResult: _findResult,
+                          onDismissSuggestions: _endAddressEditing,
+                          onSelectSuggestion: _selectSuggestion,
+                          onOpenNodePicker: () => unawaited(_openNodePicker()),
+                          onFindChanged: (_) => unawaited(_runFind()),
+                          onFindPrevious: () =>
+                              unawaited(_runFind(forward: false)),
+                          onFindNext: () => unawaited(_runFind()),
+                          onFindClose: _hideFindBar,
+                          tabBodyBuilder: widget.tabBodyBuilder,
+                        );
+                      },
+                    ),
+                  ),
+                  // A collapsed page can be non-scrollable (or the scroll
+                  // position can be restored), so the bars are also
+                  // restorable with a tap on this strip.
+                  if (_chromeCollapsed && !standalone)
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: Center(
+                        child: BrowserChromeRevealStrip(onTap: _expandChrome),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          bottomNavigationBar: BrowserChromeBottomBar(
+            key: const ValueKey('browser-bottom-chrome'),
+            size: standalone ? 1.0 : size,
+            child: ListenableBuilder(
+              listenable: workspace.tabState,
+              builder: (context, _) => BrowserPageToolbar(
+                workspace: workspace,
+                onSwitchAdjacentTab: _switchAdjacentTab,
+                onHome: _exitToHub,
+                onOpenTabSwitcher: () => unawaited(_openTabSwitcher()),
+                onOpenPageActions: () => unawaited(_openPageActions()),
+              ),
+            ),
+          ),
+        );
       },
-      child: BrowserToolbar(
-        slots: [
-          BrowserToolbarIconButton(
-            tooltip: 'Back',
-            icon: Icons.arrow_back_ios_new_rounded,
-            onPressed: workspace.canGoBack
-                ? () => unawaited(workspace.activeTab!.goBack())
-                : null,
-          ),
-          BrowserToolbarIconButton(
-            tooltip: 'Forward',
-            icon: Icons.arrow_forward_ios_rounded,
-            onPressed: workspace.canGoForward
-                ? () => unawaited(workspace.activeTab!.goForward())
-                : null,
-          ),
-          BrowserToolbarIconButton(
-            key: const ValueKey('browser-home-button'),
-            tooltip: 'Home',
-            icon: Icons.home_outlined,
-            onPressed: _exitToHub,
-          ),
-          BrowserTabCountButton(
-            count: workspace.tabCount,
-            onPressed: () => unawaited(_openTabSwitcher()),
-          ),
-          BrowserToolbarIconButton(
-            tooltip: 'More',
-            icon: Icons.more_horiz_rounded,
-            onPressed: () => unawaited(_openPageActions()),
-          ),
-        ],
-      ),
     );
   }
 }
