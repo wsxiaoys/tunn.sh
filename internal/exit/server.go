@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -49,16 +51,34 @@ type ServeOptions struct {
 	// OnAuthSuccess is called immediately after Stream 0 SSH authentication
 	// succeeds (used by the node to release unauthSlot).
 	OnAuthSuccess func()
+
+	// PathKind identifies the QUIC path ("direct", "direct-wan", or "peer-relay")
+	// so UDP reply fragmentation starts at the appropriate conservative MTU
+	// (1140 on direct/direct-wan, 1080 on Geneve peer-relay).
+	PathKind string
+
+	// MaxDatagramSize optionally overrides the initial max QUIC datagram payload
+	// size derived from PathKind. Used by tests; production leaves it 0.
+	MaxDatagramSize int
 }
 
-// Server serves authenticated QUIC network exit connections (Stream 0 control
-// and Stream 1..N outbound TCP).
+// Server serves authenticated QUIC network exit connections (Stream 0 control,
+// Stream 1..N outbound TCP, and RFC 9221 QUIC Datagram outbound UDP).
 type Server struct {
 	// MaxStreams overrides MaxTCPStreams (512) when > 0.
 	MaxStreams int
 
+	// MaxUDPSessions overrides MaxUDPSessions (256) when > 0.
+	MaxUDPSessions int
+
 	// DialTimeout bounds outbound TCP dials. Defaults to 15s.
 	DialTimeout time.Duration
+
+	// UDPIdleTimeout overrides DefaultUDPIdleTimeout (60s) when > 0.
+	UDPIdleTimeout time.Duration
+
+	// UDPDNSCacheTTL overrides DefaultUDPDNSCacheTTL (30s) when > 0.
+	UDPDNSCacheTTL time.Duration
 
 	// LookupIP optionally overrides DNS resolution (nil = net.DefaultResolver).
 	// Used by tests; production leaves it nil.
@@ -68,6 +88,25 @@ type Server struct {
 	// Called ONLY after IsAllowedExitIP has approved the resolved IP.
 	// Used by tests; production leaves it nil.
 	DialTCP func(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
+
+	// ListenUDP optionally overrides outbound UDP NAT socket creation
+	// (nil = net.ListenUDP("udp", nil)). Used by tests; production leaves it nil.
+	ListenUDP func() (net.PacketConn, error)
+
+	// Now optionally overrides time.Now for UDP idle timeout, reassembly TTL,
+	// and DNS cache TTL. Used by tests; production leaves it nil.
+	Now func() time.Time
+
+	activeUDPSessions atomic.Int64
+}
+
+// ActiveUDPSessions returns the number of currently open outbound UDP NAT
+// sockets managed by this Server across all active exit connections.
+func (s *Server) ActiveUDPSessions() int {
+	if s == nil {
+		return 0
+	}
+	return int(s.activeUDPSessions.Load())
 }
 
 func (s *Server) maxStreams() int {
@@ -77,11 +116,46 @@ func (s *Server) maxStreams() int {
 	return MaxTCPStreams
 }
 
+func (s *Server) maxUDPSessions() int {
+	if s != nil && s.MaxUDPSessions > 0 {
+		return s.MaxUDPSessions
+	}
+	return MaxUDPSessions
+}
+
 func (s *Server) dialTimeout() time.Duration {
 	if s != nil && s.DialTimeout > 0 {
 		return s.DialTimeout
 	}
 	return defaultDialTimeout
+}
+
+func (s *Server) udpIdleTimeout() time.Duration {
+	if s != nil && s.UDPIdleTimeout > 0 {
+		return s.UDPIdleTimeout
+	}
+	return DefaultUDPIdleTimeout
+}
+
+func (s *Server) udpDNSCacheTTL() time.Duration {
+	if s != nil && s.UDPDNSCacheTTL > 0 {
+		return s.UDPDNSCacheTTL
+	}
+	return DefaultUDPDNSCacheTTL
+}
+
+func (s *Server) listenUDP() (net.PacketConn, error) {
+	if s != nil && s.ListenUDP != nil {
+		return s.ListenUDP()
+	}
+	return net.ListenUDP("udp", nil)
+}
+
+func (s *Server) nowFunc() func() time.Time {
+	if s != nil && s.Now != nil {
+		return s.Now
+	}
+	return time.Now
 }
 
 // ServeConn handles an exit QUIC connection whose Stream 0 has already been
@@ -213,14 +287,23 @@ func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.S
 		}
 	}()
 
-	// Drain Stream 0 control frames until Stream 0 or conn closes.
+	// Start UDP datagram NAT manager ONLY after Stream 0 auth succeeded.
+	udpMgr := newUDPNATManager(s, conn, opts)
+
+	// Drain Stream 0 control frames (CtrlCloseUDP) until Stream 0 or conn closes.
 	go func() {
-		s.serveStream0Control(connCtx, stream0)
+		s.serveStream0Control(connCtx, stream0, udpMgr)
 	}()
 
-	// Accept outbound TCP streams 1..N, bounded by maxStreams().
+	// Accept outbound TCP streams 1..N, bounded by maxStreams(), and serve
+	// outbound UDP datagrams concurrently until conn closes.
 	sem := make(chan struct{}, s.maxStreams())
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		udpMgr.run(connCtx)
+	}()
 	defer func() {
 		cancelConn()
 		wg.Wait()
@@ -314,9 +397,9 @@ func (s *Server) handleStream0Auth(ctx context.Context, conn *quic.Conn, stream0
 }
 
 // serveStream0Control reads post-auth control frames sent by the client on Stream 0.
-// In card 1 (TCP-only), CtrlCloseUDP (0x01) is reserved and discarded cleanly;
+// CtrlCloseUDP (0x01) + SessionID (2B) immediately closes the remote UDP NAT socket;
 // any unknown opcode terminates the control reader.
-func (s *Server) serveStream0Control(ctx context.Context, stream0 *quic.Stream) {
+func (s *Server) serveStream0Control(ctx context.Context, stream0 *quic.Stream, udpMgr *udpNATManager) {
 	var op [1]byte
 	for {
 		if ctx.Err() != nil {
@@ -327,10 +410,12 @@ func (s *Server) serveStream0Control(ctx context.Context, stream0 *quic.Stream) 
 		}
 		switch op[0] {
 		case CtrlCloseUDP:
-			// Reserved for card 2: 2-byte SessionID.
 			var sid [2]byte
 			if _, err := io.ReadFull(stream0, sid[:]); err != nil {
 				return
+			}
+			if udpMgr != nil {
+				udpMgr.CloseSession(binary.BigEndian.Uint16(sid[:]))
 			}
 		default:
 			return

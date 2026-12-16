@@ -20,14 +20,27 @@ import (
 // immediately after the handshake completes.
 type SignerSource func(ctx context.Context) (signers []ssh.Signer, cleanup func(), err error)
 
-// Session is an authenticated client-side QUIC exit session (Stream 0 control
-// plus Stream 1..N outbound TCP).
+// Session is an authenticated client-side QUIC exit session (Stream 0 control,
+// Stream 1..N outbound TCP, and RFC 9221 QUIC Datagram outbound UDP).
 type Session struct {
 	conn     *quic.Conn
 	stream0  *quic.Stream
 	notices  chan byte
 	closeErr func() error
 	once     sync.Once
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	s0WriteMu sync.Mutex
+	s0Closed  bool
+
+	udpSender     *datagramSender
+	udpMu         sync.Mutex
+	udpClosed     bool
+	udpNextID     uint16
+	udpSessions   map[uint16]*UDPSession
+	udpReaderOnce sync.Once
 }
 
 // DialSession performs the Stream 0 client-writes-first hello and SSH-key
@@ -155,10 +168,15 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 
 	_ = stream0.SetDeadline(time.Time{})
 
+	sessCtx, sessCancel := context.WithCancel(context.Background())
 	sess := &Session{
-		conn:    conn,
-		stream0: stream0,
-		notices: make(chan byte, 4),
+		conn:        conn,
+		stream0:     stream0,
+		notices:     make(chan byte, 4),
+		ctx:         sessCtx,
+		cancel:      sessCancel,
+		udpSender:   newDatagramSender(conn, DefaultUDPMaxDatagramDirect),
+		udpSessions: make(map[uint16]*UDPSession),
 	}
 	go sess.readControlLoop()
 	return sess, nil
@@ -249,14 +267,21 @@ func ctxOrErr(ctx context.Context, err error) error {
 	return err
 }
 
-// Close closes Stream 0 and the underlying QUIC connection.
+// Close closes Stream 0, all open UDP sessions, and the underlying QUIC connection.
 func (s *Session) Close() error {
 	var err error
 	s.once.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		s.closeAllUDPSessions()
+		s.s0WriteMu.Lock()
+		s.s0Closed = true
 		if s.stream0 != nil {
 			s.stream0.CancelRead(0)
 			_ = s.stream0.Close()
 		}
+		s.s0WriteMu.Unlock()
 		if s.closeErr != nil {
 			err = s.closeErr()
 		} else if s.conn != nil {

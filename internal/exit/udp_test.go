@@ -1,0 +1,818 @@
+package exit
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/ssh"
+)
+
+func TestUDPFrameRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		target  TargetAddr
+		payload []byte
+	}{
+		{
+			name:    "ipv4",
+			target:  TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("93.184.216.34"), Port: 5353},
+			payload: []byte("hello ipv4 udp"),
+		},
+		{
+			name:    "ipv6",
+			target:  TargetAddr{ATYP: AtypIPv6, IP: netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"), Port: 443},
+			payload: []byte("hello ipv6 udp"),
+		},
+		{
+			name:    "domain",
+			target:  TargetAddr{ATYP: AtypDomain, Domain: "dns.google", Port: 53},
+			payload: []byte("hello domain udp"),
+		},
+		{
+			name:    "empty_payload",
+			target:  TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53},
+			payload: []byte{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			frags, err := FragmentUDP(0x1234, 0xabcd, tc.target, tc.payload, DefaultUDPMaxDatagramDirect)
+			if err != nil {
+				t.Fatalf("FragmentUDP: %v", err)
+			}
+			if len(frags) != 1 {
+				t.Fatalf("len(frags) = %d, want 1", len(frags))
+			}
+			got, err := DecodeUDPFrame(frags[0])
+			if err != nil {
+				t.Fatalf("DecodeUDPFrame: %v", err)
+			}
+			if got.SessionID != 0x1234 || got.PacketID != 0xabcd || got.FragTotal != 1 || got.FragID != 0 {
+				t.Fatalf("header mismatch: %+v", got)
+			}
+			if got.Target != tc.target {
+				t.Fatalf("target = %+v, want %+v", got.Target, tc.target)
+			}
+			if !bytes.Equal(got.Payload, tc.payload) {
+				t.Fatalf("payload = %q, want %q", got.Payload, tc.payload)
+			}
+		})
+	}
+}
+
+func TestDecodeUDPFrameInvalid(t *testing.T) {
+	t.Parallel()
+
+	badFrames := [][]byte{
+		nil,
+		{0, 1, 2},
+		// FragTotal = 0
+		{0, 1, 0, 2, 0, 0, AtypIPv4, 1, 1, 1, 1, 0, 53},
+		// FragTotal = 9 (> MaxUDPFragments)
+		{0, 1, 0, 2, 9, 0, AtypIPv4, 1, 1, 1, 1, 0, 53},
+		// FragID >= FragTotal
+		{0, 1, 0, 2, 2, 2, AtypIPv4, 1, 1, 1, 1, 0, 53},
+		// Truncated IPv4
+		{0, 1, 0, 2, 1, 0, AtypIPv4, 1, 1, 1},
+		// Empty domain
+		{0, 1, 0, 2, 1, 0, AtypDomain, 0, 0, 53},
+		// Unknown ATYP
+		{0, 1, 0, 2, 1, 0, 0x99, 1, 2, 3, 4, 0, 53},
+	}
+	for i, raw := range badFrames {
+		if _, err := DecodeUDPFrame(raw); err == nil {
+			t.Errorf("case %d: DecodeUDPFrame(%x) succeeded, want error", i, raw)
+		}
+	}
+}
+
+func TestFragmentReassembleRoundTripAndOutOfOrder(t *testing.T) {
+	t.Parallel()
+
+	target := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("93.184.216.34"), Port: 9999}
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 250) // 4000 bytes
+
+	frags, err := FragmentUDP(7, 42, target, payload, DefaultUDPMaxDatagramPeerRelay)
+	if err != nil {
+		t.Fatalf("FragmentUDP: %v", err)
+	}
+	if len(frags) < 4 || len(frags) > MaxUDPFragments {
+		t.Fatalf("len(frags) = %d, expected 4..%d", len(frags), MaxUDPFragments)
+	}
+	for i, f := range frags {
+		if len(f) > DefaultUDPMaxDatagramPeerRelay {
+			t.Fatalf("frag %d len = %d > %d", i, len(f), DefaultUDPMaxDatagramPeerRelay)
+		}
+	}
+
+	// Deliver in reverse order plus a duplicate fragment.
+	r := newUDPReassembler(nil)
+	var gotTarget TargetAddr
+	var gotPayload []byte
+	var ok bool
+	for i := len(frags) - 1; i >= 0; i-- {
+		df, err := DecodeUDPFrame(frags[i])
+		if err != nil {
+			t.Fatalf("DecodeUDPFrame(%d): %v", i, err)
+		}
+		if i == len(frags)-1 {
+			// Push twice to test duplicate fragment handling.
+			if _, _, done := r.Push(df); done {
+				t.Fatal("completed after 1st fragment")
+			}
+		}
+		gotTarget, gotPayload, ok = r.Push(df)
+		if i > 0 && ok {
+			t.Fatalf("completed early at reverse index %d", i)
+		}
+	}
+	if !ok {
+		t.Fatal("reassembly did not complete after all fragments")
+	}
+	if gotTarget != target {
+		t.Fatalf("target = %+v, want %+v", gotTarget, target)
+	}
+	if !bytes.Equal(gotPayload, payload) {
+		t.Fatalf("reassembled payload mismatch (len %d vs %d)", len(gotPayload), len(payload))
+	}
+	if r.Len() != 0 {
+		t.Fatalf("reassembler Len() = %d, want 0", r.Len())
+	}
+
+	// Payload requiring > 8 fragments must fail with ErrDatagramTooLarge.
+	huge := make([]byte, DefaultUDPMaxDatagramDirect*MaxUDPFragments+1)
+	if _, err := FragmentUDP(7, 43, target, huge, DefaultUDPMaxDatagramDirect); !errors.Is(err, ErrDatagramTooLarge) {
+		t.Fatalf("FragmentUDP(huge) = %v, want ErrDatagramTooLarge", err)
+	}
+}
+
+func TestReassemblerMissingFragmentAndTTLEviction(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0)
+	r := newUDPReassembler(func() time.Time { return now })
+
+	target := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}
+	payload := bytes.Repeat([]byte("A"), 2500)
+	frags, err := FragmentUDP(1, 10, target, payload, 1140)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frags) != 3 {
+		t.Fatalf("expected 3 fragments, got %d", len(frags))
+	}
+
+	// Push fragments 0 and 1 (missing fragment 2).
+	for i := 0; i < 2; i++ {
+		df, _ := DecodeUDPFrame(frags[i])
+		if _, _, ok := r.Push(df); ok {
+			t.Fatalf("unexpected completion on frag %d", i)
+		}
+	}
+	if r.Len() != 1 {
+		t.Fatalf("Len() = %d, want 1", r.Len())
+	}
+
+	// Advance past 1.5s TTL: fragment 2 arriving late must NOT complete the packet.
+	now = now.Add(DefaultUDPReassemblyTTL + time.Millisecond)
+	df2, _ := DecodeUDPFrame(frags[2])
+	if _, _, ok := r.Push(df2); ok {
+		t.Fatal("packet completed after TTL expiry")
+	}
+	// Only the lone late fragment is buffered now; prune after another TTL clears it.
+	now = now.Add(DefaultUDPReassemblyTTL + time.Millisecond)
+	r.Prune()
+	if r.Len() != 0 {
+		t.Fatalf("Len() after prune = %d, want 0", r.Len())
+	}
+}
+
+func TestReassemblerPacketIDWrapAndInFlightCap(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0)
+	r := newUDPReassembler(func() time.Time { return now })
+
+	target := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("8.8.8.8"), Port: 53}
+	payload := bytes.Repeat([]byte("B"), 1500) // 2 fragments at max=1140
+
+	// Start 5 incomplete packets across uint16 wraparound: 65534, 65535, 0, 1, 2.
+	// Cap is 4, so 65534 must be evicted when 2 arrives.
+	ids := []uint16{65534, 65535, 0, 1, 2}
+	allFrags := make(map[uint16][][]byte, len(ids))
+	for _, id := range ids {
+		frags, err := FragmentUDP(1, id, target, payload, 1140)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allFrags[id] = frags
+		df0, _ := DecodeUDPFrame(frags[0])
+		if _, _, ok := r.Push(df0); ok {
+			t.Fatalf("packet %d completed on frag 0", id)
+		}
+	}
+	if r.Len() != MaxUDPReassemblyInFlight {
+		t.Fatalf("Len() = %d, want %d", r.Len(), MaxUDPReassemblyInFlight)
+	}
+
+	// Completing evicted packet 65534 must NOT succeed (all-or-nothing).
+	dfEvicted, _ := DecodeUDPFrame(allFrags[65534][1])
+	if _, _, ok := r.Push(dfEvicted); ok {
+		t.Fatal("evicted packet 65534 unexpectedly completed")
+	}
+
+	// Packets 0, 1, 2 (note: pushing 65534's frag 1 evicted 65535!) must still complete.
+	for _, id := range []uint16{0, 1, 2} {
+		df1, _ := DecodeUDPFrame(allFrags[id][1])
+		_, got, ok := r.Push(df1)
+		if !ok {
+			t.Fatalf("packet %d failed to complete", id)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("packet %d payload mismatch", id)
+		}
+	}
+}
+
+type mockDatagramConn struct {
+	mu      sync.Mutex
+	maxSize int64 // <= 0 simulates DatagramTooLargeError{MaxDatagramPayloadSize: maxSize}
+	sent    [][]byte
+	calls   int
+	failAll bool // if true, always return DatagramTooLargeError with decreasing maxSize
+}
+
+func (m *mockDatagramConn) SendDatagram(p []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if m.failAll {
+		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(len(p) - 10)}
+	}
+	if int64(len(p)) > m.maxSize {
+		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: m.maxSize}
+	}
+	cp := make([]byte, len(p))
+	copy(cp, p)
+	m.sent = append(m.sent, cp)
+	return nil
+}
+
+func TestDatagramSenderAdaptiveMTU(t *testing.T) {
+	t.Parallel()
+
+	if got := InitialMaxDatagramSize("direct"); got != DefaultUDPMaxDatagramDirect {
+		t.Fatalf("InitialMaxDatagramSize(direct) = %d, want %d", got, DefaultUDPMaxDatagramDirect)
+	}
+	if got := InitialMaxDatagramSize("direct-wan"); got != DefaultUDPMaxDatagramDirect {
+		t.Fatalf("InitialMaxDatagramSize(direct-wan) = %d, want %d", got, DefaultUDPMaxDatagramDirect)
+	}
+	if got := InitialMaxDatagramSize("peer-relay"); got != DefaultUDPMaxDatagramPeerRelay {
+		t.Fatalf("InitialMaxDatagramSize(peer-relay) = %d, want %d", got, DefaultUDPMaxDatagramPeerRelay)
+	}
+
+	target := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("93.184.216.34"), Port: 8080}
+	var seq atomic.Uint32
+	nextID := func() uint16 { return uint16(seq.Add(1) - 1) }
+
+	t.Run("shrink_and_retry_once", func(t *testing.T) {
+		t.Parallel()
+		mc := &mockDatagramConn{maxSize: 600}
+		sender := newDatagramSender(mc, DefaultUDPMaxDatagramDirect)
+		payload := bytes.Repeat([]byte("X"), 1000)
+
+		if err := sender.Send(1, nextID, target, payload); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		if sender.MaxSize() != 600 {
+			t.Fatalf("MaxSize() = %d, want 600", sender.MaxSize())
+		}
+		if len(mc.sent) != 2 {
+			t.Fatalf("sent %d frags, want 2", len(mc.sent))
+		}
+		// Reassemble sent fragments to verify payload integrity.
+		r := newUDPReassembler(nil)
+		var out []byte
+		var ok bool
+		for _, raw := range mc.sent {
+			df, err := DecodeUDPFrame(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, out, ok = r.Push(df)
+		}
+		if !ok || !bytes.Equal(out, payload) {
+			t.Fatalf("reassembled mismatch: ok=%v len=%d", ok, len(out))
+		}
+	})
+
+	t.Run("zero_max_unsupported_no_loop", func(t *testing.T) {
+		t.Parallel()
+		mc := &mockDatagramConn{maxSize: 0}
+		sender := newDatagramSender(mc, DefaultUDPMaxDatagramDirect)
+
+		if err := sender.Send(1, nextID, target, []byte("hi")); !errors.Is(err, ErrDatagramsUnsupported) {
+			t.Fatalf("Send(max=0) = %v, want ErrDatagramsUnsupported", err)
+		}
+		if mc.calls != 1 {
+			t.Fatalf("SendDatagram called %d times, want 1 (no loop)", mc.calls)
+		}
+		if !sender.Unsupported() {
+			t.Fatal("sender.Unsupported() = false, want true")
+		}
+		// Subsequent call must fail fast without touching SendDatagram.
+		if err := sender.Send(1, nextID, target, []byte("hi2")); !errors.Is(err, ErrDatagramsUnsupported) {
+			t.Fatalf("2nd Send = %v, want ErrDatagramsUnsupported", err)
+		}
+		if mc.calls != 1 {
+			t.Fatalf("SendDatagram called %d times on 2nd send, want 1", mc.calls)
+		}
+	})
+
+	t.Run("floor_guard_and_single_retry_cap", func(t *testing.T) {
+		t.Parallel()
+		mc := &mockDatagramConn{failAll: true}
+		sender := newDatagramSender(mc, DefaultUDPMaxDatagramDirect)
+		payload := bytes.Repeat([]byte("Y"), 1000)
+
+		var tooLarge *quic.DatagramTooLargeError
+		if err := sender.Send(1, nextID, target, payload); !errors.As(err, &tooLarge) {
+			t.Fatalf("Send(failAll) = %v, want *quic.DatagramTooLargeError", err)
+		}
+		// Initial attempt + at most 1 adaptation retry = 2 SendDatagram calls.
+		if mc.calls != 2 {
+			t.Fatalf("SendDatagram calls = %d, want 2 (at most one retry)", mc.calls)
+		}
+	})
+}
+
+// redirectUDPPacketConn wraps a real loopback UDPConn so tests can pass a
+// strictly public IP through the real production guard and still talk to a
+// local UDP echo server.
+type redirectUDPPacketConn struct {
+	*net.UDPConn
+	echoAddr   *net.UDPAddr
+	reportAddr *net.UDPAddr // optional: rewrite ReadFrom source addr
+	onWrite    func(dst *net.UDPAddr)
+}
+
+func (c *redirectUDPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.onWrite != nil {
+		if ua, ok := addr.(*net.UDPAddr); ok {
+			c.onWrite(ua)
+		}
+	}
+	return c.UDPConn.WriteTo(p, c.echoAddr)
+}
+
+func (c *redirectUDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.UDPConn.ReadFrom(p)
+	if err == nil && c.reportAddr != nil {
+		return n, c.reportAddr, nil
+	}
+	return n, addr, err
+}
+
+func startLocalUDPEcho(t *testing.T) (*net.UDPAddr, func()) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, raddr, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteToUDP(buf[:n], raddr)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr), func() { _ = pc.Close() }
+}
+
+func waitActiveUDPSessions(t *testing.T, srv *Server, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.ActiveUDPSessions() == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("ActiveUDPSessions() = %d, want %d", srv.ActiveUDPSessions(), want)
+}
+
+func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
+	t.Parallel()
+
+	echoAddr, stopEcho := startLocalUDPEcho(t)
+	defer stopEcho()
+
+	publicAddr := &net.UDPAddr{IP: net.IPv4(93, 184, 216, 34), Port: 5353}
+	var lastDst atomic.Pointer[net.UDPAddr]
+
+	srv := &Server{
+		ListenUDP: func() (net.PacketConn, error) {
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			return &redirectUDPPacketConn{
+				UDPConn:    pc,
+				echoAddr:   echoAddr,
+				reportAddr: publicAddr,
+				onWrite:    func(dst *net.UDPAddr) { lastDst.Store(dst) },
+			}, nil
+		},
+	}
+
+	key := newTestSigner(t)
+	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			Enabled:        true,
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+				return true
+			},
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer sess.Close()
+
+	// 1. Disallowed destinations must be dropped silently BEFORE creating any NAT socket.
+	uGuard, err := sess.OpenUDP()
+	if err != nil {
+		t.Fatalf("OpenUDP: %v", err)
+	}
+	for _, bad := range []struct {
+		host string
+		port uint16
+	}{
+		{"127.0.0.1", 53},
+		{"::1", 53},
+		{"10.0.0.1", 53},
+		{"192.168.1.1", 53},
+		{"169.254.169.254", 80},
+		{"100.64.0.1", 53},
+		{"198.18.0.1", 53},
+		{"224.0.0.1", 5353},
+		{"fe80::1%lo", 53},
+		{"93.184.216.34", 0}, // port 0 rejected
+	} {
+		if err := uGuard.SendTo(bad.host, bad.port, []byte("blocked")); err != nil {
+			t.Fatalf("SendTo(%s:%d): %v", bad.host, bad.port, err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := srv.ActiveUDPSessions(); got != 0 {
+		t.Fatalf("ActiveUDPSessions() after blocked targets = %d, want 0", got)
+	}
+	_ = uGuard.Close()
+
+	// 2. Small fast-path UDP echo + source address routing.
+	u, err := sess.OpenUDP()
+	if err != nil {
+		t.Fatalf("OpenUDP: %v", err)
+	}
+	msg := []byte("hello exit udp fast path")
+	if err := u.SendTo("93.184.216.34", 5353, msg); err != nil {
+		t.Fatalf("SendTo: %v", err)
+	}
+	src, got, err := u.Receive(ctx)
+	if err != nil {
+		t.Fatalf("Receive: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("echo = %q, want %q", got, msg)
+	}
+	if src.ATYP != AtypIPv4 || src.IP != netip.MustParseAddr("93.184.216.34") || src.Port != 5353 {
+		t.Fatalf("src = %+v, want 93.184.216.34:5353", src)
+	}
+	if srv.ActiveUDPSessions() != 1 {
+		t.Fatalf("ActiveUDPSessions() = %d, want 1", srv.ActiveUDPSessions())
+	}
+
+	// 3. Large fragmented payload (3500B -> 4 fragments in both directions).
+	large := bytes.Repeat([]byte("FRAGMENTED-UDP-PAYLOAD-"), 150) // 3450 bytes
+	if err := u.SendTo("93.184.216.34", 5353, large); err != nil {
+		t.Fatalf("SendTo(large): %v", err)
+	}
+	_, gotLarge, err := u.Receive(ctx)
+	if err != nil {
+		t.Fatalf("Receive(large): %v", err)
+	}
+	if !bytes.Equal(gotLarge, large) {
+		t.Fatalf("large echo mismatch: len %d vs %d", len(gotLarge), len(large))
+	}
+
+	// 4. CtrlCloseUDP immediately reclaims the node UDP NAT socket.
+	if err := u.Close(); err != nil {
+		t.Fatalf("u.Close(): %v", err)
+	}
+	waitActiveUDPSessions(t, srv, 0)
+}
+
+func TestUDPIdleReclaimAndRevocationAndCap(t *testing.T) {
+	t.Parallel()
+
+	echoAddr, stopEcho := startLocalUDPEcho(t)
+	defer stopEcho()
+
+	var nowMu sync.Mutex
+	curNow := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		curNow = curNow.Add(d)
+		nowMu.Unlock()
+	}
+
+	reg := NewRegistry()
+	srv := &Server{
+		MaxUDPSessions: 2,
+		UDPIdleTimeout: 50 * time.Millisecond,
+		Now:            nowFn,
+		ListenUDP: func() (net.PacketConn, error) {
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			return &redirectUDPPacketConn{UDPConn: pc, echoAddr: echoAddr}, nil
+		},
+	}
+
+	key := newTestSigner(t)
+	goodFP := ssh.FingerprintSHA256(key.PublicKey())
+
+	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			Enabled:        true,
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func(_ []byte, fp string, conn *quic.Conn, onRevoke func()) bool {
+				reg.Register(fp, conn, onRevoke)
+				return true
+			},
+			Unregister: reg.Unregister,
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer sess.Close()
+
+	// Open 2 sessions (at MaxUDPSessions=2) and verify 3rd is dropped.
+	u1, _ := sess.OpenUDP()
+	u2, _ := sess.OpenUDP()
+	u3, _ := sess.OpenUDP()
+	_ = u1.SendTo("93.184.216.34", 53, []byte("s1"))
+	if _, _, err := u1.Receive(ctx); err != nil {
+		t.Fatalf("u1.Receive: %v", err)
+	}
+	_ = u2.SendTo("93.184.216.34", 53, []byte("s2"))
+	if _, _, err := u2.Receive(ctx); err != nil {
+		t.Fatalf("u2.Receive: %v", err)
+	}
+	_ = u3.SendTo("93.184.216.34", 53, []byte("s3-over-cap"))
+	shortCtx, shortCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	if _, _, err := u3.Receive(shortCtx); err == nil {
+		t.Fatal("u3 received reply despite exceeding MaxUDPSessions=2")
+	}
+	shortCancel()
+	if srv.ActiveUDPSessions() != 2 {
+		t.Fatalf("ActiveUDPSessions() = %d, want 2", srv.ActiveUDPSessions())
+	}
+
+	// Advance injected clock past idle timeout -> both sockets reclaimed.
+	advance(100 * time.Millisecond)
+	waitActiveUDPSessions(t, srv, 0)
+
+	// Re-open one session, then revoke via Registry -> socket reclaimed immediately.
+	_ = u1.SendTo("93.184.216.34", 53, []byte("before-revoke"))
+	if _, _, err := u1.Receive(ctx); err != nil {
+		t.Fatalf("u1.Receive before revoke: %v", err)
+	}
+	if srv.ActiveUDPSessions() != 1 {
+		t.Fatalf("ActiveUDPSessions() = %d, want 1", srv.ActiveUDPSessions())
+	}
+	reg.CloseByOwner(goodFP)
+	waitActiveUDPSessions(t, srv, 0)
+}
+
+func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
+	t.Parallel()
+
+	echoAddr, stopEcho := startLocalUDPEcho(t)
+	defer stopEcho()
+
+	var nowMu sync.Mutex
+	curNow := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	var lookups atomic.Int32
+	var lastDst atomic.Pointer[net.UDPAddr]
+	srv := &Server{
+		UDPDNSCacheTTL: 30 * time.Second,
+		Now:            nowFn,
+		LookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			lookups.Add(1)
+			if host == "private.example" {
+				return []netip.Addr{netip.MustParseAddr("10.0.0.5")}, nil
+			}
+			// Return IPv6 first, IPv4 second — UDP resolver must prefer IPv4.
+			return []netip.Addr{
+				netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"),
+				netip.MustParseAddr("93.184.216.34"),
+			}, nil
+		},
+		ListenUDP: func() (net.PacketConn, error) {
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			return &redirectUDPPacketConn{
+				UDPConn:  pc,
+				echoAddr: echoAddr,
+				onWrite:  func(dst *net.UDPAddr) { lastDst.Store(dst) },
+			}, nil
+		},
+	}
+
+	key := newTestSigner(t)
+	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			Enabled:        true,
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+				return true
+			},
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	u, _ := sess.OpenUDP()
+	defer u.Close()
+
+	// Domain resolving to private IP must be dropped silently (0 sockets).
+	_ = u.SendTo("private.example", 53, []byte("nope"))
+	time.Sleep(80 * time.Millisecond)
+	if srv.ActiveUDPSessions() != 0 {
+		t.Fatalf("ActiveUDPSessions() after private domain = %d, want 0", srv.ActiveUDPSessions())
+	}
+
+	// Domain resolving to [IPv6, IPv4] must pick IPv4 and cache for 30s.
+	lookups.Store(0)
+	_ = u.SendTo("example.com", 53, []byte("q1"))
+	if _, _, err := u.Receive(ctx); err != nil {
+		t.Fatalf("Receive q1: %v", err)
+	}
+	if dst := lastDst.Load(); dst == nil || dst.IP.String() != "93.184.216.34" {
+		t.Fatalf("chosen IP = %v, want 93.184.216.34 (IPv4 preferred)", dst)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("lookups = %d, want 1", lookups.Load())
+	}
+
+	// Second send within 30s hits cache.
+	_ = u.SendTo("example.com", 53, []byte("q2"))
+	if _, _, err := u.Receive(ctx); err != nil {
+		t.Fatalf("Receive q2: %v", err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("lookups after cached send = %d, want 1", lookups.Load())
+	}
+
+	// After 31s, cache expires and LookupIP is called again.
+	nowMu.Lock()
+	curNow = curNow.Add(31 * time.Second)
+	nowMu.Unlock()
+	_ = u.SendTo("example.com", 53, []byte("q3"))
+	if _, _, err := u.Receive(ctx); err != nil {
+		t.Fatalf("Receive q3: %v", err)
+	}
+	if lookups.Load() != 2 {
+		t.Fatalf("lookups after TTL expiry = %d, want 2", lookups.Load())
+	}
+}
+
+func TestPreAuthDatagramsNotProcessed(t *testing.T) {
+	t.Parallel()
+
+	echoAddr, stopEcho := startLocalUDPEcho(t)
+	defer stopEcho()
+
+	var writes atomic.Int32
+	srv := &Server{
+		ListenUDP: func() (net.PacketConn, error) {
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			return &redirectUDPPacketConn{
+				UDPConn:  pc,
+				echoAddr: echoAddr,
+				onWrite:  func(*net.UDPAddr) { writes.Add(1) },
+			}, nil
+		},
+	}
+
+	cc, _, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			Enabled:        true,
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+				return false // auth will fail
+			},
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Open Stream 0, send hello, read challenge, but do NOT finish auth.
+	st0, err := cc.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st0.Write([]byte{ProtoVersion, HelloFlagNone}); err != nil {
+		t.Fatal(err)
+	}
+	var chal [2 + AuthNonceLen]byte
+	if _, err := io.ReadFull(st0, chal[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send a valid UDP datagram BEFORE Stream 0 auth completes.
+	target := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("93.184.216.34"), Port: 53}
+	frags, err := FragmentUDP(1, 0, target, []byte("pre-auth-udp"), DefaultUDPMaxDatagramDirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cc.SendDatagram(frags[0]); err != nil {
+		t.Fatalf("SendDatagram(pre-auth): %v", err)
+	}
+
+	// Wait briefly while Stream 0 is still unauthenticated; node must NOT read or forward it.
+	time.Sleep(150 * time.Millisecond)
+	if srv.ActiveUDPSessions() != 0 || writes.Load() != 0 {
+		t.Fatalf("pre-auth datagram was processed: active=%d writes=%d", srv.ActiveUDPSessions(), writes.Load())
+	}
+
+	// Now fail auth and verify connection closes without ever processing the datagram.
+	_ = st0.Close()
+	select {
+	case <-cc.Context().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("conn did not close after aborted auth")
+	}
+	if srv.ActiveUDPSessions() != 0 || writes.Load() != 0 {
+		t.Fatalf("pre-auth datagram was processed on close: active=%d writes=%d", srv.ActiveUDPSessions(), writes.Load())
+	}
+}

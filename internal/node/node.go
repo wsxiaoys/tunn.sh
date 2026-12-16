@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
@@ -56,6 +57,10 @@ type Config struct {
 	// NoExit opts a node out of serving as a QUIC network exit (tunn-exit/1).
 	// Set by `tunn connect --exit=false` / `tunn _daemon --exit=false` / TUNN_EXIT=0.
 	NoExit bool
+
+	// ExitServer optionally injects a configured *exit.Server (nil uses default
+	// production settings). Used by tests; production leaves it nil.
+	ExitServer *exit.Server
 
 	// Room and NodeName optionally seed the node's room and name before the
 	// first relay welcome (overridden when welcome arrives; fallback: TUNN_ROOM
@@ -288,6 +293,9 @@ func Run(ctx context.Context, cfg Config) error {
 		direct.subscribeNetmon = cfg.hooks.netmon()
 		direct.mdnsEnabled = !cfg.NoMDNS && env.Bool("TUNN_MDNS", true)
 		direct.exitEnabled = !cfg.NoExit && env.Bool("TUNN_EXIT", true)
+		if cfg.ExitServer != nil {
+			direct.exitSrv = cfg.ExitServer
+		}
 		if cfg.hooks != nil && len(cfg.hooks.mdnsTransports) > 0 {
 			direct.mdnsTransports = cfg.hooks.mdnsTransports
 		}
