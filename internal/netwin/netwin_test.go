@@ -49,10 +49,10 @@ func TestWindowSanity(t *testing.T) {
 	if QUICConnWindowMax < QUICStreamWindowMax {
 		t.Errorf("max connection window %d is smaller than max stream window %d", QUICConnWindowMax, QUICStreamWindowMax)
 	}
-	// Each direct or peer-relay connection carries exactly one bidi stream, so
-	// the incoming cap stays small and uni streams are off.
-	if QUICMaxIncomingStreams < 1 {
-		t.Errorf("QUICMaxIncomingStreams = %d, want >= 1", QUICMaxIncomingStreams)
+	// The listener stream cap accommodates Stream 0 + 512 outbound exit TCP
+	// streams while unidirectional streams stay disabled.
+	if QUICMaxIncomingStreams != 513 {
+		t.Errorf("QUICMaxIncomingStreams = %d, want 513", QUICMaxIncomingStreams)
 	}
 	if QUICMaxIncomingUniStreams >= 0 {
 		t.Errorf("QUICMaxIncomingUniStreams = %d, want negative (disabled)", QUICMaxIncomingUniStreams)
