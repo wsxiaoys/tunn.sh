@@ -423,35 +423,9 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	})
 	defer exitClient.Close()
 
-	exitListenTarget := upExitListenAddr(exitPort)
-	exitSrv, err := upNewExitServer(exit.MixedConfig{
-		Addr:   exitListenTarget,
-		Client: exitClient,
-		Log:    logWriter,
-	})
-	if err != nil {
-		_ = ln.Close()
-		fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy %s: %v\n", exitListenTarget, err)
-		fmt.Fprintf(logWriter, "tunn up: exit proxy %s: %v\n", exitListenTarget, err)
-		return exitErr
-	}
-	exitLn, err := exitSrv.Listen()
-	if err != nil {
-		_ = ln.Close()
-		fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy listen %s: %v\n", exitListenTarget, err)
-		fmt.Fprintf(logWriter, "tunn up: exit proxy listen %s: %v\n", exitListenTarget, err)
-		return exitErr
-	}
-	actualExitAddr := exitLn.Addr().String()
-	actualExitPort := exitLn.Addr().(*net.TCPAddr).Port
-
-	_ = saveUpState(upStatePath(), upState{Port: actualPort, ExitPort: actualExitPort})
-
 	rt := &upRuntime{
 		addr:       actualAddr,
 		port:       actualPort,
-		exitAddr:   actualExitAddr,
-		exitPort:   actualExitPort,
 		exitClient: exitClient,
 		relay:      cfg.Relay,
 		foreground: cfg.Foreground,
@@ -476,7 +450,6 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		OnHostRejected: rt.recordRewritePrompt,
 	}, secured)
 	if err != nil {
-		_ = exitLn.Close()
 		_ = ln.Close()
 		fmt.Fprintf(stderr, "tunn.sh: _up: proxy handler: %v\n", err)
 		return exitErr
@@ -485,9 +458,38 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	rt.proxy = proxyHandler
 	defer proxyHandler.Close()
 
+	exitListenTarget := upExitListenAddr(exitPort)
+	exitSrv, err := upNewExitServer(exit.MixedConfig{
+		Addr:   exitListenTarget,
+		Client: exitClient,
+		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+			return proxyHandler.DialNode(ctx, node, int(port))
+		},
+		Log: logWriter,
+	})
+	if err != nil {
+		_ = ln.Close()
+		fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy %s: %v\n", exitListenTarget, err)
+		fmt.Fprintf(logWriter, "tunn up: exit proxy %s: %v\n", exitListenTarget, err)
+		return exitErr
+	}
+	exitLn, err := exitSrv.Listen()
+	if err != nil {
+		_ = ln.Close()
+		fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy listen %s: %v\n", exitListenTarget, err)
+		fmt.Fprintf(logWriter, "tunn up: exit proxy listen %s: %v\n", exitListenTarget, err)
+		return exitErr
+	}
+	actualExitAddr := exitLn.Addr().String()
+	actualExitPort := exitLn.Addr().(*net.TCPAddr).Port
+	rt.exitAddr = actualExitAddr
+	rt.exitPort = actualExitPort
+
+	_ = saveUpState(upStatePath(), upState{Port: actualPort, ExitPort: actualExitPort})
+
 	if initialWebEnabled {
 		rt.webMu.Lock()
-		res, aerr := upApplyPAC(rt.pacURL(), upPACStatePath())
+		res, aerr := upApplyPAC(rt.pacURLLocked(), upPACStatePath())
 		if aerr != nil {
 			fmt.Fprintf(logWriter, "tunn up: system PAC apply failed: %v\n", aerr)
 		} else {
@@ -622,9 +624,11 @@ type upRuntime struct {
 	proxy      *webproxy.Handler
 	shutdownCh chan struct{}
 
-	webMu      sync.Mutex
-	webEnabled bool
-	pacResult  sysproxy.ApplyResult
+	webMu          sync.Mutex
+	webEnabled     bool
+	pacResult      sysproxy.ApplyResult
+	pacVersion     int
+	pacExitApplied bool
 
 	exitOpMu           sync.Mutex
 	exitMu             sync.Mutex
@@ -637,8 +641,18 @@ type upRuntime struct {
 	prompts  map[string]rewritePrompt
 }
 
+func (rt *upRuntime) pacURLLocked() string {
+	base := "http://" + rt.addr + webproxy.PACPath
+	if rt.pacVersion > 0 {
+		return fmt.Sprintf("%s?v=%d", base, rt.pacVersion)
+	}
+	return base
+}
+
 func (rt *upRuntime) pacURL() string {
-	return "http://" + rt.addr + webproxy.PACPath
+	rt.webMu.Lock()
+	defer rt.webMu.Unlock()
+	return rt.pacURLLocked()
 }
 
 func (rt *upRuntime) panelURL() string {

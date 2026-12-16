@@ -70,6 +70,10 @@ func (w *exitConnSession) DialTCP(ctx context.Context, host string, port uint16)
 	return w.sess.DialTCP(ctx, host, port)
 }
 
+func (w *exitConnSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return w.sess.OpenUDP()
+}
+
 func (w *exitConnSession) Close() error {
 	serr := w.sess.Close()
 	cerr := w.ec.Close()
@@ -133,6 +137,7 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 			_ = ec.Close()
 			return exit.DialResult{}, err
 		}
+		sess.SetPathKind(ec.PathKind)
 		return exit.DialResult{
 			Session:  &exitConnSession{sess: sess, ec: ec},
 			PathKind: ec.PathKind,
@@ -290,4 +295,47 @@ func (rt *upRuntime) exitStatusSnapshot() *exitStatus {
 		Nodes:           nodes,
 		NodesFetchError: nodesErr,
 	}
+}
+
+// syncExitPAC updates the served /proxy.pac exit clause and, when browser proxy
+// is enabled and the effective PAC state changed, bumps the PAC URL version
+// (?v=N) and re-applies the system PAC under rt.webMu.
+func (rt *upRuntime) syncExitPAC(exitActive bool) {
+	rt.webMu.Lock()
+	defer rt.webMu.Unlock()
+
+	select {
+	case <-rt.shutdownCh:
+		return
+	default:
+	}
+
+	if rt.proxy != nil {
+		if exitActive {
+			rt.proxy.SetExitPAC(rt.exitAddr)
+		} else {
+			rt.proxy.SetExitPAC("")
+		}
+	}
+
+	if !rt.webEnabled {
+		return
+	}
+	if rt.pacExitApplied == exitActive {
+		return
+	}
+
+	rt.pacVersion++
+	rt.pacExitApplied = exitActive
+	pacURL := rt.pacURLLocked()
+
+	if _, _, rerr := upRestorePAC(upPACStatePath()); rerr != nil {
+		fmt.Fprintf(rt.logw, "tunn up: exit PAC restore error: %v\n", rerr)
+	}
+	res, aerr := upApplyPAC(pacURL, upPACStatePath())
+	if aerr != nil {
+		fmt.Fprintf(rt.logw, "tunn up: exit PAC apply error: %v\n", aerr)
+		return
+	}
+	rt.pacResult = res
 }
