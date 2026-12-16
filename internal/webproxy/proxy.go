@@ -48,6 +48,9 @@ type Config struct {
 	// Addr is the loopback listen address. Default "127.0.0.1:22879"; it must
 	// be a loopback host.
 	Addr string
+	// PACProxyAddr is the loopback proxy address advertised in /proxy.pac
+	// (e.g. "127.0.0.1:22880"). When empty, /proxy.pac defaults to Addr.
+	PACProxyAddr string
 	// SSH is the ssh command prefix (the first element is the binary). Default
 	// $TUNN_SSH, or ["ssh"].
 	SSH []string
@@ -83,8 +86,9 @@ type Handler struct {
 	rewriteMu    sync.RWMutex
 	rewriteRules map[string]bool
 
-	pacMu       sync.RWMutex
-	exitPACAddr string
+	pacMu         sync.RWMutex
+	pacProxyAddr  string
+	pacExitActive bool
 
 	recentMu sync.Mutex
 	recent   []RecentOrigin
@@ -123,6 +127,7 @@ func NewHandler(cfg Config, next http.Handler) (*Handler, error) {
 		logw:         logw,
 		next:         next,
 		rewriteRules: normalizeRewriteRules(cfg.RewriteRules),
+		pacProxyAddr: strings.TrimSpace(cfg.PACProxyAddr),
 	}
 	h.enabled.Store(true)
 	spawn := cfg.spawn
@@ -146,23 +151,30 @@ func (h *Handler) SetEnabled(enabled bool) {
 // Enabled reports whether *.tunn forwarding is currently enabled.
 func (h *Handler) Enabled() bool { return h.enabled.Load() }
 
-// SetExitPAC configures the loopback exit proxy address advertised by
-// /proxy.pac when browser proxy forwarding is enabled. Passing an empty string
-// reverts /proxy.pac to the plain *.tunn-only script. Safe to call concurrently
-// with PAC requests.
-func (h *Handler) SetExitPAC(exitAddr string) {
+// SetPACProxyAddr sets the loopback proxy address advertised by /proxy.pac
+// (e.g. "127.0.0.1:22880"). Safe to call concurrently with PAC requests.
+func (h *Handler) SetPACProxyAddr(proxyAddr string) {
 	h.pacMu.Lock()
-	h.exitPACAddr = strings.TrimSpace(exitAddr)
+	h.pacProxyAddr = strings.TrimSpace(proxyAddr)
 	h.pacMu.Unlock()
 }
 
-// ExitPAC returns the currently configured exit proxy address for /proxy.pac
-// (empty when Exit PAC routing is inactive).
-func (h *Handler) ExitPAC() string {
+// SetExitPACActive toggles whether /proxy.pac routes public hosts (in addition
+// to *.tunn) through the unified proxy address. Safe to call concurrently with
+// PAC requests.
+func (h *Handler) SetExitPACActive(active bool) {
+	h.pacMu.Lock()
+	h.pacExitActive = active
+	h.pacMu.Unlock()
+}
+
+// ExitPACActive reports whether /proxy.pac currently includes public-host exit
+// routing rules.
+func (h *Handler) ExitPACActive() bool {
 	h.pacMu.RLock()
-	addr := h.exitPACAddr
+	active := h.pacExitActive
 	h.pacMu.RUnlock()
-	return addr
+	return active
 }
 
 // DialNode dials a room node's loopback port through the handler's pooled SSH
@@ -300,11 +312,16 @@ func (h *Handler) handlePAC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Hostname and literal-IP matching only: never isInNet() or dnsResolve().
-	exitAddr := h.ExitPAC()
+	h.pacMu.RLock()
+	proxyAddr := h.pacProxyAddr
+	exitActive := h.pacExitActive
+	h.pacMu.RUnlock()
+	if proxyAddr == "" {
+		proxyAddr = h.addr
+	}
 	body := BuildPAC(PACConfig{
-		WebAddr:    h.addr,
-		ExitAddr:   exitAddr,
-		ExitActive: h.Enabled() && exitAddr != "",
+		ProxyAddr:  proxyAddr,
+		ExitActive: exitActive,
 	})
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
 	w.Header().Set("Cache-Control", "no-store")

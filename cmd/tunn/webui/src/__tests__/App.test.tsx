@@ -163,9 +163,24 @@ describe("tunn up React panel", () => {
 
     expect(await screen.findByText("127.0.0.1:22879")).toBeInTheDocument();
 
-    const webToggle = screen.getByRole("switch", { name: "Browser Proxy" });
+    const webToggle = screen.getByRole("switch", { name: "System Proxy (PAC)" });
     expect(webToggle).toHaveAttribute("aria-checked", "true");
     expect(webToggle).toHaveTextContent("ON");
+
+    // Unified Proxy card endpoints & mode pill
+    const proxyCard = screen.getByRole("region", { name: "Proxy" });
+    expect(proxyCard.querySelector("#proxy-mode-pill")).toHaveTextContent(
+      "*.tunn",
+    );
+    expect(
+      within(proxyCard).getByText("socks5h://127.0.0.1:22880"),
+    ).toBeInTheDocument();
+    expect(
+      within(proxyCard).getByText("http://127.0.0.1:22880"),
+    ).toBeInTheDocument();
+    expect(
+      within(proxyCard).getByText("http://127.0.0.1:22879/proxy.pac"),
+    ).toBeInTheDocument();
 
     // PAC state: Active, 6 interfaces, +1 more expand toggle
     expect(screen.getByText("Active")).toBeInTheDocument();
@@ -187,14 +202,13 @@ describe("tunn up React panel", () => {
     expect(screen.getByText("quic")).toBeInTheDocument();
 
     // Rewrite rows: recent origin with HTTP 403 pill & override badge, extra sorted origin
-    const browserCard = screen.getByRole("region", { name: "Browser Proxy" });
-    expect(within(browserCard).getByText("vite.tunn:5173")).toBeInTheDocument();
-    expect(within(browserCard).getByText("app.tunn:8080")).toBeInTheDocument();
-    expect(within(browserCard).getByText("manual.tunn:3000")).toBeInTheDocument();
-    expect(within(browserCard).getByText("HTTP 403")).toBeInTheDocument();
-    expect(within(browserCard).getAllByText("override")).toHaveLength(2);
+    expect(within(proxyCard).getByText("vite.tunn:5173")).toBeInTheDocument();
+    expect(within(proxyCard).getByText("app.tunn:8080")).toBeInTheDocument();
+    expect(within(proxyCard).getByText("manual.tunn:3000")).toBeInTheDocument();
+    expect(within(proxyCard).getByText("HTTP 403")).toBeInTheDocument();
+    expect(within(proxyCard).getAllByText("override")).toHaveLength(2);
     expect(
-      within(browserCard).getByRole("switch", {
+      within(proxyCard).getByRole("switch", {
         name: "Rewrite Host for vite.tunn:5173",
       }),
     ).toHaveAttribute("aria-checked", "true");
@@ -228,7 +242,7 @@ describe("tunn up React panel", () => {
 
     render(<App />);
 
-    const webToggle = screen.getByRole("switch", { name: "Browser Proxy" });
+    const webToggle = screen.getByRole("switch", { name: "System Proxy (PAC)" });
     await waitFor(() => expect(webToggle).not.toBeDisabled());
     expect(webToggle).toHaveAttribute("aria-checked", "false");
 
@@ -308,13 +322,14 @@ describe("tunn up React panel", () => {
     ).toBe(false);
 
     // Enable exit -> posts {"enabled":true,"node":"alpha"}
-    const exitToggle = screen.getByRole("switch", { name: "Exit Proxy" });
+    const exitToggle = screen.getByRole("switch", { name: "Exit Node" });
     await act(async () => {
       fireEvent.click(exitToggle);
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(exitToggle).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("*.tunn + exit")).toBeInTheDocument();
 
     let exitPosts = fetchMock.mock.calls.filter(
       ([u, init]) => u === "/v1/exit" && init?.method === "POST",
@@ -624,7 +639,7 @@ describe("tunn up React panel", () => {
       await Promise.resolve();
     });
 
-    expect(writeText).toHaveBeenCalledWith("http://127.0.0.1:22879");
+    expect(writeText).toHaveBeenCalledWith("socks5h://127.0.0.1:22880");
     expect(copyButtons[0]).toHaveTextContent("Copied");
     expect(copyButtons[0]).toHaveClass("is-copied");
 

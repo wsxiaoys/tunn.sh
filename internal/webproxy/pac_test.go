@@ -1,6 +1,7 @@
 package webproxy
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
@@ -20,8 +21,7 @@ import (
 
 func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 	cfg := PACConfig{
-		WebAddr:    "127.0.0.1:22879",
-		ExitAddr:   "127.0.0.1:22880",
+		ProxyAddr:  "127.0.0.1:22880",
 		ExitActive: true,
 	}
 
@@ -30,29 +30,30 @@ func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 	if match := forbidden.FindString(body); match != "" {
 		t.Fatalf("generated Exit PAC contains forbidden resolver call %q:\n%s", match, body)
 	}
-	if !strings.Contains(body, "PROXY 127.0.0.1:22879") {
-		t.Fatalf("Exit PAC missing webproxy address:\n%s", body)
+	if strings.Contains(body, "22879") {
+		t.Fatalf("Exit PAC must never reference panel port 22879:\n%s", body)
 	}
 	if !strings.Contains(body, "PROXY 127.0.0.1:22880") {
-		t.Fatalf("Exit PAC missing exit proxy address:\n%s", body)
+		t.Fatalf("Exit PAC missing unified proxy address:\n%s", body)
 	}
 
 	plainBody := BuildPAC(PACConfig{
-		WebAddr:    "127.0.0.1:22879",
-		ExitAddr:   "127.0.0.1:22880",
+		ProxyAddr:  "127.0.0.1:22880",
 		ExitActive: false,
 	})
 	if match := forbidden.FindString(plainBody); match != "" {
 		t.Fatalf("generated plain PAC contains forbidden resolver call %q:\n%s", match, plainBody)
 	}
-	if strings.Contains(plainBody, "22880") {
-		t.Fatalf("plain PAC should not reference exit proxy 22880:\n%s", plainBody)
+	if strings.Contains(plainBody, "22879") {
+		t.Fatalf("plain PAC must never reference panel port 22879:\n%s", plainBody)
+	}
+	if !strings.Contains(plainBody, "PROXY 127.0.0.1:22880") {
+		t.Fatalf("plain PAC should route *.tunn to unified proxy 22880:\n%s", plainBody)
 	}
 
 	const (
 		direct = "DIRECT"
-		web    = "PROXY 127.0.0.1:22879"
-		exitP  = "PROXY 127.0.0.1:22880"
+		proxy  = "PROXY 127.0.0.1:22880"
 	)
 
 	cases := []struct {
@@ -106,25 +107,25 @@ func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 		{"[::ffff:192.168.1.1]", direct},
 
 		// Public IPv4 & IPv6 literals
-		{"1.1.1.1", exitP},
-		{"8.8.8.8", exitP},
-		{"100.63.255.255", exitP},
-		{"100.128.0.1", exitP},
-		{"172.15.255.255", exitP},
-		{"172.32.0.1", exitP},
-		{"2001:4860:4860::8888", exitP},
-		{"[2606:4700:4700::1111]", exitP},
-		{"::ffff:1.1.1.1", exitP},
+		{"1.1.1.1", proxy},
+		{"8.8.8.8", proxy},
+		{"100.63.255.255", proxy},
+		{"100.128.0.1", proxy},
+		{"172.15.255.255", proxy},
+		{"172.32.0.1", proxy},
+		{"2001:4860:4860::8888", proxy},
+		{"[2606:4700:4700::1111]", proxy},
+		{"::ffff:1.1.1.1", proxy},
 
-		// *.tunn routes to webproxy (22879) for Host-header rewrite
-		{"gpu.tunn", web},
-		{"my-box.tunn", web},
-		{"GPU.TUNN.", web},
+		// *.tunn routes to unified proxy (22880)
+		{"gpu.tunn", proxy},
+		{"my-box.tunn", proxy},
+		{"GPU.TUNN.", proxy},
 
-		// Public domains route to exit proxy (22880)
-		{"example.com", exitP},
-		{"api.github.com", exitP},
-		{"sub.example.org.", exitP},
+		// Public domains route to unified proxy (22880)
+		{"example.com", proxy},
+		{"api.github.com", proxy},
+		{"sub.example.org.", proxy},
 	}
 
 	for _, tc := range cases {
@@ -133,10 +134,10 @@ func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 		}
 	}
 
-	// Plain mode (ExitActive=false) routes only *.tunn to webproxy and everything else DIRECT.
-	plainCfg := PACConfig{WebAddr: "127.0.0.1:22879", ExitAddr: "127.0.0.1:22880", ExitActive: false}
-	if got := ClassifyPACHost(plainCfg, "gpu.tunn"); got != web {
-		t.Errorf("plain ClassifyPACHost(gpu.tunn) = %q, want %q", got, web)
+	// Plain mode (ExitActive=false) routes only *.tunn to unified proxy and everything else DIRECT.
+	plainCfg := PACConfig{ProxyAddr: "127.0.0.1:22880", ExitActive: false}
+	if got := ClassifyPACHost(plainCfg, "gpu.tunn"); got != proxy {
+		t.Errorf("plain ClassifyPACHost(gpu.tunn) = %q, want %q", got, proxy)
 	}
 	if got := ClassifyPACHost(plainCfg, "example.com"); got != direct {
 		t.Errorf("plain ClassifyPACHost(example.com) = %q, want %q", got, direct)
@@ -228,21 +229,21 @@ func TestHandlerDialNodeIndependentOfEnabledAndPACToggle(t *testing.T) {
 		t.Errorf("DialNode(port=0) succeeded, want invalid port error")
 	}
 
-	// PAC reflects both Enabled() and SetExitPAC() safely under concurrency.
-	h.SetExitPAC("127.0.0.1:22880")
-	// While disabled, served PAC stays plain (no 22880).
+	// PAC always targets PACProxyAddr (22880) and toggles Exit rules safely under concurrency.
+	h.SetPACProxyAddr("127.0.0.1:22880")
+	h.SetExitPACActive(false)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, PACPath, nil))
-	if strings.Contains(rec.Body.String(), "22880") {
-		t.Fatalf("PAC while disabled should be plain, got:\n%s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), "PROXY 127.0.0.1:22880") || strings.Contains(rec.Body.String(), "isLocalIPv4") {
+		t.Fatalf("PAC with ExitActive=false should be plain targeting 22880, got:\n%s", rec.Body.String())
 	}
 
-	// Enable browser proxy -> served PAC includes exit proxy.
-	h.SetEnabled(true)
+	// Enable Exit PAC -> served PAC includes leak-free public rules targeting 22880.
+	h.SetExitPACActive(true)
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, PACPath, nil))
-	if !strings.Contains(rec2.Body.String(), "PROXY 127.0.0.1:22880") {
-		t.Fatalf("PAC while enabled+exit should include 22880, got:\n%s", rec2.Body.String())
+	if !strings.Contains(rec2.Body.String(), "PROXY 127.0.0.1:22880") || !strings.Contains(rec2.Body.String(), "isLocalIPv4") {
+		t.Fatalf("PAC with ExitActive=true should include exit rules for 22880, got:\n%s", rec2.Body.String())
 	}
 
 	// Concurrent toggling and GET /proxy.pac must be race-free.
@@ -252,11 +253,7 @@ func TestHandlerDialNodeIndependentOfEnabledAndPACToggle(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for j := 0; j < 25; j++ {
-				if (id+j)%2 == 0 {
-					h.SetExitPAC("127.0.0.1:22880")
-				} else {
-					h.SetExitPAC("")
-				}
+				h.SetExitPACActive((id+j)%2 == 0)
 				r := httptest.NewRecorder()
 				h.ServeHTTP(r, httptest.NewRequest(http.MethodGet, PACPath, nil))
 				if r.Code != http.StatusOK {
@@ -339,5 +336,153 @@ func TestMixedProxyRoutesTunnThroughWebProxyDialNode(t *testing.T) {
 	_ = conn2.Close()
 	if !strings.Contains(string(raw2), "502 Bad Gateway") {
 		t.Fatalf("mixed proxy public host without exit = %q, want 502", string(raw2))
+	}
+}
+
+// TestMixedProxyTunnHTTPHandlerPreservesRewritePromptAndUpgrade proves that
+// wiring webproxy.Handler into exit.MixedServer via TunnHTTPHandler preserves
+// Host-header rewriting, X-Tunn-Rewrite-Host, RecentOrigins, OnHostRejected
+// prompts, and WebSocket Upgrade on the unified 22880 proxy.
+func TestMixedProxyTunnHTTPHandlerPreservesRewritePromptAndUpgrade(t *testing.T) {
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			c, brw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Seen-Host: " + r.Host + "\r\n\r\n")
+			_ = brw.Flush()
+			_, _ = io.Copy(c, brw)
+			return
+		}
+		if r.URL.Path == "/reject" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "Blocked request. This host (\"gpu.tunn\") is not allowed.")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "host="+r.Host)
+	}))
+	defer nodeSrv.Close()
+	nodePort := nodeSrv.Listener.Addr().(*net.TCPAddr).Port
+	portStr := strconv.Itoa(nodePort)
+
+	var promptedOrigin string
+	h, err := NewHandler(Config{
+		Addr:  "127.0.0.1:22879",
+		spawn: (&fakeSpawner{}).spawn,
+		OnHostRejected: func(hr HostRejection) string {
+			promptedOrigin = hr.Origin
+			return "http://127.0.0.1:22879/?rewrite_prompt=test123"
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	defer h.Close()
+
+	exitClient := exit.NewClient(exit.ClientConfig{})
+	defer exitClient.Close()
+
+	mixed, err := exit.NewMixedServer(exit.MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: exitClient,
+		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+			return h.DialNode(ctx, node, int(port))
+		},
+		TunnHTTPHandler: h,
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := mixed.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- mixed.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = mixed.Close()
+		<-done
+	})
+
+	// 1. With rewrite OFF, a dev-server 403 triggers OnHostRejected and attaches Refresh header.
+	conn1, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial mixed: %v", err)
+	}
+	_, _ = io.WriteString(conn1, "GET http://gpu.tunn:"+portStr+"/reject HTTP/1.1\r\nHost: gpu.tunn:"+portStr+"\r\nAccept: text/html\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nConnection: close\r\n\r\n")
+	resp1, err := http.ReadResponse(bufio.NewReader(conn1), nil)
+	if err != nil {
+		_ = conn1.Close()
+		t.Fatalf("ReadResponse 1: %v", err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	_ = conn1.Close()
+	if resp1.StatusCode != http.StatusForbidden {
+		t.Fatalf("reject status = %d, want 403", resp1.StatusCode)
+	}
+	if got := resp1.Header.Get("Refresh"); !strings.Contains(got, "rewrite_prompt=test123") {
+		t.Fatalf("Refresh header = %q, want rewrite_prompt=test123", got)
+	}
+	if promptedOrigin != "gpu.tunn:"+portStr {
+		t.Fatalf("promptedOrigin = %q, want gpu.tunn:%s", promptedOrigin, portStr)
+	}
+
+	// 2. Enable Host rewrite -> upstream sees localhost:<port>, response has X-Tunn-Rewrite-Host, RecentOrigins updated.
+	h.SetRewriteRules(map[string]bool{"gpu.tunn:" + portStr: true})
+	conn2, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial mixed 2: %v", err)
+	}
+	_, _ = io.WriteString(conn2, "GET http://gpu.tunn:"+portStr+"/ok HTTP/1.1\r\nHost: gpu.tunn:"+portStr+"\r\nConnection: close\r\n\r\n")
+	resp2, err := http.ReadResponse(bufio.NewReader(conn2), nil)
+	if err != nil {
+		_ = conn2.Close()
+		t.Fatalf("ReadResponse 2: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	_ = conn2.Close()
+	if resp2.StatusCode != http.StatusOK || string(body2) != "host=localhost:"+portStr {
+		t.Fatalf("rewrite resp = (%d, %q), want (200, host=localhost:%s)", resp2.StatusCode, string(body2), portStr)
+	}
+	if got := resp2.Header.Get("X-Tunn-Rewrite-Host"); got != "localhost:"+portStr {
+		t.Fatalf("X-Tunn-Rewrite-Host = %q, want localhost:%s", got, portStr)
+	}
+	if recents := h.RecentOrigins(); len(recents) == 0 || recents[0].Origin != "gpu.tunn:"+portStr || recents[0].LastStatus != 200 {
+		t.Fatalf("RecentOrigins = %+v, want gpu.tunn:%s status 200", recents, portStr)
+	}
+
+	// 3. WebSocket Upgrade through 22880 preserves 101 handshake, Host rewrite, and bidirectional stream.
+	conn3, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial mixed 3: %v", err)
+	}
+	defer conn3.Close()
+	_, _ = io.WriteString(conn3, "GET http://gpu.tunn:"+portStr+"/ws HTTP/1.1\r\nHost: gpu.tunn:"+portStr+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	br3 := bufio.NewReader(conn3)
+	resp3, err := http.ReadResponse(br3, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse 3: %v", err)
+	}
+	if resp3.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade status = %d, want 101", resp3.StatusCode)
+	}
+	if got := resp3.Header.Get("X-Seen-Host"); got != "localhost:"+portStr {
+		t.Fatalf("upgrade X-Seen-Host = %q, want localhost:%s", got, portStr)
+	}
+	_, _ = io.WriteString(conn3, "ping-ws")
+	buf := make([]byte, len("ping-ws"))
+	if _, err := io.ReadFull(br3, buf); err != nil || string(buf) != "ping-ws" {
+		t.Fatalf("ws echo = (%q, %v), want (ping-ws, nil)", string(buf), err)
 	}
 }

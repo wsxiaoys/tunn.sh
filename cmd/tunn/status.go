@@ -30,6 +30,10 @@ func buildStatusReport(dev deviceStatus) statusReport {
 	}
 }
 
+func defaultLocalNodeName() string {
+	return strings.ToLower(strings.TrimSpace(node.Status(statusConfig()).Node))
+}
+
 // statusCmd implements `tunn status`: whether the local node daemon is running,
 // its pid, how it was installed (systemd / launchd / detached / none), the
 // paths to inspect, and the caller-side `tunn up` device state. When `tunn _up`

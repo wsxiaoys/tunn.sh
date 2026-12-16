@@ -937,13 +937,15 @@ button:focus-visible {
   flex-wrap: wrap;
 }
 
-/* Rewrite Host section inside Browser Proxy card */
+/* Unified Proxy card subsections (System PAC, Exit Node, Rewrite Host) */
+.proxy-section,
 .rewrite-section {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
 }
 
+.proxy-section-head,
 .rewrite-head {
   display: flex;
   align-items: flex-start;
@@ -951,6 +953,7 @@ button:focus-visible {
   gap: 1rem;
 }
 
+.proxy-section-head h3,
 .rewrite-head h3 {
   margin: 0;
   font-size: 0.88rem;

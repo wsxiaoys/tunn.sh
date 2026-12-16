@@ -58,9 +58,15 @@ type MixedConfig struct {
 	Addr string
 	// Client supplies outbound exit streams. Required.
 	Client *Client
-	// DialTunn optionally routes *.tunn:<port> TCP targets.
+	// DialTunn optionally routes *.tunn:<port> TCP targets (SOCKS5 + HTTP CONNECT,
+	// and plain HTTP when TunnHTTPHandler is nil).
 	// When nil, *.tunn targets are rejected with ErrTunnNotRouted.
 	DialTunn DialTunnFunc
+	// TunnHTTPHandler optionally handles plain HTTP and WebSocket Upgrade
+	// requests targeting *.tunn:<port>. When non-nil, MixedServer dispatches
+	// *.tunn non-CONNECT HTTP requests to it (supporting http.Hijacker for
+	// upgrades) so Host-header rewriting and rejection prompts are preserved.
+	TunnHTTPHandler http.Handler
 	// UDPIdleTimeout bounds how long an idle SOCKS5 UDP ASSOCIATE session is
 	// kept before being reclaimed. Defaults to DefaultUDPIdleTimeout (60s).
 	UDPIdleTimeout time.Duration
@@ -541,7 +547,7 @@ func (s *MixedServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
 			s.handleHTTPConnect(conn, br, bw, req)
 			return
 		}
-		keepAlive := s.handleHTTPForward(bw, req)
+		keepAlive := s.handleHTTPForward(conn, br, bw, req)
 		if keepAlive {
 			if _, err := io.Copy(io.Discard, req.Body); err != nil {
 				_ = req.Body.Close()
@@ -586,7 +592,7 @@ func (s *MixedServer) handleHTTPConnect(conn net.Conn, br *bufio.Reader, bw *buf
 	spliceConns(&bufferedConn{Conn: conn, br: br}, upstream)
 }
 
-func (s *MixedServer) handleHTTPForward(bw *bufio.Writer, req *http.Request) (keepAlive bool) {
+func (s *MixedServer) handleHTTPForward(conn net.Conn, br *bufio.Reader, bw *bufio.Writer, req *http.Request) (keepAlive bool) {
 	target := req.URL.Host
 	if target == "" {
 		target = req.Host
@@ -603,9 +609,31 @@ func (s *MixedServer) handleHTTPForward(bw *bufio.Writer, req *http.Request) (ke
 
 	reqKeepAlive := !req.Close && (req.ProtoAtLeast(1, 1) || strings.EqualFold(req.Header.Get("Connection"), "keep-alive"))
 
-	if _, isTunn := parseTunnHost(host); isTunn && s.cfg.DialTunn == nil {
-		writeHTTPError(bw, http.StatusBadGateway, ErrTunnNotRouted.Error(), true)
-		return false
+	if _, isTunn := parseTunnHost(host); isTunn {
+		if s.cfg.TunnHTTPHandler != nil {
+			tunnReq := req.WithContext(s.ctx)
+			if tunnReq.URL.Host == "" {
+				tunnReq.URL.Host = target
+			}
+			rw := &mixedHTTPResponseWriter{
+				conn:      conn,
+				br:        br,
+				bw:        bw,
+				header:    make(http.Header),
+				closeConn: !reqKeepAlive,
+				isHead:    req.Method == http.MethodHead,
+			}
+			s.cfg.TunnHTTPHandler.ServeHTTP(rw, tunnReq)
+			if rw.hijacked {
+				return false
+			}
+			rw.finish()
+			return !rw.closeConn && rw.writeErr == nil
+		}
+		if s.cfg.DialTunn == nil {
+			writeHTTPError(bw, http.StatusBadGateway, ErrTunnNotRouted.Error(), true)
+			return false
+		}
 	}
 
 	outReq := req.Clone(s.ctx)
@@ -641,6 +669,159 @@ func (s *MixedServer) handleHTTPForward(bw *bufio.Writer, req *http.Request) (ke
 		return false
 	}
 	return canKeepAlive
+}
+
+// mixedHTTPResponseWriter adapts a raw MixedServer HTTP connection for an
+// http.Handler (specifically TunnHTTPHandler), supporting HTTP/1.1 framing
+// (Content-Length or chunked), http.Flusher, and http.Hijacker for WebSocket
+// upgrades.
+type mixedHTTPResponseWriter struct {
+	conn        net.Conn
+	br          *bufio.Reader
+	bw          *bufio.Writer
+	header      http.Header
+	status      int
+	wroteHeader bool
+	hijacked    bool
+	closeConn   bool
+	isHead      bool
+	chunked     bool
+	writeErr    error
+}
+
+func (w *mixedHTTPResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *mixedHTTPResponseWriter) WriteHeader(code int) {
+	if w.hijacked || w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.status = code
+
+	noBody := w.isHead || code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200)
+	hasCL := w.header.Get("Content-Length") != ""
+	if !noBody && !hasCL {
+		w.chunked = true
+	}
+
+	statusText := http.StatusText(code)
+	if statusText == "" {
+		statusText = "status code " + strconv.Itoa(code)
+	}
+	if _, err := fmt.Fprintf(w.bw, "HTTP/1.1 %d %s\r\n", code, statusText); err != nil {
+		w.writeErr = err
+		return
+	}
+	exclude := map[string]bool{
+		"Connection":        true,
+		"Transfer-Encoding": true,
+	}
+	if err := w.header.WriteSubset(w.bw, exclude); err != nil {
+		w.writeErr = err
+		return
+	}
+	if w.chunked {
+		if _, err := w.bw.WriteString("Transfer-Encoding: chunked\r\n"); err != nil {
+			w.writeErr = err
+			return
+		}
+	}
+	if w.closeConn {
+		if _, err := w.bw.WriteString("Connection: close\r\n"); err != nil {
+			w.writeErr = err
+			return
+		}
+	} else {
+		if _, err := w.bw.WriteString("Connection: keep-alive\r\n"); err != nil {
+			w.writeErr = err
+			return
+		}
+	}
+	if _, err := w.bw.WriteString("\r\n"); err != nil {
+		w.writeErr = err
+	}
+}
+
+func (w *mixedHTTPResponseWriter) Write(p []byte) (int, error) {
+	if w.hijacked {
+		return 0, http.ErrHijacked
+	}
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.chunked {
+		if _, err := fmt.Fprintf(w.bw, "%x\r\n", len(p)); err != nil {
+			w.writeErr = err
+			return 0, err
+		}
+		n, err := w.bw.Write(p)
+		if err != nil {
+			w.writeErr = err
+			return n, err
+		}
+		if _, err := w.bw.WriteString("\r\n"); err != nil {
+			w.writeErr = err
+			return n, err
+		}
+		return n, nil
+	}
+	n, err := w.bw.Write(p)
+	if err != nil {
+		w.writeErr = err
+	}
+	return n, err
+}
+
+func (w *mixedHTTPResponseWriter) Flush() {
+	if w.hijacked {
+		return
+	}
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.writeErr == nil {
+		if err := w.bw.Flush(); err != nil {
+			w.writeErr = err
+		}
+	}
+}
+
+func (w *mixedHTTPResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if w.hijacked {
+		return nil, nil, http.ErrHijacked
+	}
+	if w.wroteHeader {
+		return nil, nil, errors.New("exit: cannot hijack after writing response header")
+	}
+	w.hijacked = true
+	return w.conn, bufio.NewReadWriter(w.br, w.bw), nil
+}
+
+func (w *mixedHTTPResponseWriter) finish() {
+	if w.hijacked {
+		return
+	}
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.chunked && w.writeErr == nil {
+		if _, err := w.bw.WriteString("0\r\n\r\n"); err != nil {
+			w.writeErr = err
+		}
+	}
+	if w.writeErr == nil {
+		if err := w.bw.Flush(); err != nil {
+			w.writeErr = err
+		}
+	}
 }
 
 func splitHostPortDefault(hostport string, defaultPort uint16) (string, uint16, error) {

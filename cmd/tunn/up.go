@@ -183,7 +183,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stdout, "✔ tunn up (foreground)")
 				fmt.Fprintf(stdout, "  panel:   %s\n", panelURL)
 				fmt.Fprintf(stdout, "  pac:     http://%s%s\n", bound, webproxy.PACPath)
-				fmt.Fprintf(stdout, "  exit:    %s (%s)\n", exit.SOCKS5ProxyURL(exitAddr), exit.HTTPProxyURL(exitAddr))
+				fmt.Fprintf(stdout, "  proxy:   %s (%s)\n", exit.SOCKS5ProxyURL(exitAddr), exit.HTTPProxyURL(exitAddr))
 				if !*noOpen && !upIsHeadless() {
 					go func() { _ = upOpenBrowser(panelURL) }()
 				}
@@ -221,7 +221,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "✔ tunn up")
 	fmt.Fprintf(stdout, "  panel:   %s\n", panelURL)
 	fmt.Fprintf(stdout, "  pac:     %s\n", pacURL)
-	fmt.Fprintf(stdout, "  exit:    %s (%s)\n", exit.SOCKS5ProxyURL(exitAddr), exit.HTTPProxyURL(exitAddr))
+	fmt.Fprintf(stdout, "  proxy:   %s (%s)\n", exit.SOCKS5ProxyURL(exitAddr), exit.HTTPProxyURL(exitAddr))
 	fmt.Fprintf(stdout, "  service: %s (%s)\n", mode, path)
 
 	if !*noOpen && !upIsHeadless() {
@@ -392,7 +392,9 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "tunn.sh: _up: proxy handler: %v\n", err)
 		return exitErr
 	}
-	proxyHandler.SetEnabled(initialWebEnabled)
+	// Keep *.tunn forwarding always enabled on the unified local proxy (22880);
+	// webEnabled purely controls System PAC installation.
+	proxyHandler.SetEnabled(true)
 	rt.proxy = proxyHandler
 	defer proxyHandler.Close()
 
@@ -403,7 +405,8 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
 			return proxyHandler.DialNode(ctx, node, int(port))
 		},
-		Log: logWriter,
+		TunnHTTPHandler: proxyHandler,
+		Log:             logWriter,
 	})
 	if err != nil {
 		_ = ln.Close()
@@ -420,6 +423,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	}
 	actualExitAddr := exitLn.Addr().String()
 	rt.exitAddr = actualExitAddr
+	proxyHandler.SetPACProxyAddr(actualExitAddr)
 
 	_ = saveUpState(upStatePath(), upState{Port: actualPort})
 
@@ -434,8 +438,18 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		rt.webMu.Unlock()
 	}
 
+	// Port 22879 serves ONLY the web panel UI (/), LocalAPI (/v1/*), and /proxy.pac.
+	// All proxy traffic goes through the unified local proxy on exitAddr (22880).
+	panelHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect && !r.URL.IsAbs() && r.URL.Host == "" && r.URL.Path == webproxy.PACPath {
+			proxyHandler.ServeHTTP(w, r)
+			return
+		}
+		secured.ServeHTTP(w, r)
+	})
+
 	httpSrv := &http.Server{
-		Handler:           proxyHandler,
+		Handler:           panelHandler,
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          log.New(logWriter, "", 0),
 	}

@@ -595,23 +595,53 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 		}
 	})
 
-	// 3. A *.tunn proxy request answers 403 while web proxy is OFF.
-	proxyClient := &http.Client{
+	// 3. Port 22879 (panel) rejects proxy requests with 403, while the unified
+	// proxy port (22880) always forwards *.tunn even when System PAC is OFF.
+	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
+	panelProxyClient := &http.Client{
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: addr}),
 		},
 		Timeout: 2 * time.Second,
 	}
-	resp, err := proxyClient.Get("http://box.tunn:8080/hello")
+	resp, err := panelProxyClient.Get("http://box.tunn:8080/hello")
 	if err != nil {
-		t.Fatalf("proxied GET while off: %v", err)
+		t.Fatalf("proxied GET to panel port: %v", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("proxied GET while off status = %d, want 403", resp.StatusCode)
+		t.Fatalf("proxied GET to panel port status = %d, want 403", resp.StatusCode)
 	}
 
-	// 4. POST /v1/web {"enabled":true} enables forwarding and applies PAC.
+	stResp, err := http.Get(baseURL + "/v1/status")
+	if err != nil {
+		t.Fatalf("GET /v1/status: %v", err)
+	}
+	var initRep statusReport
+	if err := json.NewDecoder(stResp.Body).Decode(&initRep); err != nil {
+		stResp.Body.Close()
+		t.Fatalf("decode /v1/status: %v", err)
+	}
+	stResp.Body.Close()
+	if initRep.Device.Exit == nil || initRep.Device.Exit.Listen == "" {
+		t.Fatalf("status device.exit = %+v, want non-empty listen", initRep.Device.Exit)
+	}
+	unifiedProxyClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: initRep.Device.Exit.Listen}),
+		},
+		Timeout: 2 * time.Second,
+	}
+	resp, err = unifiedProxyClient.Get("http://box.tunn:8080/hello")
+	if err != nil {
+		t.Fatalf("proxied GET to unified proxy while PAC off: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		t.Fatalf("unified proxy *.tunn while PAC off returned 403, want forwarding attempt (e.g. 502)")
+	}
+
+	// 4. POST /v1/web {"enabled":true} applies System PAC.
 	postToggle := func(enabled bool) webToggleResp {
 		t.Helper()
 		body := fmt.Sprintf(`{"enabled":%v}`, enabled)
@@ -642,10 +672,8 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 		t.Fatalf("prefs.json after enable = (%+v, %v), want web.enabled=true", p, err)
 	}
 
-	// While ON, a *.tunn proxy request is no longer rejected with 403 (with a
-	// fake non-existent ssh it fails with 502 instead of 403).
-	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
-	resp, err = proxyClient.Get("http://box.tunn:8080/hello")
+	// While System PAC is ON, unified proxy continues forwarding *.tunn.
+	resp, err = unifiedProxyClient.Get("http://box.tunn:8080/hello")
 	if err != nil {
 		t.Fatalf("proxied GET while on: %v", err)
 	}
@@ -654,18 +682,18 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 		t.Fatalf("proxied GET while on returned 403, want forwarding attempt (e.g. 502)")
 	}
 
-	// 5. POST /v1/web {"enabled":false} disables forwarding and restores PAC.
+	// 5. POST /v1/web {"enabled":false} restores System PAC; unified proxy still forwards *.tunn.
 	offResp := postToggle(false)
 	if offResp.Enabled || offResp.PACState != "off" || restored.Load() != 1 {
 		t.Fatalf("toggle off resp = %+v, restored = %d", offResp, restored.Load())
 	}
-	resp, err = proxyClient.Get("http://box.tunn:8080/hello")
+	resp, err = unifiedProxyClient.Get("http://box.tunn:8080/hello")
 	if err != nil {
-		t.Fatalf("proxied GET after disable: %v", err)
+		t.Fatalf("proxied GET after PAC disable: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("proxied GET after disable status = %d, want 403", resp.StatusCode)
+	if resp.StatusCode == http.StatusForbidden {
+		t.Fatalf("unified proxy *.tunn after PAC disable returned 403, want forwarding attempt (e.g. 502)")
 	}
 
 	// 6. `/` and `/v1/status` still answer, and `_signal` was never restarted.
@@ -718,7 +746,7 @@ func TestUpConflictReturnsRules(t *testing.T) {
 		t.Fatalf("toggle conflict resp = %+v, want conflict + rules", toggle)
 	}
 
-	// GET /v1/status reflects the same conflict + rules.
+	// GET /v1/status reflects the same conflict + rules pointing to unified proxy port.
 	sresp, err := http.Get(baseURL + "/v1/status")
 	if err != nil {
 		t.Fatal(err)
@@ -727,6 +755,12 @@ func TestUpConflictReturnsRules(t *testing.T) {
 	var rep statusReport
 	if err := json.NewDecoder(sresp.Body).Decode(&rep); err != nil {
 		t.Fatal(err)
+	}
+	if rep.Device.Exit != nil && rep.Device.Exit.Listen != "" {
+		_, exitPortStr, _ := net.SplitHostPort(rep.Device.Exit.Listen)
+		if exitPortStr != "" && !strings.Contains(toggle.Rules, exitPortStr) {
+			t.Fatalf("toggle.Rules = %q, want unified proxy port %s", toggle.Rules, exitPortStr)
+		}
 	}
 	if rep.Device.PACState != "conflict" || !strings.Contains(rep.Device.Rules, "DOMAIN-SUFFIX,tunn,tunn-local") {
 		t.Fatalf("status device = %+v, want conflict + rules", rep.Device)
@@ -790,14 +824,18 @@ func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 		t.Fatalf("prefs.json after failed enable = (%+v, %v), want web.enabled=false", p, err)
 	}
 
-	// Proxy still rejects *.tunn forwarding (403).
-	presp, err := proxyClient.Get("http://box.tunn/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	presp.Body.Close()
-	if presp.StatusCode != http.StatusForbidden {
-		t.Fatalf("proxy status after failed enable = %d, want 403", presp.StatusCode)
+	// Unified proxy still accepts *.tunn forwarding (not 403; fails dialing box.tunn with 502).
+	if rep.Device.Exit != nil && rep.Device.Exit.Listen != "" {
+		unifiedURL, _ := url.Parse("http://" + rep.Device.Exit.Listen)
+		unifiedClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(unifiedURL)}}
+		presp, err := unifiedClient.Get("http://box.tunn/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		presp.Body.Close()
+		if presp.StatusCode == http.StatusForbidden {
+			t.Fatalf("unified proxy status after failed enable = 403, want forwarding attempt (non-403)")
+		}
 	}
 
 	// 2. Now enable succeeds, then disable fails with RestorePAC error -> 500, stays enabled everywhere.
@@ -842,14 +880,14 @@ func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 		t.Fatalf("prefs.json after failed disable = (%+v, %v), want web.enabled=true", p, err)
 	}
 
-	// Proxy still accepts forwarding (not 403; fails dialing box.tunn with 502).
-	presp, err = proxyClient.Get("http://box.tunn/")
+	// Panel port rejects proxy requests with 403.
+	presp, err := proxyClient.Get("http://box.tunn/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	presp.Body.Close()
-	if presp.StatusCode == http.StatusForbidden {
-		t.Fatalf("proxy status after failed disable = 403, want enabled (non-403)")
+	if presp.StatusCode != http.StatusForbidden {
+		t.Fatalf("panel port proxy status = %d, want 403", presp.StatusCode)
 	}
 
 	// Clear restoreErr so test cleanup teardown restores cleanly.
@@ -1208,7 +1246,7 @@ func TestLocalAPILogsSnapshotAndSSE(t *testing.T) {
 	for {
 		select {
 		case ev := <-events:
-			if strings.Contains(ev, "web proxy enabled") {
+			if strings.Contains(ev, "system PAC enabled") {
 				return
 			}
 		case <-deadline:

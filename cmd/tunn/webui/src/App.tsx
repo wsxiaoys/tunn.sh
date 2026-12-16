@@ -1,6 +1,5 @@
-import { BrowserProxyCard } from "./components/BrowserProxyCard";
-import { ExitProxyCard } from "./components/ExitProxyCard";
 import { LogsCard } from "./components/LogsCard";
+import { ProxyCard } from "./components/ProxyCard";
 import { RewritePromptBanner } from "./components/RewritePromptBanner";
 import { StatusRow } from "./components/StatusRow";
 import { Topbar } from "./components/Topbar";
@@ -35,22 +34,20 @@ export function App() {
           onChoose={(enabled) => void choosePrompt(enabled)}
           onDismiss={dismissPrompt}
         />
-        <BrowserProxyCard
+        <ProxyCard
           device={state.status?.device ?? null}
           webBusy={state.web.busy}
           webError={state.web.error}
           rewriteBusy={state.rewrite.busy}
           rewriteError={state.rewrite.error}
+          exitData={state.exit.data}
+          exitBusy={state.exit.busy}
+          exitActionError={state.exit.actionError}
+          exitDraftNode={state.exit.draftNode}
           onToggleWeb={() => void toggleWeb()}
           onUpdateRewrite={updateRewrite}
-        />
-        <ExitProxyCard
-          exitData={state.exit.data}
-          busy={state.exit.busy}
-          actionError={state.exit.actionError}
-          draftNode={state.exit.draftNode}
           onToggleExit={() => void toggleExit()}
-          onChangeNode={(node) => void changeExitNode(node)}
+          onChangeExitNode={(node) => void changeExitNode(node)}
         />
         <StatusRow status={state.status} />
         <LogsCard

@@ -61,6 +61,7 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 		return []exitNodeInfo{{Name: "node-A"}}, nil
 	}
 	upNewExitServer = func(exit.MixedConfig) (*exit.MixedServer, error) { return nil, errA }
+	upLocalNodeName = func() string { return "local-A" }
 
 	snap := currentUpSeams()
 
@@ -101,6 +102,7 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 		return []exitNodeInfo{{Name: "node-B"}}, nil
 	}
 	upNewExitServer = func(exit.MixedConfig) (*exit.MixedServer, error) { return nil, errB }
+	upLocalNodeName = func() string { return "local-B" }
 
 	applyUpSeams(snap)
 
@@ -176,5 +178,8 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	}
 	if _, err := upNewExitServer(exit.MixedConfig{}); err != errA {
 		t.Errorf("upNewExitServer() = %v, want %v", err, errA)
+	}
+	if v := upLocalNodeName(); v != "local-A" {
+		t.Errorf("upLocalNodeName() = %q, want local-A", v)
 	}
 }

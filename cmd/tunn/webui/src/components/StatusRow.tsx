@@ -58,7 +58,18 @@ export function StatusRow({ status }: StatusRowProps) {
           </span>
         </div>
         <dl className="kv kv-compact">
-          <dt>Web proxy</dt>
+          <dt>Proxy</dt>
+          <dd>
+            <span
+              className="mono-trunc"
+              id="st-dev-proxy"
+              title={dev?.exit?.listen || undefined}
+            >
+              {dev?.exit?.listen || "—"}
+            </span>
+          </dd>
+
+          <dt>System PAC</dt>
           <dd id="st-dev-web">
             {!dev ? (
               "—"
