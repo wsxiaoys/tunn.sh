@@ -50,9 +50,7 @@ void main() {
       final emptyMuxedSession = ControllableAuxSession(
         state: const TermState(muxer: 'zellij'),
       );
-      final plainSession = ControllableAuxSession(
-        state: const TermState(),
-      );
+      final plainSession = ControllableAuxSession(state: const TermState());
 
       final s1 = TerminalSessionController(
         host: const RoomTarget(
@@ -397,7 +395,7 @@ void main() {
   );
 
   testWidgets(
-    'swiping left and tapping Close on RoomPage Agents wires through AppShell -> closeAgentTab -> RoomController tombstone, rolls back on failure, and reuses the warm session when tapping another tab on the same node',
+    'long-pressing and tapping Close tab on RoomPage Agents wires through AppShell -> closeAgentTab -> RoomController tombstone, rolls back on failure, and reuses the warm session when tapping another tab on the same node',
     (tester) async {
       tester.view.physicalSize = const Size(800, 1400);
       tester.view.devicePixelRatio = 1.0;
@@ -495,7 +493,9 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
       await settle(tester);
 
-      final rowFinder = find.byKey(const ValueKey('room-agent-row:laptop:p-blk'));
+      final rowFinder = find.byKey(
+        const ValueKey('room-agent-row:laptop:p-blk'),
+      );
       final workRowFinder = find.byKey(
         const ValueKey('room-agent-row:laptop:p-work'),
       );
@@ -511,8 +511,8 @@ void main() {
         isTrue,
       );
 
-      // Swipe left to reveal Close, then tap Close (cold start).
-      await tester.drag(rowFinder, const Offset(-120, 0));
+      // Long-press to open context menu, then tap Close tab (cold start).
+      await tester.longPress(rowFinder);
       await tester.pumpAndSettle();
       expect(closeFinder, findsOneWidget);
 
@@ -548,9 +548,9 @@ void main() {
       );
       expect(find.text('Could not close tab on laptop.'), findsOneWidget);
 
-      // Swipe again and succeed: reuses the same warm session (still only 1
-      // SSH connect!), keeps p-blk hidden, and leaves p-work visible.
-      await tester.drag(rowFinder, const Offset(-120, 0));
+      // Long-press again and succeed: reuses the same warm session (still only
+      // 1 SSH connect!), keeps p-blk hidden, and leaves p-work visible.
+      await tester.longPress(rowFinder);
       await tester.pumpAndSettle();
       await tester.tap(closeFinder);
       await settle(tester);

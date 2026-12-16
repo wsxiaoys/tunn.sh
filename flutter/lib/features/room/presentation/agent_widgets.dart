@@ -112,6 +112,7 @@ class AgentListRow extends StatelessWidget {
     required this.agent,
     required this.palette,
     required this.onTap,
+    this.onLongPress,
     this.rowKey,
     this.relativeTime = '',
     super.key,
@@ -121,6 +122,7 @@ class AgentListRow extends StatelessWidget {
   final RoomAgent agent;
   final AppPalette palette;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
   final Key? rowKey;
   final String relativeTime;
 
@@ -232,11 +234,7 @@ class AgentListRow extends StatelessWidget {
       tint: urgentColor,
       child: agent.app.isNotEmpty
           ? AgentHarnessIcon(harness: agent.app, color: iconColor, size: 18)
-          : AgentStatusDot(
-              color: leadingDotColor,
-              size: 10,
-              outlined: isIdle,
-            ),
+          : AgentStatusDot(color: leadingDotColor, size: 10, outlined: isIdle),
     );
 
     return Card(
@@ -246,6 +244,7 @@ class AgentListRow extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
+        onLongPress: onLongPress,
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: tunnRowMinHeight),
           child: Padding(

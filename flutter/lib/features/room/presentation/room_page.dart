@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:tunn_app/core/domain/agent_display.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
@@ -53,8 +55,8 @@ class RoomPage extends StatefulWidget {
   final AppPalette palette;
   final OpenTerminalCallback onOpenTerminal;
 
-  /// Closes an agent tab on a node when swiped left in the Agents section.
-  /// When null, swipe-to-close is disabled.
+  /// Closes an agent tab on a node from the long-press context menu in the
+  /// Agents section. When null, long-press close is disabled.
   final CloseAgentTabCallback? onCloseAgentTab;
 
   final VoidCallback onOpenAppearance;
@@ -88,7 +90,6 @@ class RoomPage extends StatefulWidget {
 class _RoomPageState extends State<RoomPage> {
   final Set<String> _inFlightCloseKeys = <String>{};
   final Set<String> _closedKeys = <String>{};
-  String? _revealedKey;
   String? _roomName;
   int _roomEpoch = 0;
 
@@ -135,24 +136,6 @@ class _RoomPageState extends State<RoomPage> {
     _roomName = nextRoomName;
     _inFlightCloseKeys.clear();
     _closedKeys.clear();
-    _revealedKey = null;
-  }
-
-  void _clearRevealed() {
-    if (_revealedKey != null) {
-      setState(() {
-        _revealedKey = null;
-      });
-    }
-  }
-
-  void _setRevealed(String key, bool revealed) {
-    final next = revealed ? key : (_revealedKey == key ? null : _revealedKey);
-    if (next != _revealedKey) {
-      setState(() {
-        _revealedKey = next;
-      });
-    }
   }
 
   void _onControllerChanged() {
@@ -161,40 +144,22 @@ class _RoomPageState extends State<RoomPage> {
       _resetRoomState(room?.room);
       return;
     }
-    if (_closedKeys.isEmpty && _revealedKey == null) return;
+    if (_closedKeys.isEmpty) return;
     final liveKeys = <String>{
       for (final node in room.nodes)
         for (final agent in node.agents) _agentKey(node, agent),
     };
-    final onlineKeys = <String>{
-      for (final node in room.nodes)
-        if (node.online)
-          for (final agent in node.agents) _agentKey(node, agent),
-    };
     _closedKeys.removeWhere((key) => !liveKeys.contains(key));
-    if (_revealedKey != null && !onlineKeys.contains(_revealedKey)) {
-      _revealedKey = null;
-    }
   }
 
   Future<void> _closeAgent(RoomNode node, RoomAgent agent) async {
     final callback = widget.onCloseAgentTab;
     if (!node.online || callback == null) return;
     final key = _agentKey(node, agent);
-    if (_inFlightCloseKeys.contains(key)) {
-      if (_revealedKey == key) {
-        setState(() {
-          _revealedKey = null;
-        });
-      }
-      return;
-    }
+    if (_inFlightCloseKeys.contains(key)) return;
     final epoch = _roomEpoch;
 
     setState(() {
-      if (_revealedKey == key) {
-        _revealedKey = null;
-      }
       _closedKeys.add(key);
       _inFlightCloseKeys.add(key);
     });
@@ -258,17 +223,194 @@ class _RoomPageState extends State<RoomPage> {
   Widget _nodeCard(RoomNode node) {
     return _NodeCard(
       node: node,
-      onOpenTerminal: () {
-        _clearRevealed();
-        widget.onOpenTerminal(node);
-      },
+      onOpenTerminal: () => widget.onOpenTerminal(node),
       onOpenNodeWeb: widget.onOpenNodeWeb == null
           ? null
-          : () {
-              _clearRevealed();
-              widget.onOpenNodeWeb!(node);
-            },
+          : () => widget.onOpenNodeWeb!(node),
     );
+  }
+
+  Future<void> _openAgentContextMenu(
+    BuildContext rowContext, {
+    required _AgentEntry entry,
+    required DateTime now,
+  }) async {
+    final box = rowContext.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final cardRect = box.localToGlobal(Offset.zero) & box.size;
+    final epoch = _roomEpoch;
+    final key = _agentKey(entry.node, entry.agent);
+
+    unawaited(HapticFeedback.mediumImpact());
+
+    final confirmed = await showGeneralDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Dismiss',
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 160),
+      pageBuilder: (dialogContext, _, _) {
+        final theme = Theme.of(dialogContext);
+        final scheme = theme.colorScheme;
+        final dangerColor = widget.palette.dangerFor(theme.brightness);
+        final mediaSize = MediaQuery.sizeOf(dialogContext);
+        final padding = MediaQuery.paddingOf(dialogContext);
+
+        const menuWidth = 210.0;
+        const estimatedMenuHeight = 48.0;
+        const gap = 10.0;
+
+        final safeTop = padding.top + 8.0;
+        final safeBottom = mediaSize.height - padding.bottom - 8.0;
+        final maxCardTop = (safeBottom - cardRect.height).clamp(
+          safeTop,
+          safeBottom,
+        );
+        final liftedRect = Rect.fromLTWH(
+          cardRect.left,
+          cardRect.top.clamp(safeTop, maxCardTop),
+          cardRect.width,
+          cardRect.height,
+        );
+
+        final aboveTop = liftedRect.top - estimatedMenuHeight - gap;
+        final placeAbove = aboveTop >= safeTop;
+        final maxMenuRight = (mediaSize.width - menuWidth - 8.0).clamp(
+          8.0,
+          mediaSize.width,
+        );
+        final menuRight = (mediaSize.width - liftedRect.right).clamp(
+          8.0,
+          maxMenuRight,
+        );
+
+        final zeroMarginTheme = theme.copyWith(
+          cardTheme: theme.cardTheme.copyWith(margin: EdgeInsets.zero),
+        );
+        final cardShape = theme.cardTheme.shape;
+        final cardRadius = cardShape is RoundedRectangleBorder
+            ? cardShape.borderRadius
+            : BorderRadius.circular(10);
+
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => Navigator.of(dialogContext).pop(false),
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+                  child: ColoredBox(
+                    color: Colors.black.withValues(alpha: 0.42),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: liftedRect.left,
+              top: liftedRect.top,
+              width: liftedRect.width,
+              child: IgnorePointer(
+                child: Transform.scale(
+                  scale: 1.015,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: cardRadius,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.42),
+                          blurRadius: 24,
+                          offset: const Offset(0, 10),
+                        ),
+                      ],
+                    ),
+                    child: Theme(
+                      data: zeroMarginTheme,
+                      child: AgentListRow(
+                        nodeName: entry.node.name,
+                        agent: entry.agent,
+                        palette: widget.palette,
+                        relativeTime: formatCompactRelativeTime(
+                          entry.agent.effectiveSince,
+                          now: now,
+                        ),
+                        onTap: null,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              right: menuRight,
+              bottom: placeAbove
+                  ? mediaSize.height - (liftedRect.top - gap)
+                  : null,
+              top: placeAbove ? null : liftedRect.bottom + gap,
+              width: menuWidth,
+              child: Material(
+                color: scheme.surfaceContainerHigh,
+                elevation: 12,
+                shadowColor: Colors.black.withValues(alpha: 0.55),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(
+                    color: scheme.outlineVariant.withValues(alpha: 0.7),
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  key: ValueKey('room-agent-close:$key'),
+                  onTap: () => Navigator.of(dialogContext).pop(true),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Close tab',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: dangerColor,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        Icon(
+                          Icons.delete_outline_rounded,
+                          color: dangerColor,
+                          size: 20,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+      transitionBuilder: (dialogContext, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.96, end: 1.0).animate(curved),
+            child: child,
+          ),
+        );
+      },
+    );
+
+    if (confirmed == true && mounted && epoch == _roomEpoch) {
+      unawaited(_closeAgent(entry.node, entry.agent));
+    }
   }
 
   Widget _agentRow(
@@ -276,27 +418,11 @@ class _RoomPageState extends State<RoomPage> {
     required _AgentEntry entry,
     required DateTime now,
   }) {
-    final theme = Theme.of(context);
     final key = _agentKey(entry.node, entry.agent);
     final canClose = entry.node.online && widget.onCloseAgentTab != null;
-    final danger = widget.palette.dangerFor(theme.brightness);
-    final cardMargin = theme.cardTheme.margin ?? const EdgeInsets.all(4);
-    final cardShape = theme.cardTheme.shape;
-    final cardRadius = cardShape is RoundedRectangleBorder
-        ? cardShape.borderRadius
-        : BorderRadius.circular(10);
 
-    return _SwipeRevealCloseRow(
-      key: ValueKey('room-agent-swipe:$key'),
-      enabled: canClose,
-      revealed: canClose && _revealedKey == key,
-      onRevealChanged: (revealed) => _setRevealed(key, revealed),
-      onClose: () => unawaited(_closeAgent(entry.node, entry.agent)),
-      dangerColor: danger,
-      cardMargin: cardMargin,
-      cardBorderRadius: cardRadius,
-      closeButtonKey: ValueKey('room-agent-close:$key'),
-      child: AgentListRow(
+    return Builder(
+      builder: (rowContext) => AgentListRow(
         rowKey: ValueKey('room-agent-row:$key'),
         nodeName: entry.node.name,
         agent: entry.agent,
@@ -306,13 +432,15 @@ class _RoomPageState extends State<RoomPage> {
           now: now,
         ),
         onTap: entry.node.online
-            ? () {
-                _clearRevealed();
-                widget.onOpenTerminal(
-                  entry.node,
-                  initialTabId: entry.agent.tab,
-                );
-              }
+            ? () => widget.onOpenTerminal(
+                entry.node,
+                initialTabId: entry.agent.tab,
+              )
+            : null,
+        onLongPress: canClose
+            ? () => unawaited(
+                _openAgentContextMenu(rowContext, entry: entry, now: now),
+              )
             : null,
       ),
     );
@@ -356,13 +484,7 @@ class _RoomPageState extends State<RoomPage> {
           TunnSpace.xxl,
         ),
         children: [
-          _RoomHeader(
-            room: room,
-            onTap: () {
-              _clearRevealed();
-              widget.onOpenRoomInfo();
-            },
-          ),
+          _RoomHeader(room: room, onTap: widget.onOpenRoomInfo),
           const SizedBox(height: TunnSpace.xl),
           const TunnSectionLabel('Nodes'),
           const SizedBox(height: TunnSpace.md),
@@ -398,219 +520,6 @@ class _RoomPageState extends State<RoomPage> {
             ],
           ],
         ],
-      ),
-    );
-  }
-}
-
-/// Swipe-left-to-reveal row exposing a right-aligned destructive `Close`
-/// action tray. Tapping the foreground card while revealed closes the tray
-/// instead of triggering the card's own tap handler.
-class _SwipeRevealCloseRow extends StatefulWidget {
-  const _SwipeRevealCloseRow({
-    required this.enabled,
-    required this.revealed,
-    required this.onRevealChanged,
-    required this.onClose,
-    required this.dangerColor,
-    required this.cardMargin,
-    required this.cardBorderRadius,
-    required this.closeButtonKey,
-    required this.child,
-    super.key,
-  });
-
-  final bool enabled;
-  final bool revealed;
-  final ValueChanged<bool> onRevealChanged;
-  final VoidCallback onClose;
-  final Color dangerColor;
-  final EdgeInsetsGeometry cardMargin;
-  final BorderRadiusGeometry cardBorderRadius;
-  final Key closeButtonKey;
-  final Widget child;
-
-  @override
-  State<_SwipeRevealCloseRow> createState() => _SwipeRevealCloseRowState();
-}
-
-class _SwipeRevealCloseRowState extends State<_SwipeRevealCloseRow>
-    with SingleTickerProviderStateMixin {
-  static const double _actionWidth = 56;
-  static const double _buttonSize = 40;
-  static const Duration _animationDuration = Duration(milliseconds: 180);
-
-  late final AnimationController _controller;
-  bool _dragging = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: _animationDuration,
-      value: widget.enabled && widget.revealed ? 1.0 : 0.0,
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant _SwipeRevealCloseRow oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!widget.enabled) {
-      _dragging = false;
-      if (_controller.value > 0) {
-        unawaited(_controller.animateTo(0.0, curve: Curves.easeOutCubic));
-      }
-      return;
-    }
-    if (widget.revealed != oldWidget.revealed && !_dragging) {
-      unawaited(
-        _controller.animateTo(
-          widget.revealed ? 1.0 : 0.0,
-          curve: Curves.easeOutCubic,
-        ),
-      );
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _closeTray() {
-    _dragging = false;
-    unawaited(_controller.animateTo(0.0, curve: Curves.easeOutCubic));
-    widget.onRevealChanged(false);
-  }
-
-  void _handleDragStart(DragStartDetails details) {
-    if (!widget.enabled) return;
-    _dragging = true;
-    _controller.stop();
-  }
-
-  void _handleDragUpdate(DragUpdateDetails details) {
-    if (!widget.enabled) return;
-    final next = (_controller.value - details.delta.dx / _actionWidth).clamp(
-      0.0,
-      1.0,
-    );
-    _controller.value = next;
-    if (next > 0 && !widget.revealed) {
-      widget.onRevealChanged(true);
-    }
-  }
-
-  void _handleDragEnd(DragEndDetails details) {
-    if (!widget.enabled) return;
-    _dragging = false;
-    final velocity = details.primaryVelocity ?? 0;
-    final shouldReveal =
-        velocity < -300 || (velocity <= 300 && _controller.value >= 0.45);
-    unawaited(
-      _controller.animateTo(
-        shouldReveal ? 1.0 : 0.0,
-        curve: Curves.easeOutCubic,
-      ),
-    );
-    widget.onRevealChanged(shouldReveal);
-  }
-
-  void _handleDragCancel() {
-    if (!widget.enabled) return;
-    _dragging = false;
-    final shouldReveal = _controller.value >= 0.45;
-    unawaited(
-      _controller.animateTo(
-        shouldReveal ? 1.0 : 0.0,
-        curve: Curves.easeOutCubic,
-      ),
-    );
-    widget.onRevealChanged(shouldReveal);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final zeroMarginTheme = theme.copyWith(
-      cardTheme: theme.cardTheme.copyWith(margin: EdgeInsets.zero),
-    );
-
-    return Padding(
-      padding: widget.cardMargin,
-      child: ClipRRect(
-        borderRadius: widget.cardBorderRadius,
-        child: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onHorizontalDragStart: widget.enabled ? _handleDragStart : null,
-          onHorizontalDragUpdate: widget.enabled ? _handleDragUpdate : null,
-          onHorizontalDragEnd: widget.enabled ? _handleDragEnd : null,
-          onHorizontalDragCancel: widget.enabled ? _handleDragCancel : null,
-          child: AnimatedBuilder(
-            animation: _controller,
-            builder: (context, child) {
-              final value = _controller.value;
-              final isOpen = widget.revealed || value > 0.01;
-              return Stack(
-                children: [
-                  if (value > 0)
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        ignoring: value < 0.5,
-                        child: Align(
-                          alignment: Alignment.centerRight,
-                          child: SizedBox(
-                            width: _actionWidth,
-                            child: Center(
-                              child: Opacity(
-                                opacity: value.clamp(0.0, 1.0),
-                                child: Tooltip(
-                                  message: 'Close tab',
-                                  child: Material(
-                                    color: widget.dangerColor.withValues(
-                                      alpha: 0.16,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    clipBehavior: Clip.antiAlias,
-                                    child: InkWell(
-                                      key: widget.closeButtonKey,
-                                      onTap: widget.onClose,
-                                      child: SizedBox(
-                                        width: _buttonSize,
-                                        height: _buttonSize,
-                                        child: Icon(
-                                          Icons.delete_outline_rounded,
-                                          color: widget.dangerColor,
-                                          size: 20,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  Transform.translate(
-                    offset: Offset(-value * _actionWidth, 0),
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: isOpen ? _closeTray : null,
-                      child: AbsorbPointer(absorbing: isOpen, child: child),
-                    ),
-                  ),
-                ],
-              );
-            },
-            child: Theme(data: zeroMarginTheme, child: widget.child),
-          ),
-        ),
       ),
     );
   }
