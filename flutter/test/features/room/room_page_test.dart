@@ -879,7 +879,7 @@ void main() {
     );
   });
 
-  group('swipe-left to close agent tab', () {
+  group('long-press context menu to close agent tab', () {
     Future<RoomController> readyNeutralController(
       List<RoomNode> nodes, {
       String room = 'ab12',
@@ -894,7 +894,7 @@ void main() {
     }
 
     testWidgets(
-      'swiping left reveals Close without calling callback; tapping card or swiping right closes tray',
+      'long-pressing an online agent row opens lifted context menu above card without firing callbacks; tapping backdrop dismisses',
       (tester) async {
         var closeCalls = 0;
         var openCalls = 0;
@@ -924,67 +924,61 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final swipeFinder = find.byKey(
-          const ValueKey('room-agent-swipe:laptop:t-1'),
+        final rowFinder = find.byKey(
+          const ValueKey('room-agent-row:laptop:t-1'),
         );
         final closeButtonFinder = find.byKey(
           const ValueKey('room-agent-close:laptop:t-1'),
         );
-        final rowFinder = find.byKey(
-          const ValueKey('room-agent-row:laptop:t-1'),
-        );
 
         expect(closeButtonFinder, findsNothing);
 
-        // Swipe left reveals Close button without firing callback or dialog.
-        await tester.drag(swipeFinder, const Offset(-120, 0));
+        final cardRect = tester.getRect(rowFinder);
+
+        // Long-press opens the lifted context menu above the card without
+        // calling onCloseAgentTab or opening the terminal.
+        await tester.longPress(rowFinder);
         await tester.pumpAndSettle();
 
         expect(closeButtonFinder, findsOneWidget);
+        expect(find.text('Close tab'), findsOneWidget);
         expect(find.byIcon(Icons.delete_outline_rounded), findsOneWidget);
         expect(find.byType(AlertDialog), findsNothing);
         expect(closeCalls, 0);
-
-        // Tapping the shifted foreground card closes the tray without opening
-        // the terminal or closing the tab.
-        await tester.tapAt(tester.getCenter(rowFinder));
-        await tester.pumpAndSettle();
-
-        expect(closeButtonFinder, findsNothing);
         expect(openCalls, 0);
-        expect(closeCalls, 0);
 
-        // Swipe left again, then swipe right to close the tray.
-        await tester.drag(swipeFinder, const Offset(-120, 0));
-        await tester.pumpAndSettle();
-        expect(closeButtonFinder, findsOneWidget);
+        final menuRect = tester.getRect(closeButtonFinder);
+        expect(menuRect.bottom, lessThan(cardRect.top));
+        expect(menuRect.top, greaterThanOrEqualTo(0));
 
-        await tester.drag(swipeFinder, const Offset(120, 0));
+        // Tapping the dimmed backdrop dismisses the context menu cleanly.
+        await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
         expect(closeButtonFinder, findsNothing);
         expect(closeCalls, 0);
+        expect(openCalls, 0);
       },
     );
 
     testWidgets(
-      'swiping left on a second row closes the first row tray (single-open invariant)',
+      'flips context menu below the card when the card is near the top of the viewport',
       (tester) async {
-        final controller = await readyNeutralController(const [
+        tester.view.physicalSize = const Size(400, 700);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await readyNeutralController([
           RoomNode(
-            name: 'workstation-a',
+            name: 'laptop',
             online: true,
             agents: [
-              RoomAgent(
-                tab: 't-1',
-                title: 'first-agent',
-                status: AgentStatus(state: AgentState.working),
-              ),
-              RoomAgent(
-                tab: 't-2',
-                title: 'second-agent',
-                status: AgentStatus(state: AgentState.idle),
-              ),
+              for (var i = 0; i < 12; i++)
+                RoomAgent(
+                  tab: 't-$i',
+                  title: 'agent-$i',
+                  status: const AgentStatus(state: AgentState.idle),
+                ),
             ],
           ),
         ]);
@@ -994,33 +988,34 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final swipe1 = find.byKey(
-          const ValueKey('room-agent-swipe:workstation-a:t-1'),
+        final rowFinder = find.byKey(
+          const ValueKey('room-agent-row:laptop:t-0'),
         );
-        final swipe2 = find.byKey(
-          const ValueKey('room-agent-swipe:workstation-a:t-2'),
-        );
-        final close1 = find.byKey(
-          const ValueKey('room-agent-close:workstation-a:t-1'),
-        );
-        final close2 = find.byKey(
-          const ValueKey('room-agent-close:workstation-a:t-2'),
+        final closeButtonFinder = find.byKey(
+          const ValueKey('room-agent-close:laptop:t-0'),
         );
 
-        await tester.drag(swipe1, const Offset(-120, 0));
+        // Scroll the first agent row up near the top of the viewport so there
+        // is not enough room to show the menu above it.
+        final initialTop = tester.getRect(rowFinder).top;
+        await tester.drag(find.byType(ListView), Offset(0, -(initialTop - 20)));
         await tester.pumpAndSettle();
-        expect(close1, findsOneWidget);
-        expect(close2, findsNothing);
 
-        await tester.drag(swipe2, const Offset(-120, 0));
+        final cardRect = tester.getRect(rowFinder);
+        expect(cardRect.top, lessThan(60));
+
+        await tester.longPress(rowFinder);
         await tester.pumpAndSettle();
-        expect(close1, findsNothing);
-        expect(close2, findsOneWidget);
+
+        expect(closeButtonFinder, findsOneWidget);
+        final menuRect = tester.getRect(closeButtonFinder);
+        expect(menuRect.top, greaterThan(cardRect.bottom));
+        expect(menuRect.bottom, lessThanOrEqualTo(700));
       },
     );
 
     testWidgets(
-      'tapping revealed Close immediately removes row and hides Agents header when last',
+      'tapping Close tab immediately removes row and hides Agents header when last',
       (tester) async {
         final completer = Completer<bool>();
         RoomNode? closedNode;
@@ -1052,16 +1047,15 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:laptop:t-1')),
-          const Offset(-120, 0),
+        await tester.longPress(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
         await tester.pumpAndSettle();
 
         await tester.tap(
           find.byKey(const ValueKey('room-agent-close:laptop:t-1')),
         );
-        await tester.pump();
+        await tester.pumpAndSettle();
 
         // Immediately hidden optimistically (no dialog, no waiting on RPC).
         expect(find.byType(AlertDialog), findsNothing);
@@ -1113,16 +1107,15 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.drag(
-        find.byKey(const ValueKey('room-agent-swipe:workstation-a:t-2')),
-        const Offset(-120, 0),
+      await tester.longPress(
+        find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
       );
       await tester.pumpAndSettle();
 
       await tester.tap(
         find.byKey(const ValueKey('room-agent-close:workstation-a:t-2')),
       );
-      await tester.pump();
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
         findsNothing,
@@ -1177,9 +1170,8 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:laptop:t-err')),
-          const Offset(-120, 0),
+        await tester.longPress(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-err')),
         );
         await tester.pumpAndSettle();
         await tester.tap(
@@ -1199,78 +1191,76 @@ void main() {
       },
     );
 
-    testWidgets('offline node agent row and null callback disable swipe', (
-      tester,
-    ) async {
-      final controller = await readyNeutralController(const [
-        RoomNode(
-          name: 'workstation-b',
-          online: false,
-          agents: [
-            RoomAgent(
-              tab: 't-off',
-              title: 'offline-agent',
-              status: AgentStatus(state: AgentState.idle),
-            ),
-          ],
-        ),
-        RoomNode(
-          name: 'laptop',
-          online: true,
-          agents: [
-            RoomAgent(
-              tab: 't-on',
-              title: 'online-agent',
-              status: AgentStatus(state: AgentState.idle),
-            ),
-          ],
-        ),
-      ]);
+    testWidgets(
+      'offline node agent row and null callback do not open context menu on long-press',
+      (tester) async {
+        final controller = await readyNeutralController(const [
+          RoomNode(
+            name: 'workstation-b',
+            online: false,
+            agents: [
+              RoomAgent(
+                tab: 't-off',
+                title: 'offline-agent',
+                status: AgentStatus(state: AgentState.idle),
+              ),
+            ],
+          ),
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-on',
+                title: 'online-agent',
+                status: AgentStatus(state: AgentState.idle),
+              ),
+            ],
+          ),
+        ]);
 
-      // With callback: offline is disabled, online is enabled.
-      await tester.pumpWidget(
-        wrap(controller, onCloseAgentTab: (_, _) async => true),
-      );
-      await tester.pumpAndSettle();
+        // With callback: offline does not open, online opens.
+        await tester.pumpWidget(
+          wrap(controller, onCloseAgentTab: (_, _) async => true),
+        );
+        await tester.pumpAndSettle();
 
-      await tester.drag(
-        find.byKey(const ValueKey('room-agent-swipe:workstation-b:t-off')),
-        const Offset(-120, 0),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('room-agent-close:workstation-b:t-off')),
-        findsNothing,
-      );
+        await tester.longPress(
+          find.byKey(const ValueKey('room-agent-row:workstation-b:t-off')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-agent-close:workstation-b:t-off')),
+          findsNothing,
+        );
 
-      await tester.drag(
-        find.byKey(const ValueKey('room-agent-swipe:laptop:t-on')),
-        const Offset(-120, 0),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
-        findsOneWidget,
-      );
+        await tester.longPress(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-on')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
+          findsOneWidget,
+        );
 
-      // Without callback: online is also disabled (and closes any open tray).
-      await tester.pumpWidget(wrap(controller));
-      await tester.pumpAndSettle();
+        // Dismiss menu before pumping without callback.
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
 
-      expect(
-        find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
-        findsNothing,
-      );
-      await tester.drag(
-        find.byKey(const ValueKey('room-agent-swipe:laptop:t-on')),
-        const Offset(-120, 0),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
-        findsNothing,
-      );
-    });
+        // Without callback: online does not open context menu either.
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+
+        await tester.longPress(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-on')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
+          findsNothing,
+        );
+      },
+    );
 
     testWidgets(
       'reconciles optimistically closed keys after room refresh removes the agent',
@@ -1304,9 +1294,8 @@ void main() {
         await tester.pumpAndSettle();
 
         // Close t-1 optimistically.
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:laptop:t-1')),
-          const Offset(-120, 0),
+        await tester.longPress(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
         await tester.pumpAndSettle();
         await tester.tap(
@@ -1381,15 +1370,14 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:laptop:t-1')),
-          const Offset(-120, 0),
+        await tester.longPress(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
         await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey('room-agent-close:laptop:t-1')),
         );
-        await tester.pump();
+        await tester.pumpAndSettle();
         expect(find.text('first-run'), findsNothing);
 
         // Watch/refresh removes t-1 BEFORE the close RPC resolves.
@@ -1431,7 +1419,7 @@ void main() {
     );
 
     testWidgets(
-      'resets revealed and closed state and ignores stale completion across room switch',
+      'resets closed state and ignores stale completion across room switch',
       (tester) async {
         final repository = InMemoryRoomRepository(paired: true);
         final client = FakeRoomClient(
@@ -1468,27 +1456,15 @@ void main() {
         await tester.pumpAndSettle();
 
         // Start closing t-1 (optimistically hidden, in-flight).
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:laptop:t-1')),
-          const Offset(-120, 0),
+        await tester.longPress(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
         await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey('room-agent-close:laptop:t-1')),
         );
-        await tester.pump();
-        expect(find.text('room-a-agent-1'), findsNothing);
-
-        // Reveal t-2 so _revealedKey is non-null before room switch.
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:laptop:t-2')),
-          const Offset(-120, 0),
-        );
         await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-2')),
-          findsOneWidget,
-        );
+        expect(find.text('room-a-agent-1'), findsNothing);
 
         // Switch directly to another room that also has laptop:t-1 and laptop:t-2.
         client.info = const RoomInfo(
@@ -1516,13 +1492,9 @@ void main() {
         await controller.refresh();
         await tester.pumpAndSettle();
 
-        // New room's agents must not inherit the previous room's closed or revealed state.
+        // New room's agents must not inherit the previous room's closed state.
         expect(find.text('room-b-agent-1'), findsOneWidget);
         expect(find.text('room-b-agent-2'), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-2')),
-          findsNothing,
-        );
 
         // Stale failure from room-a must be ignored (no SnackBar, rows untouched).
         completer.complete(false);
