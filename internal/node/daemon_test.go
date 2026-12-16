@@ -36,13 +36,16 @@ func TestDaemonArgs(t *testing.T) {
 	if !slices.Equal(gotNoRelay, wantNoRelay) {
 		t.Fatalf("daemonArgs with peer-relay=false = %v, want %v", gotNoRelay, wantNoRelay)
 	}
-	gotNoExit := daemonArgs(Config{Server: "tunn.sh", NoExit: true}, "/cache/tunn")
-	wantNoExit := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh", "--exit=false"}
-	if !slices.Equal(gotNoExit, wantNoExit) {
-		t.Fatalf("daemonArgs with exit=false = %v, want %v", gotNoExit, wantNoExit)
+	if got := persistCommand(Config{Server: "tunn.sh", NoRelay: true}, "/cache/tunn"); !strings.Contains(got, "--peer-relay=false") {
+		t.Fatalf("persistCommand with NoRelay = %q, want --peer-relay=false", got)
 	}
-	if got := persistCommand(Config{Server: "tunn.sh", NoExit: true}, "/cache/tunn"); !strings.Contains(got, "--exit=false") {
-		t.Fatalf("persistCommand with NoExit = %q, want --exit=false", got)
+	if got := persistCommand(Config{Server: "tunn.sh", NoRelay: false}, "/cache/tunn"); strings.Contains(got, "--exit") {
+		t.Fatalf("persistCommand with NoRelay=false = %q, must not contain --exit", got)
+	}
+	for _, arg := range got {
+		if strings.Contains(arg, "--exit") {
+			t.Fatalf("daemonArgs with NoRelay=false = %v, must not contain --exit", got)
+		}
 	}
 }
 

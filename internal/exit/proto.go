@@ -44,7 +44,6 @@ const (
 // Status codes returned by the node on Stream 0 (hello/auth) and Stream 1..N (TCP).
 const (
 	StatusOK                byte = 0x00
-	StatusErrExitDisabled   byte = 0x01
 	StatusErrAuth           byte = 0x02
 	StatusErrAddrNotAllowed byte = 0x03
 	StatusErrDialFailed     byte = 0x04
@@ -82,7 +81,6 @@ const (
 
 // Sentinel errors corresponding to protocol status codes.
 var (
-	ErrExitDisabled   = errors.New("exit: disabled on node")
 	ErrAuth           = errors.New("exit: authentication failed")
 	ErrAddrNotAllowed = errors.New("exit: destination address not allowed")
 	ErrDialFailed     = errors.New("exit: outbound dial failed")
@@ -95,8 +93,6 @@ func StatusError(status byte) error {
 	switch status {
 	case StatusOK:
 		return nil
-	case StatusErrExitDisabled:
-		return ErrExitDisabled
 	case StatusErrAuth:
 		return ErrAuth
 	case StatusErrAddrNotAllowed:
@@ -117,8 +113,6 @@ func ErrorStatus(err error) byte {
 	switch {
 	case err == nil:
 		return StatusOK
-	case errors.Is(err, ErrExitDisabled):
-		return StatusErrExitDisabled
 	case errors.Is(err, ErrAuth):
 		return StatusErrAuth
 	case errors.Is(err, ErrAddrNotAllowed):

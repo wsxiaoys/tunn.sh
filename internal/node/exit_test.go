@@ -206,7 +206,8 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 		t.Error("DialTCP after revocation succeeded, want error")
 	}
 
-	// 4. --exit=false node refuses with ErrExitDisabled.
+	// 4. Non-StreamRelay node (exitEnabled == false, i.e. NoRelay: true / --peer-relay=false)
+	// refuses DirectALPNExit at the TLS handshake before Stream 0 is ever opened.
 	srv.setKeys([]string{callerAuth})
 	dl.exitEnabled = false
 	ec2, err := tunndial.DialExitQUIC(ctx, tunndial.Config{
@@ -214,12 +215,9 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 		StunPrimary:    "off",
 		RelayTransport: rt,
 	})
-	if err != nil {
-		t.Fatalf("DialExitQUIC(disabled): %v", err)
-	}
-	defer ec2.Close()
-	if _, err := exit.DialSession(ctx, ec2.Conn, nil, signers); !errors.Is(err, exit.ErrExitDisabled) {
-		t.Fatalf("DialSession(--exit=false) = %v, want ErrExitDisabled", err)
+	if err == nil {
+		_ = ec2.Close()
+		t.Fatal("DialExitQUIC(exitEnabled=false) succeeded, want TLS/ALPN refusal error")
 	}
 	if rt.called.Load() {
 		t.Fatal("central relay fallback was called")

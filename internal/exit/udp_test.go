@@ -445,7 +445,6 @@ func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
 	key := newTestSigner(t)
 	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
 		return ServeOptions{
-			Enabled:        true,
 			PrefaceTimeout: 5 * time.Second,
 			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
 				return true
@@ -574,7 +573,6 @@ func TestUDPIdleReclaimAndRevocationAndCap(t *testing.T) {
 
 	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
 		return ServeOptions{
-			Enabled:        true,
 			PrefaceTimeout: 5 * time.Second,
 			AuthAndRegister: func(_ []byte, fp string, conn *quic.Conn, onRevoke func()) bool {
 				reg.Register(fp, conn, onRevoke)
@@ -678,7 +676,6 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 	key := newTestSigner(t)
 	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
 		return ServeOptions{
-			Enabled:        true,
 			PrefaceTimeout: 5 * time.Second,
 			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
 				return true
@@ -764,7 +761,6 @@ func TestPreAuthDatagramsNotProcessed(t *testing.T) {
 
 	cc, _, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
 		return ServeOptions{
-			Enabled:        true,
 			PrefaceTimeout: 5 * time.Second,
 			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
 				return false // auth will fail

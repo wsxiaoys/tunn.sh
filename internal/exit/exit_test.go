@@ -175,7 +175,6 @@ func TestStream0AuthAndTCPEcho(t *testing.T) {
 
 	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
 		return ServeOptions{
-			Enabled:        true,
 			PrefaceTimeout: 5 * time.Second,
 			AuthAndRegister: func(pubKeyWire []byte, fp string, conn *quic.Conn, onRevoke func()) bool {
 				if !bytes.Equal(pubKeyWire, goodWire) || fp != goodFP {
@@ -257,28 +256,11 @@ func TestStream0AuthAndTCPEcho(t *testing.T) {
 func TestStream0AuthFailures(t *testing.T) {
 	t.Parallel()
 
-	t.Run("disabled", func(t *testing.T) {
-		t.Parallel()
-		key := newTestSigner(t)
-		cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
-			return ServeOptions{Enabled: false, PrefaceTimeout: 5 * time.Second}
-		})
-		defer cleanup()
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err := DialSession(ctx, cc, hostPub, staticSigners(key))
-		if !errors.Is(err, ErrExitDisabled) {
-			t.Fatalf("DialSession(disabled) = %v, want ErrExitDisabled", err)
-		}
-	})
-
 	t.Run("unauthorized_key", func(t *testing.T) {
 		t.Parallel()
 		key := newTestSigner(t)
 		cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
 			return ServeOptions{
-				Enabled:        true,
 				PrefaceTimeout: 5 * time.Second,
 				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
 					return false
@@ -299,7 +281,6 @@ func TestStream0AuthFailures(t *testing.T) {
 		t.Parallel()
 		cc, _, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
 			return ServeOptions{
-				Enabled:        true,
 				PrefaceTimeout: 5 * time.Second,
 				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
 					return true
@@ -373,7 +354,6 @@ func TestMaxTCPStreamsCap(t *testing.T) {
 
 	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
 		return ServeOptions{
-			Enabled:        true,
 			PrefaceTimeout: 5 * time.Second,
 			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
 				return true
@@ -462,7 +442,6 @@ func TestStream0AuthNonEd25519Keys(t *testing.T) {
 
 			cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
 				return ServeOptions{
-					Enabled:        true,
 					PrefaceTimeout: 5 * time.Second,
 					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
 						return bytes.Equal(pubKeyWire, wantWire) && fp == wantFP
@@ -596,7 +575,6 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 		}
 		cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
 			return ServeOptions{
-				Enabled:        true,
 				PrefaceTimeout: 5 * time.Second,
 				AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
 					return true

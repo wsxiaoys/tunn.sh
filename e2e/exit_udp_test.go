@@ -3,8 +3,11 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -70,6 +73,10 @@ func loadSSHSigner(t *testing.T, keyPath string) ssh.Signer {
 }
 
 func (m *directMesh) startExitRoomNode(t *testing.T, rn *roomNode, exitSrv *exit.Server) {
+	m.startExitRoomNodeWithNoRelay(t, rn, exitSrv, false)
+}
+
+func (m *directMesh) startExitRoomNodeWithNoRelay(t *testing.T, rn *roomNode, exitSrv *exit.Server, noRelay bool) {
 	t.Helper()
 	rn.cfg = filepath.Join(m.dir, rn.name+"-ssh-config")
 	cfg := "Host *\n  IdentityFile " + rn.key + "\n  IdentitiesOnly yes\n" +
@@ -88,6 +95,7 @@ func (m *directMesh) startExitRoomNode(t *testing.T, rn *roomNode, exitSrv *exit
 			CacheDir:   rn.cache,
 			StateDir:   filepath.Join(m.dir, "state-"+rn.name),
 			DataDir:    filepath.Join(m.dir, "data-"+rn.name),
+			NoRelay:    noRelay,
 			Log:        os.Stderr,
 			ExitServer: exitSrv,
 		})
@@ -390,4 +398,151 @@ func TestExitUDPPeerRelay(t *testing.T) {
 			t.Fatalf("central relay carried bytes: in=%d out=%d", n.BytesIn, n.BytesOut)
 		}
 	}
+}
+
+func TestExitStreamRelayGating(t *testing.T) {
+	m := newDirectMesh(t, server.Config{})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+	echoAddr := ln.Addr().String()
+
+	exitSrv := &exit.Server{
+		DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", echoAddr)
+		},
+	}
+
+	defaultNode := m.addRoomNode(t, "exit-on")
+	m.startExitRoomNodeWithNoRelay(t, defaultNode, exitSrv, false)
+
+	noRelayNode := m.addRoomNode(t, "exit-off")
+	m.startExitRoomNodeWithNoRelay(t, noRelayNode, exitSrv, true)
+
+	callerSigner := loadSSHSigner(t, m.adminKey)
+	pool := &tunndial.RelayPool{}
+	defer pool.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. info --json reports "relay": true for the default node and omits relay for the NoRelay node.
+	rawInfo, err := tunndial.RelayExec(ctx, tunndial.RelayClientConfig{
+		Relay:  fmt.Sprintf("127.0.0.1:%d", m.holderPort),
+		User:   "admin",
+		Signer: callerSigner,
+		Pool:   pool,
+	}, "info --json")
+	if err != nil {
+		t.Fatalf("info --json: %v", err)
+	}
+	var parsed struct {
+		Nodes []struct {
+			Name   string `json:"name"`
+			Online bool   `json:"online"`
+			Relay  *bool  `json:"relay"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(rawInfo, &parsed); err != nil {
+		t.Fatalf("unmarshal info --json: %v\n%s", err, rawInfo)
+	}
+	seenOn, seenOff := false, false
+	for _, n := range parsed.Nodes {
+		switch n.Name {
+		case "exit-on":
+			seenOn = true
+			if !n.Online || n.Relay == nil || !*n.Relay {
+				t.Fatalf("exit-on in info --json = %+v, want online=true relay=true", n)
+			}
+		case "exit-off":
+			seenOff = true
+			if !n.Online || (n.Relay != nil && *n.Relay) {
+				t.Fatalf("exit-off in info --json = %+v, want online=true relay omitted/false", n)
+			}
+		}
+	}
+	if !seenOn || !seenOff {
+		t.Fatalf("info --json missing nodes (seenOn=%v seenOff=%v): %s", seenOn, seenOff, rawInfo)
+	}
+
+	// 2. NoRelay node refuses DirectALPNExit at the TLS handshake.
+	rcOff := tunndial.NewRelayClient(tunndial.RelayClientConfig{
+		Relay:  fmt.Sprintf("127.0.0.1:%d", m.holderPort),
+		User:   "admin",
+		Target: "exit-off.tunn",
+		Signer: callerSigner,
+		Pool:   pool,
+	})
+	dialOffCtx, cancelOff := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelOff()
+	if ecOff, err := tunndial.DialExitQUIC(dialOffCtx, tunndial.Config{
+		Target:         "exit-off.tunn",
+		StunPrimary:    "off",
+		RelayTransport: rcOff,
+	}); err == nil {
+		_ = ecOff.Close()
+		t.Fatal("DialExitQUIC(exit-off / NoRelay=true) succeeded, want TLS/ALPN refusal")
+	}
+
+	// 3. Default node (NoRelay=false) passes authenticated TCP echo e2e.
+	rcOn := tunndial.NewRelayClient(tunndial.RelayClientConfig{
+		Relay:  fmt.Sprintf("127.0.0.1:%d", m.holderPort),
+		User:   "admin",
+		Target: "exit-on.tunn",
+		Signer: callerSigner,
+		Pool:   pool,
+	})
+	ecOn, err := tunndial.DialExitQUIC(ctx, tunndial.Config{
+		Target:         "exit-on.tunn",
+		StunPrimary:    "off",
+		RelayTransport: rcOn,
+	})
+	if err != nil {
+		t.Fatalf("DialExitQUIC(exit-on): %v", err)
+	}
+	defer ecOn.Close()
+
+	sess, err := exit.DialSession(ctx, ecOn.Conn, nil, func(context.Context) ([]ssh.Signer, func(), error) {
+		return []ssh.Signer{callerSigner}, func() {}, nil
+	})
+	if err != nil {
+		t.Fatalf("DialSession(exit-on): %v", err)
+	}
+	defer sess.Close()
+
+	c, err := sess.DialTCP(ctx, "93.184.216.34", 80)
+	if err != nil {
+		t.Fatalf("DialTCP(exit-on): %v", err)
+	}
+	msg := []byte("hello from default StreamRelay exit")
+	if _, err := c.Write(msg); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	got, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("echo = %q, want %q", got, msg)
+	}
+	_ = c.Close()
 }

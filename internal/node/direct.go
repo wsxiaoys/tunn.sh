@@ -208,8 +208,7 @@ type directLink struct {
 	mdnsEnabled    bool
 	mdnsTransports []mdns.Transport
 
-	// exitEnabled controls whether DirectALPNExit connections are served on
-	// this node (default true; false when --exit=false / TUNN_EXIT=0).
+	// exitEnabled is true iff the node advertises StreamRelay (peer-relay enabled).
 	exitEnabled bool
 	// exitSrv handles authenticated DirectALPNExit connections (nil uses a
 	// default production exit.Server). Injectable for tests.
