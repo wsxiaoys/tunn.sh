@@ -29,6 +29,39 @@ object TunnBrowserWebView {
     internal fun schemeDecision(scheme: String?): BrowserSchemeDecision =
         TunnBrowserPolicies.schemeDecision(scheme)
 
+    @SuppressLint("SetJavaScriptEnabled")
+    internal fun configureWebSettings(settings: WebSettings, pageZoom: Double) {
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        settings.setSupportMultipleWindows(true)
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.builtInZoomControls = true
+        settings.displayZoomControls = false
+        settings.loadWithOverviewMode = true
+        settings.useWideViewPort = true
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        settings.textZoom = TunnBrowserPolicies.pageZoomToTextZoom(pageZoom)
+    }
+
+    internal fun dispatchLoadUrl(
+        url: String,
+        parseUri: (String) -> Uri? = { runCatching { Uri.parse(it) }.getOrNull() },
+        loadInWebView: (String) -> Unit,
+        openExternal: (Uri) -> Unit,
+    ): BrowserSchemeDecision {
+        val uri = parseUri(url) ?: return BrowserSchemeDecision.BLOCK
+        val decision = TunnBrowserPolicies.schemeDecision(uri.scheme)
+        when (decision) {
+            BrowserSchemeDecision.ALLOW_IN_WEBVIEW -> loadInWebView(url)
+            BrowserSchemeDecision.OPEN_EXTERNALLY -> openExternal(uri)
+            BrowserSchemeDecision.BLOCK -> Unit
+        }
+        return decision
+    }
+
     fun register(flutterEngine: FlutterEngine) {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         TunnBrowserViewPool.attach(messenger)
@@ -89,6 +122,7 @@ private class TunnBrowserPlatformView(
     private var proxyReady: Boolean = false
     private var proxyGeneration: Int = 0
     private var pendingLoadUrl: String? = null
+    private var lastRequestedUrl: String? = null
 
     override var consecutiveProxyAuthFailures: Int = 0
     private var consecutiveRenderReloads: Int = 0
@@ -138,6 +172,7 @@ private class TunnBrowserPlatformView(
             reused = acquired.reused
             if (reused) {
                 pendingLoadUrl = null
+                lastRequestedUrl = webView.url?.takeIf { it.isNotEmpty() } ?: poolEntry?.lastUrl
                 lastScrollY = webView.scrollY
                 pageZoom = TunnBrowserPolicies.textZoomToPageZoom(webView.settings.textZoom)
                 val progress = webView.progress.coerceIn(0, 100)
@@ -145,7 +180,12 @@ private class TunnBrowserPlatformView(
                 isLoadingPage = progress in 1..99
             } else {
                 pendingLoadUrl = acquired.loadUrl
+                lastRequestedUrl = acquired.loadUrl
             }
+        }
+
+        if (tabId == null) {
+            lastRequestedUrl = pendingLoadUrl
         }
 
         swipeRefreshLayout.apply {
@@ -161,9 +201,7 @@ private class TunnBrowserPlatformView(
                 // End the native spinner immediately so Flutter's top progress bar
                 // remains the single loading indicator (matching iOS UIRefreshControl).
                 isRefreshing = false
-                if (!disposed) {
-                    webView.reload()
-                }
+                requestReload()
             }
         }
 
@@ -213,24 +251,18 @@ private class TunnBrowserPlatformView(
     private fun createWebView(): WebView {
         val wrappedContext = MutableContextWrapper(context)
         return WebView(wrappedContext).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.databaseEnabled = true
-            settings.setSupportMultipleWindows(true)
-            settings.javaScriptCanOpenWindowsAutomatically = true
-            settings.builtInZoomControls = true
-            settings.displayZoomControls = false
-            settings.loadWithOverviewMode = true
-            settings.useWideViewPort = true
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            settings.textZoom = TunnBrowserPolicies.pageZoomToTextZoom(pageZoom)
+            TunnBrowserWebView.configureWebSettings(settings, pageZoom)
         }
     }
 
     private fun installClients(target: WebView) {
         target.apply {
             webViewClient = TunnBrowserWebViewClient(this@TunnBrowserPlatformView)
-            webChromeClient = TunnBrowserWebChromeClient(this@TunnBrowserPlatformView, dialogs)
+            webChromeClient = TunnBrowserWebChromeClient(
+                host = this@TunnBrowserPlatformView,
+                dialogs = dialogs,
+                mainHandler = mainHandler,
+            )
 
             setOnLongClickListener { view ->
                 val wv = view as? WebView ?: return@setOnLongClickListener false
@@ -294,7 +326,8 @@ private class TunnBrowserPlatformView(
         consecutiveProxyAuthFailures = 0
         isLoadingPage = true
         currentProgress = 0.1
-        recordPoolLastUrl(url)
+        recordLastUrl(url)
+        bridge.resetFindState()
         bridge.emitFavicon(null)
         bridge.pushNavigationState()
     }
@@ -304,7 +337,7 @@ private class TunnBrowserPlatformView(
         currentProgress = 1.0
         swipeRefreshLayout.isRefreshing = false
         consecutiveProxyAuthFailures = 0
-        recordPoolLastUrl(url)
+        recordLastUrl(url)
         if (!mainFrameLoadFailed) {
             consecutiveRenderReloads = 0
             bridge.pushNavigationState()
@@ -348,11 +381,32 @@ private class TunnBrowserPlatformView(
     // MARK: - TunnBrowserBridgeTarget
 
     override fun requestLoadUrl(url: String) {
-        recordPoolLastUrl(url)
+        val uri = runCatching { Uri.parse(url) }.getOrNull()
+        if (uri != null && TunnBrowserPolicies.schemeDecision(uri.scheme) == BrowserSchemeDecision.ALLOW_IN_WEBVIEW) {
+            recordLastUrl(url)
+        }
         if (!proxyReady) {
             pendingLoadUrl = url
         } else {
             issueLoad(url)
+        }
+    }
+
+    override fun requestReload() {
+        if (disposed) return
+        consecutiveRenderReloads = 0
+        lastRenderReloadElapsedMs = 0L
+        val currentUrl = webView.url?.takeIf { it.isNotEmpty() }
+        if (currentUrl != null) {
+            webView.reload()
+        } else {
+            val fallbackUrl = lastRequestedUrl?.takeIf { it.isNotEmpty() }
+                ?: poolEntry?.lastUrl?.takeIf { it.isNotEmpty() }
+            if (fallbackUrl != null) {
+                requestLoadUrl(fallbackUrl)
+            } else {
+                webView.reload()
+            }
         }
     }
 
@@ -390,7 +444,12 @@ private class TunnBrowserPlatformView(
         if (disposed) return true
         poolLog("attachedRendererGone tabId=${poolEntry?.tabId} -> recreate")
         val crashed = webView
-        val lastUrl = crashed.url?.takeIf { it.isNotEmpty() } ?: poolEntry?.lastUrl
+        val lastUrl = crashed.url?.takeIf { it.isNotEmpty() }
+            ?: lastRequestedUrl?.takeIf { it.isNotEmpty() }
+            ?: poolEntry?.lastUrl?.takeIf { it.isNotEmpty() }
+        if (!lastUrl.isNullOrEmpty()) {
+            lastRequestedUrl = lastUrl
+        }
         swipeRefreshLayout.removeView(crashed)
         TunnBrowserViewPool.teardownWebView(crashed)
         swipeRefreshLayout.isRefreshing = false
@@ -441,8 +500,9 @@ private class TunnBrowserPlatformView(
         return true
     }
 
-    private fun recordPoolLastUrl(url: String?) {
+    private fun recordLastUrl(url: String?) {
         if (url.isNullOrEmpty()) return
+        lastRequestedUrl = url
         poolEntry?.let { entry ->
             if (!entry.released && entry.owner === this) {
                 entry.lastUrl = url
@@ -451,13 +511,20 @@ private class TunnBrowserPlatformView(
     }
 
     private fun issueLoad(url: String) {
-        poolEntry?.let { entry ->
-            if (!entry.released && entry.owner === this) {
-                entry.hasLoadedOnce = true
-            }
-        }
-        poolLog("issueLoad tabId=${poolEntry?.tabId} url=$url")
-        webView.loadUrl(url)
+        TunnBrowserWebView.dispatchLoadUrl(
+            url = url,
+            loadInWebView = { targetUrl ->
+                recordLastUrl(targetUrl)
+                poolEntry?.let { entry ->
+                    if (!entry.released && entry.owner === this) {
+                        entry.hasLoadedOnce = true
+                    }
+                }
+                poolLog("issueLoad tabId=${poolEntry?.tabId} url=$targetUrl")
+                webView.loadUrl(targetUrl)
+            },
+            openExternal = ::openExternalUri,
+        )
     }
 
     private fun applyProxy(onDone: (() -> Unit)? = null) {

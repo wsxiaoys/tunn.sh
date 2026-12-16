@@ -1,0 +1,135 @@
+package sh.tunn.app
+
+import android.os.Handler
+import android.webkit.WebView
+import io.flutter.plugin.common.BinaryMessenger
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.times
+import org.mockito.Mockito.verify
+
+class TunnBrowserHostBridgeTest {
+
+    private class FakeBridgeTarget(
+        override var currentWebView: WebView = mock(WebView::class.java),
+        override var isDisposed: Boolean = false,
+    ) : TunnBrowserBridgeTarget {
+        override val isLoadingPage: Boolean = false
+        override val currentProgress: Double = 1.0
+        var reloadRequests: Int = 0
+        val requestedUrls = mutableListOf<String>()
+
+        override fun requestLoadUrl(url: String) {
+            requestedUrls.add(url)
+        }
+
+        override fun requestReload() {
+            reloadRequests += 1
+        }
+
+        override fun stopRefreshing() = Unit
+        override fun applyPageZoom(zoom: Double) = Unit
+        override fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onDone: () -> Unit) {
+            onDone()
+        }
+    }
+
+    @Test
+    fun findInPageAvoidsFindNextAfterZeroMatchesOrNavigationReset() = runBlocking {
+        val wv = mock(WebView::class.java)
+        val target = FakeBridgeTarget(currentWebView = wv)
+        val bridge = TunnBrowserHostBridge(
+            messenger = mock(BinaryMessenger::class.java),
+            viewId = 1,
+            mainHandler = mock(Handler::class.java),
+            target = target,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        // First search: calls findAllAsync and completes with 2 matches.
+        val firstDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            bridge.findInPage("needle", forward = true)
+        }
+        bridge.onFindResult(activeMatchOrdinal = 0, numberOfMatches = 2, isDoneCounting = true)
+        val first = firstDeferred.await()
+        assertEquals(1L, first.activeMatch)
+        assertEquals(2L, first.totalMatches)
+        verify(wv, times(1)).findAllAsync("needle")
+
+        // Repeat search with lastMatchCount > 0: calls findNext(true).
+        val secondDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            bridge.findInPage("needle", forward = true)
+        }
+        bridge.onFindResult(activeMatchOrdinal = 1, numberOfMatches = 2, isDoneCounting = true)
+        val second = secondDeferred.await()
+        assertEquals(2L, second.activeMatch)
+        assertEquals(2L, second.totalMatches)
+        verify(wv, times(1)).findNext(true)
+
+        // Search returning 0 matches: repeat with same query must call findAllAsync, NOT findNext.
+        val zeroDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            bridge.findInPage("missing", forward = true)
+        }
+        bridge.onFindResult(activeMatchOrdinal = 0, numberOfMatches = 0, isDoneCounting = true)
+        val zero = zeroDeferred.await()
+        assertEquals(0L, zero.activeMatch)
+        assertEquals(0L, zero.totalMatches)
+
+        val repeatZeroDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            bridge.findInPage("missing", forward = true)
+        }
+        bridge.onFindResult(activeMatchOrdinal = 0, numberOfMatches = 0, isDoneCounting = true)
+        val repeatZero = repeatZeroDeferred.await()
+        assertEquals(0L, repeatZero.activeMatch)
+        assertEquals(0L, repeatZero.totalMatches)
+        verify(wv, times(2)).findAllAsync("missing")
+        verify(wv, times(1)).findNext(true)
+
+        // Pending find is completed with 0/0 on navigation start (resetFindState),
+        // and a subsequent search for the previous query re-runs findAllAsync.
+        val pendingDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            bridge.findInPage("needle", forward = true)
+        }
+        bridge.resetFindState()
+        val cancelled = pendingDeferred.await()
+        assertEquals(0L, cancelled.activeMatch)
+        assertEquals(0L, cancelled.totalMatches)
+
+        val afterNavDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            bridge.findInPage("needle", forward = true)
+        }
+        bridge.onFindResult(activeMatchOrdinal = 0, numberOfMatches = 1, isDoneCounting = true)
+        val afterNav = afterNavDeferred.await()
+        assertEquals(1L, afterNav.activeMatch)
+        assertEquals(1L, afterNav.totalMatches)
+        verify(wv, times(3)).findAllAsync("needle")
+        verify(wv, never()).findNext(false)
+    }
+
+    @Test
+    fun reloadDelegatesToTargetRequestReload() {
+        val wv = mock(WebView::class.java)
+        val target = FakeBridgeTarget(currentWebView = wv)
+        val bridge = TunnBrowserHostBridge(
+            messenger = mock(BinaryMessenger::class.java),
+            viewId = 2,
+            mainHandler = mock(Handler::class.java),
+            target = target,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        bridge.reload()
+        assertEquals(1, target.reloadRequests)
+        verify(wv, never()).reload()
+
+        target.isDisposed = true
+        bridge.reload()
+        assertEquals(1, target.reloadRequests)
+    }
+}

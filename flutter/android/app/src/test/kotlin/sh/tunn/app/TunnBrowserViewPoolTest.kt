@@ -1,11 +1,14 @@
 package sh.tunn.app
 
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import io.flutter.plugin.common.BinaryMessenger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -196,5 +199,38 @@ class TunnBrowserViewPoolTest {
         verify(wv).setOnScrollChangeListener(null)
         verify(wv).stopLoading()
         verify(wv).destroy()
+    }
+
+    @Test
+    fun parkResetsMutableContextWrapperBaseContextToApplicationContext() {
+        val tabId = "tab-park-resets-context"
+        val appContext = mock(Context::class.java)
+        val wrappedContext = mock(MutableContextWrapper::class.java)
+        whenever(wrappedContext.applicationContext).thenReturn(appContext)
+        val wv = fakeWebView("http://localhost:3000/context")
+        whenever(wv.context).thenReturn(wrappedContext)
+
+        val owner = FakeOwner()
+        val acquired = TunnBrowserViewPool.acquire(
+            tabId = tabId,
+            context = wrappedContext,
+            owner = owner,
+            initialUrl = "http://localhost:3000/context",
+            createWebView = { wv },
+        )
+        TunnBrowserViewPool.park(acquired.entry, owner)
+
+        verify(wrappedContext).baseContext = appContext
+        TunnBrowserViewPool.forget(acquired.entry)
+    }
+
+    @Test
+    fun detachClearsFlutterApiReference() {
+        val messenger = mock(BinaryMessenger::class.java)
+        TunnBrowserViewPool.attach(messenger)
+        assertNotNull(TunnBrowserViewPool.flutterApi)
+
+        TunnBrowserViewPool.detach()
+        assertNull(TunnBrowserViewPool.flutterApi)
     }
 }

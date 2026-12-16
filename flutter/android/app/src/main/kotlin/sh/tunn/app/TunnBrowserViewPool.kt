@@ -59,12 +59,16 @@ internal class PooledAcquire(
  */
 internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
     private val entries = LinkedHashMap<String, PooledEntry>()
-    private var flutterApi: TunnBrowserViewPoolFlutterApi? = null
+    internal var flutterApi: TunnBrowserViewPoolFlutterApi? = null
     // Lazy so plain JVM unit tests that never hit the dead-notification path do not construct Dispatchers.Main.
     private val poolScope: CoroutineScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main) }
 
     fun attach(messenger: BinaryMessenger) {
         flutterApi = TunnBrowserViewPoolFlutterApi(binaryMessenger = messenger)
+    }
+
+    fun detach() {
+        flutterApi = null
     }
 
     /**
@@ -158,6 +162,11 @@ internal object TunnBrowserViewPool : TunnBrowserViewPoolHostApi {
 
     fun park(entry: PooledEntry, owner: PooledViewOwner) {
         (entry.webView.parent as? ViewGroup)?.removeView(entry.webView)
+        (entry.webView.context as? MutableContextWrapper)?.let { wrapper ->
+            wrapper.applicationContext?.let { appContext ->
+                wrapper.baseContext = appContext
+            }
+        }
         val currentUrl = entry.webView.url?.takeIf { it.isNotEmpty() }
         if (currentUrl != null) {
             entry.lastUrl = currentUrl

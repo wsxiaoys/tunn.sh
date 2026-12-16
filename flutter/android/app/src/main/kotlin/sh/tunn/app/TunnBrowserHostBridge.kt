@@ -11,6 +11,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,6 +27,7 @@ internal interface TunnBrowserBridgeTarget {
     val currentProgress: Double
 
     fun requestLoadUrl(url: String)
+    fun requestReload()
     fun stopRefreshing()
     fun applyPageZoom(zoom: Double)
     fun updateProxyConfig(proxy: BridgeBrowserProxyConfig, onDone: () -> Unit)
@@ -40,15 +42,17 @@ internal class TunnBrowserHostBridge(
     private val viewId: Int,
     private val mainHandler: Handler,
     private val target: TunnBrowserBridgeTarget,
+    mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) : TunnBrowserHostApi {
 
-    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val bridgeScope = CoroutineScope(SupervisorJob() + mainDispatcher)
     private val flutterApi = TunnBrowserFlutterApi(
         binaryMessenger = messenger,
         messageChannelSuffix = "$viewId",
     )
 
     private var activeFindQuery: String? = null
+    private var lastMatchCount: Int = 0
     private var pendingFindCallback: ((Result<BridgeBrowserFindResult>) -> Unit)? = null
     private val pendingEvalContinuations = mutableSetOf<CancellableContinuation<String?>>()
 
@@ -57,20 +61,26 @@ internal class TunnBrowserHostBridge(
     }
 
     fun shutdown() {
-        completePendingFind()
+        resetFindState()
         completePendingEvals()
         bridgeScope.cancel()
         TunnBrowserHostApi.setUp(messenger, null, messageChannelSuffix = "$viewId")
     }
 
-    fun resetInteractiveState() {
+    fun resetFindState() {
         activeFindQuery = null
+        lastMatchCount = 0
         completePendingFind()
+    }
+
+    fun resetInteractiveState() {
+        resetFindState()
         completePendingEvals()
     }
 
     fun onFindResult(activeMatchOrdinal: Int, numberOfMatches: Int, isDoneCounting: Boolean) {
         if (!isDoneCounting) return
+        lastMatchCount = numberOfMatches
         val active = TunnBrowserPolicies.activeFindMatch(activeMatchOrdinal, numberOfMatches)
         completePendingFind(active, numberOfMatches)
     }
@@ -145,7 +155,7 @@ internal class TunnBrowserHostBridge(
 
     override fun reload() {
         if (target.isDisposed) return
-        target.currentWebView.reload()
+        target.requestReload()
     }
 
     override fun stopLoading() {
@@ -160,8 +170,7 @@ internal class TunnBrowserHostBridge(
         }
         val wv = target.currentWebView
         if (query.isEmpty()) {
-            activeFindQuery = null
-            completePendingFind()
+            resetFindState()
             wv.clearMatches()
             return BridgeBrowserFindResult(activeMatch = 0L, totalMatches = 0L)
         }
@@ -180,17 +189,19 @@ internal class TunnBrowserHostBridge(
             }
             if (query != activeFindQuery) {
                 activeFindQuery = query
+                lastMatchCount = 0
                 wv.findAllAsync(query)
-            } else {
+            } else if (lastMatchCount > 0) {
                 wv.findNext(forward)
+            } else {
+                wv.findAllAsync(query)
             }
         }
     }
 
     override suspend fun clearFindInPage() {
         if (target.isDisposed) return
-        activeFindQuery = null
-        completePendingFind()
+        resetFindState()
         target.currentWebView.clearMatches()
     }
 

@@ -4,9 +4,13 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.InvalidKeyException
+import java.security.UnrecoverableKeyException
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 
 class PushKeyStoreTest {
 
@@ -49,14 +53,16 @@ class PushKeyStoreTest {
     }
 
     private class FakeCipher : PushStoreCipher {
-        var failDecrypt: Boolean = false
+        var failureMode: DecryptResult? = null
 
         override fun encrypt(plaintext: ByteArray): String? =
             Base64.getEncoder().encodeToString(plaintext)
 
-        override fun decrypt(encoded: String): ByteArray? {
-            if (failDecrypt) return null
-            return runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
+        override fun decrypt(encoded: String): DecryptResult {
+            failureMode?.let { return it }
+            val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
+                ?: return DecryptResult.PermanentFailure
+            return DecryptResult.Ok(bytes)
         }
     }
 
@@ -190,17 +196,73 @@ class PushKeyStoreTest {
     }
 
     @Test
-    fun readKeychainDataReturnsNullAndClearsAnUnreadableEntry() {
+    fun readKeychainDataClearsOnPermanentFailureAndPreservesOnTransientFailure() {
         val backend = InMemoryBackend()
         val cipher = FakeCipher()
         val store = PushKeyStore(backend, cipher)
+        val secret = "secret".toByteArray(Charsets.UTF_8)
 
-        assertTrue(store.writeKeychainData("secret".toByteArray(Charsets.UTF_8)))
+        assertTrue(store.writeKeychainData(secret))
         assertFalse(backend.allKeys().isEmpty())
 
-        cipher.failDecrypt = true
+        // Transient failure must preserve the stored keychain entry.
+        cipher.failureMode = DecryptResult.TransientFailure
         assertNull(store.readKeychainData())
-        assertTrue("unreadable keychain entry must be cleared", backend.allKeys().isEmpty())
+        assertFalse("transient decrypt failure must preserve stored keychain", backend.allKeys().isEmpty())
+
+        // Once the transient error resolves, the preserved keychain is readable again.
+        cipher.failureMode = null
+        assertArrayEquals(secret, store.readKeychainData())
+
+        // Permanent failure must clear the unreadable entry.
+        cipher.failureMode = DecryptResult.PermanentFailure
+        assertNull(store.readKeychainData())
+        assertTrue("permanent decrypt failure must clear stored keychain", backend.allKeys().isEmpty())
+    }
+
+    @Test
+    fun androidKeystoreCipherClassifiesPermanentAndTransientDecryptErrors() {
+        assertSame(
+            DecryptResult.PermanentFailure,
+            AndroidKeystoreCipher.classifyDecryptError(AEADBadTagException("bad tag")),
+        )
+        assertSame(
+            DecryptResult.PermanentFailure,
+            AndroidKeystoreCipher.classifyDecryptError(UnrecoverableKeyException("gone")),
+        )
+        assertSame(
+            DecryptResult.PermanentFailure,
+            AndroidKeystoreCipher.classifyDecryptError(InvalidKeyException("invalid")),
+        )
+        assertSame(
+            DecryptResult.PermanentFailure,
+            AndroidKeystoreCipher.classifyDecryptError(RuntimeException("wrapped", AEADBadTagException("bad"))),
+        )
+        assertSame(
+            DecryptResult.TransientFailure,
+            AndroidKeystoreCipher.classifyDecryptError(IllegalStateException("binder busy")),
+        )
+        assertSame(
+            DecryptResult.TransientFailure,
+            AndroidKeystoreCipher.classifyDecryptError(RuntimeException("transient keystore error")),
+        )
+    }
+
+    @Test
+    fun clearSharedPushDataPreservesLiveActivityFlagWhileClearingKeychainAndQueues() {
+        val backend = InMemoryBackend()
+        val store = PushKeyStore(backend, FakeCipher())
+
+        assertTrue(store.writeKeychainData("secret".toByteArray(Charsets.UTF_8)))
+        assertTrue(store.setLiveActivityEnabled(true))
+        assertTrue(store.enqueueAlert(makeAlert("a1", 1_000L)))
+        assertTrue(store.enqueueDismissed(makeDismissed("d1", 2_000L)))
+
+        assertTrue(store.clearSharedPushData())
+        assertNull(store.readKeychainData())
+        assertTrue(store.drainAll().isEmpty())
+        assertTrue(store.drainAllDismissed().isEmpty())
+        assertTrue("clearSharedPushData must preserve liveActivityEnabled", store.isLiveActivityEnabled())
     }
 
     @Test
