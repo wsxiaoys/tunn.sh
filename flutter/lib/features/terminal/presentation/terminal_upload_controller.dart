@@ -255,6 +255,7 @@ class TerminalUploadController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _cancelRequested = true;
     final open = _session;
     _session = null;
     if (open != null) {

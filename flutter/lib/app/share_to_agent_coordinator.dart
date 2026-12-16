@@ -465,13 +465,7 @@ class ShareToAgentCoordinator {
       host,
       snapshotAgents: node.agents,
     );
-    if (session.shouldConnect) {
-      unawaited(session.connect());
-    } else if ((!session.isConnected || !session.isSessionAlive) &&
-        !session.isReconnecting &&
-        session.status != TerminalConnectionStatus.connecting) {
-      unawaited(session.handleAppResumed());
-    }
+    _ensureSessionConnecting(session);
 
     final isSessionReady =
         session.isConnected && session.isSessionAlive && session.hasCtrl;
@@ -553,12 +547,15 @@ class ShareToAgentCoordinator {
       return (node: null, error: 'Share cancelled.');
     }
 
-    final postUploadReadyError = await _waitForCtrlReady(session, node.name);
-    if (postUploadReadyError != null) {
-      return (node: null, error: postUploadReadyError);
-    }
-    if (_disposed) {
-      return (node: null, error: 'Share cancelled.');
+    if (uploadFiles.isNotEmpty) {
+      _ensureSessionConnecting(session);
+      final postUploadReadyError = await _waitForCtrlReady(session, node.name);
+      if (postUploadReadyError != null) {
+        return (node: null, error: postUploadReadyError);
+      }
+      if (_disposed) {
+        return (node: null, error: 'Share cancelled.');
+      }
     }
 
     final finalPrompt = composeShareToAgentPrompt(
@@ -651,6 +648,16 @@ class ShareToAgentCoordinator {
       );
     }
     return (files: files, error: null);
+  }
+
+  void _ensureSessionConnecting(TerminalSessionController session) {
+    if (session.shouldConnect) {
+      unawaited(session.connect());
+    } else if ((!session.isConnected || !session.isSessionAlive) &&
+        !session.isReconnecting &&
+        session.status != TerminalConnectionStatus.connecting) {
+      unawaited(session.handleAppResumed());
+    }
   }
 
   Future<String?> _waitForCtrlReady(

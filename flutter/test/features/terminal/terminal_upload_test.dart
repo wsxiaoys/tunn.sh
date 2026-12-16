@@ -638,6 +638,76 @@ void main() {
     );
 
     test(
+      'dispose while openSftp is pending closes late-resolved session without writes or fallback',
+      () async {
+        final openGate = Completer<SftpSession>();
+        final fallbackSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final repo = _CountingSftpRepository(fallbackSession);
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () => openGate.future,
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('a.txt', [1]),
+        ]);
+
+        final upload = controller.uploadAll();
+        expect(controller.phase, TerminalUploadPhase.connecting);
+
+        controller.dispose();
+
+        final lateSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        openGate.complete(lateSession);
+        await upload;
+
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+        expect(repo.connectCalls, 0);
+        expect(lateSession.closeCount, 1);
+        expect(lateSession.writtenFiles, isEmpty);
+      },
+    );
+
+    test(
+      'dispose while openSftp is pending skips fallback when openSftp rejects',
+      () async {
+        final openGate = Completer<SftpSession>();
+        final fallbackSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final repo = _CountingSftpRepository(fallbackSession);
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () => openGate.future,
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('a.txt', [1]),
+        ]);
+
+        final upload = controller.uploadAll();
+        expect(controller.phase, TerminalUploadPhase.connecting);
+
+        controller.dispose();
+
+        openGate.completeError(StateError('channel closed'));
+        await upload;
+
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+        expect(repo.connectCalls, 0);
+      },
+    );
+
+    test(
       'does not fall back to repository.connect when post-open SFTP write or resolve fails',
       () async {
         final fallbackSession = FakeSftpSession(
