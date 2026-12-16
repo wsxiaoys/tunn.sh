@@ -953,3 +953,57 @@ func TestProbeHairpin(t *testing.T) {
 		t.Errorf("hairpin=false output mismatch:\njson=%s\nhuman=%s", jbuf.String(), hbuf.String())
 	}
 }
+
+// TestRunConeSilentPrimary verifies that when leg 0 is silent while >=2
+// secondary legs agree on a NATCone mapping, netcheck still reports External
+// (picking the consensus mapping even if an earlier secondary disagreed) and
+// runs probeHairpin.
+func TestRunConeSilentPrimary(t *testing.T) {
+	t.Parallel()
+	mapped := netip.MustParseAddrPort("203.0.113.7:40000")
+	other := netip.MustParseAddrPort("198.51.100.9:41000")
+
+	t.Run("two agreeing secondaries", func(t *testing.T) {
+		l0 := blackholeUDP(t)
+		l1 := stunResponder(t, mapped)
+		l2 := stunResponder(t, mapped)
+		res := Run(context.Background(), Config{
+			Relay:         "127.0.0.1:1",
+			StunPrimary:   l0.String(),
+			StunSecondary: l1.String() + "," + l2.String(),
+		})
+		if res.NAT != stun.NATCone {
+			t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATCone, res.Notes)
+		}
+		if res.External != mapped.String() {
+			t.Errorf("external = %q, want %q", res.External, mapped)
+		}
+		if res.ExternalAlt != "" {
+			t.Errorf("external_alt = %q, want empty", res.ExternalAlt)
+		}
+		if res.Hairpin == nil {
+			t.Errorf("hairpin = nil, want non-nil (probeHairpin must run on consensus cone mapping)")
+		}
+	})
+
+	t.Run("four legs skips disagreeing leg 1", func(t *testing.T) {
+		l0 := blackholeUDP(t)
+		l1 := stunResponder(t, other)
+		l2 := stunResponder(t, mapped)
+		l3 := stunResponder(t, mapped)
+		res := Run(context.Background(), Config{
+			Relay:         "127.0.0.1:1",
+			StunPrimary:   l0.String(),
+			StunSecondary: l1.String() + "," + l2.String() + "," + l3.String(),
+		})
+		if res.NAT != stun.NATCone {
+			t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATCone, res.Notes)
+		}
+		if res.External != mapped.String() {
+			t.Errorf("external = %q, want %q (must pick consensus, not leg 1)", res.External, mapped)
+		}
+		if res.Hairpin == nil {
+			t.Errorf("hairpin = nil, want non-nil")
+		}
+	})
+}

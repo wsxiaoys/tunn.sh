@@ -720,9 +720,10 @@ func TestNATCacheHairpinHitAndFilter(t *testing.T) {
 }
 
 // A silent primary paired with two agreeing secondaries yields NATCone with an
-// invalid Mapped address (no primary substitution) and srflx == nil. That
-// verdict must NOT be cached as natCacheCone, or subsequent dials would skip
-// the secondaries and probe only the silent primary forever.
+// invalid Mapped address (no primary substitution on NATResult.Mapped) while
+// still producing a usable srflx via EffectiveMapped. That verdict must NOT be
+// cached as natCacheCone, or subsequent dials would skip the secondaries and
+// probe only the silent primary forever.
 func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "nat.json")
@@ -733,7 +734,7 @@ func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
 	r := newCacheRunner(t, path, primary.addr.String(), secList)
 
 	// Confirm the raw dual-STUN probe produces NATCone with an invalid Mapped
-	// address and nil srflx under this server topology.
+	// address while still surfacing the consensus secondary mapping as srflx.
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer probeCancel()
 	dual, rawSrflx, _, err := r.detectSTUNDual(probeCtx, primary.addr.String(), []string{sec1.addr.String(), sec2.addr.String()}, 150*time.Millisecond, 0)
@@ -746,18 +747,148 @@ func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
 	if dual.V4.Mapped.IsValid() {
 		t.Fatalf("detectSTUNDual V4.Mapped = %v; want invalid (silent primary)", dual.V4.Mapped)
 	}
-	if rawSrflx != nil {
-		t.Fatalf("detectSTUNDual srflx = %+v; want nil", rawSrflx)
+	wantMapped := dual.V4.EffectiveMapped()
+	if !wantMapped.IsValid() {
+		t.Fatalf("detectSTUNDual V4.EffectiveMapped() = %v; want valid consensus mapping", wantMapped)
+	}
+	if rawSrflx == nil || rawSrflx.Host != wantMapped.Addr().Unmap().String() || rawSrflx.Port != int(wantMapped.Port()) {
+		t.Fatalf("detectSTUNDual srflx = %+v; want %v", rawSrflx, wantMapped)
 	}
 
-	// Run gatherStun through the cache path and verify natCacheCone is not cached.
+	// Run gatherStun through the cache path: it must return the consensus srflx
+	// and must NOT cache natCacheCone (otherwise the next dial would probe only
+	// the silent primary and lose its srflx).
 	srflx, symmetric := gatherNow(t, r)
-	if srflx != nil || symmetric {
-		t.Fatalf("gatherStun = (%+v, %v); want (nil, false)", srflx, symmetric)
+	if srflx == nil || symmetric {
+		t.Fatalf("gatherStun = (%+v, %v); want (non-nil srflx, false)", srflx, symmetric)
 	}
 	key := natKey(t, primary.addr.String(), secList)
 	if e, ok := (&natCache{path: path}).get(key, time.Now()); ok && e.Class == natCacheCone {
 		t.Fatalf("NAT cache stored unusable %q entry for silent primary: %+v", natCacheCone, e)
+	}
+
+	// A second gather must still probe secondaries and return a valid srflx.
+	srflx2, symmetric2 := gatherNow(t, r)
+	if srflx2 == nil || symmetric2 {
+		t.Fatalf("second gatherStun = (%+v, %v); want (non-nil srflx, false)", srflx2, symmetric2)
+	}
+}
+
+// startMappedStun starts a STUN endpoint on 127.0.0.1:0 that answers every
+// Binding Request with the fixed mapped address.
+func startMappedStun(t *testing.T, mapped netip.AddrPort) *net.UDPAddr {
+	t.Helper()
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr)
+}
+
+// TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone verifies that a
+// silent-primary cone gather does not trigger probeAndCacheHairpin and that
+// markNoHairpin never resurrects an expired natCacheCone entry on disk.
+func TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
+	path := filepath.Join(t.TempDir(), "nat.json")
+	cache := &natCache{path: path}
+
+	// Primary is silent; two secondaries agree on a silent blackhole address
+	// that does not hairpin back to the runner's socket.
+	bh, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	t.Cleanup(func() { _ = bh.Close() })
+	ba := netip.MustParseAddrPort(bh.LocalAddr().String())
+
+	primary := startSilentStun(t, 0)
+	s1 := startMappedStun(t, ba)
+	s2 := startMappedStun(t, ba)
+	secList := s1.String() + "," + s2.String()
+	key := natKey(t, primary.addr.String(), secList)
+
+	// Seed an expired natCacheCone entry directly on disk.
+	expired := natCacheFile{
+		Entries: map[string]natCacheEntry{
+			key: {
+				Class:     natCacheCone,
+				UpdatedAt: time.Now().Add(-2 * natCacheTTL).UnixNano(),
+			},
+		},
+	}
+	b, err := json.Marshal(expired)
+	if err != nil {
+		t.Fatalf("marshal expired cache: %v", err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatalf("write expired cache: %v", err)
+	}
+
+	// Defense in depth: markNoHairpin itself must ignore expired entries.
+	cache.markNoHairpin(key)
+	if e, ok := cache.get(key, time.Now()); ok {
+		t.Fatalf("markNoHairpin resurrected expired entry: %+v", e)
+	}
+
+	// Running gatherStun with silent primary + agreeing secondaries must return
+	// srflx and must not resurrect the expired natCacheCone entry via hairpin probe.
+	r := newCacheRunner(t, path, primary.addr.String(), secList)
+	srflx, symmetric := gatherNow(t, r)
+	if srflx == nil || symmetric {
+		t.Fatalf("gatherStun = (%+v, %v); want (non-nil srflx, false)", srflx, symmetric)
+	}
+	time.Sleep(hairpinProbeTimeout + 150*time.Millisecond)
+	if e, ok := cache.get(key, time.Now()); ok {
+		t.Fatalf("silent-primary cone resurrected expired cache entry: %+v", e)
+	}
+}
+
+func TestNatCandidateSilentPrimaryConsensus(t *testing.T) {
+	a := netip.MustParseAddrPort("203.0.113.5:50000")
+	b := netip.MustParseAddrPort("203.0.113.5:50001")
+	far := netip.MustParseAddrPort("198.51.100.9:50000")
+
+	// Silent leg 0 + disagreeing leg 1 + agreeing legs 2 & 3 -> picks consensus a.
+	cone := stun.NATResult{
+		Class:   stun.NATCone,
+		Mapped2: far,
+		Legs: []stun.LegOutcome{
+			{Server: "l0", Err: stun.ErrNoResponse},
+			{Server: "l1", Mapped: far},
+			{Server: "l2", Mapped: a},
+			{Server: "l3", Mapped: a},
+		},
+	}
+	got := natCandidate(cone)
+	if got == nil || got.Host != "203.0.113.5" || got.Port != 50000 {
+		t.Fatalf("natCandidate(silent-primary cone) = %+v, want 203.0.113.5:50000", got)
+	}
+
+	// Non-cone classes with silent leg 0 must still return nil.
+	for _, tc := range []stun.NATResult{
+		{Class: stun.NATUnknown, Mapped2: a, Legs: []stun.LegOutcome{{Err: stun.ErrNoResponse}, {Mapped: a}}},
+		{Class: stun.NATSplitExit, Mapped2: a, Legs: []stun.LegOutcome{{Err: stun.ErrNoResponse}, {Mapped: a}, {Mapped: far}}},
+		{Class: stun.NATSymmetric, Mapped2: a, Legs: []stun.LegOutcome{{Err: stun.ErrNoResponse}, {Mapped: a}, {Mapped: b}}},
+	} {
+		if c := natCandidate(tc); c != nil {
+			t.Errorf("natCandidate(%q with silent primary) = %+v, want nil", tc.Class, c)
+		}
 	}
 }
 

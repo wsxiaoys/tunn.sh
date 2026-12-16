@@ -148,17 +148,19 @@ func (c *natCache) putEntry(key string, e natCacheEntry) {
 	})
 }
 
-// markNoHairpin sets NoHairpin=true on key's existing valid cache entry without
-// overwriting its NAT Class. If no valid entry exists for key, it is a no-op.
+// markNoHairpin sets NoHairpin=true on key's existing unexpired valid cache
+// entry without overwriting its NAT Class. If no unexpired valid entry exists
+// for key, it is a no-op (never resurrecting an expired entry).
 func (c *natCache) markNoHairpin(key string) {
 	withCacheLock(c.path, func() {
 		f := c.load()
 		e, ok := f.Entries[key]
-		if !ok || !validNatCacheClass(e.Class) {
+		n := time.Now().UnixNano()
+		if !ok || !validNatCacheClass(e.Class) || e.UpdatedAt > n || n-e.UpdatedAt >= int64(natCacheTTL) {
 			return
 		}
 		e.NoHairpin = true
-		e.UpdatedAt = time.Now().UnixNano()
+		e.UpdatedAt = n
 		f.Entries[key] = e
 		c.writeLocked(f)
 	})

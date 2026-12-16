@@ -679,6 +679,59 @@ type NATResult struct {
 	Legs    []LegOutcome // one per configured IPv4 leg, leg order; omitted from any JSON
 }
 
+// EffectiveLeg returns the index into r.Legs of the leg providing the usable
+// IPv4 server-reflexive mapping for r, or -1 when there is none:
+//   - 0 when leg 0 answered (r.Mapped is valid and r.Legs[0] answered);
+//   - otherwise, when r.Class == NATCone, the index of the first answering leg
+//     in r.Legs whose unmapped (ip, port) matches the consensus mapping agreed
+//     on by at least two answering legs (using the same ordering as
+//     classifyLegs);
+//   - otherwise -1 (no substitution for NATUnknown, NATSplitExit, NATSymmetric,
+//     or failure classes when leg 0 did not answer).
+func (r NATResult) EffectiveLeg() int {
+	if r.Mapped.IsValid() {
+		if len(r.Legs) > 0 && r.Legs[0].Err == nil && r.Legs[0].Mapped.IsValid() {
+			return 0
+		}
+		return -1
+	}
+	if r.Class != NATCone || len(r.Legs) < 2 {
+		return -1
+	}
+	counts := make(map[netip.AddrPort]int, len(r.Legs))
+	firstIdx := make(map[netip.AddrPort]int, len(r.Legs))
+	for i, o := range r.Legs {
+		if o.Err != nil || !o.Mapped.IsValid() {
+			continue
+		}
+		u := unmapAP(o.Mapped)
+		if counts[u] == 0 {
+			firstIdx[u] = i
+		}
+		counts[u]++
+		if counts[u] >= 2 {
+			return firstIdx[u]
+		}
+	}
+	return -1
+}
+
+// EffectiveMapped returns the usable IPv4 server-reflexive mapping for r:
+//   - r.Mapped when leg 0 answered;
+//   - otherwise, when r.Class == NATCone, the consensus (ip, port) mapping
+//     agreed on by at least two answering legs in r.Legs (via EffectiveLeg);
+//   - otherwise an invalid AddrPort (no substitution for NATUnknown,
+//     NATSplitExit, NATSymmetric, or failure classes when leg 0 did not answer).
+func (r NATResult) EffectiveMapped() netip.AddrPort {
+	if r.Mapped.IsValid() {
+		return r.Mapped
+	}
+	if idx := r.EffectiveLeg(); idx >= 0 && idx < len(r.Legs) {
+		return r.Legs[idx].Mapped
+	}
+	return netip.AddrPort{}
+}
+
 func unmapAP(ap netip.AddrPort) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }

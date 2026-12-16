@@ -903,17 +903,20 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 		return nil, nil, false
 	}
 	if cache != nil && res.V4.Class != "" {
-		// A cone with an invalid mapping is not a usable verdict: the mapping it was
-		// inferred from belongs to a secondary leg, not the primary, so caching
-		// "cone => probe the primary only" would lock every later dial onto a silent
-		// primary and it would never regain an srflx. Every other class caches as before.
-		if srflx != nil || res.V4.Class != stun.NATCone {
+		// A cone without a valid primary mapping was inferred from secondary legs,
+		// not the primary, so caching "cone => probe the primary only" would lock
+		// every later dial onto a silent primary and lose the srflx. Every other
+		// class caches as before.
+		canCache := res.V4.Mapped.IsValid() || res.V4.Class != stun.NATCone
+		if canCache {
 			cacheClass(cache, key, res.V4.Class, hit, cached)
 		}
 		// On a fresh (non-hairpin) IPv4 srflx mapping, asynchronously test
 		// whether the NAT supports hairpinning. Best-effort and never blocks
 		// the dial; a non-reply records NoHairpin for subsequent dials.
-		if srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || !cached.NoHairpin) {
+		// Gate on canCache so a silent-primary cone neither sends a wasted
+		// probe nor risks touching a stale cache entry.
+		if canCache && srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || !cached.NoHairpin) {
 			probeCtx := r.udpContext()
 			if probeCtx == nil {
 				probeCtx = ctx

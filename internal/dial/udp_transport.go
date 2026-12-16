@@ -748,17 +748,18 @@ func v6Candidate(mapped netip.AddrPort) *proto.Candidate {
 }
 
 // natCandidate turns a NAT verdict into the srflx candidate the caller offers
-// the node, or nil when no usable mapping was learned (a blocked/silent
-// primary, or a symmetric NAT without a second same-host mapping to form a
-// port-stride pair).
+// the node, or nil when no usable mapping was learned (no effective mapping,
+// or a symmetric NAT without a second same-host mapping to form a port-stride
+// pair).
 func natCandidate(res stun.NATResult) *proto.Candidate {
-	if !res.Mapped.IsValid() {
+	mapped := res.EffectiveMapped()
+	if !mapped.IsValid() {
 		return nil
 	}
 	if res.Class == stun.NATSymmetric && !symmetricStridePair(res) {
 		return nil
 	}
-	return &proto.Candidate{Type: "srflx", Host: res.Mapped.Addr().Unmap().String(), Port: int(res.Mapped.Port())}
+	return &proto.Candidate{Type: "srflx", Host: mapped.Addr().Unmap().String(), Port: int(mapped.Port())}
 }
 
 // natAltCandidate returns the secondary dual-STUN mapping for a symmetric NAT

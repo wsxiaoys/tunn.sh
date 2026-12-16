@@ -435,7 +435,8 @@ func (d *directLink) refreshStunLocked(ctx context.Context, initial bool, gen ui
 		return
 	}
 
-	newSrflx := srflxCandidate(res.V4.Mapped, res.V4.Class == stun.NATSymmetric)
+	mappedV4 := res.V4.EffectiveMapped()
+	newSrflx := srflxCandidate(mappedV4, res.V4.Class == stun.NATSymmetric)
 	newSrflx6 := srflxCandidate(res.V6, false)
 
 	d.mu.Lock()
@@ -458,13 +459,15 @@ func (d *directLink) refreshStunLocked(ctx context.Context, initial bool, gen ui
 	}
 	d.mu.Unlock()
 
-	if len(v4Legs) > 0 && v4Legs[0].Addr != nil {
+	if idx := res.V4.EffectiveLeg(); idx >= 0 && idx < len(v4Legs) && v4Legs[idx].Addr != nil {
+		d.stunPrimaryV4 = v4Legs[idx].Addr
+	} else if len(v4Legs) > 0 && v4Legs[0].Addr != nil {
 		d.stunPrimaryV4 = v4Legs[0].Addr
 	} else {
 		d.stunPrimaryV4 = nil
 	}
 	d.stunPrimaryV6 = v6s
-	d.stunLastV4Mapped = res.V4.Mapped
+	d.stunLastV4Mapped = mappedV4
 	d.stunLastV6Mapped = res.V6
 	d.stunKeepaliveFails = 0
 

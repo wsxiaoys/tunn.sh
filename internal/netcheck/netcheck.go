@@ -190,16 +190,22 @@ func classify(ctx context.Context, pc net.PacketConn, primary string, secondarie
 		return
 	}
 	r.NAT = res.V4.Class
-	r.STUNRTTMs = res.V4.RTT.Milliseconds()
-	if res.V4.RTT == 0 && res.V6RTT > 0 {
+	v4RTT := res.V4.RTT
+	if v4RTT == 0 {
+		if idx := res.V4.EffectiveLeg(); idx >= 0 && idx < len(res.V4.Legs) {
+			v4RTT = res.V4.Legs[idx].RTT
+		}
+	}
+	r.STUNRTTMs = v4RTT.Milliseconds()
+	if v4RTT == 0 && res.V6RTT > 0 {
 		r.STUNRTTMs = res.V6RTT.Milliseconds()
 	}
-	if res.V4.Mapped.IsValid() {
-		r.External = res.V4.Mapped.String()
-		if ip := res.V4.Mapped.Addr(); ip.IsPrivate() || ip.IsLoopback() {
+	if mapped := res.V4.EffectiveMapped(); mapped.IsValid() {
+		r.External = mapped.String()
+		if ip := mapped.Addr(); ip.IsPrivate() || ip.IsLoopback() {
 			r.Notes = append(r.Notes, "mapped address is not globally routable: "+r.External)
 		}
-		r.Hairpin = probeHairpin(ctx, pc, res.V4.Mapped)
+		r.Hairpin = probeHairpin(ctx, pc, mapped)
 	}
 	if res.V4.Class == stun.NATSplitExit && res.V4.Mapped.IsValid() && res.V4.Mapped2.IsValid() && res.V4.Mapped2 != res.V4.Mapped {
 		r.ExternalAlt = res.V4.Mapped2.String()
