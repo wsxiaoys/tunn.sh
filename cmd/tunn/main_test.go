@@ -733,6 +733,26 @@ func TestDaemonAliasDispatch(t *testing.T) {
 	if !strings.Contains(errb.String(), "usage: "+usageDaemonInternal) {
 		t.Errorf("run(_daemon -h) stderr = %q, want %q", errb.String(), "usage: "+usageDaemonInternal)
 	}
+
+	// `--exit` was removed (StreamRelay / peer-relay determines exit capability):
+	// passing it to `_daemon` or `connect` must fail flag parsing with a non-zero exit code.
+	for _, verb := range []string{"_daemon", "connect"} {
+		t.Run(verb+"_rejects_unknown_exit_flag", func(t *testing.T) {
+			called := false
+			runNode = func(_ context.Context, _ node.Config) error {
+				called = true
+				return nil
+			}
+			var out, errb strings.Builder
+			code := run([]string{verb, "--exit", "false"}, &out, &errb)
+			if code == 0 {
+				t.Fatalf("run(%q --exit false) exit = 0, want non-zero (unknown flag)", verb)
+			}
+			if called {
+				t.Fatalf("run(%q --exit false) invoked runNode despite unknown flag", verb)
+			}
+		})
+	}
 }
 
 // runDial must not double-prefix a message the server already stamped with

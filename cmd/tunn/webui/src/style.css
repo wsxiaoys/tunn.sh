@@ -1032,6 +1032,56 @@ button:focus-visible {
   border-color: var(--accent-border);
 }
 
+/* Exit node selector & status */
+.exit-select-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.select-input {
+  width: 100%;
+  max-width: 24rem;
+  padding: 0.34rem 0.65rem;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.4;
+  transition: border-color 140ms ease;
+}
+
+.select-input:focus {
+  outline: none;
+  border-color: var(--accent-border);
+}
+
+.select-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.exit-status-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.exit-status-detail {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 @media (max-width: 560px) {
   .topbar-inner {
     padding: 0.65rem 1rem;

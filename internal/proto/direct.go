@@ -29,6 +29,13 @@ const DirectFlagDiag = 1 << 1
 // in one RTT (or 0-RTT on resumption) with no stream preface.
 const DirectALPN3 = "tunn-direct/3"
 
+// DirectALPNExit is the dedicated QUIC ALPN for the network exit protocol.
+// It reuses EncodeDirectSNI one-time punch tokens and host_ed25519 TLS pinning,
+// runs on an isolated TLS config with SessionTicketsDisabled (never 0-RTT or
+// ticket-only resumption), and authenticates callers with SSH-key signatures
+// on Stream 0 before forwarding outbound public traffic.
+const DirectALPNExit = "tunn-exit/1"
+
 // MaxDirectSNIToken bounds the token EncodeDirectSNI can carry. The token is
 // hex-encoded (two characters per byte) and split across as many DNS labels as
 // needed, each up to 63 characters, so a token fits as long as the whole

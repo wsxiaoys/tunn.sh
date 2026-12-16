@@ -21,3 +21,8 @@
 /web/app/node_modules/
 /web/app/.wrangler/
 
+# local `tunn up` web UI build + deps
+/cmd/tunn/webui/node_modules/
+/cmd/tunn/webui/dist/*
+!/cmd/tunn/webui/dist/.gitkeep
+

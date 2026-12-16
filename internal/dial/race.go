@@ -271,14 +271,36 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	} else {
 		defer unwatchPunch()
 		if punchCh != nil && tlsx != nil {
-			go r.watchPrflx(raceCtx, nil, punchCh, nil, launched, true, nil, func(ap netip.AddrPort, cand proto.Candidate, kind string) bool {
+			dialPrflx := func(ap netip.AddrPort, cand proto.Candidate, kind string) bool {
 				if run.chosen.Load() != nil {
 					return false
 				}
 				r.dbg("prflx punch from %s -> dialing (%s)", ap, kind)
 				r.launchProbeOpts(raceCtx, cand, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
 				return true
-			})
+			}
+			// Drain any prflx PunchPings already buffered during learnNoEarly
+			// synchronously BEFORE starting the escalation goroutine, so their
+			// cnt.launch() is recorded before cnt.relayStarted() can close cnt.done.
+			drained := 0
+			for drained < maxDynamicPrflxProbes {
+				select {
+				case from := <-punchCh:
+					ap, ok := validPrflxAddr(from)
+					if !ok || !launched.mark(ap) {
+						continue
+					}
+					cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+					if !dialPrflx(ap, cand, directKindFor(cand)) {
+						drained = maxDynamicPrflxProbes
+						break
+					}
+					drained++
+				default:
+					drained = maxDynamicPrflxProbes
+				}
+			}
+			go r.watchPrflx(raceCtx, nil, punchCh, nil, launched, true, nil, dialPrflx)
 		}
 	}
 
@@ -299,7 +321,11 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			// instead of holding it behind wanWindow. Otherwise a slow-but-
 			// reachable direct-wan leg wins inside wanWindow, is rejected by
 			// acceptUpgrade, and starves a fast peer relay indefinitely.
-			go r.peerRelayStage(raceCtx, prCh, ch, cnt, run)
+			cnt.launch()
+			go func() {
+				defer cnt.finish()
+				r.peerRelayStage(raceCtx, prCh, ch, cnt, run)
+			}()
 		}
 	}
 
@@ -352,6 +378,8 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		}
 		if opts.allowRelay {
 			r.startRelay(raceCtx, ch, cnt, run)
+		} else {
+			cnt.relayStarted()
 		}
 	}()
 
@@ -604,7 +632,7 @@ func (run *raceRun) abortLosers(chosen *winner) {
 			_ = c.CloseWithError(0, "")
 		}
 		if w := a.w.Load(); w != nil {
-			_ = w.rw.Close()
+			w.close()
 		}
 	}
 }

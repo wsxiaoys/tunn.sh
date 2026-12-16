@@ -83,6 +83,9 @@ type Handler struct {
 	rewriteMu    sync.RWMutex
 	rewriteRules map[string]bool
 
+	pacMu       sync.RWMutex
+	exitPACAddr string
+
 	recentMu sync.Mutex
 	recent   []RecentOrigin
 
@@ -142,6 +145,40 @@ func (h *Handler) SetEnabled(enabled bool) {
 
 // Enabled reports whether *.tunn forwarding is currently enabled.
 func (h *Handler) Enabled() bool { return h.enabled.Load() }
+
+// SetExitPAC configures the loopback exit proxy address advertised by
+// /proxy.pac when browser proxy forwarding is enabled. Passing an empty string
+// reverts /proxy.pac to the plain *.tunn-only script. Safe to call concurrently
+// with PAC requests.
+func (h *Handler) SetExitPAC(exitAddr string) {
+	h.pacMu.Lock()
+	h.exitPACAddr = strings.TrimSpace(exitAddr)
+	h.pacMu.Unlock()
+}
+
+// ExitPAC returns the currently configured exit proxy address for /proxy.pac
+// (empty when Exit PAC routing is inactive).
+func (h *Handler) ExitPAC() string {
+	h.pacMu.RLock()
+	addr := h.exitPACAddr
+	h.pacMu.RUnlock()
+	return addr
+}
+
+// DialNode dials a room node's loopback port through the handler's pooled SSH
+// backends. It operates independently of h.Enabled() and bypasses the HTTP
+// proxy surface, allowing the unified Mixed proxy (:22880) to route *.tunn
+// traffic without importing internal/webproxy into internal/exit.
+func (h *Handler) DialNode(ctx context.Context, node string, port int) (net.Conn, error) {
+	node = strings.ToLower(strings.TrimSpace(node))
+	if !naming.ValidName(node) {
+		return nil, fmt.Errorf("webproxy: invalid node name %q", node)
+	}
+	if port <= 0 || port > 65535 {
+		return nil, fmt.Errorf("webproxy: invalid port %d", port)
+	}
+	return h.pool.dial(ctx, node, port)
+}
 
 // Close terminates every pooled ssh child. It owns no listener.
 func (h *Handler) Close() error {
@@ -262,14 +299,13 @@ func (h *Handler) handlePAC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// String matching only: never dnsResolve(), which would force a DNS lookup
-	// for every URL the browser opens.
-	body := "function FindProxyForURL(url, host) {\n" +
-		"  if (shExpMatch(host, \"*" + naming.TargetSuffix + "\")) {\n" +
-		"    return \"PROXY " + h.addr + "\";\n" +
-		"  }\n" +
-		"  return \"DIRECT\";\n" +
-		"}\n"
+	// Hostname and literal-IP matching only: never isInNet() or dnsResolve().
+	exitAddr := h.ExitPAC()
+	body := BuildPAC(PACConfig{
+		WebAddr:    h.addr,
+		ExitAddr:   exitAddr,
+		ExitActive: h.Enabled() && exitAddr != "",
+	})
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

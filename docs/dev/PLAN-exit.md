@@ -33,9 +33,9 @@ Expose any QUIC-reachable (`StreamRelay`-capable) room node as a zero-root, zero
   - QUIC Datagram outbound UDP (Full-Cone NAT per `SessionID`, dynamic `DatagramTooLargeError` MTU adaptation with floor guard, application-layer fragmentation with bounded all-or-nothing reassembly, public unicast IPs only).
 - **Control plane (`internal/server/info.go`, `internal/dial`, `internal/node`, `cmd/tunn`)**:
   - Add minimal additive `Relay bool` field to `infoNode` (`internal/server/info.go`) so clients can see `StreamRelay`-capable exit candidates in `/info` without probing every node.
-  - Node-local opt-out flag `--exit=false` (default enabled, wired through `connect`, `_daemon`, `daemonArgs`, `persistCommand`, and `TUNN_EXIT`, matching `--peer-relay`).
+  - A node serves exit iff it advertises `StreamRelay` (peer-relay enabled; `--peer-relay=false` / `TUNN_PEER_RELAY=0` is the only opt-out — no separate exit flag).
   - `DialExitQUIC` in `internal/dial` (`direct` / `direct-wan` / `peer-relay` only; never central TCP `relay`; never `internal/resume`; bypasses `DirectALPN3` early-race/ticket paths; returns an owned `*ExitConn` whose `Close()` cleanly retires `tr`/`relayTr`/`genevePC`/`pc`).
-  - Desktop control built into `tunn up` web panel (no new top-level `tunn exit` CLI subcommand; `ExitPort` persisted in `prefs.json`, `--exit-port` override).
+  - Desktop control built into `tunn up` web panel (no new top-level `tunn exit` CLI subcommand; exit proxy always listens on `panelPort + 1` — `22880` for default `--port 22879`, never stored as a separate preference).
 - **Data plane (`internal/exit`, `internal/node/quic.go`, `internal/dial/quic.go`, `cmd/tunn/up*`)**:
   - Dedicated loopback-only unified Mixed (SOCKS5 TCP+UDP + HTTP/1.1 keep-alive) proxy in `internal/exit` on `127.0.0.1:22880` (no auth on loopback, no non-loopback bind, leaving mobile `internal/socks.Server` untouched):
     - `*.tunn:<port>` → routes to the target room node's loopback;
@@ -66,10 +66,8 @@ Expose any QUIC-reachable (`StreamRelay`-capable) room node as a zero-root, zero
 #### Stream 0 — Control & Authentication (Client Writes First)
 Preserves `docs/security-model.md` (inner cryptographic auth + immediate revocation) without routing through `sshd`, while respecting `quic-go`'s lazy `OpenStreamSync` and `handleQUIC`'s `AcceptStream`-before-token-consume invariant:
 1. **Caller writes first**: Caller opens Stream 0 and immediately writes `[ver=1 (1B)][flags=0 (1B)]` so a `STREAM` frame goes on the wire and wakes `conn.AcceptStream(sctx)` on the Node.
-2. Node validates/consumes the punch token, keeps `unauthSlot` held (bounded by `prefaceTimeout`), and checks `--exit`:
-   - If `--exit=false`: Node writes `[ver=1 (1B)][status=ErrExitDisabled (1B)]` and closes cleanly.
-   - Otherwise: Node writes `[ver=1 (1B)][status=OK (1B)][nonce (32B)]`.
-3. Caller signs `"tunn-exit/1" || nodeHostPub || nonce` via its `SignerSource` and sends a bounded list of proofs (up to 16 `[pubKeyLen (2B)][pubKey][sigLen (2B)][sig]` entries for multi-key `ssh-agent` / `~/.ssh/` setups, avoiding burning one-time punch tokens on non-matching keys).
+2. Node validates/consumes the punch token, keeps `unauthSlot` held (bounded by `prefaceTimeout`), and writes `[ver=1 (1B)][status=OK (1B)][nonce (32B)]`. (A non-`StreamRelay` node refuses the `tunn-exit/1` ALPN during the TLS handshake before Stream 0 is ever opened.)
+3. Caller signs `"tunn-exit/1" || nodeHostPub || nonce` via its `SignerSource` and sends a count-prefixed bounded list of proofs: `[count (1B)]` (1..16) followed by `count` `[pubKeyLen (2B)][pubKey][sigLen (2B)][sig]` entries for multi-key `ssh-agent` / `~/.ssh/` setups, avoiding burning one-time punch tokens on non-matching keys.
 4. Node checks each `pubKey` against `s.keys` and validates `sig` (supporting all SSH key types); on the first match it registers `(fingerprint → *quic.Conn)` **under the same `s.mu` lock re-checking `s.fps[fp]`** (eliminating `setKeys` revocation TOCTOU, matching `sshd.go:trackConn`):
    - On failure: replies `[status=ErrAuth (1B)]` and closes (releasing `unauthSlot`).
    - On success: releases `unauthSlot`, replies `[status=OK (1B)]`, and starts accepting outbound streams + datagrams.
@@ -119,11 +117,11 @@ Symmetric framing in both directions (TUIC v5 compact binary addressing + Hyster
 - **Desktop signer source (`cmd/tunn` → `internal/exit.SignerSource`)**:
   - `internal/exit` accepts `SignerSource func(ctx) ([]ssh.Signer, func(), error)` and a dial callback (zero `os/exec` and zero `internal/dial` imports inside `internal/exit`, keeping `TestLibtunnDeps` and `internal/node` dependency-clean).
   - Desktop `cmd/tunn` parses `ssh -G <relay>` for `IdentityAgent` (`none`, `SSH_AUTH_SOCK`, `~`, env vars, Windows named pipe `\\.\pipe\openssh-ssh-agent` via `os.OpenFile` in `_windows.go`) and all existing `IdentityFile` paths, signs via agent first then unencrypted files, and closes the agent socket immediately after Stream 0 auth (zero FD leak in long-running `tunn _up`).
-- **Node revocation & flag plumbing (`internal/node`, `cmd/tunn`)**:
+- **Node revocation & `StreamRelay` gating (`internal/node`)**:
   - `setKeys` revokes removed `fp`s via `exitRegistry.CloseByOwner(revokedFP)` alongside `s.revokeResume(prevFps, fps)`; `exitRegistry` registers under `s.mu.Lock()` re-checking `s.fps[fp]` (matching `sshd.go:trackConn`) and holds `unauthSlot` (with `d.prefaceTimeout` on Stream 0) until Stream 0 SSH auth succeeds.
-  - `--exit=false` wired through `connect`, `_daemon`, `daemonArgs`, `persistCommand`, and `env.Bool("TUNN_EXIT", true)` in `internal/node` (matching `--peer-relay` / `TUNN_MDNS`).
+  - A node serves exit iff it advertises `StreamRelay` (peer-relay enabled; `--peer-relay=false` / `TUNN_PEER_RELAY=0` opts out of both peer-relay and exit, and non-`StreamRelay` nodes refuse the `tunn-exit/1` ALPN at the TLS handshake).
 - **Desktop UX (`cmd/tunn/up*`, `internal/webproxy`, `internal/prefs`)**:
-  - Built into `tunn up` (no new top-level `tunn exit` CLI subcommand); `prefs.Default()` keeps `ExitPort: 0` (resolved via `EffectiveExitPort()` -> `22880`, preserving `connect_prefs_test.go`), with runtime `{Port, ExitPort}` in `up.json`.
+  - Built into `tunn up` (no new top-level `tunn exit` CLI subcommand); exit proxy always listens on `panelPort + 1` (`22880` for default `--port 22879`), with only `{Port}` persisted in `up.json` and nothing in `prefs.json`.
   - `tunn _up` fetches/caches the room node list via `ssh <relay> info --json` (`name`, `online`, `hostKey`, `relay`, `nat`) for the Exit selector.
   - Selecting an exit node immediately runs `DialExitQUIC` to verify reachability and display status (`direct` / `direct-wan` / `peer-relay` / `idle` / `UDP blocked`); the connection is reused while active, reaped after 15m idle (matching `webproxy.IdleTimeout`), and re-dialed lazily on subsequent traffic.
   - **PAC routing without DNS leaks or reload conflicts**: `/proxy.pac` uses only hostname/literal-IP matching (never `isInNet()` or `dnsResolve()`), returning `DIRECT` for plain hostnames (`!host.includes('.') && !host.includes(':')`), `localhost`/`*.localhost`, `*.local`, and loopback/RFC1918/link-local (`fe80::/10`)/CGNAT/ULA literals (including bracketed IPv6 `[::1]`). When Exit is active and browser proxy is enabled, `/proxy.pac` routes `*.tunn` → `PROXY 127.0.0.1:22879` (preserving Host-header rewrite) and public hosts → `PROXY 127.0.0.1:22880`; toggling Exit updates `rt.pacURL()` (`?v=N`) via `RestorePAC` + `ApplyPAC` under `rt.webMu` (checking `<-rt.shutdownCh`, and restoring plain `/proxy.pac` when off).
@@ -160,13 +158,13 @@ Symmetric framing in both directions (TUIC v5 compact binary addressing + Hyster
   - Stream 0 client-first hello + SSH-key challenge-response auth + revocation registry (with lock-guarded TOCTOU check) + `CtrlCloseUDP` / `CtrlNotice`.
   - Stream 1..N outbound TCP forwarding + `netiface.IsPublic` egress guard (DNS-rebinding safe).
   - QUIC Datagram outbound UDP (Full-Cone NAT per `SessionID`, `1140`/`1080` initial max + `DatagramTooLargeError` adaptive fragmentation with floor guard, bounded all-or-nothing reassembler, 60s idle / `CtrlCloseUDP` cleanup, `netiface.IsPublic` guard).
-- Wire into `internal/node` (`quic.go`, `direct_quic.go` `exitTLS` + `handleQUIC`, `setKeys` revocation, `--exit=false` flag) and `internal/dial` (`DialExitQUIC` returning owned `*ExitConn`).
-- Add unit + e2e tests covering `direct`, `direct-wan`, `peer-relay`, TCP + fragmented UDP, `setKeys` revocation, `--exit=false`, `netiface.IsPublic` blocking, and rejection of central TCP fallback.
+- Wire into `internal/node` (`quic.go`, `direct_quic.go` `exitTLS` + `handleQUIC`, `setKeys` revocation, `StreamRelay` / `!cfg.NoRelay` gating with TLS ALPN refusal when peer-relay is disabled) and `internal/dial` (`DialExitQUIC` returning owned `*ExitConn`).
+- Add unit + e2e tests covering `direct`, `direct-wan`, `peer-relay`, TCP + fragmented UDP, `setKeys` revocation, ALPN refusal when `--peer-relay=false`, `netiface.IsPublic` blocking, and rejection of central TCP fallback.
 
 ### PR 2 — Desktop Unified Mixed Proxy (`22880`) + `tunn up` Panel & `proxy.pac`
 - Implement the loopback-only unified Mixed proxy (HTTP/1.1 keep-alive + SOCKS5 TCP + SOCKS5 `UDP ASSOCIATE`, routing `*.tunn` loopback + public Exit) in `internal/exit` (leaving mobile `internal/socks.Server` untouched).
 - Implement desktop `SignerSource` in `cmd/tunn` (`ssh -G` `IdentityAgent` + existing `IdentityFile`s, closing agent unix socket after each handshake).
-- Wire room node discovery, `exit.Client` (immediate connect-on-select + 15m idle reap + lazy reconnect), `prefs.ExitPort` (`22880`), `tunn up` web panel Exit controls, and leak-free `/proxy.pac` routing.
+- Wire room node discovery, `exit.Client` (immediate connect-on-select + 15m idle reap + lazy reconnect), derived `panelPort + 1` (`22880`) exit listener, `tunn up` web panel Exit controls, and leak-free `/proxy.pac` routing.
 - Verify with browser, `curl --proxy socks5h://127.0.0.1:22880`, UDP test, `*.tunn` access through `22880`, and Karing / Clash upstream.
 
 ---
@@ -182,7 +180,7 @@ None — all MVP design decisions are resolved and code-audited below.
 - **QUIC-only, fail-closed**: Exit traffic never traverses the central TCP edge relay (`tunn.sh`).
 - **No `internal/resume` on Exit**: Exit runs directly on QUIC Streams and Datagrams; reconnects establish a fresh `*ExitConn`.
 - **Dedicated ALPN (`tunn-exit/1`) & isolated `exitTLS`**: Clean break (no backward-compat shims), `SessionTicketsDisabled: true`, and client-writes-first Stream 0 hello to avoid `OpenStreamSync` / `AcceptStream` deadlock.
-- **Minimal `/info` addition (`Relay bool`)**: Exposes `StreamRelay`-capable nodes cleanly to `tunn up` without probing; nodes opt out locally via `--exit=false`.
+- **Minimal `/info` addition (`Relay bool`)**: Exposes `StreamRelay`-capable nodes cleanly to `tunn up` without probing; a node serves exit iff it advertises `StreamRelay` (`--peer-relay=false` opts out of both).
 - **Unified loopback-only proxy on `127.0.0.1:22880`**: Built into `tunn up` (no `tunn exit` CLI subcommand), separate from `:22879` (panel/API/PAC) and mobile `internal/socks.Server`. Handles both `*.tunn` loopback and public Exit on one Mixed (SOCKS5 TCP+UDP + HTTP/1.1) port with no auth on loopback.
 - **Lifecycle & `proxy.pac`**: Connect immediately on exit selection to verify QUIC reachability, reap after 15m idle, and re-dial lazily on new traffic. Automatically updates `/proxy.pac` (no `isInNet`/`dnsResolve`) when browser proxy is enabled.
 - **Strict public-only egress (no private-network jump in MVP)**: Node validates resolved IPs with `netiface.IsPublic` before dialing TCP or sending UDP.

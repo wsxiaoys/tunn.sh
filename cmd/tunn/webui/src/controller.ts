@@ -1,0 +1,239 @@
+import { useCallback, useEffect, useReducer, useRef } from "react";
+import {
+  ApiHttpError,
+  fetchExit,
+  fetchRewritePrompt,
+  fetchStatus,
+  openLogs,
+  postExit,
+  postRewrite,
+  postWeb,
+  type ExitUpdateReq,
+  type RewriteReq,
+} from "./api";
+import { initialState, reducer, type AppState } from "./store";
+import {
+  STATUS_POLL_MS,
+  clearPromptQueryParam,
+  errorMessage,
+  isSafeTunnHTTPURL,
+} from "./utils";
+
+export interface PanelController {
+  state: AppState;
+  refreshAll: () => void;
+  toggleWeb: () => Promise<void>;
+  updateRewrite: (payload: RewriteReq) => Promise<boolean>;
+  selectExitDraft: (node: string) => void;
+  toggleExit: () => Promise<void>;
+  changeExitNode: (node: string) => Promise<void>;
+  choosePrompt: (enabled: boolean) => Promise<void>;
+  dismissPrompt: () => void;
+  toggleAutoScroll: () => void;
+  clearLogs: () => void;
+}
+
+export function usePanelController(): PanelController {
+  const [state, dispatch] = useReducer(reducer, initialState);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const data = await fetchStatus();
+      dispatch({ type: "STATUS_LOADED", data });
+    } catch {
+      dispatch({ type: "STATUS_ERROR" });
+    }
+  }, []);
+
+  const loadExit = useCallback(async (force = false) => {
+    try {
+      const ex = await fetchExit(force);
+      dispatch({ type: "EXIT_FETCHED", data: ex });
+    } catch {
+      // Ignore transient poll errors; status indicator covers disconnects.
+    }
+  }, []);
+
+  const refreshAll = useCallback(() => {
+    void loadStatus();
+    void loadExit(true);
+  }, [loadStatus, loadExit]);
+
+  const toggleWeb = useCallback(async () => {
+    const cur = stateRef.current;
+    if (cur.web.busy || !cur.status) return;
+    const nextEnabled = !Boolean(cur.status.device?.web_enabled);
+    dispatch({ type: "WEB_TOGGLE_START" });
+    try {
+      await postWeb(nextEnabled);
+      await loadStatus();
+      dispatch({ type: "WEB_TOGGLE_DONE" });
+    } catch (err) {
+      dispatch({
+        type: "WEB_TOGGLE_ERROR",
+        error: `Failed to toggle proxy: ${errorMessage(err)}`,
+      });
+    }
+  }, [loadStatus]);
+
+  const updateRewrite = useCallback(
+    async (payload: RewriteReq): Promise<boolean> => {
+      if (stateRef.current.rewrite.busy) return false;
+      dispatch({ type: "REWRITE_START" });
+      try {
+        await postRewrite(payload);
+        await loadStatus();
+        dispatch({ type: "REWRITE_DONE" });
+        return true;
+      } catch (err) {
+        dispatch({
+          type: "REWRITE_ERROR",
+          error: `Failed to update rewrite rule: ${errorMessage(err)}`,
+        });
+        return false;
+      }
+    },
+    [loadStatus],
+  );
+
+  const submitExit = useCallback(
+    async (payload: ExitUpdateReq) => {
+      if (stateRef.current.exit.busy) return;
+      dispatch({ type: "EXIT_POST_START" });
+      try {
+        const body = await postExit(payload);
+        dispatch({ type: "EXIT_POST_SUCCESS", data: body });
+      } catch (err) {
+        dispatch({
+          type: "EXIT_POST_ERROR",
+          error: `Failed to update exit proxy: ${errorMessage(err)}`,
+        });
+      } finally {
+        dispatch({ type: "EXIT_POST_FINALLY" });
+        await loadStatus();
+      }
+    },
+    [loadStatus],
+  );
+
+  const selectExitDraft = useCallback((node: string) => {
+    dispatch({ type: "EXIT_SELECT_DRAFT", node });
+  }, []);
+
+  const toggleExit = useCallback(async () => {
+    const cur = stateRef.current.exit;
+    const enabled = Boolean(cur.data?.enabled);
+    if (enabled) {
+      await submitExit({ enabled: false });
+    } else {
+      const node = cur.draftNode;
+      if (!node) return;
+      await submitExit({ enabled: true, node });
+    }
+  }, [submitExit]);
+
+  const changeExitNode = useCallback(
+    async (node: string) => {
+      dispatch({ type: "EXIT_SELECT_DRAFT", node });
+      const enabled = Boolean(stateRef.current.exit.data?.enabled);
+      if (enabled && node) {
+        await submitExit({ enabled: true, node });
+      }
+    },
+    [submitExit],
+  );
+
+  const choosePrompt = useCallback(
+    async (enabled: boolean) => {
+      const active = stateRef.current.prompt.active;
+      if (!active || stateRef.current.prompt.busy) return;
+      dispatch({ type: "PROMPT_CHOICE_START" });
+      try {
+        await postRewrite({ origin: active.origin, enabled });
+        const target = active.url;
+        clearPromptQueryParam();
+        if (isSafeTunnHTTPURL(target)) {
+          window.location.href = target;
+          return;
+        }
+        dispatch({ type: "PROMPT_DISMISS" });
+        await loadStatus();
+      } catch (err) {
+        dispatch({
+          type: "PROMPT_CHOICE_ERROR",
+          error: `Failed to save preference: ${errorMessage(err)}`,
+        });
+      }
+    },
+    [loadStatus],
+  );
+
+  const dismissPrompt = useCallback(() => {
+    dispatch({ type: "PROMPT_DISMISS" });
+    clearPromptQueryParam();
+  }, []);
+
+  const toggleAutoScroll = useCallback(() => {
+    dispatch({ type: "LOGS_TOGGLE_AUTOSCROLL" });
+  }, []);
+
+  const clearLogs = useCallback(() => {
+    dispatch({ type: "LOGS_CLEAR" });
+  }, []);
+
+  useEffect(() => {
+    // Load rewrite prompt if ?rewrite_prompt=<id> is present.
+    const params = new URLSearchParams(window.location.search);
+    const id = (params.get("rewrite_prompt") || "").trim();
+    if (id) {
+      void (async () => {
+        try {
+          const prompt = await fetchRewritePrompt(id);
+          if (!prompt || !prompt.origin || !isSafeTunnHTTPURL(prompt.url)) {
+            clearPromptQueryParam();
+            return;
+          }
+          dispatch({ type: "PROMPT_LOADED", prompt });
+        } catch (err) {
+          if (err instanceof ApiHttpError) {
+            clearPromptQueryParam();
+          }
+          // Ignore transient network errors.
+        }
+      })();
+    }
+
+    void loadStatus();
+    void loadExit(false);
+    const timer = window.setInterval(() => {
+      void loadStatus();
+    }, STATUS_POLL_MS);
+
+    const closeLogs = openLogs({
+      onOpen: () => dispatch({ type: "LOGS_OPEN" }),
+      onLine: (line) => dispatch({ type: "LOGS_LINE", line }),
+      onError: () => dispatch({ type: "LOGS_ERROR" }),
+    });
+
+    return () => {
+      window.clearInterval(timer);
+      closeLogs();
+    };
+  }, [loadStatus, loadExit]);
+
+  return {
+    state,
+    refreshAll,
+    toggleWeb,
+    updateRewrite,
+    selectExitDraft,
+    toggleExit,
+    changeExitNode,
+    choosePrompt,
+    dismissPrompt,
+    toggleAutoScroll,
+    clearLogs,
+  };
+}

@@ -24,6 +24,7 @@ func quicConfig() *quic.Config {
 		InitialConnectionReceiveWindow: netwin.QUICConnWindowInitial,
 		MaxConnectionReceiveWindow:     netwin.QUICConnWindowMax,
 		TokenStore:                     defaultTokenStore,
+		EnableDatagrams:                true,
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/time/rate"
 
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
@@ -127,11 +128,40 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	d.ticketMu.Lock()
 	d.ticketConf = v3
 	d.ticketMu.Unlock()
+	// Dedicated TLS config for DirectALPNExit ("tunn-exit/1"): isolated from
+	// v3 with SessionTicketsDisabled so 0-RTT tickets can never cross ALPNs or
+	// bypass Stream 0 SSH-key challenge-response auth.
+	exitTLS := &tls.Config{
+		Certificates:           []tls.Certificate{cert},
+		NextProtos:             []string{proto.DirectALPNExit},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{proto.DirectALPN3, proto.DirectALPNExit},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if offersProto(hello.SupportedProtos, proto.DirectALPNExit) {
+				if !d.exitEnabled {
+					return nil, errors.New("direct: unsupported ALPN")
+				}
+				// Exit connections require a valid punch token (or LAN token)
+				// in EncodeDirectSNI; ticket-only SNIs are never admitted.
+				if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok {
+					if d.tokens.valid(tok) {
+						return exitTLS, nil
+					}
+					var remote net.Addr
+					if hello.Conn != nil {
+						remote = hello.Conn.RemoteAddr()
+					}
+					if d.validLANToken(tok, remote) {
+						return exitTLS, nil
+					}
+				}
+				return nil, errors.New("direct: unknown or missing punch token in SNI")
+			}
 			if !offersProto(hello.SupportedProtos, proto.DirectALPN3) {
 				return nil, errors.New("direct: unsupported ALPN")
 			}
@@ -232,18 +262,18 @@ func offersProto(protos []string, want string) bool {
 // listeners until ctx is done.
 func (d *directLink) acceptQUIC(ctx context.Context) {
 	if d.relayLn != nil {
-		go d.acceptQUICListener(ctx, d.relayLn)
+		go d.acceptQUICListener(ctx, d.relayLn, "peer-relay")
 	}
-	d.acceptQUICListener(ctx, d.quicLn)
+	d.acceptQUICListener(ctx, d.quicLn, "direct")
 }
 
-func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListener) {
+func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListener, pathKind string) {
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
 			return
 		}
-		go d.handleQUIC(ctx, conn)
+		go d.handleQUIC(ctx, conn, pathKind)
 	}
 }
 
@@ -265,12 +295,16 @@ func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListe
 // candidates in parallel with the same token, so consuming before AcceptStream
 // would let a half-open or losing candidate burn the token and reject every
 // working candidate.
-func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
+func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind string) {
 	defer func() {
 		releaseUnauthSlot(conn.Context())
 		_ = conn.CloseWithError(0, "")
 	}()
 	state := conn.ConnectionState()
+	if state.TLS.NegotiatedProtocol == proto.DirectALPNExit {
+		d.handleExitQUIC(ctx, conn, state, pathKind)
+		return
+	}
 	tok, flags, ok := proto.ParseDirectSNI(state.TLS.ServerName)
 	ticketOnly := false
 	if !ok {
@@ -307,6 +341,21 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	// before serving the live session.
 	releaseUnauthSlot(conn.Context())
 	_ = stream.SetDeadline(time.Time{})
+
+	// DirectALPN3 connections carry at most one bidirectional stream; since the
+	// shared QUIC listener raises MaxIncomingStreams for exit connections,
+	// actively refuse any 2nd stream opened on a DirectALPN3 connection.
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	go func() {
+		extra, err := conn.AcceptStream(watchCtx)
+		if err == nil {
+			extra.CancelRead(1)
+			extra.CancelWrite(1)
+			_ = conn.CloseWithError(1, "direct: second stream not allowed")
+		}
+	}()
+
 	qc := &quicStreamConn{Stream: stream, conn: conn}
 	switch {
 	case flags&proto.DirectFlagDiag != 0:
@@ -324,6 +373,48 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	default:
 		d.srv.serveConn(qc)
 	}
+}
+
+// handleExitQUIC serves a DirectALPNExit ("tunn-exit/1") QUIC connection:
+// accepts ONLY Stream 0 (client-writes-first hello), validates and consumes the
+// punch token, keeps unauthSlot held until Stream 0 SSH-key authentication
+// succeeds, and only then accepts outbound TCP streams 1..N.
+func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string) {
+	if !d.exitEnabled {
+		return
+	}
+	tok, _, ok := proto.ParseDirectSNI(state.TLS.ServerName)
+	if !ok {
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
+	defer cancel()
+	stream0, err := conn.AcceptStream(sctx)
+	if err != nil {
+		d.acceptStreamErrs.Add(1)
+		return
+	}
+	if d.tokens.use(tok) {
+		d.signalPunch(tok)
+	} else if d.validLANToken(tok, conn.RemoteAddr()) {
+		d.signalPunch(tok)
+	} else {
+		_ = stream0.Close()
+		return
+	}
+	hostPub, _ := d.srv.hostPriv.Public().(ed25519.PublicKey)
+	srv := d.exitSrv
+	if srv == nil {
+		srv = &exit.Server{}
+	}
+	srv.ServeConn(ctx, conn, stream0, exit.ServeOptions{
+		PrefaceTimeout:  d.prefaceTimeout,
+		HostPub:         hostPub,
+		AuthAndRegister: d.srv.authExitConn,
+		Unregister:      d.srv.exitRegistry.Unregister,
+		OnAuthSuccess:   func() { releaseUnauthSlot(conn.Context()) },
+		PathKind:        pathKind,
+	})
 }
 
 // rotateTicketKey installs a fresh 32-byte TLS 1.3 session-ticket key on the

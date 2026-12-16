@@ -22,11 +22,12 @@ func installUpService(exe string, port int, relay string, log io.Writer) (path, 
 	if herr != nil || home == "" {
 		return "", "", fmt.Errorf("cannot resolve the home directory: %v", herr)
 	}
+	argv := []string{exe, "_up", "--port", strconv.Itoa(port), "--relay", relay}
 	spec := usersvc.Spec{
 		Description: "tunn up (local device runtime and browser proxy)",
 		UnitName:    upUnitName,
 		LaunchLabel: upLaunchLabel,
-		Argv:        []string{exe, "_up", "--port", strconv.Itoa(port), "--relay", relay},
+		Argv:        argv,
 		Env:         upServiceEnv(),
 		LogPath:     upLogPath(),
 	}

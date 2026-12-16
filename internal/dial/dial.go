@@ -453,6 +453,10 @@ type runner struct {
 	// resume engine: the caller then holds its stdio with a resume.Client and
 	// re-races on every transport drop.
 	resumeMode bool
+	// exitMode is set by DialExitQUIC: dials use DirectALPNExit with
+	// SessionTicketsDisabled, skip openDirectRung3, and return the raw
+	// *quic.Conn on winner.qconn without central relay or resume.
+	exitMode bool
 	// lastPeer is the most recently learned peer, kept so a resume reconnect can
 	// still try its known candidates when a re-punch fails (a transient relay
 	// outage, or the caller having been revoked) rather than retrying the relay
@@ -540,6 +544,9 @@ type winner struct {
 	kind      string
 	relayName string
 	rw        duplex
+	// qconn holds the raw QUIC connection when runner.exitMode is true (rw is
+	// nil in that case).
+	qconn *quic.Conn
 	// rtt is the candidate path's measured latency: the post-handshake direct
 	// preface round trip (WriteDirectHello → ReadDirectAck) on the already
 	// established QUIC connection, i.e. one end-to-end RTT. It deliberately
@@ -569,6 +576,19 @@ type winner struct {
 	// transport swap succeeds.
 	tempRetired   *retiredUDP
 	tempBindEpoch uint64
+}
+
+func (w *winner) close() {
+	if w == nil {
+		return
+	}
+	if w.rw != nil {
+		_ = w.rw.Close()
+		return
+	}
+	if w.qconn != nil {
+		_ = w.qconn.CloseWithError(0, "")
+	}
 }
 
 type attempt struct {

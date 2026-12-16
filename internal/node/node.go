@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
@@ -52,6 +53,10 @@ type Config struct {
 	// NoMDNS opts a node out of mDNS LAN peer advertising/discovery. Set by
 	// `tunn connect --mdns=false` / `tunn _daemon --mdns=false` / TUNN_MDNS=0.
 	NoMDNS bool
+
+	// ExitServer optionally injects a configured *exit.Server (nil uses default
+	// production settings). Used by tests; production leaves it nil.
+	ExitServer *exit.Server
 
 	// Room and NodeName optionally seed the node's room and name before the
 	// first relay welcome (overridden when welcome arrives; fallback: TUNN_ROOM
@@ -283,6 +288,10 @@ func Run(ctx context.Context, cfg Config) error {
 		direct.status = status
 		direct.subscribeNetmon = cfg.hooks.netmon()
 		direct.mdnsEnabled = !cfg.NoMDNS && env.Bool("TUNN_MDNS", true)
+		direct.exitEnabled = !cfg.NoRelay
+		if cfg.ExitServer != nil {
+			direct.exitSrv = cfg.ExitServer
+		}
 		if cfg.hooks != nil && len(cfg.hooks.mdnsTransports) > 0 {
 			direct.mdnsTransports = cfg.hooks.mdnsTransports
 		}

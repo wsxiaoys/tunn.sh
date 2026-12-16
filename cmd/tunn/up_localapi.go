@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
@@ -24,23 +26,56 @@ func (rt *upRuntime) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/web", rt.handleWeb)
 	mux.HandleFunc("/v1/web/rewrite", rt.handleWebRewrite)
 	mux.HandleFunc("/v1/web/rewrite-prompt", rt.handleWebRewritePrompt)
+	mux.HandleFunc("/v1/exit", rt.handleExit)
 	mux.HandleFunc("/v1/logs", rt.handleLogs)
 
-	sub, err := fs.Sub(uiFS, "ui")
+	sub, err := fs.Sub(uiFS, "webui/dist")
 	if err != nil {
 		panic(err)
 	}
+	mux.Handle("/", newWebUIHandler(sub))
+	return mux
+}
+
+const webUIPlaceholderHTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>tunn up</title></head>
+<body>
+<h1>tunn up web UI not built</h1>
+<p>This binary was built without the embedded web UI bundle. Run <code>make webui</code> (or <code>make build</code>) to build it.</p>
+</body>
+</html>
+`
+
+func hasWebUIBundle(sub fs.FS) bool {
+	f, err := sub.Open("index.html")
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+func newWebUIHandler(sub fs.FS) http.Handler {
+	hasBundle := hasWebUIBundle(sub)
 	fileSrv := http.FileServer(http.FS(sub))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
+		if !hasBundle {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, webUIPlaceholderHTML)
+			}
+			return
+		}
 		fileSrv.ServeHTTP(w, r)
 	})
-	return mux
 }
 
 // localSecurityMiddleware enforces:
@@ -134,12 +169,35 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	want := *req.Enabled
 	resp := webToggleResp{
 		Enabled: want,
-		PACURL:  rt.pacURL(),
+		PACURL:  rt.pacURLLocked(),
 	}
 
 	if want {
-		res, err := upApplyPAC(rt.pacURL(), upPACStatePath())
+		rt.exitMu.Lock()
+		exitActive := rt.exitEnabled
+		exitAddr := rt.exitAddr
+		rt.exitMu.Unlock()
+
+		prevVersion := rt.pacVersion
+		prevExitApplied := rt.pacExitApplied
+		if rt.proxy != nil {
+			if exitActive {
+				rt.proxy.SetExitPAC(exitAddr)
+			} else {
+				rt.proxy.SetExitPAC("")
+			}
+		}
+		if exitActive && !rt.pacExitApplied {
+			rt.pacVersion++
+			rt.pacExitApplied = true
+		}
+		pacURL := rt.pacURLLocked()
+		resp.PACURL = pacURL
+
+		res, err := upApplyPAC(pacURL, upPACStatePath())
 		if err != nil {
+			rt.pacVersion = prevVersion
+			rt.pacExitApplied = prevExitApplied
 			fmt.Fprintf(rt.logw, "tunn up: web on: system PAC error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -174,6 +232,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		rt.proxy.SetEnabled(false)
 		rt.webEnabled = false
+		rt.pacExitApplied = false
 		rt.pacResult = sysproxy.ApplyResult{}
 		if err := updateWebEnabledPref(false); err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
@@ -320,6 +379,138 @@ func (rt *upRuntime) handleWebRewritePrompt(w http.ResponseWriter, r *http.Reque
 	_ = json.NewEncoder(w).Encode(p)
 }
 
+type exitUpdateReq struct {
+	Enabled *bool   `json:"enabled,omitempty"`
+	Node    *string `json:"node,omitempty"`
+}
+
+func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		refresh := r.URL.Query().Get("refresh")
+		force := refresh == "1" || strings.EqualFold(refresh, "true")
+		rt.refreshExitNodes(r.Context(), force)
+		snap := rt.exitStatusSnapshot()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(snap)
+		return
+
+	case http.MethodPost:
+		var req exitUpdateReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		if req.Enabled == nil && req.Node == nil {
+			writeJSONError(w, http.StatusBadRequest, "expected \"enabled\" and/or \"node\"")
+			return
+		}
+
+		rt.exitOpMu.Lock()
+		defer rt.exitOpMu.Unlock()
+
+		select {
+		case <-rt.shutdownCh:
+			writeJSONError(w, http.StatusServiceUnavailable, "shutting down")
+			return
+		default:
+		}
+
+		// Disable / clear exit routing.
+		if (req.Enabled != nil && !*req.Enabled) || (req.Enabled == nil && req.Node != nil && strings.TrimSpace(*req.Node) == "") {
+			if rt.exitClient != nil {
+				rt.exitClient.Clear()
+			}
+			rt.exitMu.Lock()
+			rt.exitEnabled = false
+			rt.exitMu.Unlock()
+			rt.syncExitPAC(false)
+			fmt.Fprintf(rt.logw, "tunn up: exit disabled\n")
+
+			snap := rt.exitStatusSnapshot()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(snap)
+			return
+		}
+
+		// Enable or switch exit node. Ensure we have room nodes to validate
+		// relay capability and resolve HostKey.
+		nodes := rt.refreshExitNodes(r.Context(), false)
+
+		var targetName string
+		if req.Node != nil {
+			targetName = strings.TrimSpace(*req.Node)
+		}
+		if targetName == "" && rt.exitClient != nil {
+			targetName = rt.exitClient.SelectedNode().Name
+		}
+		var target exitNodeInfo
+		found := false
+		if targetName == "" {
+			target, found = defaultExitNode(nodes)
+			if !found {
+				writeJSONError(w, http.StatusBadRequest, "no relay-capable exit node available")
+				return
+			}
+		} else {
+			for _, n := range nodes {
+				if n.Name == targetName {
+					target = n
+					found = true
+					break
+				}
+			}
+			if !found {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown exit node %q", targetName))
+				return
+			}
+			if !target.Relay {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("exit node %q is not relay-capable", targetName))
+				return
+			}
+		}
+
+		rt.exitMu.Lock()
+		rt.exitEnabled = true
+		rt.exitMu.Unlock()
+
+		dialCtx, dialCancel := context.WithTimeout(r.Context(), exitSelectTimeout)
+		go func() {
+			select {
+			case <-rt.shutdownCh:
+				dialCancel()
+			case <-dialCtx.Done():
+			}
+		}()
+		st, err := rt.exitClient.Select(dialCtx, exit.ExitNode{
+			Name:    target.Name,
+			HostKey: target.HostKey,
+		})
+		dialCancel()
+		if err != nil {
+			fmt.Fprintf(rt.logw, "tunn up: exit select %s failed (status=%s): %v\n", target.Name, st, err)
+		} else {
+			fmt.Fprintf(rt.logw, "tunn up: exit selected %s (status=%s)\n", target.Name, st)
+		}
+		rt.syncExitPAC(true)
+
+		snap := rt.exitStatusSnapshot()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(snap)
+		return
+
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -399,8 +590,8 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		PanelURL: rt.panelURL(),
 		Relay:    rt.relay,
 		LogPath:  rt.logPath,
-		PAC:      rt.pacURL(),
 		PACState: "off",
+		Exit:     rt.exitStatusSnapshot(),
 	}
 	installed, mode, unitPath := detectInstalledUpService()
 	ds.Installed = installed
@@ -413,6 +604,7 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 
 	rt.webMu.Lock()
 	ds.WebEnabled = rt.webEnabled
+	ds.PAC = rt.pacURLLocked()
 	res := rt.pacResult
 	rt.webMu.Unlock()
 

@@ -178,6 +178,10 @@ type infoNode struct {
 	// caller can tell why WAN punching is unavailable. Omitted when the node
 	// reported none (an old node).
 	NAT string `json:"nat,omitempty"`
+	// Relay reports whether the online node advertises the StreamRelay
+	// capability (making it a peer-relay and QUIC network exit candidate).
+	// Omitted when false or offline so legacy/non-relay JSON stays identical.
+	Relay bool `json:"relay,omitempty"`
 	// Shell is the node's advertised --shell command line (e.g. "herdr",
 	// "zellij attach -c tunn"). The flutter client reads it to offer the matching
 	// multiplexer key. Omitted when the node reported none (an old node) or is
@@ -264,6 +268,7 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 			n.Platform = node.Platform
 			n.HostKey = node.HostKey
 			n.NAT = node.NAT
+			n.Relay = node.Serves(proto.StreamRelay)
 			n.Shell = node.Shell
 			n.Region = node.Region
 			n.Client = buildInfoClient(node, served(node.Platform))

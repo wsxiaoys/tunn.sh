@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"testing"
 	"time"
 
 	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/webproxy"
 )
@@ -51,10 +53,18 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	upOpenBrowser = func(string) error { return errA }
 	upIsHeadless = func() bool { headlessMarker = "A"; return true }
 	upDefaultPort = 11111
+	upExitListenAddr = func(int) string { return "127.0.0.1:11112" }
+	upExitDial = func(string, io.Writer) exit.DialFunc {
+		return func(context.Context, exit.ExitNode) (exit.DialResult, error) { return exit.DialResult{}, errA }
+	}
+	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) {
+		return []exitNodeInfo{{Name: "node-A"}}, nil
+	}
+	upNewExitServer = func(exit.MixedConfig) (*exit.MixedServer, error) { return nil, errA }
 
 	snap := currentUpSeams()
 
-	// Overwrite every one of the 20 seams with a distinct value B.
+	// Overwrite every one of the 24 seams with a distinct value B.
 	upGOOS = "goos-B"
 	upUserHome = func() (string, error) { return "home-B", nil }
 	upExecutable = func() (string, error) { return "exe-B", nil }
@@ -83,6 +93,14 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	upOpenBrowser = func(string) error { return errB }
 	upIsHeadless = func() bool { headlessMarker = "B"; return false }
 	upDefaultPort = 22222
+	upExitListenAddr = func(int) string { return "127.0.0.1:22223" }
+	upExitDial = func(string, io.Writer) exit.DialFunc {
+		return func(context.Context, exit.ExitNode) (exit.DialResult, error) { return exit.DialResult{}, errB }
+	}
+	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) {
+		return []exitNodeInfo{{Name: "node-B"}}, nil
+	}
+	upNewExitServer = func(exit.MixedConfig) (*exit.MixedServer, error) { return nil, errB }
 
 	applyUpSeams(snap)
 
@@ -146,5 +164,17 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	}
 	if upDefaultPort != 11111 {
 		t.Errorf("upDefaultPort = %d, want 11111", upDefaultPort)
+	}
+	if v := upExitListenAddr(0); v != "127.0.0.1:11112" {
+		t.Errorf("upExitListenAddr() = %q, want 127.0.0.1:11112", v)
+	}
+	if _, err := upExitDial("", nil)(context.Background(), exit.ExitNode{}); err != errA {
+		t.Errorf("upExitDial()() = %v, want %v", err, errA)
+	}
+	if nodes, _ := upFetchExitNodes(context.Background(), ""); len(nodes) != 1 || nodes[0].Name != "node-A" {
+		t.Errorf("upFetchExitNodes() = %+v, want [node-A]", nodes)
+	}
+	if _, err := upNewExitServer(exit.MixedConfig{}); err != errA {
+		t.Errorf("upNewExitServer() = %v, want %v", err, errA)
 	}
 }
