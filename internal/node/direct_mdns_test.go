@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/tls"
 	"io"
 	"net"
 	"strconv"
@@ -342,7 +341,7 @@ func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 	// 3. LANAuthToken + flags=0 must not mint a TLS session ticket that can be
 	// replayed against EncodeDirectTicketSNI(DirectFlagDiag).
 	t.Run("lan_token_does_not_mint_diag_ticket", func(t *testing.T) {
-		cache := tls.NewLRUClientSessionCache(8)
+		cache := &constSessionCache{}
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		conn1, err := tr.Dial(ctx, addr, directClientTLS3(pub, lanTok, 0, cache), &quic.Config{})
@@ -352,9 +351,12 @@ func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 		// Give any server NewSessionTicket message a brief chance to arrive if minted.
 		time.Sleep(50 * time.Millisecond)
 		_ = conn1.CloseWithError(0, "")
+		if cache.loaded() {
+			t.Fatal("LANAuthToken handshake unexpectedly minted a TLS session ticket")
+		}
 
-		ticketTLS := directClientTLS3(pub, "", proto.DirectFlagDiag, cache)
-		ticketTLS.ServerName = proto.EncodeDirectTicketSNI(proto.DirectFlagDiag)
+		ticketTLS := ticketClientTLS(d.srv.hostPriv, proto.DirectFlagDiag)
+		ticketTLS.ClientSessionCache = cache
 		ctx2, cancel2 := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer cancel2()
 		conn2, err := tr.Dial(ctx2, addr, ticketTLS, &quic.Config{})
