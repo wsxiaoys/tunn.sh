@@ -390,6 +390,7 @@ func (s *hcStream) ResizePixels(cols, rows, cellW, cellH uint16) error {
 	}
 	s.sizeMu.Lock()
 	s.keepSize = false
+	s.hasPendingFacts = false
 	sizeChanged := cols != s.lastCols || rows != s.lastRows
 	cellChanged := cellW > 0 && cellH > 0 && (cellW != s.lastCellW || cellH != s.lastCellH)
 	if !sizeChanged && !cellChanged {
