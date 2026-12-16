@@ -632,38 +632,42 @@ func TestUpExitTogglePACSynchronization(t *testing.T) {
 
 	forbiddenRe := regexp.MustCompile(`isInNet|dnsResolve`)
 
-	// 1. Browser proxy is OFF: toggling Exit on & off does NOT call ApplyPAC/RestorePAC and keeps served PAC plain.
+	// 1. System PAC is OFF: toggling Exit on & off does NOT call ApplyPAC/RestorePAC,
+	// while /proxy.pac reflects Exit state and always targets exitAddr (never addr).
 	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
-	if body := getPAC(); strings.Contains(body, exitAddr) {
-		t.Fatalf("PAC while web=off should stay plain, got:\n%s", body)
+	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || !strings.Contains(body, "isLocalIPv4") || strings.Contains(body, "PROXY "+addr) {
+		t.Fatalf("PAC with exit=on should route to unified proxy %s with exit rules, got:\n%s", exitAddr, body)
 	}
 	if urls, restores := snapshotPACCalls(); len(urls) != 0 || restores != 0 {
 		t.Fatalf("while web=off: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
 	}
 	postJSON("/v1/exit", `{"enabled":false}`)
+	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || strings.Contains(body, "isLocalIPv4") || strings.Contains(body, "PROXY "+addr) {
+		t.Fatalf("PAC with exit=off should be plain targeting unified proxy %s, got:\n%s", exitAddr, body)
+	}
 	if urls, restores := snapshotPACCalls(); len(urls) != 0 || restores != 0 {
 		t.Fatalf("while web=off after disable: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
 	}
 
-	// 2. Enable browser proxy while Exit is OFF -> applies plain PAC (no ?v=).
+	// 2. Enable System PAC while Exit is OFF -> applies plain PAC (no ?v=).
 	postJSON("/v1/web", `{"enabled":true}`)
 	urls, _ := snapshotPACCalls()
 	if len(urls) != 1 || urls[0] != baseURL+webproxy.PACPath {
 		t.Fatalf("after web=on: ApplyPAC=%v, want [%s]", urls, baseURL+webproxy.PACPath)
 	}
-	if body := getPAC(); strings.Contains(body, exitAddr) {
-		t.Fatalf("PAC with web=on, exit=off should be plain, got:\n%s", body)
+	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || strings.Contains(body, "isLocalIPv4") || strings.Contains(body, "PROXY "+addr) {
+		t.Fatalf("PAC with web=on, exit=off should be plain targeting %s, got:\n%s", exitAddr, body)
 	}
 
-	// 3. Enable Exit while web=on -> bumps ?v=1, restores + applies PAC, served PAC includes exit proxy and no DNS calls.
+	// 3. Enable Exit while web=on -> bumps ?v=1, restores + applies PAC, served PAC includes unified exit proxy and no DNS calls.
 	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
 	urls, restores := snapshotPACCalls()
 	if len(urls) != 2 || urls[1] != baseURL+webproxy.PACPath+"?v=1" || restores != 1 {
 		t.Fatalf("after exit=on: ApplyPAC=%v restores=%d, want [..., ?v=1] and 1 restore", urls, restores)
 	}
 	exitPACBody := getPAC()
-	if !strings.Contains(exitPACBody, "PROXY "+exitAddr) || !strings.Contains(exitPACBody, "PROXY "+addr) {
-		t.Fatalf("exit-active PAC missing expected PROXY clauses:\n%s", exitPACBody)
+	if !strings.Contains(exitPACBody, "PROXY "+exitAddr) || !strings.Contains(exitPACBody, "isLocalIPv4") || strings.Contains(exitPACBody, "PROXY "+addr) {
+		t.Fatalf("exit-active PAC should target unified proxy %s only:\n%s", exitAddr, exitPACBody)
 	}
 	if forbiddenRe.MatchString(exitPACBody) {
 		t.Fatalf("exit-active PAC contains forbidden resolver call:\n%s", exitPACBody)
@@ -682,8 +686,8 @@ func TestUpExitTogglePACSynchronization(t *testing.T) {
 	if len(urls) != 3 || urls[2] != baseURL+webproxy.PACPath+"?v=2" || restores != 2 {
 		t.Fatalf("after exit=off: ApplyPAC=%v restores=%d, want [..., ?v=2] and 2 restores", urls, restores)
 	}
-	if body := getPAC(); strings.Contains(body, exitAddr) {
-		t.Fatalf("PAC after exit=off should be plain, got:\n%s", body)
+	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || strings.Contains(body, "isLocalIPv4") || strings.Contains(body, "PROXY "+addr) {
+		t.Fatalf("PAC after exit=off should be plain targeting %s, got:\n%s", exitAddr, body)
 	}
 
 	// 6. Disabling Exit a second time -> no-op, no bump, no reapply.
@@ -701,8 +705,120 @@ func TestUpExitTogglePACSynchronization(t *testing.T) {
 	if len(urls) != 4 || urls[3] != baseURL+webproxy.PACPath+"?v=3" {
 		t.Fatalf("after web=on with exit=on: ApplyPAC=%v, want [..., ?v=3]", urls)
 	}
-	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) {
-		t.Fatalf("PAC after web=on with exit=on missing exit proxy:\n%s", body)
+	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || !strings.Contains(body, "isLocalIPv4") {
+		t.Fatalf("PAC after web=on with exit=on missing exit rules for %s:\n%s", exitAddr, body)
+	}
+}
+
+func TestUpExitExcludesLocalNode(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	upLocalNodeName = func() string { return "self-box" }
+	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) { return sysproxy.ApplyResult{}, nil }
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	upLoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
+
+	rawNodes := []exitNodeInfo{
+		{Name: "self-box", Online: true, Relay: true, NAT: "cone"},
+		{Name: "peer-relay", Online: true, Relay: true, NAT: "cone"},
+		{Name: "peer-client", Online: true, Relay: false},
+	}
+
+	// 1. defaultExitNode skips the local node even when it is first and highest-ranked.
+	best, ok := defaultExitNode(rawNodes)
+	if !ok || best.Name != "peer-relay" {
+		t.Fatalf("defaultExitNode = (%+v, %v), want peer-relay", best, ok)
+	}
+
+	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) {
+		return rawNodes, nil
+	}
+	upExitDial = func(string, io.Writer) exit.DialFunc {
+		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: &fakeExitSession{}, PathKind: "direct"}, nil
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- serveUp(ctx, upDaemonConfig{
+			Addr:       "127.0.0.1:0",
+			Relay:      "127.0.0.1:9",
+			LogPath:    upLogPath(),
+			Foreground: true,
+			OnReady:    func(bound string) { readyCh <- bound },
+		}, &strings.Builder{})
+	}()
+	var addr string
+	select {
+	case addr = <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("serveUp did not become ready")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	baseURL := "http://" + addr
+
+	// 2. GET /v1/exit omits the local node from Nodes.
+	resp, err := http.Get(baseURL + "/v1/exit")
+	if err != nil {
+		t.Fatalf("GET /v1/exit: %v", err)
+	}
+	var st exitStatus
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode /v1/exit: %v", err)
+	}
+	resp.Body.Close()
+	for _, n := range st.Nodes {
+		if strings.EqualFold(n.Name, "self-box") {
+			t.Fatalf("GET /v1/exit included local node self-box: %+v", st.Nodes)
+		}
+	}
+	if len(st.Nodes) != 2 || st.Nodes[0].Name != "peer-relay" {
+		t.Fatalf("GET /v1/exit nodes = %+v, want [peer-relay peer-client]", st.Nodes)
+	}
+
+	// 3. POST /v1/exit explicitly selecting the local node is rejected with HTTP 400 (case-insensitive).
+	for _, name := range []string{"self-box", "SELF-BOX"} {
+		resp, err = http.Post(baseURL+"/v1/exit", "application/json", strings.NewReader(`{"enabled":true,"node":"`+name+`"}`))
+		if err != nil {
+			t.Fatalf("POST /v1/exit %s: %v", name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "cannot use local node") {
+			t.Fatalf("POST /v1/exit %s = (%d, %q), want 400 cannot use local node", name, resp.StatusCode, string(body))
+		}
+	}
+
+	// 4. POST /v1/exit without node auto-selects peer-relay, never self-box.
+	resp, err = http.Post(baseURL+"/v1/exit", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil {
+		t.Fatalf("POST /v1/exit auto: %v", err)
+	}
+	var enabledSt exitStatus
+	if err := json.NewDecoder(resp.Body).Decode(&enabledSt); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode auto /v1/exit: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !enabledSt.Enabled || enabledSt.SelectedNode != "peer-relay" {
+		t.Fatalf("POST /v1/exit auto = (%d, %+v), want 200 selected peer-relay", resp.StatusCode, enabledSt)
 	}
 }
 

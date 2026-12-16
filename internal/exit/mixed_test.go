@@ -529,3 +529,183 @@ func TestMixedProxyFailedPostClosesConnection(t *testing.T) {
 		})
 	}
 }
+
+func TestMixedProxyTunnHTTPHandlerKeepAliveAndFraming(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		headWriteErr error
+		status204Err error
+	)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/post":
+			b, _ := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			reply := "posted:" + string(b)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(reply)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, reply)
+		case "/chunked":
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "chunk-one-")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = io.WriteString(w, "chunk-two")
+		case "/head":
+			w.Header().Set("Content-Length", "42")
+			w.WriteHeader(http.StatusOK)
+			_, err := io.WriteString(w, "must-not-be-sent")
+			mu.Lock()
+			headWriteErr = err
+			mu.Unlock()
+		case "/nocontent":
+			w.WriteHeader(http.StatusNoContent)
+			_, err := io.WriteString(w, "must-not-be-sent")
+			mu.Lock()
+			status204Err = err
+			mu.Unlock()
+		case "/truncated":
+			w.Header().Set("Content-Length", "20")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "short")
+		case "/http10":
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "eof-delimited-body")
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	c := NewClient(ClientConfig{})
+	defer c.Close()
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:            "127.0.0.1:0",
+		Client:          c,
+		TunnHTTPHandler: handler,
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	addr := ln.Addr().String()
+
+	// 1. Keep-alive connection reuse across POST + chunked GET + HEAD + 204 + truncated Content-Length.
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+
+	// 1a. POST with body (handler reads & closes r.Body; connection stays reusable).
+	_, _ = io.WriteString(conn, "POST http://gpu.tunn:5173/post HTTP/1.1\r\nHost: gpu.tunn:5173\r\nContent-Length: 5\r\n\r\nhello")
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("ReadResponse POST: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "posted:hello" {
+		t.Fatalf("POST = (%d, %q), want (200, posted:hello)", resp.StatusCode, string(body))
+	}
+
+	// 1b. Chunked GET without Content-Length on the same connection.
+	_, _ = io.WriteString(conn, "GET http://gpu.tunn:5173/chunked HTTP/1.1\r\nHost: gpu.tunn:5173\r\n\r\n")
+	resp, err = http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("ReadResponse chunked: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "chunk-one-chunk-two" {
+		t.Fatalf("chunked = (%d, %q), want (200, chunk-one-chunk-two)", resp.StatusCode, string(body))
+	}
+	if len(resp.TransferEncoding) == 0 || resp.TransferEncoding[0] != "chunked" {
+		t.Fatalf("chunked TransferEncoding = %v, want [chunked]", resp.TransferEncoding)
+	}
+
+	// 1c. HEAD response emits 0 body bytes and preserves keep-alive.
+	_, _ = io.WriteString(conn, "HEAD http://gpu.tunn:5173/head HTTP/1.1\r\nHost: gpu.tunn:5173\r\n\r\n")
+	resp, err = http.ReadResponse(br, &http.Request{Method: http.MethodHead})
+	if err != nil {
+		t.Fatalf("ReadResponse HEAD: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(body) != 0 {
+		t.Fatalf("HEAD = (%d, %q), want (200, empty)", resp.StatusCode, string(body))
+	}
+	mu.Lock()
+	gotHeadErr := headWriteErr
+	mu.Unlock()
+	if gotHeadErr != http.ErrBodyNotAllowed {
+		t.Fatalf("HEAD Write err = %v, want http.ErrBodyNotAllowed", gotHeadErr)
+	}
+
+	// 1d. 204 No Content emits 0 body bytes and preserves keep-alive.
+	_, _ = io.WriteString(conn, "GET http://gpu.tunn:5173/nocontent HTTP/1.1\r\nHost: gpu.tunn:5173\r\n\r\n")
+	resp, err = http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("ReadResponse 204: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("204 = (%d, %q), want (204, empty)", resp.StatusCode, string(body))
+	}
+	mu.Lock()
+	got204Err := status204Err
+	mu.Unlock()
+	if got204Err != http.ErrBodyNotAllowed {
+		t.Fatalf("204 Write err = %v, want http.ErrBodyNotAllowed", got204Err)
+	}
+
+	// 1e. Truncated Content-Length closes the connection rather than poisoning keep-alive.
+	_, _ = io.WriteString(conn, "GET http://gpu.tunn:5173/truncated HTTP/1.1\r\nHost: gpu.tunn:5173\r\n\r\n")
+	resp, err = http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("ReadResponse truncated: %v", err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "short" || err != io.ErrUnexpectedEOF {
+		t.Fatalf("truncated body = (%q, %v), want (short, io.ErrUnexpectedEOF)", string(body), err)
+	}
+
+	// 2. HTTP/1.0 request without Content-Length must NOT use chunked encoding and must be EOF-delimited.
+	conn10, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial HTTP/1.0: %v", err)
+	}
+	defer conn10.Close()
+	_, _ = io.WriteString(conn10, "GET http://gpu.tunn:5173/http10 HTTP/1.0\r\nHost: gpu.tunn:5173\r\n\r\n")
+	raw10, err := io.ReadAll(conn10)
+	if err != nil {
+		t.Fatalf("ReadAll HTTP/1.0: %v", err)
+	}
+	if strings.Contains(strings.ToLower(string(raw10)), "transfer-encoding: chunked") {
+		t.Fatalf("HTTP/1.0 response unexpectedly used chunked encoding:\n%s", string(raw10))
+	}
+	resp10, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw10)), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("ReadResponse HTTP/1.0: %v", err)
+	}
+	body10, _ := io.ReadAll(resp10.Body)
+	resp10.Body.Close()
+	if resp10.StatusCode != http.StatusOK || string(body10) != "eof-delimited-body" {
+		t.Fatalf("HTTP/1.0 = (%d, %q), want (200, eof-delimited-body)", resp10.StatusCode, string(body10))
+	}
+}

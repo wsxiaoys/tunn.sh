@@ -2,6 +2,7 @@ package sysproxy
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -55,22 +56,37 @@ func applyPacDarwin(r Runner, pacURL, statePath string) (ApplyResult, error) {
 }
 
 // restorePacDarwin disables AutoProxy on the services tunn recorded, but only
-// where the URL is still ours — a slot another tool repointed is skipped.
+// where the URL is still ours — a slot another tool repointed or a service that
+// no longer exists (e.g. an unplugged USB Ethernet adapter) is skipped.
 func restorePacDarwin(r Runner, st State, statePath string) (restored, skipped []string, err error) {
-	for _, svc := range st.Modified {
-		out, err := r.Run(networksetupPath, "-getautoproxyurl", svc)
-		if err != nil {
-			return restored, skipped, fmt.Errorf("networksetup -getautoproxyurl %q: %w", svc, err)
+	var known map[string]bool
+	if allSvcs, lerr := listAllServicesDarwin(r); lerr == nil {
+		known = make(map[string]bool, len(allSvcs))
+		for _, s := range allSvcs {
+			known[s] = true
 		}
-		if enabled, url := parseAutoProxy(out); !enabled || url != st.PACURL {
+	}
+	for _, svc := range st.Modified {
+		if known != nil && !known[svc] {
 			skipped = append(skipped, svc)
 			continue
 		}
+		out, err := r.Run(networksetupPath, "-getautoproxyurl", svc)
+		if err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "not a recognized network service") {
+				skipped = append(skipped, svc)
+				continue
+			}
+			return restored, skipped, fmt.Errorf("networksetup -getautoproxyurl %q: %w", svc, err)
+		}
+		if enabled, curURL := parseAutoProxy(out); !enabled || !isSameTunnPAC(curURL, st.PACURL) {
+			skipped = append(skipped, svc)
+			continue
+		}
+		// Only disable AutoProxy state; macOS networksetup rejects an empty URL
+		// (`-setautoproxyurl <svc> ""`) with exit status 4.
 		if _, err := r.Run(networksetupPath, "-setautoproxystate", svc, "off"); err != nil {
 			return restored, skipped, fmt.Errorf("networksetup -setautoproxystate %q off: %w", svc, err)
-		}
-		if _, err := r.Run(networksetupPath, "-setautoproxyurl", svc, ""); err != nil {
-			return restored, skipped, fmt.Errorf("networksetup -setautoproxyurl %q: %w", svc, err)
 		}
 		restored = append(restored, svc)
 	}
@@ -103,11 +119,11 @@ func serviceConflictsDarwin(r Runner, svc, pacURL string) ([]Conflict, error) {
 	if err != nil {
 		return nil, fmt.Errorf("networksetup -getautoproxyurl %q: %w", svc, err)
 	}
-	if enabled, url := parseAutoProxy(out); enabled && url != pacURL {
+	if enabled, curURL := parseAutoProxy(out); enabled && !isSameTunnPAC(curURL, pacURL) {
 		confs = append(confs, Conflict{
 			Target: svc,
 			Kind:   "pac",
-			Detail: fmt.Sprintf("auto proxy already enabled for %s", orNone(url)),
+			Detail: fmt.Sprintf("auto proxy already enabled for %s", orNone(curURL)),
 		})
 	}
 	return confs, nil
@@ -130,6 +146,51 @@ func listServicesDarwin(r Runner) ([]string, error) {
 		svcs = append(svcs, line)
 	}
 	return svcs, nil
+}
+
+// listAllServicesDarwin returns every network service known to macOS
+// (including disabled `*`-prefixed services, with the `*` stripped).
+func listAllServicesDarwin(r Runner) ([]string, error) {
+	out, err := r.Run(networksetupPath, "-listallnetworkservices")
+	if err != nil {
+		return nil, fmt.Errorf("networksetup -listallnetworkservices: %w", err)
+	}
+	var svcs []string
+	for i, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if i == 0 || line == "" {
+			continue
+		}
+		svcs = append(svcs, strings.TrimPrefix(line, "*"))
+	}
+	return svcs, nil
+}
+
+// isSameTunnPAC reports whether a and b point to the same PAC endpoint
+// (scheme, host:port, and path), ignoring query parameters such as ?v=N.
+func isSameTunnPAC(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if ua.Scheme == "" || ua.Host == "" || ub.Scheme == "" || ub.Host == "" {
+		return false
+	}
+	if ua.User != nil || ub.User != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Host, ub.Host) &&
+		ua.Path == ub.Path
 }
 
 // parseEnabled reads the "Enabled:" line of a networksetup proxy dump.

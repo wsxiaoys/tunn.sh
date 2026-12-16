@@ -118,7 +118,10 @@ func (f *fakeNetworksetup) Run(name string, args ...string) ([]byte, error) {
 		}
 		return []byte(b.String()), nil
 	case "-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy":
-		svc := f.services[args[1]]
+		svc, ok := f.services[args[1]]
+		if !ok {
+			return nil, fmt.Errorf("%s is not a recognized network service", args[1])
+		}
 		var p nsProxy
 		switch args[0] {
 		case "-getwebproxy":
@@ -130,17 +133,31 @@ func (f *fakeNetworksetup) Run(name string, args ...string) ([]byte, error) {
 		}
 		return []byte(proxyDump(p)), nil
 	case "-getautoproxyurl":
-		svc := f.services[args[1]]
+		svc, ok := f.services[args[1]]
+		if !ok {
+			return nil, fmt.Errorf("%s is not a recognized network service", args[1])
+		}
 		url := svc.pacURL
 		if url == "" {
 			url = "(null)"
 		}
 		return []byte(fmt.Sprintf("URL: %s\nEnabled: %s\n", url, yesNo(svc.pacEnabled))), nil
 	case "-setautoproxyurl":
-		f.services[args[1]].pacURL = args[2]
+		svc, ok := f.services[args[1]]
+		if !ok {
+			return nil, fmt.Errorf("%s is not a recognized network service", args[1])
+		}
+		if args[2] == "" {
+			return nil, fmt.Errorf("exit status 4: empty autoproxy url")
+		}
+		svc.pacURL = args[2]
 		return nil, nil
 	case "-setautoproxystate":
-		f.services[args[1]].pacEnabled = args[2] == "on"
+		svc, ok := f.services[args[1]]
+		if !ok {
+			return nil, fmt.Errorf("%s is not a recognized network service", args[1])
+		}
+		svc.pacEnabled = args[2] == "on"
 		return nil, nil
 	}
 	return nil, fmt.Errorf("fakeNetworksetup: unhandled %v", args)

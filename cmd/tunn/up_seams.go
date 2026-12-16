@@ -81,6 +81,10 @@ var (
 
 	// upNewExitServer constructs the loopback MixedServer (HTTP + SOCKS5 TCP).
 	upNewExitServer = exit.NewMixedServer
+
+	// upLocalNodeName returns the local machine's own node name (lowercased),
+	// or "" when this machine is not running a node daemon.
+	upLocalNodeName = defaultLocalNodeName
 )
 
 // upSeams is a full snapshot of the `tunn up` device runtime's 24 package-level
@@ -114,6 +118,7 @@ type upSeams struct {
 	ExitDial          func(relay string, logw io.Writer) exit.DialFunc
 	FetchExitNodes    func(ctx context.Context, relay string) ([]exitNodeInfo, error)
 	NewExitServer     func(cfg exit.MixedConfig) (*exit.MixedServer, error)
+	LocalNodeName     func() string
 }
 
 // currentUpSeams and applyUpSeams are the single place the package's tests
@@ -144,6 +149,7 @@ func currentUpSeams() upSeams {
 		ExitDial:          upExitDial,
 		FetchExitNodes:    upFetchExitNodes,
 		NewExitServer:     upNewExitServer,
+		LocalNodeName:     upLocalNodeName,
 	}
 }
 
@@ -179,4 +185,5 @@ func applyUpSeams(s upSeams) {
 	upExitDial = s.ExitDial
 	upFetchExitNodes = s.FetchExitNodes
 	upNewExitServer = s.NewExitServer
+	upLocalNodeName = s.LocalNodeName
 }

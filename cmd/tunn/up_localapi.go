@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -175,17 +176,12 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	if want {
 		rt.exitMu.Lock()
 		exitActive := rt.exitEnabled
-		exitAddr := rt.exitAddr
 		rt.exitMu.Unlock()
 
 		prevVersion := rt.pacVersion
 		prevExitApplied := rt.pacExitApplied
 		if rt.proxy != nil {
-			if exitActive {
-				rt.proxy.SetExitPAC(exitAddr)
-			} else {
-				rt.proxy.SetExitPAC("")
-			}
+			rt.proxy.SetExitPACActive(exitActive)
 		}
 		if exitActive && !rt.pacExitApplied {
 			rt.pacVersion++
@@ -198,11 +194,10 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			rt.pacVersion = prevVersion
 			rt.pacExitApplied = prevExitApplied
-			fmt.Fprintf(rt.logw, "tunn up: web on: system PAC error: %v\n", err)
+			fmt.Fprintf(rt.logw, "tunn up: system PAC on: error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		rt.proxy.SetEnabled(true)
 		rt.webEnabled = true
 		rt.pacResult = res
 		if err := updateWebEnabledPref(true); err != nil {
@@ -215,22 +210,21 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case res.Unsupported:
 			resp.PACState = "unsupported"
-			resp.Rules = sysproxy.FormatRules("127.0.0.1", rt.port)
+			resp.Rules = sysproxy.FormatRules("127.0.0.1", rt.exitPort())
 		case len(res.Conflicts) > 0:
 			resp.PACState = "conflict"
-			resp.Rules = sysproxy.FormatRules("127.0.0.1", rt.port)
+			resp.Rules = sysproxy.FormatRules("127.0.0.1", rt.exitPort())
 		default:
 			resp.PACState = "active"
 		}
-		fmt.Fprintf(rt.logw, "tunn up: web proxy enabled (pac=%s)\n", resp.PACState)
+		fmt.Fprintf(rt.logw, "tunn up: system PAC enabled (pac=%s)\n", resp.PACState)
 	} else {
 		restored, skipped, err := upRestorePAC(upPACStatePath())
 		if err != nil {
-			fmt.Fprintf(rt.logw, "tunn up: web off: system PAC restore error: %v\n", err)
+			fmt.Fprintf(rt.logw, "tunn up: system PAC off: restore error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		rt.proxy.SetEnabled(false)
 		rt.webEnabled = false
 		rt.pacExitApplied = false
 		rt.pacResult = sysproxy.ApplyResult{}
@@ -240,7 +234,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		resp.PACState = "off"
 		resp.Restored = restored
 		resp.Skipped = skipped
-		fmt.Fprintf(rt.logw, "tunn up: web proxy disabled\n")
+		fmt.Fprintf(rt.logw, "tunn up: system PAC disabled\n")
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -448,6 +442,10 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 		if targetName == "" && rt.exitClient != nil {
 			targetName = rt.exitClient.SelectedNode().Name
 		}
+		if local := localNodeName(); local != "" && targetName != "" && strings.EqualFold(targetName, local) {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("cannot use local node %q as exit node", targetName))
+			return
+		}
 		var target exitNodeInfo
 		found := false
 		if targetName == "" {
@@ -582,6 +580,15 @@ func writeJSONError(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+func (rt *upRuntime) exitPort() int {
+	if _, portStr, err := net.SplitHostPort(rt.exitAddr); err == nil {
+		if p, perr := strconv.Atoi(portStr); perr == nil && p > 0 {
+			return p
+		}
+	}
+	return upExitPort(rt.port)
+}
+
 func (rt *upRuntime) deviceStatus() deviceStatus {
 	ds := deviceStatus{
 		Running:  true,
@@ -633,10 +640,10 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		switch {
 		case res.Unsupported:
 			ds.PACState = "unsupported"
-			ds.Rules = sysproxy.FormatRules("127.0.0.1", rt.port)
+			ds.Rules = sysproxy.FormatRules("127.0.0.1", rt.exitPort())
 		case len(res.Conflicts) > 0:
 			ds.PACState = "conflict"
-			ds.Rules = sysproxy.FormatRules("127.0.0.1", rt.port)
+			ds.Rules = sysproxy.FormatRules("127.0.0.1", rt.exitPort())
 		case len(res.Applied) > 0:
 			ds.PACState = "active"
 		default:

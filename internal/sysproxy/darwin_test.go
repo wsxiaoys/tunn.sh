@@ -159,8 +159,11 @@ func TestDarwinRestoreMatchingAndChanged(t *testing.T) {
 	if len(skipped) != 1 || skipped[0] != "Ethernet" {
 		t.Fatalf("skipped = %v, want [Ethernet]", skipped)
 	}
-	if f.services["Wi-Fi"].pacEnabled || f.services["Wi-Fi"].pacURL != "" {
-		t.Fatalf("Wi-Fi not cleared: %+v", f.services["Wi-Fi"])
+	if f.services["Wi-Fi"].pacEnabled {
+		t.Fatalf("Wi-Fi AutoProxy should be disabled: %+v", f.services["Wi-Fi"])
+	}
+	if called(f.calls, networksetupPath, "-setautoproxyurl", "Wi-Fi") {
+		t.Fatalf("restorePacDarwin must not call -setautoproxyurl (fails with exit status 4 on macOS): %v", f.calls)
 	}
 	if !f.services["Ethernet"].pacEnabled || f.services["Ethernet"].pacURL != "http://other.example/proxy.pac" {
 		t.Fatalf("Ethernet must be untouched: %+v", f.services["Ethernet"])
@@ -188,5 +191,80 @@ func TestDarwinRestoreSkipsDisabledSlot(t *testing.T) {
 	}
 	if len(restored) != 0 || len(skipped) != 1 {
 		t.Fatalf("restored=%v skipped=%v, want the disabled slot skipped", restored, skipped)
+	}
+}
+
+// TestDarwinApplyVersionedSelfPACNotConflict verifies that an existing AutoProxy
+// pointing at tunn's own /proxy.pac (with any ?v=N query param) is not treated
+// as a conflict when re-applying with a new version, while third-party PAC URLs
+// still conflict.
+func TestDarwinApplyVersionedSelfPACNotConflict(t *testing.T) {
+	t.Parallel()
+	statePath := filepath.Join(t.TempDir(), "web-pac.json")
+	f := newFakeNetworksetup("Wi-Fi", "Ethernet", "OtherPAC", "OtherPort")
+	f.services["Wi-Fi"].pacURL = testPAC
+	f.services["Wi-Fi"].pacEnabled = true
+	f.services["Ethernet"].pacURL = testPAC + "?v=1"
+	f.services["Ethernet"].pacEnabled = true
+	f.services["OtherPAC"].pacURL = "http://corp.example/proxy.pac"
+	f.services["OtherPAC"].pacEnabled = true
+	f.services["OtherPort"].pacURL = "http://127.0.0.1:9999/proxy.pac"
+	f.services["OtherPort"].pacEnabled = true
+
+	nextPAC := testPAC + "?v=2"
+	res, err := applyPacDarwin(f, nextPAC, statePath)
+	if err != nil {
+		t.Fatalf("applyPacDarwin: %v", err)
+	}
+	if len(res.Applied) != 2 || res.Applied[0] != "Wi-Fi" || res.Applied[1] != "Ethernet" {
+		t.Fatalf("applied = %v, want [Wi-Fi Ethernet]", res.Applied)
+	}
+	if len(res.Conflicts) != 2 {
+		t.Fatalf("conflicts = %+v, want 2 (OtherPAC, OtherPort)", res.Conflicts)
+	}
+	for _, svc := range []string{"Wi-Fi", "Ethernet"} {
+		if !f.services[svc].pacEnabled || f.services[svc].pacURL != nextPAC {
+			t.Fatalf("%s = %+v, want enabled with %s", svc, f.services[svc], nextPAC)
+		}
+	}
+}
+
+// TestDarwinRestoreSkipsMissingServiceAndVersionedSelfPAC verifies that an
+// unplugged/removed service in pac-state.json is skipped without aborting
+// teardown of the remaining interfaces, and that a versioned self-PAC URL
+// still matches on restore without calling -setautoproxyurl "".
+func TestDarwinRestoreSkipsMissingServiceAndVersionedSelfPAC(t *testing.T) {
+	t.Parallel()
+	statePath := filepath.Join(t.TempDir(), "web-pac.json")
+	writeStateFile(t, statePath, State{
+		PACURL:   testPAC + "?v=1",
+		Modified: []string{"USB Ethernet", "Wi-Fi"},
+		Backend:  "darwin",
+	})
+
+	// "USB Ethernet" was unplugged and is no longer listed by networksetup.
+	f := newFakeNetworksetup("Wi-Fi")
+	f.services["Wi-Fi"].pacURL = testPAC + "?v=2"
+	f.services["Wi-Fi"].pacEnabled = true
+
+	st := mustState(t, statePath)
+	restored, skipped, err := restorePacDarwin(f, st, statePath)
+	if err != nil {
+		t.Fatalf("restorePacDarwin: %v", err)
+	}
+	if len(restored) != 1 || restored[0] != "Wi-Fi" {
+		t.Fatalf("restored = %v, want [Wi-Fi]", restored)
+	}
+	if len(skipped) != 1 || skipped[0] != "USB Ethernet" {
+		t.Fatalf("skipped = %v, want [USB Ethernet]", skipped)
+	}
+	if f.services["Wi-Fi"].pacEnabled {
+		t.Fatalf("Wi-Fi should be disabled: %+v", f.services["Wi-Fi"])
+	}
+	if called(f.calls, networksetupPath, "-setautoproxyurl") {
+		t.Fatalf("restorePacDarwin must never invoke -setautoproxyurl: %v", f.calls)
+	}
+	if _, ok, _ := LoadState(statePath); ok {
+		t.Fatal("state file should be removed after restore")
 	}
 }

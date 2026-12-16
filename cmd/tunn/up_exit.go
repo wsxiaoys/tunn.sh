@@ -232,12 +232,37 @@ func sortExitNodes(nodes []exitNodeInfo) {
 	})
 }
 
+func localNodeName() string {
+	if upLocalNodeName == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(upLocalNodeName()))
+}
+
+func filterLocalExitNode(nodes []exitNodeInfo, local string) []exitNodeInfo {
+	if local == "" {
+		return append([]exitNodeInfo(nil), nodes...)
+	}
+	out := make([]exitNodeInfo, 0, len(nodes))
+	for _, n := range nodes {
+		if strings.EqualFold(strings.TrimSpace(n.Name), local) {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 func defaultExitNode(nodes []exitNodeInfo) (exitNodeInfo, bool) {
+	local := localNodeName()
 	var best exitNodeInfo
 	bestRank := 3
 	found := false
 	for _, n := range nodes {
 		if !n.Relay {
+			continue
+		}
+		if local != "" && strings.EqualFold(strings.TrimSpace(n.Name), local) {
 			continue
 		}
 		r := exitNodeRank(n)
@@ -298,7 +323,7 @@ func (rt *upRuntime) refreshExitNodes(ctx context.Context, force bool) []exitNod
 			if err != nil {
 				rt.exitNodesErr = err.Error()
 			} else {
-				sorted := append([]exitNodeInfo(nil), nodes...)
+				sorted := filterLocalExitNode(nodes, localNodeName())
 				sortExitNodes(sorted)
 				rt.exitNodes = sorted
 				rt.exitNodesErr = ""
@@ -369,11 +394,7 @@ func (rt *upRuntime) syncExitPAC(exitActive bool) {
 	}
 
 	if rt.proxy != nil {
-		if exitActive {
-			rt.proxy.SetExitPAC(rt.exitAddr)
-		} else {
-			rt.proxy.SetExitPAC("")
-		}
+		rt.proxy.SetExitPACActive(exitActive)
 	}
 
 	if !rt.webEnabled {

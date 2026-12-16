@@ -75,3 +75,5 @@ func buildStatusReport(dev deviceStatus) statusReport {
 		Device:   dev,
 	}
 }
+
+func defaultLocalNodeName() string { return "" }
