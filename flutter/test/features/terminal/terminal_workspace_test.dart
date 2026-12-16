@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
@@ -62,8 +63,7 @@ void main() {
   test('closeAll tears every session down in parallel', () async {
     final gates = [Completer<void>(), Completer<void>()];
     final transports = [
-      for (final gate in gates)
-        FakeTerminalSession(closeGate: gate.future),
+      for (final gate in gates) FakeTerminalSession(closeGate: gate.future),
     ];
     final workspace = TerminalWorkspaceController(
       FakeTerminalRepository.counting((count) => transports[count]),
@@ -97,7 +97,7 @@ void main() {
   });
 
   test(
-    'close and closeAll evict floating windows, fire eviction listeners, and delete temp video files',
+    'close and closeAll preserve floating windows, comments, and cached temp videos until dispose',
     () async {
       final tempDir = await Directory.systemTemp.createTemp(
         'tunn_floating_cleanup_',
@@ -116,7 +116,12 @@ void main() {
       final workspace = TerminalWorkspaceController(
         FakeTerminalRepository.completing(),
       );
-      addTearDown(workspace.dispose);
+      var disposed = false;
+      addTearDown(() {
+        if (!disposed) {
+          workspace.dispose();
+        }
+      });
 
       final evictedIds = <String>[];
       workspace.floatingWindows.addEvictionListener(
@@ -125,6 +130,14 @@ void main() {
 
       final first = workspace.open(buildHost('first'));
       final second = workspace.open(buildHost('second'));
+
+      const firstComment = TerminalInlineComment(
+        id: 'c-first',
+        kind: TerminalInlineCommentKind.element,
+        targetLabel: '<Header />',
+        anchor: 'header.main',
+        comment: 'Tighten padding',
+      );
 
       workspace.floatingWindows.floatItem(
         TerminalFloatingItem(
@@ -136,6 +149,7 @@ void main() {
           kind: TerminalFloatingItemKind.devPreview,
           browserTabId: 'tab-first',
           cachedVideoPath: videoA.path,
+          comments: const [firstComment],
           floatedAt: DateTime.utc(2026, 12, 16),
         ),
       );
@@ -156,19 +170,48 @@ void main() {
       expect(workspace.floatingWindows.hasItemsForNode(first.host.id), isTrue);
       expect(workspace.floatingWindows.hasItemsForNode(second.host.id), isTrue);
 
-      // Closing first evicts only first's floating windows and deletes videoA.
+      // Closing first preserves its floating window, comments, and cached video.
       await workspace.close(first);
-      expect(workspace.floatingWindows.hasItemsForNode(first.host.id), isFalse);
+      expect(workspace.floatingWindows.hasItemsForNode(first.host.id), isTrue);
+      expect(
+        workspace.floatingWindows
+            .findItem(first.host.id, 'dev:first')
+            ?.comments,
+        [firstComment],
+      );
       expect(workspace.floatingWindows.hasItemsForNode(second.host.id), isTrue);
-      expect(evictedIds, ['dev:first']);
-      expect(videoA.existsSync(), isFalse);
+      expect(evictedIds, isEmpty);
+      expect(videoA.existsSync(), isTrue);
       expect(videoB.existsSync(), isTrue);
 
-      // closeAll evicts remaining sessions' floating windows and deletes videoB.
+      // closeAll also preserves floating windows, comments, and cached videos.
       await workspace.closeAll();
-      expect(workspace.floatingWindows.hasItemsForNode(second.host.id), isFalse);
-      expect(evictedIds, ['dev:first', 'dev:second']);
+      expect(workspace.floatingWindows.hasItemsForNode(first.host.id), isTrue);
+      expect(
+        workspace.floatingWindows
+            .findItem(first.host.id, 'dev:first')
+            ?.comments,
+        [firstComment],
+      );
+      expect(workspace.floatingWindows.hasItemsForNode(second.host.id), isTrue);
+      expect(
+        workspace.floatingWindows.findItem(second.host.id, 'dev:second'),
+        isNotNull,
+      );
+      expect(evictedIds, isEmpty);
+      expect(videoA.existsSync(), isTrue);
+      expect(videoB.existsSync(), isTrue);
+
+      // Disposing the workspace cleans up cached temp videos and clears items.
+      disposed = true;
+      workspace.dispose();
+      expect(videoA.existsSync(), isFalse);
       expect(videoB.existsSync(), isFalse);
+      expect(workspace.floatingWindows.hasItemsForNode(first.host.id), isFalse);
+      expect(
+        workspace.floatingWindows.hasItemsForNode(second.host.id),
+        isFalse,
+      );
     },
   );
 
