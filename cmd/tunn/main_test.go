@@ -711,7 +711,7 @@ func TestDaemonAliasDispatch(t *testing.T) {
 				return nil
 			}
 			var out, errb strings.Builder
-			code := run([]string{tc.verb, "--relay", "example.com:2222", "--mdns=false", "--exit=false"}, &out, &errb)
+			code := run([]string{tc.verb, "--relay", "example.com:2222", "--mdns=false"}, &out, &errb)
 			if code != tc.wantCode {
 				t.Fatalf("run(%q) exit = %d, want %d (stderr=%q)", tc.verb, code, tc.wantCode, errb.String())
 			}
@@ -719,8 +719,8 @@ func TestDaemonAliasDispatch(t *testing.T) {
 				if calls != 1 {
 					t.Fatalf("run(%q) runNode calls = %d, want 1", tc.verb, calls)
 				}
-				if gotCfg.Server != "example.com:2222" || !gotCfg.NoMDNS || !gotCfg.NoExit {
-					t.Fatalf("run(%q) cfg = %+v, want Server=example.com:2222 NoMDNS=true NoExit=true", tc.verb, gotCfg)
+				if gotCfg.Server != "example.com:2222" || !gotCfg.NoMDNS {
+					t.Fatalf("run(%q) cfg = %+v, want Server=example.com:2222 NoMDNS=true", tc.verb, gotCfg)
 				}
 				if out.Len() != 0 {
 					t.Errorf("run(%q) stdout = %q, want empty", tc.verb, out.String())
@@ -751,6 +751,26 @@ func TestDaemonAliasDispatch(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "usage: "+usageDaemonInternal) {
 		t.Errorf("run(_daemon -h) stderr = %q, want %q", errb.String(), "usage: "+usageDaemonInternal)
+	}
+
+	// `--exit` was removed (StreamRelay / peer-relay determines exit capability):
+	// passing it to `_daemon` or `connect` must fail flag parsing with a non-zero exit code.
+	for _, verb := range []string{"_daemon", "connect"} {
+		t.Run(verb+"_rejects_unknown_exit_flag", func(t *testing.T) {
+			called := false
+			runNode = func(_ context.Context, _ node.Config) error {
+				called = true
+				return nil
+			}
+			var out, errb strings.Builder
+			code := run([]string{verb, "--exit", "false"}, &out, &errb)
+			if code == 0 {
+				t.Fatalf("run(%q --exit false) exit = 0, want non-zero (unknown flag)", verb)
+			}
+			if called {
+				t.Fatalf("run(%q --exit false) invoked runNode despite unknown flag", verb)
+			}
+		})
 	}
 }
 

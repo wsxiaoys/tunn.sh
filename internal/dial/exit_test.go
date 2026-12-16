@@ -268,7 +268,6 @@ func TestDialExitQUICDirectWAN(t *testing.T) {
 					return
 				}
 				exitSrv.ServeConn(srvCtx, sc, st0, exit.ServeOptions{
-					Enabled:        true,
 					PrefaceTimeout: 5 * time.Second,
 					HostPub:        pub,
 					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {

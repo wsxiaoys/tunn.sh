@@ -31,10 +31,6 @@ type AuthAndRegisterFunc func(pubKeyWire []byte, fp string, conn *quic.Conn, onR
 
 // ServeOptions configures one exit connection served by Server.ServeConn.
 type ServeOptions struct {
-	// Enabled reports whether exit forwarding is enabled on this node (--exit).
-	// When false, Stream 0 replies [ver=1][StatusErrExitDisabled] and closes.
-	Enabled bool
-
 	// PrefaceTimeout bounds Stream 0 hello + SSH auth. Defaults to 5s.
 	PrefaceTimeout time.Duration
 
@@ -239,7 +235,7 @@ func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.S
 	<-preAuthDone
 	if err != nil {
 		// Allow quic-go a brief window to flush the status byte on Stream 0
-		// (e.g. StatusErrExitDisabled or StatusErrAuth) before tearing down
+		// (e.g. StatusErrAuth or StatusErrUnsupported) before tearing down
 		// the connection.
 		_ = stream0.Close()
 		select {
@@ -347,13 +343,7 @@ func (s *Server) handleStream0Auth(ctx context.Context, conn *quic.Conn, stream0
 		return "", ErrUnsupported
 	}
 
-	// 2. Check --exit enabled.
-	if !opts.Enabled {
-		_, _ = stream0.Write([]byte{ProtoVersion, StatusErrExitDisabled})
-		return "", ErrExitDisabled
-	}
-
-	// 3. Mint 32-byte random nonce and write [ver=1][StatusOK][nonce 32B].
+	// 2. Mint 32-byte random nonce and write [ver=1][StatusOK][nonce 32B].
 	var challenge [2 + AuthNonceLen]byte
 	challenge[0] = ProtoVersion
 	challenge[1] = StatusOK

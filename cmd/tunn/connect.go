@@ -42,7 +42,6 @@ func runConnect(args []string, stderr io.Writer) int {
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
-	exitFlag := fs.Bool("exit", env.Bool("TUNN_EXIT", true), "serve as a QUIC network exit for authorized room callers")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -53,7 +52,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		}
 	})
 
-	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag, !*exitFlag)
+	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag)
 
 	if foreground {
 		return runDaemonLoop(cfg, stderr, true)
@@ -196,12 +195,11 @@ func runDaemon(args []string, stderr io.Writer) int {
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
-	exitFlag := fs.Bool("exit", env.Bool("TUNN_EXIT", true), "serve as a QUIC network exit for authorized room callers")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
 
-	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag, !*exitFlag)
+	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag)
 	return runDaemonLoop(cfg, stderr, false)
 }
 
@@ -253,7 +251,7 @@ func runDaemonLoop(cfg node.Config, stderr io.Writer, requirePrefsFile bool) int
 // nodeConfig builds the node.Config shared by `connect` (install) and `_daemon`
 // (foreground loop): the server, the ssh command and the cache/state/data dirs
 // from the environment, and the login-shell command.
-func nodeConfig(relay, shell string, noRelay, noMDNS, noExit bool) node.Config {
+func nodeConfig(relay, shell string, noRelay, noMDNS bool) node.Config {
 	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
@@ -267,7 +265,6 @@ func nodeConfig(relay, shell string, noRelay, noMDNS, noExit bool) node.Config {
 		Shell:    strings.TrimSpace(shell),
 		NoRelay:  noRelay,
 		NoMDNS:   noMDNS,
-		NoExit:   noExit,
 		Log:      os.Stderr,
 	}
 }

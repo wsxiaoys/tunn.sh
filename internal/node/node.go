@@ -54,10 +54,6 @@ type Config struct {
 	// `tunn connect --mdns=false` / `tunn _daemon --mdns=false` / TUNN_MDNS=0.
 	NoMDNS bool
 
-	// NoExit opts a node out of serving as a QUIC network exit (tunn-exit/1).
-	// Set by `tunn connect --exit=false` / `tunn _daemon --exit=false` / TUNN_EXIT=0.
-	NoExit bool
-
 	// ExitServer optionally injects a configured *exit.Server (nil uses default
 	// production settings). Used by tests; production leaves it nil.
 	ExitServer *exit.Server
@@ -292,7 +288,7 @@ func Run(ctx context.Context, cfg Config) error {
 		direct.status = status
 		direct.subscribeNetmon = cfg.hooks.netmon()
 		direct.mdnsEnabled = !cfg.NoMDNS && env.Bool("TUNN_MDNS", true)
-		direct.exitEnabled = !cfg.NoExit && env.Bool("TUNN_EXIT", true)
+		direct.exitEnabled = !cfg.NoRelay
 		if cfg.ExitServer != nil {
 			direct.exitSrv = cfg.ExitServer
 		}

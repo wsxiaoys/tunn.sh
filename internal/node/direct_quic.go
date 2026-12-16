@@ -134,6 +134,9 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			if offersProto(hello.SupportedProtos, proto.DirectALPNExit) {
+				if !d.exitEnabled {
+					return nil, errors.New("direct: unsupported ALPN")
+				}
 				// Exit connections require a valid punch token (or LAN token)
 				// in EncodeDirectSNI; ticket-only SNIs are never admitted.
 				if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok {
@@ -368,6 +371,9 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 // punch token, keeps unauthSlot held until Stream 0 SSH-key authentication
 // succeeds, and only then accepts outbound TCP streams 1..N.
 func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string) {
+	if !d.exitEnabled {
+		return
+	}
 	tok, _, ok := proto.ParseDirectSNI(state.TLS.ServerName)
 	if !ok {
 		return
@@ -393,7 +399,6 @@ func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state 
 		srv = &exit.Server{}
 	}
 	srv.ServeConn(ctx, conn, stream0, exit.ServeOptions{
-		Enabled:         d.exitEnabled,
 		PrefaceTimeout:  d.prefaceTimeout,
 		HostPub:         hostPub,
 		AuthAndRegister: d.srv.authExitConn,
