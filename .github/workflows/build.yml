@@ -43,7 +43,7 @@ jobs:
       release_ios: ${{ steps.filter.outputs.release_ios }}
       play_upload: ${{ steps.filter.outputs.play_upload }}
       web_app: ${{ steps.filter.outputs.web_app }}
-      web_panel: ${{ steps.filter.outputs.web_panel }}
+      web_ui: ${{ steps.filter.outputs.web_ui }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           emit_all_true() {
-            for out in go flutter pbxproj ios_test release_ios play_upload web_app web_panel; do
+            for out in go flutter pbxproj ios_test release_ios play_upload web_app web_ui; do
               echo "$out=true" >> "$GITHUB_OUTPUT"
             done
           }
@@ -86,7 +86,7 @@ jobs:
           release_ios_changed=false
           play_upload_changed=false
           web_app_changed=false
-          web_panel_changed=false
+          web_ui_changed=false
 
           if grep -qEv '^(flutter|web/app)/' <<< "$files"; then
             go_changed=true
@@ -109,8 +109,8 @@ jobs:
           if grep -qE '^(web/app/|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_app_changed=true
           fi
-          if grep -qE '^(web/panel/|cmd/tunn/ui/|\.github/workflows/build\.yml$)' <<< "$files"; then
-            web_panel_changed=true
+          if grep -qE '^(cmd/tunn/webui/|cmd/tunn/up\.go$|cmd/tunn/up_localapi\.go$|cmd/tunn/up_exit\.go$|cmd/tunn/up_exit_test\.go$|\.github/workflows/build\.yml$)' <<< "$files"; then
+            web_ui_changed=true
           fi
 
           echo "go=$go_changed" >> "$GITHUB_OUTPUT"
@@ -120,7 +120,7 @@ jobs:
           echo "release_ios=$release_ios_changed" >> "$GITHUB_OUTPUT"
           echo "play_upload=$play_upload_changed" >> "$GITHUB_OUTPUT"
           echo "web_app=$web_app_changed" >> "$GITHUB_OUTPUT"
-          echo "web_panel=$web_panel_changed" >> "$GITHUB_OUTPUT"
+          echo "web_ui=$web_ui_changed" >> "$GITHUB_OUTPUT"
 
   # PR gate: formatting and vet only, so a pull request gets a verdict in about
   # a minute instead of the full platform matrix.
@@ -162,6 +162,13 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/tunn
           CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go vet ./cmd/tunn
           CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o /dev/null ./cmd/tunn
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: cmd/tunn/webui/package-lock.json
+      - name: build webui bundle
+        run: make webui
       - name: go test -race
         run: go test -race ./... -count=1
       - name: build libtunn (cgo)
@@ -187,6 +194,15 @@ jobs:
       - name: go vet (macos)
         if: needs.changes.outputs.go == 'true'
         run: go vet ./...
+      - uses: actions/setup-node@v4
+        if: needs.changes.outputs.go == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: cmd/tunn/webui/package-lock.json
+      - name: build webui bundle (macos)
+        if: needs.changes.outputs.go == 'true'
+        run: make webui
       - name: go test -race (macos)
         if: needs.changes.outputs.go == 'true'
         run: go test -race ./... -count=1
@@ -234,6 +250,8 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIM_UDID" \
             -parallel-testing-enabled NO
 
+  # Windows runs without make/node, so cmd/tunn tests exercise the placeholder
+  # web UI path and skip built-UI asset assertions.
   windows:
     name: go test & ps1 (windows)
     needs: changes
@@ -386,33 +404,29 @@ jobs:
       - name: dry-run wrangler deploy
         run: WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run --outdir /tmp/web-app-dist
 
-  web_panel:
-    name: web panel check
+  web_ui:
+    name: web ui check
     needs: changes
-    if: needs.changes.outputs.web_panel == 'true'
+    if: needs.changes.outputs.web_ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: web/panel
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: web/panel/package-lock.json
-      - name: install web panel dependencies
-        run: npm ci --no-audit --no-fund
-      - name: typecheck
-        run: npm run typecheck
-      - name: unit tests
-        run: npm test
-      - name: build panel bundle
-        run: npm run build
-      - name: verify committed bundle is up to date
-        working-directory: .
-        run: git diff --exit-code -- cmd/tunn/ui
+          cache-dependency-path: cmd/tunn/webui/package-lock.json
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: webui typecheck & unit tests
+        run: make webui-check
+      - name: build webui bundle
+        run: make webui
+      - name: go test cmd/tunn with built webui
+        run: go test ./cmd/tunn/... -count=1
 
   # Manual-only, non-blocking cross-stack QA matrix (not a required check).
   # Muxers (hc/rex/herdr/tuios) are not installed on stock ubuntu-latest, so

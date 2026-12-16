@@ -20,5 +20,9 @@
 /.cloudflare/
 /web/app/node_modules/
 /web/app/.wrangler/
-/web/panel/node_modules/
+
+# local `tunn up` web UI build + deps
+/cmd/tunn/webui/node_modules/
+/cmd/tunn/webui/dist/*
+!/cmd/tunn/webui/dist/.gitkeep
 

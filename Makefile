@@ -41,9 +41,9 @@ dev: build
 	@echo "connect node: ssh -p 2222 127.0.0.1 connect | sh"
 	./bin/tunn.sh --rooms $(STATE)/rooms --key $(STATE)/host_ed25519 --addr $(ADDR) --public $(PUBLIC)
 
-## build: compile the server (bin/tunn.sh) and the static client it hands out (bin/tunn)
+## build: build the web UI and compile the server (bin/tunn.sh) and static client (bin/tunn); plain `go build` embeds a placeholder panel
 .PHONY: build
-build:
+build: webui
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/tunn.sh ./cmd/tunn.sh
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/tunn ./cmd/tunn
 
@@ -209,21 +209,20 @@ loadtest: build
 preview:
 	@PREVIEW=1 $(GO) test ./internal/tui/ -run TestPreview -count=1 -v
 
-## panel: build the embedded `tunn up` React panel bundle into cmd/tunn/ui/
-.PHONY: panel panel-build
-panel: panel-build
-panel-build:
-	cd web/panel && npm run build
+## webui: install deps and build the embedded `tunn up` web UI into cmd/tunn/webui/dist/
+.PHONY: webui
+webui:
+	cd cmd/tunn/webui && npm ci --no-audit --no-fund && npm run build && touch dist/.gitkeep
 
-## panel-dev: run the `tunn up` React panel Vite dev server
-.PHONY: panel-dev
-panel-dev:
-	cd web/panel && npm run dev
+## webui-dev: run the `tunn up` web UI Vite dev server
+.PHONY: webui-dev
+webui-dev:
+	cd cmd/tunn/webui && npm run dev
 
-## panel-test: run typecheck and unit tests for the `tunn up` React panel
-.PHONY: panel-test
-panel-test:
-	cd web/panel && npm run typecheck && npm test
+## webui-check: install deps and run typecheck and unit tests for the `tunn up` web UI
+.PHONY: webui-check
+webui-check:
+	cd cmd/tunn/webui && npm ci --no-audit --no-fund && npm run typecheck && npm test
 
 ## web-app-dev: serve web/app locally (uses wrangler dev when installed, else python3 http.server)
 .PHONY: web-app-dev
@@ -255,7 +254,10 @@ vet:
 tidy:
 	$(GO) mod tidy
 
-## clean: remove build artifacts and local dev state
+## clean: remove build artifacts, generated web UI dist, and local dev state
 .PHONY: clean
 clean:
-	rm -rf bin $(STATE)
+	rm -rf bin $(STATE) cmd/tunn/webui/node_modules
+	@mkdir -p cmd/tunn/webui/dist
+	find cmd/tunn/webui/dist -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
+	@touch cmd/tunn/webui/dist/.gitkeep

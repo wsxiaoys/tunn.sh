@@ -29,21 +29,53 @@ func (rt *upRuntime) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/exit", rt.handleExit)
 	mux.HandleFunc("/v1/logs", rt.handleLogs)
 
-	sub, err := fs.Sub(uiFS, "ui")
+	sub, err := fs.Sub(uiFS, "webui/dist")
 	if err != nil {
 		panic(err)
 	}
+	mux.Handle("/", newWebUIHandler(sub))
+	return mux
+}
+
+const webUIPlaceholderHTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>tunn up</title></head>
+<body>
+<h1>tunn up web UI not built</h1>
+<p>This binary was built without the embedded web UI bundle. Run <code>make webui</code> (or <code>make build</code>) to build it.</p>
+</body>
+</html>
+`
+
+func hasWebUIBundle(sub fs.FS) bool {
+	f, err := sub.Open("index.html")
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+func newWebUIHandler(sub fs.FS) http.Handler {
+	hasBundle := hasWebUIBundle(sub)
 	fileSrv := http.FileServer(http.FS(sub))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
+		if !hasBundle {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, webUIPlaceholderHTML)
+			}
+			return
+		}
 		fileSrv.ServeHTTP(w, r)
 	})
-	return mux
 }
 
 // localSecurityMiddleware enforces:
