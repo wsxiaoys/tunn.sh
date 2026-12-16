@@ -1,8 +1,6 @@
 import 'dart:async';
-import 'dart:ui';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:tunn_app/core/domain/agent_display.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
@@ -55,8 +53,8 @@ class RoomPage extends StatefulWidget {
   final AppPalette palette;
   final OpenTerminalCallback onOpenTerminal;
 
-  /// Closes an agent tab on a node from the long-press context menu in the
-  /// Agents section. When null, long-press close is disabled.
+  /// Closes an agent tab on a node when swiped left in the Agents section.
+  /// When null, swipe-left close is disabled.
   final CloseAgentTabCallback? onCloseAgentTab;
 
   final VoidCallback onOpenAppearance;
@@ -90,6 +88,7 @@ class RoomPage extends StatefulWidget {
 class _RoomPageState extends State<RoomPage> {
   final Set<String> _inFlightCloseKeys = <String>{};
   final Set<String> _closedKeys = <String>{};
+  final Map<String, int> _dismissGenerations = <String, int>{};
   String? _roomName;
   int _roomEpoch = 0;
 
@@ -136,6 +135,7 @@ class _RoomPageState extends State<RoomPage> {
     _roomName = nextRoomName;
     _inFlightCloseKeys.clear();
     _closedKeys.clear();
+    _dismissGenerations.clear();
   }
 
   void _onControllerChanged() {
@@ -144,20 +144,34 @@ class _RoomPageState extends State<RoomPage> {
       _resetRoomState(room?.room);
       return;
     }
-    if (_closedKeys.isEmpty) return;
+    if (_closedKeys.isEmpty && _dismissGenerations.isEmpty) return;
     final liveKeys = <String>{
       for (final node in room.nodes)
         for (final agent in node.agents) _agentKey(node, agent),
     };
     _closedKeys.removeWhere((key) => !liveKeys.contains(key));
+    _dismissGenerations.removeWhere((key, _) => !liveKeys.contains(key));
   }
 
   Future<void> _closeAgent(RoomNode node, RoomAgent agent) async {
-    final callback = widget.onCloseAgentTab;
-    if (!node.online || callback == null) return;
     final key = _agentKey(node, agent);
-    if (_inFlightCloseKeys.contains(key)) return;
+    final callback = widget.onCloseAgentTab;
+    if (!node.online || callback == null || _inFlightCloseKeys.contains(key)) {
+      // A Dismissible whose resize animation already completed must unmount on
+      // the next frame; bump its generation so it remounts cleanly.
+      setState(() {
+        _dismissGenerations[key] = (_dismissGenerations[key] ?? 0) + 1;
+      });
+      return;
+    }
     final epoch = _roomEpoch;
+
+    final unmountFrame = Completer<void>();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!unmountFrame.isCompleted) {
+        unmountFrame.complete();
+      }
+    });
 
     setState(() {
       _closedKeys.add(key);
@@ -169,6 +183,12 @@ class _RoomPageState extends State<RoomPage> {
       ok = await callback(node, agent);
     } catch (_) {
       ok = false;
+    }
+
+    if (!ok && !unmountFrame.isCompleted) {
+      // Ensure the dismissed Dismissible has been unmounted on the frame
+      // following onDismissed before rolling the row back into the tree.
+      await unmountFrame.future;
     }
 
     if (!mounted || epoch != _roomEpoch) return;
@@ -230,201 +250,19 @@ class _RoomPageState extends State<RoomPage> {
     );
   }
 
-  Future<void> _openAgentContextMenu(
-    BuildContext rowContext, {
-    required _AgentEntry entry,
-    required DateTime now,
-  }) async {
-    final box = rowContext.findRenderObject() as RenderBox?;
-    if (box == null || !box.hasSize) return;
-    final cardRect = box.localToGlobal(Offset.zero) & box.size;
-    final epoch = _roomEpoch;
-    final key = _agentKey(entry.node, entry.agent);
-
-    unawaited(HapticFeedback.mediumImpact());
-
-    final confirmed = await showGeneralDialog<bool>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: 'Dismiss',
-      barrierColor: Colors.transparent,
-      transitionDuration: const Duration(milliseconds: 160),
-      pageBuilder: (dialogContext, _, _) {
-        final theme = Theme.of(dialogContext);
-        final scheme = theme.colorScheme;
-        final dangerColor = widget.palette.dangerFor(theme.brightness);
-        final mediaSize = MediaQuery.sizeOf(dialogContext);
-        final padding = MediaQuery.paddingOf(dialogContext);
-
-        const menuWidth = 210.0;
-        const estimatedMenuHeight = 48.0;
-        const gap = 10.0;
-
-        final safeTop = padding.top + 8.0;
-        final safeBottom = mediaSize.height - padding.bottom - 8.0;
-        final maxCardTop = (safeBottom - cardRect.height).clamp(
-          safeTop,
-          safeBottom,
-        );
-        final liftedRect = Rect.fromLTWH(
-          cardRect.left,
-          cardRect.top.clamp(safeTop, maxCardTop),
-          cardRect.width,
-          cardRect.height,
-        );
-
-        final aboveTop = liftedRect.top - estimatedMenuHeight - gap;
-        final placeAbove = aboveTop >= safeTop;
-        final maxMenuRight = (mediaSize.width - menuWidth - 8.0).clamp(
-          8.0,
-          mediaSize.width,
-        );
-        final menuRight = (mediaSize.width - liftedRect.right).clamp(
-          8.0,
-          maxMenuRight,
-        );
-
-        final zeroMarginTheme = theme.copyWith(
-          cardTheme: theme.cardTheme.copyWith(margin: EdgeInsets.zero),
-        );
-        final cardShape = theme.cardTheme.shape;
-        final cardRadius = cardShape is RoundedRectangleBorder
-            ? cardShape.borderRadius
-            : BorderRadius.circular(10);
-
-        final isDark = theme.brightness == Brightness.dark;
-        final menuSurface = isDark
-            ? Color.alphaBlend(
-                Colors.white.withValues(alpha: 0.05),
-                scheme.surfaceContainerHighest,
-              )
-            : scheme.surfaceContainerLowest;
-        final hairlineColor = isDark
-            ? Colors.white.withValues(alpha: 0.12)
-            : scheme.outlineVariant.withValues(alpha: 0.65);
-
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => Navigator.of(dialogContext).pop(false),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
-                  child: ColoredBox(
-                    color: Colors.black.withValues(alpha: 0.42),
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              left: liftedRect.left,
-              top: liftedRect.top,
-              width: liftedRect.width,
-              child: IgnorePointer(
-                child: Transform.scale(
-                  scale: 1.015,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: cardRadius,
-                      border: Border.all(color: hairlineColor),
-                    ),
-                    child: Theme(
-                      data: zeroMarginTheme,
-                      child: AgentListRow(
-                        nodeName: entry.node.name,
-                        agent: entry.agent,
-                        palette: widget.palette,
-                        relativeTime: formatCompactRelativeTime(
-                          entry.agent.effectiveSince,
-                          now: now,
-                        ),
-                        onTap: null,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              right: menuRight,
-              bottom: placeAbove
-                  ? mediaSize.height - (liftedRect.top - gap)
-                  : null,
-              top: placeAbove ? null : liftedRect.bottom + gap,
-              width: menuWidth,
-              child: Material(
-                color: menuSurface,
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  side: BorderSide(color: hairlineColor),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  key: ValueKey('room-agent-close:$key'),
-                  onTap: () => Navigator.of(dialogContext).pop(true),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Close tab',
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: dangerColor,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                        Icon(
-                          Icons.delete_outline_rounded,
-                          color: dangerColor,
-                          size: 20,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-      transitionBuilder: (dialogContext, animation, _, child) {
-        final curved = CurvedAnimation(
-          parent: animation,
-          curve: Curves.easeOutCubic,
-          reverseCurve: Curves.easeInCubic,
-        );
-        return FadeTransition(
-          opacity: curved,
-          child: ScaleTransition(
-            scale: Tween<double>(begin: 0.96, end: 1.0).animate(curved),
-            child: child,
-          ),
-        );
-      },
-    );
-
-    if (confirmed == true && mounted && epoch == _roomEpoch) {
-      unawaited(_closeAgent(entry.node, entry.agent));
-    }
-  }
-
-  Widget _agentRow(
-    BuildContext context, {
-    required _AgentEntry entry,
-    required DateTime now,
-  }) {
+  Widget _agentRow({required _AgentEntry entry, required DateTime now}) {
     final key = _agentKey(entry.node, entry.agent);
     final canClose = entry.node.online && widget.onCloseAgentTab != null;
+    final dismissGen = _dismissGenerations[key] ?? 0;
 
-    return Builder(
-      builder: (rowContext) => AgentListRow(
+    return Dismissible(
+      key: ValueKey('room-agent-dismiss:$_roomEpoch:$key:$dismissGen'),
+      direction: canClose ? DismissDirection.endToStart : DismissDirection.none,
+      confirmDismiss: (_) async =>
+          canClose && !_inFlightCloseKeys.contains(key),
+      onDismissed: (_) => unawaited(_closeAgent(entry.node, entry.agent)),
+      background: const _AgentCloseBackground(),
+      child: AgentListRow(
         rowKey: ValueKey('room-agent-row:$key'),
         nodeName: entry.node.name,
         agent: entry.agent,
@@ -437,11 +275,6 @@ class _RoomPageState extends State<RoomPage> {
             ? () => widget.onOpenTerminal(
                 entry.node,
                 initialTabId: entry.agent.tab,
-              )
-            : null,
-        onLongPress: canClose
-            ? () => unawaited(
-                _openAgentContextMenu(rowContext, entry: entry, now: now),
               )
             : null,
       ),
@@ -502,7 +335,7 @@ class _RoomPageState extends State<RoomPage> {
             const TunnSectionLabel('Agents'),
             const SizedBox(height: TunnSpace.md),
             for (final entry in visibleAgents) ...[
-              _agentRow(context, entry: entry, now: now),
+              _agentRow(entry: entry, now: now),
               const SizedBox(height: 8),
             ],
           ],
@@ -649,6 +482,25 @@ class _NodeCard extends StatelessWidget {
 }
 
 typedef _AgentEntry = ({RoomNode node, RoomAgent agent});
+
+/// The remove background a swipe-left reveals behind an agent row.
+class _AgentCloseBackground extends StatelessWidget {
+  const _AgentCloseBackground();
+
+  @override
+  Widget build(BuildContext context) {
+    final danger = Theme.of(context).colorScheme.error;
+    return Container(
+      alignment: Alignment.centerRight,
+      padding: const EdgeInsets.symmetric(horizontal: TunnSpace.xl),
+      decoration: BoxDecoration(
+        color: danger.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(TunnRadius.control),
+      ),
+      child: Icon(Icons.delete_outline_rounded, color: danger),
+    );
+  }
+}
 
 int _agentStateOrder(AgentState state) => switch (state) {
   AgentState.blocked => 0,
