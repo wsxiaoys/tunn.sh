@@ -35,7 +35,7 @@ Expose any QUIC-reachable (`StreamRelay`-capable) room node as a zero-root, zero
   - Add minimal additive `Relay bool` field to `infoNode` (`internal/server/info.go`) so clients can see `StreamRelay`-capable exit candidates in `/info` without probing every node.
   - A node serves exit iff it advertises `StreamRelay` (peer-relay enabled; `--peer-relay=false` / `TUNN_PEER_RELAY=0` is the only opt-out — no separate exit flag).
   - `DialExitQUIC` in `internal/dial` (`direct` / `direct-wan` / `peer-relay` only; never central TCP `relay`; never `internal/resume`; bypasses `DirectALPN3` early-race/ticket paths; returns an owned `*ExitConn` whose `Close()` cleanly retires `tr`/`relayTr`/`genevePC`/`pc`).
-  - Desktop control built into `tunn up` web panel (no new top-level `tunn exit` CLI subcommand; `ExitPort` persisted in `prefs.json`, `--exit-port` override).
+  - Desktop control built into `tunn up` web panel (no new top-level `tunn exit` CLI subcommand; `--exit-port` flag (default 22880) + `up.json` runtime state, not persisted in `prefs.json`).
 - **Data plane (`internal/exit`, `internal/node/quic.go`, `internal/dial/quic.go`, `cmd/tunn/up*`)**:
   - Dedicated loopback-only unified Mixed (SOCKS5 TCP+UDP + HTTP/1.1 keep-alive) proxy in `internal/exit` on `127.0.0.1:22880` (no auth on loopback, no non-loopback bind, leaving mobile `internal/socks.Server` untouched):
     - `*.tunn:<port>` → routes to the target room node's loopback;

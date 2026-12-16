@@ -26,7 +26,7 @@ import (
 	"tunn.sh/internal/webproxy"
 )
 
-func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
+func TestUpExitPortFlagsNoPrefsPersistence(t *testing.T) {
 	home, _ := statusEnv(t)
 	stubUpOS(t, "linux")
 
@@ -34,6 +34,7 @@ func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
 	invalidCases := [][]string{
 		{"up", "--exit-port", "0"},
 		{"up", "--exit-port", "70000"},
+		{"up", "--port", "22880"},
 		{"up", "--port", "22880", "--exit-port", "22880"},
 		{"_up", "--exit-port", "0"},
 		{"_up", "--exit-port", "70000"},
@@ -46,8 +47,8 @@ func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
 		}
 	}
 
-	// Explicit --exit-port saves to prefs.json, passes --exit-port to _up unit,
-	// and prints both SOCKS5 and HTTP exit URLs.
+	// Explicit --exit-port passes --exit-port to the _up unit, prints both
+	// SOCKS5 and HTTP exit URLs, and does NOT create or touch prefs.json.
 	var out, errb strings.Builder
 	if code := runUp([]string{"--port", "22879", "--exit-port", "23880", "--no-open"}, &out, &errb); code != 0 {
 		t.Fatalf("runUp(--exit-port 23880) exit = %d, want 0 (stderr %q)", code, errb.String())
@@ -63,12 +64,8 @@ func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
 			t.Errorf("runUp output missing %q:\n%s", want, got)
 		}
 	}
-	p, err := prefs.Load(env.DataDir())
-	if err != nil {
-		t.Fatalf("prefs.Load: %v", err)
-	}
-	if p.ExitPort != 23880 {
-		t.Fatalf("prefs.ExitPort = %d, want 23880", p.ExitPort)
+	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("prefs.json should not be created by --exit-port, stat err = %v", err)
 	}
 	unitBytes, err := os.ReadFile(usersvc.UnitPath(home, upUnitName))
 	if err != nil {
@@ -78,15 +75,18 @@ func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
 		t.Errorf("systemd unit missing --exit-port 23880:\n%s", unitBytes)
 	}
 
-	// Subsequent runUp without --exit-port resolves 23880 from prefs.json
-	// without adding --exit-port to the unit argv.
+	// Subsequent plain runUp without --exit-port uses default 22880 again
+	// (NOT 23880) and omits --exit-port from the unit argv.
 	out.Reset()
 	errb.Reset()
 	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
 		t.Fatalf("runUp(default) exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
-	if !strings.Contains(out.String(), "socks5h://127.0.0.1:23880") {
-		t.Errorf("runUp(default) did not use persisted exit_port 23880:\n%s", out.String())
+	if !strings.Contains(out.String(), "socks5h://127.0.0.1:22880") || !strings.Contains(out.String(), "http://127.0.0.1:22880") {
+		t.Errorf("runUp(default) did not revert to default exit port 22880:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "23880") {
+		t.Errorf("runUp(default) unexpectedly reused previous exit port 23880:\n%s", out.String())
 	}
 	unitBytes, err = os.ReadFile(usersvc.UnitPath(home, upUnitName))
 	if err != nil {
@@ -94,6 +94,74 @@ func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
 	}
 	if strings.Contains(string(unitBytes), "--exit-port") {
 		t.Errorf("systemd unit should omit --exit-port when flag not passed:\n%s", unitBytes)
+	}
+
+	// Pre-existing prefs.json remains byte-for-byte unchanged on explicit --exit-port.
+	if err := prefs.Save(env.DataDir(), prefs.Default()); err != nil {
+		t.Fatalf("prefs.Save: %v", err)
+	}
+	prefsBefore, err := os.ReadFile(prefs.Path(env.DataDir()))
+	if err != nil {
+		t.Fatalf("read prefs.json before: %v", err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := runUp([]string{"--port", "22879", "--exit-port", "23880", "--no-open"}, &out, &errb); code != 0 {
+		t.Fatalf("runUp(--exit-port 23880 with prefs) exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	prefsAfter, err := os.ReadFile(prefs.Path(env.DataDir()))
+	if err != nil {
+		t.Fatalf("read prefs.json after: %v", err)
+	}
+	if string(prefsAfter) != string(prefsBefore) {
+		t.Fatalf("prefs.json modified by --exit-port:\nbefore: %s\nafter:  %s", prefsBefore, prefsAfter)
+	}
+
+	// serveUp records the explicit exit port in up.json and defaults 0 -> 22880.
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	var seenExitPorts []int
+	upExitListenAddr = func(port int) string {
+		seenExitPorts = append(seenExitPorts, port)
+		return "127.0.0.1:0"
+	}
+	for _, cfgPort := range []int{23880, 0} {
+		ctx, cancel := context.WithCancel(context.Background())
+		readyCh := make(chan string, 1)
+		doneCh := make(chan int, 1)
+		go func(ep int) {
+			doneCh <- serveUp(ctx, upDaemonConfig{
+				Addr:       "127.0.0.1:0",
+				ExitPort:   ep,
+				Relay:      "127.0.0.1:9",
+				LogPath:    upLogPath(),
+				Foreground: true,
+				OnReady:    func(bound string) { readyCh <- bound },
+			}, &strings.Builder{})
+		}(cfgPort)
+		select {
+		case <-readyCh:
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("serveUp(ExitPort=%d) did not become ready", cfgPort)
+		}
+		st, ok, err := loadUpState(upStatePath())
+		if err != nil || !ok || st.ExitPort <= 0 {
+			cancel()
+			t.Fatalf("up.json after serveUp(ExitPort=%d) = (%+v, %v, %v), want positive ExitPort", cfgPort, st, ok, err)
+		}
+		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("serveUp(ExitPort=%d) did not shut down", cfgPort)
+		}
+	}
+	if len(seenExitPorts) != 2 || seenExitPorts[0] != 23880 || seenExitPorts[1] != upDefaultExitPort {
+		t.Fatalf("serveUp requested exit ports = %v, want [23880 %d]", seenExitPorts, upDefaultExitPort)
 	}
 }
 

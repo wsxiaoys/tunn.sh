@@ -51,6 +51,9 @@ const (
 	// upDefaultRelay is the relay `_up` resolves node names against.
 	upDefaultRelay = "tunn.sh"
 
+	// upDefaultExitPort is the default loopback port for the local mixed exit proxy.
+	upDefaultExitPort = 22880
+
 	// upReadyTimeout bounds how long `tunn up` waits for the freshly started
 	// service's LocalAPI to answer.
 	upReadyTimeout = 5 * time.Second
@@ -77,7 +80,7 @@ const (
 // upDaemonConfig configures `tunn _up` and `tunn up --foreground`.
 type upDaemonConfig struct {
 	Addr       string       // loopback listen address (127.0.0.1:<port>)
-	ExitPort   int          // loopback port for the local mixed exit proxy (0 -> prefs EffectiveExitPort)
+	ExitPort   int          // loopback port for the local mixed exit proxy (0 -> upDefaultExitPort)
 	Relay      string       // relay ssh host the node names resolve against
 	Log        io.Writer    // additional log sink (e.g. stderr in -f mode)
 	LogPath    string       // file path to tee logs to (default $TUNN_STATE/up.log)
@@ -152,7 +155,7 @@ func saveUpState(path string, st upState) error {
 func runUp(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("up", usageUp, stderr)
 	port := fs.Int("port", upDefaultPort, "loopback port for the local panel and browser proxy")
-	exitPortFlag := fs.Int("exit-port", prefs.DefaultExitPort, "loopback port for the local mixed exit proxy")
+	exitPortFlag := fs.Int("exit-port", upDefaultExitPort, "loopback port for the local mixed exit proxy")
 	relay := fs.String("relay", upDefaultRelay, "tunn.sh relay address (host or host:port)")
 	var foreground bool
 	fs.BoolVar(&foreground, "f", false, "run in the foreground without installing a user service")
@@ -177,26 +180,15 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		}
 	})
 
-	var resolvedExitPort int
-	if exitPortExplicit {
-		if *exitPortFlag < 1 || *exitPortFlag > 65535 {
-			fmt.Fprintf(stderr, "tunn.sh: up: invalid --exit-port %d\n", *exitPortFlag)
-			return exitUsage
-		}
-		resolvedExitPort = *exitPortFlag
-	} else {
-		p, _ := prefs.Load(env.DataDir())
-		resolvedExitPort = p.EffectiveExitPort()
-	}
-	if resolvedExitPort == *port {
-		fmt.Fprintf(stderr, "tunn.sh: up: --exit-port %d must differ from --port %d\n", resolvedExitPort, *port)
+	if *exitPortFlag < 1 || *exitPortFlag > 65535 {
+		fmt.Fprintf(stderr, "tunn.sh: up: invalid --exit-port %d\n", *exitPortFlag)
 		return exitUsage
 	}
-	if exitPortExplicit {
-		if err := updateExitPortPref(resolvedExitPort); err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: up: save prefs.json failed: %v\n", err)
-		}
+	if *exitPortFlag == *port {
+		fmt.Fprintf(stderr, "tunn.sh: up: --exit-port %d must differ from --port %d\n", *exitPortFlag, *port)
+		return exitUsage
 	}
+	resolvedExitPort := *exitPortFlag
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
 	exitAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(resolvedExitPort))
@@ -344,9 +336,6 @@ func runUpDaemon(args []string, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "tunn.sh: _up: --exit-port %d must differ from --port %d\n", *exitPortFlag, *port)
 			return exitUsage
 		}
-		if err := updateExitPortPref(*exitPortFlag); err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: _up: save prefs.json failed: %v\n", err)
-		}
 	}
 
 	targetLog := upLogPath()
@@ -408,14 +397,14 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	actualAddr := ln.Addr().String()
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 
-	// Load persisted browser-proxy and exit-port preferences from prefs.json.
+	// Load persisted browser-proxy preferences from prefs.json.
 	initialPrefs, _ := prefs.Load(env.DataDir())
 	initialWebEnabled := initialPrefs.Web.Enabled
 	initialRewrite := initialPrefs.Web.Rewrite
 
 	exitPort := cfg.ExitPort
 	if exitPort <= 0 {
-		exitPort = initialPrefs.EffectiveExitPort()
+		exitPort = upDefaultExitPort
 	}
 	exitClient := exit.NewClient(exit.ClientConfig{
 		Dial: upExitDial(cfg.Relay, logWriter),
@@ -848,11 +837,10 @@ func localDeviceStatus() deviceStatus {
 		PAC:       "http://" + listen + webproxy.PACPath,
 		PACState:  "off",
 	}
-	exitPort := prefs.DefaultExitPort
+	exitPort := upDefaultExitPort
 	if p, err := prefs.Load(env.DataDir()); err == nil {
 		ds.WebEnabled = p.Web.Enabled
 		ds.Rewrite = p.Web.Rewrite
-		exitPort = p.EffectiveExitPort()
 	}
 	if st, ok, err := loadUpState(upStatePath()); err == nil && ok && st.ExitPort > 0 {
 		exitPort = st.ExitPort
