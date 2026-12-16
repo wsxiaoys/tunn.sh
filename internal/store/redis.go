@@ -642,6 +642,64 @@ func (s *Redis) DeletePushEndpoint(fp string) error {
 	return s.c.Del(ctx, redisPushKey(fp), redisLiveStartKey(fp)).Err()
 }
 
+// UpdatePushEndpoint atomically reads, transforms, and persists the push
+// endpoint for fp under WATCH/MULTI/EXEC, retrying on concurrent writes.
+func (s *Redis) UpdatePushEndpoint(fp string, fn func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error)) error {
+	if fp == "" {
+		return errors.New("store: push endpoint missing fingerprint")
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	key := redisPushKey(fp)
+	return s.txn(ctx, func(tx *redis.Tx) error {
+		var cur PushEndpoint
+		found := false
+		b, err := tx.Get(ctx, key).Bytes()
+		switch {
+		case errors.Is(err, redis.Nil):
+		case err != nil:
+			return unavailable(err)
+		default:
+			if err := json.Unmarshal(b, &cur); err != nil {
+				return fmt.Errorf("push endpoint %s: %w", fp, err)
+			}
+			found = true
+		}
+
+		next, action, err := fn(cur, found)
+		if err != nil {
+			return err
+		}
+		switch action {
+		case PushUpdateAbort:
+			return nil
+		case PushUpdatePut:
+			if next.FP == "" {
+				next.FP = fp
+			} else if next.FP != fp {
+				return errors.New("store: push endpoint fingerprint mismatch")
+			}
+			enc, err := json.Marshal(next)
+			if err != nil {
+				return err
+			}
+			_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+				p.Set(ctx, key, enc, 0)
+				return nil
+			})
+			return err
+		case PushUpdateDelete:
+			_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+				p.Del(ctx, key, redisLiveStartKey(fp))
+				return nil
+			})
+			return err
+		default:
+			return fmt.Errorf("store: unknown push update action %d", action)
+		}
+	}, key)
+}
+
 // ClaimLiveStart atomically claims the right to send an iOS ActivityKit
 // push-to-start for fp for ttl. Returns true if this edge won the claim.
 func (s *Redis) ClaimLiveStart(fp, startToken string, ttl time.Duration) (bool, error) {

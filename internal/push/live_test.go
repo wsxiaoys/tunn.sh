@@ -590,24 +590,24 @@ func TestLiveCoordinatorIOSLingerExpiryClearsTokenAndReleasesClaim(t *testing.T)
 type casInterceptStore struct {
 	store.Store
 	store.PushRegistry
-	onGet func(fp string)
+	onUpdate func(fp string)
 }
 
-func (s *casInterceptStore) GetPushEndpoint(fp string) (store.PushEndpoint, bool, error) {
-	if s.onGet != nil {
-		s.onGet(fp)
+func (s *casInterceptStore) UpdatePushEndpoint(fp string, fn func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error)) error {
+	if s.onUpdate != nil {
+		s.onUpdate(fp)
 	}
-	return s.PushRegistry.GetPushEndpoint(fp)
+	return s.PushRegistry.UpdatePushEndpoint(fp, fn)
 }
 
 func TestLiveEndClearDoesNotClobberConcurrentUpdateToken(t *testing.T) {
 	t.Parallel()
 	var (
-		armed    atomic.Bool
-		getCalls atomic.Int32
-		targetFP string
-		initEP   store.PushEndpoint
-		redisSt  *store.Redis
+		armed       atomic.Bool
+		updateCalls atomic.Int32
+		targetFP    string
+		initEP      store.PushEndpoint
+		redisSt     *store.Redis
 	)
 	h := newLiveHarness(t, liveHarnessOpts{
 		wrapStore: func(st *store.Redis) store.Store {
@@ -615,13 +615,11 @@ func TestLiveEndClearDoesNotClobberConcurrentUpdateToken(t *testing.T) {
 			return &casInterceptStore{
 				Store:        st,
 				PushRegistry: st,
-				onGet: func(gotFP string) {
+				onUpdate: func(gotFP string) {
 					if !armed.Load() || gotFP != targetFP {
 						return
 					}
-					// Call 1 is the initial read in flush; call 2 is the CAS re-read
-					// right after EnqueueLive(LiveEventEnd).
-					if getCalls.Add(1) == 2 {
+					if updateCalls.Add(1) == 1 {
 						updated := initEP
 						updated.LiveUpdateToken = "upd-new"
 						updated.UpdatedAt = time.Now().UTC()
@@ -651,8 +649,8 @@ func TestLiveEndClearDoesNotClobberConcurrentUpdateToken(t *testing.T) {
 	if rec.summary.Event != LiveEventEnd || rec.ep.Token != "upd-old" {
 		t.Fatalf("unexpected end push: %+v", rec)
 	}
-	if got := getCalls.Load(); got < 2 {
-		t.Fatalf("expected CAS re-read (getCalls >= 2), got %d", got)
+	if got := updateCalls.Load(); got < 1 {
+		t.Fatalf("expected atomic CAS update (updateCalls >= 1), got %d", got)
 	}
 
 	ep, found, err := h.redis.GetPushEndpoint(targetFP)

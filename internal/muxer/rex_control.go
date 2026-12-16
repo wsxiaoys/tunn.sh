@@ -390,7 +390,10 @@ func rexControlHandshakeWithEvents(ctx context.Context, conn *websocket.Conn, on
 }
 
 func (c *rexControl) readLoop() {
-	defer close(c.done)
+	defer func() {
+		c.cancel()
+		close(c.done)
+	}()
 	for {
 		typ, data, err := c.conn.Read(c.ctx)
 		if err != nil {
@@ -428,6 +431,15 @@ func (c *rexControl) failAllPending(err error) {
 // Done returns a channel that is closed when the control reader goroutine exits.
 func (c *rexControl) Done() <-chan struct{} {
 	return c.done
+}
+
+// context returns the control connection's lifecycle context, cancelled as soon
+// as Close is called or the reader loop exits.
+func (c *rexControl) context() context.Context {
+	if c == nil || c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
 }
 
 // Call sends one JSON RPC request and awaits the response routed by request ID.
@@ -484,8 +496,8 @@ func (c *rexControl) Close() error {
 	var closeErr error
 	c.closeOnce.Do(func() {
 		c.pending.markClosed()
-		closeErr = c.conn.Close(websocket.StatusNormalClosure, "")
 		c.cancel()
+		closeErr = c.conn.Close(websocket.StatusNormalClosure, "")
 		select {
 		case <-c.done:
 		case <-time.After(500 * time.Millisecond):

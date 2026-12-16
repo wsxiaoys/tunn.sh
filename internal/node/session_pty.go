@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"io"
 	"os"
 	"os/exec"
@@ -42,11 +41,14 @@ func (s *session) serveCmd(cmd *exec.Cmd, readInput bool) error {
 	cmd.Env = buildEnv(s.env, p, agentSock, s.addrConn())
 	s.mu.Unlock()
 	q := s.term().muxQuery(false)
-	if m := muxer.Active(context.Background(), q); m != nil {
+	muxCtx, muxCancel := s.boundedCtx(stateTimeout)
+	m := muxer.Active(muxCtx, q)
+	muxCancel()
+	if m != nil {
 		cmd.Env = append(cmd.Env, m.ChildEnv()...)
 		if p != nil && keepSize {
 			if sq, ok := m.(muxer.SizeQuerier); ok {
-				szCtx, szCancel := context.WithTimeout(context.Background(), stateTimeout)
+				szCtx, szCancel := s.boundedCtx(stateTimeout)
 				cols, rows := sq.CurrentSize(szCtx, q)
 				szCancel()
 				if cols > 0 && rows > 0 {

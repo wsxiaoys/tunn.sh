@@ -69,9 +69,16 @@ func (l *hubEventLoop[E]) drainEventQueue() {
 	}
 }
 
-func (l *hubEventLoop[E]) drainQueued(onEvent func(E), onRefresh func()) {
+func (l *hubEventLoop[E]) drainQueued(connDone <-chan struct{}, onEvent func(E), onRefresh func()) {
 	for {
 		select {
+		case <-connDone:
+			return
+		default:
+		}
+		select {
+		case <-connDone:
+			return
 		case <-l.refreshCh:
 			l.drainEventQueue()
 			onRefresh()
@@ -114,6 +121,11 @@ func (l *hubEventLoop[E]) run(
 		select {
 		case <-connDone:
 			return
+		default:
+		}
+		select {
+		case <-connDone:
+			return
 		case <-extraCh:
 			if onExtra != nil {
 				onExtra()
@@ -124,7 +136,7 @@ func (l *hubEventLoop[E]) run(
 		case ev := <-l.eventCh:
 			onEvent(ev)
 		case reply := <-l.syncCh:
-			l.drainQueued(onEvent, onRefresh)
+			l.drainQueued(connDone, onEvent, onRefresh)
 			close(reply)
 		}
 	}

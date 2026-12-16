@@ -290,12 +290,31 @@ type PushEndpoint struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
+// PushUpdateAction tells PushRegistry.UpdatePushEndpoint what to persist after
+// running its transform callback.
+type PushUpdateAction uint8
+
+const (
+	// PushUpdateAbort leaves the stored push endpoint untouched.
+	PushUpdateAbort PushUpdateAction = iota
+	// PushUpdatePut writes the returned PushEndpoint to the registry.
+	PushUpdatePut
+	// PushUpdateDelete removes the push endpoint and any live-start claim.
+	PushUpdateDelete
+)
+
 // PushRegistry is the durable push-endpoint registry. Only the Redis store
 // implements it (the in-memory Local store has no push registry).
 type PushRegistry interface {
 	PutPushEndpoint(PushEndpoint) error
 	GetPushEndpoint(fp string) (PushEndpoint, bool, error)
 	DeletePushEndpoint(fp string) error
+	// UpdatePushEndpoint atomically reads, transforms, and persists the push
+	// endpoint for fp. fn receives the current endpoint (zero value when found
+	// is false) and returns the updated endpoint, the action to perform, and an
+	// optional error. Returning PushUpdateAbort or a non-nil error commits
+	// nothing. fn may be invoked more than once under concurrent writes.
+	UpdatePushEndpoint(fp string, fn func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error)) error
 }
 
 // LiveStartClaimer provides cross-edge deduplication for iOS ActivityKit

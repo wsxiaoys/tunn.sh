@@ -191,3 +191,78 @@ func TestLaunchDoesNotBlockOnEnsure(t *testing.T) {
 		t.Fatal("ensure never ran in the launched goroutine")
 	}
 }
+
+// TestSessionBoundedCtxCancelsOnHangup verifies that session.boundedCtx caps
+// muxer probes at stateTimeout and cancels immediately when the session hangs
+// up, and that protoSource() propagates that bounded/cancellable context to
+// muxer.Active.
+func TestSessionBoundedCtxCancelsOnHangup(t *testing.T) {
+	// Direct boundedCtx check: deadline within stateTimeout and cancels on hangup.
+	s := &session{done: make(chan struct{})}
+	ctx, cancel := s.boundedCtx(stateTimeout)
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("boundedCtx has no deadline; want bounded by stateTimeout")
+	}
+	if rem := time.Until(deadline); rem <= 0 || rem > stateTimeout+time.Second {
+		t.Errorf("boundedCtx deadline remaining = %v, want within (0, %v]", rem, stateTimeout+time.Second)
+	}
+	s.hangup()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("boundedCtx was not cancelled after s.hangup()")
+	}
+
+	// Already-hung-up session returns an immediately cancelled context.
+	ctx2, cancel2 := s.boundedCtx(stateTimeout)
+	defer cancel2()
+	if ctx2.Err() == nil {
+		t.Fatal("boundedCtx on already-hung-up session was not cancelled")
+	}
+
+	// Verify protoSource() passes a bounded, hangup-cancellable context to muxer.Active.
+	entered := make(chan context.Context, 1)
+	withEnviron(t, []string{"TMUX=/tmp/tmux-fake,123,0", "ZELLIJ_SESSION_NAME=test"})
+	withRun(t, func(rctx context.Context, _ string, _ ...string) ([]byte, error) {
+		select {
+		case entered <- rctx:
+		default:
+		}
+		<-rctx.Done()
+		return nil, rctx.Err()
+	})
+	ps := &session{
+		srv:          &innerServer{},
+		done:         make(chan struct{}),
+		selectedUnit: "u1",
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = ps.protoSource()
+		close(done)
+	}()
+
+	select {
+	case gotCtx := <-entered:
+		dl, hasDL := gotCtx.Deadline()
+		if !hasDL {
+			t.Fatal("protoSource muxer.Active context has no deadline")
+		}
+		if rem := time.Until(dl); rem <= 0 || rem > stateTimeout+time.Second {
+			t.Errorf("protoSource deadline remaining = %v, want within (0, %v]", rem, stateTimeout+time.Second)
+		}
+		ps.hangup()
+	case <-done:
+		// If no muxer invoked runContext in this environment, boundedCtx above
+		// already verified the session context behavior.
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for protoSource")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("protoSource did not return promptly after s.hangup()")
+	}
+}

@@ -110,7 +110,7 @@ func (hc *rexHubConn) run() {
 		nil,
 		hc.handleEvent,
 		func() {
-			rctx, cancel := context.WithTimeout(context.Background(), rexSampleBudget)
+			rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
 			_ = hc.hub.fullRefresh(rctx, hc.ctrl)
 			cancel()
 		},

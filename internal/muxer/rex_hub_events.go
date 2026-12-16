@@ -18,7 +18,7 @@ func (hc *rexHubConn) handleEvent(ev rexControlEvent) {
 
 	switch outer.Type {
 	case "event_dropped", "client_script_events_dropped":
-		rctx, cancel := context.WithTimeout(context.Background(), rexSampleBudget)
+		rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
 		_ = hc.hub.fullRefresh(rctx, hc.ctrl)
 		cancel()
 
@@ -42,7 +42,7 @@ func (hc *rexHubConn) handleEvent(ev rexControlEvent) {
 		if sid == "" {
 			return
 		}
-		rctx, cancel := context.WithTimeout(context.Background(), rexSampleBudget)
+		rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
 		_ = hc.hub.refreshSession(rctx, hc.ctrl, sid, label)
 		cancel()
 
@@ -91,13 +91,13 @@ func (hc *rexHubConn) handleSessionEvent(sessionID, evType string, payload json.
 		stale := !exists || p.Revision == 0 || p.Revision > cur.revision
 		hc.hub.mu.Unlock()
 		if stale {
-			rctx, cancel := context.WithTimeout(context.Background(), rexSampleBudget)
+			rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
 			_ = hc.hub.refreshSession(rctx, hc.ctrl, sessionID, "")
 			cancel()
 		}
 
 	case "block_created":
-		rctx, cancel := context.WithTimeout(context.Background(), rexSampleBudget)
+		rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
 		_ = hc.hub.refreshSession(rctx, hc.ctrl, sessionID, "")
 		cancel()
 
@@ -122,7 +122,7 @@ func (hc *rexHubConn) handleSessionEvent(sessionID, evType string, payload json.
 		hc.handleBlockEvent(be.BlockID, be.Name, be.Payload)
 
 	case "event_dropped":
-		rctx, cancel := context.WithTimeout(context.Background(), rexSampleBudget)
+		rctx, cancel := context.WithTimeout(hc.ctrl.context(), rexSampleBudget)
 		_ = hc.hub.fullRefresh(rctx, hc.ctrl)
 		cancel()
 	}

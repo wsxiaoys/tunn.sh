@@ -352,11 +352,14 @@ func (c *LiveCoordinator) releaseStartClaim(fp string) {
 }
 
 func (c *LiveCoordinator) clearUpdateTokenAndReleaseClaim(fp, expectedToken string) {
-	if cur, found, err := c.reg.GetPushEndpoint(fp); err == nil && found && cur.LiveUpdateToken == expectedToken {
+	_ = c.reg.UpdatePushEndpoint(fp, func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error) {
+		if !found || cur.LiveUpdateToken != expectedToken {
+			return store.PushEndpoint{}, store.PushUpdateAbort, nil
+		}
 		cur.LiveUpdateToken = ""
 		cur.UpdatedAt = c.now().UTC()
-		_ = c.reg.PutPushEndpoint(cur)
-	}
+		return cur, store.PushUpdatePut, nil
+	})
 	c.releaseStartClaim(fp)
 }
 

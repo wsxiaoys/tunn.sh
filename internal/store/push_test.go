@@ -2,7 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -313,5 +316,175 @@ func TestRedisLiveStartClaimerAndDeleteCleanup(t *testing.T) {
 	if mr.Exists("tunn:push:"+fp) || mr.Exists(claimKey) {
 		t.Fatalf("DeletePushEndpoint left keys behind: push=%v claim=%v",
 			mr.Exists("tunn:push:"+fp), mr.Exists(claimKey))
+	}
+}
+
+func TestRedisUpdatePushEndpoint(t *testing.T) {
+	t.Parallel()
+	mr, s := newRedis(t)
+	reg := s.(PushRegistry)
+	claimer := s.(LiveStartClaimer)
+	const fp = "SHA256:update-test-fp"
+
+	// Abort on missing key writes nothing.
+	if err := reg.UpdatePushEndpoint(fp, func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error) {
+		if found {
+			t.Fatal("expected found=false")
+		}
+		return PushEndpoint{}, PushUpdateAbort, nil
+	}); err != nil {
+		t.Fatalf("abort UpdatePushEndpoint: %v", err)
+	}
+	if mr.Exists("tunn:push:" + fp) {
+		t.Fatal("abort wrote key unexpectedly")
+	}
+
+	// Returning an error commits nothing.
+	sentinel := errors.New("validation failed")
+	if err := reg.UpdatePushEndpoint(fp, func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error) {
+		return PushEndpoint{FP: fp, Token: "should-not-write"}, PushUpdatePut, sentinel
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want %v", err, sentinel)
+	}
+	if mr.Exists("tunn:push:" + fp) {
+		t.Fatal("error return wrote key unexpectedly")
+	}
+
+	// Put creates the endpoint.
+	if err := reg.UpdatePushEndpoint(fp, func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error) {
+		return PushEndpoint{
+			FP:       fp,
+			RoomID:   "room-1",
+			Platform: "ios",
+			Env:      "prod",
+			Token:    "tok-1",
+		}, PushUpdatePut, nil
+	}); err != nil {
+		t.Fatalf("create UpdatePushEndpoint: %v", err)
+	}
+
+	// Claim a live-start key, then verify PushUpdateDelete removes both keys.
+	if ok, err := claimer.ClaimLiveStart(fp, "start-1", time.Minute); err != nil || !ok {
+		t.Fatalf("ClaimLiveStart = (%v, %v), want (true, nil)", ok, err)
+	}
+	if err := reg.UpdatePushEndpoint(fp, func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error) {
+		if !found || cur.Token != "tok-1" {
+			t.Fatalf("got (%+v, %v), want tok-1", cur, found)
+		}
+		return PushEndpoint{}, PushUpdateDelete, nil
+	}); err != nil {
+		t.Fatalf("delete UpdatePushEndpoint: %v", err)
+	}
+	if mr.Exists("tunn:push:"+fp) || mr.Exists("tunn:push:live-start:"+fp) {
+		t.Fatal("PushUpdateDelete left push or claim key behind")
+	}
+}
+
+func TestRedisUpdatePushEndpointConcurrentNoClobber(t *testing.T) {
+	t.Parallel()
+	_, s := newRedis(t)
+	reg := s.(PushRegistry)
+	const fp = "SHA256:concurrent-fp"
+
+	if err := reg.PutPushEndpoint(PushEndpoint{
+		FP:       fp,
+		RoomID:   "room-1",
+		Platform: "ios",
+		Env:      "prod",
+		Token:    "tok-initial",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deterministic WATCH retry: a live-activity update lands while a token
+	// refresh is mid-transaction. The token refresh must retry on TxFailedErr
+	// and preserve the concurrent live-activity fields instead of clobbering them.
+	var attempts atomic.Int32
+	if err := reg.UpdatePushEndpoint(fp, func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error) {
+		if attempts.Add(1) == 1 {
+			if err := reg.UpdatePushEndpoint(fp, func(inner PushEndpoint, ok bool) (PushEndpoint, PushUpdateAction, error) {
+				inner.LiveEnabled = true
+				inner.LiveStartToken = "start-concurrent"
+				inner.LiveUpdateToken = "upd-concurrent"
+				return inner, PushUpdatePut, nil
+			}); err != nil {
+				t.Errorf("concurrent live update: %v", err)
+			}
+		}
+		cur.Token = "tok-refreshed"
+		return cur, PushUpdatePut, nil
+	}); err != nil {
+		t.Fatalf("token refresh UpdatePushEndpoint: %v", err)
+	}
+	if got := attempts.Load(); got < 2 {
+		t.Fatalf("expected WATCH retry (attempts >= 2), got %d", got)
+	}
+
+	got, ok, err := reg.GetPushEndpoint(fp)
+	if err != nil || !ok {
+		t.Fatalf("GetPushEndpoint = (%+v, %v, %v), want ok", got, ok, err)
+	}
+	if got.Token != "tok-refreshed" || !got.LiveEnabled ||
+		got.LiveStartToken != "start-concurrent" || got.LiveUpdateToken != "upd-concurrent" {
+		t.Fatalf("clobbered endpoint = %+v", got)
+	}
+
+	// Stale prune racing with a concurrent token re-registration must retry,
+	// see the new token, and abort instead of deleting the new registration.
+	var pruneAttempts atomic.Int32
+	if err := reg.UpdatePushEndpoint(fp, func(cur PushEndpoint, found bool) (PushEndpoint, PushUpdateAction, error) {
+		if pruneAttempts.Add(1) == 1 {
+			if err := reg.UpdatePushEndpoint(fp, func(inner PushEndpoint, ok bool) (PushEndpoint, PushUpdateAction, error) {
+				inner.Token = "tok-brand-new"
+				return inner, PushUpdatePut, nil
+			}); err != nil {
+				t.Errorf("concurrent re-register: %v", err)
+			}
+		}
+		if !found || cur.Token != "tok-refreshed" {
+			return PushEndpoint{}, PushUpdateAbort, nil
+		}
+		return PushEndpoint{}, PushUpdateDelete, nil
+	}); err != nil {
+		t.Fatalf("prune UpdatePushEndpoint: %v", err)
+	}
+	if got := pruneAttempts.Load(); got < 2 {
+		t.Fatalf("expected WATCH retry on prune (attempts >= 2), got %d", got)
+	}
+
+	afterPrune, ok, err := reg.GetPushEndpoint(fp)
+	if err != nil || !ok || afterPrune.Token != "tok-brand-new" {
+		t.Fatalf("after racing prune GetPushEndpoint = (%+v, %v, %v), want tok-brand-new", afterPrune, ok, err)
+	}
+
+	// Real concurrent goroutines updating disjoint fields must both survive.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := reg.UpdatePushEndpoint(fp, func(cur PushEndpoint, _ bool) (PushEndpoint, PushUpdateAction, error) {
+			cur.Token = "tok-goroutine"
+			return cur, PushUpdatePut, nil
+		}); err != nil {
+			t.Errorf("goroutine token update: %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := reg.UpdatePushEndpoint(fp, func(cur PushEndpoint, _ bool) (PushEndpoint, PushUpdateAction, error) {
+			cur.LiveUpdateToken = "upd-goroutine"
+			return cur, PushUpdatePut, nil
+		}); err != nil {
+			t.Errorf("goroutine live update: %v", err)
+		}
+	}()
+	wg.Wait()
+
+	final, ok, err := reg.GetPushEndpoint(fp)
+	if err != nil || !ok {
+		t.Fatalf("final GetPushEndpoint = (%+v, %v, %v)", final, ok, err)
+	}
+	if final.Token != "tok-goroutine" || final.LiveUpdateToken != "upd-goroutine" {
+		t.Fatalf("concurrent goroutine updates clobbered each other: %+v", final)
 	}
 }

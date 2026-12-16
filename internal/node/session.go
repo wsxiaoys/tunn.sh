@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -88,7 +89,12 @@ type session struct {
 	// while the command is still being launched — s.cmd not yet recorded — so
 	// it cannot signal the process group itself; the flag tells recordCmd to
 	// do it the moment the command becomes known (see recordCmd).
+	// ctx/cancel are lazily initialized via sessionCtxLocked() and cancelled on
+	// hangup or session exit so bounded probes (e.g. muxer.Active) abort
+	// immediately when the caller disconnects. Guarded by mu.
 	hangingUp bool
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	// Agent forwarding (`ssh -A`): a Unix socket the session's commands find
 	// in SSH_AUTH_SOCK, whose connections are spliced back to the caller's
@@ -132,6 +138,7 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 	// including when a command never starts (an exec that failed to launch, an
 	// sftp session, or a bare channel close).
 	defer s.closeAgent()
+	defer s.cancelSession()
 	for req := range reqs {
 		switch req.Type {
 		case "pty-req":
@@ -365,6 +372,38 @@ func (s *session) broadcastInputLocked() {
 	}
 }
 
+// sessionCtxLocked returns a context that is cancelled when hangup fires (or
+// already cancelled if s.hangingUp is true). Lazily initialized so zero-value
+// session{} structs in tests work without constructor changes. Caller must
+// hold s.mu.
+func (s *session) sessionCtxLocked() context.Context {
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+		if s.hangingUp {
+			s.cancel()
+		}
+	}
+	return s.ctx
+}
+
+// boundedCtx returns a context derived from the session's lifecycle context
+// with timeout d. It cancels when d elapses or when the session hangs up.
+func (s *session) boundedCtx(d time.Duration) (context.Context, context.CancelFunc) {
+	s.mu.Lock()
+	parent := s.sessionCtxLocked()
+	s.mu.Unlock()
+	return context.WithTimeout(parent, d)
+}
+
+func (s *session) cancelSession() {
+	s.mu.Lock()
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // hangup sends SIGHUP to a still-running process group after the caller
 // went away (like a closing terminal would).
 func (s *session) hangup() {
@@ -379,8 +418,12 @@ func (s *session) hangup() {
 	cmd := s.cmd
 	ps := s.proto
 	cancel := s.protoCancel
+	sessCancel := s.cancel
 	sig := s.childEndSignalLocked()
 	s.mu.Unlock()
+	if sessCancel != nil {
+		sessCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}

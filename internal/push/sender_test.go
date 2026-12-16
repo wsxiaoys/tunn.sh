@@ -48,6 +48,32 @@ func (r *memRegistry) DeletePushEndpoint(fp string) error {
 	return nil
 }
 
+func (r *memRegistry) UpdatePushEndpoint(fp string, fn func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error)) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, found := r.eps[fp]
+	next, action, err := fn(cur, found)
+	if err != nil {
+		return err
+	}
+	switch action {
+	case store.PushUpdateAbort:
+		return nil
+	case store.PushUpdatePut:
+		if next.FP == "" {
+			next.FP = fp
+		}
+		r.eps[fp] = next
+		return nil
+	case store.PushUpdateDelete:
+		delete(r.eps, fp)
+		delete(r.claims, fp)
+		return nil
+	default:
+		return nil
+	}
+}
+
 func (r *memRegistry) ClaimLiveStart(fp, startToken string, _ time.Duration) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
