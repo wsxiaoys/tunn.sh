@@ -571,6 +571,7 @@ type upRuntime struct {
 	exitNodes          []exitNodeInfo
 	exitNodesErr       string
 	exitNodesFetchedAt time.Time
+	exitNodesInFlight  *exitNodesFetchCall
 
 	promptMu sync.Mutex
 	prompts  map[string]rewritePrompt

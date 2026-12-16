@@ -786,3 +786,207 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 		t.Fatalf("DialTunn(a.b) err = %v, want webproxy invalid node name error", err)
 	}
 }
+
+func TestFetchRoomNodesArgsFor(t *testing.T) {
+	statusEnv(t)
+	wantControlPath := "ControlPath=" + dialcli.ControlSocketPath()
+
+	hasPair := func(args []string, k, v string) bool {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == k && args[i+1] == v {
+				return true
+			}
+		}
+		return false
+	}
+	hasSubstr := func(args []string, sub string) bool {
+		for _, a := range args {
+			if strings.Contains(a, sub) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, goos := range []string{"darwin", "linux"} {
+		args := fetchRoomNodesArgsFor(goos, "tunn.sh")
+		if len(args) < 3 || args[len(args)-3] != "tunn.sh" || args[len(args)-2] != "info" || args[len(args)-1] != "--json" {
+			t.Fatalf("%s args tail = %v, want [..., tunn.sh, info, --json]", goos, args)
+		}
+		for _, opt := range []string{
+			"ConnectTimeout=5",
+			"ControlMaster=auto",
+			wantControlPath,
+			"ControlPersist=300",
+			"BatchMode=yes",
+		} {
+			if !hasPair(args, "-o", opt) {
+				t.Errorf("%s args missing -o %s: %v", goos, opt, args)
+			}
+		}
+		if hasSubstr(args, "-p") {
+			t.Errorf("%s args for default port should omit -p: %v", goos, args)
+		}
+
+		args22 := fetchRoomNodesArgsFor(goos, "tunn.sh:22")
+		if hasSubstr(args22, "-p") {
+			t.Errorf("%s args for port 22 should omit -p: %v", goos, args22)
+		}
+
+		argsPort := fetchRoomNodesArgsFor(goos, "relay.example:2222")
+		if !hasPair(argsPort, "-p", "2222") {
+			t.Errorf("%s args for non-22 port missing -p 2222: %v", goos, argsPort)
+		}
+		if argsPort[len(argsPort)-3] != "relay.example" {
+			t.Errorf("%s args host = %q, want relay.example (%v)", goos, argsPort[len(argsPort)-3], argsPort)
+		}
+	}
+
+	winArgs := fetchRoomNodesArgsFor("windows", "relay.example:2222")
+	for _, forbidden := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
+		if hasSubstr(winArgs, forbidden) {
+			t.Errorf("windows args unexpectedly contain %s: %v", forbidden, winArgs)
+		}
+	}
+	for _, opt := range []string{"ConnectTimeout=5", "BatchMode=yes"} {
+		if !hasPair(winArgs, "-o", opt) {
+			t.Errorf("windows args missing -o %s: %v", opt, winArgs)
+		}
+	}
+	if !hasPair(winArgs, "-p", "2222") {
+		t.Errorf("windows args missing -p 2222: %v", winArgs)
+	}
+	if len(winArgs) < 3 || winArgs[len(winArgs)-3] != "relay.example" || winArgs[len(winArgs)-2] != "info" || winArgs[len(winArgs)-1] != "--json" {
+		t.Fatalf("windows args tail = %v, want [..., relay.example, info, --json]", winArgs)
+	}
+}
+
+func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
+	saveUpSeams(t)
+
+	var fetchCalls atomic.Int32
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
+		fetchCalls.Add(1)
+		started <- struct{}{}
+		<-release
+		return []exitNodeInfo{
+			{Name: "plain", Online: true, Relay: false},
+			{Name: "gpu", Online: true, Relay: true, NAT: "full-cone"},
+		}, nil
+	}
+
+	rt := &upRuntime{
+		relay:      "tunn.sh",
+		shutdownCh: make(chan struct{}),
+	}
+
+	resA := make(chan []exitNodeInfo, 1)
+	resB := make(chan []exitNodeInfo, 1)
+	go func() {
+		resA <- rt.refreshExitNodes(context.Background(), false)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first refreshExitNodes did not start fetch")
+	}
+	// Concurrent forced caller should share the already in-flight fetch.
+	go func() {
+		resB <- rt.refreshExitNodes(context.Background(), true)
+	}()
+	// Give caller B a moment to enter refreshExitNodes and join the in-flight call.
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+
+	gotA := <-resA
+	gotB := <-resB
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("fetchCalls = %d, want 1", fetchCalls.Load())
+	}
+	for label, got := range map[string][]exitNodeInfo{"A": gotA, "B": gotB} {
+		if len(got) != 2 || got[0].Name != "gpu" || got[1].Name != "plain" {
+			t.Fatalf("caller %s got %+v, want sorted [gpu, plain]", label, got)
+		}
+	}
+	// Subsequent non-forced call uses the warm cache.
+	gotC := rt.refreshExitNodes(context.Background(), false)
+	if fetchCalls.Load() != 1 || len(gotC) != 2 || gotC[0].Name != "gpu" {
+		t.Fatalf("cached call = (%+v, calls=%d), want [gpu, plain] with 1 call", gotC, fetchCalls.Load())
+	}
+}
+
+func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) {
+	saveUpSeams(t)
+
+	var fetchCalls atomic.Int32
+	var fetchCtxErr atomic.Value
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	upFetchExitNodes = func(ctx context.Context, _ string) ([]exitNodeInfo, error) {
+		fetchCalls.Add(1)
+		started <- struct{}{}
+		<-release
+		if err := ctx.Err(); err != nil {
+			fetchCtxErr.Store(err)
+			return nil, err
+		}
+		return []exitNodeInfo{
+			{Name: "gpu", Online: true, Relay: true, NAT: "full-cone"},
+		}, nil
+	}
+
+	rt := &upRuntime{
+		relay:      "tunn.sh",
+		shutdownCh: make(chan struct{}),
+	}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	resA := make(chan []exitNodeInfo, 1)
+	go func() {
+		resA <- rt.refreshExitNodes(ctxA, false)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fetch did not start")
+	}
+
+	resB := make(chan []exitNodeInfo, 1)
+	go func() {
+		resB <- rt.refreshExitNodes(context.Background(), false)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Cancel caller A while the shared fetch is still blocked; A must return promptly.
+	cancelA()
+	select {
+	case gotA := <-resA:
+		if len(gotA) != 0 {
+			t.Fatalf("cancelled caller A got %+v, want empty prior cache", gotA)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled caller A did not return promptly")
+	}
+
+	// Unblock the shared fetch; caller B must receive the fresh result cleanly.
+	close(release)
+	select {
+	case gotB := <-resB:
+		if len(gotB) != 1 || gotB[0].Name != "gpu" {
+			t.Fatalf("caller B got %+v, want [gpu]", gotB)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller B did not receive shared fetch result")
+	}
+	if err := fetchCtxErr.Load(); err != nil {
+		t.Fatalf("shared fetch context was unexpectedly cancelled: %v", err)
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("fetchCalls = %d, want 1", fetchCalls.Load())
+	}
+	if snap := rt.exitStatusSnapshot(); len(snap.Nodes) != 1 || snap.Nodes[0].Name != "gpu" || snap.NodesFetchError != "" {
+		t.Fatalf("snapshot after shared fetch = %+v, want [gpu] with no error", snap)
+	}
+}
