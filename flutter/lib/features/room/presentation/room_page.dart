@@ -292,6 +292,17 @@ class _RoomPageState extends State<RoomPage> {
             ? cardShape.borderRadius
             : BorderRadius.circular(10);
 
+        final isDark = theme.brightness == Brightness.dark;
+        final menuSurface = isDark
+            ? Color.alphaBlend(
+                Colors.white.withValues(alpha: 0.05),
+                scheme.surfaceContainerHighest,
+              )
+            : scheme.surfaceContainerLowest;
+        final hairlineColor = isDark
+            ? Colors.white.withValues(alpha: 0.12)
+            : scheme.outlineVariant.withValues(alpha: 0.65);
+
         return Stack(
           children: [
             Positioned.fill(
@@ -316,13 +327,7 @@ class _RoomPageState extends State<RoomPage> {
                   child: DecoratedBox(
                     decoration: BoxDecoration(
                       borderRadius: cardRadius,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.42),
-                          blurRadius: 24,
-                          offset: const Offset(0, 10),
-                        ),
-                      ],
+                      border: Border.all(color: hairlineColor),
                     ),
                     child: Theme(
                       data: zeroMarginTheme,
@@ -349,14 +354,11 @@ class _RoomPageState extends State<RoomPage> {
               top: placeAbove ? null : liftedRect.bottom + gap,
               width: menuWidth,
               child: Material(
-                color: scheme.surfaceContainerHigh,
-                elevation: 12,
-                shadowColor: Colors.black.withValues(alpha: 0.55),
+                color: menuSurface,
+                elevation: 0,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(14),
-                  side: BorderSide(
-                    color: scheme.outlineVariant.withValues(alpha: 0.7),
-                  ),
+                  side: BorderSide(color: hairlineColor),
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: InkWell(
