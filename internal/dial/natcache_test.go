@@ -774,6 +774,91 @@ func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
 	}
 }
 
+// startMappedStun starts a STUN endpoint on 127.0.0.1:0 that answers every
+// Binding Request with the fixed mapped address.
+func startMappedStun(t *testing.T, mapped netip.AddrPort) *net.UDPAddr {
+	t.Helper()
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr)
+}
+
+// TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone verifies that a
+// silent-primary cone gather does not trigger probeAndCacheHairpin and that
+// markNoHairpin never resurrects an expired natCacheCone entry on disk.
+func TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
+	path := filepath.Join(t.TempDir(), "nat.json")
+	cache := &natCache{path: path}
+
+	// Primary is silent; two secondaries agree on a silent blackhole address
+	// that does not hairpin back to the runner's socket.
+	bh, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	t.Cleanup(func() { _ = bh.Close() })
+	ba := netip.MustParseAddrPort(bh.LocalAddr().String())
+
+	primary := startSilentStun(t, 0)
+	s1 := startMappedStun(t, ba)
+	s2 := startMappedStun(t, ba)
+	secList := s1.String() + "," + s2.String()
+	key := natKey(t, primary.addr.String(), secList)
+
+	// Seed an expired natCacheCone entry directly on disk.
+	expired := natCacheFile{
+		Entries: map[string]natCacheEntry{
+			key: {
+				Class:     natCacheCone,
+				UpdatedAt: time.Now().Add(-2 * natCacheTTL).UnixNano(),
+			},
+		},
+	}
+	b, err := json.Marshal(expired)
+	if err != nil {
+		t.Fatalf("marshal expired cache: %v", err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatalf("write expired cache: %v", err)
+	}
+
+	// Defense in depth: markNoHairpin itself must ignore expired entries.
+	cache.markNoHairpin(key)
+	if e, ok := cache.get(key, time.Now()); ok {
+		t.Fatalf("markNoHairpin resurrected expired entry: %+v", e)
+	}
+
+	// Running gatherStun with silent primary + agreeing secondaries must return
+	// srflx and must not resurrect the expired natCacheCone entry via hairpin probe.
+	r := newCacheRunner(t, path, primary.addr.String(), secList)
+	srflx, symmetric := gatherNow(t, r)
+	if srflx == nil || symmetric {
+		t.Fatalf("gatherStun = (%+v, %v); want (non-nil srflx, false)", srflx, symmetric)
+	}
+	time.Sleep(hairpinProbeTimeout + 150*time.Millisecond)
+	if e, ok := cache.get(key, time.Now()); ok {
+		t.Fatalf("silent-primary cone resurrected expired cache entry: %+v", e)
+	}
+}
+
 func TestNatCandidateSilentPrimaryConsensus(t *testing.T) {
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001")
