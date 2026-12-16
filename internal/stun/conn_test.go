@@ -1306,3 +1306,133 @@ func TestServeRateLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestNATResultEffectiveMapped(t *testing.T) {
+	t.Parallel()
+	a := netip.MustParseAddrPort("203.0.113.5:50000")
+	aMappedV6 := netip.MustParseAddrPort("[::ffff:203.0.113.5]:50000")
+	b := netip.MustParseAddrPort("203.0.113.5:50001")
+	far := netip.MustParseAddrPort("198.51.100.9:50000")
+
+	mkOutcomes := func(aps ...netip.AddrPort) []LegOutcome {
+		out := make([]LegOutcome, len(aps))
+		for i, ap := range aps {
+			if ap.IsValid() {
+				out[i] = LegOutcome{Server: "leg", Mapped: ap, RTT: time.Millisecond}
+			} else {
+				out[i] = LegOutcome{Server: "leg", Err: ErrNoResponse}
+			}
+		}
+		return out
+	}
+
+	var silent netip.AddrPort
+	tests := []struct {
+		name       string
+		res        NATResult
+		wantMapped netip.AddrPort
+		wantLeg    int
+	}{
+		{
+			name: "leg 0 answered cone",
+			res: func() NATResult {
+				r, _ := summarizeOutcomes(mkOutcomes(a, a), false)
+				return r
+			}(),
+			wantMapped: a,
+			wantLeg:    0,
+		},
+		{
+			name: "silent leg 0 with two agreeing secondaries",
+			res: func() NATResult {
+				r, _ := summarizeOutcomes(mkOutcomes(silent, a, a), false)
+				return r
+			}(),
+			wantMapped: a,
+			wantLeg:    1,
+		},
+		{
+			name: "silent leg 0 with 4 legs picks consensus not Mapped2",
+			res: func() NATResult {
+				r, _ := summarizeOutcomes(mkOutcomes(silent, far, a, a), false)
+				if r.Mapped.IsValid() {
+					t.Fatalf("expected invalid Mapped, got %s", r.Mapped)
+				}
+				if r.Mapped2 != far {
+					t.Fatalf("expected Mapped2 = %s, got %s", far, r.Mapped2)
+				}
+				return r
+			}(),
+			wantMapped: a,
+			wantLeg:    2,
+		},
+		{
+			name: "silent leg 0 matches IPv4-in-IPv6 with plain IPv4",
+			res: func() NATResult {
+				r, _ := summarizeOutcomes(mkOutcomes(silent, aMappedV6, a), false)
+				return r
+			}(),
+			wantMapped: aMappedV6,
+			wantLeg:    1,
+		},
+		{
+			name: "silent leg 0 with single secondary (NATUnknown) has no effective mapping",
+			res: func() NATResult {
+				r, _ := summarizeOutcomes(mkOutcomes(silent, a), false)
+				return r
+			}(),
+			wantMapped: netip.AddrPort{},
+			wantLeg:    -1,
+		},
+		{
+			name: "silent leg 0 with split-exit has no effective mapping",
+			res: func() NATResult {
+				r, _ := summarizeOutcomes(mkOutcomes(silent, a, far), false)
+				return r
+			}(),
+			wantMapped: netip.AddrPort{},
+			wantLeg:    -1,
+		},
+		{
+			name: "silent leg 0 with symmetric secondaries has no effective mapping",
+			res: func() NATResult {
+				r, _ := summarizeOutcomes(mkOutcomes(silent, a, b), false)
+				return r
+			}(),
+			wantMapped: netip.AddrPort{},
+			wantLeg:    -1,
+		},
+		{
+			name: "all silent (NATStunTimeout) has no effective mapping",
+			res: func() NATResult {
+				r, _ := summarizeOutcomes(mkOutcomes(silent, silent), false)
+				return r
+			}(),
+			wantMapped: netip.AddrPort{},
+			wantLeg:    -1,
+		},
+		{
+			name:       "synthetic NATResult with Mapped and no Legs returns Mapped",
+			res:        NATResult{Class: NATCone, Mapped: a},
+			wantMapped: a,
+			wantLeg:    -1,
+		},
+		{
+			name:       "synthetic NATCone without Mapped or Legs returns invalid",
+			res:        NATResult{Class: NATCone, Mapped2: a},
+			wantMapped: netip.AddrPort{},
+			wantLeg:    -1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.res.EffectiveMapped(); got != tc.wantMapped {
+				t.Errorf("EffectiveMapped() = %v, want %v", got, tc.wantMapped)
+			}
+			if got := tc.res.EffectiveLeg(); got != tc.wantLeg {
+				t.Errorf("EffectiveLeg() = %d, want %d", got, tc.wantLeg)
+			}
+		})
+	}
+}

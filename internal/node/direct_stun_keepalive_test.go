@@ -496,3 +496,71 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 		}
 	}
 }
+
+func TestStunKeepaliveSilentPrimaryFallsBackToConsensusSecondary(t *testing.T) {
+	t.Parallel()
+	mapped := netip.MustParseAddrPort("198.51.100.40:44000")
+	primary := startControllableSTUN(t, mapped)
+	primary.setDrop(true)
+	sec1 := startControllableSTUN(t, mapped)
+	sec2 := startControllableSTUN(t, mapped)
+
+	srv := newInnerServer(hostKey(t), "")
+	dl := listenDirect(srv, io.Discard, StunConfig{
+		Primary:     primary.addr,
+		Secondaries: []string{sec1.addr, sec2.addr},
+	})
+	if dl == nil {
+		t.Fatal("listenDirect returned nil")
+	}
+	defer dl.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go dl.readNonQUIC(ctx)
+
+	dl.refreshStun(ctx, true)
+	if got := dl.stunRefreshCount.Load(); got != 1 {
+		t.Fatalf("stunRefreshCount after initial gather = %d, want 1", got)
+	}
+	dl.mu.Lock()
+	nat := dl.nat
+	srflx := dl.srflx
+	dl.mu.Unlock()
+	if nat != stun.NATCone {
+		t.Fatalf("nat = %q, want %q", nat, stun.NATCone)
+	}
+	if srflx == nil || srflx.Host != "198.51.100.40" || srflx.Port != 44000 {
+		t.Fatalf("srflx = %+v, want 198.51.100.40:44000", srflx)
+	}
+	if dl.stunLastV4Mapped != mapped {
+		t.Fatalf("stunLastV4Mapped = %v, want %v", dl.stunLastV4Mapped, mapped)
+	}
+	if dl.stunPrimaryV4 == nil || dl.stunPrimaryV4.String() != sec1.addr {
+		t.Fatalf("stunPrimaryV4 = %v, want consensus secondary %s", dl.stunPrimaryV4, sec1.addr)
+	}
+
+	primaryAfterGather := primary.reqs.Load()
+	sec1AfterGather := sec1.reqs.Load()
+	sec2AfterGather := sec2.reqs.Load()
+
+	for i := range 3 {
+		dl.keepaliveStun(ctx)
+		if got := primary.reqs.Load(); got != primaryAfterGather {
+			t.Fatalf("keepalive %d hit silent primary: requests = %d, want %d", i, got, primaryAfterGather)
+		}
+		if got := sec2.reqs.Load(); got != sec2AfterGather {
+			t.Fatalf("keepalive %d hit second consensus leg: requests = %d, want %d", i, got, sec2AfterGather)
+		}
+	}
+
+	if got := sec1.reqs.Load(); got != sec1AfterGather+3 {
+		t.Fatalf("sec1 requests after 3 keepalives = %d, want %d", got, sec1AfterGather+3)
+	}
+	if got := dl.stunRefreshCount.Load(); got != 1 {
+		t.Fatalf("stunRefreshCount = %d, want 1 (steady-state keepalive must not re-refresh)", got)
+	}
+	if got := dl.stunKeepaliveCount.Load(); got != 3 {
+		t.Fatalf("stunKeepaliveCount = %d, want 3", got)
+	}
+}
