@@ -283,12 +283,11 @@ func Run(ctx context.Context, cfg Config) error {
 	// direct session survives a relay reconnect. The rung-2 UDP/QUIC socket
 	// and the rung-1 TCP shim share one port. A missing listener just means no
 	// direct candidates (relay still works).
-	direct := listenDirect(srv, cfg.Log, stunConfigFor(cfg))
+	direct := listenDirectWithExit(srv, cfg.Log, stunConfigFor(cfg), !cfg.NoRelay)
 	if direct != nil {
 		direct.status = status
 		direct.subscribeNetmon = cfg.hooks.netmon()
 		direct.mdnsEnabled = !cfg.NoMDNS && env.Bool("TUNN_MDNS", true)
-		direct.exitEnabled = !cfg.NoRelay
 		if cfg.ExitServer != nil {
 			direct.exitSrv = cfg.ExitServer
 		}

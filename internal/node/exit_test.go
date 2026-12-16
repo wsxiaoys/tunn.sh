@@ -92,6 +92,11 @@ func newTestCallerKey(t *testing.T) (ssh.Signer, string) {
 
 func newTestDirectNode(t *testing.T, echoAddr string, callerAuthLines []string) (*innerServer, *directLink, string, context.CancelFunc) {
 	t.Helper()
+	return newTestDirectNodeWithExit(t, echoAddr, callerAuthLines, true)
+}
+
+func newTestDirectNodeWithExit(t *testing.T, echoAddr string, callerAuthLines []string, exitEnabled bool) (*innerServer, *directLink, string, context.CancelFunc) {
+	t.Helper()
 	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +105,7 @@ func newTestDirectNode(t *testing.T, echoAddr string, callerAuthLines []string) 
 	srv.setKeys(callerAuthLines)
 	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(srv.hostKey.PublicKey())))
 
-	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
+	dl := listenDirectWithExit(srv, io.Discard, StunConfig{Primary: "off"}, exitEnabled)
 	if dl == nil {
 		t.Fatal("listenDirect returned nil")
 	}
@@ -208,18 +213,28 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 
 	// 4. Non-StreamRelay node (exitEnabled == false, i.e. NoRelay: true / --peer-relay=false)
 	// refuses DirectALPNExit at the TLS handshake before Stream 0 is ever opened.
-	srv.setKeys([]string{callerAuth})
-	dl.exitEnabled = false
+	_, dlDisabled, hostKeyDisabled, stopDisabled := newTestDirectNodeWithExit(t, "", []string{callerAuth}, false)
+	defer stopDisabled()
+	rtDisabled := &fakeExitRelayTransport{
+		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
+			dlDisabled.tokens.add(req.Token)
+			return proto.PunchResp{
+				OK:         true,
+				HostKey:    hostKeyDisabled,
+				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlDisabled.port}},
+			}, nil
+		},
+	}
 	ec2, err := tunndial.DialExitQUIC(ctx, tunndial.Config{
 		Target:         "exit-box.tunn",
 		StunPrimary:    "off",
-		RelayTransport: rt,
+		RelayTransport: rtDisabled,
 	})
 	if err == nil {
 		_ = ec2.Close()
 		t.Fatal("DialExitQUIC(exitEnabled=false) succeeded, want TLS/ALPN refusal error")
 	}
-	if rt.called.Load() {
+	if rtDisabled.called.Load() {
 		t.Fatal("central relay fallback was called")
 	}
 }

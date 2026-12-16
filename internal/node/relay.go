@@ -197,19 +197,19 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 		return err
 	case err := <-waitErr:
 		// ssh exited (network / auth failure, or the server hung up).
+		// Close the yamux session so handshake unblocks and joins before
+		// runOnce returns, ensuring any write to *connected happens-before
+		// Run reads attemptConnected.
 		sess.Close()
+		herr := <-result
 		if netChanged.Load() {
 			return errTunnelNetChanged
 		}
-		select {
-		case herr := <-result:
-			if herr != nil {
-				var fatal *FatalError
-				if errors.As(herr, &fatal) {
-					return herr
-				}
+		if herr != nil {
+			var fatal *FatalError
+			if errors.As(herr, &fatal) {
+				return herr
 			}
-		case <-time.After(100 * time.Millisecond):
 		}
 		if err == nil {
 			return errors.New("ssh exited")
