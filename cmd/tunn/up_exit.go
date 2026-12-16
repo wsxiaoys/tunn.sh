@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -144,6 +145,35 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 	}
 }
 
+// fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`.
+// On Unix it reuses dialcli.ControlSocketPath() with ControlMaster=auto and
+// ControlPersist=300 so room discovery rides the warm relay ControlMaster
+// alongside `tunn dial` and `tunn _sync`. On Windows, Win32-OpenSSH does not
+// support ControlMaster, so those flags are omitted.
+func fetchRoomNodesArgsFor(goos, relay string) []string {
+	if strings.TrimSpace(relay) == "" {
+		relay = upDefaultRelay
+	}
+	host, port := splitRelayHostPort(relay)
+	args := []string{
+		"-T",
+		"-o", "ConnectTimeout=5",
+	}
+	if goos != "windows" {
+		args = append(args,
+			"-o", "ControlMaster=auto",
+			"-o", "ControlPath="+dialcli.ControlSocketPath(),
+			"-o", "ControlPersist=300",
+		)
+	}
+	args = append(args, "-o", "BatchMode=yes")
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	args = append(args, host, "info", "--json")
+	return args
+}
+
 // fetchRoomNodes runs `ssh <relay> info --json` and parses the room node list.
 func fetchRoomNodes(ctx context.Context, relay string) ([]exitNodeInfo, error) {
 	if strings.TrimSpace(relay) == "" {
@@ -156,16 +186,7 @@ func fetchRoomNodes(ctx context.Context, relay string) ([]exitNodeInfo, error) {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	host, port := splitRelayHostPort(relay)
-	args := []string{
-		"-T",
-		"-o", "ConnectTimeout=5",
-		"-o", "BatchMode=yes",
-	}
-	if port != "" && port != "22" {
-		args = append(args, "-p", port)
-	}
-	args = append(args, host, "info", "--json")
+	args := fetchRoomNodesArgsFor(runtime.GOOS, relay)
 
 	cmd := exec.CommandContext(fetchCtx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
@@ -229,6 +250,11 @@ func defaultExitNode(nodes []exitNodeInfo) (exitNodeInfo, bool) {
 	return best, found
 }
 
+type exitNodesFetchCall struct {
+	done  chan struct{}
+	nodes []exitNodeInfo
+}
+
 func (rt *upRuntime) refreshExitNodes(ctx context.Context, force bool) []exitNodeInfo {
 	rt.exitMu.Lock()
 	if !force && !rt.exitNodesFetchedAt.IsZero() && time.Since(rt.exitNodesFetchedAt) < exitNodesCacheTTL {
@@ -236,23 +262,66 @@ func (rt *upRuntime) refreshExitNodes(ctx context.Context, force bool) []exitNod
 		rt.exitMu.Unlock()
 		return nodes
 	}
-	relay := rt.relay
-	rt.exitMu.Unlock()
+	call := rt.exitNodesInFlight
+	if call == nil {
+		if ctx.Err() != nil {
+			nodes := append([]exitNodeInfo(nil), rt.exitNodes...)
+			rt.exitMu.Unlock()
+			return nodes
+		}
+		call = &exitNodesFetchCall{done: make(chan struct{})}
+		rt.exitNodesInFlight = call
+		relay := rt.relay
+		shutdownCh := rt.shutdownCh
+		rt.exitMu.Unlock()
 
-	nodes, err := upFetchExitNodes(ctx, relay)
+		// Use a detached, bounded context so one caller cancelling its
+		// request does not abort the shared fetch for concurrent waiters.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exitNodesFetchTimeout)
+		if shutdownCh != nil {
+			go func() {
+				select {
+				case <-shutdownCh:
+					cancel()
+				case <-fetchCtx.Done():
+				}
+			}()
+		}
 
-	rt.exitMu.Lock()
-	defer rt.exitMu.Unlock()
-	if err != nil {
-		rt.exitNodesErr = err.Error()
-		return append([]exitNodeInfo(nil), rt.exitNodes...)
+		go func() {
+			defer cancel()
+			defer close(call.done)
+			nodes, err := upFetchExitNodes(fetchCtx, relay)
+
+			rt.exitMu.Lock()
+			defer rt.exitMu.Unlock()
+			if err != nil {
+				rt.exitNodesErr = err.Error()
+			} else {
+				sorted := append([]exitNodeInfo(nil), nodes...)
+				sortExitNodes(sorted)
+				rt.exitNodes = sorted
+				rt.exitNodesErr = ""
+				rt.exitNodesFetchedAt = time.Now()
+			}
+			call.nodes = append([]exitNodeInfo(nil), rt.exitNodes...)
+			if rt.exitNodesInFlight == call {
+				rt.exitNodesInFlight = nil
+			}
+		}()
+	} else {
+		rt.exitMu.Unlock()
 	}
-	sorted := append([]exitNodeInfo(nil), nodes...)
-	sortExitNodes(sorted)
-	rt.exitNodes = sorted
-	rt.exitNodesErr = ""
-	rt.exitNodesFetchedAt = time.Now()
-	return append([]exitNodeInfo(nil), rt.exitNodes...)
+
+	select {
+	case <-call.done:
+		return append([]exitNodeInfo(nil), call.nodes...)
+	case <-ctx.Done():
+		rt.exitMu.Lock()
+		nodes := append([]exitNodeInfo(nil), rt.exitNodes...)
+		rt.exitMu.Unlock()
+		return nodes
+	}
 }
 
 func (rt *upRuntime) exitStatusSnapshot() *exitStatus {
