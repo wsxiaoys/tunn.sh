@@ -455,3 +455,118 @@ func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
 		t.Fatal("DirectALPNExit conn was not closed after opening Stream 1 pre-auth")
 	}
 }
+
+type nodeRedirectUDPConn struct {
+	*net.UDPConn
+	echoAddr *net.UDPAddr
+}
+
+func (c *nodeRedirectUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return c.UDPConn.WriteTo(p, c.echoAddr)
+}
+
+func startLocalUDPEcho(t *testing.T) (*net.UDPAddr, func()) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, raddr, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteToUDP(buf[:n], raddr)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr), func() { _ = pc.Close() }
+}
+
+func TestExitDirectUDPAndRevocation(t *testing.T) {
+	t.Parallel()
+
+	echoAddr, stopEcho := startLocalUDPEcho(t)
+	defer stopEcho()
+
+	callerSigner, callerAuth := newTestCallerKey(t)
+	srv, dl, hostKeyLine, stopNode := newTestDirectNode(t, "", []string{callerAuth})
+	defer stopNode()
+
+	exitSrv := &exit.Server{
+		ListenUDP: func() (net.PacketConn, error) {
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			return &nodeRedirectUDPConn{UDPConn: pc, echoAddr: echoAddr}, nil
+		},
+	}
+	dl.exitSrv = exitSrv
+
+	rt := &fakeExitRelayTransport{
+		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
+			dl.tokens.add(req.Token)
+			return proto.PunchResp{
+				OK:         true,
+				HostKey:    hostKeyLine,
+				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.port}},
+			}, nil
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ec, err := tunndial.DialExitQUIC(ctx, tunndial.Config{
+		Target:         "exit-udp.tunn",
+		StunPrimary:    "off",
+		RelayTransport: rt,
+	})
+	if err != nil {
+		t.Fatalf("DialExitQUIC: %v", err)
+	}
+	defer ec.Close()
+
+	sess, err := exit.DialSession(ctx, ec.Conn, nil, func(context.Context) ([]ssh.Signer, func(), error) {
+		return []ssh.Signer{callerSigner}, func() {}, nil
+	})
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer sess.Close()
+	sess.SetPathKind(ec.PathKind)
+
+	u, err := sess.OpenUDP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := bytes.Repeat([]byte("NODE-UDP-FRAG-"), 200) // 2800 bytes
+	if err := u.SendTo("93.184.216.34", 5353, large); err != nil {
+		t.Fatalf("SendTo: %v", err)
+	}
+	_, got, err := u.Receive(ctx)
+	if err != nil {
+		t.Fatalf("Receive: %v", err)
+	}
+	if !bytes.Equal(got, large) {
+		t.Fatalf("echo mismatch: len %d vs %d", len(got), len(large))
+	}
+	if exitSrv.ActiveUDPSessions() != 1 {
+		t.Fatalf("ActiveUDPSessions() = %d, want 1", exitSrv.ActiveUDPSessions())
+	}
+
+	// Revoking caller key via setKeys must close the QUIC conn and reclaim the UDP socket.
+	srv.setKeys(nil)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if exitSrv.ActiveUDPSessions() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if exitSrv.ActiveUDPSessions() != 0 {
+		t.Fatalf("ActiveUDPSessions() after setKeys revocation = %d, want 0", exitSrv.ActiveUDPSessions())
+	}
+}

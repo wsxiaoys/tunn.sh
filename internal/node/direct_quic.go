@@ -250,18 +250,18 @@ func offersProto(protos []string, want string) bool {
 // listeners until ctx is done.
 func (d *directLink) acceptQUIC(ctx context.Context) {
 	if d.relayLn != nil {
-		go d.acceptQUICListener(ctx, d.relayLn)
+		go d.acceptQUICListener(ctx, d.relayLn, "peer-relay")
 	}
-	d.acceptQUICListener(ctx, d.quicLn)
+	d.acceptQUICListener(ctx, d.quicLn, "direct")
 }
 
-func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListener) {
+func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListener, pathKind string) {
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
 			return
 		}
-		go d.handleQUIC(ctx, conn)
+		go d.handleQUIC(ctx, conn, pathKind)
 	}
 }
 
@@ -283,14 +283,14 @@ func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListe
 // candidates in parallel with the same token, so consuming before AcceptStream
 // would let a half-open or losing candidate burn the token and reject every
 // working candidate.
-func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
+func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind string) {
 	defer func() {
 		releaseUnauthSlot(conn.Context())
 		_ = conn.CloseWithError(0, "")
 	}()
 	state := conn.ConnectionState()
 	if state.TLS.NegotiatedProtocol == proto.DirectALPNExit {
-		d.handleExitQUIC(ctx, conn, state)
+		d.handleExitQUIC(ctx, conn, state, pathKind)
 		return
 	}
 	tok, flags, ok := proto.ParseDirectSNI(state.TLS.ServerName)
@@ -367,7 +367,7 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 // accepts ONLY Stream 0 (client-writes-first hello), validates and consumes the
 // punch token, keeps unauthSlot held until Stream 0 SSH-key authentication
 // succeeds, and only then accepts outbound TCP streams 1..N.
-func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState) {
+func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string) {
 	tok, _, ok := proto.ParseDirectSNI(state.TLS.ServerName)
 	if !ok {
 		return
@@ -399,6 +399,7 @@ func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state 
 		AuthAndRegister: d.srv.authExitConn,
 		Unregister:      d.srv.exitRegistry.Unregister,
 		OnAuthSuccess:   func() { releaseUnauthSlot(conn.Context()) },
+		PathKind:        pathKind,
 	})
 }
 
