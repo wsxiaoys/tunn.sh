@@ -620,4 +620,119 @@ describe("POST /app/feedback", () => {
       );
     }
   });
+
+  it("returns 429 with Retry-After when FEEDBACK_RATE_LIMITER rejects, and passes through when allowed", async () => {
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return new Response(null, { status: 204 });
+    };
+
+    const seenKeys = [];
+    const blockedEnv = {
+      ...makeEnv(),
+      FEEDBACK_RATE_LIMITER: {
+        async limit({ key }) {
+          seenKeys.push(key);
+          return { success: false };
+        },
+      },
+    };
+
+    const reqBlocked = new Request("https://tunn.sh/app/feedback", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "203.0.113.42" },
+      body: (() => {
+        const f = new FormData();
+        f.append("message", "rate limited");
+        return f;
+      })(),
+    });
+    const respBlocked = await worker.fetch(reqBlocked, blockedEnv);
+    assert.equal(respBlocked.status, 429);
+    assert.equal(respBlocked.headers.get("Retry-After"), "60");
+    assert.equal(respBlocked.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await respBlocked.json(), {
+      error: "too many feedback submissions; please try again in a minute",
+    });
+    assert.deepEqual(seenKeys, ["203.0.113.42"]);
+    assert.equal(fetchCalls, 0);
+
+    const allowedEnv = {
+      ...makeEnv(),
+      FEEDBACK_RATE_LIMITER: {
+        async limit({ key }) {
+          seenKeys.push(key);
+          return { success: true };
+        },
+      },
+    };
+    const respAllowed = await worker.fetch(
+      makeFeedbackRequest({ message: "allowed submission" }),
+      allowedEnv,
+    );
+    assert.equal(respAllowed.status, 200);
+    assert.deepEqual(await respAllowed.json(), { ok: true });
+    assert.deepEqual(seenKeys, ["203.0.113.42", "unknown"]);
+    assert.equal(fetchCalls, 1);
+  });
+
+  it("rejects requests whose Content-Length exceeds 8 MiB with 413 without parsing formData", async () => {
+    let formDataCalled = false;
+    let fetchCalled = false;
+    globalThis.fetch = async () => {
+      fetchCalled = true;
+      return new Response(null, { status: 204 });
+    };
+
+    const req = new Request("https://tunn.sh/app/feedback", {
+      method: "POST",
+      headers: {
+        "Content-Type": "multipart/form-data; boundary=----testboundary",
+        "Content-Length": String(8 * 1024 * 1024 + 1),
+      },
+    });
+    req.formData = async () => {
+      formDataCalled = true;
+      throw new Error("formData should not be called for oversized Content-Length");
+    };
+
+    const resp = await worker.fetch(req, makeEnv());
+    assert.equal(resp.status, 413);
+    assert.equal(resp.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await resp.json(), { error: "request body too large" });
+    assert.equal(formDataCalled, false);
+    assert.equal(fetchCalled, false);
+  });
+
+  it("serializes deeply nested diagnostics objects compactly without pretty-print expansion", async () => {
+    let capturedForm = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedForm = init.body;
+      return new Response(null, { status: 204 });
+    };
+
+    // Build a deeply nested object whose pretty-printed JSON would explode in size
+    // due to indentation (200 levels * 2 spaces per level per key), while compact JSON stays small.
+    let nested = { leaf: "ok" };
+    for (let i = 0; i < 200; i++) {
+      nested = { a: 1, b: 2, child: nested };
+    }
+    const rawMeta = JSON.stringify({ platform: "ios", diagnostics: nested });
+    assert.ok(rawMeta.length <= 128 * 1024);
+
+    const resp = await worker.fetch(
+      makeFeedbackRequest({ message: "deep diagnostics", meta: rawMeta }),
+      makeEnv(),
+    );
+    assert.equal(resp.status, 200);
+
+    const diagFile = capturedForm.get("files[0]");
+    assert.ok(diagFile instanceof Blob);
+    assert.equal(diagFile.name, "diagnostics.txt");
+    const attachedText = await diagFile.text();
+    assert.equal(attachedText, JSON.stringify(nested));
+    assert.ok(!attachedText.includes("\n"));
+    assert.ok(attachedText.length <= 128 * 1024);
+  });
 });

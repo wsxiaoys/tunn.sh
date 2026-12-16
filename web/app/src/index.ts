@@ -1,6 +1,7 @@
 interface Env {
   ASSETS: Fetcher;
   DISCORD_WEBHOOK_URL?: string;
+  FEEDBACK_RATE_LIMITER?: RateLimit;
   TUNN_ASC_TEAM_ID?: string;
   TUNN_ANDROID_CERT_SHA256?: string;
 }
@@ -17,6 +18,7 @@ const MAX_SCREENSHOT_COUNT = 4;
 const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024; // 2 MiB per screenshot
 const MAX_TOTAL_SCREENSHOT_BYTES = 6 * 1024 * 1024; // 6 MiB combined
 const MAX_LOG_BYTES = 1 * 1024 * 1024; // 1 MiB
+const MAX_REQUEST_BYTES = 8 * 1024 * 1024; // 8 MiB (6 MiB screenshots + 1 MiB log + 128 KiB meta + overhead)
 const MAX_DISCORD_FIELD_LENGTH = 1024;
 const MAX_SHORT_FIELD_LENGTH = 128;
 const MAX_DISCORD_EMBED_TOTAL = 6000;
@@ -62,7 +64,11 @@ interface DiscordEmbedField {
   inline?: boolean;
 }
 
-function feedbackJsonResponse(body: Record<string, unknown>, status: number): Response {
+function feedbackJsonResponse(
+  body: Record<string, unknown>,
+  status: number,
+  extraHeaders?: Record<string, string>,
+): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -70,6 +76,7 @@ function feedbackJsonResponse(body: Record<string, unknown>, status: number): Re
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
     },
   });
 }
@@ -143,7 +150,10 @@ function parseMeta(raw: string): FeedbackMeta {
     if (typeof obj.diagnostics === "string") {
       diagnostics = nonEmptyString(obj.diagnostics);
     } else if (obj.diagnostics && typeof obj.diagnostics === "object") {
-      diagnostics = nonEmptyString(JSON.stringify(obj.diagnostics, null, 2));
+      diagnostics = nonEmptyString(JSON.stringify(obj.diagnostics));
+    }
+    if (diagnostics && diagnostics.length > MAX_META_LENGTH) {
+      diagnostics = truncateField(diagnostics, MAX_META_LENGTH);
     }
     return {
       platform: nonEmptyString(obj.platform),
@@ -164,9 +174,29 @@ async function handleFeedback(request: Request, env: Env): Promise<Response> {
     return feedbackJsonResponse({ error: "feedback endpoint not configured" }, 503);
   }
 
+  if (env.FEEDBACK_RATE_LIMITER) {
+    const key = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+    const { success } = await env.FEEDBACK_RATE_LIMITER.limit({ key });
+    if (!success) {
+      return feedbackJsonResponse(
+        { error: "too many feedback submissions; please try again in a minute" },
+        429,
+        { "Retry-After": "60" },
+      );
+    }
+  }
+
   const contentType = request.headers.get("Content-Type") || "";
   if (!contentType.toLowerCase().includes("multipart/form-data")) {
     return feedbackJsonResponse({ error: "expected multipart/form-data" }, 400);
+  }
+
+  const rawContentLength = request.headers.get("Content-Length");
+  if (rawContentLength !== null) {
+    const contentLength = Number.parseInt(rawContentLength.trim(), 10);
+    if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
+      return feedbackJsonResponse({ error: "request body too large" }, 413);
+    }
   }
 
   let form: FormData;
