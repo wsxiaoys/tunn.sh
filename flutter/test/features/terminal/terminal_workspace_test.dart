@@ -3,9 +3,13 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/room_doubles.dart';
@@ -248,4 +252,294 @@ void main() {
       expect(videoFile.existsSync(), isFalse);
     },
   );
+
+  group('closeAgentTab', () {
+    const laptopHost = RoomTarget(
+      id: 'tunn.room.node.laptop',
+      name: 'laptop',
+      host: 'laptop.tunn',
+      port: 22,
+    );
+
+    test(
+      'reuses an existing connected session without re-dialing and suppresses onLastTabCloseRolledBack',
+      () async {
+        final auxSession = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'p-1',
+                title: 'agent-1',
+                app: 'claude',
+                active: true,
+              ),
+            ],
+          ),
+          refuseTabActions: true,
+        );
+        final repo = _RecordingTerminalRepository(
+          onConnect: (_) => auxSession,
+        );
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        final started = <(String, String)>[];
+        final rolledBack = <(String, String)>[];
+        final lastTabRolledBack = <TerminalSessionController>[];
+        workspace.setTabCloseHooks(
+          onStarted: (node, tab) => started.add((node, tab)),
+          onRolledBack: (node, tab) => rolledBack.add((node, tab)),
+          onLastTabCloseRolledBack: lastTabRolledBack.add,
+        );
+
+        final session = workspace.open(laptopHost);
+        await session.connect();
+        await pumpEventQueue();
+        expect(repo.calls, hasLength(1));
+
+        // Failing last-tab close via closeAgentTab reuses the existing session,
+        // rolls back the room tombstone, and does NOT fire
+        // onLastTabCloseRolledBack.
+        final failedOk = await workspace.closeAgentTab(laptopHost, 'p-1');
+        expect(failedOk, isFalse);
+        expect(repo.calls, hasLength(1));
+        expect(auxSession.tabActionCalls, hasLength(1));
+        expect(auxSession.tabActionCalls.single.action, TerminalTabAction.close);
+        expect(auxSession.tabActionCalls.single.id, 'p-1');
+        expect(started, contains(('laptop', 'p-1')));
+        expect(rolledBack, contains(('laptop', 'p-1')));
+        expect(lastTabRolledBack, isEmpty);
+
+        // Normal session.closeTab still fires onLastTabCloseRolledBack.
+        expect(await session.closeTab('p-1'), isFalse);
+        expect(lastTabRolledBack, [session]);
+
+        // Succeeding last-tab close via closeAgentTab closes and removes the
+        // existing session.
+        auxSession.refuseTabActions = false;
+        final ok = await workspace.closeAgentTab(laptopHost, 'p-1');
+        await pumpEventQueue();
+        expect(ok, isTrue);
+        expect(repo.calls, hasLength(1));
+        expect(workspace.sessions, isEmpty);
+      },
+    );
+
+    test(
+      'cold-start closeAgentTab connects with keepSize, keeps session warm for remaining tabs, and subsequent open reuses the exact same SSH connection',
+      () async {
+        final connectGate = Completer<SshTerminalSession>();
+        final auxSession = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'p-a',
+                title: 'agent-a',
+                app: 'claude',
+                active: true,
+              ),
+              TerminalTab(id: 'p-b', title: 'agent-b', app: 'codex'),
+            ],
+          ),
+        );
+        final repo = _RecordingTerminalRepository(
+          onConnect: (_) => connectGate.future,
+        );
+        final workspace = TerminalWorkspaceController(repo);
+        workspace.setAutoResize(true);
+        addTearDown(workspace.dispose);
+
+        final events = <String>[];
+        workspace.setTabCloseHooks(
+          onStarted: (node, tab) => events.add('started:$node:$tab'),
+          onRolledBack: (node, tab) => events.add('rollback:$node:$tab'),
+        );
+
+        final future = workspace.closeAgentTab(laptopHost, 'p-a');
+
+        // Tombstone is armed immediately before the SSH dial completes, and the
+        // background cold-start connect forces keepSize: true even when
+        // autoResize is enabled.
+        expect(events, ['started:laptop:p-a']);
+        expect(repo.calls, hasLength(1));
+        expect(repo.calls.single.keepSize, isTrue);
+
+        connectGate.complete(auxSession);
+        expect(await future, isTrue);
+        await pumpEventQueue();
+
+        expect(auxSession.tabActionCalls, hasLength(1));
+        expect(auxSession.tabActionCalls.single.action, TerminalTabAction.close);
+        expect(auxSession.tabActionCalls.single.id, 'p-a');
+        expect(auxSession.closeCount, 0);
+        expect(auxSession.focusCalls, 0);
+        expect(workspace.sessions, hasLength(1));
+        expect(workspace.sessions.single.isConnected, isTrue);
+        expect(events.last, 'started:laptop:p-a');
+
+        // Tapping into tab B on the same node reuses the exact same warm
+        // session with no second SSH connect.
+        final reopened = workspace.open(laptopHost);
+        expect(reopened, same(workspace.sessions.single));
+        expect(reopened.isConnected, isTrue);
+        await reopened.connect();
+        expect(repo.calls, hasLength(1));
+      },
+    );
+
+    test(
+      'cold-start closeAgentTab closing the last tab removes the session cleanly',
+      () async {
+        final auxSession = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'p-only',
+                title: 'agent-only',
+                app: 'claude',
+                active: true,
+              ),
+            ],
+          ),
+        );
+        final repo = _RecordingTerminalRepository(onConnect: (_) => auxSession);
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        expect(await workspace.closeAgentTab(laptopHost, 'p-only'), isTrue);
+        await pumpEventQueue();
+
+        expect(repo.calls, hasLength(1));
+        expect(workspace.sessions, isEmpty);
+        expect(auxSession.closeCount, 1);
+      },
+    );
+
+    test(
+      'cold-start closeAgentTab removes failed session and rolls back tombstone when connect fails',
+      () async {
+        final workspace = TerminalWorkspaceController(
+          _RecordingTerminalRepository(
+            onConnect: (_) =>
+                Future<SshTerminalSession>.error(StateError('dial failed')),
+          ),
+        );
+        addTearDown(workspace.dispose);
+
+        final rolledBack = <(String, String)>[];
+        workspace.setTabCloseHooks(
+          onRolledBack: (node, tab) => rolledBack.add((node, tab)),
+        );
+
+        expect(await workspace.closeAgentTab(laptopHost, 'p-1'), isFalse);
+        await pumpEventQueue();
+        expect(workspace.sessions, isEmpty);
+        expect(rolledBack, [('laptop', 'p-1')]);
+      },
+    );
+
+    test(
+      'cold-start closeAgentTab rolls back tombstone and does not fire onLastTabCloseRolledBack when closeTab fails or session lacks SshSessionAux',
+      () async {
+        // 1. tabAction returns null (refused)
+        {
+          final auxSession = ControllableAuxSession(
+            state: const TermState(
+              muxer: 'herdr',
+              tabs: [TerminalTab(id: 'p-1', title: 'agent-1', active: true)],
+            ),
+            refuseTabActions: true,
+          );
+          final workspace = TerminalWorkspaceController(
+            _RecordingTerminalRepository(onConnect: (_) => auxSession),
+          );
+          addTearDown(workspace.dispose);
+          final rolledBack = <(String, String)>[];
+          final lastTabRolledBack = <TerminalSessionController>[];
+          workspace.setTabCloseHooks(
+            onRolledBack: (node, tab) => rolledBack.add((node, tab)),
+            onLastTabCloseRolledBack: lastTabRolledBack.add,
+          );
+          expect(await workspace.closeAgentTab(laptopHost, 'p-1'), isFalse);
+          expect(rolledBack, contains(('laptop', 'p-1')));
+          expect(lastTabRolledBack, isEmpty);
+        }
+
+        // 2. tabAction throws
+        {
+          final auxSession = ControllableAuxSession(
+            state: const TermState(
+              muxer: 'herdr',
+              tabs: [TerminalTab(id: 'p-1', title: 'agent-1', active: true)],
+            ),
+            failTabActions: true,
+          );
+          final workspace = TerminalWorkspaceController(
+            _RecordingTerminalRepository(onConnect: (_) => auxSession),
+          );
+          addTearDown(workspace.dispose);
+          final rolledBack = <(String, String)>[];
+          final lastTabRolledBack = <TerminalSessionController>[];
+          workspace.setTabCloseHooks(
+            onRolledBack: (node, tab) => rolledBack.add((node, tab)),
+            onLastTabCloseRolledBack: lastTabRolledBack.add,
+          );
+          expect(await workspace.closeAgentTab(laptopHost, 'p-1'), isFalse);
+          expect(rolledBack, contains(('laptop', 'p-1')));
+          expect(lastTabRolledBack, isEmpty);
+        }
+
+        // 3. session does not implement SshSessionAux
+        {
+          final plainSession = FakeTerminalSession();
+          final workspace = TerminalWorkspaceController(
+            _RecordingTerminalRepository(onConnect: (_) => plainSession),
+          );
+          addTearDown(workspace.dispose);
+          final rolledBack = <(String, String)>[];
+          workspace.setTabCloseHooks(
+            onRolledBack: (node, tab) => rolledBack.add((node, tab)),
+          );
+          expect(await workspace.closeAgentTab(laptopHost, 'p-1'), isFalse);
+          expect(rolledBack, [('laptop', 'p-1')]);
+        }
+      },
+    );
+
+    test('open(activate: false) preserves the existing activeSession', () {
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.completing(),
+      );
+      addTearDown(workspace.dispose);
+
+      final first = workspace.open(buildHost('first'));
+      final second = workspace.open(laptopHost, activate: false);
+
+      expect(workspace.sessions, [first, second]);
+      expect(workspace.activeSession, same(first));
+    });
+  });
+}
+
+class _RecordingTerminalRepository implements SshTerminalRepository {
+  _RecordingTerminalRepository({required this.onConnect});
+
+  final FutureOr<SshTerminalSession> Function(RoomTarget host) onConnect;
+  final List<({RoomTarget host, int columns, int rows, bool keepSize})> calls =
+      [];
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+    String? initialTabId,
+    bool keepSize = false,
+  }) async {
+    calls.add((host: host, columns: columns, rows: rows, keepSize: keepSize));
+    return onConnect(host);
+  }
 }

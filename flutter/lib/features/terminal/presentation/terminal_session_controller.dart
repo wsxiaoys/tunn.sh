@@ -583,7 +583,13 @@ class TerminalSessionController extends ChangeNotifier {
           _status == TerminalConnectionStatus.disconnected ||
           _status == TerminalConnectionStatus.failed);
 
-  Future<void> connect() => _transport.connect();
+  Future<void> connect({
+    bool forceKeepSize = false,
+    bool awaitInFlight = false,
+  }) => _transport.connect(
+    forceKeepSize: forceKeepSize,
+    awaitInFlight: awaitInFlight,
+  );
 
   Future<void> disconnect({
     bool quiet = false,

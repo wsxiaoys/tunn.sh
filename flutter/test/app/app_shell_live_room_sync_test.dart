@@ -395,4 +395,189 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'swiping left and tapping Close on RoomPage Agents wires through AppShell -> closeAgentTab -> RoomController tombstone, rolls back on failure, and reuses the warm session when tapping another tab on the same node',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const initialRoom = RoomInfo(
+        room: 'ab12',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'p-blk',
+                title: 'approve-pr',
+                app: 'claude',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  since: '2026-12-11T11:50:00Z',
+                ),
+                since: '2026-12-11T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 'p-work',
+                title: 'build-api',
+                app: 'codex',
+                status: AgentStatus(
+                  state: AgentState.working,
+                  since: '2026-12-11T11:55:00Z',
+                ),
+                since: '2026-12-11T11:55:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final auxSessions = <ControllableAuxSession>[];
+      final terminalRepo = FakeTerminalRepository.callback((_, _, _) {
+        final session = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'p-blk',
+                title: 'approve-pr',
+                app: 'claude',
+                active: true,
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  since: '2026-12-11T11:50:00Z',
+                ),
+              ),
+              TerminalTab(
+                id: 'p-work',
+                title: 'build-api',
+                app: 'codex',
+                status: AgentStatus(
+                  state: AgentState.working,
+                  since: '2026-12-11T11:55:00Z',
+                ),
+              ),
+            ],
+          ),
+          holdTabActions: true,
+          applyTabActionOnRelease: true,
+        );
+        auxSessions.add(session);
+        return session;
+      });
+      final workspace = TerminalWorkspaceController(terminalRepo);
+      addTearDown(workspace.dispose);
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: initialRoom),
+      );
+      addTearDown(roomController.dispose);
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: terminalRepo,
+        workspaceController: workspace,
+        deps: AppShellDeps(
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          clock: () => DateTime.utc(2026, 12, 11, 12),
+        ),
+        frames: 15,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
+      final rowFinder = find.byKey(const ValueKey('room-agent-row:laptop:p-blk'));
+      final workRowFinder = find.byKey(
+        const ValueKey('room-agent-row:laptop:p-work'),
+      );
+      final closeFinder = find.byKey(
+        const ValueKey('room-agent-close:laptop:p-blk'),
+      );
+      expect(rowFinder, findsOneWidget);
+      expect(workRowFinder, findsOneWidget);
+      expect(
+        tester
+            .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
+            .isLabelVisible,
+        isTrue,
+      );
+
+      // Swipe left to reveal Close, then tap Close (cold start).
+      await tester.drag(rowFinder, const Offset(-120, 0));
+      await tester.pumpAndSettle();
+      expect(closeFinder, findsOneWidget);
+
+      await tester.tap(closeFinder);
+      await settle(tester);
+
+      // Optimistically hidden from RoomPage and Inbox badge while RPC is in
+      // flight; stale room_watch does not bring it back.
+      expect(rowFinder, findsNothing);
+      expect(
+        tester
+            .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
+            .isLabelVisible,
+        isFalse,
+      );
+      roomController.applyWatchedRoom(initialRoom);
+      await settle(tester);
+      expect(rowFinder, findsNothing);
+
+      // Refuse the close RPC: tombstone rolls back, agent & badge return,
+      // error SnackBar appears, and TerminalPage is NOT pushed.
+      expect(auxSessions, hasLength(1));
+      auxSessions.single.releaseNextTabAction(refuse: true);
+      await settle(tester);
+
+      expect(find.byType(TerminalPage), findsNothing);
+      expect(rowFinder, findsOneWidget);
+      expect(
+        tester
+            .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
+            .isLabelVisible,
+        isTrue,
+      );
+      expect(find.text('Could not close tab on laptop.'), findsOneWidget);
+
+      // Swipe again and succeed: reuses the same warm session (still only 1
+      // SSH connect!), keeps p-blk hidden, and leaves p-work visible.
+      await tester.drag(rowFinder, const Offset(-120, 0));
+      await tester.pumpAndSettle();
+      await tester.tap(closeFinder);
+      await settle(tester);
+
+      expect(terminalRepo.connects, hasLength(1));
+      expect(auxSessions, hasLength(1));
+      auxSessions.single.releaseNextTabAction();
+      await settle(tester);
+
+      expect(workspace.sessions, hasLength(1));
+      expect(workspace.sessions.single.isConnected, isTrue);
+      expect(rowFinder, findsNothing);
+      expect(workRowFinder, findsOneWidget);
+      roomController.applyWatchedRoom(initialRoom);
+      await settle(tester);
+      expect(rowFinder, findsNothing);
+
+      // Tapping into tab B (p-work) on the same node reuses the warm SSH
+      // connection without a second cold handshake.
+      auxSessions.single.holdTabActions = false;
+      await tester.tap(workRowFinder);
+      await settle(tester);
+
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(terminalRepo.connects, hasLength(1));
+      expect(auxSessions, hasLength(1));
+      expect(workspace.activeSession!.isConnected, isTrue);
+    },
+  );
 }

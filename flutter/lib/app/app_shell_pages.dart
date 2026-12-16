@@ -25,6 +25,7 @@ extension _AppShellPages on _AppShellState {
               hasOpenWork: _hasOpenWork,
               palette: widget.themeController.palette,
               onOpenTerminal: _openTerminal,
+              onCloseAgentTab: _closeRoomAgentTab,
               onOpenAppearance: _openAppearance,
               onSendFeedback: _openFeedback,
               onOpenRoomInfo: () => unawaited(_openRoomInfo()),
