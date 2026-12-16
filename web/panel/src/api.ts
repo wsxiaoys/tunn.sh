@@ -50,7 +50,6 @@ export interface DeviceStatus {
   unsupported?: boolean;
   unsupported_reason?: string;
   rules?: string;
-  exit_port?: number;
   exit?: ExitStatus;
 }
 

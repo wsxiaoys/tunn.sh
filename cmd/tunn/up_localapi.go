@@ -559,7 +559,6 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		Relay:    rt.relay,
 		LogPath:  rt.logPath,
 		PACState: "off",
-		ExitPort: rt.exitPort,
 		Exit:     rt.exitStatusSnapshot(),
 	}
 	installed, mode, unitPath := detectInstalledUpService()

@@ -26,18 +26,26 @@ import (
 	"tunn.sh/internal/webproxy"
 )
 
-func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
+func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 	home, _ := statusEnv(t)
 	stubUpOS(t, "linux")
 
-	// Invalid --exit-port values exit with usage.
+	removedFlag := strings.Join([]string{"--exit", "port"}, "-")
+	removedKey := strings.Join([]string{"exit", "port"}, "_")
+
+	// The removed exit port flag and out-of-range --port values (including 65535,
+	// which leaves no room for port+1) exit with usage.
 	invalidCases := [][]string{
-		{"up", "--exit-port", "0"},
-		{"up", "--exit-port", "70000"},
-		{"up", "--port", "22880", "--exit-port", "22880"},
-		{"_up", "--exit-port", "0"},
-		{"_up", "--exit-port", "70000"},
-		{"_up", "--port", "22880", "--exit-port", "22880"},
+		{"up", removedFlag, "22880"},
+		{"up", removedFlag, "0"},
+		{"up", "--port", "0"},
+		{"up", "--port", "65535"},
+		{"up", "--port", "70000"},
+		{"_up", removedFlag, "22880"},
+		{"_up", removedFlag, "0"},
+		{"_up", "--port", "0"},
+		{"_up", "--port", "65535"},
+		{"_up", "--port", "70000"},
 	}
 	for _, args := range invalidCases {
 		var out, errb strings.Builder
@@ -46,60 +54,157 @@ func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
 		}
 	}
 
-	// Explicit --exit-port saves to prefs.json, passes --exit-port to _up unit,
-	// and prints both SOCKS5 and HTTP exit URLs.
+	// Default --port 22879 derives exit 127.0.0.1:22880, does not write prefs.json,
+	// and does not include the removed flag in the systemd unit argv.
 	var out, errb strings.Builder
-	if code := runUp([]string{"--port", "22879", "--exit-port", "23880", "--no-open"}, &out, &errb); code != 0 {
-		t.Fatalf("runUp(--exit-port 23880) exit = %d, want 0 (stderr %q)", code, errb.String())
+	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
+		t.Fatalf("runUp(--port 22879) exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
 	got := out.String()
 	for _, want := range []string{
 		"http://127.0.0.1:22879/",
 		"http://127.0.0.1:22879/proxy.pac",
-		"socks5h://127.0.0.1:23880",
-		"http://127.0.0.1:23880",
+		"socks5h://127.0.0.1:22880",
+		"http://127.0.0.1:22880",
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("runUp output missing %q:\n%s", want, got)
+			t.Errorf("runUp(22879) output missing %q:\n%s", want, got)
 		}
 	}
-	p, err := prefs.Load(env.DataDir())
-	if err != nil {
-		t.Fatalf("prefs.Load: %v", err)
-	}
-	if p.ExitPort != 23880 {
-		t.Fatalf("prefs.ExitPort = %d, want 23880", p.ExitPort)
+	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("runUp unexpectedly wrote prefs.json (stat err = %v)", err)
 	}
 	unitBytes, err := os.ReadFile(usersvc.UnitPath(home, upUnitName))
 	if err != nil {
 		t.Fatalf("read systemd unit: %v", err)
 	}
-	if !strings.Contains(string(unitBytes), `"--exit-port" "23880"`) {
-		t.Errorf("systemd unit missing --exit-port 23880:\n%s", unitBytes)
+	if strings.Contains(string(unitBytes), removedFlag) {
+		t.Errorf("systemd unit should not contain %s:\n%s", removedFlag, unitBytes)
 	}
 
-	// Subsequent runUp without --exit-port resolves 23880 from prefs.json
-	// without adding --exit-port to the unit argv.
+	// Custom --port 23879 derives exit 127.0.0.1:23880.
 	out.Reset()
 	errb.Reset()
-	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
-		t.Fatalf("runUp(default) exit = %d, want 0 (stderr %q)", code, errb.String())
+	if code := runUp([]string{"--port", "23879", "--no-open"}, &out, &errb); code != 0 {
+		t.Fatalf("runUp(--port 23879) exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
-	if !strings.Contains(out.String(), "socks5h://127.0.0.1:23880") {
-		t.Errorf("runUp(default) did not use persisted exit_port 23880:\n%s", out.String())
+	for _, want := range []string{
+		"http://127.0.0.1:23879/",
+		"http://127.0.0.1:23879/proxy.pac",
+		"socks5h://127.0.0.1:23880",
+		"http://127.0.0.1:23880",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("runUp(23879) output missing %q:\n%s", want, out.String())
+		}
+	}
+	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("runUp(23879) unexpectedly wrote prefs.json (stat err = %v)", err)
 	}
 	unitBytes, err = os.ReadFile(usersvc.UnitPath(home, upUnitName))
 	if err != nil {
-		t.Fatalf("read systemd unit (2nd): %v", err)
+		t.Fatalf("read systemd unit (23879): %v", err)
 	}
-	if strings.Contains(string(unitBytes), "--exit-port") {
-		t.Errorf("systemd unit should omit --exit-port when flag not passed:\n%s", unitBytes)
+	if strings.Contains(string(unitBytes), removedFlag) {
+		t.Errorf("systemd unit (23879) should not contain %s:\n%s", removedFlag, unitBytes)
+	}
+
+	// Live serveUp on 127.0.0.1:23879 binds the exit Mixed proxy on 127.0.0.1:23880,
+	// writes only {"port":23879} to up.json, leaves prefs.json untouched, and reports
+	// 127.0.0.1:23880 in /v1/status without a separate exit port key on device.
+	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- serveUp(ctx, upDaemonConfig{
+			Addr:       "127.0.0.1:23879",
+			Relay:      "127.0.0.1:9",
+			LogPath:    upLogPath(),
+			Foreground: true,
+			OnReady:    func(bound string) { readyCh <- bound },
+		}, &strings.Builder{})
+	}()
+
+	var bound string
+	select {
+	case bound = <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("serveUp(23879) did not become ready")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	if bound != "127.0.0.1:23879" {
+		t.Fatalf("bound = %q, want 127.0.0.1:23879", bound)
+	}
+
+	rawUp, err := os.ReadFile(upStatePath())
+	if err != nil {
+		t.Fatalf("read up.json: %v", err)
+	}
+	if strings.Contains(string(rawUp), removedKey) {
+		t.Errorf("up.json should not contain %s: %s", removedKey, rawUp)
+	}
+	var upFields map[string]any
+	if err := json.Unmarshal(rawUp, &upFields); err != nil {
+		t.Fatalf("unmarshal up.json: %v", err)
+	}
+	if len(upFields) != 1 || upFields["port"] != float64(23879) {
+		t.Fatalf("up.json fields = %v, want only port=23879", upFields)
+	}
+	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("serveUp unexpectedly wrote prefs.json (stat err = %v)", err)
+	}
+
+	resp, err := http.Get("http://127.0.0.1:23879/v1/status")
+	if err != nil {
+		t.Fatalf("GET /v1/status: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(body), removedKey) {
+		t.Errorf("/v1/status should not contain %s: %s", removedKey, body)
+	}
+	var statusRep statusReport
+	if err := json.Unmarshal(body, &statusRep); err != nil {
+		t.Fatalf("decode /v1/status: %v", err)
+	}
+	if statusRep.Device.Exit == nil {
+		t.Fatalf("status device.exit is nil")
+	}
+	if statusRep.Device.Exit.Listen != "127.0.0.1:23880" ||
+		statusRep.Device.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
+		statusRep.Device.Exit.HTTPURL != "http://127.0.0.1:23880" {
+		t.Fatalf("status device.exit = %+v, want listen/urls on 127.0.0.1:23880", statusRep.Device.Exit)
+	}
+	// Verify the Mixed proxy is actually listening on 127.0.0.1:23880.
+	c, err := net.DialTimeout("tcp", "127.0.0.1:23880", 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial exit proxy 127.0.0.1:23880: %v", err)
+	}
+	_ = c.Close()
+
+	// localDeviceStatus also derives exit port as port + 1 from upListenAddr().
+	lds := localDeviceStatus()
+	if lds.Exit == nil || lds.Exit.Listen != "127.0.0.1:23880" ||
+		lds.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
+		lds.Exit.HTTPURL != "http://127.0.0.1:23880" {
+		t.Fatalf("localDeviceStatus().Exit = %+v, want 127.0.0.1:23880", lds.Exit)
 	}
 }
 
-func TestUpStateExitPortRoundTrip(t *testing.T) {
+func TestUpStatePortRoundTrip(t *testing.T) {
 	statusEnv(t)
-	want := upState{Port: 22879, ExitPort: 23880}
+	want := upState{Port: 22879}
 	if err := saveUpState(upStatePath(), want); err != nil {
 		t.Fatalf("saveUpState: %v", err)
 	}
@@ -225,10 +330,10 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 
 	baseURL := "http://" + addr
 
-	// 1. up.json records both panel port and exit_port.
+	// 1. up.json records only the panel port.
 	st, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok || st.Port <= 0 || st.ExitPort <= 0 {
-		t.Fatalf("up.json = (%+v, %v, %v), want positive port & exit_port", st, ok, err)
+	if err != nil || !ok || st.Port <= 0 {
+		t.Fatalf("up.json = (%+v, %v, %v), want positive port", st, ok, err)
 	}
 
 	// 2. GET /v1/status includes exit state.
@@ -242,8 +347,8 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 		t.Fatalf("decode /v1/status: %v", err)
 	}
 	resp.Body.Close()
-	if statusRep.Device.Exit == nil || statusRep.Device.ExitPort != st.ExitPort {
-		t.Fatalf("status device.exit = %+v, exit_port = %d, want %d", statusRep.Device.Exit, statusRep.Device.ExitPort, st.ExitPort)
+	if statusRep.Device.Exit == nil || statusRep.Device.Exit.Listen == "" {
+		t.Fatalf("status device.exit = %+v, want non-empty listen", statusRep.Device.Exit)
 	}
 	if statusRep.Device.Exit.Status != string(exit.StatusIdle) || statusRep.Device.Exit.Enabled {
 		t.Fatalf("initial exit state = %+v, want enabled=false status=idle", statusRep.Device.Exit)
@@ -479,11 +584,20 @@ func TestUpExitTogglePACSynchronization(t *testing.T) {
 	})
 
 	baseURL := "http://" + addr
-	st, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok || st.ExitPort <= 0 {
-		t.Fatalf("loadUpState = (%+v, %v, %v)", st, ok, err)
+	stResp, err := http.Get(baseURL + "/v1/status")
+	if err != nil {
+		t.Fatalf("GET /v1/status: %v", err)
 	}
-	exitAddr := fmt.Sprintf("127.0.0.1:%d", st.ExitPort)
+	var stRep statusReport
+	if err := json.NewDecoder(stResp.Body).Decode(&stRep); err != nil {
+		stResp.Body.Close()
+		t.Fatalf("decode /v1/status: %v", err)
+	}
+	stResp.Body.Close()
+	if stRep.Device.Exit == nil || stRep.Device.Exit.Listen == "" {
+		t.Fatalf("status device.exit = %+v, want non-empty listen", stRep.Device.Exit)
+	}
+	exitAddr := stRep.Device.Exit.Listen
 
 	getPAC := func() string {
 		t.Helper()

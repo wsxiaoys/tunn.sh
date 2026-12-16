@@ -17,7 +17,6 @@ import (
 	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/prefs"
 )
 
 const (
@@ -228,16 +227,6 @@ func defaultExitNode(nodes []exitNodeInfo) (exitNodeInfo, bool) {
 		}
 	}
 	return best, found
-}
-
-func updateExitPortPref(port int) error {
-	dataDir := env.DataDir()
-	p, err := prefs.Load(dataDir)
-	if err != nil {
-		return err
-	}
-	p.ExitPort = port
-	return prefs.Save(dataDir, p)
 }
 
 func (rt *upRuntime) refreshExitNodes(ctx context.Context, force bool) []exitNodeInfo {

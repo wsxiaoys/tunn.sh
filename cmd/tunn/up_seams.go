@@ -19,6 +19,10 @@ import (
 // upDefaultPort is the loopback port the device runtime listens on by default.
 var upDefaultPort = webproxy.DefaultPort
 
+// upExitPort returns the loopback port for the local mixed exit proxy, which
+// is always panel port + 1.
+func upExitPort(port int) int { return port + 1 }
+
 // Test seams. Real installs use the defaults.
 var (
 	upGOOS       = runtime.GOOS
