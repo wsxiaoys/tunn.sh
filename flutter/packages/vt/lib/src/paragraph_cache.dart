@@ -5,18 +5,18 @@ import 'package:flutter/painting.dart';
 
 /// An LRU cache of laid-out [Paragraph]s to avoid re-laying out identical
 /// glyphs across frames.
-class ParagraphCache {
+class ParagraphCache<K extends Object> {
   ParagraphCache(this.maximumSize) : assert(maximumSize > 0);
 
   /// Maximum number of [Paragraph] entries retained before evicting the
   /// least-recently-used entry.
   final int maximumSize;
 
-  final LinkedHashMap<int, Paragraph> _cache = LinkedHashMap<int, Paragraph>();
+  final LinkedHashMap<K, Paragraph> _cache = LinkedHashMap<K, Paragraph>();
 
   /// Returns the cached [Paragraph] for [key], promoting it to most-recently
   /// used, or `null` on a cache miss.
-  Paragraph? getLayoutFromCache(int key) {
+  Paragraph? getLayoutFromCache(K key) {
     final paragraph = _cache.remove(key);
     if (paragraph != null) {
       _cache[key] = paragraph;
@@ -30,7 +30,7 @@ class ParagraphCache {
     String text,
     TextStyle style,
     TextScaler textScaler,
-    int key,
+    K key,
   ) {
     final builder = ParagraphBuilder(style.getParagraphStyle())
       ..pushStyle(style.getTextStyle(textScaler: textScaler))

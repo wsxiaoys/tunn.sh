@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/room_doubles.dart';
@@ -92,4 +95,114 @@ void main() {
     await pumpEventQueue();
     expect(finished, isTrue);
   });
+
+  test(
+    'close and closeAll evict floating windows, fire eviction listeners, and delete temp video files',
+    () async {
+      final tempDir = await Directory.systemTemp.createTemp(
+        'tunn_floating_cleanup_',
+      );
+      addTearDown(() async {
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final videoA = File('${tempDir.path}/video_a.mp4')
+        ..writeAsBytesSync(const [1, 2, 3]);
+      final videoB = File('${tempDir.path}/video_b.mp4')
+        ..writeAsBytesSync(const [4, 5, 6]);
+
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.completing(),
+      );
+      addTearDown(workspace.dispose);
+
+      final evictedIds = <String>[];
+      workspace.floatingWindows.addEvictionListener(
+        (item) => evictedIds.add(item.id),
+      );
+
+      final first = workspace.open(buildHost('first'));
+      final second = workspace.open(buildHost('second'));
+
+      workspace.floatingWindows.floatItem(
+        TerminalFloatingItem(
+          id: 'dev:first',
+          nodeId: first.host.id,
+          path: 'http://first.tunn:3000',
+          title: 'First preview',
+          subtitle: 'first.tunn:3000',
+          kind: TerminalFloatingItemKind.devPreview,
+          browserTabId: 'tab-first',
+          cachedVideoPath: videoA.path,
+          floatedAt: DateTime.utc(2026, 12, 16),
+        ),
+      );
+      workspace.floatingWindows.floatItem(
+        TerminalFloatingItem(
+          id: 'dev:second',
+          nodeId: second.host.id,
+          path: 'http://second.tunn:3000',
+          title: 'Second preview',
+          subtitle: 'second.tunn:3000',
+          kind: TerminalFloatingItemKind.devPreview,
+          browserTabId: 'tab-second',
+          cachedVideoPath: videoB.path,
+          floatedAt: DateTime.utc(2026, 12, 16),
+        ),
+      );
+
+      expect(workspace.floatingWindows.hasItemsForNode(first.host.id), isTrue);
+      expect(workspace.floatingWindows.hasItemsForNode(second.host.id), isTrue);
+
+      // Closing first evicts only first's floating windows and deletes videoA.
+      await workspace.close(first);
+      expect(workspace.floatingWindows.hasItemsForNode(first.host.id), isFalse);
+      expect(workspace.floatingWindows.hasItemsForNode(second.host.id), isTrue);
+      expect(evictedIds, ['dev:first']);
+      expect(videoA.existsSync(), isFalse);
+      expect(videoB.existsSync(), isTrue);
+
+      // closeAll evicts remaining sessions' floating windows and deletes videoB.
+      await workspace.closeAll();
+      expect(workspace.floatingWindows.hasItemsForNode(second.host.id), isFalse);
+      expect(evictedIds, ['dev:first', 'dev:second']);
+      expect(videoB.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'TerminalFloatingController.dispose cleans up remaining cached temp video files',
+    () async {
+      final tempDir = await Directory.systemTemp.createTemp(
+        'tunn_floating_dispose_',
+      );
+      addTearDown(() async {
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final videoFile = File('${tempDir.path}/dangling.mp4')
+        ..writeAsBytesSync(const [7, 8, 9]);
+      final floating = TerminalFloatingController();
+      floating.floatItem(
+        TerminalFloatingItem(
+          id: 'video:1',
+          nodeId: 'node-1',
+          path: '/tmp/dangling.mp4',
+          title: 'dangling.mp4',
+          subtitle: '/tmp',
+          cachedVideoPath: videoFile.path,
+          floatedAt: DateTime.utc(2026, 12, 16),
+        ),
+      );
+      expect(videoFile.existsSync(), isTrue);
+
+      floating.dispose();
+
+      expect(videoFile.existsSync(), isFalse);
+    },
+  );
 }

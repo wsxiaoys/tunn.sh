@@ -1,5 +1,6 @@
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/painting.dart';
 import 'package:ghostty_dart/ghostty_dart.dart'
     show CellWidth, ImageLayer, RenderDirtyState, VtCursorStyle;
@@ -10,6 +11,20 @@ import 'package:vt/src/paragraph_cache.dart';
 import 'package:vt/src/terminal_text_style.dart';
 import 'package:vt/src/terminal_theme.dart';
 import 'package:vt/src/viewport_model.dart';
+
+typedef _ParagraphCacheKey = (
+  String text,
+  int foregroundArgb,
+  TextScaler textScaler,
+  VtCellAttributes attributes,
+);
+
+typedef _ContrastCacheKey = (
+  int cellFgArgb,
+  int cellBgArgb,
+  bool inverse,
+  bool ownBackground,
+);
 
 /// Paints a [VtFrame] snapshot onto a Flutter [Canvas].
 ///
@@ -24,6 +39,10 @@ class TerminalPainter {
     this._minimumContrastRatio = kDefaultMinimumContrastRatio,
   });
 
+  /// Maximum number of entries retained in [_contrastCache] and
+  /// [_lineFlipCache] so 24-bit truecolor TUIs cannot grow them unboundedly.
+  static const int maxColorCacheEntries = 4096;
+
   /// Optional Kitty graphics image layer. When supplied, [paint] draws cached
   /// image placements in z-order around cell backgrounds and glyphs. The caller
   /// retains ownership and is responsible for calling
@@ -34,16 +53,27 @@ class TerminalPainter {
   late Size _cellSize = _measureCharSize();
 
   /// Cache of laid-out cell paragraphs.
-  final _paragraphCache = ParagraphCache(10240);
+  final _paragraphCache = ParagraphCache<_ParagraphCacheKey>(10240);
 
   /// Contrast adjustments for cells with their own background or under reverse
   /// video, keyed by `(cellFg, cellBg, inverse, ownBackground)`. Cleared when
-  /// [theme] or [minimumContrastRatio] changes.
-  final _contrastCache = <int, (Color?, Color?)>{};
+  /// [theme] or [minimumContrastRatio] changes, or when exceeding
+  /// [maxColorCacheEntries].
+  final _contrastCache = <_ContrastCacheKey, (Color?, Color?)>{};
 
   /// Flipped box-drawing ink on the default background, keyed by the resolved
-  /// ink ARGB value. Cleared when [theme] or [minimumContrastRatio] changes.
+  /// ink ARGB value. Cleared when [theme] or [minimumContrastRatio] changes,
+  /// or when exceeding [maxColorCacheEntries].
   final _lineFlipCache = <int, Color?>{};
+
+  @visibleForTesting
+  int get paragraphCacheLength => _paragraphCache.length;
+
+  @visibleForTesting
+  int get contrastCacheLength => _contrastCache.length;
+
+  @visibleForTesting
+  int get lineFlipCacheLength => _lineFlipCache.length;
 
   TerminalStyle get textStyle => _textStyle;
   TerminalStyle _textStyle;
@@ -443,6 +473,9 @@ class TerminalPainter {
           flipped = _lineFlipCache[key];
         } else {
           flipped = flipPanel(cellFg, _theme.background);
+          if (_lineFlipCache.length >= maxColorCacheEntries) {
+            _lineFlipCache.clear();
+          }
           _lineFlipCache[key] = flipped;
         }
         if (flipped != null) {
@@ -452,7 +485,7 @@ class TerminalPainter {
       return (paintedFg, paintedBg);
     }
 
-    final cacheKey = Object.hash(
+    final cacheKey = (
       cellFg.toARGB32(),
       cellBg.toARGB32(),
       inverse,
@@ -479,6 +512,9 @@ class TerminalPainter {
     // (`paintedFg`), while the foreground slot (`paintedBg`, the painted
     // background rect) stays untouched.
     final result = (adjustedText, flippedBackground);
+    if (_contrastCache.length >= maxColorCacheEntries) {
+      _contrastCache.clear();
+    }
     _contrastCache[cacheKey] = result;
     return (adjustedText ?? paintedFg, flippedBackground ?? paintedBg);
   }
@@ -657,7 +693,7 @@ class TerminalPainter {
       resolvedForeground = resolvedForeground.withValues(alpha: 0.5);
     }
 
-    final cacheKey = Object.hash(
+    final cacheKey = (
       text,
       resolvedForeground.toARGB32(),
       _textScaler,

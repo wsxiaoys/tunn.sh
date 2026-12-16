@@ -76,6 +76,7 @@ class RoomController extends ChangeNotifier {
   final Map<({String node, String tab}), DateTime> _closedTabTombstones = {};
   Timer? _tombstoneExpiryTimer;
   int _liveSnapshotVersion = 0;
+  int _stateEpoch = 0;
   RoomStatus _status = RoomStatus.loading;
   RefreshTrigger _refreshTrigger = RefreshTrigger.none;
   Future<void>? _refreshInFlight;
@@ -86,6 +87,12 @@ class RoomController extends ChangeNotifier {
   String? _pairingFingerprint;
   String? _pairingError;
   PairingSession? _pairing;
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   RelayConfig get relay => _relay;
   PairingPhase get pairingPhase => _pairingPhase;
@@ -156,7 +163,7 @@ class RoomController extends ChangeNotifier {
   Future<void> init() async {
     _status = RoomStatus.loading;
     _errorMessage = null;
-    notifyListeners();
+    _notify();
 
     _relay = await _repository.loadRelay();
     final existing = await _repository.loadIdentity();
@@ -167,13 +174,13 @@ class RoomController extends ChangeNotifier {
       // onboarding without probing the relay, so killing and relaunching the
       // app does not auto-reconnect straight back into the room.
       _status = RoomStatus.needsSetup;
-      notifyListeners();
+      _notify();
       return;
     }
     if (paired == null && existing == null) {
       // A brand-new key cannot be enrolled yet; go straight to onboarding.
       _status = RoomStatus.needsSetup;
-      notifyListeners();
+      _notify();
       return;
     }
     if (paired == null) {
@@ -196,6 +203,9 @@ class RoomController extends ChangeNotifier {
 
   /// Regenerates the identity (a fresh key the caller re-enrolls).
   Future<void> regenerateIdentity() async {
+    _stateEpoch += 1;
+    _refreshInFlight = null;
+    _refreshTrigger = RefreshTrigger.none;
     cancelPairing();
     final outgoingIdentity = _identity;
     final outgoingRelay = _relay;
@@ -208,7 +218,7 @@ class RoomController extends ChangeNotifier {
     await _repository.saveCachedRoom(null);
     _clearRoomState();
     _status = RoomStatus.needsSetup;
-    notifyListeners();
+    _notify();
   }
 
   /// Disconnects from the current room and returns to onboarding, keeping the
@@ -216,6 +226,9 @@ class RoomController extends ChangeNotifier {
   /// state is persisted, so a relaunch stays on onboarding instead of probing
   /// the relay and reconnecting.
   Future<void> disconnect() async {
+    _stateEpoch += 1;
+    _refreshInFlight = null;
+    _refreshTrigger = RefreshTrigger.none;
     final outgoingIdentity = _identity;
     final outgoingRelay = _relay;
     final onUnpair = _onUnpair;
@@ -225,7 +238,7 @@ class RoomController extends ChangeNotifier {
     _clearRoomState();
     _errorMessage = null;
     _status = RoomStatus.needsSetup;
-    notifyListeners();
+    _notify();
     await _repository.savePaired(false);
     await _repository.saveCachedRoom(null);
   }
@@ -238,6 +251,9 @@ class RoomController extends ChangeNotifier {
   }
 
   Future<void> setRelay(RelayConfig config) async {
+    _stateEpoch += 1;
+    _refreshInFlight = null;
+    _refreshTrigger = RefreshTrigger.none;
     final endpointChanged =
         config.host.trim() != _relay.host.trim() || config.port != _relay.port;
     final hasExplicitKey = config.hostKey.trim().isNotEmpty;
@@ -246,7 +262,7 @@ class RoomController extends ChangeNotifier {
         : (hasExplicitKey ? config : config.copyWith(hostKey: _relay.hostKey));
     _relay = effective;
     await _repository.saveRelay(effective);
-    notifyListeners();
+    _notify();
   }
 
   /// Clears the pinned relay SSH host key (the Flutter equivalent of
@@ -255,7 +271,7 @@ class RoomController extends ChangeNotifier {
   Future<void> clearRelayHostKey() async {
     _relay = _relay.copyWith(hostKey: '');
     await _repository.saveRelay(_relay);
-    notifyListeners();
+    _notify();
     await _refresh();
   }
 
@@ -273,20 +289,20 @@ class RoomController extends ChangeNotifier {
       link = PairingLink.parse(raw);
     } on PairingLinkException catch (error) {
       _pairingError = error.message;
-      notifyListeners();
+      _notify();
       return;
     }
     final pairingClient = _pairingClient;
     if (pairingClient == null) {
       _pairingError = 'Pairing is unavailable.';
-      notifyListeners();
+      _notify();
       return;
     }
     _pairingPhase = PairingPhase.connecting;
     _pairingFingerprint = null;
     _pairingError = null;
     _errorMessage = null;
-    notifyListeners();
+    _notify();
     late final PairingSession session;
     session = pairingClient.start(
       link: link,
@@ -295,7 +311,7 @@ class RoomController extends ChangeNotifier {
         if (!identical(_pairing, session)) return;
         _pairingPhase = PairingPhase.pending;
         _pairingFingerprint = fingerprint;
-        notifyListeners();
+        _notify();
       },
     );
     _pairing = session;
@@ -320,7 +336,7 @@ class RoomController extends ChangeNotifier {
     _pairingError = null;
     _finishingPairing = true;
     _status = RoomStatus.connecting;
-    notifyListeners();
+    _notify();
     try {
       // A self-hosted relay names its SSH address in the welcome; the
       // room is then fetched there.
@@ -331,9 +347,7 @@ class RoomController extends ChangeNotifier {
       await connect();
     } finally {
       _finishingPairing = false;
-      if (!_disposed) {
-        notifyListeners();
-      }
+      _notify();
     }
   }
 
@@ -350,7 +364,7 @@ class RoomController extends ChangeNotifier {
   void clearPairingError() {
     if (_pairingError == null) return;
     _pairingError = null;
-    notifyListeners();
+    _notify();
   }
 
   void _endPairing(String? error) {
@@ -358,12 +372,14 @@ class RoomController extends ChangeNotifier {
     _pairingPhase = PairingPhase.idle;
     _pairingFingerprint = null;
     _pairingError = error;
-    notifyListeners();
+    _notify();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _stateEpoch += 1;
+    _refreshInFlight = null;
     _clearLiveOverridesAndTombstones();
     _pairing?.cancel();
     _pairing = null;
@@ -396,7 +412,7 @@ class RoomController extends ChangeNotifier {
     _liveSnapshotVersion += 1;
     _errorMessage = null;
     _status = RoomStatus.ready;
-    notifyListeners();
+    _notify();
   }
 
   /// Replaces the live per-node agent overrides sourced from open connected
@@ -531,9 +547,7 @@ class RoomController extends ChangeNotifier {
     final next = _computeEffectiveRoom(_clock());
     if (_sameRoomInfo(_room, next)) return;
     _room = next;
-    if (!_disposed) {
-      notifyListeners();
-    }
+    _notify();
   }
 
   RoomInfo? _computeEffectiveRoom(DateTime now) {
@@ -684,17 +698,24 @@ class RoomController extends ChangeNotifier {
   /// loading/connecting UI. A transient failure keeps the last-good room.
   Future<void> refreshSilently() async {
     final identity = _identity;
-    if (identity == null || _status == RoomStatus.needsSetup) return;
+    if (_disposed || identity == null || _status == RoomStatus.needsSetup) {
+      return;
+    }
+    final epoch = _stateEpoch;
     try {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
+      if (_disposed || epoch != _stateEpoch) return;
       await _pinRelayHostKeyIfNeeded(room);
+      if (_disposed || epoch != _stateEpoch) return;
       _setRawRoom(_decodeAgents(room), isLiveSnapshot: true);
       _liveSnapshotVersion += 1;
       _errorMessage = null;
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
+      if (_disposed || epoch != _stateEpoch) return;
       await _repository.saveCachedRoom(room);
-      notifyListeners();
+      if (_disposed || epoch != _stateEpoch) return;
+      _notify();
     } catch (_) {
       // Keep the current room on screen; a background refresh failure is
       // not an error state.
@@ -729,24 +750,31 @@ class RoomController extends ChangeNotifier {
     if (identity == null) {
       _status = RoomStatus.needsSetup;
       _refreshTrigger = RefreshTrigger.none;
-      notifyListeners();
+      _notify();
       return;
     }
+    final epoch = _stateEpoch;
     _status = RoomStatus.connecting;
     _refreshTrigger = trigger;
     _errorMessage = null;
-    notifyListeners();
+    _notify();
     try {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
+      if (_disposed || epoch != _stateEpoch) return;
       await _pinRelayHostKeyIfNeeded(room);
+      if (_disposed || epoch != _stateEpoch) return;
       _setRawRoom(_decodeAgents(room), isLiveSnapshot: true);
       _liveSnapshotVersion += 1;
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
+      if (_disposed || epoch != _stateEpoch) return;
       await _repository.saveCachedRoom(room);
+      if (_disposed || epoch != _stateEpoch) return;
     } on AppFailure catch (failure) {
+      if (_disposed || epoch != _stateEpoch) return;
       if (fallbackToOnboardingOnDenial) {
         await _fallBackToOnboarding();
+        if (_disposed || epoch != _stateEpoch) return;
       } else {
         // A cached (or previously fetched) room stays on screen with the
         // error line beneath it; only an empty room shows the error state.
@@ -754,16 +782,21 @@ class RoomController extends ChangeNotifier {
         _status = RoomStatus.error;
       }
     } catch (error) {
+      if (_disposed || epoch != _stateEpoch) return;
       if (fallbackToOnboardingOnDenial) {
         await _fallBackToOnboarding();
+        if (_disposed || epoch != _stateEpoch) return;
       } else {
         _errorMessage = error.toString();
         _status = RoomStatus.error;
       }
     } finally {
-      _refreshTrigger = RefreshTrigger.none;
+      if (epoch == _stateEpoch) {
+        _refreshTrigger = RefreshTrigger.none;
+      }
     }
-    notifyListeners();
+    if (_disposed || epoch != _stateEpoch) return;
+    _notify();
   }
 
   /// The reinstall probe was refused: show onboarding and drop any cached room

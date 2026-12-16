@@ -329,6 +329,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     if (wasActive) {
       activeSession?.notifyFocus();
     }
+    floatingWindows.clearNode(session.host.id);
     notifyListeners();
 
     _detachListener(session);
@@ -344,6 +345,9 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _pendingRouteClose.clear();
     _sessions.clear();
     _activeIndex = 0;
+    for (final session in sessions) {
+      floatingWindows.clearNode(session.host.id);
+    }
     notifyListeners();
 
     await Future.wait([

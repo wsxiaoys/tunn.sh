@@ -206,6 +206,12 @@ class TerminalFloatingController extends ChangeNotifier {
 
   @override
   void dispose() {
+    for (final items in _itemsByNode.values) {
+      for (final item in items) {
+        _cleanupEvictedVideoFile(item);
+      }
+    }
+    _itemsByNode.clear();
     _evictionListeners.clear();
     super.dispose();
   }

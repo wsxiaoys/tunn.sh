@@ -109,6 +109,7 @@ class _BrowserPageState extends State<BrowserPage>
   /// to (so its highlights are cleared on that tab even after a switch).
   bool _findVisible = false;
   BrowserTab? _findTab;
+  int _findGeneration = 0;
 
   /// The find bar's query field and its result (the `active/total` counter).
   final TextEditingController _findController = TextEditingController();
@@ -180,13 +181,64 @@ class _BrowserPageState extends State<BrowserPage>
     // initState (which runs inside a build) would mark ancestors dirty while
     // they are still building.
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _syncNodes();
       _openInitialTarget();
     });
   }
 
   @override
+  void didUpdateWidget(covariant BrowserPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.workspace != widget.workspace) {
+      oldWidget.workspace.proxyState.removeListener(_onProxyChanged);
+      oldWidget.workspace.tabState.removeListener(_onTabsChanged);
+      widget.workspace.proxyState.addListener(_onProxyChanged);
+      widget.workspace.tabState.addListener(_onTabsChanged);
+      _hadTabs = widget.workspace.hasTabs;
+      _mountedTabIds.clear();
+      _chromeTab = null;
+      if (!_addressEditing) {
+        final display = formatBrowserDisplayUrl(widget.workspace.url);
+        if (_addressController.text != display) {
+          _addressController.text = display;
+        }
+      }
+      if (_findVisible && widget.workspace.activeTab != _findTab) {
+        final tab = _findTab;
+        _findGeneration += 1;
+        _findTab = null;
+        _findResult = BrowserFindResult.none;
+        _findController.clear();
+        _findVisible = false;
+        if (tab != null) {
+          unawaited(tab.clearFindInPage().catchError((Object _) {}));
+        }
+      }
+    }
+    if (oldWidget.roomController != widget.roomController) {
+      oldWidget.roomController.removeListener(_syncNodes);
+      widget.roomController.addListener(_syncNodes);
+    }
+    if (oldWidget.workspace != widget.workspace ||
+        oldWidget.roomController != widget.roomController) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _syncNodes();
+        _syncChrome();
+      });
+    }
+  }
+
+  @override
   void dispose() {
+    _findGeneration += 1;
+    final findTab = _findTab;
+    _findTab = null;
+    _findVisible = false;
+    if (findTab != null) {
+      unawaited(findTab.clearFindInPage().catchError((Object _) {}));
+    }
     widget.workspace.proxyState.removeListener(_onProxyChanged);
     widget.workspace.tabState.removeListener(_onTabsChanged);
     widget.roomController.removeListener(_syncNodes);

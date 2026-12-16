@@ -752,5 +752,32 @@ void main() {
         });
       },
     );
+
+    test(
+      'huge CSI D (CUB) repeat count falls back to grid reconciliation without unbounded allocation',
+      () {
+        fakeAsync((async) {
+          final engine = LocalEchoEngine();
+          addTearDown(engine.dispose);
+          engine.updateRouteRtt(const Duration(milliseconds: 200));
+
+          engine.recordBackspace(_state(cursorX: 8, cursorY: 2));
+          expect(engine.pendingCount, 1);
+
+          // Malformed huge CUB repeat count must return quickly and fall back
+          // to grid reconciliation (confirming the backspace when cursor moved
+          // left by 1 and cell was erased).
+          engine.onServerOutput(
+            before: _state(cursorX: 8, cursorY: 2),
+            after: _state(cursorX: 7, cursorY: 2),
+            filteredOutput: '\x1b[99999999D',
+            readCellText: (col, row) => ' ',
+          );
+          expect(engine.pendingCount, 0);
+          expect(engine.overlay, isNull);
+          expect(engine.isMuted, isFalse);
+        });
+      },
+    );
   });
 }
