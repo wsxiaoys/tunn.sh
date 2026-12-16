@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -515,8 +516,9 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 		t.Fatalf("ApplyPAC called %d times on first run, want 0", applied.Load())
 	}
 
-	// 2. UI, PAC, and LocalAPI all answer 200 while web proxy is OFF.
-	for _, path := range []string{"/", "/app.js", "/style.css", "/proxy.pac", "/v1/status", "/v1/logs"} {
+	// 2. UI, PAC, and LocalAPI all answer 200 while web proxy is OFF, and
+	// every bundled script/stylesheet referenced by / is served non-empty.
+	for _, path := range []string{"/", "/proxy.pac", "/v1/status", "/v1/logs"} {
 		resp, err := http.Get(baseURL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
@@ -524,6 +526,46 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+	indexResp, err := http.Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	indexBytes, err := io.ReadAll(indexResp.Body)
+	indexResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read GET /: %v", err)
+	}
+	indexHTML := string(indexBytes)
+	if !strings.Contains(indexHTML, `id="root"`) {
+		t.Errorf("GET / body missing id=\"root\" React mount point")
+	}
+	scriptRe := regexp.MustCompile(`<script\b[^>]*\bsrc="([^"]+)"`)
+	linkRe := regexp.MustCompile(`<link\b[^>]*\bhref="([^"]+)"`)
+	scriptMatches := scriptRe.FindAllStringSubmatch(indexHTML, -1)
+	if len(scriptMatches) == 0 {
+		t.Fatalf("GET / body referenced no <script src=...> assets")
+	}
+	var assets []string
+	for _, m := range scriptMatches {
+		assets = append(assets, m[1])
+	}
+	for _, m := range linkRe.FindAllStringSubmatch(indexHTML, -1) {
+		assets = append(assets, m[1])
+	}
+	for _, asset := range assets {
+		r, err := http.Get(baseURL + asset)
+		if err != nil {
+			t.Fatalf("GET %s: %v", asset, err)
+		}
+		b, err := io.ReadAll(r.Body)
+		r.Body.Close()
+		if err != nil {
+			t.Fatalf("read GET %s: %v", asset, err)
+		}
+		if r.StatusCode != http.StatusOK || len(b) == 0 {
+			t.Errorf("GET %s status = %d len = %d, want 200 non-empty", asset, r.StatusCode, len(b))
 		}
 	}
 

@@ -33,7 +33,7 @@ import (
 	"tunn.sh/internal/webproxy"
 )
 
-//go:embed ui/*
+//go:embed ui
 var uiFS embed.FS
 
 // The caller-side `tunn up` / `tunn down` / `tunn _up` device runtime: one
