@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -325,4 +327,103 @@ func TestUpgradeHost(t *testing.T) {
 			t.Errorf("upgradeHost(%q, %q, %q) = %q, want %q", tc.scheme, tc.host, tc.port, got, tc.want)
 		}
 	}
+}
+
+func TestAgentSocketClosedAfterCheckIdentityAndDial(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPath := writeTestKey(t, priv, []byte("secret"))
+
+	startTrackedAgent := func(t *testing.T, keys ...any) (string, <-chan struct{}) {
+		t.Helper()
+		kr := agent.NewKeyring()
+		for _, k := range keys {
+			if err := kr.Add(agent.AddedKey{PrivateKey: k}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dir, err := os.MkdirTemp("", "tsock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		sock := filepath.Join(dir, "a.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		closedCh := make(chan struct{}, 8)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer func() {
+						_ = c.Close()
+						closedCh <- struct{}{}
+					}()
+					_ = agent.ServeAgent(kr, c)
+				}(c)
+			}
+		}()
+		return sock, closedCh
+	}
+
+	waitClosed := func(t *testing.T, ch <-chan struct{}, label string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: agent Unix socket did not receive EOF", label)
+		}
+	}
+
+	t.Run("CheckIdentity matching key", func(t *testing.T) {
+		sock, closedCh := startTrackedAgent(t, priv)
+		t.Setenv("SSH_AUTH_SOCK", sock)
+		if err := CheckIdentity(encPath); err != nil {
+			t.Fatalf("CheckIdentity: %v", err)
+		}
+		waitClosed(t, closedCh, "CheckIdentity(match)")
+	})
+
+	t.Run("CheckIdentity non-matching key", func(t *testing.T) {
+		sock, closedCh := startTrackedAgent(t, otherPriv)
+		t.Setenv("SSH_AUTH_SOCK", sock)
+		if err := CheckIdentity(encPath); err == nil {
+			t.Fatal("CheckIdentity(mismatch) = nil, want error")
+		}
+		waitClosed(t, closedCh, "CheckIdentity(mismatch)")
+	})
+
+	t.Run("DialWithIdentities closes agent socket", func(t *testing.T) {
+		sock, closedCh := startTrackedAgent(t, priv)
+		t.Setenv("SSH_AUTH_SOCK", sock)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := DialWithIdentities(ctx, wsURL, []string{encPath}); err == nil {
+			t.Fatal("DialWithIdentities(401) = nil, want error")
+		}
+		waitClosed(t, closedCh, "DialWithIdentities(explicit)")
+
+		if _, err := DialWithIdentities(ctx, wsURL, nil); err == nil {
+			t.Fatal("DialWithIdentities(default env, 401) = nil, want error")
+		}
+		waitClosed(t, closedCh, "DialWithIdentities(env)")
+	})
 }

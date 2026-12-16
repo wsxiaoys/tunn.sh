@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -42,7 +43,10 @@ func CheckIdentity(identity string) error {
 	if !errors.As(err, &perr) {
 		return nil
 	}
-	if _, ok := agentSignerFor(identity, perr.PublicKey); ok {
+	if _, closer, ok := agentSignerFor(identity, perr.PublicKey); ok {
+		if closer != nil {
+			_ = closer.Close()
+		}
 		return nil
 	}
 	return &PassphraseProtectedError{Path: identity}
@@ -59,25 +63,52 @@ func CheckIdentity(identity string) error {
 // The caller tries each in turn: the relay accepts the upgrade only for a key
 // it knows as a room member, so a machine with several identities may need more
 // than one attempt.
+//
+// Note: any ssh-agent socket opened by SignersFromEnv stays open for the
+// lifetime of the returned agent signers. Internal callers that use the signers
+// for a single dial (such as DialWithIdentities) use signersFromEnv so the
+// agent sockets are closed once authentication completes.
 func SignersFromEnv(identity string) ([]ssh.Signer, error) {
+	signers, _, err := signersFromEnv(identity)
+	return signers, err
+}
+
+// signersFromEnv is the internal counterpart to SignersFromEnv that also
+// returns a cleanup function closing every ssh-agent Unix socket opened while
+// loading signers.
+func signersFromEnv(identity string) ([]ssh.Signer, func(), error) {
+	var closers []io.Closer
+	cleanup := func() {
+		for _, c := range closers {
+			_ = c.Close()
+		}
+	}
 	if identity != "" {
 		s, err := signerFromFile(identity)
 		if err != nil {
 			var perr *ssh.PassphraseMissingError
 			if errors.As(err, &perr) {
-				if as, ok := agentSignerFor(identity, perr.PublicKey); ok {
-					return []ssh.Signer{as}, nil
+				if as, closer, ok := agentSignerFor(identity, perr.PublicKey); ok {
+					if closer != nil {
+						closers = append(closers, closer)
+					}
+					return []ssh.Signer{as}, cleanup, nil
 				}
-				return nil, &PassphraseProtectedError{Path: identity}
+				return nil, cleanup, &PassphraseProtectedError{Path: identity}
 			}
-			return nil, err
+			return nil, cleanup, err
 		}
-		return []ssh.Signer{s}, nil
+		return []ssh.Signer{s}, cleanup, nil
 	}
 	var out []ssh.Signer
 	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
-		if s, err := signersFromAgent(sock); err == nil {
-			out = append(out, s...)
+		if s, closer, err := signersFromAgent(sock); err == nil {
+			if len(s) > 0 {
+				out = append(out, s...)
+				closers = append(closers, closer)
+			} else if closer != nil {
+				_ = closer.Close()
+			}
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
@@ -88,9 +119,10 @@ func SignersFromEnv(identity string) ([]ssh.Signer, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, errors.New("ssh443: no SSH identity (ssh-agent, -i, or ~/.ssh/id_ed25519)")
+		cleanup()
+		return nil, func() {}, errors.New("ssh443: no SSH identity (ssh-agent, -i, or ~/.ssh/id_ed25519)")
 	}
-	return out, nil
+	return out, cleanup, nil
 }
 
 // signerFromFile parses one unencrypted OpenSSH private key.
@@ -103,8 +135,10 @@ func signerFromFile(path string) (ssh.Signer, error) {
 }
 
 // agentSignerFor returns the ssh-agent signer matching pub (or, when pub is
-// nil because the private key format omits it, the sibling <identity>.pub).
-func agentSignerFor(identity string, pub ssh.PublicKey) (ssh.Signer, bool) {
+// nil because the private key format omits it, the sibling <identity>.pub),
+// along with the underlying agent socket closer. If no key matches, the agent
+// socket is closed before returning.
+func agentSignerFor(identity string, pub ssh.PublicKey) (ssh.Signer, io.Closer, bool) {
 	if pub == nil {
 		if b, err := os.ReadFile(identity + ".pub"); err == nil {
 			if parsed, _, _, _, err := ssh.ParseAuthorizedKey(b); err == nil {
@@ -113,37 +147,40 @@ func agentSignerFor(identity string, pub ssh.PublicKey) (ssh.Signer, bool) {
 		}
 	}
 	if pub == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	sock := os.Getenv("SSH_AUTH_SOCK")
 	if sock == "" {
-		return nil, false
+		return nil, nil, false
 	}
-	signers, err := signersFromAgent(sock)
+	signers, closer, err := signersFromAgent(sock)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	want := pub.Marshal()
 	for _, s := range signers {
 		if bytes.Equal(s.PublicKey().Marshal(), want) {
-			return s, true
+			return s, closer, true
 		}
 	}
-	return nil, false
+	if closer != nil {
+		_ = closer.Close()
+	}
+	return nil, nil, false
 }
 
-// signersFromAgent lists the signers an ssh-agent can offer. The agent socket
-// is closed when the returned signers are no longer used; a live agent.Signer
-// keeps talking to the agent, so the connection outlives this call.
-func signersFromAgent(sock string) ([]ssh.Signer, error) {
+// signersFromAgent lists the signers an ssh-agent can offer and returns the
+// underlying Unix socket closer so callers can close it once authentication
+// finishes.
+func signersFromAgent(sock string) ([]ssh.Signer, io.Closer, error) {
 	conn, err := net.Dial("unix", sock)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	signers, err := agent.NewClient(conn).Signers()
 	if err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return signers, nil
+	return signers, conn, nil
 }

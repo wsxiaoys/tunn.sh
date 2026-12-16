@@ -259,6 +259,7 @@ func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error
 
 	var zero [8]byte
 	if err := writeFrame(tr, frameOK, zero[:]); err != nil {
+		_ = tr.Close()
 		sess.terminate(err)
 		return err
 	}

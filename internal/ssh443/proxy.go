@@ -14,10 +14,11 @@ import (
 // SignersFromEnv (ssh-agent, then the default user keys). The first identity
 // the relay accepts wins and its live net.Conn is returned.
 func DialWithIdentities(ctx context.Context, raw string, identities []string) (net.Conn, error) {
-	signers, err := resolveSigners(identities)
+	signers, cleanup, err := resolveSigners(identities)
 	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
 	var lastErr error
 	for _, sg := range signers {
 		conn, err := DialURL(ctx, raw, sg)
@@ -53,19 +54,29 @@ func Proxy(ctx context.Context, raw string, identities []string, stdin io.Reader
 	return splice(conn, stdin, stdout)
 }
 
-func resolveSigners(identities []string) ([]ssh.Signer, error) {
+func resolveSigners(identities []string) ([]ssh.Signer, func(), error) {
 	if len(identities) == 0 {
-		return SignersFromEnv("")
+		return signersFromEnv("")
 	}
-	var out []ssh.Signer
-	for _, id := range identities {
-		s, err := SignersFromEnv(id)
-		if err != nil {
-			return nil, err
+	var (
+		out      []ssh.Signer
+		cleanups []func()
+	)
+	cleanup := func() {
+		for _, fn := range cleanups {
+			fn()
 		}
+	}
+	for _, id := range identities {
+		s, fn, err := signersFromEnv(id)
+		if err != nil {
+			cleanup()
+			return nil, func() {}, err
+		}
+		cleanups = append(cleanups, fn)
 		out = append(out, s...)
 	}
-	return out, nil
+	return out, cleanup, nil
 }
 
 // splice bidirectional-copies until either side ends, then closes the transport.

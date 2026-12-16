@@ -275,7 +275,7 @@ func detailSuffix(detail string) string {
 // session it measured (it owns that), and a connect that produced no live
 // session carries none. It is a package function (not a method) so a test can
 // drive the connect/measure scheduling with its own measure.
-func orchestrate(ctx context.Context, connects []func(context.Context) routeAttempt, measure func(routeAttempt) RouteResult) []RouteResult {
+func orchestrate(ctx context.Context, connects []func(context.Context) routeAttempt, measure func(context.Context, routeAttempt) RouteResult) []RouteResult {
 	out := make([]RouteResult, len(connects))
 	var wg sync.WaitGroup
 	var measureMu sync.Mutex
@@ -286,7 +286,7 @@ func orchestrate(ctx context.Context, connects []func(context.Context) routeAtte
 			a := c(ctx)
 			measureMu.Lock()
 			defer measureMu.Unlock()
-			out[i] = measure(a)
+			out[i] = measure(ctx, a)
 		}(i, c)
 	}
 	wg.Wait()

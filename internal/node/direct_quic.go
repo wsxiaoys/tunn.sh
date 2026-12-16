@@ -134,7 +134,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 			// before the handshake completes. handleQUIC consumes a direct
 			// token once the handshake is done, matches a relay token to its
 			// pairing slot, and enforces DidResume for the ticket-only name.
-			if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok {
+			if tok, flags, ok := proto.ParseDirectSNI(hello.ServerName); ok {
 				if d.tokens.valid(tok) {
 					return v3, nil
 				}
@@ -142,7 +142,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 				if hello.Conn != nil {
 					remote = hello.Conn.RemoteAddr()
 				}
-				if d.validLANToken(tok, remote) {
+				if flags&proto.DirectFlagDiag == 0 && d.validLANToken(tok, remote) {
 					return v3, nil
 				}
 			}
@@ -287,7 +287,7 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	if !ticketOnly {
 		if d.tokens.use(tok) {
 			d.signalPunch(tok)
-		} else if d.validLANToken(tok, conn.RemoteAddr()) {
+		} else if flags&proto.DirectFlagDiag == 0 && d.validLANToken(tok, conn.RemoteAddr()) {
 			d.signalPunch(tok)
 		} else {
 			_ = stream.Close()

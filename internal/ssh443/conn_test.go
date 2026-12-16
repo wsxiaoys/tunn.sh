@@ -270,3 +270,28 @@ func TestConnIdlePingKeepalive(t *testing.T) {
 		}
 	})
 }
+
+func TestConnRejectsOversizedFragmentedMessage(t *testing.T) {
+	t.Parallel()
+	peer, cli := tcpPair(t)
+	c := newConn(cli, bufio.NewReader(cli))
+	defer c.Close()
+
+	go func() {
+		// First fragment: 1 byte, FIN=false.
+		writeRawFrame(t, peer, opBinary, false, []byte{'a'})
+		// Continuation frame header claiming maxFramePayload bytes (so total > maxFramePayload).
+		// We only need to send the header; nextMessage rejects it before reading the payload.
+		hdr := []byte{0x80 | opContinuation, 127}
+		var e [8]byte
+		binary.BigEndian.PutUint64(e[:], uint64(maxFramePayload))
+		hdr = append(hdr, e[:]...)
+		_, _ = peer.Write(hdr)
+	}()
+
+	buf := make([]byte, 16)
+	_, err := c.Read(buf)
+	if err == nil {
+		t.Fatal("Read on oversized fragmented message returned nil, want error")
+	}
+}

@@ -297,3 +297,58 @@ func TestDirectMDNSReloadOnNetworkChange(t *testing.T) {
 		t.Fatalf("got port %d, want %d", got.Port, d.port)
 	}
 }
+
+func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
+	hub := mdns.NewHub()
+	room := "diag-lan-room"
+	d, _ := testDirectNode(t, hub, room, "node-diag")
+	pub := d.srv.hostPriv.Public().(ed25519.PublicKey)
+	lanTok := mdns.LANAuthToken(room)
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	tr := &quic.Transport{Conn: pc}
+	defer tr.Close()
+
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: d.port}
+
+	// 1. LANAuthToken + DirectFlagDiag must be rejected.
+	t.Run("lan_token_with_diag_rejected", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		tlsConf := directClientTLS3(pub, lanTok, proto.DirectFlagDiag, nil)
+		if conn, err := tr.Dial(ctx, addr, tlsConf, &quic.Config{}); err == nil {
+			_ = conn.CloseWithError(0, "")
+			t.Fatal("expected QUIC handshake rejection for LANAuthToken + DirectFlagDiag")
+		}
+	})
+
+	// 2. Normal LANAuthToken without DirectFlagDiag still works.
+	t.Run("lan_token_normal_allowed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		tlsConf := directClientTLS3(pub, lanTok, 0, nil)
+		conn, err := tr.Dial(ctx, addr, tlsConf, &quic.Config{})
+		if err != nil {
+			t.Fatalf("expected normal LANAuthToken direct dial to succeed: %v", err)
+		}
+		_ = conn.CloseWithError(0, "")
+	})
+
+	// 3. Relay-minted one-time punch token + DirectFlagDiag still works.
+	t.Run("punch_token_with_diag_allowed", func(t *testing.T) {
+		relayTok := "fedcba9876543210fedcba9876543210"
+		d.tokens.add(relayTok)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		tlsConf := directClientTLS3(pub, relayTok, proto.DirectFlagDiag, nil)
+		conn, err := tr.Dial(ctx, addr, tlsConf, &quic.Config{})
+		if err != nil {
+			t.Fatalf("expected punch token + DirectFlagDiag to succeed: %v", err)
+		}
+		_ = conn.CloseWithError(0, "")
+	})
+}

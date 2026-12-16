@@ -12,6 +12,7 @@ package webproxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"html"
@@ -300,6 +301,8 @@ func (h *Handler) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(r.Context(), func() { _ = conn.Close() })
+	defer stop()
 
 	origHost := t.node + naming.TargetSuffix
 	portStr := strconv.Itoa(t.port)
@@ -428,7 +431,7 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "webproxy: hijacking unsupported", http.StatusInternalServerError)
 		return
 	}
-	client, _, err := hj.Hijack()
+	client, brw, err := hj.Hijack()
 	if err != nil {
 		h.logf("webproxy: hijack: %v", err)
 		return
@@ -438,7 +441,11 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	httprewrite.Splice(client, nil, conn, hijackHalfCloseGrace)
+	var clientReader io.Reader
+	if brw != nil {
+		clientReader = brw
+	}
+	httprewrite.Splice(client, clientReader, conn, hijackHalfCloseGrace)
 }
 
 // writeUpgradeRequest writes the request in origin-form, preserving the

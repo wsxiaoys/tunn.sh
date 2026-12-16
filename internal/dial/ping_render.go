@@ -1,6 +1,7 @@
 package dial
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,12 +20,17 @@ import (
 // measure runs the echo probes (and, with --bw, the throughput phases) on an
 // established session, sets the route's outcome, and closes it. A route that
 // never connected is returned as its connect-phase skip/failure unchanged.
-func (p *pinger) measure(a routeAttempt) RouteResult {
+func (p *pinger) measure(ctx context.Context, a routeAttempt) RouteResult {
 	if a.live == nil {
 		return a.res
 	}
 	live := a.live
 	defer func() { _ = live.close() }()
+	if err := ctx.Err(); err != nil {
+		return a.res.fail(failureText(err))
+	}
+	stop := context.AfterFunc(ctx, func() { _ = live.close() })
+	defer stop()
 
 	budget := time.Duration(p.cfg.Count+2) * perProbeTimeout
 	if p.cfg.Bw {
