@@ -1180,30 +1180,49 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	// upRunSignal stays the real dialcli.RunSignalProxyPersistent.
 
 	ctx, cancel := context.WithCancel(context.Background())
+	logBuf := &syncBuffer{}
 	readyCh := make(chan string, 1)
 	done := make(chan int, 1)
 	go func() {
 		done <- serveUp(ctx, upDaemonConfig{
 			Addr:    "127.0.0.1:0",
 			Relay:   relay,
+			Log:     logBuf,
 			LogPath: upLogPath(),
 			OnReady: func(bound string) { readyCh <- bound },
-		}, &strings.Builder{})
+		}, logBuf)
 	}()
+
+	var stopOnce sync.Once
+	stopDaemon := func(onFail func(string, ...any)) {
+		stopOnce.Do(func() {
+			cancel()
+			select {
+			case code := <-done:
+				if code != 0 {
+					onFail("serveUp exit = %d, want 0\nlog:\n%s", code, logBuf.String())
+				}
+			case <-time.After(5 * time.Second):
+				onFail("serveUp did not return after cancel\nlog:\n%s", logBuf.String())
+			}
+		})
+	}
+	// Register after saveUpSeams so LIFO cleanup cancels and drains serveUp
+	// before applyUpSeams restores package-level seams.
+	t.Cleanup(func() { stopDaemon(t.Errorf) })
 
 	var addr string
 	select {
 	case addr = <-readyCh:
 	case <-time.After(5 * time.Second):
-		cancel()
-		t.Fatal("serveUp did not start")
+		t.Fatalf("serveUp did not start\nlog:\n%s", logBuf.String())
 	}
 	waitFor(t, func() bool { return probeUp(addr) })
 
-	// Wait until `_up`'s persistent signal socket is warm and reused by dialcli.
-	// WarmSignal only returns nil without spawning when the socket is already
-	// dialable; trying to spawn from a `go test` binary fails in defaultSignalExec.
-	waitFor(t, func() bool { return dialcli.WarmSignal(relay) == nil })
+	// Poll the persistent signal socket directly instead of calling WarmSignal:
+	// WarmSignal mutates state (unlinking the socket before attempting a spawn)
+	// and can race with `_up` binding its listener.
+	waitForUpSignalSocket(t, dir, logBuf)
 
 	// Both LocalAPI and persistent signal socket are live simultaneously.
 	if !probeUp(addr) {
@@ -1228,15 +1247,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	}
 
 	// Tear down `_up`: listener closes and signal socket is removed.
-	cancel()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("serveUp exit = %d, want 0", code)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("serveUp did not return after cancel")
-	}
+	stopDaemon(t.Fatalf)
 
 	if probeUp(addr) {
 		t.Error("LocalAPI still serving after teardown")
@@ -1258,6 +1269,44 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 		t.Fatal("dialcli Relay succeeded after teardown; expected fallback spawn attempt")
 	} else if !strings.Contains(err.Error(), "not the tunn client binary") {
 		t.Fatalf("dialcli Relay after teardown err = %v, want fallback spawn error", err)
+	}
+}
+
+// waitForUpSignalSocket polls until a persistent signal-*.sock in dir is bound
+// and accepts a Unix connection, without invoking dialcli.WarmSignal.
+func waitForUpSignalSocket(t *testing.T, dir string, logBuf *syncBuffer) {
+	t.Helper()
+	glob := filepath.Join(dir, "signal-*.sock")
+	dialable := func() bool {
+		matches, err := filepath.Glob(glob)
+		if err != nil {
+			return false
+		}
+		for _, p := range matches {
+			conn, err := net.DialTimeout("unix", p, 200*time.Millisecond)
+			if err == nil {
+				_ = conn.Close()
+				return true
+			}
+		}
+		return false
+	}
+	if dialable() {
+		return
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if dialable() {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for dialable signal socket matching %s\nlog:\n%s", glob, logBuf.String())
+		}
 	}
 }
 
