@@ -1,8 +1,14 @@
 package sh.tunn.app
 
+import android.net.Uri
+import android.webkit.WebSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.verify
+import org.mockito.Mockito.`when` as whenever
 
 class TunnBrowserWebViewTest {
 
@@ -45,6 +51,66 @@ class TunnBrowserWebViewTest {
                 TunnBrowserWebView.schemeDecision(scheme),
             )
         }
+    }
+
+    @Test
+    fun configureWebSettingsDisablesFileAndContentAccess() {
+        val settings = mock(WebSettings::class.java)
+        TunnBrowserWebView.configureWebSettings(settings, pageZoom = 1.0)
+
+        verify(settings).allowFileAccess = false
+        verify(settings).allowContentAccess = false
+        verify(settings).javaScriptEnabled = true
+    }
+
+    @Test
+    fun dispatchLoadUrlEnforcesSchemePolicy() {
+        val loaded = mutableListOf<String>()
+        val external = mutableListOf<Uri>()
+
+        fun parseFake(url: String): Uri {
+            val uri = mock(Uri::class.java)
+            val scheme = url.substringBefore(":", missingDelimiterValue = "")
+            whenever(uri.scheme).thenReturn(scheme.ifEmpty { null })
+            whenever(uri.toString()).thenReturn(url)
+            return uri
+        }
+
+        assertEquals(
+            BrowserSchemeDecision.ALLOW_IN_WEBVIEW,
+            TunnBrowserWebView.dispatchLoadUrl(
+                url = "https://example.com/app",
+                parseUri = ::parseFake,
+                loadInWebView = loaded::add,
+                openExternal = external::add,
+            ),
+        )
+        assertEquals(listOf("https://example.com/app"), loaded)
+        assertTrue(external.isEmpty())
+
+        assertEquals(
+            BrowserSchemeDecision.OPEN_EXTERNALLY,
+            TunnBrowserWebView.dispatchLoadUrl(
+                url = "mailto:dev@example.com",
+                parseUri = ::parseFake,
+                loadInWebView = loaded::add,
+                openExternal = external::add,
+            ),
+        )
+        assertEquals(1, loaded.size)
+        assertEquals(1, external.size)
+
+        assertEquals(
+            BrowserSchemeDecision.BLOCK,
+            TunnBrowserWebView.dispatchLoadUrl(
+                url = "file:///etc/hosts",
+                parseUri = ::parseFake,
+                loadInWebView = loaded::add,
+                openExternal = external::add,
+            ),
+        )
+        assertEquals(1, loaded.size)
+        assertEquals(1, external.size)
     }
 
     @Test

@@ -38,10 +38,10 @@ class TunnPushBridge internal constructor(
     private val postToMain: (Runnable) -> Unit = { runnable ->
         Handler(Looper.getMainLooper()).post(runnable)
     },
+    private val pushKeyStore: PushKeyStore = PushKeyStore(appContext),
 ) : TunnPushHostApi {
     constructor(activity: Activity) : this(activity = activity, appContext = activity.applicationContext)
 
-    private val pushKeyStore = PushKeyStore(appContext)
     private val prefs by lazy {
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
@@ -286,7 +286,7 @@ class TunnPushBridge internal constructor(
     }
 
     override fun clearSharedPushKeychain(): Boolean {
-        if (pushKeyStore.clearAll()) {
+        if (pushKeyStore.clearSharedPushData()) {
             return true
         }
         throw PushBridgeError(

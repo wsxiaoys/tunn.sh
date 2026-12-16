@@ -337,7 +337,7 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
     guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
       return
     }
-    guard let payload = extractTapPayload(from: response.notification.request.content.userInfo)
+    guard let payload = Self.extractTapPayload(from: response.notification.request.content.userInfo)
     else {
       return
     }
@@ -485,34 +485,42 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
     let notifications = await center.deliveredNotifications()
     let matchingIDs = notifications.compactMap { notification -> String? in
       let content = notification.request.content
-      let target = content.userInfo["tunn_target"] as? [String: Any]
-      let targetNode = target?["node"] as? String
-      let targetTab = target?["tab"] as? String
-      let threadID = content.threadIdentifier
-
-      if let node = node, let tab = tab {
-        if (targetNode == node && targetTab == tab) || threadID == "\(node):\(tab)" {
-          return notification.request.identifier
-        }
-        return nil
-      }
-      if let node = node {
-        if targetNode == node || threadID.hasPrefix("\(node):") {
-          return notification.request.identifier
-        }
-        return nil
-      }
-      if let tab = tab {
-        if targetTab == tab {
-          return notification.request.identifier
-        }
-        return nil
+      if Self.deliveredNotificationMatchesClearFilter(
+        userInfo: content.userInfo,
+        threadIdentifier: content.threadIdentifier,
+        node: node,
+        tab: tab
+      ) {
+        return notification.request.identifier
       }
       return nil
     }
     if !matchingIDs.isEmpty {
       center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
     }
+  }
+
+  static func deliveredNotificationMatchesClearFilter(
+    userInfo: [AnyHashable: Any],
+    threadIdentifier: String,
+    node: String?,
+    tab: String?
+  ) -> Bool {
+    let target = userInfo["tunn_target"] as? [String: Any]
+    let rawTargetNode = (target?["node"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    let targetNode = rawTargetNode ?? extractAlertNode(from: userInfo)
+    let targetTab = (target?["tab"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+
+    if let node = node, let tab = tab {
+      return (targetNode == node && targetTab == tab) || threadIdentifier == "\(node):\(tab)"
+    }
+    if let node = node {
+      return targetNode == node || threadIdentifier.hasPrefix("\(node):")
+    }
+    if let tab = tab {
+      return targetTab == tab
+    }
+    return false
   }
 
   func reconcileDeliveredNotifications(
@@ -601,15 +609,16 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
 
   // MARK: - Helpers
 
-  private func extractTapPayload(from userInfo: [AnyHashable: Any]) -> BridgePushTapPayload? {
+  static func extractTapPayload(from userInfo: [AnyHashable: Any]) -> BridgePushTapPayload? {
     if let target = userInfo["tunn_target"] as? [String: Any] {
+      let targetRoom = (target["room"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       return BridgePushTapPayload(
         node: target["node"] as? String,
         tab: target["tab"] as? String,
         state: target["state"] as? String,
         since: target["since"] as? String,
         snippet: target["snippet"] as? String,
-        room: target["room"] as? String,
+        room: targetRoom ?? extractAlertRoom(from: userInfo),
         id: target["id"] as? String
       )
     }

@@ -46,7 +46,10 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        TunnExternalUrlHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        TunnBrowserViewPoolHostApi.setUp(messenger, null)
+        TunnBrowserViewPool.detach()
+        TunnExternalUrlHostApi.setUp(messenger, null)
         feedbackBridge.detach()
         networkPathMonitor.detach()
         shareBridge.detach()

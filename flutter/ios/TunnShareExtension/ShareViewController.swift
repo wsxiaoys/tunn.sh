@@ -378,6 +378,11 @@ final class ShareViewController: UIViewController {
             return
           }
           let fm = FileManager.default
+          var isDir: ObjCBool = false
+          guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            continuation.resume(returning: nil)
+            return
+          }
           let size = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? 0
           if ShareStaging.exceedsSizeCap(size) {
             continuation.resume(returning: nil)

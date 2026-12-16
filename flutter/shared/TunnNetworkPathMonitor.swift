@@ -15,6 +15,8 @@ import Network
 /// source of truth.
 final class TunnNetworkPathMonitor: NetworkPathEventsStreamHandler {
   private let queue = DispatchQueue(label: "sh.tunn.network-path")
+  private let generationLock = NSLock()
+  private var activeGeneration: UInt64 = 0
   private var channel: NetworkPathEventsEventChannel?
   private var monitor: NWPathMonitor?
   private var eventSink: PigeonEventSink<BridgeNetworkPathSnapshot>?
@@ -45,38 +47,56 @@ final class TunnNetworkPathMonitor: NetworkPathEventsStreamHandler {
     withArguments arguments: Any?,
     sink: PigeonEventSink<BridgeNetworkPathSnapshot>
   ) {
-    stopMonitor()
+    let generation = stopMonitor()
     eventSink = sink
 
     let pathMonitor = NWPathMonitor()
-    pathMonitor.pathUpdateHandler = { [weak self, weak pathMonitor] path in
-      guard let self, let pathMonitor, self.monitor === pathMonitor else { return }
-      self.handlePathUpdate(path)
+    pathMonitor.pathUpdateHandler = { [weak self] path in
+      guard let self, self.isCurrentGeneration(generation) else { return }
+      self.handlePathUpdate(path, generation: generation)
     }
     monitor = pathMonitor
     pathMonitor.start(queue: queue)
   }
 
   override func onCancel(withArguments arguments: Any?) {
-    stopMonitor()
+    _ = stopMonitor()
     eventSink = nil
   }
 
-  private func stopMonitor() {
+  @discardableResult
+  private func stopMonitor() -> UInt64 {
+    let nextGeneration = advanceGeneration()
     monitor?.cancel()
     monitor = nil
     queue.async { [weak self] in
-      self?.lastSnapshot = nil
+      guard let self, self.isCurrentGeneration(nextGeneration) else { return }
+      self.lastSnapshot = nil
     }
+    return nextGeneration
   }
 
-  private func handlePathUpdate(_ path: NWPath) {
+  func advanceGeneration() -> UInt64 {
+    generationLock.lock()
+    defer { generationLock.unlock() }
+    activeGeneration &+= 1
+    return activeGeneration
+  }
+
+  func isCurrentGeneration(_ generation: UInt64) -> Bool {
+    generationLock.lock()
+    defer { generationLock.unlock() }
+    return activeGeneration == generation
+  }
+
+  private func handlePathUpdate(_ path: NWPath, generation: UInt64) {
     let raw = Self.snapshot(for: path, isInitial: false)
     guard let toEmit = nextEmittableSnapshot(for: raw) else {
       return
     }
     DispatchQueue.main.async { [weak self] in
-      self?.eventSink?.success(toEmit)
+      guard let self, self.isCurrentGeneration(generation) else { return }
+      self.eventSink?.success(toEmit)
     }
   }
 

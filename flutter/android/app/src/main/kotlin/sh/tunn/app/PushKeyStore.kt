@@ -10,6 +10,7 @@ import org.bouncycastle.util.encoders.Base64
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -29,10 +30,17 @@ internal interface PushStoreBackend {
     fun putBoolean(key: String, value: Boolean): Boolean
 }
 
+/** Result of attempting to decrypt an entry from [PushStoreCipher]. */
+internal sealed class DecryptResult {
+    class Ok(val bytes: ByteArray) : DecryptResult()
+    object PermanentFailure : DecryptResult()
+    object TransientFailure : DecryptResult()
+}
+
 /** Encryption surface: AES-256-GCM under the Android Keystore key in production. */
 internal interface PushStoreCipher {
     fun encrypt(plaintext: ByteArray): String?
-    fun decrypt(encoded: String): ByteArray?
+    fun decrypt(encoded: String): DecryptResult
 }
 
 internal class SharedPreferencesPushStore(context: Context) : PushStoreBackend {
@@ -92,19 +100,31 @@ internal class AndroidKeystoreCipher : PushStoreCipher {
         }
     }
 
-    override fun decrypt(encoded: String): ByteArray? {
+    override fun decrypt(encoded: String): DecryptResult {
+        val combined = try {
+            Base64.decode(encoded)
+        } catch (e: Throwable) {
+            Log.w(PUSH_STORE_TAG, "Stored push entry is not valid Base64", e)
+            return DecryptResult.PermanentFailure
+        }
+        if (combined.size <= GCM_IV_LENGTH + GCM_TAG_BYTES) {
+            return DecryptResult.PermanentFailure
+        }
         return try {
-            val combined = Base64.decode(encoded)
-            if (combined.size <= GCM_IV_LENGTH + GCM_TAG_BYTES) return null
-            val key = getExistingSecretKey() ?: return null
+            val key = getExistingSecretKey() ?: return DecryptResult.PermanentFailure
             val iv = combined.copyOfRange(0, GCM_IV_LENGTH)
             val ciphertext = combined.copyOfRange(GCM_IV_LENGTH, combined.size)
             val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.doFinal(ciphertext)
+            DecryptResult.Ok(cipher.doFinal(ciphertext))
         } catch (e: Throwable) {
-            Log.w(PUSH_STORE_TAG, "Failed to decrypt stored push entry", e)
-            null
+            val classified = classifyDecryptError(e)
+            if (classified === DecryptResult.PermanentFailure) {
+                Log.w(PUSH_STORE_TAG, "Permanent failure decrypting stored push entry", e)
+            } else {
+                Log.w(PUSH_STORE_TAG, "Transient failure decrypting stored push entry", e)
+            }
+            classified
         }
     }
 
@@ -164,13 +184,28 @@ internal class AndroidKeystoreCipher : PushStoreCipher {
         }
     }
 
-    private companion object {
+    internal companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "sh.tunn.app.push.v1"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_IV_LENGTH = 12
         private const val GCM_TAG_BITS = 128
         private const val GCM_TAG_BYTES = 16
+
+        internal fun classifyDecryptError(error: Throwable): DecryptResult {
+            var cur: Throwable? = error
+            while (cur != null) {
+                if (cur is AEADBadTagException ||
+                    cur is KeyPermanentlyInvalidatedException ||
+                    cur is UnrecoverableKeyException ||
+                    cur is InvalidKeyException
+                ) {
+                    return DecryptResult.PermanentFailure
+                }
+                cur = cur.cause
+            }
+            return DecryptResult.TransientFailure
+        }
     }
 }
 
@@ -231,12 +266,18 @@ class PushKeyStore internal constructor(
     fun readKeychainData(): ByteArray? {
         synchronized(lock) {
             val raw = store.getString(KEY_KEYCHAIN) ?: return null
-            val decrypted = cipher.decrypt(raw)
-            if (decrypted == null) {
-                Log.w(PUSH_STORE_TAG, "Clearing unreadable encrypted push keychain entry")
-                store.remove(listOf(KEY_KEYCHAIN))
+            return when (val result = cipher.decrypt(raw)) {
+                is DecryptResult.Ok -> result.bytes
+                is DecryptResult.PermanentFailure -> {
+                    Log.w(PUSH_STORE_TAG, "Clearing unreadable encrypted push keychain entry")
+                    store.remove(listOf(KEY_KEYCHAIN))
+                    null
+                }
+                is DecryptResult.TransientFailure -> {
+                    Log.w(PUSH_STORE_TAG, "Preserving push keychain entry after transient decrypt failure")
+                    null
+                }
             }
-            return decrypted
         }
     }
 
@@ -384,6 +425,24 @@ class PushKeyStore internal constructor(
         }
     }
 
+    /**
+     * Clears the shared push keychain, delivered-alert inbox queue, and
+     * dismissed-alert tombstone queue while preserving unrelated preferences
+     * such as [KEY_LIVE_ACTIVITY_ENABLED] (matching iOS `TunnPushBridge.clearSharedPushKeychain`).
+     */
+    fun clearSharedPushData(): Boolean {
+        synchronized(lock) {
+            val keysToRemove = ArrayList<String>()
+            keysToRemove.add(KEY_KEYCHAIN)
+            for (key in store.allKeys()) {
+                if (key.startsWith(INBOX_PREFIX) || key.startsWith(DISMISSED_PREFIX)) {
+                    keysToRemove.add(key)
+                }
+            }
+            return store.remove(keysToRemove)
+        }
+    }
+
     fun clearAll(): Boolean {
         synchronized(lock) {
             val keysToRemove = ArrayList<String>()
@@ -436,13 +495,24 @@ class PushKeyStore internal constructor(
             val items = ArrayList<T>(snapshot.size)
             val keysToDelete = ArrayList<String>(snapshot.size)
             for ((key, encoded) in snapshot) {
-                keysToDelete.add(key)
-                val plain = cipher.decrypt(encoded) ?: continue
-                val item = fromJson(String(plain, Charsets.UTF_8)) ?: continue
-                items.add(item)
+                when (val result = cipher.decrypt(encoded)) {
+                    is DecryptResult.Ok -> {
+                        keysToDelete.add(key)
+                        val item = fromJson(String(result.bytes, Charsets.UTF_8)) ?: continue
+                        items.add(item)
+                    }
+                    is DecryptResult.PermanentFailure -> {
+                        keysToDelete.add(key)
+                    }
+                    is DecryptResult.TransientFailure -> {
+                        // Preserve transiently unreadable entries for the next drain.
+                    }
+                }
             }
 
-            store.remove(keysToDelete)
+            if (keysToDelete.isNotEmpty()) {
+                store.remove(keysToDelete)
+            }
 
             items.sortWith(order)
             return items
@@ -455,7 +525,7 @@ class PushKeyStore internal constructor(
         ): Boolean {
             val raw = store.getString(prefix + id) ?: return false
             if (node == null && room == null) return true
-            val plain = cipher.decrypt(raw) ?: return false
+            val plain = (cipher.decrypt(raw) as? DecryptResult.Ok)?.bytes ?: return false
             val decoded = fromJson(String(plain, Charsets.UTF_8)) ?: return false
             if (node != null && nodeOf(decoded) != node) return false
             if (room != null && roomOf(decoded) != room) return false
@@ -470,13 +540,15 @@ class PushKeyStore internal constructor(
             val prefKey = prefix + id
             val raw = store.getString(prefKey) ?: return true
             if (node != null || room != null) {
-                val plain = cipher.decrypt(raw)
+                val result = cipher.decrypt(raw)
+                if (result is DecryptResult.TransientFailure) return false
+                val plain = (result as? DecryptResult.Ok)?.bytes
                 val decoded = plain?.let { fromJson(String(it, Charsets.UTF_8)) }
                 if (decoded != null) {
                     if (node != null && nodeOf(decoded) != node) return true
                     if (room != null && roomOf(decoded) != room) return true
                 }
-                // If the stored entry cannot be decrypted or decoded, fall through
+                // If the stored entry is permanently unreadable or malformed, fall through
                 // and delete the corrupted entry rather than leaving garbage behind.
             }
             return store.remove(listOf(prefKey))
@@ -499,7 +571,7 @@ class PushKeyStore internal constructor(
 
             val sortable = entries.map { (prefKey, encoded) ->
                 val itemId = prefKey.removePrefix(prefix)
-                val timestampMillis = cipher.decrypt(encoded)
+                val timestampMillis = (cipher.decrypt(encoded) as? DecryptResult.Ok)?.bytes
                     ?.let { fromJson(String(it, Charsets.UTF_8)) }
                     ?.let { DeliveredPushAlert.parseTimestampMillis(timestampOf(it)) }
                     ?: Long.MIN_VALUE

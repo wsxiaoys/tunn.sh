@@ -134,4 +134,61 @@ class RunnerTests: XCTestCase {
 
     XCTAssertNil(monitor.nextEmittableSnapshot(for: cell))
   }
+
+  func testNetworkPathMonitorGenerationInvalidatesStaleCallbacks() {
+    let monitor = TunnNetworkPathMonitor()
+    let gen1 = monitor.advanceGeneration()
+    XCTAssertTrue(monitor.isCurrentGeneration(gen1))
+
+    let gen2 = monitor.advanceGeneration()
+    XCTAssertFalse(monitor.isCurrentGeneration(gen1))
+    XCTAssertTrue(monitor.isCurrentGeneration(gen2))
+  }
+
+  func testPushBridgeClearDeliveredNotificationsFallsBackToAlertNode() {
+    let fallbackUserInfo: [AnyHashable: Any] = [
+      "tunn": [
+        "id": "alert-1",
+        "room": "room-1",
+        "node": "workstation-a",
+      ]
+    ]
+    XCTAssertTrue(
+      TunnPushBridge.deliveredNotificationMatchesClearFilter(
+        userInfo: fallbackUserInfo,
+        threadIdentifier: "",
+        node: "workstation-a",
+        tab: nil
+      )
+    )
+    XCTAssertFalse(
+      TunnPushBridge.deliveredNotificationMatchesClearFilter(
+        userInfo: fallbackUserInfo,
+        threadIdentifier: "",
+        node: "workstation-b",
+        tab: nil
+      )
+    )
+  }
+
+  func testPushBridgeExtractTapPayloadFallsBackToAlertRoom() {
+    let userInfo: [AnyHashable: Any] = [
+      "tunn_target": [
+        "node": "workstation-a",
+        "tab": "pane-1",
+        "id": "alert-1",
+      ],
+      "tunn": [
+        "room": "room-fallback",
+        "node": "workstation-a",
+        "id": "alert-1",
+      ],
+    ]
+    let payload = TunnPushBridge.extractTapPayload(from: userInfo)
+    XCTAssertNotNil(payload)
+    XCTAssertEqual(payload?.node, "workstation-a")
+    XCTAssertEqual(payload?.tab, "pane-1")
+    XCTAssertEqual(payload?.room, "room-fallback")
+    XCTAssertEqual(payload?.id, "alert-1")
+  }
 }

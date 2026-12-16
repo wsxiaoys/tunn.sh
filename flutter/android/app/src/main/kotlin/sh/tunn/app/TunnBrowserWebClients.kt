@@ -1,7 +1,10 @@
 package sh.tunn.app
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.util.Base64
 import android.webkit.HttpAuthHandler
@@ -38,6 +41,7 @@ internal interface TunnBrowserChromeHost {
     fun onTitleReceived()
     fun onFaviconReceived(iconDataUrl: String?)
     fun onOpenNewTab(url: String)
+    fun openExternalUri(uri: Uri)
 }
 
 internal class TunnBrowserWebViewClient(
@@ -115,6 +119,8 @@ internal class TunnBrowserWebViewClient(
 internal class TunnBrowserWebChromeClient(
     private val host: TunnBrowserChromeHost,
     private val dialogs: TunnBrowserDialogs,
+    private val mainHandler: Handler = Handler(Looper.getMainLooper()),
+    private val createPopupWebView: (Context) -> WebView = { ctx -> WebView(ctx) },
 ) : WebChromeClient() {
 
     override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -144,13 +150,68 @@ internal class TunnBrowserWebChromeClient(
         isUserGesture: Boolean,
         resultMsg: Message?,
     ): Boolean {
-        val hit = view?.hitTestResult
-        val url = hit?.extra
-        if (!url.isNullOrEmpty() && !host.isDisposed) {
-            host.onOpenNewTab(url)
-            return true
+        if (host.isDisposed) return false
+        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+        val context = view?.context ?: return false
+
+        val popup = createPopupWebView(context)
+        popup.settings?.apply {
+            allowFileAccess = false
+            allowContentAccess = false
         }
-        return false
+
+        var cleanedUp = false
+        var timeoutRunnable: Runnable? = null
+        fun cleanupPopup() {
+            if (cleanedUp) return
+            cleanedUp = true
+            timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            timeoutRunnable = null
+            TunnBrowserViewPool.teardownWebView(popup)
+        }
+
+        val timeout = Runnable { cleanupPopup() }
+        timeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, POPUP_CLEANUP_TIMEOUT_MS)
+
+        popup.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): Boolean {
+                if (cleanedUp) return true
+                val uri = request?.url
+                val urlString = uri?.toString()?.takeIf { it.isNotEmpty() }
+                try {
+                    if (!host.isDisposed && uri != null && urlString != null) {
+                        when (TunnBrowserPolicies.schemeDecision(uri.scheme)) {
+                            BrowserSchemeDecision.ALLOW_IN_WEBVIEW -> host.onOpenNewTab(urlString)
+                            BrowserSchemeDecision.OPEN_EXTERNALLY -> host.openExternalUri(uri)
+                            BrowserSchemeDecision.BLOCK -> Unit
+                        }
+                    }
+                } finally {
+                    cleanupPopup()
+                }
+                return true
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                cleanupPopup()
+                return true
+            }
+        }
+
+        transport.webView = popup
+        resultMsg.sendToTarget()
+        return true
+    }
+
+    private companion object {
+        private const val POPUP_CLEANUP_TIMEOUT_MS = 10_000L
     }
 
     override fun onJsAlert(
