@@ -6,11 +6,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/terminal_dev_preview_native_bridge.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -23,7 +26,21 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 import 'terminal_dev_preview_test_support.dart';
+
+class _CountingSftpRepository implements SftpRepository {
+  _CountingSftpRepository(this.session);
+
+  final SftpSession session;
+  int connectCalls = 0;
+
+  @override
+  Future<SftpSession> connect(RoomTarget host) async {
+    connectCalls += 1;
+    return session;
+  }
+}
 
 void main() {
   group('TerminalPage Dev Preview host integration', () {
@@ -997,6 +1014,152 @@ void main() {
         );
         expect(reloadedView.tabId, tabId);
         expect(reloadedView.initialUrl, 'http://workstation-a.tunn:5173/app');
+      },
+    );
+
+    testWidgets(
+      'reuses active terminal session openSftp for Dev Preview screenshot upload and avoids sftpRepository.connect',
+      (tester) async {
+        final reusedSftp = FakeSftpSession(
+          home: '/home/dev',
+          listMissingAsEmpty: true,
+        );
+        final fallbackSftp = FakeSftpSession(
+          home: '/home/dev',
+          listMissingAsEmpty: true,
+        );
+        final fallbackRepo = _CountingSftpRepository(fallbackSftp);
+        final auxSession = ControllableAuxSession(sftpSession: reusedSftp);
+        final (:workspace, controller: sessionController, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: auxSession,
+              hostName: 'box',
+              viewportSize: const Size(390, 844),
+              sftpRepository: fallbackRepo,
+              deps: TerminalPageDeps(
+                onOpenBrowserUrl: (_) {},
+                devPreviewBridgeFactory:
+                    ({
+                      required String initialUrl,
+                      required ValueChanged<String>? onUrlChanged,
+                      String? tabId,
+                    }) => FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                      snapshotBytes: _fakePngBytes,
+                      tabId: tabId,
+                    ),
+              ),
+            );
+        expect(workspace.activeSession, isNotNull);
+
+        sessionController.writeTerminal(
+          'Server ready at http://localhost:5173/dashboard\r\n',
+        );
+        await tester.pump();
+        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(22, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        final overlay = tester.widget<TerminalDevPreviewOverlay>(
+          find.byType(TerminalDevPreviewOverlay),
+        );
+        final sent = await overlay.onSendComments!(<TerminalDevPreviewComment>[
+          TerminalDevPreviewComment(
+            id: 'shot-reuse',
+            targetKind: TerminalDevPreviewCommentTargetKind.screenshot,
+            selectedText: 'Annotated screenshot',
+            selector: '/dashboard',
+            comment: 'Looks off',
+            screenshotBytes: _fakePngBytes,
+          ),
+        ]);
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(sent, isTrue);
+        expect(auxSession.openSftpCalls, 1);
+        expect(fallbackRepo.connectCalls, 0);
+        expect(reusedSftp.writtenFiles.length, 1);
+        expect(reusedSftp.closeCount, 1);
+        expect(fallbackSftp.writtenFiles, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'falls back to sftpRepository.connect for Dev Preview screenshot upload when session openSftp is unavailable',
+      (tester) async {
+        final fallbackSftp = FakeSftpSession(
+          home: '/home/dev',
+          listMissingAsEmpty: true,
+        );
+        final fallbackRepo = _CountingSftpRepository(fallbackSftp);
+        final auxSession = ControllableAuxSession();
+        final (:workspace, controller: sessionController, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: auxSession,
+              hostName: 'box',
+              viewportSize: const Size(390, 844),
+              sftpRepository: fallbackRepo,
+              deps: TerminalPageDeps(
+                onOpenBrowserUrl: (_) {},
+                devPreviewBridgeFactory:
+                    ({
+                      required String initialUrl,
+                      required ValueChanged<String>? onUrlChanged,
+                      String? tabId,
+                    }) => FakeDevPreviewBridge(
+                      initialUrl: initialUrl,
+                      onUrlChanged: onUrlChanged,
+                      snapshotBytes: _fakePngBytes,
+                      tabId: tabId,
+                    ),
+              ),
+            );
+        expect(workspace.activeSession, isNotNull);
+
+        sessionController.writeTerminal(
+          'Server ready at http://localhost:5173/dashboard\r\n',
+        );
+        await tester.pump();
+        final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
+        view.onTapUp!(
+          TapUpDetails(kind: PointerDeviceKind.touch),
+          const VtCellOffset(22, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview'));
+        await tester.pumpAndSettle();
+
+        final overlay = tester.widget<TerminalDevPreviewOverlay>(
+          find.byType(TerminalDevPreviewOverlay),
+        );
+        final sent = await overlay.onSendComments!(<TerminalDevPreviewComment>[
+          TerminalDevPreviewComment(
+            id: 'shot-fallback',
+            targetKind: TerminalDevPreviewCommentTargetKind.screenshot,
+            selectedText: 'Annotated screenshot',
+            selector: '/dashboard',
+            comment: 'Looks off',
+            screenshotBytes: _fakePngBytes,
+          ),
+        ]);
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(sent, isTrue);
+        expect(auxSession.openSftpCalls, 1);
+        expect(fallbackRepo.connectCalls, 1);
+        expect(fallbackSftp.writtenFiles.length, 1);
+        expect(tester.takeException(), isNull);
       },
     );
   });

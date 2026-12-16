@@ -331,6 +331,7 @@ class ControllableAuxSession
     this.closeGate,
     this.completeOnClose = true,
     this.sftpSession,
+    this.onOpenSftp,
     this.hangSftp = false,
     this.updateStateOnSelect = true,
     this.cwdForSelectedTab,
@@ -362,6 +363,7 @@ class ControllableAuxSession
   Completer<void>? closeGate;
   final bool completeOnClose;
   final SftpSession? sftpSession;
+  final Future<SftpSession> Function()? onOpenSftp;
   bool hangSftp;
   final bool updateStateOnSelect;
   final String? Function(String tabId)? cwdForSelectedTab;
@@ -406,6 +408,7 @@ class ControllableAuxSession
   int focusCalls = 0;
   int blurCalls = 0;
   int releaseSizeCount = 0;
+  int openSftpCalls = 0;
   int closeCount = 0;
   bool alive = true;
 
@@ -706,6 +709,11 @@ class ControllableAuxSession
 
   @override
   Future<SftpSession> openSftp() {
+    openSftpCalls += 1;
+    final custom = onOpenSftp;
+    if (custom != null) {
+      return custom();
+    }
     if (hangSftp) {
       return Completer<SftpSession>().future;
     }

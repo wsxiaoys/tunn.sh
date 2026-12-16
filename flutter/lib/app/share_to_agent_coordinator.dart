@@ -447,16 +447,52 @@ class ShareToAgentCoordinator {
       return (node: null, error: 'Node "${submission.nodeName}" is offline.');
     }
 
-    var uploadedPathsText = '';
+    var uploadFiles = const <SftpUploadFile>[];
     if (submission.attachments.isNotEmpty) {
       final uploadFilesResult = await _buildUploadFiles(submission.attachments);
       if (uploadFilesResult.error != null) {
         return (node: null, error: uploadFilesResult.error);
       }
+      uploadFiles = uploadFilesResult.files;
+    }
 
+    if (_disposed) {
+      return (node: null, error: 'Share cancelled.');
+    }
+
+    final host = _roomController.hostFor(node);
+    final session = _workspaceController.open(
+      host,
+      snapshotAgents: node.agents,
+    );
+    if (session.shouldConnect) {
+      unawaited(session.connect());
+    } else if ((!session.isConnected || !session.isSessionAlive) &&
+        !session.isReconnecting &&
+        session.status != TerminalConnectionStatus.connecting) {
+      unawaited(session.handleAppResumed());
+    }
+
+    final isSessionReady =
+        session.isConnected && session.isSessionAlive && session.hasCtrl;
+    if (!isSessionReady) {
+      onProgress(null, 'Connecting to ${node.name}…');
+    }
+
+    final readyError = await _waitForCtrlReady(session, node.name);
+    if (readyError != null) {
+      return (node: null, error: readyError);
+    }
+    if (_disposed) {
+      return (node: null, error: 'Share cancelled.');
+    }
+
+    var uploadedPathsText = '';
+    if (uploadFiles.isNotEmpty) {
       final uploader = TerminalUploadController(
-        host: _roomController.hostFor(node),
+        host: host,
         repository: _sftpRepository,
+        openSftp: session.openSftp,
         now: _clock,
       );
       void onUploadChanged() {
@@ -490,18 +526,39 @@ class ShareToAgentCoordinator {
         }
       }
 
+      void cancelUpload() {
+        unawaited(uploader.cancel());
+      }
+
       uploader.addListener(onUploadChanged);
+      _activeWaitCancels.add(cancelUpload);
       try {
-        uploader.prepare(uploadFilesResult.files);
+        uploader.prepare(uploadFiles);
         await uploader.uploadAll();
+        if (_disposed || uploader.phase == TerminalUploadPhase.cancelled) {
+          return (node: null, error: 'Share cancelled.');
+        }
         if (uploader.phase != TerminalUploadPhase.success) {
           return (node: null, error: uploader.error ?? 'Upload failed.');
         }
         uploadedPathsText = uploader.quotedPathsForInsertion;
       } finally {
+        _activeWaitCancels.remove(cancelUpload);
         uploader.removeListener(onUploadChanged);
         uploader.dispose();
       }
+    }
+
+    if (_disposed) {
+      return (node: null, error: 'Share cancelled.');
+    }
+
+    final postUploadReadyError = await _waitForCtrlReady(session, node.name);
+    if (postUploadReadyError != null) {
+      return (node: null, error: postUploadReadyError);
+    }
+    if (_disposed) {
+      return (node: null, error: 'Share cancelled.');
     }
 
     final finalPrompt = composeShareToAgentPrompt(
@@ -511,23 +568,6 @@ class ShareToAgentCoordinator {
 
     final harnessLabel = shareToAgentHarnessLabel(submission.harness);
     onProgress(null, 'Starting $harnessLabel on ${node.name}…');
-
-    final session = _workspaceController.open(
-      _roomController.hostFor(node),
-      snapshotAgents: node.agents,
-    );
-    if (session.shouldConnect) {
-      unawaited(session.connect());
-    } else if ((!session.isConnected || !session.isSessionAlive) &&
-        !session.isReconnecting &&
-        session.status != TerminalConnectionStatus.connecting) {
-      unawaited(session.handleAppResumed());
-    }
-
-    final readyError = await _waitForCtrlReady(session, node.name);
-    if (readyError != null) {
-      return (node: null, error: readyError);
-    }
 
     final ok = await session.newTab(
       cwd: submission.cwd,
