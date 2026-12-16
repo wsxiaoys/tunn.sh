@@ -53,6 +53,18 @@ extension _AppShellRoutes on _AppShellState {
     unawaited(_openTerminal(node));
   }
 
+  Future<bool> _closeRoomAgentTab(RoomNode node, RoomAgent agent) async {
+    if (!node.online || agent.tab.isEmpty) {
+      return false;
+    }
+    final host = widget.roomController.hostFor(node);
+    return widget.workspaceController.closeAgentTab(
+      host,
+      agent.tab,
+      snapshotAgents: node.agents,
+    );
+  }
+
   Future<void> _openTerminal(
     RoomNode node, {
     String? initialTabId,

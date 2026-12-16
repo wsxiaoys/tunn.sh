@@ -74,6 +74,7 @@ class TerminalSessionTransport {
   Timer? _prefetchTimer;
   bool _disconnecting = false;
   int _connectionGeneration = 0;
+  Future<void>? _inFlightConnect;
   bool _firstStdoutRecordedForConnection = false;
   Stopwatch? _sinceConnectedStopwatch;
 
@@ -89,14 +90,33 @@ class TerminalSessionTransport {
     return active is SshSessionAux ? active as SshSessionAux : null;
   }
 
-  Future<void> connect() async {
+  Future<void> connect({
+    bool forceKeepSize = false,
+    bool awaitInFlight = false,
+  }) {
     final status = _getStatus();
-    if (status == TerminalConnectionStatus.connecting ||
-        status == TerminalConnectionStatus.connected ||
+    if (status == TerminalConnectionStatus.connecting) {
+      if (awaitInFlight && _inFlightConnect != null) {
+        return _inFlightConnect!;
+      }
+      return Future<void>.value();
+    }
+    if (status == TerminalConnectionStatus.connected ||
         _disconnecting ||
         _isDisposed()) {
-      return;
+      return Future<void>.value();
     }
+    late final Future<void> future;
+    future = _runConnect(forceKeepSize: forceKeepSize).whenComplete(() {
+      if (identical(_inFlightConnect, future)) {
+        _inFlightConnect = null;
+      }
+    });
+    _inFlightConnect = future;
+    return future;
+  }
+
+  Future<void> _runConnect({required bool forceKeepSize}) async {
 
     final reconnect = _getReconnect();
     reconnect.onManualConnectStart();
@@ -128,7 +148,7 @@ class TerminalSessionTransport {
         columns: _io.connectColumns,
         rows: _io.connectRows,
         initialTabId: requestedInitialTab,
-        keepSize: !_io.autoResize,
+        keepSize: forceKeepSize || !_io.autoResize,
       );
       if (_isDisposed() ||
           generation != _connectionGeneration ||

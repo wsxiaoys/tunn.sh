@@ -27,6 +27,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
   final List<TerminalSessionController> _sessions = [];
   final Map<TerminalSessionController, VoidCallback> _sessionListeners = {};
   final Set<TerminalSessionController> _pendingRouteClose = {};
+  final Map<TerminalSessionController, int> _suppressLastTabRollbackCount = {};
   final TerminalFloatingController floatingWindows =
       TerminalFloatingController();
   final Map<String, List<RoomAgent>> _snapshotAgentsByHostId = {};
@@ -182,6 +183,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
   TerminalSessionController open(
     RoomTarget host, {
     List<RoomAgent>? snapshotAgents,
+    bool activate = true,
   }) {
     final resolvedAgents =
         snapshotAgents ??
@@ -212,12 +214,14 @@ class TerminalWorkspaceController extends ChangeNotifier {
         if (snapshotAgents != null || resolvedAgents.isNotEmpty) {
           existing.updateSnapshotAgents(resolvedAgents);
         }
-        _activeIndex = existingIndex;
-        if (previous != null && !identical(previous, existing)) {
-          previous.notifyBlur();
+        if (activate) {
+          _activeIndex = existingIndex;
+          if (previous != null && !identical(previous, existing)) {
+            previous.notifyBlur();
+          }
+          existing.notifyFocus();
+          notifyListeners();
         }
-        existing.notifyFocus();
-        notifyListeners();
         return existing;
       }
     }
@@ -233,7 +237,9 @@ class TerminalWorkspaceController extends ChangeNotifier {
       onTabCloseRolledBack: (tabId) =>
           _onTabCloseRolledBack?.call(host.name, tabId),
       onLastTabCloseRolledBack: () {
-        if (!_disposed && _sessions.contains(session)) {
+        if (!_disposed &&
+            _sessions.contains(session) &&
+            (_suppressLastTabRollbackCount[session] ?? 0) == 0) {
           _onLastTabCloseRolledBack?.call(session);
         }
       },
@@ -244,13 +250,100 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _sessionListeners[session] = listener;
     session.addListener(listener);
     _sessions.add(session);
-    _activeIndex = _sessions.length - 1;
-    if (previous != null && !identical(previous, removedExisting)) {
-      previous.notifyBlur();
+    if (activate) {
+      _activeIndex = _sessions.length - 1;
+      if (previous != null && !identical(previous, removedExisting)) {
+        previous.notifyBlur();
+      }
+      session.notifyFocus();
+    } else if (_sessions.length == 1) {
+      _activeIndex = 0;
     }
-    session.notifyFocus();
     notifyListeners();
     return session;
+  }
+
+  /// Closes [tabId] on [host] from outside the terminal view (e.g. RoomPage's
+  /// Agents section). Reuses an existing session when present or opens and
+  /// connects a real [TerminalSessionController] in the workspace so any
+  /// remaining tabs on [host] reuse the warm SSH connection without a second
+  /// cold handshake.
+  Future<bool> closeAgentTab(
+    RoomTarget host,
+    String tabId, {
+    List<RoomAgent>? snapshotAgents,
+  }) async {
+    if (_disposed || tabId.isEmpty) {
+      return false;
+    }
+    _onTabCloseStarted?.call(host.name, tabId);
+
+    TerminalSessionController? session;
+    for (final candidate in List<TerminalSessionController>.of(_sessions)) {
+      if ((candidate.host.id == host.id || candidate.host.name == host.name) &&
+          !candidate.isLastTabCloseConfirmed) {
+        session = candidate;
+        break;
+      }
+    }
+    var createdNew = false;
+    if (session == null) {
+      session = open(
+        host,
+        snapshotAgents: snapshotAgents,
+        activate: false,
+      );
+      createdNew = true;
+    }
+
+    if (!session.isConnected || !session.isSessionAlive) {
+      if (session.status == TerminalConnectionStatus.connecting) {
+        await session.connect(awaitInFlight: true);
+      } else {
+        if (session.isConnected && !session.isSessionAlive) {
+          await session.disconnect(quiet: true, reason: 'stale_session');
+        }
+        await session.connect(forceKeepSize: createdNew, awaitInFlight: true);
+      }
+      if (_disposed || !session.isConnected || !session.isSessionAlive) {
+        if (!_disposed &&
+            createdNew &&
+            _sessions.contains(session) &&
+            session.status != TerminalConnectionStatus.connecting &&
+            !session.isConnected) {
+          await close(session);
+        }
+        if (!_disposed) {
+          _onTabCloseRolledBack?.call(host.name, tabId);
+        }
+        return false;
+      }
+    }
+
+    _suppressLastTabRollbackCount[session] =
+        (_suppressLastTabRollbackCount[session] ?? 0) + 1;
+    var ok = false;
+    try {
+      ok = await session.closeTab(tabId);
+    } finally {
+      final remaining = (_suppressLastTabRollbackCount[session] ?? 1) - 1;
+      if (remaining <= 0) {
+        _suppressLastTabRollbackCount.remove(session);
+      } else {
+        _suppressLastTabRollbackCount[session] = remaining;
+      }
+    }
+    if (_disposed) {
+      return ok;
+    }
+    if (ok) {
+      if (!session.tabs.any((tab) => tab.id == tabId)) {
+        _onTabCloseStarted?.call(host.name, tabId);
+      }
+    } else {
+      _onTabCloseRolledBack?.call(host.name, tabId);
+    }
+    return ok;
   }
 
   void activate(TerminalSessionController session) {
@@ -342,6 +435,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
   Future<void> closeAll() async {
     final sessions = List<TerminalSessionController>.from(_sessions);
     _pendingRouteClose.clear();
+    _suppressLastTabRollbackCount.clear();
     _sessions.clear();
     _activeIndex = 0;
     notifyListeners();
@@ -370,6 +464,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _onTabCloseRolledBack = null;
     _onLastTabCloseRolledBack = null;
     _pendingRouteClose.clear();
+    _suppressLastTabRollbackCount.clear();
     for (final cancelGate in List<VoidCallback>.of(_cancelResumeGates)) {
       cancelGate();
     }
