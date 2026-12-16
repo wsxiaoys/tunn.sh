@@ -16,11 +16,17 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 typedef OpenTerminalCallback =
     void Function(RoomNode node, {String? initialTabId});
 
+/// Callback to close an agent tab on a node from the Room page.
+///
+/// Returns true if the close succeeded, false otherwise.
+typedef CloseAgentTabCallback =
+    Future<bool> Function(RoomNode node, RoomAgent agent);
+
 /// The room home: the room's name, your identity in it, and the live list of
 /// nodes you can reach — the same shape `tunn.sh` renders. Tapping an
 /// online node opens a two-hop terminal; tapping the room header card opens
 /// the Room info page (the NAT/edge check and per-node route ping).
-class RoomPage extends StatelessWidget {
+class RoomPage extends StatefulWidget {
   const RoomPage({
     required this.controller,
     required this.hasOpenWork,
@@ -29,6 +35,7 @@ class RoomPage extends StatelessWidget {
     required this.onOpenAppearance,
     required this.onOpenRoomInfo,
     required this.onDisconnect,
+    this.onCloseAgentTab,
     this.onSendFeedback,
     this.activeWebTabCount = 0,
     this.onOpenWebHub,
@@ -45,6 +52,11 @@ class RoomPage extends StatelessWidget {
 
   final AppPalette palette;
   final OpenTerminalCallback onOpenTerminal;
+
+  /// Closes an agent tab on a node when swiped left in the Agents section.
+  /// When null, swipe-to-close is disabled.
+  final CloseAgentTabCallback? onCloseAgentTab;
+
   final VoidCallback onOpenAppearance;
 
   /// Opens the Room info page (netcheck + per-node ping). The room header
@@ -70,27 +82,160 @@ class RoomPage extends StatelessWidget {
   final DateTime Function() clock;
 
   @override
+  State<RoomPage> createState() => _RoomPageState();
+}
+
+class _RoomPageState extends State<RoomPage> {
+  final Set<String> _inFlightCloseKeys = <String>{};
+  final Set<String> _closedKeys = <String>{};
+  String? _revealedKey;
+  String? _roomName;
+  int _roomEpoch = 0;
+
+  static String _agentKey(RoomNode node, RoomAgent agent) =>
+      '${node.name}:${agent.tab}';
+
+  static bool _roomContainsKey(RoomInfo? room, String key) {
+    if (room == null) return false;
+    for (final node in room.nodes) {
+      for (final agent in node.agents) {
+        if (_agentKey(node, agent) == key) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _roomName = widget.controller.room?.room;
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant RoomPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      _resetRoomState(widget.controller.room?.room);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _resetRoomState(String? nextRoomName) {
+    _roomEpoch++;
+    _roomName = nextRoomName;
+    _inFlightCloseKeys.clear();
+    _closedKeys.clear();
+    _revealedKey = null;
+  }
+
+  void _clearRevealed() {
+    if (_revealedKey != null) {
+      setState(() {
+        _revealedKey = null;
+      });
+    }
+  }
+
+  void _setRevealed(String key, bool revealed) {
+    final next = revealed ? key : (_revealedKey == key ? null : _revealedKey);
+    if (next != _revealedKey) {
+      setState(() {
+        _revealedKey = next;
+      });
+    }
+  }
+
+  void _onControllerChanged() {
+    final room = widget.controller.room;
+    if (room == null || room.room != _roomName) {
+      _resetRoomState(room?.room);
+      return;
+    }
+    if (_closedKeys.isEmpty && _revealedKey == null) return;
+    final liveKeys = <String>{
+      for (final node in room.nodes)
+        for (final agent in node.agents) _agentKey(node, agent),
+    };
+    _closedKeys.removeWhere((key) => !liveKeys.contains(key));
+    if (_revealedKey != null && !liveKeys.contains(_revealedKey)) {
+      _revealedKey = null;
+    }
+  }
+
+  Future<void> _closeAgent(RoomNode node, RoomAgent agent) async {
+    final callback = widget.onCloseAgentTab;
+    if (!node.online || callback == null) return;
+    final key = _agentKey(node, agent);
+    if (_inFlightCloseKeys.contains(key)) return;
+    final epoch = _roomEpoch;
+
+    setState(() {
+      if (_revealedKey == key) {
+        _revealedKey = null;
+      }
+      _closedKeys.add(key);
+      _inFlightCloseKeys.add(key);
+    });
+
+    bool ok;
+    try {
+      ok = await callback(node, agent);
+    } catch (_) {
+      ok = false;
+    }
+
+    if (!mounted || epoch != _roomEpoch) return;
+
+    setState(() {
+      _inFlightCloseKeys.remove(key);
+      if (ok) {
+        if (!_roomContainsKey(widget.controller.room, key)) {
+          _closedKeys.remove(key);
+        }
+      } else {
+        _closedKeys.remove(key);
+      }
+    });
+
+    if (!ok) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('Could not close tab on ${node.name}.')),
+      );
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Room'),
         actions: buildRoomAppBarActions(
           context: context,
-          controller: controller,
-          hasOpenWork: hasOpenWork,
-          onOpenAppearance: onOpenAppearance,
-          onSendFeedback: onSendFeedback,
-          onDisconnect: onDisconnect,
-          activeWebTabCount: activeWebTabCount,
-          onOpenWebHub: onOpenWebHub,
+          controller: widget.controller,
+          hasOpenWork: widget.hasOpenWork,
+          onOpenAppearance: widget.onOpenAppearance,
+          onSendFeedback: widget.onSendFeedback,
+          onDisconnect: widget.onDisconnect,
+          activeWebTabCount: widget.activeWebTabCount,
+          onOpenWebHub: widget.onOpenWebHub,
           bodyOwnsInitialLoading: true,
         ),
       ),
       body: TunnBackdrop(
-        palette: palette,
+        palette: widget.palette,
         child: SafeArea(
           child: ListenableBuilder(
-            listenable: controller,
+            listenable: widget.controller,
             builder: (context, _) => _buildBody(context),
           ),
         ),
@@ -101,22 +246,82 @@ class RoomPage extends StatelessWidget {
   Widget _nodeCard(RoomNode node) {
     return _NodeCard(
       node: node,
-      onOpenTerminal: () => onOpenTerminal(node),
-      onOpenNodeWeb: onOpenNodeWeb == null ? null : () => onOpenNodeWeb!(node),
+      onOpenTerminal: () {
+        _clearRevealed();
+        widget.onOpenTerminal(node);
+      },
+      onOpenNodeWeb: widget.onOpenNodeWeb == null
+          ? null
+          : () {
+              _clearRevealed();
+              widget.onOpenNodeWeb!(node);
+            },
+    );
+  }
+
+  Widget _agentRow(
+    BuildContext context, {
+    required _AgentEntry entry,
+    required DateTime now,
+  }) {
+    final theme = Theme.of(context);
+    final key = _agentKey(entry.node, entry.agent);
+    final canClose = entry.node.online && widget.onCloseAgentTab != null;
+    final danger = widget.palette.dangerFor(theme.brightness);
+    final onDanger =
+        ThemeData.estimateBrightnessForColor(danger) == Brightness.dark
+        ? Colors.white
+        : Colors.black;
+    final cardMargin = theme.cardTheme.margin ?? const EdgeInsets.all(4);
+    final cardShape = theme.cardTheme.shape;
+    final cardRadius = cardShape is RoundedRectangleBorder
+        ? cardShape.borderRadius
+        : BorderRadius.circular(10);
+
+    return _SwipeRevealCloseRow(
+      key: ValueKey('room-agent-swipe:$key'),
+      enabled: canClose,
+      revealed: canClose && _revealedKey == key,
+      onRevealChanged: (revealed) => _setRevealed(key, revealed),
+      onClose: () => unawaited(_closeAgent(entry.node, entry.agent)),
+      dangerColor: danger,
+      onDangerColor: onDanger,
+      cardMargin: cardMargin,
+      cardBorderRadius: cardRadius,
+      closeButtonKey: ValueKey('room-agent-close:$key'),
+      child: AgentListRow(
+        rowKey: ValueKey('room-agent-row:$key'),
+        nodeName: entry.node.name,
+        agent: entry.agent,
+        palette: widget.palette,
+        relativeTime: formatCompactRelativeTime(
+          entry.agent.effectiveSince,
+          now: now,
+        ),
+        onTap: entry.node.online
+            ? () {
+                _clearRevealed();
+                widget.onOpenTerminal(
+                  entry.node,
+                  initialTabId: entry.agent.tab,
+                );
+              }
+            : null,
+      ),
     );
   }
 
   Widget _buildBody(BuildContext context) {
-    final room = controller.room;
+    final room = widget.controller.room;
     if (room == null) {
-      if (controller.status == RoomStatus.error) {
+      if (widget.controller.status == RoomStatus.error) {
         return _ErrorState(
-          message: controller.errorMessage ?? 'Could not load the room.',
-          isHostKeyMismatch: controller.isHostKeyMismatch,
-          onRetry: controller.refresh,
-          onReenroll: controller.showOnboarding,
+          message: widget.controller.errorMessage ?? 'Could not load the room.',
+          isHostKeyMismatch: widget.controller.isHostKeyMismatch,
+          onRetry: widget.controller.refresh,
+          onReenroll: widget.controller.showOnboarding,
           onResetHostKey: () =>
-              unawaited(confirmResetRelayHostKey(context, controller)),
+              unawaited(confirmResetRelayHostKey(context, widget.controller)),
         );
       }
       return const TunnSurfaceOverlay(
@@ -128,10 +333,14 @@ class RoomPage extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final allAgents = _allAgents(room);
-    final now = clock();
+    final visibleAgents = [
+      for (final entry in allAgents)
+        if (!_closedKeys.contains(_agentKey(entry.node, entry.agent))) entry,
+    ];
+    final now = widget.clock();
     return RefreshIndicator(
       color: colorScheme.primary,
-      onRefresh: controller.pullRefresh,
+      onRefresh: widget.controller.pullRefresh,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(
           TunnSpace.lg,
@@ -140,7 +349,13 @@ class RoomPage extends StatelessWidget {
           TunnSpace.xxl,
         ),
         children: [
-          _RoomHeader(room: room, onTap: onOpenRoomInfo),
+          _RoomHeader(
+            room: room,
+            onTap: () {
+              _clearRevealed();
+              widget.onOpenRoomInfo();
+            },
+          ),
           const SizedBox(height: TunnSpace.xl),
           const TunnSectionLabel('Nodes'),
           const SizedBox(height: TunnSpace.md),
@@ -151,47 +366,246 @@ class RoomPage extends StatelessWidget {
               _nodeCard(node),
               const SizedBox(height: 8),
             ],
-          if (allAgents.isNotEmpty) ...[
+          if (visibleAgents.isNotEmpty) ...[
             const SizedBox(height: TunnSpace.lg),
             const TunnSectionLabel('Agents'),
             const SizedBox(height: TunnSpace.md),
-            for (final entry in allAgents) ...[
-              AgentListRow(
-                rowKey: ValueKey(
-                  'room-agent-row:${entry.node.name}:${entry.agent.tab}',
-                ),
-                nodeName: entry.node.name,
-                agent: entry.agent,
-                palette: palette,
-                relativeTime: formatCompactRelativeTime(
-                  entry.agent.effectiveSince,
-                  now: now,
-                ),
-                onTap: entry.node.online
-                    ? () => onOpenTerminal(
-                        entry.node,
-                        initialTabId: entry.agent.tab,
-                      )
-                    : null,
-              ),
+            for (final entry in visibleAgents) ...[
+              _agentRow(context, entry: entry, now: now),
               const SizedBox(height: 8),
             ],
           ],
-          if (controller.errorMessage != null) ...[
+          if (widget.controller.errorMessage != null) ...[
             const SizedBox(height: 12),
             Text(
-              controller.errorMessage!,
+              widget.controller.errorMessage!,
               style: TextStyle(color: colorScheme.error),
             ),
-            if (controller.isHostKeyMismatch) ...[
+            if (widget.controller.isHostKeyMismatch) ...[
               const SizedBox(height: TunnSpace.sm),
               RelayHostKeyMismatchNotice(
-                onResetHostKey: () =>
-                    unawaited(confirmResetRelayHostKey(context, controller)),
+                onResetHostKey: () => unawaited(
+                  confirmResetRelayHostKey(context, widget.controller),
+                ),
               ),
             ],
           ],
         ],
+      ),
+    );
+  }
+}
+
+/// Swipe-left-to-reveal row exposing a right-aligned destructive `Close`
+/// action tray. Tapping the foreground card while revealed closes the tray
+/// instead of triggering the card's own tap handler.
+class _SwipeRevealCloseRow extends StatefulWidget {
+  const _SwipeRevealCloseRow({
+    required this.enabled,
+    required this.revealed,
+    required this.onRevealChanged,
+    required this.onClose,
+    required this.dangerColor,
+    required this.onDangerColor,
+    required this.cardMargin,
+    required this.cardBorderRadius,
+    required this.closeButtonKey,
+    required this.child,
+    super.key,
+  });
+
+  final bool enabled;
+  final bool revealed;
+  final ValueChanged<bool> onRevealChanged;
+  final VoidCallback onClose;
+  final Color dangerColor;
+  final Color onDangerColor;
+  final EdgeInsetsGeometry cardMargin;
+  final BorderRadiusGeometry cardBorderRadius;
+  final Key closeButtonKey;
+  final Widget child;
+
+  @override
+  State<_SwipeRevealCloseRow> createState() => _SwipeRevealCloseRowState();
+}
+
+class _SwipeRevealCloseRowState extends State<_SwipeRevealCloseRow>
+    with SingleTickerProviderStateMixin {
+  static const double _actionWidth = 84;
+  static const Duration _animationDuration = Duration(milliseconds: 180);
+
+  late final AnimationController _controller;
+  bool _dragging = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: _animationDuration,
+      value: widget.enabled && widget.revealed ? 1.0 : 0.0,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _SwipeRevealCloseRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enabled) {
+      _dragging = false;
+      if (_controller.value > 0) {
+        unawaited(_controller.animateTo(0.0, curve: Curves.easeOutCubic));
+      }
+      return;
+    }
+    if (widget.revealed != oldWidget.revealed && !_dragging) {
+      unawaited(
+        _controller.animateTo(
+          widget.revealed ? 1.0 : 0.0,
+          curve: Curves.easeOutCubic,
+        ),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _closeTray() {
+    _dragging = false;
+    unawaited(_controller.animateTo(0.0, curve: Curves.easeOutCubic));
+    widget.onRevealChanged(false);
+  }
+
+  void _handleDragStart(DragStartDetails details) {
+    if (!widget.enabled) return;
+    _dragging = true;
+    _controller.stop();
+  }
+
+  void _handleDragUpdate(DragUpdateDetails details) {
+    if (!widget.enabled) return;
+    final next = (_controller.value - details.delta.dx / _actionWidth).clamp(
+      0.0,
+      1.0,
+    );
+    _controller.value = next;
+    if (next > 0 && !widget.revealed) {
+      widget.onRevealChanged(true);
+    }
+  }
+
+  void _handleDragEnd(DragEndDetails details) {
+    if (!widget.enabled) return;
+    _dragging = false;
+    final velocity = details.primaryVelocity ?? 0;
+    final shouldReveal =
+        velocity < -300 || (velocity <= 300 && _controller.value >= 0.45);
+    unawaited(
+      _controller.animateTo(
+        shouldReveal ? 1.0 : 0.0,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+    widget.onRevealChanged(shouldReveal);
+  }
+
+  void _handleDragCancel() {
+    if (!widget.enabled) return;
+    _dragging = false;
+    final shouldReveal = _controller.value >= 0.45;
+    unawaited(
+      _controller.animateTo(
+        shouldReveal ? 1.0 : 0.0,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+    widget.onRevealChanged(shouldReveal);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final zeroMarginTheme = theme.copyWith(
+      cardTheme: theme.cardTheme.copyWith(margin: EdgeInsets.zero),
+    );
+
+    return Padding(
+      padding: widget.cardMargin,
+      child: ClipRRect(
+        borderRadius: widget.cardBorderRadius,
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onHorizontalDragStart: widget.enabled ? _handleDragStart : null,
+          onHorizontalDragUpdate: widget.enabled ? _handleDragUpdate : null,
+          onHorizontalDragEnd: widget.enabled ? _handleDragEnd : null,
+          onHorizontalDragCancel: widget.enabled ? _handleDragCancel : null,
+          child: AnimatedBuilder(
+            animation: _controller,
+            builder: (context, child) {
+              final value = _controller.value;
+              final isOpen = widget.revealed || value > 0.01;
+              return Stack(
+                children: [
+                  if (value > 0)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        ignoring: value < 0.5,
+                        child: ColoredBox(
+                          color: widget.dangerColor,
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: SizedBox(
+                              width: _actionWidth,
+                              height: double.infinity,
+                              child: Material(
+                                color: widget.dangerColor,
+                                child: InkWell(
+                                  key: widget.closeButtonKey,
+                                  onTap: widget.onClose,
+                                  child: Center(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.close_rounded,
+                                          color: widget.onDangerColor,
+                                          size: 18,
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          'Close',
+                                          style: theme.textTheme.labelMedium
+                                              ?.copyWith(
+                                                color: widget.onDangerColor,
+                                              ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  Transform.translate(
+                    offset: Offset(-value * _actionWidth, 0),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: isOpen ? _closeTray : null,
+                      child: AbsorbPointer(absorbing: isOpen, child: child),
+                    ),
+                  ),
+                ],
+              );
+            },
+            child: Theme(data: zeroMarginTheme, child: widget.child),
+          ),
+        ),
       ),
     );
   }
