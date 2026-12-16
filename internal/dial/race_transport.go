@@ -139,17 +139,17 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 	}
 	if run != nil && run.acceptDirect != nil && !run.acceptDirect(w) {
 		r.dbg("upgrade: rejected %s (%s, cand=%s)", kind, c.Host, w.rtt)
-		_ = w.rw.Close()
+		w.close()
 		return
 	}
 	if run.chosen.Load() != nil {
-		_ = w.rw.Close()
+		w.close()
 		return
 	}
 	run.mu.Lock()
 	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
 		run.mu.Unlock()
-		_ = w.rw.Close()
+		w.close()
 		return
 	}
 	a.w.Store(w)
@@ -189,6 +189,9 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 	// handshake, so there is no preface to write. Open the stream (local,
 	// 0-RTT) and return it; rtt is the bare handshake.
 	rtt := clampRTT(time.Since(dialStart))
+	if r.exitMode {
+		return &winner{kind: kind, qconn: qconn, rtt: rtt}, nil
+	}
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")

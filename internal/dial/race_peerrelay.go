@@ -134,8 +134,13 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 		return
 	}
 	r.dbg("peer-relay: dialing %s (vni=%d, %d candidate(s))", off.Name, off.VNI, len(off.Candidates))
-	cache := r.ticketCacheFor(pub)
-	tlsx := pinTLSDirectCached(pub, off.PunchToken, r.directFlags(), cache)
+	var tlsx *tls.Config
+	if r.exitMode {
+		tlsx = pinTLSExit(pub, off.PunchToken)
+	} else {
+		cache := r.ticketCacheFor(pub)
+		tlsx = pinTLSDirectCached(pub, off.PunchToken, r.directFlags(), cache)
+	}
 	// Keep allow0RTT=false during runRace (matching all other unverified
 	// candidates): bindGeneve only proves A ↔ R reachability, not R ↔ B. Using
 	// DialEarly here would return before any packet arrives from B, letting a
@@ -173,13 +178,13 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName strin
 		return
 	}
 	if run.chosen.Load() != nil {
-		_ = w.rw.Close()
+		w.close()
 		return
 	}
 	run.mu.Lock()
 	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
 		run.mu.Unlock()
-		_ = w.rw.Close()
+		w.close()
 		return
 	}
 	a.w.Store(w)
@@ -220,6 +225,9 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c pr
 	}
 	if onConn != nil {
 		onConn(qconn)
+	}
+	if r.exitMode {
+		return &winner{kind: "peer-relay", relayName: relayName, qconn: qconn}, nil
 	}
 	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)

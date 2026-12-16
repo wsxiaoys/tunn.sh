@@ -16,6 +16,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/time/rate"
 
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/netiface"
@@ -207,6 +208,13 @@ type directLink struct {
 	mdnsEnabled    bool
 	mdnsTransports []mdns.Transport
 
+	// exitEnabled controls whether DirectALPNExit connections are served on
+	// this node (default true; false when --exit=false / TUNN_EXIT=0).
+	exitEnabled bool
+	// exitSrv handles authenticated DirectALPNExit connections (nil uses a
+	// default production exit.Server). Injectable for tests.
+	exitSrv *exit.Server
+
 	ctrlMu         sync.Mutex
 	ctrl           *proto.Conn // active control stream, for a live candidates refresh
 	pendingPublish bool        // srflx changed while ctrl was nil (e.g. during hello↔welcome)
@@ -288,6 +296,7 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		punchPrflx:     map[string]proto.Candidate{},
 		prefaceTimeout: directPrefaceTimeout,
 		stun:           sc,
+		exitEnabled:    true,
 		closed:         make(chan struct{}),
 	}
 	if err := d.startQUIC(pc); err != nil {

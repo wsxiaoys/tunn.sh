@@ -19,19 +19,20 @@ func quicConfig() *quic.Config {
 		MaxStreamReceiveWindow:         netwin.QUICStreamWindowMax,
 		InitialConnectionReceiveWindow: netwin.QUICConnWindowInitial,
 		MaxConnectionReceiveWindow:     netwin.QUICConnWindowMax,
+		EnableDatagrams:                true,
 	}
 }
 
 // quicListenerConfig is quicConfig plus the incoming-stream caps for the node's
-// QUIC listener. Each direct or peer-relay connection opens exactly one
-// bidirectional stream, so a peer that opens more is flooding and is refused
-// rather than allowed to pin goroutines until the preface timeout.
+// QUIC listener. MaxIncomingStreams is set to netwin.QUICMaxIncomingStreams
+// (513 = Stream 0 + 512 outbound exit TCP streams), while handleQUIC still
+// enforces at most 1 stream on DirectALPN3 connections and requires Stream 0
+// SSH auth before accepting streams 1..N on DirectALPNExit connections.
 //
-// Allow0RTT lets a repeat direct caller resume its TLS session and send the
-// first byte in 0-RTT (see direct.go startQUIC, dial/ticketcache.go). The
-// security boundary is unchanged: GetConfigForClient still validates the
-// one-time punch token on the ClientHello, handleQUIC3 still consumes it, and
-// real authorization stays in the inner SSH keys / resume nonce.
+// Allow0RTT lets a repeat DirectALPN3 caller resume its TLS session and send
+// the first byte in 0-RTT (see direct_quic.go startQUIC, dial/ticketcache.go).
+// DirectALPNExit uses an isolated TLS config with SessionTicketsDisabled so
+// 0-RTT never applies to exit connections.
 func quicListenerConfig() *quic.Config {
 	c := quicConfig()
 	c.MaxIncomingStreams = netwin.QUICMaxIncomingStreams

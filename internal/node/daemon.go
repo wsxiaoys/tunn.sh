@@ -574,6 +574,9 @@ func persistCommand(cfg Config, bin string) string {
 	if cfg.NoMDNS {
 		c += " --mdns=false"
 	}
+	if cfg.NoExit {
+		c += " --exit=false"
+	}
 	return c
 }
 
@@ -587,6 +590,9 @@ func daemonArgs(cfg Config, bin string) []string {
 	}
 	if cfg.NoMDNS {
 		args = append(args, "--mdns=false")
+	}
+	if cfg.NoExit {
+		args = append(args, "--exit=false")
 	}
 	return args
 }

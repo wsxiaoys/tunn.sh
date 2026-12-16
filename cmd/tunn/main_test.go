@@ -711,7 +711,7 @@ func TestDaemonAliasDispatch(t *testing.T) {
 				return nil
 			}
 			var out, errb strings.Builder
-			code := run([]string{tc.verb, "--relay", "example.com:2222", "--mdns=false"}, &out, &errb)
+			code := run([]string{tc.verb, "--relay", "example.com:2222", "--mdns=false", "--exit=false"}, &out, &errb)
 			if code != tc.wantCode {
 				t.Fatalf("run(%q) exit = %d, want %d (stderr=%q)", tc.verb, code, tc.wantCode, errb.String())
 			}
@@ -719,8 +719,8 @@ func TestDaemonAliasDispatch(t *testing.T) {
 				if calls != 1 {
 					t.Fatalf("run(%q) runNode calls = %d, want 1", tc.verb, calls)
 				}
-				if gotCfg.Server != "example.com:2222" || !gotCfg.NoMDNS {
-					t.Fatalf("run(%q) cfg = %+v, want Server=example.com:2222 NoMDNS=true", tc.verb, gotCfg)
+				if gotCfg.Server != "example.com:2222" || !gotCfg.NoMDNS || !gotCfg.NoExit {
+					t.Fatalf("run(%q) cfg = %+v, want Server=example.com:2222 NoMDNS=true NoExit=true", tc.verb, gotCfg)
 				}
 				if out.Len() != 0 {
 					t.Errorf("run(%q) stdout = %q, want empty", tc.verb, out.String())

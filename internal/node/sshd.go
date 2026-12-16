@@ -17,9 +17,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
@@ -139,6 +141,10 @@ type innerServer struct {
 	// relay connection, so a session survives a relay reconnect.
 	resume *resume.Manager
 
+	// exitRegistry tracks live DirectALPNExit QUIC connections by caller SSH
+	// key fingerprint so setKeys revocation immediately closes them.
+	exitRegistry *exit.Registry
+
 	// ctx is the daemon lifecycle context, set in Run (nil in bare unit tests).
 	ctx context.Context
 
@@ -164,10 +170,11 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	}
 	s := &innerServer{hostKey: signer, hostPriv: hostKey, shell: shell,
 		keys: map[string]bool{}, fps: map[string]bool{},
-		sshConns:    map[*ssh.ServerConn]string{},
-		connActive:  map[*ssh.ServerConn]*sshActivityConn{},
-		quietWindow: defaultQuietWindow,
-		quietCheck:  defaultQuietCheck}
+		sshConns:     map[*ssh.ServerConn]string{},
+		connActive:   map[*ssh.ServerConn]*sshActivityConn{},
+		exitRegistry: exit.NewRegistry(),
+		quietWindow:  defaultQuietWindow,
+		quietCheck:   defaultQuietCheck}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -233,9 +240,29 @@ func (s *innerServer) setKeys(lines []string) {
 	// A revoked key's resumed sessions must die whether they are active or
 	// detached, so they cannot reattach during the grace TTL.
 	s.revokeResume(prevFps, fps)
+	// A revoked key's live QUIC exit sessions must also be terminated at once.
+	for fp := range prevFps {
+		if !fps[fp] {
+			s.exitRegistry.CloseByOwner(fp)
+		}
+	}
 	for _, sc := range revoked {
 		_ = sc.Close()
 	}
+}
+
+// authExitConn checks whether pubKeyWire / fp is currently authorized and, if
+// so, registers conn in s.exitRegistry while still holding s.mu. Re-checking
+// under s.mu eliminates the setKeys revocation TOCTOU window (mirroring
+// trackConn for inner SSH connections).
+func (s *innerServer) authExitConn(pubKeyWire []byte, fp string, conn *quic.Conn, onRevoke func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.keys[string(pubKeyWire)] || !s.fps[fp] {
+		return false
+	}
+	s.exitRegistry.Register(fp, conn, onRevoke)
+	return true
 }
 
 // removedKey reports whether fps is missing a key that prevFps held: a caller
