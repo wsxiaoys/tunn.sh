@@ -213,7 +213,6 @@ func (s *MixedServer) Serve(ln net.Listener) error {
 			_ = conn.Close()
 			return nil
 		}
-		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
 			defer s.untrackConn(c)
@@ -260,6 +259,7 @@ func (s *MixedServer) trackConn(c net.Conn) bool {
 		return false
 	}
 	s.conns[c] = struct{}{}
+	s.wg.Add(1)
 	return true
 }
 
@@ -476,6 +476,12 @@ func (s *MixedServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
 			return
 		}
 		keepAlive := s.handleHTTPForward(bw, req)
+		if keepAlive {
+			if _, err := io.Copy(io.Discard, req.Body); err != nil {
+				_ = req.Body.Close()
+				return
+			}
+		}
 		_ = req.Body.Close()
 		if !keepAlive {
 			return
@@ -486,9 +492,9 @@ func (s *MixedServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
 func (s *MixedServer) handleHTTPConnect(conn net.Conn, br *bufio.Reader, bw *bufio.Writer, req *http.Request) {
 	defer req.Body.Close()
 
-	target := req.Host
+	target := req.URL.Host
 	if target == "" {
-		target = req.URL.Host
+		target = req.Host
 	}
 	host, port, err := splitHostPortDefault(target, 443)
 	if err != nil {
@@ -532,12 +538,15 @@ func (s *MixedServer) handleHTTPForward(bw *bufio.Writer, req *http.Request) (ke
 	reqKeepAlive := !req.Close && (req.ProtoAtLeast(1, 1) || strings.EqualFold(req.Header.Get("Connection"), "keep-alive"))
 
 	if _, isTunn := parseTunnHost(host); isTunn && s.cfg.DialTunn == nil {
-		writeHTTPError(bw, http.StatusBadGateway, ErrTunnNotRouted.Error(), !reqKeepAlive)
-		return reqKeepAlive
+		writeHTTPError(bw, http.StatusBadGateway, ErrTunnNotRouted.Error(), true)
+		return false
 	}
 
 	outReq := req.Clone(s.ctx)
 	outReq.RequestURI = ""
+	if outReq.Body != nil && outReq.Body != http.NoBody {
+		outReq.Body = io.NopCloser(outReq.Body)
+	}
 	if outReq.URL.Scheme == "" {
 		outReq.URL.Scheme = "http"
 	}
@@ -549,8 +558,8 @@ func (s *MixedServer) handleHTTPForward(bw *bufio.Writer, req *http.Request) (ke
 
 	resp, err := s.transport.RoundTrip(outReq)
 	if err != nil {
-		writeHTTPError(bw, http.StatusBadGateway, err.Error(), !reqKeepAlive)
-		return reqKeepAlive
+		writeHTTPError(bw, http.StatusBadGateway, err.Error(), true)
+		return false
 	}
 	defer resp.Body.Close()
 
@@ -659,18 +668,17 @@ func closeWrite(c net.Conn) {
 	}
 }
 
-func spliceConns(a, b net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
+const mixedHalfCloseGrace = 5 * time.Second
+
+func spliceConns(client, upstream net.Conn) {
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(b, a)
-		closeWrite(b)
+		defer close(done)
+		_, _ = io.Copy(upstream, client)
+		closeWrite(upstream)
 	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(a, b)
-		closeWrite(a)
-	}()
-	wg.Wait()
+	_, _ = io.Copy(client, upstream)
+	closeWrite(client)
+	_ = client.SetReadDeadline(time.Now().Add(mixedHalfCloseGrace))
+	<-done
 }

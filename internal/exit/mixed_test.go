@@ -478,3 +478,54 @@ func TestMixedProxyURLHelpers(t *testing.T) {
 		t.Fatalf("HTTPProxyURL custom = %q", got)
 	}
 }
+
+func TestMixedProxyFailedPostClosesConnection(t *testing.T) {
+	c := NewClient(ClientConfig{})
+	defer c.Close()
+
+	_, addr := startTestMixedServer(t, c)
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "no exit selected",
+			raw:  "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 11\r\n\r\nhello world",
+		},
+		{
+			name: "tunn not routed",
+			raw:  "POST http://laptop.tunn/upload HTTP/1.1\r\nHost: laptop.tunn\r\nContent-Length: 11\r\n\r\nhello world",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer conn.Close()
+
+			if _, err := io.WriteString(conn, tc.raw); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502", resp.StatusCode)
+			}
+			if !resp.Close {
+				t.Fatalf("expected Connection: close on 502 error response, got headers %v", resp.Header)
+			}
+			// Server must close the connection rather than parsing leftover body bytes.
+			if _, err := br.ReadByte(); err != io.EOF {
+				t.Fatalf("expected EOF after 502 Connection: close, got err=%v", err)
+			}
+		})
+	}
+}

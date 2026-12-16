@@ -83,6 +83,7 @@
   let busy = false;
   let exitEnabled = false;
   let exitBusy = false;
+  let exitActionError = "";
   let exitSelectedDraft = "";
   let lastExitNodesSignature = "";
   let rewriteBusy = false;
@@ -319,6 +320,8 @@
 
     if (ex.nodes_fetch_error) {
       setExitError(`Room node discovery failed: ${ex.nodes_fetch_error}`);
+    } else if (exitActionError) {
+      setExitError(exitActionError);
     } else if (!exitBusy) {
       setExitError("");
     }
@@ -341,6 +344,7 @@
     exitBusy = true;
     exitToggle.disabled = true;
     exitNodeSelect.disabled = true;
+    exitActionError = "";
     setExitError("");
     try {
       const res = await fetch("/v1/exit", {
@@ -354,7 +358,8 @@
       }
       renderExitSection(body);
     } catch (err) {
-      setExitError(`Failed to update exit proxy: ${err.message}`);
+      exitActionError = `Failed to update exit proxy: ${err.message}`;
+      setExitError(exitActionError);
     } finally {
       exitBusy = false;
       await fetchStatus();

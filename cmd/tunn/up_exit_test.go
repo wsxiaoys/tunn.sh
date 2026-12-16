@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -157,6 +158,12 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 						c1, c2 := net.Pipe()
 						go func() {
 							defer c2.Close()
+							req, err := http.ReadRequest(bufio.NewReader(c2))
+							if err != nil {
+								return
+							}
+							_, _ = io.Copy(io.Discard, req.Body)
+							_ = req.Body.Close()
 							_, _ = fmt.Fprintf(c2, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
 						}()
 						return c1, nil

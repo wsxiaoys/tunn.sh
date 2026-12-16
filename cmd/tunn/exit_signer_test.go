@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync/atomic"
 	"testing"
 
@@ -327,5 +328,61 @@ func TestDesktopExitSignerSourceNoSignersError(t *testing.T) {
 	}
 	if cleanup != nil {
 		cleanup()
+	}
+}
+
+func TestBuildSSHGArgsMultiTokenAndRelayPort(t *testing.T) {
+	saveExitSignerSeams(t)
+
+	cases := []struct {
+		name     string
+		tunnSSH  string
+		relay    string
+		wantBin  string
+		wantArgs []string
+	}{
+		{
+			name:     "default ssh bare host",
+			tunnSSH:  "",
+			relay:    "tunn.sh",
+			wantBin:  "ssh",
+			wantArgs: []string{"-G", "tunn.sh"},
+		},
+		{
+			name:     "host with default port 22 omits -p",
+			tunnSSH:  "",
+			relay:    "tunn.sh:22",
+			wantBin:  "ssh",
+			wantArgs: []string{"-G", "tunn.sh"},
+		},
+		{
+			name:     "host with custom port passes -p",
+			tunnSSH:  "",
+			relay:    "relay.example.com:2222",
+			wantBin:  "ssh",
+			wantArgs: []string{"-G", "-p", "2222", "relay.example.com"},
+		},
+		{
+			name:     "multi-token TUNN_SSH with host:port",
+			tunnSSH:  "/usr/bin/ssh -F /tmp/custom_config -o LogLevel=ERROR",
+			relay:    "127.0.0.1:2202",
+			wantBin:  "/usr/bin/ssh",
+			wantArgs: []string{"-F", "/tmp/custom_config", "-o", "LogLevel=ERROR", "-G", "-p", "2202", "127.0.0.1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			exitGetenv = func(k string) string {
+				if k == "TUNN_SSH" {
+					return tc.tunnSSH
+				}
+				return ""
+			}
+			gotBin, gotArgs := buildSSHGArgs(tc.relay)
+			if gotBin != tc.wantBin || !reflect.DeepEqual(gotArgs, tc.wantArgs) {
+				t.Fatalf("buildSSHGArgs(%q) = (%q, %v), want (%q, %v)", tc.relay, gotBin, gotArgs, tc.wantBin, tc.wantArgs)
+			}
+		})
 	}
 }

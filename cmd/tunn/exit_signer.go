@@ -31,12 +31,24 @@ type sshGIdentityConfig struct {
 	identityFiles    []string
 }
 
-func runSSHG(ctx context.Context, relay string) ([]byte, error) {
-	sshBin := strings.TrimSpace(exitGetenv("TUNN_SSH"))
-	if sshBin == "" {
-		sshBin = "ssh"
+func buildSSHGArgs(relay string) (string, []string) {
+	sshCmd := strings.Fields(exitGetenv("TUNN_SSH"))
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
 	}
-	return exec.CommandContext(ctx, sshBin, "-G", relay).Output()
+	host, port := splitRelayHostPort(relay)
+	args := append([]string(nil), sshCmd[1:]...)
+	args = append(args, "-G")
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	args = append(args, host)
+	return sshCmd[0], args
+}
+
+func runSSHG(ctx context.Context, relay string) ([]byte, error) {
+	bin, args := buildSSHGArgs(relay)
+	return exec.CommandContext(ctx, bin, args...).Output()
 }
 
 // parseSSHGOutput extracts identityagent and identityfile directives from

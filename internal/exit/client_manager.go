@@ -307,7 +307,11 @@ func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Con
 	}
 	conn, err := sess.DialTCP(ctx, host, port)
 	if err != nil {
-		c.releaseStream(myGen)
+		if isSessionFatalError(err) {
+			c.evictSession(myGen, sess, err)
+		} else {
+			c.releaseStreamNoTouch(myGen)
+		}
 		return nil, err
 	}
 	return &trackedConn{
@@ -416,6 +420,55 @@ func (c *Client) releaseStream(gen uint64) {
 		c.lastActive = c.now()
 	}
 	c.mu.Unlock()
+}
+
+func (c *Client) releaseStreamNoTouch(gen uint64) {
+	c.mu.Lock()
+	if c.gen == gen && c.activeStreams > 0 {
+		c.activeStreams--
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) evictSession(gen uint64, sess ExitSession, err error) {
+	var oldSess ExitSession
+	c.mu.Lock()
+	if c.gen == gen && c.sess == sess {
+		c.gen++
+		oldSess = c.sess
+		c.sess = nil
+		c.activeStreams = 0
+		c.status = StatusIdle
+		c.lastErr = err
+	} else if c.gen == gen && c.activeStreams > 0 {
+		c.activeStreams--
+	}
+	c.mu.Unlock()
+
+	if oldSess != nil {
+		_ = oldSess.Close()
+	}
+}
+
+// isSessionFatalError reports whether an error from ExitSession.DialTCP
+// indicates a broken underlying transport (which should evict the cached
+// session) rather than an application/protocol-level rejection or caller
+// context cancellation/deadline.
+func isSessionFatalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrAddrNotAllowed) ||
+		errors.Is(err, ErrDialFailed) ||
+		errors.Is(err, ErrTooManyStreams) ||
+		errors.Is(err, ErrUnsupported) ||
+		errors.Is(err, ErrAuth) {
+		return false
+	}
+	return true
 }
 
 func (c *Client) ensureReaperLocked() {

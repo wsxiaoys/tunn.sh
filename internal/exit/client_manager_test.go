@@ -232,3 +232,103 @@ func TestClientLifecycleConcurrentSelectAndTraffic(t *testing.T) {
 		t.Fatalf("DialTCP after Close: got %v, want ErrClientClosed", err)
 	}
 }
+
+func TestClientEvictsDeadSessionOnTransportError(t *testing.T) {
+	transportErr := errors.New("quic: connection closed")
+
+	var (
+		mu       sync.Mutex
+		sessions []*fakeExitSession
+		mode     atomic.Int32 // 0=protocol err, 1=transport err, 2=ok
+	)
+
+	c := NewClient(ClientConfig{
+		IdleTimeout: 15 * time.Minute,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			s := &fakeExitSession{
+				node: node.Name,
+				dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+					switch mode.Load() {
+					case 0:
+						return nil, ErrDialFailed
+					case 1:
+						return nil, transportErr
+					default:
+						c1, c2 := net.Pipe()
+						go func() {
+							_ = c2.Close()
+						}()
+						return c1, nil
+					}
+				},
+			}
+			mu.Lock()
+			sessions = append(sessions, s)
+			mu.Unlock()
+			return DialResult{Session: s, PathKind: "direct-wan"}, nil
+		},
+	})
+	defer c.Close()
+
+	if st, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil || st != StatusDirectWAN {
+		t.Fatalf("Select(tokyo) = (%q, %v), want (direct-wan, nil)", st, err)
+	}
+
+	// 1. Protocol error (ErrDialFailed) must NOT evict the session or trigger re-dial.
+	mode.Store(0)
+	if _, err := c.DialTCP(context.Background(), "example.com", 80); !errors.Is(err, ErrDialFailed) {
+		t.Fatalf("DialTCP protocol err = %v, want ErrDialFailed", err)
+	}
+	if c.Status() != StatusDirectWAN {
+		t.Fatalf("status after protocol error = %q, want direct-wan", c.Status())
+	}
+	mu.Lock()
+	firstSess := sessions[0]
+	sessionCount := len(sessions)
+	mu.Unlock()
+	if firstSess.closed.Load() != 0 {
+		t.Fatalf("session closed on protocol error: %d", firstSess.closed.Load())
+	}
+
+	// Next DialTCP still reuses the first session.
+	mode.Store(2)
+	conn, err := c.DialTCP(context.Background(), "example.com", 80)
+	if err != nil {
+		t.Fatalf("DialTCP reuse after protocol error: %v", err)
+	}
+	_ = conn.Close()
+	mu.Lock()
+	if len(sessions) != sessionCount {
+		t.Fatalf("protocol error triggered re-dial: sessions=%d, want %d", len(sessions), sessionCount)
+	}
+	mu.Unlock()
+
+	// 2. Transport error must evict the dead session, close it, set status idle, and record lastErr.
+	mode.Store(1)
+	if _, err := c.DialTCP(context.Background(), "example.com", 80); !errors.Is(err, transportErr) {
+		t.Fatalf("DialTCP transport err = %v, want %v", err, transportErr)
+	}
+	if st := c.State(); st.Status != StatusIdle || st.LastError != transportErr.Error() || st.Node.Name != "tokyo" {
+		t.Fatalf("state after transport error = %+v, want idle + lastErr + node=tokyo", st)
+	}
+	if firstSess.closed.Load() != 1 {
+		t.Fatalf("evicted session close count = %d, want 1", firstSess.closed.Load())
+	}
+
+	// 3. Subsequent DialTCP lazily re-dials via DialFunc (fresh session) and succeeds.
+	mode.Store(2)
+	conn, err = c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP after eviction: %v", err)
+	}
+	_ = conn.Close()
+	mu.Lock()
+	gotSessions := len(sessions)
+	mu.Unlock()
+	if gotSessions != 2 {
+		t.Fatalf("sessions after lazy re-dial = %d, want 2", gotSessions)
+	}
+	if st := c.State(); st.Status != StatusDirectWAN || st.LastError != "" {
+		t.Fatalf("state after lazy re-dial = %+v, want direct-wan and empty lastErr", st)
+	}
+}
