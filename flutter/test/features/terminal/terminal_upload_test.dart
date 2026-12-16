@@ -475,7 +475,7 @@ void main() {
   group('Terminal upload flow', () {
     Future<void> tapUploadKeycap(WidgetTester tester) async {
       await tester.scrollUntilVisible(
-        find.byIcon(Icons.add_photo_alternate_rounded),
+        find.byIcon(Icons.image_rounded),
         80,
         scrollable: find
             .descendant(
@@ -484,13 +484,13 @@ void main() {
             )
             .first,
       );
-      await tester.tap(find.byIcon(Icons.add_photo_alternate_rounded));
+      await tester.tap(find.byIcon(Icons.image_rounded));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
     }
 
     Future<void> longPressUploadKeycap(WidgetTester tester) async {
-      final uploadIcon = find.byIcon(Icons.add_photo_alternate_rounded);
+      final uploadIcon = find.byIcon(Icons.image_rounded);
       await tester.scrollUntilVisible(
         uploadIcon,
         80,
@@ -896,7 +896,7 @@ void main() {
   group('Screenshot-aware upload button in TerminalPage', () {
     Future<void> scrollUploadKeyVisible(WidgetTester tester) async {
       await tester.scrollUntilVisible(
-        find.byIcon(Icons.add_photo_alternate_rounded),
+        find.byIcon(Icons.image_rounded),
         80,
         scrollable: find
             .descendant(

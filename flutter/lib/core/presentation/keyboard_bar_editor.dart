@@ -498,7 +498,7 @@ IconData _keyboardActionIcon(TerminalKeyboardAction action) {
     TerminalKeyboardAction.pipe ||
     TerminalKeyboardAction.dash => Icons.text_fields_rounded,
     TerminalKeyboardAction.paste => Icons.content_paste_rounded,
-    TerminalKeyboardAction.upload => Icons.add_photo_alternate_rounded,
+    TerminalKeyboardAction.upload => Icons.image_rounded,
     TerminalKeyboardAction.enter => Icons.keyboard_return_rounded,
     TerminalKeyboardAction.functionKeys => Icons.keyboard_rounded,
   };
