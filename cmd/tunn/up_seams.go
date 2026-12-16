@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
@@ -62,13 +64,26 @@ var (
 
 	// upIsHeadless reports whether the current environment has no desktop GUI.
 	upIsHeadless = isHeadlessEnv
+
+	// upExitListenAddr formats the loopback bind address for the local Mixed
+	// exit proxy. Tests can return "127.0.0.1:0" to avoid colliding on 22880.
+	upExitListenAddr = defaultExitListenAddr
+
+	// upExitDial builds the exit.DialFunc used by the device runtime's exit.Client.
+	upExitDial = defaultUpExitDial
+
+	// upFetchExitNodes fetches the room node list via `ssh <relay> info --json`.
+	upFetchExitNodes = fetchRoomNodes
+
+	// upNewExitServer constructs the loopback MixedServer (HTTP + SOCKS5 TCP).
+	upNewExitServer = exit.NewMixedServer
 )
 
-// upSeams is a full snapshot of the `tunn up` device runtime's 20 package-level
+// upSeams is a full snapshot of the `tunn up` device runtime's 24 package-level
 // test seams, in declaration order. It has no zero-value fallback: applyUpSeams
 // writes every field verbatim, so a zero field clears the corresponding seam
 // (a nil func pointer, "", or 0) rather than restoring the production default.
-// A partial literal such as upSeams{GOOS: "darwin"} therefore nils the other 19
+// A partial literal such as upSeams{GOOS: "darwin"} therefore nils the other 23
 // seams; a test that mutates one seam must start from currentUpSeams().
 type upSeams struct {
 	GOOS              string
@@ -91,6 +106,10 @@ type upSeams struct {
 	OpenBrowser       func(rawURL string) error
 	IsHeadless        func() bool
 	DefaultPort       int
+	ExitListenAddr    func(port int) string
+	ExitDial          func(relay string, logw io.Writer) exit.DialFunc
+	FetchExitNodes    func(ctx context.Context, relay string) ([]exitNodeInfo, error)
+	NewExitServer     func(cfg exit.MixedConfig) (*exit.MixedServer, error)
 }
 
 // currentUpSeams and applyUpSeams are the single place the package's tests
@@ -117,13 +136,17 @@ func currentUpSeams() upSeams {
 		OpenBrowser:       upOpenBrowser,
 		IsHeadless:        upIsHeadless,
 		DefaultPort:       upDefaultPort,
+		ExitListenAddr:    upExitListenAddr,
+		ExitDial:          upExitDial,
+		FetchExitNodes:    upFetchExitNodes,
+		NewExitServer:     upNewExitServer,
 	}
 }
 
-// applyUpSeams writes every field of s verbatim back to the package's 20
+// applyUpSeams writes every field of s verbatim back to the package's 24
 // `tunn up` test seams, unconditionally and without a zero-value fallback. It is
 // the counterpart to currentUpSeams: snapshot with currentUpSeams(), restore
-// with applyUpSeams(snapshot). Because all 20 fields are written, a
+// with applyUpSeams(snapshot). Because all 24 fields are written, a
 // partially-populated upSeams clears the seams it leaves zero, so callers that
 // mutate a single seam must build on currentUpSeams() rather than a bare
 // literal.
@@ -148,4 +171,8 @@ func applyUpSeams(s upSeams) {
 	upOpenBrowser = s.OpenBrowser
 	upIsHeadless = s.IsHeadless
 	upDefaultPort = s.DefaultPort
+	upExitListenAddr = s.ExitListenAddr
+	upExitDial = s.ExitDial
+	upFetchExitNodes = s.FetchExitNodes
+	upNewExitServer = s.NewExitServer
 }

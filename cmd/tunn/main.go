@@ -124,7 +124,7 @@ const (
 	usageDisconnect = "tunn disconnect"
 	usageNetcheck   = "tunn netcheck [--relay <host[:port]>] [--json]"
 	usagePing       = "tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>"
-	usageUp         = "tunn up [--port 22879] [--relay <host[:port]>] [-f|--foreground] [--no-open]"
+	usageUp         = "tunn up [--port 22879] [--exit-port 22880] [--relay <host[:port]>] [-f|--foreground] [--no-open]"
 	usageDown       = "tunn down"
 	usageVersion    = "tunn version"
 
@@ -132,7 +132,7 @@ const (
 	usageRefreshSSHConfig = "tunn _refresh-ssh-config [--relay <host[:port]>]"
 	usageSSH443           = "tunn _ssh443 [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
-	usageUpInternal       = "tunn _up [--port 22879] [--relay <host[:port]>] [--log <path>]"
+	usageUpInternal       = "tunn _up [--port 22879] [--exit-port 22880] [--relay <host[:port]>] [--log <path>]"
 	usageDaemonInternal   = "tunn _daemon [--relay <host[:port]>] [--peer-relay=false] [--shell '<cmd>']"
 )
 

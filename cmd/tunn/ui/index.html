@@ -150,6 +150,68 @@
       </div>
     </section>
 
+    <!-- Exit Node Card -->
+    <section class="card card-hero" aria-labelledby="exit-heading">
+      <div class="hero-head">
+        <div class="hero-title-group">
+          <div class="title-row">
+            <h2 id="exit-heading">Exit Proxy</h2>
+            <span class="code-pill">SOCKS5 / HTTP</span>
+          </div>
+          <p class="hint">
+            Route outbound traffic through a relay-capable node in your room (local routing only).
+          </p>
+        </div>
+        <div class="switch-wrap">
+          <button id="exit-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="exit-heading" disabled>
+            <span class="switch-track">
+              <span class="switch-thumb"></span>
+            </span>
+            <span class="switch-label" id="exit-toggle-label">OFF</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <dl class="kv kv-hero" id="exit-kv">
+        <dt>Exit node</dt>
+        <dd>
+          <div class="exit-select-row">
+            <select id="exit-node-select" class="select-input" aria-label="Exit node" disabled>
+              <option value="">No relay-capable nodes in this room</option>
+            </select>
+          </div>
+        </dd>
+
+        <dt>Status</dt>
+        <dd>
+          <div class="exit-status-row">
+            <span class="pill pill-muted" id="exit-status-pill">idle</span>
+            <span class="exit-status-detail" id="exit-status-detail"></span>
+          </div>
+        </dd>
+
+        <dt>SOCKS5</dt>
+        <dd>
+          <div class="copy-row">
+            <span class="mono-trunc" id="kv-exit-socks5">socks5h://127.0.0.1:22880</span>
+            <button class="btn-copy" id="copy-exit-socks5" type="button" data-copy-value="socks5h://127.0.0.1:22880">Copy</button>
+          </div>
+        </dd>
+
+        <dt>HTTP</dt>
+        <dd>
+          <div class="copy-row">
+            <span class="mono-trunc" id="kv-exit-http">http://127.0.0.1:22880</span>
+            <button class="btn-copy" id="copy-exit-http" type="button" data-copy-value="http://127.0.0.1:22880">Copy</button>
+          </div>
+        </dd>
+      </dl>
+
+      <div id="exit-error" class="alert alert-err" role="alert" hidden></div>
+    </section>
+
     <!-- Status Row: Device + Node Daemon -->
     <div class="status-row">
       <section class="card" aria-labelledby="device-heading">

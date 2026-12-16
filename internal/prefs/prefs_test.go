@@ -192,3 +192,51 @@ func TestWebPrefsSaveLoadRoundTrip(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
+
+func TestExitPortDefaultAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	def := Default()
+	if def.ExitPort != 0 {
+		t.Fatalf("Default().ExitPort = %d, want 0", def.ExitPort)
+	}
+	if got := def.EffectiveExitPort(); got != 22880 {
+		t.Fatalf("Default().EffectiveExitPort() = %d, want 22880", got)
+	}
+
+	// Legacy prefs.json without exit_port loads as 0 and resolves to 22880.
+	dir := t.TempDir()
+	if err := os.WriteFile(Path(dir), []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if got.ExitPort != 0 || got.EffectiveExitPort() != 22880 {
+		t.Fatalf("Load legacy: ExitPort=%d EffectiveExitPort=%d, want 0/22880", got.ExitPort, got.EffectiveExitPort())
+	}
+
+	// Save/Load round-trips a custom ExitPort.
+	want := Prefs{
+		SSHConfig:  true,
+		Skill:      true,
+		AutoUpdate: true,
+		ExitPort:   23456,
+	}
+	if want.EffectiveExitPort() != 23456 {
+		t.Fatalf("EffectiveExitPort() = %d, want 23456", want.EffectiveExitPort())
+	}
+	if err := Save(dir, want); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if got.EffectiveExitPort() != 23456 {
+		t.Fatalf("loaded EffectiveExitPort() = %d, want 23456", got.EffectiveExitPort())
+	}
+}
