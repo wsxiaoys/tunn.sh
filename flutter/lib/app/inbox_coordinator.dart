@@ -204,36 +204,39 @@ class InboxCoordinator extends ChangeNotifier {
   }
 
   Future<void> _load(String roomId, InboxRepository repo) async {
-    await _saveQueue.catchError((Object _) {});
-    if (_disposed) return;
-    final roomBeforeLoad = _roomController.room;
-    if (roomBeforeLoad == null || roomBeforeLoad.room != roomId) {
+    try {
+      await _saveQueue.catchError((Object _) {});
+      if (_disposed) return;
+      final roomBeforeLoad = _roomController.room;
+      if (roomBeforeLoad == null || roomBeforeLoad.room != roomId) {
+        return;
+      }
+      final loaded = await repo.load(roomId);
+      if (_disposed) return;
+      final currentRoom = _roomController.room;
+      if (currentRoom == null || currentRoom.room != roomId) {
+        return;
+      }
+      final mergedById = <String, InboxEntry>{
+        for (final entry in loaded) entry.id: entry,
+        for (final entry in _entries) entry.id: entry,
+      };
+      _completeHydration(
+        roomId: roomId,
+        room: currentRoom,
+        base: mergedById.values.toList(),
+        baseline: loaded,
+        alwaysNotify: true,
+        saveRepo: repo,
+      );
+    } catch (_) {
+      // Best-effort load; leaving _loadedForRoom unset allows the next sync()
+      // to retry instead of permanently wedging _loadingForRoom.
+    } finally {
       if (_loadingForRoom == roomId) {
         _loadingForRoom = null;
       }
-      return;
     }
-    final loaded = await repo.load(roomId);
-    if (_disposed) return;
-    final currentRoom = _roomController.room;
-    if (currentRoom == null || currentRoom.room != roomId) {
-      if (_loadingForRoom == roomId) {
-        _loadingForRoom = null;
-      }
-      return;
-    }
-    final mergedById = <String, InboxEntry>{
-      for (final entry in loaded) entry.id: entry,
-      for (final entry in _entries) entry.id: entry,
-    };
-    _completeHydration(
-      roomId: roomId,
-      room: currentRoom,
-      base: mergedById.values.toList(),
-      baseline: loaded,
-      alwaysNotify: true,
-      saveRepo: repo,
-    );
   }
 
   void _completeHydration({

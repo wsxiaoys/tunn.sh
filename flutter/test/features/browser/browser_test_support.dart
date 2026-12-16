@@ -84,6 +84,11 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   /// bar's counter; it defaults to "no matches".
   BrowserFindResult findResult = BrowserFindResult.none;
 
+  /// Optional async handler for `findInPage` calls in tests (e.g. to reorder
+  /// overlapping completions).
+  Future<BrowserFindResult> Function(String query, {required bool forward})?
+  onFindInPage;
+
   int findClears = 0;
 
   /// Each `setPageZoom` call, in order.
@@ -133,6 +138,10 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   @override
   Future<BrowserFindResult> findInPage(String query, {bool forward = true}) async {
     finds.add((query, forward));
+    final handler = onFindInPage;
+    if (handler != null) {
+      return handler(query, forward: forward);
+    }
     return findResult;
   }
 

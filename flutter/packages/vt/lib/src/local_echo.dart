@@ -820,6 +820,11 @@ class LocalEchoEngine {
     return true;
   }
 
+  /// Upper bound on CSI `D` (`CUB`) repeat counts accepted by
+  /// [_tokenizeEchoOutput]; larger values fall back to grid reconciliation
+  /// rather than allocating an unbounded list of backspace tokens.
+  static const int _maxCubRepeatCount = 256;
+
   /// Parses [output] into echo tokens, returning `null` if any unexpected
   /// control character or escape sequence is encountered.
   static List<_EchoToken>? _tokenizeEchoOutput(String output) {
@@ -886,7 +891,7 @@ class LocalEchoEngine {
         if (finalByte == 0x44) {
           // CUB (`D` or `<n>D`): cursor backward.
           final n = params.isEmpty ? 1 : int.tryParse(params);
-          if (n == null || n <= 0) return null;
+          if (n == null || n <= 0 || n > _maxCubRepeatCount) return null;
           for (var c = 0; c < n; c++) {
             tokens.add(const _EchoToken.bs());
           }

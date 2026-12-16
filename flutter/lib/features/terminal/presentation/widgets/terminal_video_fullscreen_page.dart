@@ -54,6 +54,17 @@ class _TerminalVideoFullscreenPageState
   }
 
   @override
+  void didUpdateWidget(covariant TerminalVideoFullscreenPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerUpdated);
+      widget.controller.addListener(_onControllerUpdated);
+      _seekGeneration++;
+      _scrubbing = false;
+    }
+  }
+
+  @override
   void dispose() {
     widget.controller.removeListener(_onControllerUpdated);
     _exitImmersiveMode();

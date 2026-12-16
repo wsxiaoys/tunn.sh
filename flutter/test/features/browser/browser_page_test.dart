@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1651,6 +1653,119 @@ void main() {
         identical(tester.widget<Scaffold>(find.byType(Scaffold)), scaffoldBefore),
         isTrue,
       );
+    },
+  );
+
+  testWidgets(
+    'didUpdateWidget rebinds workspace and roomController listeners',
+    (tester) async {
+      final workspaceA = workspace();
+      final workspaceB = workspace();
+      await workspaceA.ensureProxy();
+      await workspaceB.ensureProxy();
+      workspaceA.newTab(url: 'http://alpha.tunn:3000');
+      workspaceB.newTab(url: 'http://beta.tunn:8080');
+
+      final roomA = await room(const [RoomNode(name: 'alpha', online: true)]);
+      addTearDown(roomA.dispose);
+      final roomB = await room(const [RoomNode(name: 'beta', online: true)]);
+      addTearDown(roomB.dispose);
+
+      await tester.pumpWidget(wrap(workspaceA, roomA));
+      await tester.pumpAndSettle();
+      expect(addressText(tester), 'alpha.tunn:3000');
+      expect(workspaceA.nodes.map((n) => n.name), ['alpha']);
+
+      // Swap both workspace and roomController on the existing State.
+      await tester.pumpWidget(wrap(workspaceB, roomB));
+      await tester.pumpAndSettle();
+      expect(addressText(tester), 'beta.tunn:8080');
+      expect(workspaceB.nodes.map((n) => n.name), ['beta']);
+
+      // Mutations on the old roomController/workspace must NOT update the page
+      // or workspaceB.
+      roomA.applyWatchedRoom(
+        const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [RoomNode(name: 'stale', online: true)],
+        ),
+      );
+      workspaceA.newTab(url: 'http://stale.tunn:9000');
+      await tester.pump();
+      expect(addressText(tester), 'beta.tunn:8080');
+      expect(workspaceB.nodes.map((n) => n.name), ['beta']);
+
+      // Mutations on the new roomController/workspace DO update the page.
+      roomB.applyWatchedRoom(
+        const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [RoomNode(name: 'gamma', online: true)],
+        ),
+      );
+      workspaceB.newTab(url: 'http://gamma.tunn:5173');
+      await tester.pump();
+      expect(addressText(tester), 'gamma.tunn:5173');
+      expect(workspaceB.nodes.map((n) => n.name), ['gamma']);
+    },
+  );
+
+  testWidgets(
+    'disposing BrowserPage while find bar is open clears find highlights on the tab',
+    (tester) async {
+      await pumpLoadedPage(tester);
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Find in page'));
+      await tester.pumpAndSettle();
+      expect(findBar, findsOneWidget);
+
+      final clearsBeforeDispose = factory.last.findClears;
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump();
+
+      expect(factory.last.findClears, clearsBeforeDispose + 1);
+    },
+  );
+
+  testWidgets(
+    'out-of-order findInPage completions are ignored by find generation guard',
+    (tester) async {
+      await pumpLoadedPage(tester);
+
+      final firstQuery = Completer<BrowserFindResult>();
+      final secondQuery = Completer<BrowserFindResult>();
+      factory.last.onFindInPage = (query, {required forward}) {
+        if (query == 'a') return firstQuery.future;
+        return secondQuery.future;
+      };
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Find in page'));
+      await tester.pumpAndSettle();
+
+      final field = find.byKey(const ValueKey('find-in-page-field'));
+      await tester.enterText(field, 'a');
+      await tester.pump();
+      await tester.enterText(field, 'ab');
+      await tester.pump();
+
+      // Newer query completes first with 1/2.
+      secondQuery.complete(
+        const BrowserFindResult(activeMatch: 1, totalMatches: 2),
+      );
+      await tester.pump();
+      expect(findCounter(tester), '1/2');
+
+      // Stale earlier query completes later with 4/9 -> must be ignored.
+      firstQuery.complete(
+        const BrowserFindResult(activeMatch: 4, totalMatches: 9),
+      );
+      await tester.pump();
+      expect(findCounter(tester), '1/2');
     },
   );
 }

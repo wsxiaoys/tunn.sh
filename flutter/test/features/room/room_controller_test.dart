@@ -854,6 +854,170 @@ void main() {
       },
     );
   });
+
+  group('in-flight fetchRoom race guards', () {
+    test(
+      'refreshSilently racing with disconnect does not overwrite needsSetup or persist paired',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: _cachedRoom);
+        final controller = build(repository, client);
+        addTearDown(controller.dispose);
+        await controller.init();
+        expect(controller.status, RoomStatus.ready);
+
+        final gate = Completer<void>();
+        client
+          ..info = _freshRoom
+          ..gate = gate;
+
+        final refreshDone = controller.refreshSilently();
+        await pumpEventQueue();
+        expect(client.fetchCount, 2);
+
+        await controller.disconnect();
+        expect(controller.status, RoomStatus.needsSetup);
+        expect(controller.room, isNull);
+        expect(await repository.loadPaired(), isFalse);
+        expect(repository.cachedRoom, isNull);
+
+        gate.complete();
+        await refreshDone;
+
+        expect(controller.status, RoomStatus.needsSetup);
+        expect(controller.room, isNull);
+        expect(await repository.loadPaired(), isFalse);
+        expect(repository.cachedRoom, isNull);
+      },
+    );
+
+    test(
+      'refreshSilently racing with regenerateIdentity does not pull user out of onboarding',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: _cachedRoom);
+        final controller = build(repository, client);
+        addTearDown(controller.dispose);
+        await controller.init();
+        expect(repository.createCount, 1);
+
+        final gate = Completer<void>();
+        client
+          ..info = _freshRoom
+          ..gate = gate;
+
+        final refreshDone = controller.refreshSilently();
+        await pumpEventQueue();
+
+        await controller.regenerateIdentity();
+        expect(controller.status, RoomStatus.needsSetup);
+        expect(repository.createCount, 2);
+        expect(await repository.loadPaired(), isFalse);
+
+        gate.complete();
+        await refreshDone;
+
+        expect(controller.status, RoomStatus.needsSetup);
+        expect(controller.room, isNull);
+        expect(await repository.loadPaired(), isFalse);
+        expect(repository.cachedRoom, isNull);
+      },
+    );
+
+    test(
+      'refreshSilently racing with dispose does not throw or notify',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: _cachedRoom);
+        final controller = build(repository, client);
+        await controller.init();
+
+        final gate = Completer<void>();
+        client
+          ..info = _freshRoom
+          ..gate = gate;
+
+        final refreshDone = controller.refreshSilently();
+        await pumpEventQueue();
+
+        controller.dispose();
+        gate.complete();
+        await refreshDone;
+
+        // Cached room was not updated by the stale post-dispose completion.
+        expect(repository.cachedRoom, _cachedRoom);
+      },
+    );
+
+    test(
+      'refresh (_runRefresh) racing with disconnect, regenerateIdentity, and dispose drops stale completions',
+      () async {
+        // Case 1: _runRefresh racing with disconnect.
+        final repo1 = InMemoryRoomRepository(paired: true);
+        final client1 = FakeRoomClient(info: _cachedRoom);
+        final ctrl1 = build(repo1, client1);
+        addTearDown(ctrl1.dispose);
+        await ctrl1.init();
+
+        final gate1 = Completer<void>();
+        client1
+          ..info = _freshRoom
+          ..gate = gate1;
+        final refresh1 = ctrl1.refresh();
+        await pumpEventQueue();
+        expect(ctrl1.status, RoomStatus.connecting);
+
+        await ctrl1.disconnect();
+        gate1.complete();
+        await refresh1;
+
+        expect(ctrl1.status, RoomStatus.needsSetup);
+        expect(ctrl1.room, isNull);
+        expect(await repo1.loadPaired(), isFalse);
+        expect(repo1.cachedRoom, isNull);
+
+        // Case 2: _runRefresh racing with regenerateIdentity (even on error).
+        final repo2 = InMemoryRoomRepository(paired: true);
+        final client2 = FakeRoomClient(info: _cachedRoom);
+        final ctrl2 = build(repo2, client2);
+        addTearDown(ctrl2.dispose);
+        await ctrl2.init();
+
+        final gate2 = Completer<void>();
+        client2
+          ..error = const AppFailure('relay unreachable')
+          ..gate = gate2;
+        final refresh2 = ctrl2.refresh();
+        await pumpEventQueue();
+
+        await ctrl2.regenerateIdentity();
+        gate2.complete();
+        await refresh2;
+
+        expect(ctrl2.status, RoomStatus.needsSetup);
+        expect(ctrl2.errorMessage, isNull);
+        expect(await repo2.loadPaired(), isFalse);
+
+        // Case 3: _runRefresh racing with dispose.
+        final repo3 = InMemoryRoomRepository(paired: true);
+        final client3 = FakeRoomClient(info: _cachedRoom);
+        final ctrl3 = build(repo3, client3);
+        await ctrl3.init();
+
+        final gate3 = Completer<void>();
+        client3
+          ..info = _freshRoom
+          ..gate = gate3;
+        final refresh3 = ctrl3.refresh();
+        await pumpEventQueue();
+
+        ctrl3.dispose();
+        gate3.complete();
+        await refresh3;
+        expect(repo3.cachedRoom, _cachedRoom);
+      },
+    );
+  });
 }
 
 const _cachedRoom = RoomInfo(

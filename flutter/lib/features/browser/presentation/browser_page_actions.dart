@@ -138,6 +138,7 @@ extension _BrowserPageActions on _BrowserPageState {
     if (tab == null) {
       return;
     }
+    _findGeneration += 1;
     _updateState(() {
       _findVisible = true;
       _findTab = tab;
@@ -150,13 +151,26 @@ extension _BrowserPageActions on _BrowserPageState {
 
   /// Runs the find bar's current query, stepping to the next or previous match.
   Future<void> _runFind({bool forward = true}) async {
+    final generation = ++_findGeneration;
     final query = _findController.text;
     if (query.isEmpty) {
       await widget.workspace.clearFindInPage();
+      if (!mounted ||
+          !_findVisible ||
+          generation != _findGeneration ||
+          _findTab != widget.workspace.activeTab) {
+        return;
+      }
       _updateState(() => _findResult = BrowserFindResult.none);
       return;
     }
     final result = await widget.workspace.findInPage(query, forward: forward);
+    if (!mounted ||
+        !_findVisible ||
+        generation != _findGeneration ||
+        _findTab != widget.workspace.activeTab) {
+      return;
+    }
     _updateState(() => _findResult = result);
   }
 
@@ -166,6 +180,7 @@ extension _BrowserPageActions on _BrowserPageState {
     if (!_findVisible) {
       return;
     }
+    _findGeneration += 1;
     final tab = _findTab;
     _findTab = null;
     _findResult = BrowserFindResult.none;

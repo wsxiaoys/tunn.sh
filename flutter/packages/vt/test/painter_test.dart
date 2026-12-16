@@ -1423,5 +1423,93 @@ void main() {
         expectedFlippedBg.toARGB32(),
       );
     });
+
+    test('bounds contrast and line-flip caches under 24-bit truecolor churn', () {
+      final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+      addTearDown(painter.dispose);
+
+      final recorder = PictureRecorder();
+      final canvas = RecordingCanvas(Canvas(recorder));
+      try {
+        // Paint more than maxColorCacheEntries unique (fg, bg) pairs with own
+        // background and unique box-drawing foreground colors.
+        const total = TerminalPainter.maxColorCacheEntries + 128;
+        for (var i = 0; i < total; i++) {
+          final color = Color(0xFF000000 | (i + 1));
+          painter.paintCell(
+            canvas,
+            Offset.zero,
+            text: 'A',
+            width: CellWidth.narrow,
+            foreground: color,
+            background: const Color(0xFF202020),
+          );
+          painter.paintCell(
+            canvas,
+            Offset.zero,
+            text: '─',
+            width: CellWidth.narrow,
+            foreground: color,
+          );
+        }
+      } finally {
+        recorder.endRecording().dispose();
+      }
+
+      expect(
+        painter.contrastCacheLength,
+        lessThanOrEqualTo(TerminalPainter.maxColorCacheEntries),
+      );
+      expect(
+        painter.lineFlipCacheLength,
+        lessThanOrEqualTo(TerminalPainter.maxColorCacheEntries),
+      );
+      expect(painter.contrastCacheLength, greaterThan(0));
+      expect(painter.lineFlipCacheLength, greaterThan(0));
+    });
+
+    test('paragraph cache distinguishes cells by value-typed record keys', () {
+      final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+      addTearDown(painter.dispose);
+
+      final recorder = PictureRecorder();
+      final canvas = RecordingCanvas(Canvas(recorder));
+      try {
+        painter.paintCellForeground(
+          canvas,
+          Offset.zero,
+          text: 'A',
+          width: CellWidth.narrow,
+          foreground: const Color(0xFFFF0000),
+        );
+        painter.paintCellForeground(
+          canvas,
+          Offset.zero,
+          text: 'A',
+          width: CellWidth.narrow,
+          foreground: const Color(0xFFFF0000),
+        );
+        expect(painter.paragraphCacheLength, 1);
+
+        painter.paintCellForeground(
+          canvas,
+          Offset.zero,
+          text: 'A',
+          width: CellWidth.narrow,
+          foreground: const Color(0xFF00FF00),
+        );
+        painter.paintCellForeground(
+          canvas,
+          Offset.zero,
+          text: 'A',
+          width: CellWidth.narrow,
+          foreground: const Color(0xFFFF0000),
+          attributes: const VtCellAttributes(bold: true),
+        );
+        expect(painter.paragraphCacheLength, 3);
+      } finally {
+        recorder.endRecording().dispose();
+      }
+    });
   });
 }

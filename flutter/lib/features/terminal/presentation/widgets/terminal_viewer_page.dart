@@ -121,6 +121,21 @@ class _TerminalFileViewerPageState extends State<TerminalFileViewerPage> {
   }
 
   @override
+  void didUpdateWidget(covariant TerminalFileViewerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session != widget.session) {
+      oldWidget.session.removeListener(_onSessionChanged);
+      _sftp = widget.session.filesCache.peekSftp;
+      _home = widget.session.filesCache.peekHome;
+      _fatalError = null;
+      _wasConnected = widget.session.isConnected;
+      _wasLinkReconnecting = widget.session.linkReconnecting;
+      widget.session.addListener(_onSessionChanged);
+      unawaited(_init());
+    }
+  }
+
+  @override
   void dispose() {
     widget.session.removeListener(_onSessionChanged);
     super.dispose();
@@ -465,6 +480,20 @@ class _TerminalDiffViewerPageState extends State<TerminalDiffViewerPage> {
     widget.session.addListener(_onSessionChanged);
     unawaited(_resolveHome());
     unawaited(_loadDiff(silent: _diffText != null));
+  }
+
+  @override
+  void didUpdateWidget(covariant TerminalDiffViewerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session != widget.session) {
+      oldWidget.session.removeListener(_onSessionChanged);
+      _home = widget.session.filesCache.peekHome;
+      _wasConnected = widget.session.isConnected;
+      _wasLinkReconnecting = widget.session.linkReconnecting;
+      widget.session.addListener(_onSessionChanged);
+      unawaited(_resolveHome());
+      unawaited(_loadDiff(silent: _diffText != null));
+    }
   }
 
   @override

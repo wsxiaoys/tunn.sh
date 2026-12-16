@@ -47,6 +47,24 @@ class _DelayedInboxRepository implements InboxRepository {
   }
 }
 
+class _FlakyInboxRepository implements InboxRepository {
+  int loadCalls = 0;
+  bool shouldThrow = true;
+  List<InboxEntry> entriesToReturn = const <InboxEntry>[];
+
+  @override
+  Future<List<InboxEntry>> load(String roomId) async {
+    loadCalls += 1;
+    if (shouldThrow) {
+      throw StateError('transient storage error');
+    }
+    return entriesToReturn;
+  }
+
+  @override
+  Future<void> save(String roomId, List<InboxEntry> entries) async {}
+}
+
 class _GatedPushService extends FakePushService {
   _GatedPushService({super.deliveredAlerts});
 
@@ -1389,6 +1407,37 @@ void main() {
       expect(pushService.drainDeliveredAlertsCalls, drainsBefore + 1);
       expect(coordinator.entries, hasLength(1));
       expect(coordinator.entries.single.snippet, snippet);
+    });
+
+    test('sync retries load after repository.load throws instead of wedging', () async {
+      final flakyRepo = _FlakyInboxRepository()
+        ..entriesToReturn = [
+          _entry(
+            tab: 'tab-persisted',
+            state: AgentState.done,
+            title: 'Recovered load',
+          ),
+        ];
+      final h = await createInboxHarness(
+        room: _room(
+          agents: [_agent(tab: 'tab-live', title: 'Live done')],
+        ),
+        repository: flakyRepo,
+      );
+      final coordinator = h.coordinator;
+
+      // First sync throws inside repo.load; _loadingForRoom must be cleared.
+      coordinator.sync();
+      await pumpEventQueue();
+      expect(flakyRepo.loadCalls, 1);
+      expect(coordinator.entries, isEmpty);
+
+      // Next sync retries and hydrates cleanly.
+      flakyRepo.shouldThrow = false;
+      coordinator.sync();
+      await pumpEventQueue();
+      expect(flakyRepo.loadCalls, 2);
+      expect(coordinator.entries, hasLength(2));
     });
   });
 }
