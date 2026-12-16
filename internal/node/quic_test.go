@@ -35,6 +35,9 @@ func TestQUICConfigWindows(t *testing.T) {
 	if c.MaxConnectionReceiveWindow != netwin.QUICConnWindowMax {
 		t.Errorf("MaxConnectionReceiveWindow = %d, want %d", c.MaxConnectionReceiveWindow, netwin.QUICConnWindowMax)
 	}
+	if !c.EnableDatagrams {
+		t.Error("EnableDatagrams = false, want true")
+	}
 	// The bare config must leave the incoming-stream caps at quic-go's default
 	// (0) so a dialer does not impose them on the node.
 	if c.MaxIncomingStreams != 0 || c.MaxIncomingUniStreams != 0 {
@@ -51,6 +54,9 @@ func TestQUICListenerConfigCaps(t *testing.T) {
 	l := quicListenerConfig()
 	if l.MaxIncomingStreams != netwin.QUICMaxIncomingStreams {
 		t.Errorf("listener MaxIncomingStreams = %d, want %d", l.MaxIncomingStreams, netwin.QUICMaxIncomingStreams)
+	}
+	if !l.EnableDatagrams {
+		t.Error("listener EnableDatagrams = false, want true")
 	}
 	if l.MaxIncomingUniStreams != netwin.QUICMaxIncomingUniStreams {
 		t.Errorf("listener MaxIncomingUniStreams = %d, want %d", l.MaxIncomingUniStreams, netwin.QUICMaxIncomingUniStreams)

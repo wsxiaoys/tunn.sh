@@ -44,12 +44,13 @@ const (
 	// and probes upward to the true path MTU once the handshake completes.
 	QUICInitialPacketSize uint16 = 1200
 
-	// QUICMaxIncomingStreams caps the streams a peer may open before the
-	// preface times out: each direct or peer-relay connection carries exactly
-	// one bidirectional stream, so a small cap denies an idle-stream flood.
+	// QUICMaxIncomingStreams caps the concurrent bidirectional streams a peer
+	// may open on a node's QUIC listener: 513 accommodates an exit connection's
+	// Stream 0 control/auth stream plus up to 512 outbound TCP streams (while
+	// DirectALPN3 connections still enforce at most 1 stream in handleQUIC).
 	// Incoming unidirectional streams are unused and disabled (a negative
 	// value means none).
-	QUICMaxIncomingStreams    = 4
+	QUICMaxIncomingStreams    = 513
 	QUICMaxIncomingUniStreams = -1
 
 	// SessionStreamWindow is the yamux stream window for the node<->edge

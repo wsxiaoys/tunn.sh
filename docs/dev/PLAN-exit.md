@@ -69,7 +69,7 @@ Preserves `docs/security-model.md` (inner cryptographic auth + immediate revocat
 2. Node validates/consumes the punch token, keeps `unauthSlot` held (bounded by `prefaceTimeout`), and checks `--exit`:
    - If `--exit=false`: Node writes `[ver=1 (1B)][status=ErrExitDisabled (1B)]` and closes cleanly.
    - Otherwise: Node writes `[ver=1 (1B)][status=OK (1B)][nonce (32B)]`.
-3. Caller signs `"tunn-exit/1" || nodeHostPub || nonce` via its `SignerSource` and sends a bounded list of proofs (up to 16 `[pubKeyLen (2B)][pubKey][sigLen (2B)][sig]` entries for multi-key `ssh-agent` / `~/.ssh/` setups, avoiding burning one-time punch tokens on non-matching keys).
+3. Caller signs `"tunn-exit/1" || nodeHostPub || nonce` via its `SignerSource` and sends a count-prefixed bounded list of proofs: `[count (1B)]` (1..16) followed by `count` `[pubKeyLen (2B)][pubKey][sigLen (2B)][sig]` entries for multi-key `ssh-agent` / `~/.ssh/` setups, avoiding burning one-time punch tokens on non-matching keys.
 4. Node checks each `pubKey` against `s.keys` and validates `sig` (supporting all SSH key types); on the first match it registers `(fingerprint → *quic.Conn)` **under the same `s.mu` lock re-checking `s.fps[fp]`** (eliminating `setKeys` revocation TOCTOU, matching `sshd.go:trackConn`):
    - On failure: replies `[status=ErrAuth (1B)]` and closes (releasing `unauthSlot`).
    - On success: releases `unauthSlot`, replies `[status=OK (1B)]`, and starts accepting outbound streams + datagrams.

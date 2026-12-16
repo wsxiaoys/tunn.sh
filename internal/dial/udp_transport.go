@@ -336,6 +336,32 @@ func (u *udpTransport) retireUDPBundle(qconn *quic.Conn, tr, relayTr *quic.Trans
 	return ru
 }
 
+// retireActiveUDPBundle atomically detaches the active UDP bundle from u and
+// retires it tied to qconn's lifetime. Used by DialExitQUIC to transfer
+// transport ownership to the returned *ExitConn.
+func (u *udpTransport) retireActiveUDPBundle(qconn *quic.Conn) *retiredUDP {
+	u.udpMu.Lock()
+	closed := u.udpClosed
+	cancel := u.udpCancel
+	tr := u.tr
+	relayTr := u.relayTr
+	genevePC := u.genevePC
+	pc := u.pc
+	u.udpClosed = nil
+	u.udpCancel = nil
+	u.udpCtx = nil
+	u.tr = nil
+	u.relayTr = nil
+	u.genevePC = nil
+	u.geneveBinder = nil
+	u.pc = nil
+	u.stunPC = nil
+	u.stunCh = nil
+	u.srflxAlt = nil
+	u.udpMu.Unlock()
+	return u.retireUDPBundle(qconn, tr, relayTr, genevePC, pc, closed, cancel)
+}
+
 func (u *udpTransport) removeRetired(ru *retiredUDP) bool {
 	u.udpMu.Lock()
 	defer u.udpMu.Unlock()

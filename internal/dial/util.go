@@ -114,6 +114,21 @@ func (r *runner) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 	return pinTLSDirectCached(hostPub, token, flags, r.ticketCacheFor(hostPub))
 }
 
+// pinTLSExit builds the QUIC client TLS config for a DirectALPNExit
+// ("tunn-exit/1") dial. It pins the node's host key, carries the one-time
+// punch token in EncodeDirectSNI(token, 0), and disables TLS session tickets
+// so exit never uses 0-RTT or DirectALPN3 ticket resumption.
+func pinTLSExit(hostPub ed25519.PublicKey, token string) *tls.Config {
+	c := pinTLS(hostPub)
+	c.NextProtos = []string{proto.DirectALPNExit}
+	c.SessionTicketsDisabled = true
+	c.ClientSessionCache = nil
+	if sni := proto.EncodeDirectSNI(token, 0); sni != "" {
+		c.ServerName = sni
+	}
+	return c
+}
+
 // pinTLSTicket builds the QUIC client TLS config for a WARM (ticket-only) direct
 // dial: it pins the node's host key like pinTLSDirect, but carries no punch
 // token — the ServerName encodes only the hello flags (EncodeDirectTicketSNI).

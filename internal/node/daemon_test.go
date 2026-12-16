@@ -36,6 +36,14 @@ func TestDaemonArgs(t *testing.T) {
 	if !slices.Equal(gotNoRelay, wantNoRelay) {
 		t.Fatalf("daemonArgs with peer-relay=false = %v, want %v", gotNoRelay, wantNoRelay)
 	}
+	gotNoExit := daemonArgs(Config{Server: "tunn.sh", NoExit: true}, "/cache/tunn")
+	wantNoExit := []string{"/cache/tunn", "_daemon", "--relay", "tunn.sh", "--exit=false"}
+	if !slices.Equal(gotNoExit, wantNoExit) {
+		t.Fatalf("daemonArgs with exit=false = %v, want %v", gotNoExit, wantNoExit)
+	}
+	if got := persistCommand(Config{Server: "tunn.sh", NoExit: true}, "/cache/tunn"); !strings.Contains(got, "--exit=false") {
+		t.Fatalf("persistCommand with NoExit = %q, want --exit=false", got)
+	}
 }
 
 // daemonHarness swaps the OS / service-manager seams for recording fakes so the
