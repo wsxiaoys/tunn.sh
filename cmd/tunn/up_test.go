@@ -434,6 +434,8 @@ func startTestUpServer(t *testing.T, foreground bool, onShutdown ...func()) (add
 		<-ctx.Done()
 		return ctx.Err()
 	}
+	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) { return nil, nil }
 
 	var shutdownFn func()
 	if len(onShutdown) > 0 {

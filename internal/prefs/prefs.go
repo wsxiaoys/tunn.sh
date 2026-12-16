@@ -76,6 +76,9 @@ func NormalizeRewrite(rules map[string]bool) map[string]bool {
 	return out
 }
 
+// DefaultExitPort is the default loopback port for the local Mixed exit proxy.
+const DefaultExitPort = 22880
+
 // Prefs records what tunn.sh is allowed to manage on this machine and
 // persistent connection preferences.
 type Prefs struct {
@@ -83,7 +86,16 @@ type Prefs struct {
 	Skill      bool     `json:"skill"`
 	AutoUpdate bool     `json:"auto_update"`
 	SSH443     bool     `json:"ssh_443,omitempty"`
+	ExitPort   int      `json:"exit_port,omitempty"`
 	Web        WebPrefs `json:"web,omitzero"`
+}
+
+// EffectiveExitPort returns p.ExitPort when configured (> 0), or DefaultExitPort (22880).
+func (p Prefs) EffectiveExitPort() int {
+	if p.ExitPort <= 0 {
+		return DefaultExitPort
+	}
+	return p.ExitPort
 }
 
 // Default returns the default preferences (setup items enabled, SSH443 false).

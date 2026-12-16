@@ -35,6 +35,17 @@
   const rewriteAddBtn = $("rewrite-add-btn");
   const rewriteErrorEl = $("rewrite-error");
 
+  const exitToggle = $("exit-toggle");
+  const exitToggleLabel = $("exit-toggle-label");
+  const exitNodeSelect = $("exit-node-select");
+  const exitStatusPill = $("exit-status-pill");
+  const exitStatusDetail = $("exit-status-detail");
+  const kvExitSocks5 = $("kv-exit-socks5");
+  const copyExitSocks5Btn = $("copy-exit-socks5");
+  const kvExitHttp = $("kv-exit-http");
+  const copyExitHttpBtn = $("copy-exit-http");
+  const exitErrorEl = $("exit-error");
+
   const stDevBadge = $("st-dev-badge");
   const stDevWeb = $("st-dev-web");
   const stDevMode = $("st-dev-mode");
@@ -70,6 +81,11 @@
 
   let webEnabled = false;
   let busy = false;
+  let exitEnabled = false;
+  let exitBusy = false;
+  let exitActionError = "";
+  let exitSelectedDraft = "";
+  let lastExitNodesSignature = "";
   let rewriteBusy = false;
   let rewriteDefault = false;
   let lastRewriteSignature = "";
@@ -206,6 +222,148 @@
     }
     promptErrorEl.hidden = false;
     promptErrorEl.textContent = msg;
+  }
+
+  function setExitError(msg) {
+    if (!msg) {
+      exitErrorEl.hidden = true;
+      exitErrorEl.textContent = "";
+      return;
+    }
+    exitErrorEl.hidden = false;
+    exitErrorEl.textContent = msg;
+  }
+
+  function exitStatusVariant(status) {
+    switch (status) {
+      case "direct":
+      case "direct-wan":
+      case "peer-relay":
+        return "ok";
+      case "UDP blocked":
+        return "warn";
+      default:
+        return "muted";
+    }
+  }
+
+  function formatExitNodeOption(n) {
+    const parts = [];
+    parts.push(n.online ? "online" : "offline");
+    if (n.nat && n.nat.toLowerCase() === "symmetric") {
+      parts.push("symmetric NAT");
+    }
+    return `${n.name} (${parts.join(", ")})`;
+  }
+
+  function renderExitSection(ex) {
+    if (!ex || typeof ex !== "object") return;
+    exitEnabled = Boolean(ex.enabled);
+
+    const relayNodes = Array.isArray(ex.nodes)
+      ? ex.nodes.filter((n) => n && n.relay && n.name)
+      : [];
+
+    const nodesSig = JSON.stringify(relayNodes.map((n) => [n.name, Boolean(n.online), n.nat || ""]));
+    if (nodesSig !== lastExitNodesSignature) {
+      lastExitNodesSignature = nodesSig;
+      const prevVal = exitNodeSelect.value || exitSelectedDraft;
+      exitNodeSelect.textContent = "";
+      if (relayNodes.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No relay-capable nodes in this room";
+        exitNodeSelect.appendChild(opt);
+      } else {
+        for (const n of relayNodes) {
+          const opt = document.createElement("option");
+          opt.value = n.name;
+          opt.textContent = formatExitNodeOption(n);
+          exitNodeSelect.appendChild(opt);
+        }
+        if (ex.selected_node && relayNodes.some((n) => n.name === ex.selected_node)) {
+          exitNodeSelect.value = ex.selected_node;
+        } else if (prevVal && relayNodes.some((n) => n.name === prevVal)) {
+          exitNodeSelect.value = prevVal;
+        } else {
+          exitNodeSelect.value = relayNodes[0].name;
+        }
+        exitSelectedDraft = exitNodeSelect.value;
+      }
+    } else if (ex.selected_node && relayNodes.some((n) => n.name === ex.selected_node) && !exitBusy) {
+      exitNodeSelect.value = ex.selected_node;
+      exitSelectedDraft = ex.selected_node;
+    }
+
+    const hasNodes = relayNodes.length > 0;
+    exitNodeSelect.disabled = exitBusy || !hasNodes;
+    exitToggle.disabled = exitBusy || (!exitEnabled && !hasNodes);
+    exitToggle.setAttribute("aria-checked", String(exitEnabled));
+    exitToggleLabel.textContent = exitEnabled ? "ON" : "OFF";
+
+    const st = ex.status || "idle";
+    setPill(exitStatusPill, st, exitStatusVariant(st));
+    const detailParts = [];
+    if (ex.selected_node) {
+      detailParts.push(ex.selected_node);
+    }
+    if (ex.last_error) {
+      detailParts.push(ex.last_error);
+    }
+    exitStatusDetail.textContent = detailParts.join(" · ");
+    exitStatusDetail.title = detailParts.join(" · ");
+
+    const socksURL = ex.socks5_url || "socks5h://127.0.0.1:22880";
+    const httpURL = ex.http_url || "http://127.0.0.1:22880";
+    setCopyField(kvExitSocks5, copyExitSocks5Btn, socksURL);
+    setCopyField(kvExitHttp, copyExitHttpBtn, httpURL);
+
+    if (ex.nodes_fetch_error) {
+      setExitError(`Room node discovery failed: ${ex.nodes_fetch_error}`);
+    } else if (exitActionError) {
+      setExitError(exitActionError);
+    } else if (!exitBusy) {
+      setExitError("");
+    }
+  }
+
+  async function fetchExit(forceRefresh = false) {
+    try {
+      const url = forceRefresh ? "/v1/exit?refresh=1" : "/v1/exit";
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const ex = await res.json();
+      renderExitSection(ex);
+    } catch {
+      // Ignore transient poll errors; status indicator covers disconnects.
+    }
+  }
+
+  async function postExit(payload) {
+    if (exitBusy) return;
+    exitBusy = true;
+    exitToggle.disabled = true;
+    exitNodeSelect.disabled = true;
+    exitActionError = "";
+    setExitError("");
+    try {
+      const res = await fetch("/v1/exit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      renderExitSection(body);
+    } catch (err) {
+      exitActionError = `Failed to update exit proxy: ${err.message}`;
+      setExitError(exitActionError);
+    } finally {
+      exitBusy = false;
+      await fetchStatus();
+    }
   }
 
   function isSafeTunnHTTPURL(raw) {
@@ -565,6 +723,9 @@
     setCopyField(kvPAC, copyPACBtn, dev.pac || "");
     renderPACState(dev);
     renderRewriteSection(dev);
+    if (dev.exit) {
+      renderExitSection(dev.exit);
+    }
 
     if (dev.rules) {
       rulesBox.hidden = false;
@@ -683,7 +844,25 @@
   }
 
   webToggle.addEventListener("click", toggleWeb);
-  refreshBtn.addEventListener("click", fetchStatus);
+  exitToggle.addEventListener("click", () => {
+    if (exitEnabled) {
+      postExit({ enabled: false });
+    } else {
+      const node = exitNodeSelect.value || exitSelectedDraft;
+      if (!node) return;
+      postExit({ enabled: true, node });
+    }
+  });
+  exitNodeSelect.addEventListener("change", () => {
+    exitSelectedDraft = exitNodeSelect.value;
+    if (exitEnabled && exitSelectedDraft) {
+      postExit({ enabled: true, node: exitSelectedDraft });
+    }
+  });
+  refreshBtn.addEventListener("click", () => {
+    fetchStatus();
+    fetchExit(true);
+  });
 
   rewriteDefaultToggle.addEventListener("click", () => {
     updateRewrite({ default: !rewriteDefault });
@@ -710,6 +889,8 @@
 
   wireCopyButton(copyListenBtn, () => copyListenBtn.dataset.copyValue);
   wireCopyButton(copyPACBtn, () => copyPACBtn.dataset.copyValue);
+  wireCopyButton(copyExitSocks5Btn, () => copyExitSocks5Btn.dataset.copyValue);
+  wireCopyButton(copyExitHttpBtn, () => copyExitHttpBtn.dataset.copyValue);
   wireCopyButton(copyDevUnitBtn, () => copyDevUnitBtn.dataset.copyValue);
   wireCopyButton(copyDevLogBtn, () => copyDevLogBtn.dataset.copyValue);
   wireCopyButton(copyNodeUnitBtn, () => copyNodeUnitBtn.dataset.copyValue);
@@ -731,6 +912,7 @@
 
   loadRewritePrompt();
   fetchStatus();
+  fetchExit(false);
   setInterval(fetchStatus, 3000);
   connectLogs();
 })();
