@@ -26,7 +26,9 @@ func (s *session) protoSource() muxer.ProtoSource {
 		return nil
 	}
 	if q.Unit != "" {
-		if m := muxer.Active(context.Background(), q); m != nil {
+		ctx, cancel := s.boundedCtx(stateTimeout)
+		defer cancel()
+		if m := muxer.Active(ctx, q); m != nil {
 			ps, _ := m.(muxer.ProtoSource)
 			return ps
 		}
@@ -57,7 +59,7 @@ const (
 // runProtoEnsure runs the provider's attach-time ensure step under a bounded
 // context off the serve(reqs) goroutine before handing off to runProto.
 func (s *session) runProtoEnsure(src muxer.ProtoSource) {
-	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+	ctx, cancel := s.boundedCtx(stateTimeout)
 	q := s.term().muxQuery(false)
 	if m := muxer.Active(ctx, q); m != nil {
 		_ = muxer.EnsureAttachUnit(ctx, m, q)

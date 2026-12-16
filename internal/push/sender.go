@@ -365,37 +365,40 @@ func (s *Sender) deliver(job sendJob) {
 // and TokenKindLiveUpdate), only that specific field is cleared so the device
 // push endpoint and opt-in remain intact.
 func (s *Sender) pruneIfUnchanged(ep Endpoint) {
-	cur, found, err := s.registry.GetPushEndpoint(ep.FP)
-	if err != nil || !found {
-		return
-	}
-	releaseClaim := func() {
+	var pruned bool
+	err := s.registry.UpdatePushEndpoint(ep.FP, func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error) {
+		pruned = false
+		if !found {
+			return store.PushEndpoint{}, store.PushUpdateAbort, nil
+		}
+		switch ep.TokenKind {
+		case TokenKindLiveStart:
+			if cur.LiveStartToken != ep.Token {
+				return store.PushEndpoint{}, store.PushUpdateAbort, nil
+			}
+			cur.LiveStartToken = ""
+			cur.UpdatedAt = s.now().UTC()
+			pruned = true
+			return cur, store.PushUpdatePut, nil
+		case TokenKindLiveUpdate:
+			if cur.LiveUpdateToken != ep.Token {
+				return store.PushEndpoint{}, store.PushUpdateAbort, nil
+			}
+			cur.LiveUpdateToken = ""
+			cur.UpdatedAt = s.now().UTC()
+			pruned = true
+			return cur, store.PushUpdatePut, nil
+		default:
+			if cur.Token != ep.Token {
+				return store.PushEndpoint{}, store.PushUpdateAbort, nil
+			}
+			pruned = true
+			return store.PushEndpoint{}, store.PushUpdateDelete, nil
+		}
+	})
+	if err == nil && pruned {
 		if claimer, ok := s.registry.(store.LiveStartClaimer); ok {
 			_ = claimer.ReleaseLiveStart(ep.FP)
 		}
-	}
-	switch ep.TokenKind {
-	case TokenKindLiveStart:
-		if cur.LiveStartToken != ep.Token {
-			return
-		}
-		cur.LiveStartToken = ""
-		cur.UpdatedAt = s.now().UTC()
-		_ = s.registry.PutPushEndpoint(cur)
-		releaseClaim()
-	case TokenKindLiveUpdate:
-		if cur.LiveUpdateToken != ep.Token {
-			return
-		}
-		cur.LiveUpdateToken = ""
-		cur.UpdatedAt = s.now().UTC()
-		_ = s.registry.PutPushEndpoint(cur)
-		releaseClaim()
-	default:
-		if cur.Token != ep.Token {
-			return
-		}
-		_ = s.registry.DeletePushEndpoint(ep.FP)
-		releaseClaim()
 	}
 }

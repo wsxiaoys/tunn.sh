@@ -339,6 +339,10 @@ func (d *redisDirectory) kickOlder(key string, olderThan epoch) {
 	}
 }
 
+// refreshMaxAttempts bounds optimistic WATCH retries when put/remove modifies
+// tunn:edge:<id>:nodes concurrently with refresh.
+const refreshMaxAttempts = 8
+
 // refresh renews the leases of every node this edge holds, its node set and
 // its address in one transaction — a constant number of round trips per
 // edge, however many nodes it holds. A node whose lease a strictly
@@ -346,13 +350,6 @@ func (d *redisDirectory) kickOlder(key string, olderThan epoch) {
 // reports whether the refresh committed, and notes the outcome so a failure
 // is an observable state (noteRefresh), not a silent slide toward expiry.
 func (d *redisDirectory) refresh() bool {
-	d.mu.Lock()
-	held := make([]heldNode, 0, len(d.held))
-	for _, h := range d.held {
-		held = append(held, h)
-	}
-	d.mu.Unlock()
-
 	ctx, cancel := redisCtx()
 	defer cancel()
 	if err := refreshLeaseScript.Load(ctx, d.c).Err(); err != nil {
@@ -366,25 +363,65 @@ func (d *redisDirectory) refresh() bool {
 		return false
 	}
 	ttl := int(leaseTTL / time.Second)
-	renews := make([]*redis.Cmd, len(held))
-	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
-		keys := make([]any, len(held))
-		for i, h := range held {
-			renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key)},
-				d.leaseJSON(h.n, h.epoch), string(h.epoch), ttl)
-			refreshAgentsScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeAgentsKey(h.n.Key)},
-				string(h.epoch), ttl)
-			keys[i] = h.n.Key
+	edgeNodesKey := redisEdgeNodesKey(d.edgeID)
+	var (
+		held   []heldNode
+		renews []*redis.Cmd
+		err    error
+	)
+	for range refreshMaxAttempts {
+		err = d.c.Watch(ctx, func(tx *redis.Tx) error {
+			existing, serr := tx.SMembers(ctx, edgeNodesKey).Result()
+			if serr != nil && !errors.Is(serr, redis.Nil) {
+				return serr
+			}
+
+			d.mu.Lock()
+			held = make([]heldNode, 0, len(d.held))
+			for _, h := range d.held {
+				held = append(held, h)
+			}
+			var stale []any
+			for _, k := range existing {
+				if _, ok := d.held[k]; !ok {
+					stale = append(stale, k)
+				}
+			}
+			d.mu.Unlock()
+
+			if d.beforeRefreshTx != nil {
+				d.beforeRefreshTx()
+			}
+
+			renews = make([]*redis.Cmd, len(held))
+			_, perr := tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+				keys := make([]any, len(held))
+				for i, h := range held {
+					renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key)},
+						d.leaseJSON(h.n, h.epoch), string(h.epoch), ttl)
+					refreshAgentsScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeAgentsKey(h.n.Key)},
+						string(h.epoch), ttl)
+					keys[i] = h.n.Key
+				}
+				// Reconcile the node set incrementally under WATCH instead of
+				// DEL+SAdd so a concurrent put() is never wiped, while still
+				// pruning stale keys (e.g. from a prior crash).
+				if len(stale) > 0 {
+					p.SRem(ctx, edgeNodesKey, stale...)
+				}
+				if len(keys) > 0 {
+					p.SAdd(ctx, edgeNodesKey, keys...)
+					p.Expire(ctx, edgeNodesKey, leaseTTL)
+				}
+				d.setEdgeAddr(ctx, p)
+				return nil
+			})
+			return perr
+		}, edgeNodesKey)
+		if !errors.Is(err, redis.TxFailedErr) {
+			break
 		}
-		// Rewrite the set so it holds exactly this edge's nodes.
-		p.Del(ctx, redisEdgeNodesKey(d.edgeID))
-		if len(keys) > 0 {
-			p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), keys...)
-			p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
-		}
-		d.setEdgeAddr(ctx, p)
-		return nil
-	})
+	}
 	if err != nil {
 		slog.Warn("mesh redis refresh node leases failed", "count", len(held), "err", err)
 		d.noteRefresh(false)

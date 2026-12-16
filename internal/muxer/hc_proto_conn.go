@@ -41,7 +41,9 @@ type hcConn struct {
 	features map[string]bool
 	onNotify func(method string, params json.RawMessage)
 
-	done chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
 
 	writeMu sync.Mutex
 
@@ -148,12 +150,15 @@ func hcHandshake(ctx context.Context, conn net.Conn, onNotify func(method string
 			feats[f] = true
 		}
 	}
+	connCtx, cancel := context.WithCancel(context.Background())
 	c := &hcConn{
 		conn:     conn,
 		br:       br,
 		version:  res.Version,
 		features: feats,
 		onNotify: onNotify,
+		ctx:      connCtx,
+		cancel:   cancel,
 		done:     make(chan struct{}),
 		pending:  newRPCPending(1), // 1 was used by hello
 		channels: make(map[uint32]*hcChannelEntry),
@@ -169,6 +174,15 @@ func (c *hcConn) hasFeature(name string) bool {
 // Done returns a channel closed when the reader goroutine exits.
 func (c *hcConn) Done() <-chan struct{} {
 	return c.done
+}
+
+// context returns the connection's lifecycle context, cancelled as soon as
+// Close is called or the reader loop exits.
+func (c *hcConn) context() context.Context {
+	if c == nil || c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
 }
 
 // RegisterChannel attaches handler to channel N > 0, replaying any frames that
@@ -218,7 +232,10 @@ func (c *hcConn) UnregisterChannel(ch uint32) {
 }
 
 func (c *hcConn) readLoop() {
-	defer close(c.done)
+	defer func() {
+		c.cancel()
+		close(c.done)
+	}()
 	for {
 		ch, kind, payload, err := hcReadFrame(c.br)
 		if err != nil {
@@ -372,6 +389,7 @@ func (c *hcConn) Close() error {
 	var closeErr error
 	c.closeOnce.Do(func() {
 		c.pending.markClosed()
+		c.cancel()
 		c.mu.Lock()
 		c.closed = true
 		c.mu.Unlock()

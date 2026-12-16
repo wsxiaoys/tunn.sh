@@ -1003,3 +1003,58 @@ func TestRedisLastSeenOnDisconnect(t *testing.T) {
 		t.Fatalf("%s still exists after reconnect", seenKey)
 	}
 }
+
+// TestRedisRefreshPreservesConcurrentPutAndPrunesStale verifies that a
+// concurrent put() landing between refresh()'s snapshot of d.held and its
+// Redis transaction is never wiped from tunn:edge:<id>:nodes, while stale
+// members from a prior crash are still pruned and the set TTL is refreshed.
+func TestRedisRefreshPreservesConcurrentPutAndPrunesStale(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	dir := a.nodes.(*redisDirectory)
+
+	keyA := newKey(t)
+	keyB := newKey(t)
+	if _, err := a.AddNode(f.room, keyA, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddNode(f.room, keyB, "node-b"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register node A and inject a stale member (simulating a prior crash).
+	dir.put(&Node{Room: f.room, Key: keyA, Kinds: []string{proto.StreamSSH}})
+	edgeNodesKey := redisEdgeNodesKey("a")
+	if _, err := f.mr.SAdd(edgeNodesKey, "stale-crashed-node"); err != nil {
+		t.Fatal(err)
+	}
+	f.mr.SetTTL(edgeNodesKey, 5*time.Second)
+
+	// Simulate a concurrent put(node B) landing right after refresh() snapshots
+	// d.held and before its transaction commits.
+	var once sync.Once
+	dir.beforeRefreshTx = func() {
+		once.Do(func() {
+			dir.put(&Node{Room: f.room, Key: keyB, Kinds: []string{proto.StreamSSH}})
+		})
+	}
+	defer func() { dir.beforeRefreshTx = nil }()
+
+	if !dir.refresh() {
+		t.Fatal("refresh() returned false; want true")
+	}
+
+	if ok, _ := f.mr.SIsMember(edgeNodesKey, keyA); !ok {
+		t.Fatal("node A missing from edge node set after refresh")
+	}
+	if ok, _ := f.mr.SIsMember(edgeNodesKey, keyB); !ok {
+		t.Fatal("concurrently added node B was wiped from edge node set by refresh")
+	}
+	if ok, _ := f.mr.SIsMember(edgeNodesKey, "stale-crashed-node"); ok {
+		t.Fatal("stale member was not pruned from edge node set by refresh")
+	}
+	if ttl := f.mr.TTL(edgeNodesKey); ttl != leaseTTL {
+		t.Fatalf("TTL(%s) = %v; want %v", edgeNodesKey, ttl, leaseTTL)
+	}
+}

@@ -226,6 +226,10 @@ type redisDirectory struct {
 	// over agentsWakeDebounce before publishing on tunn:events. Guarded by mu.
 	agentsWakeTimers map[string]*time.Timer
 	agentsWakeDelay  time.Duration
+
+	// beforeRefreshTx is an optional test hook invoked in refresh() after
+	// snapshotting d.held and before executing TxPipelined.
+	beforeRefreshTx func()
 }
 
 // agentsWakeDebounce bounds how often a holding edge publishes a payload-less

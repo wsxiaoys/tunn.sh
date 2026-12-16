@@ -124,7 +124,7 @@ func (hc *hcHubConn) run() {
 		},
 		hc.hub.applyNotification,
 		func() {
-			rctx, cancel := context.WithTimeout(context.Background(), hcRPCTimeout)
+			rctx, cancel := context.WithTimeout(hc.client.context(), hcRPCTimeout)
 			_ = hc.hub.fullRefresh(rctx, hc.client)
 			cancel()
 		},

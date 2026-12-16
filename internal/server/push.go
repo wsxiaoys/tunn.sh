@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 
 	"tunn.sh/internal/store"
 )
+
+var errPushUsage = errors.New("invalid push arguments")
 
 const pushUsage = "tunn.sh: usage: push register --platform <ios|android> --env <prod|sandbox> --token <token> | push unregister | push live --enabled <true|false> [--platform <ios|android>] [--env <prod|sandbox>] [--start-token <hex>] [--update-token <hex>] [--clear-update-token] [--armed <true|false>]"
 
@@ -80,32 +83,32 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, dev store.Devi
 		return 1
 	}
 	fp := dev.Fingerprint()
-	ep := store.PushEndpoint{
-		FP:        fp,
-		RoomID:    roomID,
-		Platform:  platform,
-		Env:       env,
-		Token:     token,
-		UpdatedAt: time.Now().UTC(),
-	}
-	cur, found, err := reg.GetPushEndpoint(fp)
+	var liveEnabled bool
+	err := reg.UpdatePushEndpoint(fp, func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error) {
+		ep := store.PushEndpoint{
+			FP:        fp,
+			RoomID:    roomID,
+			Platform:  platform,
+			Env:       env,
+			Token:     token,
+			UpdatedAt: time.Now().UTC(),
+		}
+		// Preserve Live Activity opt-in and tokens across routine APNs/FCM token
+		// refreshes for the same room and platform.
+		if found && cur.RoomID == roomID && cur.Platform == platform {
+			ep.LiveEnabled = cur.LiveEnabled
+			ep.PushToStartArmed = cur.PushToStartArmed
+			ep.LiveStartToken = cur.LiveStartToken
+			ep.LiveUpdateToken = cur.LiveUpdateToken
+		}
+		liveEnabled = ep.LiveEnabled
+		return ep, store.PushUpdatePut, nil
+	})
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	// Preserve Live Activity opt-in and tokens across routine APNs/FCM token
-	// refreshes for the same room and platform.
-	if found && cur.RoomID == roomID && cur.Platform == platform {
-		ep.LiveEnabled = cur.LiveEnabled
-		ep.PushToStartArmed = cur.PushToStartArmed
-		ep.LiveStartToken = cur.LiveStartToken
-		ep.LiveUpdateToken = cur.LiveUpdateToken
-	}
-	if err := reg.PutPushEndpoint(ep); err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-		return 1
-	}
-	if ep.LiveEnabled {
+	if liveEnabled {
 		s.LivePush.Schedule(roomID)
 	}
 	return 0
@@ -247,23 +250,27 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, dev store.Device, 
 }
 
 func (s *Server) disablePushLive(sess ssh.Session, reg store.PushRegistry, roomID, fp string) int {
-	cur, found, err := reg.GetPushEndpoint(fp)
+	var updated bool
+	err := reg.UpdatePushEndpoint(fp, func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error) {
+		if !found {
+			updated = false
+			return store.PushEndpoint{}, store.PushUpdateAbort, nil
+		}
+		cur.LiveEnabled = false
+		cur.PushToStartArmed = false
+		cur.LiveStartToken = ""
+		cur.LiveUpdateToken = ""
+		cur.UpdatedAt = time.Now().UTC()
+		updated = true
+		return cur, store.PushUpdatePut, nil
+	})
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	if !found {
+	if !updated {
 		s.releaseLiveStart(fp)
 		return 0
-	}
-	cur.LiveEnabled = false
-	cur.PushToStartArmed = false
-	cur.LiveStartToken = ""
-	cur.LiveUpdateToken = ""
-	cur.UpdatedAt = time.Now().UTC()
-	if err := reg.PutPushEndpoint(cur); err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-		return 1
 	}
 	s.releaseLiveStart(fp)
 	s.LivePush.ClearSubscriber(roomID, fp)
@@ -273,47 +280,47 @@ func (s *Server) disablePushLive(sess ssh.Session, reg store.PushRegistry, roomI
 }
 
 func (s *Server) enablePushLive(sess ssh.Session, reg store.PushRegistry, roomID, fp string, opts pushLiveArgs) int {
-	cur, found, err := reg.GetPushEndpoint(fp)
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-		return 1
-	}
-	prevStartToken := ""
-	if !found {
-		if opts.platform == "" || opts.env == "" {
-			fmt.Fprintln(sess.Stderr(), pushUsage)
-			return 2
+	var prevStartToken string
+	err := reg.UpdatePushEndpoint(fp, func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error) {
+		prevStartToken = ""
+		if !found {
+			if opts.platform == "" || opts.env == "" {
+				return store.PushEndpoint{}, store.PushUpdateAbort, errPushUsage
+			}
+			cur = store.PushEndpoint{
+				FP:       fp,
+				RoomID:   roomID,
+				Platform: opts.platform,
+				Env:      opts.env,
+			}
+		} else {
+			prevStartToken = cur.LiveStartToken
+			cur.FP = fp
+			cur.RoomID = roomID
+			if opts.platform != "" {
+				cur.Platform = opts.platform
+			}
+			if opts.env != "" {
+				cur.Env = opts.env
+			}
+			if !pushPlatforms[cur.Platform] || !pushEnvs[cur.Env] {
+				return store.PushEndpoint{}, store.PushUpdateAbort, errPushUsage
+			}
 		}
-		cur = store.PushEndpoint{
-			FP:       fp,
-			RoomID:   roomID,
-			Platform: opts.platform,
-			Env:      opts.env,
-		}
-	} else {
-		prevStartToken = cur.LiveStartToken
-		cur.FP = fp
-		cur.RoomID = roomID
-		if opts.platform != "" {
-			cur.Platform = opts.platform
-		}
-		if opts.env != "" {
-			cur.Env = opts.env
-		}
-		if !pushPlatforms[cur.Platform] || !pushEnvs[cur.Env] {
-			fmt.Fprintln(sess.Stderr(), pushUsage)
-			return 2
-		}
-	}
 
-	if !applyPushLiveOptions(&cur, opts) {
+		if !applyPushLiveOptions(&cur, opts) {
+			return store.PushEndpoint{}, store.PushUpdateAbort, errPushUsage
+		}
+
+		cur.LiveEnabled = true
+		cur.UpdatedAt = time.Now().UTC()
+		return cur, store.PushUpdatePut, nil
+	})
+	if errors.Is(err, errPushUsage) {
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
 	}
-
-	cur.LiveEnabled = true
-	cur.UpdatedAt = time.Now().UTC()
-	if err := reg.PutPushEndpoint(cur); err != nil {
+	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
