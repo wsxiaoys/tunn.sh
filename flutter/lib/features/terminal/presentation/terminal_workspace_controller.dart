@@ -295,11 +295,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
     var createdNew = false;
     if (session == null) {
-      session = open(
-        host,
-        snapshotAgents: snapshotAgents,
-        activate: false,
-      );
+      session = open(host, snapshotAgents: snapshotAgents, activate: false);
       createdNew = true;
     }
 
@@ -364,7 +360,10 @@ class TerminalWorkspaceController extends ChangeNotifier {
         if (session.isConnected && !session.isSessionAlive) {
           await session.disconnect(quiet: true, reason: 'stale_session');
         }
-        await session.connect(forceKeepSize: forceKeepSize, awaitInFlight: true);
+        await session.connect(
+          forceKeepSize: forceKeepSize,
+          awaitInFlight: true,
+        );
       }
     } finally {
       if (identical(_pendingConnectForClose[session], completer)) {
@@ -406,8 +405,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
     unawaited(
       whenDone.whenComplete(() {
         _pendingRouteClose.remove(session);
-    _backgroundOnlySessions.remove(session);
-    _pendingConnectForClose.remove(session);
+        _backgroundOnlySessions.remove(session);
+        _pendingConnectForClose.remove(session);
         if (!_disposed && session.isLastTabCloseConfirmed) {
           unawaited(close(session));
         }
