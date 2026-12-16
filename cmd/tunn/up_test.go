@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 	"unicode/utf16"
 
@@ -528,46 +531,69 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 			t.Errorf("GET %s status = %d, want 200", path, resp.StatusCode)
 		}
 	}
-	indexResp, err := http.Get(baseURL + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
-	}
-	indexBytes, err := io.ReadAll(indexResp.Body)
-	indexResp.Body.Close()
-	if err != nil {
-		t.Fatalf("read GET /: %v", err)
-	}
-	indexHTML := string(indexBytes)
-	if !strings.Contains(indexHTML, `id="root"`) {
-		t.Errorf("GET / body missing id=\"root\" React mount point")
-	}
-	scriptRe := regexp.MustCompile(`<script\b[^>]*\bsrc="([^"]+)"`)
-	linkRe := regexp.MustCompile(`<link\b[^>]*\bhref="([^"]+)"`)
-	scriptMatches := scriptRe.FindAllStringSubmatch(indexHTML, -1)
-	if len(scriptMatches) == 0 {
-		t.Fatalf("GET / body referenced no <script src=...> assets")
-	}
-	var assets []string
-	for _, m := range scriptMatches {
-		assets = append(assets, m[1])
-	}
-	for _, m := range linkRe.FindAllStringSubmatch(indexHTML, -1) {
-		assets = append(assets, m[1])
-	}
-	for _, asset := range assets {
-		r, err := http.Get(baseURL + asset)
+	t.Run("webui", func(t *testing.T) {
+		indexResp, err := http.Get(baseURL + "/")
 		if err != nil {
-			t.Fatalf("GET %s: %v", asset, err)
+			t.Fatalf("GET /: %v", err)
 		}
-		b, err := io.ReadAll(r.Body)
-		r.Body.Close()
+		indexBytes, err := io.ReadAll(indexResp.Body)
+		indexResp.Body.Close()
 		if err != nil {
-			t.Fatalf("read GET %s: %v", asset, err)
+			t.Fatalf("read GET /: %v", err)
 		}
-		if r.StatusCode != http.StatusOK || len(b) == 0 {
-			t.Errorf("GET %s status = %d len = %d, want 200 non-empty", asset, r.StatusCode, len(b))
+		indexHTML := string(indexBytes)
+
+		sub, err := fs.Sub(uiFS, "webui/dist")
+		if err != nil {
+			t.Fatalf("fs.Sub(uiFS, webui/dist): %v", err)
 		}
-	}
+		if !hasWebUIBundle(sub) {
+			if indexResp.StatusCode != http.StatusOK {
+				t.Errorf("GET / placeholder status = %d, want 200", indexResp.StatusCode)
+			}
+			if ct := indexResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+				t.Errorf("GET / placeholder Content-Type = %q, want text/html", ct)
+			}
+			if cc := indexResp.Header.Get("Cache-Control"); cc != "no-store" {
+				t.Errorf("GET / placeholder Cache-Control = %q, want no-store", cc)
+			}
+			if !strings.Contains(indexHTML, "make webui") {
+				t.Errorf("GET / placeholder body missing 'make webui' hint: %q", indexHTML)
+			}
+			t.Skip("embedded webui bundle not built; skipping asset assertions (run make webui)")
+		}
+
+		if !strings.Contains(indexHTML, `id="root"`) {
+			t.Errorf("GET / body missing id=\"root\" React mount point")
+		}
+		scriptRe := regexp.MustCompile(`<script\b[^>]*\bsrc="([^"]+)"`)
+		linkRe := regexp.MustCompile(`<link\b[^>]*\bhref="([^"]+)"`)
+		scriptMatches := scriptRe.FindAllStringSubmatch(indexHTML, -1)
+		if len(scriptMatches) == 0 {
+			t.Fatalf("GET / body referenced no <script src=...> assets")
+		}
+		var assets []string
+		for _, m := range scriptMatches {
+			assets = append(assets, m[1])
+		}
+		for _, m := range linkRe.FindAllStringSubmatch(indexHTML, -1) {
+			assets = append(assets, m[1])
+		}
+		for _, asset := range assets {
+			r, err := http.Get(baseURL + asset)
+			if err != nil {
+				t.Fatalf("GET %s: %v", asset, err)
+			}
+			b, err := io.ReadAll(r.Body)
+			r.Body.Close()
+			if err != nil {
+				t.Fatalf("read GET %s: %v", asset, err)
+			}
+			if r.StatusCode != http.StatusOK || len(b) == 0 {
+				t.Errorf("GET %s status = %d len = %d, want 200 non-empty", asset, r.StatusCode, len(b))
+			}
+		}
+	})
 
 	// 3. A *.tunn proxy request answers 403 while web proxy is OFF.
 	proxyClient := &http.Client{
@@ -1582,3 +1608,86 @@ type responseCapture struct {
 func (r *responseCapture) Header() http.Header         { return r.header }
 func (r *responseCapture) WriteHeader(statusCode int)  { r.code = statusCode }
 func (r *responseCapture) Write(b []byte) (int, error) { return r.body.Write(b) }
+
+func TestWebUIHandlerPlaceholderAndBundle(t *testing.T) {
+	t.Run("placeholder when index.html absent", func(t *testing.T) {
+		h := newWebUIHandler(fstest.MapFS{
+			".gitkeep": &fstest.MapFile{},
+		})
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Errorf("Content-Type = %q, want text/html", ct)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", cc)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "make webui") {
+			t.Errorf("placeholder body missing 'make webui': %q", body)
+		}
+		if strings.Contains(body, ".gitkeep") {
+			t.Errorf("placeholder body must not list directory contents: %q", body)
+		}
+
+		headRec := httptest.NewRecorder()
+		h.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/", nil))
+		if headRec.Code != http.StatusOK {
+			t.Fatalf("HEAD / status = %d, want 200", headRec.Code)
+		}
+		if headRec.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("HEAD / Cache-Control = %q, want no-store", headRec.Header().Get("Cache-Control"))
+		}
+		if headRec.Body.Len() != 0 {
+			t.Errorf("HEAD / body len = %d, want 0", headRec.Body.Len())
+		}
+
+		postRec := httptest.NewRecorder()
+		h.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/", nil))
+		if postRec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST / status = %d, want 405", postRec.Code)
+		}
+		if allow := postRec.Header().Get("Allow"); allow != "GET, HEAD" {
+			t.Errorf("POST / Allow = %q, want GET, HEAD", allow)
+		}
+	})
+
+	t.Run("bundle when index.html present", func(t *testing.T) {
+		h := newWebUIHandler(fstest.MapFS{
+			"index.html":    &fstest.MapFile{Data: []byte(`<!doctype html><div id="root"></div>`)},
+			"assets/app.js": &fstest.MapFile{Data: []byte(`console.log("ok")`)},
+		})
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", cc)
+		}
+		if !strings.Contains(rec.Body.String(), `id="root"`) {
+			t.Errorf("GET / body = %q, want id=\"root\"", rec.Body.String())
+		}
+
+		assetRec := httptest.NewRecorder()
+		h.ServeHTTP(assetRec, httptest.NewRequest(http.MethodGet, "/assets/app.js", nil))
+		if assetRec.Code != http.StatusOK {
+			t.Fatalf("GET /assets/app.js status = %d, want 200", assetRec.Code)
+		}
+		if assetRec.Body.String() != `console.log("ok")` {
+			t.Errorf("GET /assets/app.js body = %q", assetRec.Body.String())
+		}
+
+		postRec := httptest.NewRecorder()
+		h.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/", nil))
+		if postRec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST / status = %d, want 405", postRec.Code)
+		}
+	})
+}
