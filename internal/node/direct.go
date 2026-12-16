@@ -209,6 +209,7 @@ type directLink struct {
 	mdnsTransports []mdns.Transport
 
 	// exitEnabled is true iff the node advertises StreamRelay (peer-relay enabled).
+	// Immutable after construction in listenDirectWithExit.
 	exitEnabled bool
 	// exitSrv handles authenticated DirectALPNExit connections (nil uses a
 	// default production exit.Server). Injectable for tests.
@@ -278,6 +279,12 @@ type directLink struct {
 // the node still serves over the relay and just advertises no candidates. It
 // returns nil in that case (all methods are nil-safe).
 func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
+	return listenDirectWithExit(srv, log, sc, true)
+}
+
+// listenDirectWithExit is like listenDirect, with exitEnabled fixed at
+// construction so it is never mutated concurrently with QUIC handshakes.
+func listenDirectWithExit(srv *innerServer, log io.Writer, sc StunConfig, exitEnabled bool) *directLink {
 	pc, port, err := bindUDPPort()
 	if err != nil {
 		fmt.Fprintf(log, "tunn.sh: direct listener: %v (direct links disabled)\n", err)
@@ -295,7 +302,7 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		punchPrflx:     map[string]proto.Candidate{},
 		prefaceTimeout: directPrefaceTimeout,
 		stun:           sc,
-		exitEnabled:    true,
+		exitEnabled:    exitEnabled,
 		closed:         make(chan struct{}),
 	}
 	if err := d.startQUIC(pc); err != nil {
