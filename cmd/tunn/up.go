@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -77,7 +76,6 @@ const (
 // upDaemonConfig configures `tunn _up` and `tunn up --foreground`.
 type upDaemonConfig struct {
 	Addr       string       // loopback listen address (127.0.0.1:<port>)
-	ExitPort   int          // loopback port for the local mixed exit proxy (0 -> prefs EffectiveExitPort)
 	Relay      string       // relay ssh host the node names resolve against
 	Log        io.Writer    // additional log sink (e.g. stderr in -f mode)
 	LogPath    string       // file path to tee logs to (default $TUNN_STATE/up.log)
@@ -89,8 +87,7 @@ type upDaemonConfig struct {
 // upState is the runtime port-discovery file stored in $TUNN_STATE/up.json.
 // Persistent browser-proxy settings live in $TUNN_DATA/prefs.json.
 type upState struct {
-	Port     int `json:"port"`
-	ExitPort int `json:"exit_port,omitempty"`
+	Port int `json:"port"`
 }
 
 // upPACStatePath is the file sysproxy records its changes in. The filename
@@ -148,11 +145,10 @@ func saveUpState(path string, st upState) error {
 
 // ── CLI entrypoints ─────────────────────────────────────────────────────────
 
-// runUp implements `tunn up [--port 22879] [--exit-port 22880] [--relay <host[:port]>] [-f|--foreground] [--no-open]`.
+// runUp implements `tunn up [--port 22879] [--relay <host[:port]>] [-f|--foreground] [--no-open]`.
 func runUp(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("up", usageUp, stderr)
 	port := fs.Int("port", upDefaultPort, "loopback port for the local panel and browser proxy")
-	exitPortFlag := fs.Int("exit-port", prefs.DefaultExitPort, "loopback port for the local mixed exit proxy")
 	relay := fs.String("relay", upDefaultRelay, "tunn.sh relay address (host or host:port)")
 	var foreground bool
 	fs.BoolVar(&foreground, "f", false, "run in the foreground without installing a user service")
@@ -165,48 +161,19 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: "+usageUp)
 		return exitUsage
 	}
-	if *port < 1 || *port > 65535 {
+	if *port < 1 || *port > 65534 {
 		fmt.Fprintf(stderr, "tunn.sh: up: invalid --port %d\n", *port)
 		return exitUsage
 	}
 
-	exitPortExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "exit-port" {
-			exitPortExplicit = true
-		}
-	})
-
-	var resolvedExitPort int
-	if exitPortExplicit {
-		if *exitPortFlag < 1 || *exitPortFlag > 65535 {
-			fmt.Fprintf(stderr, "tunn.sh: up: invalid --exit-port %d\n", *exitPortFlag)
-			return exitUsage
-		}
-		resolvedExitPort = *exitPortFlag
-	} else {
-		p, _ := prefs.Load(env.DataDir())
-		resolvedExitPort = p.EffectiveExitPort()
-	}
-	if resolvedExitPort == *port {
-		fmt.Fprintf(stderr, "tunn.sh: up: --exit-port %d must differ from --port %d\n", resolvedExitPort, *port)
-		return exitUsage
-	}
-	if exitPortExplicit {
-		if err := updateExitPortPref(resolvedExitPort); err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: up: save prefs.json failed: %v\n", err)
-		}
-	}
-
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
-	exitAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(resolvedExitPort))
+	exitAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(upExitPort(*port)))
 
 	if foreground {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		cfg := upDaemonConfig{
 			Addr:       addr,
-			ExitPort:   resolvedExitPort,
 			Relay:      *relay,
 			Log:        stderr,
 			LogPath:    upLogPath(),
@@ -238,11 +205,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	svcExitPort := 0
-	if exitPortExplicit {
-		svcExitPort = resolvedExitPort
-	}
-	path, mode, err := installUpService(exe, *port, svcExitPort, *relay, stderr)
+	path, mode, err := installUpService(exe, *port, *relay, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: up:", err)
 		return exitErr
@@ -314,7 +277,6 @@ func runDown(args []string, stderr io.Writer) int {
 func runUpDaemon(args []string, stderr io.Writer) int {
 	fs := newFlagSet("_up", usageUpInternal, stderr)
 	port := fs.Int("port", upDefaultPort, "loopback port for the local panel and browser proxy")
-	exitPortFlag := fs.Int("exit-port", 0, "loopback port for the local mixed exit proxy")
 	relay := fs.String("relay", upDefaultRelay, "tunn.sh relay address (host or host:port)")
 	logPath := fs.String("log", "", "append daemon logs to this file instead of the default state log")
 	if code := parseFlags(fs, args); code >= 0 {
@@ -324,29 +286,9 @@ func runUpDaemon(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: "+usageUpInternal)
 		return exitUsage
 	}
-	if *port < 1 || *port > 65535 {
+	if *port < 1 || *port > 65534 {
 		fmt.Fprintf(stderr, "tunn.sh: _up: invalid --port %d\n", *port)
 		return exitUsage
-	}
-
-	exitPortExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "exit-port" {
-			exitPortExplicit = true
-		}
-	})
-	if exitPortExplicit {
-		if *exitPortFlag < 1 || *exitPortFlag > 65535 {
-			fmt.Fprintf(stderr, "tunn.sh: _up: invalid --exit-port %d\n", *exitPortFlag)
-			return exitUsage
-		}
-		if *exitPortFlag == *port {
-			fmt.Fprintf(stderr, "tunn.sh: _up: --exit-port %d must differ from --port %d\n", *exitPortFlag, *port)
-			return exitUsage
-		}
-		if err := updateExitPortPref(*exitPortFlag); err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: _up: save prefs.json failed: %v\n", err)
-		}
 	}
 
 	targetLog := upLogPath()
@@ -358,10 +300,9 @@ func runUpDaemon(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfg := upDaemonConfig{
-		Addr:     net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)),
-		ExitPort: *exitPortFlag,
-		Relay:    *relay,
-		LogPath:  targetLog,
+		Addr:    net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)),
+		Relay:   *relay,
+		LogPath: targetLog,
 	}
 	return serveUp(ctx, cfg, stderr)
 }
@@ -408,15 +349,12 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	actualAddr := ln.Addr().String()
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 
-	// Load persisted browser-proxy and exit-port preferences from prefs.json.
+	// Load persisted browser-proxy preferences from prefs.json.
 	initialPrefs, _ := prefs.Load(env.DataDir())
 	initialWebEnabled := initialPrefs.Web.Enabled
 	initialRewrite := initialPrefs.Web.Rewrite
 
-	exitPort := cfg.ExitPort
-	if exitPort <= 0 {
-		exitPort = initialPrefs.EffectiveExitPort()
-	}
+	exitPort := upExitPort(actualPort)
 	exitClient := exit.NewClient(exit.ClientConfig{
 		Dial: upExitDial(cfg.Relay, logWriter),
 		Log:  logWriter,
@@ -481,11 +419,9 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		return exitErr
 	}
 	actualExitAddr := exitLn.Addr().String()
-	actualExitPort := exitLn.Addr().(*net.TCPAddr).Port
 	rt.exitAddr = actualExitAddr
-	rt.exitPort = actualExitPort
 
-	_ = saveUpState(upStatePath(), upState{Port: actualPort, ExitPort: actualExitPort})
+	_ = saveUpState(upStatePath(), upState{Port: actualPort})
 
 	if initialWebEnabled {
 		rt.webMu.Lock()
@@ -614,7 +550,6 @@ type upRuntime struct {
 	addr       string
 	port       int
 	exitAddr   string
-	exitPort   int
 	exitClient *exit.Client
 	relay      string
 	foreground bool
@@ -828,7 +763,6 @@ type deviceStatus struct {
 	Unsupported       bool                 `json:"unsupported,omitempty"`
 	UnsupportedReason string               `json:"unsupported_reason,omitempty"`
 	Rules             string               `json:"rules,omitempty"`
-	ExitPort          int                  `json:"exit_port,omitempty"`
 	Exit              *exitStatus          `json:"exit,omitempty"`
 }
 
@@ -848,17 +782,17 @@ func localDeviceStatus() deviceStatus {
 		PAC:       "http://" + listen + webproxy.PACPath,
 		PACState:  "off",
 	}
-	exitPort := prefs.DefaultExitPort
 	if p, err := prefs.Load(env.DataDir()); err == nil {
 		ds.WebEnabled = p.Web.Enabled
 		ds.Rewrite = p.Web.Rewrite
-		exitPort = p.EffectiveExitPort()
 	}
-	if st, ok, err := loadUpState(upStatePath()); err == nil && ok && st.ExitPort > 0 {
-		exitPort = st.ExitPort
+	exitPort := upExitPort(upDefaultPort)
+	if _, portStr, err := net.SplitHostPort(listen); err == nil {
+		if p, perr := strconv.Atoi(portStr); perr == nil && p > 0 {
+			exitPort = upExitPort(p)
+		}
 	}
 	exitAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(exitPort))
-	ds.ExitPort = exitPort
 	ds.Exit = &exitStatus{
 		Status:    string(exit.StatusIdle),
 		Listen:    exitAddr,

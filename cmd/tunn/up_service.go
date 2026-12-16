@@ -16,17 +16,13 @@ import (
 // ── service install / uninstall ─────────────────────────────────────────────
 
 // installUpService writes and starts the platform's user service running
-// `<exe> _up --port <port> --relay <relay>` (plus `--exit-port <exitPort>`
-// when explicitly set and `--log <path>` on Windows).
-func installUpService(exe string, port, exitPort int, relay string, log io.Writer) (path, mode string, err error) {
+// `<exe> _up --port <port> --relay <relay>` (plus `--log <path>` on Windows).
+func installUpService(exe string, port int, relay string, log io.Writer) (path, mode string, err error) {
 	home, herr := upUserHome()
 	if herr != nil || home == "" {
 		return "", "", fmt.Errorf("cannot resolve the home directory: %v", herr)
 	}
 	argv := []string{exe, "_up", "--port", strconv.Itoa(port), "--relay", relay}
-	if exitPort > 0 {
-		argv = append(argv, "--exit-port", strconv.Itoa(exitPort))
-	}
 	spec := usersvc.Spec{
 		Description: "tunn up (local device runtime and browser proxy)",
 		UnitName:    upUnitName,
